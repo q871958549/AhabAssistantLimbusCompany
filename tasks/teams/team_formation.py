@@ -1,5 +1,8 @@
+import re
 from math import ceil
 from time import sleep
+
+import numpy as np
 
 from module.automation import auto
 from module.config import cfg
@@ -115,6 +118,73 @@ def _ordered_team_click_offset(page_count, team_order):
     return offset
 
 
+_TEAM_LABEL_PATTERN_TMPL = r"(?:编队|TEAMS|TFAMS)\s*#\s*{num}(?!\d)"
+
+
+def _team_dropdown_crop(position, scale, screenshot=None):
+    shot = screenshot if screenshot is not None else getattr(auto, "screenshot", None)
+    x1 = max(0, int(round(position[0] - 220 * scale)))
+    y1 = max(0, int(round(position[1] + 10 * scale)))
+    x2 = int(round(position[0] + 180 * scale))
+    y2 = int(round(position[1] + 560 * scale))
+    size = getattr(shot, "size", None)
+    if size:
+        x2 = min(size[0], x2)
+        y2 = min(size[1], y2)
+    if x2 <= x1 or y2 <= y1:
+        return None
+    return (x1, y1, x2, y2)
+
+
+def _crop_gray_array(screenshot, crop_box):
+    if screenshot is None or crop_box is None or not hasattr(screenshot, "crop"):
+        return None
+    cropped = screenshot.crop(crop_box)
+    if hasattr(cropped, "convert"):
+        cropped = cropped.convert("L")
+    return np.asarray(cropped, dtype=np.int16)
+
+
+def _frames_similar(prev_arr, curr_arr, threshold=2.5) -> bool:
+    if prev_arr is None or curr_arr is None or prev_arr.shape != curr_arr.shape:
+        return False
+    return float(np.mean(np.abs(prev_arr - curr_arr))) < threshold
+
+
+def _find_team_label_pos(num, list_bbox):
+    if list_bbox is None:
+        return None
+    texts = auto.find_text_element("", my_crop=list_bbox, only_text=True)
+    if isinstance(texts, list):
+        pattern = re.compile(_TEAM_LABEL_PATTERN_TMPL.format(num=num), re.IGNORECASE)
+        if not any(pattern.search(str(t)) for t in texts):
+            return None
+    pos = auto.find_language_text(
+        f"编队#{num}",
+        [f"TEAMS #{num}", f"TEAMS#{num}", f"TFAMS #{num}", f"TFAMS#{num}"],
+        my_crop=list_bbox,
+    )
+    if pos:
+        return (pos[0] + list_bbox[0], pos[1] + list_bbox[1])
+    return None
+
+
+def _is_team_row_visible(num, list_bbox) -> bool:
+    if list_bbox is None:
+        return False
+    texts = auto.find_text_element("", my_crop=list_bbox, only_text=True)
+    if isinstance(texts, list):
+        pattern = re.compile(_TEAM_LABEL_PATTERN_TMPL.format(num=num), re.IGNORECASE)
+        return any(pattern.search(str(t)) for t in texts)
+    return bool(
+        auto.find_language_text(
+            f"编队#{num}",
+            [f"TEAMS #{num}", f"TEAMS#{num}", f"TFAMS #{num}", f"TFAMS#{num}"],
+            my_crop=list_bbox,
+        )
+    )
+
+
 @begin_and_finish_time_log(task_name="寻找队伍")
 # 找队
 def select_battle_team(num):
@@ -134,17 +204,41 @@ def select_battle_team(num):
         my_position[0] += position[0]
         my_position[1] += position[1]
         auto.mouse_click(my_position[0], my_position[1])
-        sleep(0.5)
-        reset_distance = _team_list_reset_swipe_distance(
-            my_position[1], cfg.set_win_size, scale
-        )
-        reset_swipe_count = _team_list_reset_swipe_count(reset_distance, scale)
-        for _ in range(reset_swipe_count):
-            auto.mouse_swipe_for_team_scroll(
-                my_position[0], my_position[1], dy=reset_distance, duration=0.3
-            )
-        sleep(0.75)
+        sleep(0.35)
+        while auto.take_screenshot() is None:
+            continue
         first_position = [position[0], position[1] + 70 * scale]
+        list_bbox = _team_dropdown_crop(position, scale, auto.screenshot)
+
+        if not cfg.select_team_by_order:
+            if team_pos := _find_team_label_pos(num, list_bbox):
+                auto.mouse_action_with_pos(team_pos, offset=False)
+                log.info(f"成功找到队伍 # {num}")
+                sleep(0.5)
+                return True
+
+        already_at_top = bool(cfg.select_team_by_order and _is_team_row_visible(1, list_bbox))
+        if not already_at_top:
+            reset_distance = _team_list_reset_swipe_distance(
+                my_position[1], cfg.set_win_size, scale
+            )
+            reset_swipe_count = _team_list_reset_swipe_count(reset_distance, scale)
+            prev_crop = _crop_gray_array(auto.screenshot, list_bbox)
+            for _ in range(reset_swipe_count):
+                auto.mouse_swipe_for_team_scroll(
+                    my_position[0], my_position[1], dy=reset_distance, duration=0.2
+                )
+                sleep(0.2)
+                while auto.take_screenshot() is None:
+                    continue
+                if _is_team_row_visible(1, list_bbox):
+                    break
+                curr_crop = _crop_gray_array(auto.screenshot, list_bbox)
+                if _frames_similar(prev_crop, curr_crop):
+                    break
+                prev_crop = curr_crop
+            sleep(0.25)
+
         if cfg.select_team_by_order:
             team_range, team_order = _ordered_team_location(num)
             for page_index in range(1, team_range + 1):
@@ -153,41 +247,43 @@ def select_battle_team(num):
                     first_position[0],
                     first_position[1] + 375 * scale,
                     dy=-ordered_page_distance * scale,
-                    duration=0.3,
+                    duration=0.25,
                 )
-                sleep(1)
+                sleep(0.45)
             auto.mouse_click(
                 first_position[0],
                 first_position[1]
                 + _ordered_team_click_offset(team_range, team_order) * scale,
             )
             log.info(f"成功找到队伍 # {num}")
-            sleep(1)
+            sleep(0.5)
             return True
         else:
-            team_name_zh = "编队#" + str(num)
-            team_name_en = [f"TEAMS #{num}", f"TEAMS#{num}", f"TFAMS#{num}"]
-            position_bbox = (0, 0, position[0] + 130 * scale, position[1] + 600 * scale)
-            for i in range(10):
+            search_bbox = list_bbox or (0, 0, position[0] + 130 * scale, position[1] + 600 * scale)
+            for _ in range(10):
                 while auto.take_screenshot() is None:
                     continue
-                if team_position := auto.find_language_text(team_name_zh, team_name_en, my_crop=position_bbox):
-                    auto.mouse_action_with_pos(team_position, offset=False)
+                if team_pos := _find_team_label_pos(num, search_bbox):
+                    auto.mouse_action_with_pos(team_pos, offset=False)
                     find = True
                     break
+                prev_crop = _crop_gray_array(auto.screenshot, search_bbox)
                 auto.mouse_swipe_for_team_scroll(
                     first_position[0],
                     first_position[1] + 375 * scale,
                     dy=-NAMED_TEAM_PAGE_SWIPE_DISTANCE * scale,
-                    duration=0.3,
+                    duration=0.25,
                 )
-                sleep(1)
+                sleep(0.45)
                 while auto.take_screenshot() is None:
                     continue
+                curr_crop = _crop_gray_array(auto.screenshot, search_bbox)
+                if _frames_similar(prev_crop, curr_crop):
+                    break
             if find:
                 msg = f"成功找到队伍 # {num}"
                 log.info(msg)
-                sleep(1)
+                sleep(0.5)
                 return True
             else:
                 msg = f"找不到队伍 # {num}"

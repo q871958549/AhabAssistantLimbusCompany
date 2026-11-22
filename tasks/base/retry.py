@@ -176,7 +176,7 @@ def retry():
             return False
         if auto.take_screenshot() is None:
             continue
-        if auto.find_element("base/connecting_assets.png"):
+        if auto.find_element("base/connecting_assets.png", threshold=0.74):
             continue
         if position := auto.find_element("base/retry_countdown.png"):
             sleep(5)

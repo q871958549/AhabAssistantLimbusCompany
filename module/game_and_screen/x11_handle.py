@@ -59,6 +59,7 @@ def reset_serialization_lock() -> None:
     """
     global _XLIB_LOCK
     _XLIB_LOCK = threading.RLock()
+    _cx11_capture.reset_lock()
 
 
 class _XImage(ctypes.Structure):
@@ -162,6 +163,11 @@ class _CX11Capture:
                 except Exception:
                     pass
                 self._dpy = None
+
+    def reset_lock(self) -> None:
+        """脚本线程被强制终止后更换捕获锁与句柄，避免残留死锁。"""
+        self._lock = threading.Lock()
+        self._dpy = None
 
 
 _cx11_capture = _CX11Capture()

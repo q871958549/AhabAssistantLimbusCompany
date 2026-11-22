@@ -371,3 +371,37 @@ def test_linux_input_clamps_drag_endpoints_to_active_monitor(monkeypatch):
     moved_points = [call.args for call in portal.move.call_args_list]
     assert moved_points[0] == (1789, 841)
     assert moved_points[-1] == (1789, 1439)
+
+
+def test_portal_backend_yields_when_user_moves_pointer_far_away(monkeypatch):
+    portal = _use_wayland_backend(monkeypatch)
+    sleeps = []
+    monkeypatch.setattr(wayland_backend.time, "sleep", sleeps.append)
+    handle = SimpleNamespace(
+        _hwnd=12345,
+        get_pointer_position=Mock(side_effect=[(1280, 30), (1240, 25), (1242, 25)]),
+    )
+    monkeypatch.setattr(wayland_backend.screen, "handle", handle)
+    wayland_backend.portal_backend._position = (735, 112)
+
+    wayland_backend.portal_backend.moveTo(740, 115)
+
+    assert sleeps == [0.25, 0.25]
+    assert portal.move.call_args_list[-1].args == (740, 115)
+
+
+def test_portal_backend_skips_pointer_yield_without_hwnd(monkeypatch):
+    portal = _use_wayland_backend(monkeypatch)
+    sleeps = []
+    monkeypatch.setattr(wayland_backend.time, "sleep", sleeps.append)
+    handle = SimpleNamespace(
+        _hwnd=0,
+        get_pointer_position=Mock(side_effect=AssertionError("should not query pointer")),
+    )
+    monkeypatch.setattr(wayland_backend.screen, "handle", handle)
+    wayland_backend.portal_backend._position = (735, 112)
+
+    wayland_backend.portal_backend.moveTo(740, 115)
+
+    assert sleeps == []
+    assert portal.move.call_args_list[-1].args == (740, 115)

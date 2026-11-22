@@ -19,7 +19,39 @@ class PortalBackend:
         # XWayland 指针位置只用于操作后尽力恢复，不用于定位游戏目标。
         return screen.handle.get_pointer_position()
 
+    def _safe_pointer_position(self):
+        if getattr(screen.handle, "_hwnd", 0) == 0:
+            return None
+        try:
+            pos = self.position()
+        except Exception:
+            return None
+        if not pos or len(pos) < 2:
+            return None
+        return (int(pos[0]), int(pos[1]))
+
+    def _yield_if_user_moved_pointer(self) -> None:
+        if self._position is None:
+            return
+        cur = self._safe_pointer_position()
+        if cur is None:
+            return
+        if abs(cur[0] - self._position[0]) + abs(cur[1] - self._position[1]) <= 220:
+            return
+        # 用户正在手动移动鼠标时短暂让步，避免脚本立刻把光标拉回。
+        for _ in range(6):
+            time.sleep(0.25)
+            nxt = self._safe_pointer_position()
+            if nxt is None:
+                break
+            if abs(nxt[0] - cur[0]) + abs(nxt[1] - cur[1]) < 20:
+                break
+            cur = nxt
+        self._position = None
+
     def moveTo(self, x, y, duration=0):
+        if duration == 0:
+            self._yield_if_user_moved_pointer()
         target = (int(x), int(y))
         origin = self._position
         steps = max(1, min(60, int(duration / 0.02))) if origin is not None and duration > 0 else 1

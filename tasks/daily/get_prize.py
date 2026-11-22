@@ -48,32 +48,100 @@ def _scroll_pass_missions():
     sleep(0.5)
 
 
+_PASS_TABS_ROI_REF = (470, 360, 640, 1230)
+_PASS_TABS = {
+    "Daily": ("pass/daily_assets.png", "日常任务", "Daily"),
+    "Weekly": ("pass/weekly_assets.png", "周常任务", "Weekly"),
+    "Seasonal": ("pass/seasonal_assets.png", "赛季任务", "Seasonal"),
+}
+
+
+def _scaled_pass_roi(roi_ref):
+    screenshot = getattr(auto, "screenshot", None)
+    size = getattr(screenshot, "size", None)
+    if not size:
+        return None
+    width, height = size
+    if width <= 0 or height <= 0:
+        return None
+    scale = height / 1440
+    roi = (
+        max(0, round(roi_ref[0] * scale)),
+        max(0, round(roi_ref[1] * scale)),
+        min(width, round(roi_ref[2] * scale)),
+        min(height, round(roi_ref[3] * scale)),
+    )
+    if roi[2] <= roi[0] or roi[3] <= roi[1]:
+        return None
+    return roi
+
+
+def _find_pass_tab(tab_name):
+    target, zh_text, en_text = _PASS_TABS[tab_name]
+    if pos := auto.find_element(target):
+        return tuple(pos)
+    roi = _scaled_pass_roi(_PASS_TABS_ROI_REF)
+    if roi is None:
+        return None
+    pos = auto.find_language_text(zh_text, en_text, my_crop=roi)
+    if pos:
+        return (pos[0] + roi[0], pos[1] + roi[1])
+    return None
+
+
+def _on_pass_missions_screen():
+    if auto.find_element(_PASS_TABS["Daily"][0]):
+        return True
+    roi = _scaled_pass_roi(_PASS_TABS_ROI_REF)
+    if roi is None:
+        return False
+    zh_tabs = [spec[1] for spec in _PASS_TABS.values()]
+    en_tabs = [spec[2] for spec in _PASS_TABS.values()]
+    return bool(auto.find_language_text(zh_tabs, en_tabs, my_crop=roi))
+
+
+def _click_pass_tab(tab_name):
+    pos = _find_pass_tab(tab_name)
+    if not pos:
+        return False
+    return auto.mouse_action_with_pos(pos)
+
+
 @begin_and_finish_time_log(task_name="收取任务及通行证奖励", calculate_time=False)
 def get_pass_prize(*, claim_missions=True, claim_rewards=True):
     if not (claim_missions or claim_rewards):
         return True
     auto.model = "clam"
     season_position = auto.get_template_position("home/season_assets.png", "center")
+    last_missions_click = 0.0
     start_time = time()
     while True:
         start_time = max(start_time, auto.get_restore_time() or start_time)
         if check_times(start_time):
             log.error("无法收取任务奖励：进入任务页面超时")
             return False
+        if retry() is False:
+            return False
         if auto.take_screenshot() is None:
             continue
-        if auto.find_element("pass/daily_assets.png"):
+        if _on_pass_missions_screen():
             break
-        if auto.click_element("pass/pass_missions_assets.png"):
+        if time() - last_missions_click >= 2.5 and auto.click_element("pass/pass_missions_assets.png"):
+            last_missions_click = time()
+            sleep(1.0)
+            continue
+        if auto.find_element("pass/pass_missions_assets.png"):
+            sleep(0.3)
             continue
         if auto.find_element("home/mail_assets.png", model="normal"):
             if season_position is None:
                 log.error("无法收取任务奖励：赛季入口模板没有有效坐标")
                 return False
             auto.mouse_click(*season_position)
+            sleep(0.8)
             continue
         auto.mouse_to_blank()
-    for name, target, tab_roi in (
+    for name, _target, tab_roi in (
         ("Daily", "pass/daily_assets.png", PASS_DAILY_DOT_ROI),
         ("Weekly", "pass/weekly_assets.png", PASS_WEEKLY_DOT_ROI),
         ("Seasonal", "pass/seasonal_assets.png", PASS_SEASONAL_DOT_ROI),
@@ -85,16 +153,20 @@ def get_pass_prize(*, claim_missions=True, claim_rewards=True):
             if check_times(start_time):
                 log.error(f"无法收取 {name} 任务奖励：领取超时")
                 return False
+            if retry() is False:
+                return False
             tab_dots = auto.find_regions_by_color(tab_roi, pass_red_dot_mask, min_area=PASS_DOT_MIN_AREA, min_dist=80)
             if tab_dots is None:
                 continue
             if not tab_dots:
                 break
             if name == "Seasonal":
-                if not auto.click_element("pass/weekly_assets.png"):
+                if not _click_pass_tab("Weekly"):
                     continue
-            if not auto.click_element(target):
+                sleep(0.4)
+            if not _click_pass_tab(name):
                 continue
+            sleep(0.4)
             if not _claim_pass_missions(start_time):
                 return False
             if name == "Seasonal":
@@ -111,6 +183,8 @@ def get_pass_prize(*, claim_missions=True, claim_rewards=True):
         start_time = max(start_time, auto.get_restore_time() or start_time)
         if check_times(start_time):
             log.error("无法收取通行证奖励：进入奖励页面超时")
+            return False
+        if retry() is False:
             return False
         if auto.take_screenshot() is None:
             continue

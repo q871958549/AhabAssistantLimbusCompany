@@ -12,7 +12,7 @@ from PySide6.QtCore import (
     QThread,
     QTimer,
 )
-from PySide6.QtGui import QAction, QCursor, QIcon
+from PySide6.QtGui import QAction, QCursor, QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QHBoxLayout,
@@ -46,6 +46,7 @@ from app.resource_sync_coordinator import ResourceSyncCoordinator
 from app.setting_interface import SettingInterface
 from app.team_setting_card import TeamSettingCard
 from app.tools_interface import ToolsInterface
+from app.widget.emergency_stop_bar import to_qt_key_sequence
 from module.after_completion_types import (
     LEGACY_AFTER_COMPLETION_TO_CONFIG,
     POWER_ACTION_NONE,
@@ -205,6 +206,7 @@ class MainWindow(FramelessWindow):
             self.dev_watermark.raise_()
 
         self.connect_mediator()
+        self._setup_stop_shortcut()
 
         self.show()
 
@@ -512,7 +514,8 @@ class MainWindow(FramelessWindow):
                 self.window(),
             )
             if message_box.exec():
-                self.farming_interface.interface_left.my_script.terminate()
+                self.farming_interface.interface_left.stop_script()
+                self.farming_interface.interface_left.hide_emergency_stop_overlay()
             else:
                 e.ignore()
                 return
@@ -532,6 +535,7 @@ class MainWindow(FramelessWindow):
             else:
                 e.ignore()
                 return
+        self.farming_interface.interface_left.hide_emergency_stop_overlay(close=True)
         return super().closeEvent(e)
 
     def changeEvent(self, event):
@@ -635,6 +639,21 @@ class MainWindow(FramelessWindow):
         # 由任务线程发起请求、由主窗口执行前台切换，避免执行层直接耦合 UI。
         mediator.request_focus.connect(self._force_foreground)
         mediator.script_finished.connect(self._schedule_next_queued_start)
+        mediator.hotkey_listener_start_signal.connect(self._refresh_stop_shortcut)
+
+    def _setup_stop_shortcut(self) -> None:
+        seq = to_qt_key_sequence(getattr(cfg, "shutdown_hotkey", "<ctrl>+q")) or "Ctrl+Q"
+        self._stop_shortcut = QShortcut(QKeySequence(seq), self)
+        self._stop_shortcut.setContext(Qt.ApplicationShortcut)
+        self._stop_shortcut.activated.connect(mediator.link_start.emit)
+
+    def _refresh_stop_shortcut(self) -> None:
+        shortcut = getattr(self, "_stop_shortcut", None)
+        if shortcut is None:
+            self._setup_stop_shortcut()
+            return
+        seq = to_qt_key_sequence(getattr(cfg, "shutdown_hotkey", "<ctrl>+q")) or "Ctrl+Q"
+        shortcut.setKey(QKeySequence(seq))
 
     def _force_foreground(self) -> None:
         """强制将 AALC 主窗口拉至前台，绕过 Windows 焦点保护。

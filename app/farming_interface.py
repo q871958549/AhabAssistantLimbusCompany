@@ -33,6 +33,7 @@ from app.page_card import (
     PageSetWindows,
 )
 from app.team_setting_card import TeamSettingCard
+from app.widget.emergency_stop_bar import EmergencyStopOverlay, to_qt_key_sequence
 from module.after_completion_types import (
     ACTION_EXIT_AALC,
     ACTION_EXIT_EMULATOR,
@@ -546,6 +547,7 @@ class FarmingInterfaceLeft(QWidget):
 
     def stop_AALC(self):
         log.debug("即将关闭AALC")
+        self.hide_emergency_stop_overlay(close=True)
         try:
             self.after_completion_selector._hide_editor()
         except Exception:
@@ -637,9 +639,15 @@ class FarmingInterfaceLeft(QWidget):
             self._disable_setting(self.parent())
             self.create_and_start_script()
         else:
-            if cfg.set_reduce_miscontact and cfg.simulator is False:
-                # 手动停止时仍需恢复游戏窗口，但这里不再要求抢前台。
-                screen.reset_win(activate=False)
+            self.hide_emergency_stop_overlay()
+            thread_was_running = self.my_script is not None and self.my_script.isRunning()
+            self.stop_script()
+            if thread_was_running:
+                auto.clear_img_cache()
+            if cfg.simulator is False:
+                if cfg.set_reduce_miscontact:
+                    # 手动停止时仍需恢复游戏窗口，但这里不再要求抢前台。
+                    screen.reset_win(activate=False)
             else:
                 if cfg.simulator_type == 0 and IS_WINDOWS:
                     from module.automation.input_handlers.simulator.mumu_control import (
@@ -667,11 +675,6 @@ class FarmingInterfaceLeft(QWidget):
             self._enable_setting(self.parent())
             self.reset_pause_resume_button()
             mediator.refresh_teams_order.emit()
-            # 检查线程是否仍在运行，如果仍在运行则执行清理，否则跳过（因为脚本已自行清理）
-            thread_was_running = self.my_script is not None and self.my_script.isRunning()
-            self.stop_script()
-            if thread_was_running:
-                auto.clear_img_cache()
             mediator.mirror_bar_kill_signal.emit()
 
     def start_tasks_from_command(self):
@@ -687,6 +690,7 @@ class FarmingInterfaceLeft(QWidget):
     def _on_script_finished(self):
         # 自然结束只做 UI 收尾；不要复用“手动停止”入口，否则会重复触发窗口清理。
         log.debug("脚本自然结束，执行 UI 收尾，不再重复重置游戏窗口")
+        self.hide_emergency_stop_overlay()
         self.link_start_button.set_text("Link Start!")
         self._enable_setting(self.parent())
         self.reset_pause_resume_button()
@@ -741,6 +745,39 @@ class FarmingInterfaceLeft(QWidget):
                 # 递归处理子部件的子部件（如布局中的嵌套控件）
                 self._enable_setting(child)
 
+    def _get_emergency_stop_overlay(self) -> EmergencyStopOverlay:
+        overlay = getattr(self, "_emergency_stop_overlay", None)
+        if overlay is None:
+            hint = to_qt_key_sequence(getattr(cfg, "shutdown_hotkey", "<ctrl>+q"))
+            overlay = EmergencyStopOverlay(shortcut_hint=hint)
+            overlay.stop_requested.connect(mediator.link_start.emit)
+            overlay.pause_toggled.connect(mediator.pause_resume.emit)
+            self._emergency_stop_overlay = overlay
+        return overlay
+
+    def show_emergency_stop_overlay(self) -> None:
+        overlay = self._get_emergency_stop_overlay()
+        hint = to_qt_key_sequence(getattr(cfg, "shutdown_hotkey", "<ctrl>+q"))
+        overlay.set_shortcut_hint(hint)
+        paused = False
+        try:
+            paused = auto.check_pause()
+        except Exception:
+            pass
+        overlay.show_overlay(paused=paused)
+
+    def hide_emergency_stop_overlay(self, close: bool = False) -> None:
+        overlay = getattr(self, "_emergency_stop_overlay", None)
+        if overlay is not None:
+            overlay.hide_overlay(close=close)
+            if close:
+                self._emergency_stop_overlay = None
+
+    def _sync_emergency_stop_overlay(self, paused: bool) -> None:
+        overlay = getattr(self, "_emergency_stop_overlay", None)
+        if overlay is not None:
+            overlay.sync_state(paused=paused)
+
     def create_and_start_script(self):
         try:
             msg = "开始进行所有任务"
@@ -752,8 +789,10 @@ class FarmingInterfaceLeft(QWidget):
             self.my_script.daemon = True
             self.my_script.finished.connect(mediator.script_finished.emit)
             self.my_script.start()
+            self.show_emergency_stop_overlay()
         except Exception as e:
             log.error(f"启动脚本失败: {e}")
+            self.hide_emergency_stop_overlay()
             self.link_start_button.set_text("Link Start!")
             self._enable_setting(self.parent())
             self.reset_pause_resume_button()
@@ -762,6 +801,8 @@ class FarmingInterfaceLeft(QWidget):
         if self.my_script and self.my_script.isRunning():
             log.debug("正在终止脚本线程...")
             self.my_script.terminate()  # 终止线程
+            self.my_script.wait(1500)
+        auto.reset_safety_locks()
 
     def my_stop_shortcut(self):
         current_text = self.link_start_button.get_text()
@@ -786,6 +827,7 @@ class FarmingInterfaceLeft(QWidget):
             log.debug(f"同步暂停状态失败: {e}")
         self.pause_resume_button.set_text(self.tr("继续" if paused else "暂停"))
         self.pause_resume_button.setVisible(True)
+        self._sync_emergency_stop_overlay(paused)
 
     def reset_pause_resume_button(self):
         try:
@@ -794,6 +836,7 @@ class FarmingInterfaceLeft(QWidget):
         except Exception as e:
             log.debug(f"重置暂停状态失败: {e}")
         self.pause_resume_button.setVisible(False)
+        self._sync_emergency_stop_overlay(False)
 
     def connect_mediator(self):
         # 连接所有可能信号
@@ -817,6 +860,9 @@ class FarmingInterfaceLeft(QWidget):
         self.select_all.retranslateUi()
         self.clear_all.retranslateUi()
         self.sync_pause_resume_button()
+        overlay = getattr(self, "_emergency_stop_overlay", None)
+        if overlay is not None:
+            overlay.retranslateUi()
 
 
 class FarmingInterfaceCenter(QWidget):
