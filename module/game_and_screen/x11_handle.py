@@ -5,6 +5,8 @@
 """
 
 import functools
+import re
+import subprocess
 import threading
 import time
 
@@ -449,21 +451,81 @@ class X11Handle(Handle):
             "Device": f"Monitor {monitors.index(target) + 1}" if target in monitors else "Unknown",
         }
 
-    def _enumerate_monitors(self) -> list[tuple[int, int, int, int]]:
-        monitors: list[tuple[int, int, int, int]] = []
+    _XRANDR_MONITOR_RE = re.compile(
+        r"^\s*\d+:\s+\S+\s+(\d+)/\d+x(\d+)/\d+([+-]{1,2}\d+)([+-]{1,2}\d+)\s+(\S+)\s*$"
+    )
+
+    @classmethod
+    def _parse_xrandr_monitors(cls, output: str) -> list[dict]:
+        """解析 `xrandr --listmonitors` 输出，规避 python-xlib 0.33 对 GetCrtcInfo 缺少 x/y 的协议解析缺陷。"""
+        monitors: list[dict] = []
+        for line in output.splitlines():
+            match = cls._XRANDR_MONITOR_RE.match(line)
+            if not match:
+                continue
+            width, height = int(match.group(1)), int(match.group(2))
+            x, y = int(match.group(3).lstrip("+")), int(match.group(4).lstrip("+"))
+            if width <= 0 or height <= 0:
+                continue
+            monitors.append({"name": match.group(5), "rect": (x, y, x + width, y + height)})
+        return monitors
+
+    def _query_monitors(self) -> list[dict]:
+        """查询 X11/XWayland 显示器名称与坐标矩形，优先使用 xrandr CLI，必要时回退到 Xlib/Qt。"""
+        try:
+            res = subprocess.run(
+                ["xrandr", "--listmonitors"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            if res.returncode == 0:
+                monitors = self._parse_xrandr_monitors(res.stdout)
+                if monitors:
+                    return monitors
+        except Exception as e:
+            log.debug(f"xrandr --listmonitors 查询失败，尝试回退方式: {e}")
+
+        monitors: list[dict] = []
         try:
             res = randr.get_screen_resources(self._root)
-            for crtc in res.crtcs:
-                try:
-                    info = randr.get_crtc_info(self._root, crtc, res.config_timestamp)
-                except XError:
+            for output in res.outputs:
+                info = randr.get_output_info(self._root, output, res.config_timestamp)
+                if not info.crtc:
                     continue
-                if info.width > 0 and info.height > 0:
-                    mon = (info.x, info.y, info.x + info.width, info.y + info.height)
-                    if mon not in monitors:
-                        monitors.append(mon)
+                crtc = randr.get_crtc_info(self._root, info.crtc, res.config_timestamp)
+                if not (hasattr(crtc, "x") and hasattr(crtc, "y")) or crtc.width <= 0 or crtc.height <= 0:
+                    continue
+                raw_name = info.name
+                name = raw_name.decode("utf-8") if isinstance(raw_name, bytes) else str(raw_name)
+                monitors.append({"name": name, "rect": (crtc.x, crtc.y, crtc.x + crtc.width, crtc.y + crtc.height)})
         except Exception as e:
-            log.debug(f"RandR 枚举显示器失败，退回根窗口尺寸: {e}")
+            log.debug(f"RandR 枚举显示器失败: {e}")
+        if monitors:
+            return monitors
+
+        try:
+            from PySide6.QtGui import QGuiApplication
+
+            app = QGuiApplication.instance()
+            if app is not None:
+                for scr in app.screens():
+                    geo = scr.geometry()
+                    if geo.width() > 0 and geo.height() > 0:
+                        monitors.append(
+                            {"name": scr.name(), "rect": (geo.x(), geo.y(), geo.x() + geo.width(), geo.y() + geo.height())}
+                        )
+        except Exception as e:
+            log.debug(f"Qt 屏幕枚举回退失败: {e}")
+        return monitors
+
+    def _enumerate_monitors(self) -> list[tuple[int, int, int, int]]:
+        monitors: list[tuple[int, int, int, int]] = []
+        for mon in self._query_monitors():
+            rect = mon["rect"]
+            if rect not in monitors:
+                monitors.append(rect)
         if not monitors:
             geo = self._root.get_geometry()
             monitors = [(0, 0, geo.width, geo.height)]
@@ -472,17 +534,7 @@ class X11Handle(Handle):
     @_serialized
     def input_monitors(self) -> list[dict]:
         """保留 XRandR 输出名称，供 Wayland portal 按显示器换算坐标。"""
-        res = randr.get_screen_resources(self._root)
-        monitors = []
-        for output in res.outputs:
-            info = randr.get_output_info(self._root, output, res.config_timestamp)
-            if not info.crtc:
-                continue
-            crtc = randr.get_crtc_info(self._root, info.crtc, res.config_timestamp)
-            if crtc.width <= 0 or crtc.height <= 0:
-                continue
-            name = info.name.decode("utf-8") if isinstance(info.name, bytes) else str(info.name)
-            monitors.append({"name": name, "rect": (crtc.x, crtc.y, crtc.x + crtc.width, crtc.y + crtc.height)})
+        monitors = self._query_monitors()
         if not monitors:
             raise RuntimeError("XWayland 未返回有效的显示器信息，无法准确定位输入")
         return monitors

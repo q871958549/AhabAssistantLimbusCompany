@@ -341,3 +341,17 @@ def test_wayland_screenshot_failure_does_not_capture_xwayland_root(monkeypatch):
 @pytest.mark.parametrize("key", ["esc", "enter", "ctrl", "f1", "f12", "a", "中"])
 def test_supported_keyboard_symbols(key):
     assert key_to_keysym(key) > 0
+
+
+def test_x11_parse_xrandr_monitors_supports_primary_and_negative_offsets():
+    from module.game_and_screen.x11_handle import X11Handle
+
+    sample = (
+        "Monitors: 2\n"
+        " 0: +*DP-6 2560/597x1440/336+0+0  DP-6\n"
+        " 1: +HDMI-A-1 1920/527x1080/296+-1920+120  HDMI-A-1\n"
+    )
+    assert X11Handle._parse_xrandr_monitors(sample) == [
+        {"name": "DP-6", "rect": (0, 0, 2560, 1440)},
+        {"name": "HDMI-A-1", "rect": (-1920, 120, 0, 1200)},
+    ]
