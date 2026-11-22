@@ -69,6 +69,23 @@ class LinuxInput(AbstractInput, metaclass=SingletonMeta):
         real_x, real_y, _, _ = screen.handle.rect(True)
         return x + real_x, y + real_y
 
+    @staticmethod
+    def _clamp_to_active_monitor(x, y) -> tuple[int, int]:
+        """将绝对坐标限制在游戏所在显示器范围内，防止边缘拖拽越界触发 Wayland portal 报错。"""
+        ix, iy = int(x), int(y)
+        if getattr(screen.handle, "_hwnd", 0) == 0:
+            return ix, iy
+        try:
+            mon_left, mon_top, mon_right, mon_bottom = screen.handle.monitor_info["Monitor"]
+        except Exception:
+            return ix, iy
+        if mon_right <= mon_left or mon_bottom <= mon_top:
+            return ix, iy
+        return (
+            max(mon_left, min(ix, mon_right - 1)),
+            max(mon_top, min(iy, mon_bottom - 1)),
+        )
+
     def get_mouse_position(self) -> tuple[int, int]:
         try:
             x, y = self.backend.position()
@@ -82,7 +99,7 @@ class LinuxInput(AbstractInput, metaclass=SingletonMeta):
             return False
         previous = self.get_mouse_position() if move_back else None
         log.debug(f"点击位置:({x},{y})", stacklevel=2)
-        x, y = self.pos_offset(x, y)
+        x, y = self._clamp_to_active_monitor(*self.pos_offset(x, y))
         for _ in range(times):
             self.backend.click(x, y)
         if previous is not None:
@@ -95,11 +112,12 @@ class LinuxInput(AbstractInput, metaclass=SingletonMeta):
         if not self._window_is_ready() or not plan:
             return
         previous = self.get_mouse_position() if move_back else None
+        clamped_plan = [(self._clamp_to_active_monitor(*point), duration) for point, duration in plan]
         backend = self.backend
-        backend.moveTo(*plan[0][0])
+        backend.moveTo(*clamped_plan[0][0])
         try:
             backend.mouseDown()
-            for point, duration in plan[1:]:
+            for point, duration in clamped_plan[1:]:
                 backend.moveTo(*point, duration=duration)
             if settle_duration:
                 time.sleep(settle_duration)
@@ -148,7 +166,8 @@ class LinuxInput(AbstractInput, metaclass=SingletonMeta):
 
     def mouse_move(self, coordinate=(1, 1)) -> None:
         """移动到屏幕绝对坐标。"""
-        self.backend.moveTo(int(coordinate[0]), int(coordinate[1]))
+        x, y = self._clamp_to_active_monitor(coordinate[0], coordinate[1])
+        self.backend.moveTo(x, y)
         self.wait_pause()
 
     def mouse_drag_link(self, position: list, drag_time=0.1, move_back=False) -> None:

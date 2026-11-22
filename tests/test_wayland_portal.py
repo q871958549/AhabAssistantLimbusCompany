@@ -355,3 +355,19 @@ def test_x11_parse_xrandr_monitors_supports_primary_and_negative_offsets():
         {"name": "DP-6", "rect": (0, 0, 2560, 1440)},
         {"name": "HDMI-A-1", "rect": (-1920, 120, 0, 1200)},
     ]
+
+
+def test_linux_input_clamps_drag_endpoints_to_active_monitor(monkeypatch):
+    portal = _use_wayland_backend(monkeypatch)
+    handle = SimpleNamespace(
+        _hwnd=12345,
+        rect=lambda _client=False: (0, 0, 2560, 1440),
+        monitor_info={"Monitor": (0, 0, 2560, 1440)},
+    )
+    monkeypatch.setattr(linux_input.screen, "handle", handle)
+    monkeypatch.setattr(linux_input.cfg, "set_win_size", 1440)
+    handler = object.__new__(linux_input.LinuxInput)
+    handler.mouse_drag_down(1789, 841, reverse=2, move_back=False)
+    moved_points = [call.args for call in portal.move.call_args_list]
+    assert moved_points[0] == (1789, 841)
+    assert moved_points[-1] == (1789, 1439)

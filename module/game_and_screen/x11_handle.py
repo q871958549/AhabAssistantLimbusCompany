@@ -4,6 +4,8 @@
 不支持的能力（如 Win32 分层窗口的透明/鼠标穿透）以 no-op 方式降级。
 """
 
+import atexit
+import ctypes
 import functools
 import re
 import subprocess
@@ -57,6 +59,113 @@ def reset_serialization_lock() -> None:
     """
     global _XLIB_LOCK
     _XLIB_LOCK = threading.RLock()
+
+
+class _XImage(ctypes.Structure):
+    _fields_ = [
+        ("width", ctypes.c_int),
+        ("height", ctypes.c_int),
+        ("xoffset", ctypes.c_int),
+        ("format", ctypes.c_int),
+        ("data", ctypes.POINTER(ctypes.c_char)),
+        ("byte_order", ctypes.c_int),
+        ("bitmap_unit", ctypes.c_int),
+        ("bitmap_bit_order", ctypes.c_int),
+        ("bitmap_pad", ctypes.c_int),
+        ("depth", ctypes.c_int),
+        ("bytes_per_line", ctypes.c_int),
+        ("bits_per_pixel", ctypes.c_int),
+        ("red_mask", ctypes.c_ulong),
+        ("green_mask", ctypes.c_ulong),
+        ("blue_mask", ctypes.c_ulong),
+        ("obdata", ctypes.c_void_p),
+    ]
+
+
+_XErrorHandlerFunc = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+
+
+def _ignore_x_error(_dpy, _err) -> int:
+    return 0
+
+
+class _CX11Capture:
+    """使用 libX11 C 接口执行 XGetImage，避免 python-xlib 纯 Python 逐字节解包导致的数秒级延迟。"""
+
+    def __init__(self) -> None:
+        self._lib = None
+        self._dpy = None
+        self._init_failed = False
+        self._err_cb = _XErrorHandlerFunc(_ignore_x_error)
+        self._lock = threading.Lock()
+
+    def _ensure_ready(self) -> bool:
+        if self._init_failed:
+            return False
+        if self._lib is None:
+            try:
+                lib = ctypes.CDLL("libX11.so.6")
+                lib.XOpenDisplay.restype = ctypes.c_void_p
+                lib.XOpenDisplay.argtypes = [ctypes.c_char_p]
+                lib.XCloseDisplay.argtypes = [ctypes.c_void_p]
+                lib.XSetErrorHandler.restype = ctypes.c_void_p
+                lib.XSetErrorHandler.argtypes = [_XErrorHandlerFunc]
+                lib.XGetImage.restype = ctypes.POINTER(_XImage)
+                lib.XGetImage.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_ulong,
+                    ctypes.c_int,
+                    ctypes.c_int,
+                    ctypes.c_uint,
+                    ctypes.c_uint,
+                    ctypes.c_ulong,
+                    ctypes.c_int,
+                ]
+                lib.XDestroyImage.argtypes = [ctypes.POINTER(_XImage)]
+                lib.XSetErrorHandler(self._err_cb)
+                self._lib = lib
+            except OSError:
+                self._init_failed = True
+                return False
+        if not self._dpy:
+            self._dpy = self._lib.XOpenDisplay(None)
+            if not self._dpy:
+                return False
+        return True
+
+    def capture(self, wid: int, width: int, height: int, mode: str):
+        if width <= 0 or height <= 0:
+            return None
+        from PIL import Image
+
+        with self._lock:
+            if not self._ensure_ready():
+                return None
+            ximg = self._lib.XGetImage(self._dpy, wid, 0, 0, width, height, 0xFFFFFFFF, 2)  # ZPixmap = 2
+            if not ximg:
+                return None
+            try:
+                contents = ximg.contents
+                buf_size = contents.bytes_per_line * height
+                if buf_size <= 0 or not contents.data:
+                    return None
+                raw = ctypes.string_at(contents.data, buf_size)
+                return Image.frombytes("RGB", (width, height), raw, "raw", mode, contents.bytes_per_line, 1)
+            finally:
+                self._lib.XDestroyImage(ximg)
+
+    def close(self) -> None:
+        with self._lock:
+            if self._lib is not None and self._dpy:
+                try:
+                    self._lib.XCloseDisplay(self._dpy)
+                except Exception:
+                    pass
+                self._dpy = None
+
+
+_cx11_capture = _CX11Capture()
+atexit.register(_cx11_capture.close)
 
 
 def _net_wm_state_atoms(disp):
@@ -161,6 +270,9 @@ class X11Handle(Handle):
             return self._heuristic_offset(geo_height)
 
         candidates = sorted({0, self._heuristic_offset(geo_height)})
+        if len(candidates) == 1:
+            self._content_offset_cache[key] = candidates[0]
+            return candidates[0]
         scored = []
         for off in candidates:
             if off >= geo_height:
@@ -721,15 +833,17 @@ class X11Handle(Handle):
 
             win = self._window_obj()
             geo = win.get_geometry()
-            img = win.get_image(0, 0, geo.width, geo.height, X.ZPixmap, 0xFFFFFFFF)
             if geo.depth not in (24, 32, 16):
                 log.debug(f"不支持的窗口颜色深度: {geo.depth}")
                 return None
             mode = "BGRX" if geo.depth in (24, 32) else "BGR;16"
-            full = Image.frombytes("RGB", (geo.width, geo.height), img.data, "raw", mode)
+            full = _cx11_capture.capture(self._hwnd, geo.width, geo.height, mode)
+            if full is None:
+                img = win.get_image(0, 0, geo.width, geo.height, X.ZPixmap, 0xFFFFFFFF)
+                full = Image.frombytes("RGB", (geo.width, geo.height), img.data, "raw", mode)
             # 跳过 Wine 自绘标题栏，保证截图与 1080p 模板对齐
             offset = self._resolve_content_offset(geo.width, geo.height, full)
-            return full.crop((0, offset, geo.width, geo.height))
+            return full if offset == 0 else full.crop((0, offset, geo.width, geo.height))
         except Exception as e:
             log.debug(f"读取窗口图像失败: {e}")
             return None
