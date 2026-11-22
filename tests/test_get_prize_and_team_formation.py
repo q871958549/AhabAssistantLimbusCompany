@@ -1,6 +1,7 @@
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import pytest
 from PIL import Image, ImageDraw
 from PySide6.QtWidgets import QApplication
 
@@ -9,6 +10,13 @@ from app.widget.emergency_stop_bar import EmergencyStopOverlay, to_qt_key_sequen
 from tasks.base import retry as retry_module
 from tasks.daily import get_prize
 from tasks.teams import team_formation
+
+
+@pytest.fixture(autouse=True)
+def _reset_team_anchor():
+    team_formation.clear_team_list_anchor()
+    yield
+    team_formation.clear_team_list_anchor()
 
 
 def test_retry_uses_season_connecting_threshold(monkeypatch):
@@ -168,7 +176,7 @@ def test_select_battle_team_reset_stops_early_when_frames_unchanged(monkeypatch)
     monkeypatch.setattr(
         team_formation.auto,
         "find_text_element",
-        lambda _t, my_crop=None, only_text=False: ["自定义队伍"] if only_text else None,
+        lambda _t, my_crop=None, only_text=False: ["蜘蛛巢", "烧伤队", "破裂队"] if only_text else None,
     )
     monkeypatch.setattr(
         team_formation.auto,
@@ -179,7 +187,104 @@ def test_select_battle_team_reset_stops_early_when_frames_unchanged(monkeypatch)
 
     assert team_formation.select_battle_team(1) is True
     assert len(swipes) == 1
-    assert swipes[0][2] > 0
+    assert 0 < swipes[0][2] <= team_formation._RESET_PROBE_MAX_DISTANCE
+
+    # 第 2 次进入时已命中顶部锚点，即使全部队伍都已改名也不再拖拽。
+    assert team_formation.select_battle_team(1) is True
+    assert len(swipes) == 1
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        ["蜘蛛巢", "编队 #2", "编队 #3"],
+        ["蜘蛛巢", "编队 #3", "编队 #4", "编队 #5"],
+    ],
+)
+def test_select_battle_team_ordered_skips_reset_when_renamed_top_proven_by_following_slots(
+    monkeypatch, rows
+):
+    shot = _make_dropdown_shot(color=45)
+    swipes = []
+
+    monkeypatch.setattr(team_formation, "sleep", lambda _s: None)
+    monkeypatch.setattr(team_formation.cfg, "set_win_size", 1440)
+    monkeypatch.setattr(team_formation.cfg, "select_team_by_order", True)
+    monkeypatch.setattr(team_formation.auto, "screenshot", shot, raising=False)
+    monkeypatch.setattr(team_formation.auto, "take_screenshot", lambda: shot)
+    monkeypatch.setattr(
+        team_formation.auto,
+        "find_element",
+        lambda target, **_kw: (2400, 100) if target == "teams/identify_assets.png" else None,
+    )
+    monkeypatch.setattr(
+        team_formation.auto,
+        "find_text_element",
+        lambda _t, my_crop=None, only_text=False: rows if only_text else None,
+    )
+    monkeypatch.setattr(
+        team_formation.auto,
+        "mouse_swipe_for_team_scroll",
+        lambda x, y, dy=0, duration=0.3: swipes.append((x, y, dy, duration)),
+    )
+    monkeypatch.setattr(team_formation.auto, "mouse_click", lambda *_args: None)
+
+    assert team_formation.select_battle_team(1) is True
+    assert swipes == []
+
+
+def test_select_battle_team_scrolled_down_runs_reset_until_top_detected(monkeypatch):
+    frames = [
+        _make_dropdown_shot(color=30, stripe=False),
+        _make_dropdown_shot(color=70, stripe=True),
+        _make_dropdown_shot(color=110, stripe=False),
+    ]
+    ocr_pages = [
+        ["编队 #10", "编队 #11", "编队 #12"],
+        ["编队 #5", "编队 #6", "编队 #7"],
+        ["蜘蛛巢", "编队 #3", "编队 #4"],
+    ]
+    idx = [0]
+    swipes = []
+
+    def current_shot():
+        return frames[min(idx[0], len(frames) - 1)]
+
+    def fake_swipe(x, y, dy=0, duration=0.3):
+        swipes.append((x, y, dy, duration))
+        idx[0] += 1
+
+    monkeypatch.setattr(team_formation, "sleep", lambda _s: None)
+    monkeypatch.setattr(team_formation.cfg, "set_win_size", 1440)
+    monkeypatch.setattr(team_formation.cfg, "select_team_by_order", True)
+    monkeypatch.setattr(team_formation.auto, "screenshot", frames[0], raising=False)
+
+    def fake_take():
+        shot = current_shot()
+        team_formation.auto.screenshot = shot
+        return shot
+
+    monkeypatch.setattr(team_formation.auto, "take_screenshot", fake_take)
+    monkeypatch.setattr(
+        team_formation.auto,
+        "find_element",
+        lambda target, **_kw: (2400, 100) if target == "teams/identify_assets.png" else None,
+    )
+    monkeypatch.setattr(
+        team_formation.auto,
+        "find_text_element",
+        lambda _t, my_crop=None, only_text=False: ocr_pages[min(idx[0], len(ocr_pages) - 1)]
+        if only_text
+        else None,
+    )
+    monkeypatch.setattr(team_formation.auto, "mouse_swipe_for_team_scroll", fake_swipe)
+    monkeypatch.setattr(team_formation.auto, "mouse_click", lambda *_args: None)
+
+    assert team_formation.select_battle_team(1) is True
+    # 第 1 下为温和试探，发现列表确实滚动后第 2 下用完整复位距离，到位即停。
+    assert len(swipes) == 2
+    assert swipes[0][2] == team_formation._RESET_PROBE_MAX_DISTANCE
+    assert swipes[1][2] > team_formation._RESET_PROBE_MAX_DISTANCE
 
 
 def test_select_battle_team_named_clicks_visible_team_without_reset(monkeypatch):
@@ -221,8 +326,60 @@ def test_select_battle_team_named_clicks_visible_team_without_reset(monkeypatch)
 
     assert team_formation.select_battle_team(1) is True
     assert swipes == []
-    # position=(250, 315) -> list_bbox[0]=30, list_bbox[1]=325 -> (80.0, 345.0)
-    assert actions == [((80.0, 345.0), False)]
+    # position=(250, 315) -> list_bbox[0]=30, list_bbox[1]=345 -> (80.0, 365.0)
+    assert actions == [((80.0, 365.0), False)]
+
+
+def test_select_battle_team_named_matches_remark_name_and_closes_when_missing(monkeypatch):
+    shot = _make_dropdown_shot()
+    swipes = []
+    actions = []
+    clicks = []
+
+    monkeypatch.setattr(team_formation, "sleep", lambda _s: None)
+    monkeypatch.setattr(team_formation.cfg, "set_win_size", 1440)
+    monkeypatch.setattr(team_formation.cfg, "select_team_by_order", False)
+    monkeypatch.setattr(
+        team_formation.cfg,
+        "config",
+        SimpleNamespace(teams={"1": SimpleNamespace(team_number=1, remark_name="蜘蛛巢")}),
+    )
+    monkeypatch.setattr(team_formation.auto, "screenshot", shot, raising=False)
+    monkeypatch.setattr(team_formation.auto, "take_screenshot", lambda: shot)
+    monkeypatch.setattr(
+        team_formation.auto,
+        "find_element",
+        lambda target, **_kw: (2400, 100) if target == "teams/identify_assets.png" else None,
+    )
+    monkeypatch.setattr(
+        team_formation.auto,
+        "find_text_element",
+        lambda _t, my_crop=None, only_text=False: ["蜘蛛巢", "编队 #3"] if only_text else None,
+    )
+    monkeypatch.setattr(
+        team_formation.auto,
+        "find_language_text",
+        lambda zh, *_args, **_kw: [40.0, 25.0] if zh == "蜘蛛巢" else False,
+    )
+    monkeypatch.setattr(
+        team_formation.auto,
+        "mouse_swipe_for_team_scroll",
+        lambda *args, **kwargs: swipes.append((args, kwargs)),
+    )
+    monkeypatch.setattr(team_formation.auto, "mouse_click", lambda x, y: clicks.append((x, y)))
+    monkeypatch.setattr(
+        team_formation.auto,
+        "mouse_action_with_pos",
+        lambda pos, offset=True: actions.append((pos, offset)) or True,
+    )
+
+    assert team_formation.select_battle_team(1) is True
+    assert swipes == []
+    assert actions == [((70.0, 370.0), False)]
+
+    # 未找到目标编队时到达底部即早停并关闭下拉框。
+    assert team_formation.select_battle_team(9) is False
+    assert clicks[-1] == (1, 1)
 
 
 def test_emergency_stop_overlay_and_hotkey_translation():

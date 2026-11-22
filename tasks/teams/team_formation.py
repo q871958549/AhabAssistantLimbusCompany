@@ -119,14 +119,72 @@ def _ordered_team_click_offset(page_count, team_order):
 
 
 _TEAM_LABEL_PATTERN_TMPL = r"(?:编队|TEAMS|TFAMS)\s*#\s*{num}(?!\d)"
+_SLOT_NUMBER_RE = re.compile(r"(?:编队|TEAMS|TFAMS)\s*#\s*(\d+)\b", re.IGNORECASE)
+_RESET_PROBE_MAX_DISTANCE = 200
+
+
+class _TopListAnchor:
+    """会话内缓存已确认的编队列表顶部特征，避免改名编队每场重复复位拖拽。"""
+
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self.scale: float | None = None
+        self.top_texts: list[str] = []
+        self.top_strip: np.ndarray | None = None
+
+    def record(self, texts, top_strip, scale: float) -> None:
+        normalized = [str(t).strip() for t in (texts or []) if str(t).strip()][:3]
+        has_rich_pixels = top_strip is not None and float(np.std(top_strip)) > 5.0
+        if not normalized and not has_rich_pixels:
+            return
+        self.scale = scale
+        self.top_texts = normalized
+        self.top_strip = top_strip if has_rich_pixels else None
+
+    def matches(self, texts, top_strip, scale: float) -> bool:
+        if self.scale != scale:
+            return False
+        if isinstance(texts, list):
+            normalized = [str(t).strip() for t in texts if str(t).strip()]
+            if normalized and self.top_texts:
+                check_n = min(len(normalized), len(self.top_texts), 2)
+                return normalized[:check_n] == self.top_texts[:check_n]
+            if normalized:
+                return False
+        return _frames_similar(self.top_strip, top_strip, threshold=4.0)
+
+
+_TOP_LIST_ANCHOR = _TopListAnchor()
+
+
+def clear_team_list_anchor() -> None:
+    """清空编队顶部位置缓存（供测试或列表变更重置使用）。"""
+    _TOP_LIST_ANCHOR.reset()
 
 
 def _team_dropdown_crop(position, scale, screenshot=None):
     shot = screenshot if screenshot is not None else getattr(auto, "screenshot", None)
     x1 = max(0, int(round(position[0] - 220 * scale)))
-    y1 = max(0, int(round(position[1] + 10 * scale)))
+    y1 = max(0, int(round(position[1] + 30 * scale)))
     x2 = int(round(position[0] + 180 * scale))
-    y2 = int(round(position[1] + 560 * scale))
+    y2 = int(round(position[1] + 475 * scale))
+    size = getattr(shot, "size", None)
+    if size:
+        x2 = min(size[0], x2)
+        y2 = min(size[1], y2)
+    if x2 <= x1 or y2 <= y1:
+        return None
+    return (x1, y1, x2, y2)
+
+
+def _top_rows_inner_crop(first_position, scale, screenshot=None):
+    shot = screenshot if screenshot is not None else getattr(auto, "screenshot", None)
+    x1 = max(0, int(round(first_position[0] - 110 * scale)))
+    y1 = max(0, int(round(first_position[1] - 18 * scale)))
+    x2 = int(round(first_position[0] + 110 * scale))
+    y2 = int(round(first_position[1] + (ORDERED_TEAM_ROW_HEIGHT + 18) * scale))
     size = getattr(shot, "size", None)
     if size:
         x2 = min(size[0], x2)
@@ -145,20 +203,89 @@ def _crop_gray_array(screenshot, crop_box):
     return np.asarray(cropped, dtype=np.int16)
 
 
+def _top_rows_inner_array(first_position, scale, screenshot=None):
+    shot = screenshot if screenshot is not None else getattr(auto, "screenshot", None)
+    return _crop_gray_array(shot, _top_rows_inner_crop(first_position, scale, shot))
+
+
 def _frames_similar(prev_arr, curr_arr, threshold=2.5) -> bool:
     if prev_arr is None or curr_arr is None or prev_arr.shape != curr_arr.shape:
         return False
     return float(np.mean(np.abs(prev_arr - curr_arr))) < threshold
 
 
-def _find_team_label_pos(num, list_bbox):
+def _ocr_dropdown_texts(list_bbox):
     if list_bbox is None:
         return None
-    texts = auto.find_text_element("", my_crop=list_bbox, only_text=True)
+    result = auto.find_text_element("", my_crop=list_bbox, only_text=True)
+    return result if isinstance(result, list) else None
+
+
+def _extract_slot_number(text: str) -> int | None:
+    match = _SLOT_NUMBER_RE.search(str(text))
+    return int(match.group(1)) if match else None
+
+
+def _texts_prove_top_page(texts) -> bool:
+    """判断可见列表行是否可确认已位于顶部（兼容首位队伍改名或跳过序号）。"""
+    if not isinstance(texts, list):
+        return False
+    rows = [str(t).strip() for t in texts if str(t).strip()]
+    if not rows:
+        return False
+    slots = [_extract_slot_number(row) for row in rows]
+    if slots[0] == 1:
+        return True
+    if slots[0] is not None and slots[0] >= 2:
+        return False
+    if len(slots) >= 2:
+        if slots[1] == 2:
+            return True
+        if slots[1] == 3 and (len(slots) < 3 or slots[2] in (None, 4)):
+            return True
+    return False
+
+
+def _configured_team_remarks(num: int) -> list[str]:
+    config_obj = getattr(cfg, "config", None)
+    teams = getattr(config_obj, "teams", None)
+    if not isinstance(teams, dict):
+        return []
+    remarks: list[str] = []
+    for team_setting in teams.values():
+        if getattr(team_setting, "team_number", None) != num:
+            continue
+        remark = getattr(team_setting, "remark_name", None)
+        if isinstance(remark, str) and remark.strip() and remark.strip() not in remarks:
+            remarks.append(remark.strip())
+    return remarks
+
+
+def _find_team_label_pos(num, list_bbox, texts=None):
+    if list_bbox is None:
+        return None
+    if texts is None:
+        texts = _ocr_dropdown_texts(list_bbox)
+    remarks = _configured_team_remarks(num)
+    pattern = re.compile(_TEAM_LABEL_PATTERN_TMPL.format(num=num), re.IGNORECASE)
+
+    matched_remark = None
+    matched_default = False
     if isinstance(texts, list):
-        pattern = re.compile(_TEAM_LABEL_PATTERN_TMPL.format(num=num), re.IGNORECASE)
-        if not any(pattern.search(str(t)) for t in texts):
+        stripped_rows = [str(t).strip() for t in texts if str(t).strip()]
+        for remark in remarks:
+            if any(row.lower() == remark.lower() for row in stripped_rows):
+                matched_remark = remark
+                break
+        matched_default = any(pattern.search(row) for row in stripped_rows)
+        if not matched_remark and not matched_default:
             return None
+
+    if matched_remark:
+        pos = auto.find_language_text(matched_remark, matched_remark, my_crop=list_bbox)
+        if pos:
+            return (pos[0] + list_bbox[0], pos[1] + list_bbox[1])
+
     pos = auto.find_language_text(
         f"编队#{num}",
         [f"TEAMS #{num}", f"TEAMS#{num}", f"TFAMS #{num}", f"TFAMS#{num}"],
@@ -169,20 +296,50 @@ def _find_team_label_pos(num, list_bbox):
     return None
 
 
-def _is_team_row_visible(num, list_bbox) -> bool:
-    if list_bbox is None:
-        return False
-    texts = auto.find_text_element("", my_crop=list_bbox, only_text=True)
-    if isinstance(texts, list):
-        pattern = re.compile(_TEAM_LABEL_PATTERN_TMPL.format(num=num), re.IGNORECASE)
-        return any(pattern.search(str(t)) for t in texts)
-    return bool(
-        auto.find_language_text(
-            f"编队#{num}",
-            [f"TEAMS #{num}", f"TEAMS#{num}", f"TFAMS #{num}", f"TFAMS#{num}"],
-            my_crop=list_bbox,
+def _is_at_top_page(texts, first_position, scale, screenshot) -> bool:
+    top_strip = _top_rows_inner_array(first_position, scale, screenshot)
+    if _TOP_LIST_ANCHOR.matches(texts, top_strip, scale):
+        return True
+    if _texts_prove_top_page(texts):
+        _TOP_LIST_ANCHOR.record(texts, top_strip, scale)
+        return True
+    return False
+
+
+def _reset_list_to_top(my_position, first_position, list_bbox, scale) -> tuple[list[str] | None, bool]:
+    """未确认在顶部时先温和试探一次，仅当列表确实发生滚动时才继续大跨度复位。"""
+    reset_distance = _team_list_reset_swipe_distance(my_position[1], cfg.set_win_size, scale)
+    reset_swipe_count = _team_list_reset_swipe_count(reset_distance, scale)
+    probe_distance = min(reset_distance, round(_RESET_PROBE_MAX_DISTANCE * scale))
+    prev_crop = _crop_gray_array(auto.screenshot, list_bbox)
+    texts = None
+    moved = False
+
+    max_attempts = reset_swipe_count + (1 if probe_distance < reset_distance else 0)
+    for attempt in range(max_attempts):
+        swipe_dy = probe_distance if attempt == 0 else reset_distance
+        auto.mouse_swipe_for_team_scroll(
+            my_position[0], my_position[1], dy=swipe_dy, duration=0.18 if attempt == 0 else 0.22
         )
-    )
+        sleep(0.2)
+        while auto.take_screenshot() is None:
+            continue
+        texts = _ocr_dropdown_texts(list_bbox)
+        top_strip = _top_rows_inner_array(first_position, scale, auto.screenshot)
+        if _TOP_LIST_ANCHOR.matches(texts, top_strip, scale) or _texts_prove_top_page(texts):
+            _TOP_LIST_ANCHOR.record(texts, top_strip, scale)
+            moved = True
+            break
+        curr_crop = _crop_gray_array(auto.screenshot, list_bbox)
+        if _frames_similar(prev_crop, curr_crop):
+            _TOP_LIST_ANCHOR.record(texts, top_strip, scale)
+            break
+        moved = True
+        prev_crop = curr_crop
+
+    if moved:
+        sleep(0.2)
+    return texts, moved
 
 
 @begin_and_finish_time_log(task_name="寻找队伍")
@@ -209,35 +366,17 @@ def select_battle_team(num):
             continue
         first_position = [position[0], position[1] + 70 * scale]
         list_bbox = _team_dropdown_crop(position, scale, auto.screenshot)
+        texts = _ocr_dropdown_texts(list_bbox)
 
         if not cfg.select_team_by_order:
-            if team_pos := _find_team_label_pos(num, list_bbox):
+            if team_pos := _find_team_label_pos(num, list_bbox, texts=texts):
                 auto.mouse_action_with_pos(team_pos, offset=False)
                 log.info(f"成功找到队伍 # {num}")
                 sleep(0.5)
                 return True
 
-        already_at_top = bool(cfg.select_team_by_order and _is_team_row_visible(1, list_bbox))
-        if not already_at_top:
-            reset_distance = _team_list_reset_swipe_distance(
-                my_position[1], cfg.set_win_size, scale
-            )
-            reset_swipe_count = _team_list_reset_swipe_count(reset_distance, scale)
-            prev_crop = _crop_gray_array(auto.screenshot, list_bbox)
-            for _ in range(reset_swipe_count):
-                auto.mouse_swipe_for_team_scroll(
-                    my_position[0], my_position[1], dy=reset_distance, duration=0.2
-                )
-                sleep(0.2)
-                while auto.take_screenshot() is None:
-                    continue
-                if _is_team_row_visible(1, list_bbox):
-                    break
-                curr_crop = _crop_gray_array(auto.screenshot, list_bbox)
-                if _frames_similar(prev_crop, curr_crop):
-                    break
-                prev_crop = curr_crop
-            sleep(0.25)
+        if not _is_at_top_page(texts, first_position, scale, auto.screenshot):
+            texts, _ = _reset_list_to_top(my_position, first_position, list_bbox, scale)
 
         if cfg.select_team_by_order:
             team_range, team_order = _ordered_team_location(num)
@@ -260,10 +399,12 @@ def select_battle_team(num):
             return True
         else:
             search_bbox = list_bbox or (0, 0, position[0] + 130 * scale, position[1] + 600 * scale)
-            for _ in range(10):
-                while auto.take_screenshot() is None:
-                    continue
-                if team_pos := _find_team_label_pos(num, search_bbox):
+            for page_idx in range(10):
+                if page_idx > 0:
+                    while auto.take_screenshot() is None:
+                        continue
+                    texts = _ocr_dropdown_texts(search_bbox)
+                if team_pos := _find_team_label_pos(num, search_bbox, texts=texts):
                     auto.mouse_action_with_pos(team_pos, offset=False)
                     find = True
                     break
@@ -286,8 +427,10 @@ def select_battle_team(num):
                 sleep(0.5)
                 return True
             else:
-                msg = f"找不到队伍 # {num}"
-                log.info(msg)
+                auto.mouse_click(1, 1)
+                log.warning(
+                    f"找不到队伍 # {num}（若已修改游戏内编队名称，请在“设置 -> 选择队伍方式”中切换为“使用队伍序号”，或为该队伍设置备注名）"
+                )
                 return False
 
 
