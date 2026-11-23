@@ -155,7 +155,7 @@ class Automation(metaclass=SingletonMeta):
                 reset_serialization_lock()
                 from module.automation.input_handlers.wayland_portal import portal_input
 
-                portal_input.reset()
+                portal_input.reset(keep_authorized=True)
             except ImportError:
                 pass
 

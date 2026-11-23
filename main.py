@@ -119,6 +119,9 @@ if __name__ == "__main__":
     lang = lang_manager.init_language()
 
     app = QApplication(sys.argv)
+    if sys.platform.startswith("linux"):
+        app.setApplicationName("AALC")
+        app.setDesktopFileName("aalc")
     app.setAttribute(Qt.AA_DontCreateNativeWidgetSiblings)
 
     # 创建主窗口

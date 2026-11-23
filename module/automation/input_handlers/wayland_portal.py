@@ -9,12 +9,15 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import json
+import os
 import threading
 import time
 import uuid
 from collections.abc import Coroutine
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from dbus_next import Message, MessageType, Variant
@@ -27,13 +30,26 @@ _PORTAL = "org.freedesktop.portal.Desktop"
 _PATH = "/org/freedesktop/portal/desktop"
 _REMOTE = "org.freedesktop.portal.RemoteDesktop"
 _SCREENCAST = "org.freedesktop.portal.ScreenCast"
+_REGISTRY = "org.freedesktop.host.portal.Registry"
 _REQUEST = "org.freedesktop.portal.Request"
 _SESSION = "org.freedesktop.portal.Session"
 _DBUS = "org.freedesktop.DBus"
+_APP_ID = "aalc"
+_PERSIST_UNTIL_REVOKED = 2
+_DEFAULT_TOKEN_PATH = object()
 
 
 class WaylandPortalError(RuntimeError):
     """授权或输入失败，交给任务线程处理，不能静默回退到 XTEST。"""
+
+
+class _PortalUserCancelledError(WaylandPortalError):
+    """用户在系统授权弹窗中主动拒绝或取消。"""
+
+
+def _default_token_path() -> Path:
+    state_dir = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
+    return Path(state_dir) / "aalc" / "wayland_portal_token.json"
 
 
 def _unwrap(value):
@@ -151,7 +167,7 @@ def key_to_keysym(key: str) -> int:
 class PortalInput:
     """将同步业务输入转交给独立 asyncio 线程，避免阻塞 Qt 主线程。"""
 
-    def __init__(self):
+    def __init__(self, token_path: Path | str | None = _DEFAULT_TOKEN_PATH):
         self._loop = None
         self._thread = None
         self._thread_lock = threading.Lock()
@@ -166,6 +182,60 @@ class PortalInput:
         self._mappings = []
         self._pressed_keys = set()
         self._pressed_buttons = set()
+        if token_path is _DEFAULT_TOKEN_PATH:
+            self._token_path: Path | None = _default_token_path()
+        elif token_path is None:
+            self._token_path = None
+        else:
+            self._token_path = Path(token_path)
+
+    def _load_restore_token(self) -> str | None:
+        if self._token_path is None:
+            return None
+        try:
+            data = json.loads(self._token_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        token = data.get("restore_token")
+        return token if isinstance(token, str) and token else None
+
+    def _save_restore_token(self, token: str) -> None:
+        if self._token_path is None or not token:
+            return
+        tmp_path: Path | None = None
+        try:
+            self._token_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            tmp_path = self._token_path.with_name(f".{self._token_path.name}.{uuid.uuid4().hex}.tmp")
+            payload = json.dumps({"restore_token": token}, ensure_ascii=False)
+            fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                handle = os.fdopen(fd, "w", encoding="utf-8")
+            except BaseException:
+                os.close(fd)
+                raise
+            with handle:
+                handle.write(payload)
+            os.chmod(tmp_path, 0o600)
+            os.replace(tmp_path, self._token_path)
+            tmp_path = None
+        except OSError as error:
+            log.debug(f"保存 Wayland 持久化授权令牌失败: {error}")
+        finally:
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    def _clear_restore_token(self) -> None:
+        if self._token_path is None:
+            return
+        try:
+            self._token_path.unlink(missing_ok=True)
+        except OSError as error:
+            log.debug(f"清理失效 Wayland 授权令牌失败: {error}")
 
     async def _serialize(self, coroutine):
         if self._operation_lock is None:
@@ -221,6 +291,13 @@ class PortalInput:
             raise WaylandPortalError(f"Wayland portal {member} 失败: {detail}")
         return reply.body
 
+    async def _register_app(self):
+        """在首次 portal 调用前声明应用标识，避免被识别为父进程（如 IDE 或终端）。"""
+        try:
+            await self._call(_REGISTRY, "Register", "sa{sv}", [_APP_ID, {}])
+        except Exception as error:
+            log.debug(f"跳过 Wayland portal app_id 注册: {error}")
+
     async def _connect(self):
         if self._bus is not None and self._bus.connected:
             return
@@ -228,6 +305,7 @@ class PortalInput:
         self._session = ""
         self._bus = await MessageBus().connect()
         self._bus.add_message_handler(self._on_message)
+        await self._register_app()
         for interface, member in ((_REQUEST, "Response"), (_SESSION, "Closed")):
             rule = f"type='signal',sender='{_PORTAL}',interface='{interface}',member='{member}'"
             await self._call(_DBUS, "AddMatch", "s", [rule], path="/org/freedesktop/DBus", destination=_DBUS)
@@ -267,6 +345,8 @@ class PortalInput:
             if path in self._early_responses and not future.done():
                 future.set_result(self._early_responses.pop(path))
             response, results = await asyncio.wait_for(future, 120)
+            if response == 1:
+                raise _PortalUserCancelledError("Wayland 桌面授权被取消或拒绝，请重新启动任务并允许键盘、鼠标控制")
             if response != 0:
                 raise WaylandPortalError("Wayland 桌面授权被取消或拒绝，请重新启动任务并允许键盘、鼠标控制")
             return _unwrap(results)
@@ -281,12 +361,7 @@ class PortalInput:
             self._pending.pop(path, None)
             self._early_responses.clear()
 
-    async def _prepare(self, monitors):
-        await self._connect()
-        if self._active:
-            await self._release_inputs()
-            self._mappings = map_monitors(self._streams, monitors)
-            return
+    async def _authorize_session(self, monitors, restore_token: str | None) -> None:
         try:
             available = await self._call(
                 "org.freedesktop.DBus.Properties", "Get", "ss", [_REMOTE, "AvailableDeviceTypes"]
@@ -305,7 +380,13 @@ class PortalInput:
                 },
             )
             self._session = result["session_handle"]
-            await self._request(_REMOTE, "SelectDevices", "o", [self._session], {"types": Variant("u", 3)})
+            device_options = {
+                "types": Variant("u", 3),
+                "persist_mode": Variant("u", _PERSIST_UNTIL_REVOKED),
+            }
+            if restore_token:
+                device_options["restore_token"] = Variant("s", restore_token)
+            await self._request(_REMOTE, "SelectDevices", "o", [self._session], device_options)
             await self._request(
                 _SCREENCAST,
                 "SelectSources",
@@ -316,17 +397,48 @@ class PortalInput:
                     "multiple": Variant("b", True),
                 },
             )
-            log.info("请在系统授权窗口中允许键盘、鼠标控制，并选择游戏所在的显示器")
+            if restore_token:
+                log.info("正在尝试自动恢复已保存的 Wayland 桌面授权...")
+            else:
+                log.info("请在系统授权窗口中允许键盘、鼠标控制，并选择游戏所在的显示器")
             result = await self._request(_REMOTE, "Start", "os", [self._session, ""])
             if result.get("devices", 0) & 3 != 3:
                 raise WaylandPortalError("未授权键盘和鼠标控制，任务无法继续")
             self._streams = result.get("streams", [])
             self._mappings = map_monitors(self._streams, monitors)
+            new_token = result.get("restore_token")
+            if isinstance(new_token, str) and new_token:
+                self._save_restore_token(new_token)
+            elif restore_token:
+                self._clear_restore_token()
             self._active = True
-            log.info("Wayland 桌面输入已授权，使用 portal 控制鼠标和键盘")
+            if restore_token:
+                log.info("已复用 Wayland 持久化桌面授权，使用 portal 控制鼠标和键盘")
+            else:
+                log.info("Wayland 桌面输入已授权，使用 portal 控制鼠标和键盘")
         except BaseException:
             await self._close_session()
             raise
+
+    async def _prepare(self, monitors):
+        await self._connect()
+        if self._active:
+            await self._release_inputs()
+            self._mappings = map_monitors(self._streams, monitors)
+            return
+        restore_token = self._load_restore_token()
+        try:
+            await self._authorize_session(monitors, restore_token)
+        except _PortalUserCancelledError:
+            if restore_token:
+                self._clear_restore_token()
+            raise
+        except WaylandPortalError:
+            if not restore_token:
+                raise
+            self._clear_restore_token()
+            log.info("已保存的 Wayland 授权失效或屏幕变化，正在重新请求系统授权")
+            await self._authorize_session(monitors, None)
 
     def prepare(self, monitors: list[dict]) -> None:
         try:
@@ -408,13 +520,22 @@ class PortalInput:
         if self._loop is not None:
             self._run(self._release_inputs())
 
-    def reset(self) -> None:
+    def reset(self, keep_authorized: bool = False) -> None:
         """取消被终止业务线程留下的授权请求，异步清理，避免卡住 GUI。"""
         if self._loop is None:
             return
         for future in list(self._futures):
             future.cancel()
-        self._submit(self._close_session())
+        if keep_authorized:
+            self._submit(self._reset_session_if_needed())
+        else:
+            self._submit(self._close_session())
+
+    async def _reset_session_if_needed(self) -> None:
+        if self._active and not self._pending:
+            await self._release_inputs()
+            return
+        await self._close_session()
 
     async def _close_session(self):
         await self._release_inputs()

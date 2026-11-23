@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 import threading
 from types import SimpleNamespace
@@ -15,13 +16,18 @@ from dbus_next import Message, MessageType, Variant
 
 from module import platform_compat
 from module.automation import screenshot as screenshot_module
-from module.automation.input_handlers import linux_input, wayland_backend
+from module.automation.input_handlers import linux_input, wayland_backend, wayland_portal
 from module.automation.input_handlers.wayland_portal import (
     PortalInput,
     WaylandPortalError,
     key_to_keysym,
     map_monitors,
 )
+
+
+@pytest.fixture(autouse=True)
+def _isolated_portal_state(monkeypatch, tmp_path):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg_state"))
 
 
 @pytest.mark.parametrize(
@@ -102,11 +108,12 @@ class _FakeBus:
     connected = True
     unique_name = ":1.321"
 
-    def __init__(self, portal, *, response=0, devices=3, alternate_path=False):
+    def __init__(self, portal, *, response=0, devices=3, alternate_path=False, restore_token=None):
         self.portal = portal
         self.response = response
         self.devices = devices
         self.alternate_path = alternate_path
+        self.restore_token = restore_token
         self.calls = []
         self.session = "/org/freedesktop/portal/desktop/session/1_321/test"
 
@@ -129,6 +136,8 @@ class _FakeBus:
             if message.member == "Start":
                 response = self.response
                 results = {"devices": Variant("u", self.devices), "streams": Variant("a(ua{sv})", [_stream()])}
+                if self.restore_token is not None and response == 0:
+                    results["restore_token"] = Variant("s", self.restore_token)
             # Deliver Response before the method reply to cover a common portal race.
             self.portal._on_message(
                 Message(
@@ -405,3 +414,165 @@ def test_portal_backend_skips_pointer_yield_without_hwnd(monkeypatch):
 
     assert sleeps == []
     assert portal.move.call_args_list[-1].args == (740, 115)
+
+
+def test_portal_persists_and_reuses_restore_token_across_instances(tmp_path):
+    monitors = [{"name": "eDP-1", "rect": (0, 0, 3072, 1920)}]
+    token_file = tmp_path / "state" / "wayland_portal_token.json"
+
+    async def scenario():
+        portal1 = PortalInput(token_path=token_file)
+        portal1._bus = bus1 = _FakeBus(portal1, restore_token="tok-v1")
+        await portal1._prepare(monitors)
+
+        select_devices_1 = next(call for call in bus1.calls if call.member == "SelectDevices")
+        select_sources_1 = next(call for call in bus1.calls if call.member == "SelectSources")
+        assert select_devices_1.body[-1]["persist_mode"].value == 2
+        assert "restore_token" not in select_devices_1.body[-1]
+        assert "persist_mode" not in select_sources_1.body[-1]
+        assert "restore_token" not in select_sources_1.body[-1]
+        assert json.loads(token_file.read_text(encoding="utf-8")) == {"restore_token": "tok-v1"}
+        assert (token_file.stat().st_mode & 0o777) == 0o600
+
+        # A fresh PortalInput instance (new AALC process) restores automatically and rotates the token.
+        portal2 = PortalInput(token_path=token_file)
+        portal2._bus = bus2 = _FakeBus(portal2, restore_token="tok-v2")
+        await portal2._prepare(monitors)
+
+        select_devices_2 = next(call for call in bus2.calls if call.member == "SelectDevices")
+        assert select_devices_2.body[-1]["persist_mode"].value == 2
+        assert select_devices_2.body[-1]["restore_token"].value == "tok-v1"
+        assert json.loads(token_file.read_text(encoding="utf-8")) == {"restore_token": "tok-v2"}
+
+    asyncio.run(scenario())
+
+
+def test_stale_restore_token_clears_and_falls_back_to_interactive_prompt(tmp_path):
+    monitors = [{"name": "eDP-1", "rect": (0, 0, 3072, 1920)}]
+    token_file = tmp_path / "state" / "wayland_portal_token.json"
+    token_file.parent.mkdir(parents=True, exist_ok=True)
+    token_file.write_text(json.dumps({"restore_token": "stale-tok"}), encoding="utf-8")
+
+    class _RetryBus(_FakeBus):
+        def __init__(self, portal):
+            super().__init__(portal, restore_token="fresh-tok")
+            self.start_attempts = 0
+
+        async def call(self, message):
+            if message.member == "Start":
+                self.start_attempts += 1
+                self.response = 2 if self.start_attempts == 1 else 0
+            return await super().call(message)
+
+    async def scenario():
+        portal = PortalInput(token_path=token_file)
+        portal._bus = bus = _RetryBus(portal)
+        await portal._prepare(monitors)
+
+        select_devices = [call for call in bus.calls if call.member == "SelectDevices"]
+        assert len(select_devices) == 2
+        assert select_devices[0].body[-1]["restore_token"].value == "stale-tok"
+        assert "restore_token" not in select_devices[1].body[-1]
+        assert sum(call.member == "Start" for call in bus.calls) == 2
+        assert sum(call.member == "Close" for call in bus.calls) == 1
+        assert portal._active
+        assert json.loads(token_file.read_text(encoding="utf-8")) == {"restore_token": "fresh-tok"}
+
+    asyncio.run(scenario())
+
+
+def test_user_cancel_clears_stale_token_without_reprompting(tmp_path):
+    monitors = [{"name": "eDP-1", "rect": (0, 0, 3072, 1920)}]
+    token_file = tmp_path / "state" / "wayland_portal_token.json"
+    token_file.parent.mkdir(parents=True, exist_ok=True)
+    token_file.write_text(json.dumps({"restore_token": "stale-tok"}), encoding="utf-8")
+
+    async def scenario():
+        portal = PortalInput(token_path=token_file)
+        portal._bus = bus = _FakeBus(portal, response=1)
+        with pytest.raises(WaylandPortalError):
+            await portal._prepare(monitors)
+        assert sum(call.member == "Start" for call in bus.calls) == 1
+        assert not token_file.exists()
+
+    asyncio.run(scenario())
+
+
+def test_reset_keep_authorized_preserves_healthy_session_while_releasing_inputs():
+    portal = PortalInput()
+    portal._bus = bus = _FakeBus(portal)
+    monitors = [{"name": "eDP-1", "rect": (0, 0, 3072, 1920)}]
+    try:
+        portal._run(portal._prepare(monitors))
+        portal._run(portal._notify("NotifyKeyboardKeysym", "iu", [key_to_keysym("ctrl"), 1]))
+        assert portal._pressed_keys
+        portal.reset(keep_authorized=True)
+        # Queue an empty coroutine behind reset so background cleanup completes deterministically.
+        portal._run(asyncio.sleep(0))
+        assert portal._active
+        assert portal._session == bus.session
+        assert not portal._pressed_keys
+        assert not any(call.member == "Close" for call in bus.calls)
+    finally:
+        portal.close()
+
+
+def test_reset_keep_authorized_still_cancels_pending_authorization():
+    portal = PortalInput()
+    ready = threading.Event()
+
+    class WaitingBus(_FakeBus):
+        async def call(self, message):
+            if message.member == "Start":
+                self.calls.append(message)
+                token = message.body[-1]["handle_token"].value
+                path = f"/org/freedesktop/portal/desktop/request/1_321/{token}"
+                ready.set()
+                return SimpleNamespace(message_type=MessageType.METHOD_RETURN, body=[path])
+            return await super().call(message)
+
+    portal._bus = bus = WaitingBus(portal)
+    pending = portal._submit(portal._prepare([{"name": "eDP-1", "rect": (0, 0, 3072, 1920)}]))
+    try:
+        assert ready.wait(2)
+        portal.reset(keep_authorized=True)
+        portal._run(asyncio.sleep(0))
+        assert pending.cancelled()
+        assert not portal._active
+        assert not portal._session
+        assert sum(call.member == "Close" for call in bus.calls) == 2
+    finally:
+        portal.close()
+
+
+def test_connect_registers_aalc_app_id_before_portal_calls(monkeypatch):
+    class _ConnectingBus:
+        connected = True
+        unique_name = ":1.999"
+
+        def __init__(self):
+            self.calls = []
+            self.handlers = []
+
+        async def connect(self):
+            return self
+
+        def add_message_handler(self, fn):
+            self.handlers.append(fn)
+
+        async def call(self, message):
+            self.calls.append(message)
+            return SimpleNamespace(message_type=MessageType.METHOD_RETURN, body=[])
+
+    fake_bus = _ConnectingBus()
+    monkeypatch.setattr(wayland_portal, "MessageBus", lambda: fake_bus)
+
+    async def scenario():
+        portal = PortalInput()
+        await portal._connect()
+        assert fake_bus.calls[0].interface == "org.freedesktop.host.portal.Registry"
+        assert fake_bus.calls[0].member == "Register"
+        assert fake_bus.calls[0].body == ["aalc", {}]
+        assert all(call.member == "AddMatch" for call in fake_bus.calls[1:])
+
+    asyncio.run(scenario())
