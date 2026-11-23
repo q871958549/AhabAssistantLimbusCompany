@@ -1,6 +1,7 @@
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 from PIL import Image, ImageDraw
 from PySide6.QtWidgets import QApplication
@@ -463,6 +464,7 @@ def test_daily_task_wrapper_uses_continuous_combat_when_select_is_default_1(monk
     thread_calls = []
     monkeypatch.setattr(script_task_scheme, "back_init_menu", lambda: None)
     monkeypatch.setattr(script_task_scheme, "make_enkephalin_module", lambda: None)
+    monkeypatch.setattr(script_task_scheme, "query_thread_daily_bonus", lambda: None)
     monkeypatch.setattr(script_task_scheme, "onetime_EXP_process", lambda combat_count=1: exp_calls.append(combat_count))
     monkeypatch.setattr(
         script_task_scheme, "onetime_thread_process", lambda combat_count=1: thread_calls.append(combat_count)
@@ -486,6 +488,109 @@ def test_daily_task_wrapper_uses_continuous_combat_when_select_is_default_1(monk
     script_task_scheme.Daily_task_wrapper()()
     assert exp_calls == [2]
     assert thread_calls == [2, 1]
+
+
+def test_daily_task_wrapper_skips_exp_and_caps_thread_from_daily_bonus(monkeypatch):
+    from tasks.base import script_task_scheme
+
+    exp_calls = []
+    thread_calls = []
+    bonus_value = [(2, 3)]
+    bonus_queries = [0]
+
+    def fake_bonus():
+        bonus_queries[0] += 1
+        return bonus_value[0]
+
+    monkeypatch.setattr(script_task_scheme, "back_init_menu", lambda: None)
+    monkeypatch.setattr(script_task_scheme, "make_enkephalin_module", lambda: None)
+    monkeypatch.setattr(script_task_scheme, "query_thread_daily_bonus", fake_bonus)
+    monkeypatch.setattr(script_task_scheme, "onetime_EXP_process", lambda combat_count=1: exp_calls.append(combat_count))
+    monkeypatch.setattr(
+        script_task_scheme, "onetime_thread_process", lambda combat_count=1: thread_calls.append(combat_count)
+    )
+    monkeypatch.setattr(script_task_scheme.cfg, "set_EXP_count", 1)
+    monkeypatch.setattr(script_task_scheme.cfg, "set_thread_count", 3)
+    monkeypatch.setattr(
+        script_task_scheme.cfg,
+        "config",
+        SimpleNamespace(use_continuous_combat=True, use_continuous_combat_select=1),
+    )
+
+    # 剩余 2/3 加成 -> 说明今天已刷过前置经验本 + 1 次纽本，跳过经验本，纽本仅刷剩余 2 次
+    script_task_scheme.Daily_task_wrapper()()
+    assert exp_calls == []
+    assert thread_calls == [2]
+
+    # 满加成 3/3 -> 正常先刷经验本再刷 3 次纽本
+    exp_calls.clear()
+    thread_calls.clear()
+    bonus_value[0] = (3, 3)
+    script_task_scheme.Daily_task_wrapper()()
+    assert exp_calls == [1]
+    assert thread_calls == [3]
+
+    # 加成耗尽 0/3 -> 经验本与纽本全部跳过
+    exp_calls.clear()
+    thread_calls.clear()
+    bonus_value[0] = (0, 3)
+    script_task_scheme.Daily_task_wrapper()()
+    assert exp_calls == []
+    assert thread_calls == []
+
+    # 仅刷经验本 (set_thread_count=0) 时不查询纺锤本加成
+    exp_calls.clear()
+    thread_calls.clear()
+    before_queries = bonus_queries[0]
+    monkeypatch.setattr(script_task_scheme.cfg, "set_thread_count", 0)
+    script_task_scheme.Daily_task_wrapper()()
+    assert bonus_queries[0] == before_queries
+    assert exp_calls == [1]
+    assert thread_calls == []
+
+
+def test_read_thread_daily_bonus_handles_ocr_fraction_and_gold_bars(monkeypatch):
+    from tasks.daily import luxcavation
+
+    monkeypatch.setattr(luxcavation.cfg, "set_win_size", 1440)
+
+    def make_bonus_shot(lit_slots: int):
+        img = Image.new("RGB", (2560, 1440), (30, 25, 20))
+        arr = np.array(img)
+        for idx, (x1, x2) in enumerate(luxcavation._THREAD_BONUS_BAR_SLOTS_X_REF):
+            color = (215, 178, 30) if idx < lit_slots else (54, 36, 21)
+            arr[luxcavation._THREAD_BONUS_BAR_Y_REF[0] : luxcavation._THREAD_BONUS_BAR_Y_REF[1], x1:x2] = color
+        return Image.fromarray(arr)
+
+    # 1. 标准 X/3 识别
+    monkeypatch.setattr(luxcavation.auto, "screenshot", make_bonus_shot(2), raising=False)
+    monkeypatch.setattr(
+        luxcavation.auto,
+        "find_text_element",
+        lambda _t, my_crop=None, only_text=False: ["每日加成", "2/3"] if only_text else None,
+    )
+    assert luxcavation._read_thread_daily_bonus(1.0) == (2, 3)
+
+    # 2. RapidOCR 把 "2/3" 误识为 "2/月" 时，通过 3 格金色进度条点亮数精准读出
+    for expected in (3, 2, 1, 0):
+        monkeypatch.setattr(luxcavation.auto, "screenshot", make_bonus_shot(expected), raising=False)
+        monkeypatch.setattr(
+            luxcavation.auto,
+            "find_text_element",
+            lambda _t, my_crop=None, only_text=False: ["每日加成", "2/月"] if only_text else None,
+        )
+        assert luxcavation._read_thread_daily_bonus(1.0) == (expected, 3)
+
+    # 3. 离散噪点（非从左到右连续点亮）不应被误判
+    arr = np.array(make_bonus_shot(0))
+    arr[124:136, 1241:1346] = (215, 178, 30)
+    monkeypatch.setattr(luxcavation.auto, "screenshot", Image.fromarray(arr), raising=False)
+    monkeypatch.setattr(
+        luxcavation.auto,
+        "find_text_element",
+        lambda _t, my_crop=None, only_text=False: ["每日加成"] if only_text else None,
+    )
+    assert luxcavation._read_thread_daily_bonus(1.0) is None
 
 
 def test_prepare_continuous_combat_count_reads_ocr_and_tops_up(monkeypatch):
@@ -526,39 +631,28 @@ def test_prepare_continuous_combat_count_reads_ocr_and_tops_up(monkeypatch):
     assert clicks[1:] == [(873, 519), (873, 519), (873, 519)]
 
 
-def test_thread_luxcavation_scrolls_and_prefers_lv60_over_lv50(monkeypatch):
+def test_thread_luxcavation_skips_unnecessary_scroll_and_prefers_bottom_lv60(monkeypatch):
     from tasks.daily import luxcavation
 
-    top_shot = _make_dropdown_shot(color=30, stripe=True)
-    mid_shot = _make_dropdown_shot(color=70, stripe=False)
-    bottom_shot = _make_dropdown_shot(color=110, stripe=True)
-    frames = [top_shot, mid_shot, bottom_shot]
-    swipe_idx = [0]
+    modal_shot = _make_dropdown_shot(color=110, stripe=True)
     clicks = []
     swipes = []
-
-    def fake_swipe(x, y, dy=0, duration=0.25):
-        swipes.append((x, y, dy, duration))
-        if swipe_idx[0] < len(frames) - 1:
-            swipe_idx[0] += 1
+    modal_opened = [False]
+    cont_count = [1]
+    entered = [False]
 
     monkeypatch.setattr(luxcavation, "sleep", lambda _s: None)
     monkeypatch.setattr(luxcavation.cfg, "set_win_size", 1440)
-    monkeypatch.setattr(luxcavation.auto, "screenshot", bottom_shot, raising=False)
-
-    entered = [False]
-
-    def fake_take():
-        shot = frames[swipe_idx[0]]
-        luxcavation.auto.screenshot = shot
-        return shot
+    monkeypatch.setattr(luxcavation.auto, "screenshot", modal_shot, raising=False)
 
     def fake_find_element(target, find_type="image", **_kw):
         if target == "teams/identify_assets.png":
             return (2400, 355) if entered[0] else None
         if target == "luxcavation/thread_consume.png":
+            if not modal_opened[0]:
+                return None
             if find_type == "image_with_multiple_targets":
-                # 故意把 Lv50 放在 Lv60 前面，验证按等级降序优先点 Lv60
+                # 即使最下方 Lv60 OCR 识别失败而中间行读出 Lv50，仍应优先点最下方 Lv60 且不做多余滑动
                 return [(1614, 797), (1614, 1002), (1614, 593)]
             return (1614, 797)
         if target == "luxcavation/continuous_combat_up_box.png":
@@ -576,8 +670,193 @@ def test_thread_luxcavation_scrolls_and_prefers_lv60_over_lv50(monkeypatch):
         if not only_text or my_crop is None:
             return None
         y_mid = (my_crop[1] + my_crop[3]) / 2
-        if y_mid < 420:
-            return ["连续进行×3"]
+        if y_mid < 160:
+            # 顶部加成 2/3 时，即使传入 combat_count=3 也应限制为 2 次连战
+            return ["每日加成", "2/3"]
+        if y_mid < 500:
+            return [f"连续进行×{cont_count[0]}"]
+        if y_mid < 650:
+            return ["推荐等级Lv40"]
+        if y_mid < 850:
+            return ["推荐等级Lv50"]
+        # 故意模拟最下栏 OCR 读乱码，验证仍严格按最下边优先点击 (1596, 957)
+        return ["VLn", "流浪狐狸"]
+
+    def fake_click(x, y):
+        clicks.append((x, y))
+        if (x, y) == (873, 519):
+            cont_count[0] += 1
+        elif (round(x), round(y)) == (849, 954):
+            modal_opened[0] = True
+        elif y > 920 and x > 1500 and modal_opened[0]:
+            entered[0] = True
+
+    monkeypatch.setattr(luxcavation.auto, "take_screenshot", lambda: modal_shot)
+    monkeypatch.setattr(luxcavation.auto, "find_element", fake_find_element)
+    monkeypatch.setattr(luxcavation.auto, "click_element", fake_click_element)
+    monkeypatch.setattr(luxcavation.auto, "find_text_element", fake_ocr)
+    monkeypatch.setattr(luxcavation.auto, "mouse_swipe_for_scroll", lambda *a, **kw: swipes.append((a, kw)))
+    monkeypatch.setattr(luxcavation.auto, "mouse_click", fake_click)
+    monkeypatch.setattr(luxcavation.auto, "mouse_to_blank", lambda: None)
+
+    luxcavation.thread_luxcavation(combat_count=3)
+
+    # 最下边入口已在画面中，不应有多余滑动
+    assert swipes == []
+    # 顶部加成仅剩 2 次，连战增加按钮只能点 1 次 (1 -> 2)，而非 2 次 (1 -> 3)
+    assert cont_count[0] == 2
+    assert clicks.count((873, 519)) == 1
+    # 首个尝试点击的关卡入口必须是最下方 Lv60 (cx=1614, cy=1002 -> click=(1596, 957))
+    assert (1596, 957) in clicks
+
+
+def test_exp_luxcavation_switches_from_thread_tab_via_left_exp_tab(monkeypatch):
+    from tasks.daily import luxcavation
+
+    shot = _make_dropdown_shot(color=80)
+    clicks = []
+    on_exp_tab = [False]
+    entered = [False]
+
+    def fake_find_element(target, find_type="image", **_kw):
+        if target == "teams/identify_assets.png":
+            return (2400, 355) if entered[0] else None
+        if target == "luxcavation/thread_enter_up80_assets.png":
+            return None if on_exp_tab[0] else (849, 874)
+        if target == "luxcavation/exp_enter.png":
+            if not on_exp_tab[0]:
+                return None
+            return [(2118, 959), (1435, 959)] if find_type == "image_with_multiple_targets" else (2118, 959)
+        return None
+
+    def fake_lang_text(zh, _en, my_crop=None, **_kw):
+        if zh == "经验" and my_crop is not None:
+            return [200, 100]
+        return False
+
+    def fake_click(x, y):
+        clicks.append((x, y))
+        if x < 500:
+            on_exp_tab[0] = True
+        elif round(x) == 2118 and round(y) == 959:
+            entered[0] = True
+
+    monkeypatch.setattr(luxcavation, "sleep", lambda _s: None)
+    monkeypatch.setattr(luxcavation.cfg, "set_win_size", 1440)
+    monkeypatch.setattr(luxcavation.auto, "screenshot", shot, raising=False)
+    monkeypatch.setattr(luxcavation.auto, "take_screenshot", lambda: shot)
+    monkeypatch.setattr(luxcavation.auto, "find_element", fake_find_element)
+    monkeypatch.setattr(luxcavation.auto, "click_element", lambda *_a, **_kw: False)
+    monkeypatch.setattr(luxcavation.auto, "find_language_text", fake_lang_text)
+    monkeypatch.setattr(luxcavation.auto, "mouse_click", fake_click)
+    monkeypatch.setattr(luxcavation.auto, "mouse_to_blank", lambda: None)
+
+    luxcavation.EXP_luxcavation(combat_count=1)
+
+    assert clicks[0] == (260, 520)
+    assert (2118, 959) in clicks
+
+
+@pytest.mark.parametrize("use_relaxed_match", [True, False])
+def test_thread_luxcavation_detects_bottom_lv60_when_default_match_misses_bottom(monkeypatch, use_relaxed_match):
+    from tasks.daily import luxcavation
+
+    modal_shot = _make_dropdown_shot(color=110, stripe=True)
+    clicks = []
+    swipes = []
+    entered = [False]
+
+    def fake_find_element(target, find_type="image", threshold=0.8, **_kw):
+        if target == "teams/identify_assets.png":
+            return (2400, 355) if entered[0] else None
+        if target == "luxcavation/thread_consume.png":
+            if find_type == "image_with_multiple_targets":
+                if threshold < 0.75:
+                    return [(1614, 1002)] if use_relaxed_match else []
+                # 复现实际日志：高阈值仅匹配到 Lv50 (797) 与 Lv40 (592)，漏掉最下边 Lv60
+                return [(1614, 797), (1614, 592)]
+            return (1614, 797)
+        return None
+
+    def fake_ocr(_t, my_crop=None, only_text=False):
+        if not only_text or my_crop is None:
+            return None
+        y_mid = (my_crop[1] + my_crop[3]) / 2
+        if y_mid < 160:
+            return ["每日加成", "3/3"]
+        if y_mid < 650:
+            return ["VLn", "流浪狐狸"]
+        if y_mid < 850:
+            return ["推荐等级LV50", "流浪狐狸"]
+        return ["推荐等级LV60", "流浪狐狸"]
+
+    def fake_click(x, y):
+        clicks.append((x, y))
+        if y > 920 and x > 1500:
+            entered[0] = True
+
+    monkeypatch.setattr(luxcavation, "sleep", lambda _s: None)
+    monkeypatch.setattr(luxcavation.cfg, "set_win_size", 1440)
+    monkeypatch.setattr(luxcavation.auto, "screenshot", modal_shot, raising=False)
+    monkeypatch.setattr(luxcavation.auto, "take_screenshot", lambda: modal_shot)
+    monkeypatch.setattr(luxcavation.auto, "find_element", fake_find_element)
+    monkeypatch.setattr(
+        luxcavation.auto,
+        "click_element",
+        lambda target, **_kw: (849, 874) if target == "luxcavation/thread_enter_up80_assets.png" else None,
+    )
+    monkeypatch.setattr(luxcavation.auto, "find_text_element", fake_ocr)
+    monkeypatch.setattr(luxcavation.auto, "mouse_swipe_for_scroll", lambda *a, **kw: swipes.append((a, kw)))
+    monkeypatch.setattr(luxcavation.auto, "mouse_click", fake_click)
+    monkeypatch.setattr(luxcavation.auto, "mouse_to_blank", lambda: None)
+
+    luxcavation.thread_luxcavation(combat_count=1)
+
+    assert swipes == []
+    assert (1596, 957) in clicks
+
+
+def test_thread_luxcavation_scrolls_only_when_modal_starts_at_top_tiers(monkeypatch):
+    from tasks.daily import luxcavation
+
+    top_shot = _make_dropdown_shot(color=30, stripe=True)
+    bottom_shot = _make_dropdown_shot(color=110, stripe=True)
+    frames = [top_shot, bottom_shot]
+    swipe_idx = [0]
+    clicks = []
+    swipes = []
+    entered = [False]
+
+    def fake_swipe(x, y, dy=0, duration=0.25):
+        swipes.append((x, y, dy, duration))
+        swipe_idx[0] = 1
+
+    def fake_take():
+        shot = frames[swipe_idx[0]]
+        luxcavation.auto.screenshot = shot
+        return shot
+
+    def fake_find_element(target, find_type="image", **_kw):
+        if target == "teams/identify_assets.png":
+            return (2400, 355) if entered[0] else None
+        if target == "luxcavation/thread_consume.png":
+            if find_type == "image_with_multiple_targets":
+                return [(1614, 1002), (1614, 797), (1614, 592)]
+            return (1614, 797)
+        return None
+
+    def fake_ocr(_t, my_crop=None, only_text=False):
+        if not only_text or my_crop is None:
+            return None
+        y_mid = (my_crop[1] + my_crop[3]) / 2
+        if y_mid < 160:
+            return ["每日加成", "3/3"]
+        if swipe_idx[0] == 0:
+            if y_mid < 650:
+                return ["推荐等级Lv20"]
+            if y_mid < 850:
+                return ["推荐等级Lv30"]
+            return ["推荐等级Lv40"]
         if y_mid < 650:
             return ["推荐等级Lv40"]
         if y_mid < 850:
@@ -589,19 +868,24 @@ def test_thread_luxcavation_scrolls_and_prefers_lv60_over_lv50(monkeypatch):
         if y > 920 and x > 1500:
             entered[0] = True
 
+    monkeypatch.setattr(luxcavation, "sleep", lambda _s: None)
+    monkeypatch.setattr(luxcavation.cfg, "set_win_size", 1440)
+    monkeypatch.setattr(luxcavation.auto, "screenshot", top_shot, raising=False)
     monkeypatch.setattr(luxcavation.auto, "take_screenshot", fake_take)
     monkeypatch.setattr(luxcavation.auto, "find_element", fake_find_element)
-    monkeypatch.setattr(luxcavation.auto, "click_element", fake_click_element)
+    monkeypatch.setattr(
+        luxcavation.auto,
+        "click_element",
+        lambda target, **_kw: (849, 874) if target == "luxcavation/thread_enter_up80_assets.png" else None,
+    )
     monkeypatch.setattr(luxcavation.auto, "find_text_element", fake_ocr)
     monkeypatch.setattr(luxcavation.auto, "mouse_swipe_for_scroll", fake_swipe)
     monkeypatch.setattr(luxcavation.auto, "mouse_click", fake_click)
     monkeypatch.setattr(luxcavation.auto, "mouse_to_blank", lambda: None)
 
-    luxcavation.thread_luxcavation(combat_count=3)
+    luxcavation.thread_luxcavation(combat_count=1)
 
-    # 滚动到底部（经历 3 帧变化后 1 次不变停止）
-    assert len(swipes) == 3
-    # 首个尝试点击的关卡入口必须对应 Lv60 (cx=1614, cy=1002 -> click=(1596, 957))
+    assert len(swipes) == 2
     assert (1596, 957) in clicks
 
 

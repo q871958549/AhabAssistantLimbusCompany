@@ -39,7 +39,7 @@ from tasks.base.make_enkephalin_module import (
 from tasks.base.retry_monitor import retry_monitor
 from tasks.battle import battle
 from tasks.daily.get_prize import get_mail_prize, get_pass_prize
-from tasks.daily.luxcavation import EXP_luxcavation, thread_luxcavation
+from tasks.daily.luxcavation import EXP_luxcavation, query_thread_daily_bonus, thread_luxcavation
 from tasks.mirror.mirror import Mirror
 from tasks.teams.team_formation import select_battle_team
 from utils.path_manager import path_manager
@@ -53,7 +53,8 @@ def onetime_EXP_process(combat_count: int = 1):
         team = cfg.get_value(f"EXP_day_{calculate_the_teams()}")
     else:
         team = cfg.daily_teams
-    EXP_luxcavation(combat_count)
+    if EXP_luxcavation(combat_count) is False:
+        return False
     select_battle_team(team)
     if battle.to_battle() is False:
         return False
@@ -69,7 +70,8 @@ def onetime_thread_process(combat_count: int = 1):
         team = cfg.get_value(f"thread_day_{get_day_of_week()}")
     else:
         team = cfg.daily_teams
-    thread_luxcavation(combat_count)
+    if thread_luxcavation(combat_count) is False:
+        return False
     select_battle_team(team)
     if battle.to_battle() is False:
         return False
@@ -274,6 +276,28 @@ def _single_combat_run(exp_times, thread_times):
         onetime_thread_process()
 
 
+def resolve_daily_luxcavation_counts(exp_times: int, thread_times: int) -> tuple[int, int]:
+    """根据纺锤本每日加成剩余次数调整纽本次数，并决定是否跳过前置经验本。"""
+    exp_times = max(0, exp_times)
+    thread_times = max(0, thread_times)
+    if thread_times <= 0:
+        return exp_times, 0
+    bonus = query_thread_daily_bonus()
+    if bonus is None:
+        return exp_times, thread_times
+    remaining_bonus, total_bonus = bonus
+    if remaining_bonus <= 0:
+        log.info(f"纺锤本今日每日加成已用完 (0/{total_bonus})，跳过经验本与纽本")
+        return 0, 0
+    if remaining_bonus < total_bonus and exp_times > 0:
+        log.info(f"检测到纺锤本今日剩余每日加成 {remaining_bonus}/{total_bonus}（已刷过前置日常），跳过经验本")
+        exp_times = 0
+    if thread_times > remaining_bonus:
+        log.info(f"纺锤本按剩余每日加成调整次数: {thread_times} -> {remaining_bonus}")
+        thread_times = remaining_bonus
+    return exp_times, thread_times
+
+
 def Daily_task_wrapper(get_reward=None):
     def wrapper():
         back_init_menu()
@@ -284,6 +308,11 @@ def Daily_task_wrapper(get_reward=None):
         thread_times = cfg.set_thread_count
         if get_reward and get_reward == "thread":
             thread_times -= 1
+        had_planned_runs = exp_times > 0 or thread_times > 0
+        exp_times, thread_times = resolve_daily_luxcavation_counts(exp_times, thread_times)
+        if had_planned_runs and exp_times == 0 and thread_times == 0:
+            back_init_menu()
+            return
         if cfg.config.use_continuous_combat:
             configured = getattr(cfg, "use_continuous_combat_select", 1)
             # 选项值为 1 表示按设定日常次数自动合并（单场上限 10 次）
