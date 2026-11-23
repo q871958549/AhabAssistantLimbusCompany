@@ -664,3 +664,47 @@ def test_linux_blank_coordinates_avoid_top_left_corner_and_block_desktop_clicks(
     monkeypatch.setattr(linux_input.screen, "handle", bg_handle)
     assert handler.mouse_click_blank() is False
     fg_mock.assert_called_once()
+
+
+def test_farming_center_daily_page_fits_without_clipping_and_window_resizes(monkeypatch):
+    from PySide6.QtCore import QEvent, QPointF, Qt
+    from PySide6.QtGui import QMouseEvent
+
+    from app import farming_interface, my_app
+
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(farming_interface.FarmingInterface, "_listener_start", lambda _self: None)
+    monkeypatch.setattr(my_app, "IS_LINUX", True)
+
+    fi = farming_interface.FarmingInterface()
+    fi.interface_center.switch_to_page("daily_task")
+    fi.resize(1100, 720)
+    fi.show()
+    app.processEvents()
+    p = fi.interface_center.daily_task
+    assert p.page_general.minimumSizeHint().width() <= p.scroll_general.viewport().width()
+
+    # 验证 MainWindow 边缘拖拽缩放事件过滤器逻辑
+    from PySide6.QtWidgets import QWidget
+
+    win_stub = QWidget()
+    win_stub.resize(1160, 760)
+    win_stub._isResizeEnabled = True
+    win_stub._edge_resize_cursor_active = False
+    resize_calls = []
+    win_handle = SimpleNamespace(startSystemResize=lambda edges: resize_calls.append(edges) or True)
+    monkeypatch.setattr(win_stub, "windowHandle", lambda: win_handle)
+
+    press = QMouseEvent(
+        QEvent.MouseButtonPress,
+        QPointF(1158, 758),
+        QPointF(1158, 758),
+        Qt.LeftButton,
+        Qt.LeftButton,
+        Qt.NoModifier,
+    )
+    handled = my_app.MainWindow.eventFilter(win_stub, win_stub, press)
+    assert handled is True
+    assert resize_calls == [Qt.RightEdge | Qt.BottomEdge]
+    win_stub.close()
+    fi.close()

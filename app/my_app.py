@@ -55,6 +55,7 @@ from module.after_completion_types import (
 from module.config import cfg
 from module.font_manager import font_manager
 from module.logger import log
+from module.platform_compat import IS_LINUX
 from module.system_actions import autodaily_exit_to_after_completion_config, suspend_completion_actions
 
 # WinRT toast / Win32 焦点切换存在异步回跳，这里保留一次延迟补偿。
@@ -113,11 +114,12 @@ class MainWindow(FramelessWindow):
         qconfig.themeChanged.connect(self._apply_theme_styles)
         self._apply_theme_styles()
 
-        # 禁用最大化
-        self.titleBar.maxBtn.setHidden(True)
-        self.titleBar.maxBtn.setDisabled(True)
-        self.titleBar.setDoubleClickEnabled(False)
-        self.setResizeEnabled(False)
+        # 允许自由调整窗口尺寸与最大化（适配多分辨率及 Wayland 边缘拖拽）
+        self.titleBar.maxBtn.setHidden(False)
+        self.titleBar.maxBtn.setDisabled(False)
+        self.titleBar.setDoubleClickEnabled(True)
+        self.setResizeEnabled(True)
+        self._edge_resize_cursor_active = False
 
         # 进度环（用于显示下载/更新进度）
         self.progress_ring = ProgressRing(self)
@@ -129,7 +131,10 @@ class MainWindow(FramelessWindow):
         self.resource_sync_status_label.hide()
         self.titleBar.hBoxLayout.insertWidget(3, self.resource_sync_status_label, 0, Qt.AlignLeft)
 
-        self.resize(1080, 600)
+        self.setMinimumSize(1060, 680)
+        self.resize(1160, 760)
+        self.setAttribute(Qt.WA_Hover, True)
+        self.setMouseTracking(True)
         # 恢复窗口位置
         saved_x = cfg.get_value("window_position_x", None)
         saved_y = cfg.get_value("window_position_y", None)
@@ -190,7 +195,7 @@ class MainWindow(FramelessWindow):
         self.vBoxLayout.addSpacing(10)
         self.vBoxLayout.addLayout(self.HBoxLayout, 0)
         self.vBoxLayout.addWidget(self.stackedWidget)
-        self.vBoxLayout.setContentsMargins(30, 20, 30, 0)
+        self.vBoxLayout.setContentsMargins(30, 20, 30, 8)
         self.pivot.setMaximumHeight(50)
 
         # Tab 切换逻辑：点击 Tab 时切换对应页面
@@ -215,37 +220,38 @@ class MainWindow(FramelessWindow):
         # 启动阶段先走软件更新检查，再决定是否继续执行资源同步。
         self.resource_sync_coordinator.start_startup_check()
 
-        # 判断是否需要降低缩放以适配小屏幕
-        screen_rect = self.screen().availableGeometry()  # 获取到的rect会经过缩放因子的缩放
-        self_rect = self.geometry()
-        if screen_rect.width() < self_rect.width() or screen_rect.height() < self_rect.height():
-            log.info("屏幕分辨率较小，自动降低缩放以适配界面，将在重启后生效")
-            screen_width = screen_rect.width() * cfg.zoom_scale / 100
-            screen_height = screen_rect.height() * cfg.zoom_scale / 100
-            scale_factor = int(min(screen_width / self_rect.width(), screen_height / self_rect.height()) * 100)
-            if scale_factor <= 0:
-                scale_factor = self.screen().logicalDotsPerInch() / 96 * 100
-            if scale_factor < 50:
-                scale_factor = 50
-                log.warning("计算得到的缩放因子小于最低预设值，调整为50%")
-            elif scale_factor < 75:
-                scale_factor = 50
-            elif scale_factor < 90:
-                scale_factor = 75
-            elif scale_factor < 100:
-                scale_factor = 90
-            elif scale_factor < 125:
-                scale_factor = 100
-            elif scale_factor < 150:
-                scale_factor = 125
-            elif scale_factor < 175:
-                scale_factor = 150
-            elif scale_factor < 200:
-                scale_factor = 175
-            else:
-                scale_factor = 200
-                log.warning("计算得到的缩放因子大于最高预设值，调整为200%")
-            cfg.set_value("zoom_scale", scale_factor)
+        # 判断是否需要降低缩放以适配小屏幕（跳过 offscreen 测试环境避免污染本地配置）
+        if QApplication.platformName() != "offscreen":
+            screen_rect = self.screen().availableGeometry()  # 获取到的rect会经过缩放因子的缩放
+            self_rect = self.geometry()
+            if screen_rect.width() < self_rect.width() or screen_rect.height() < self_rect.height():
+                log.info("屏幕分辨率较小，自动降低缩放以适配界面，将在重启后生效")
+                screen_width = screen_rect.width() * cfg.zoom_scale / 100
+                screen_height = screen_rect.height() * cfg.zoom_scale / 100
+                scale_factor = int(min(screen_width / self_rect.width(), screen_height / self_rect.height()) * 100)
+                if scale_factor <= 0:
+                    scale_factor = self.screen().logicalDotsPerInch() / 96 * 100
+                if scale_factor < 50:
+                    scale_factor = 50
+                    log.warning("计算得到的缩放因子小于最低预设值，调整为50%")
+                elif scale_factor < 75:
+                    scale_factor = 50
+                elif scale_factor < 90:
+                    scale_factor = 75
+                elif scale_factor < 100:
+                    scale_factor = 90
+                elif scale_factor < 125:
+                    scale_factor = 100
+                elif scale_factor < 150:
+                    scale_factor = 125
+                elif scale_factor < 175:
+                    scale_factor = 150
+                elif scale_factor < 200:
+                    scale_factor = 175
+                else:
+                    scale_factor = 200
+                    log.warning("计算得到的缩放因子大于最高预设值，调整为200%")
+                cfg.set_value("zoom_scale", scale_factor)
 
     def init_system_tray(self):
         """初始化系统托盘图标与点击事件。"""
@@ -537,6 +543,60 @@ class MainWindow(FramelessWindow):
                 return
         self.farming_interface.interface_left.hide_emergency_stop_overlay(close=True)
         return super().closeEvent(e)
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        if hasattr(self, "progress_ring"):
+            self.progress_ring.move(self.width() - 100, self.height() - 100)
+
+    def eventFilter(self, obj, event):
+        if IS_LINUX and getattr(self, "_isResizeEnabled", False):
+            et = event.type()
+            if et in (QEvent.MouseMove, QEvent.HoverMove, QEvent.MouseButtonPress) and isinstance(
+                obj, QWidget
+            ) and (obj is self or obj.window() is self):
+                if self.windowState() == Qt.WindowNoState:
+                    raw_pos = event.position().toPoint()
+                    local_pos = raw_pos if obj is self else obj.mapTo(self, raw_pos)
+                    border = 8
+                    edges = Qt.Edge(0)
+                    if local_pos.x() < border:
+                        edges |= Qt.LeftEdge
+                    if local_pos.x() >= self.width() - border:
+                        edges |= Qt.RightEdge
+                    if local_pos.y() < border:
+                        edges |= Qt.TopEdge
+                    if local_pos.y() >= self.height() - border:
+                        edges |= Qt.BottomEdge
+
+                    if et in (QEvent.MouseMove, QEvent.HoverMove):
+                        if edges in (Qt.LeftEdge | Qt.TopEdge, Qt.RightEdge | Qt.BottomEdge):
+                            self.setCursor(Qt.SizeFDiagCursor)
+                            self._edge_resize_cursor_active = True
+                        elif edges in (Qt.RightEdge | Qt.TopEdge, Qt.LeftEdge | Qt.BottomEdge):
+                            self.setCursor(Qt.SizeBDiagCursor)
+                            self._edge_resize_cursor_active = True
+                        elif edges in (Qt.TopEdge, Qt.BottomEdge):
+                            self.setCursor(Qt.SizeVerCursor)
+                            self._edge_resize_cursor_active = True
+                        elif edges in (Qt.LeftEdge, Qt.RightEdge):
+                            self.setCursor(Qt.SizeHorCursor)
+                            self._edge_resize_cursor_active = True
+                        elif self._edge_resize_cursor_active:
+                            self.unsetCursor()
+                            self._edge_resize_cursor_active = False
+                        return False
+
+                    if et == QEvent.MouseButtonPress and edges and event.button() == Qt.LeftButton:
+                        win = self.windowHandle()
+                        if win is not None and win.startSystemResize(edges):
+                            return True
+                        return False
+                elif self._edge_resize_cursor_active:
+                    self.unsetCursor()
+                    self._edge_resize_cursor_active = False
+                return False
+        return super().eventFilter(obj, event)
 
     def changeEvent(self, event):
         # 监听窗口状态改变事件
