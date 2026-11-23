@@ -45,14 +45,31 @@ class LinuxInput(AbstractInput, metaclass=SingletonMeta):
             self.backend
 
     @staticmethod
+    def _default_blank_coordinate() -> tuple[int, int]:
+        """返回远离屏幕角落与桌面顶部面板的安全游戏内空白坐标（1440p 基准缩放）。"""
+        scale = max(cfg.set_win_size, 720) / 1440
+        return (round(40 * scale), round(320 * scale))
+
+    @staticmethod
     def _window_is_ready() -> bool:
-        """窗口重建或冷启动期间不允许向桌面注入输入。"""
+        """窗口重建、冷启动或最小化期间不允许向桌面注入输入。"""
         try:
             left, top, right, bottom = screen.handle.rect(True)
         except Exception as error:
             log.debug(f"读取 Linux 游戏窗口区域失败，跳过输入: {error}")
             return False
-        return right > left and bottom > top
+        if right <= left or bottom <= top:
+            return False
+        if getattr(screen.handle, "_hwnd", 0) != 0 and getattr(screen.handle, "isMinimized", False) is True:
+            log.debug("检测到游戏窗口已最小化，跳过桌面点击并尝试恢复窗口")
+            restore = getattr(screen.handle, "restore", None)
+            if callable(restore):
+                try:
+                    restore(activate=True)
+                except Exception:
+                    pass
+            return False
+        return True
 
     @overload
     def pos_offset(self, x: int, y: int) -> tuple[int, int]: ...
@@ -151,14 +168,41 @@ class LinuxInput(AbstractInput, metaclass=SingletonMeta):
         self.backend.scroll(direction)
         return True
 
-    def mouse_click_blank(self, coordinate=(1, 1), times=1, move_back=False) -> bool:
-        x = coordinate[0] + random.randint(0, 10)
-        y = coordinate[1] + random.randint(0, 10)
+    def mouse_click_blank(
+        self,
+        coordinate: tuple[int, int] | None = None,
+        times: int = 1,
+        move_back: bool = False,
+    ) -> bool:
+        if not self._window_is_ready():
+            return False
+        if getattr(screen.handle, "_hwnd", 0) != 0 and getattr(screen.handle, "isActive", True) is False:
+            log.debug("游戏窗口未处于前台，跳过空白点击以避免误触桌面/开始菜单")
+            set_fg = getattr(screen.handle, "setForeground", None)
+            if callable(set_fg):
+                try:
+                    set_fg()
+                except Exception:
+                    pass
+            return False
+        if coordinate is None:
+            base_x, base_y = self._default_blank_coordinate()
+            x = base_x + random.randint(-8, 8)
+            y = base_y + random.randint(-8, 8)
+        else:
+            x = coordinate[0] + random.randint(0, 10)
+            y = coordinate[1] + random.randint(0, 10)
         return self.mouse_click(x, y, times=times, move_back=move_back)
 
-    def mouse_to_blank(self, coordinate=(1, 1), move_back=False) -> None:
+    def mouse_to_blank(
+        self,
+        coordinate: tuple[int, int] | None = None,
+        move_back: bool = False,
+    ) -> None:
         if not self._window_is_ready():
             return
+        if coordinate is None:
+            coordinate = self._default_blank_coordinate()
         previous = self.get_mouse_position() if move_back else None
         self.mouse_move(self.pos_offset(*coordinate))
         if previous is not None:

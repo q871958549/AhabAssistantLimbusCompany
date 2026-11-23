@@ -284,8 +284,10 @@ def Daily_task_wrapper(get_reward=None):
         thread_times = cfg.set_thread_count
         if get_reward and get_reward == "thread":
             thread_times -= 1
-        if cfg.config.use_continuous_combat and cfg.use_continuous_combat_select > 0:
-            max_times = cfg.use_continuous_combat_select
+        if cfg.config.use_continuous_combat:
+            configured = getattr(cfg, "use_continuous_combat_select", 1)
+            # 选项值为 1 表示按设定日常次数自动合并（单场上限 10 次）
+            max_times = 10 if configured <= 1 else configured
             _batch_combat(onetime_EXP_process, exp_times, max_times)
             _batch_combat(onetime_thread_process, thread_times, max_times)
         else:

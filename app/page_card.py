@@ -207,10 +207,10 @@ class PageDailyTask(PageCard):
             QT_TRANSLATE_NOOP("CheckBoxWithComboBox", "使用连续作战"),
             None,
             "use_continuous_combat_select",
-            tips=QT_TRANSLATE_NOOP("BaseCheckBox", "勾选后将使用连续作战模式，设置的值为最大连续作战场次"),
+            tips=QT_TRANSLATE_NOOP("BaseCheckBox", "勾选后将使用连续作战模式；选“按次数(上限10)”按日常次数自动合并，也可手动指定单场上限"),
         )
         self.coutinuous_combat.box.setFixedWidth(200)
-        self.coutinuous_combat.combo_box.setFixedWidth(100)
+        self.coutinuous_combat.combo_box.setFixedWidth(145)
         self.coutinuous_combat.add_items(coutinuous_times)
 
         self.targeted_teaming_EXP = BaseCheckBox(

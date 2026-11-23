@@ -357,7 +357,7 @@ def select_battle_team(num):
             auto.mouse_click(back_button[0], back_button[1])
     if identify_position := auto.find_element("teams/identify_assets.png", take_screenshot=True):
         position = [identify_position[0] - 2150 * scale, identify_position[1] + 215 * scale]
-        auto.mouse_click(1, 1)
+        auto.mouse_click_blank()
         my_position[0] += position[0]
         my_position[1] += position[1]
         auto.mouse_click(my_position[0], my_position[1])
@@ -427,7 +427,7 @@ def select_battle_team(num):
                 sleep(0.5)
                 return True
             else:
-                auto.mouse_click(1, 1)
+                auto.mouse_click_blank()
                 log.warning(
                     f"找不到队伍 # {num}（若已修改游戏内编队名称，请在“设置 -> 选择队伍方式”中切换为“使用队伍序号”，或为该队伍设置备注名）"
                 )

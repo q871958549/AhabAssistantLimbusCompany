@@ -334,7 +334,7 @@ def test_select_battle_team_named_matches_remark_name_and_closes_when_missing(mo
     shot = _make_dropdown_shot()
     swipes = []
     actions = []
-    clicks = []
+    blank_clicks = []
 
     monkeypatch.setattr(team_formation, "sleep", lambda _s: None)
     monkeypatch.setattr(team_formation.cfg, "set_win_size", 1440)
@@ -366,7 +366,12 @@ def test_select_battle_team_named_matches_remark_name_and_closes_when_missing(mo
         "mouse_swipe_for_team_scroll",
         lambda *args, **kwargs: swipes.append((args, kwargs)),
     )
-    monkeypatch.setattr(team_formation.auto, "mouse_click", lambda x, y: clicks.append((x, y)))
+    monkeypatch.setattr(team_formation.auto, "mouse_click", lambda *_args: None)
+    monkeypatch.setattr(
+        team_formation.auto,
+        "mouse_click_blank",
+        lambda *_args, **_kw: blank_clicks.append(True) or True,
+    )
     monkeypatch.setattr(
         team_formation.auto,
         "mouse_action_with_pos",
@@ -377,9 +382,9 @@ def test_select_battle_team_named_matches_remark_name_and_closes_when_missing(mo
     assert swipes == []
     assert actions == [((70.0, 370.0), False)]
 
-    # 未找到目标编队时到达底部即早停并关闭下拉框。
+    # 未找到目标编队时到达底部即早停并点击安全空白处关闭下拉框。
     assert team_formation.select_battle_team(9) is False
-    assert clicks[-1] == (1, 1)
+    assert len(blank_clicks) >= 2
 
 
 def test_emergency_stop_overlay_and_hotkey_translation():
@@ -449,3 +454,213 @@ def test_stop_path_skips_simulator_cleanup_when_simulator_disabled(monkeypatch):
     clear_cache_mock.assert_called_once()
     reset_win_mock.assert_not_called()
     sim_clean_mock.assert_not_called()
+
+
+def test_daily_task_wrapper_uses_continuous_combat_when_select_is_default_1(monkeypatch):
+    from tasks.base import script_task_scheme
+
+    exp_calls = []
+    thread_calls = []
+    monkeypatch.setattr(script_task_scheme, "back_init_menu", lambda: None)
+    monkeypatch.setattr(script_task_scheme, "make_enkephalin_module", lambda: None)
+    monkeypatch.setattr(script_task_scheme, "onetime_EXP_process", lambda combat_count=1: exp_calls.append(combat_count))
+    monkeypatch.setattr(
+        script_task_scheme, "onetime_thread_process", lambda combat_count=1: thread_calls.append(combat_count)
+    )
+    monkeypatch.setattr(script_task_scheme.cfg, "set_EXP_count", 2)
+    monkeypatch.setattr(script_task_scheme.cfg, "set_thread_count", 3)
+    monkeypatch.setattr(
+        script_task_scheme.cfg,
+        "config",
+        SimpleNamespace(use_continuous_combat=True, use_continuous_combat_select=1),
+    )
+
+    script_task_scheme.Daily_task_wrapper()()
+    assert exp_calls == [2]
+    assert thread_calls == [3]
+
+    # 显式限定单场最大 2 次时，3 次纽本应拆分为 2 + 1。
+    exp_calls.clear()
+    thread_calls.clear()
+    monkeypatch.setattr(script_task_scheme.cfg.config, "use_continuous_combat_select", 2)
+    script_task_scheme.Daily_task_wrapper()()
+    assert exp_calls == [2]
+    assert thread_calls == [2, 1]
+
+
+def test_prepare_continuous_combat_count_reads_ocr_and_tops_up(monkeypatch):
+    from tasks.daily import luxcavation
+
+    shot = _make_dropdown_shot()
+    clicks = []
+    ocr_calls = [0]
+
+    monkeypatch.setattr(luxcavation, "sleep", lambda _s: None)
+    monkeypatch.setattr(luxcavation.cfg, "set_win_size", 1440)
+    monkeypatch.setattr(luxcavation.auto, "screenshot", shot, raising=False)
+    monkeypatch.setattr(luxcavation.auto, "take_screenshot", lambda: shot)
+    monkeypatch.setattr(
+        luxcavation.auto,
+        "click_element",
+        lambda target, **_kw: (955, 450) if target == "luxcavation/thread_continuous_combat_show_box.png" else None,
+    )
+    monkeypatch.setattr(
+        luxcavation.auto,
+        "find_element",
+        lambda target, **_kw: (873, 519) if target == "luxcavation/continuous_combat_up_box.png" else None,
+    )
+
+    def fake_ocr(_t, my_crop=None, only_text=False):
+        if not only_text:
+            return None
+        ocr_calls[0] += 1
+        # 第1次(打开前): ×1；第2次(补点验证时模拟丢了一次点击): ×2
+        return ["连续进行×1"] if ocr_calls[0] == 1 else ["连续进行×2"]
+
+    monkeypatch.setattr(luxcavation.auto, "find_text_element", fake_ocr)
+    monkeypatch.setattr(luxcavation.auto, "mouse_click", lambda x, y: clicks.append((x, y)))
+
+    assert luxcavation._prepare_continuous_combat_count(3, "Thread") is True
+    # 展开点 1 次 (955, 450) + 初次加 2 次 + 补点 1 次 = 4 次点击
+    assert clicks[0] == (955, 450)
+    assert clicks[1:] == [(873, 519), (873, 519), (873, 519)]
+
+
+def test_thread_luxcavation_scrolls_and_prefers_lv60_over_lv50(monkeypatch):
+    from tasks.daily import luxcavation
+
+    top_shot = _make_dropdown_shot(color=30, stripe=True)
+    mid_shot = _make_dropdown_shot(color=70, stripe=False)
+    bottom_shot = _make_dropdown_shot(color=110, stripe=True)
+    frames = [top_shot, mid_shot, bottom_shot]
+    swipe_idx = [0]
+    clicks = []
+    swipes = []
+
+    def fake_swipe(x, y, dy=0, duration=0.25):
+        swipes.append((x, y, dy, duration))
+        if swipe_idx[0] < len(frames) - 1:
+            swipe_idx[0] += 1
+
+    monkeypatch.setattr(luxcavation, "sleep", lambda _s: None)
+    monkeypatch.setattr(luxcavation.cfg, "set_win_size", 1440)
+    monkeypatch.setattr(luxcavation.auto, "screenshot", bottom_shot, raising=False)
+
+    entered = [False]
+
+    def fake_take():
+        shot = frames[swipe_idx[0]]
+        luxcavation.auto.screenshot = shot
+        return shot
+
+    def fake_find_element(target, find_type="image", **_kw):
+        if target == "teams/identify_assets.png":
+            return (2400, 355) if entered[0] else None
+        if target == "luxcavation/thread_consume.png":
+            if find_type == "image_with_multiple_targets":
+                # 故意把 Lv50 放在 Lv60 前面，验证按等级降序优先点 Lv60
+                return [(1614, 797), (1614, 1002), (1614, 593)]
+            return (1614, 797)
+        if target == "luxcavation/continuous_combat_up_box.png":
+            return (873, 519)
+        return None
+
+    def fake_click_element(target, **_kw):
+        if target == "luxcavation/thread_enter_up80_assets.png":
+            return (849, 874)
+        if target == "luxcavation/thread_continuous_combat_show_box.png":
+            return (955, 450)
+        return None
+
+    def fake_ocr(_t, my_crop=None, only_text=False):
+        if not only_text or my_crop is None:
+            return None
+        y_mid = (my_crop[1] + my_crop[3]) / 2
+        if y_mid < 420:
+            return ["连续进行×3"]
+        if y_mid < 650:
+            return ["推荐等级Lv40"]
+        if y_mid < 850:
+            return ["推荐等级Lv50"]
+        return ["推荐等级Lv60"]
+
+    def fake_click(x, y):
+        clicks.append((x, y))
+        if y > 920 and x > 1500:
+            entered[0] = True
+
+    monkeypatch.setattr(luxcavation.auto, "take_screenshot", fake_take)
+    monkeypatch.setattr(luxcavation.auto, "find_element", fake_find_element)
+    monkeypatch.setattr(luxcavation.auto, "click_element", fake_click_element)
+    monkeypatch.setattr(luxcavation.auto, "find_text_element", fake_ocr)
+    monkeypatch.setattr(luxcavation.auto, "mouse_swipe_for_scroll", fake_swipe)
+    monkeypatch.setattr(luxcavation.auto, "mouse_click", fake_click)
+    monkeypatch.setattr(luxcavation.auto, "mouse_to_blank", lambda: None)
+
+    luxcavation.thread_luxcavation(combat_count=3)
+
+    # 滚动到底部（经历 3 帧变化后 1 次不变停止）
+    assert len(swipes) == 3
+    # 首个尝试点击的关卡入口必须对应 Lv60 (cx=1614, cy=1002 -> click=(1596, 957))
+    assert (1596, 957) in clicks
+
+
+def test_linux_blank_coordinates_avoid_top_left_corner_and_block_desktop_clicks(monkeypatch):
+    from module.automation.input_handlers import linux_input
+
+    monkeypatch.setattr(linux_input, "is_wayland_session", lambda: False)
+    monkeypatch.setattr(linux_input.cfg, "set_win_size", 1440)
+    handler = object.__new__(linux_input.LinuxInput)
+    handler.wait_pause = lambda: None
+    handler.get_mouse_position = lambda: (500, 500)
+
+    clicked = []
+    moved = []
+    backend = SimpleNamespace(
+        click=lambda x, y: clicked.append((x, y)),
+        moveTo=lambda x, y, duration=0: moved.append((x, y)),
+    )
+    monkeypatch.setattr(linux_input, "pyautogui", backend)
+
+    # 1. 前台游戏窗口：默认空白点远离左上角 (0..50, 0..50) 开始菜单
+    active_handle = SimpleNamespace(
+        _hwnd=12345,
+        rect=lambda _c=True: (0, 0, 2560, 1440),
+        monitor_info={"Monitor": (0, 0, 2560, 1440)},
+        isMinimized=False,
+        isActive=True,
+    )
+    monkeypatch.setattr(linux_input.screen, "handle", active_handle)
+    assert handler.mouse_click_blank() is True
+    assert 20 <= clicked[0][0] <= 70
+    assert clicked[0][1] >= 250
+
+    handler.mouse_to_blank()
+    assert moved[0] == (40, 320)
+
+    # 2. 最小化到桌面时禁止输入并尝试恢复窗口
+    restore_mock = Mock()
+    minimized_handle = SimpleNamespace(
+        _hwnd=12345,
+        rect=lambda _c=True: (0, 0, 2560, 1440),
+        monitor_info={"Monitor": (0, 0, 2560, 1440)},
+        isMinimized=True,
+        restore=restore_mock,
+    )
+    monkeypatch.setattr(linux_input.screen, "handle", minimized_handle)
+    assert handler.mouse_click_blank() is False
+    restore_mock.assert_called_once_with(activate=True)
+
+    # 3. 切到桌面/非前台时禁止向桌面触发空白点击
+    fg_mock = Mock()
+    bg_handle = SimpleNamespace(
+        _hwnd=12345,
+        rect=lambda _c=True: (0, 0, 2560, 1440),
+        monitor_info={"Monitor": (0, 0, 2560, 1440)},
+        isMinimized=False,
+        isActive=False,
+        setForeground=fg_mock,
+    )
+    monkeypatch.setattr(linux_input.screen, "handle", bg_handle)
+    assert handler.mouse_click_blank() is False
+    fg_mock.assert_called_once()
