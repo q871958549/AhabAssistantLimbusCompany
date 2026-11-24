@@ -514,9 +514,9 @@ class FarmingInterfaceLeft(QWidget):
 
     def __init_layout(self):
         self.setting_options.addWidget(self.set_windows)
+        self.setting_options.addWidget(self.buy_enkephalin)
         self.setting_options.addWidget(self.daily_task)
         self.setting_options.addWidget(self.get_reward)
-        self.setting_options.addWidget(self.buy_enkephalin)
         self.setting_options.addWidget(self.mirror)
         self.setting_options.addWidget(self.resonate_with_Ahab)
         self.setting_layout.addLayout(self.setting_options)

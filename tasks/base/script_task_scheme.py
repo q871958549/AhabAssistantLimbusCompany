@@ -325,6 +325,24 @@ def Daily_task_wrapper(get_reward=None):
     return wrapper
 
 
+def build_script_task_plan(get_reward=None) -> list:
+    """编排单次脚本任务执行顺序：狂气换体 -> 日常任务 -> 领取奖励 -> 坐牢镜牢。
+
+    先执行狂气换体（同步合成脑啡肽模块），再执行日常刷本，最后统一领取奖励，
+    可避免日常缺饼，并确保“制作脑啡肽模块1次”等通行证任务在领奖前已完成、不漏领。
+    """
+    task_list = []
+    if cfg.buy_enkephalin:
+        task_list.append(Buy_enkephalin)
+    if cfg.daily_task:
+        task_list.append(Daily_task_wrapper(get_reward=get_reward))
+    if cfg.get_reward:
+        task_list.append(to_get_reward)
+    if cfg.mirror:
+        task_list.append(Mirror_task)
+    return task_list
+
+
 def Buy_enkephalin():
     times = cfg.set_lunacy_to_enkephalin
     back_init_menu()
@@ -425,22 +443,7 @@ def script_task() -> None | int:
     if auto.click_element("battle/turn_assets.png", take_screenshot=True):
         get_reward = battle.fight()
 
-    task_list = []
-    # 执行日常刷本任务
-    if cfg.daily_task:
-        task_list.append(Daily_task_wrapper(get_reward=get_reward))
-
-    # 执行奖励领取任务
-    if cfg.get_reward:
-        task_list.append(to_get_reward)
-
-    # 执行狂气换饼任务
-    if cfg.buy_enkephalin:
-        task_list.append(Buy_enkephalin)
-
-    # 执行镜牢任务
-    if cfg.mirror:
-        task_list.append(Mirror_task)
+    task_list = build_script_task_plan(get_reward=get_reward)
 
     for task in task_list:
         task()

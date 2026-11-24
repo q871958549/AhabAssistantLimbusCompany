@@ -992,3 +992,149 @@ def test_farming_center_daily_page_fits_without_clipping_and_window_resizes(monk
     assert resize_calls == [Qt.RightEdge | Qt.BottomEdge]
     win_stub.close()
     fi.close()
+
+
+def test_lunacy_to_enkephalin_clears_hover_and_fast_chains_purchases(monkeypatch):
+    from tasks.base import make_enkephalin_module as mem
+
+    shot = Image.new("L", (2560, 1440), 40)
+    craft_calls = []
+    take_calls = [0]
+    stage = [0]  # 0: 26, 1: 52, 2: 78
+    hovered_confirm = [False]
+
+    def fake_craft(cancel=True, skip=True, *, task_name="体力换饼"):
+        craft_calls.append((cancel, skip, task_name))
+        return True
+
+    def fake_take():
+        take_calls[0] += 1
+        return shot
+
+    def fake_find(target, **_kw):
+        costs = {0: "26", 1: "52", 2: "78"}
+        return (1227, 586) if target == f"enkephalin/lunacy_spend_{costs[stage[0]]}_assets.png" else None
+
+    def fake_click_element(target, **_kw):
+        if target == "enkephalin/enkephalin_confirm_assets.png":
+            # 模拟未移开光标导致确认按钮悬停变橙（相似度 0.27 无法匹配）
+            if hovered_confirm[0]:
+                return False
+            hovered_confirm[0] = True
+            stage[0] += 1
+            return True
+        if target in ("enkephalin/use_lunacy_assets.png", "enkephalin/enkephalin_cancel_assets.png"):
+            return True
+        return False
+
+    def fake_to_blank():
+        hovered_confirm[0] = False
+
+    monkeypatch.setattr(mem, "sleep", lambda _s: None)
+    monkeypatch.setattr(mem, "make_enkephalin_module", fake_craft)
+    monkeypatch.setattr(mem, "retry", lambda: True)
+    monkeypatch.setattr(mem.cfg, "Dr_Grandet_mode", False)
+    monkeypatch.setattr(mem.cfg, "set_win_size", 1440)
+    monkeypatch.setattr(mem.auto, "take_screenshot", fake_take)
+    monkeypatch.setattr(mem.auto, "find_element", fake_find)
+    monkeypatch.setattr(mem.auto, "click_element", fake_click_element)
+    monkeypatch.setattr(mem.auto, "mouse_to_blank", fake_to_blank)
+    monkeypatch.setattr(mem.auto, "find_language_text", lambda *_a, **_kw: False)
+
+    mem.lunacy_to_enkephalin(times=2)
+
+    assert stage[0] == 2
+    # retry() 后复用截图，仅首轮调用一次 take_screenshot，无 27 秒悬停死循环
+    assert take_calls[0] == 1
+    assert craft_calls == [(False, False, "狂气换体"), (True, False, "体力换饼")]
+
+
+def test_lunacy_to_enkephalin_falls_back_to_confirm_ocr_when_hovered(monkeypatch):
+    from tasks.base import make_enkephalin_module as mem
+
+    shot = Image.new("L", (2560, 1440), 40)
+    stage = [0]
+    ocr_clicks = []
+
+    def fake_find(target, **_kw):
+        costs = {0: "26", 1: "52", 2: "78"}
+        return (1227, 586) if target == f"enkephalin/lunacy_spend_{costs[stage[0]]}_assets.png" else None
+
+    def fake_click_element(target, **_kw):
+        if target == "enkephalin/enkephalin_confirm_assets.png":
+            return False
+        return target in ("enkephalin/use_lunacy_assets.png", "enkephalin/enkephalin_cancel_assets.png")
+
+    def fake_mouse_click(x, y):
+        ocr_clicks.append((x, y))
+        stage[0] += 1
+        return True
+
+    monkeypatch.setattr(mem, "sleep", lambda _s: None)
+    monkeypatch.setattr(mem, "make_enkephalin_module", lambda **_kw: True)
+    monkeypatch.setattr(mem, "retry", lambda: True)
+    monkeypatch.setattr(mem.cfg, "Dr_Grandet_mode", False)
+    monkeypatch.setattr(mem.cfg, "set_win_size", 1440)
+    monkeypatch.setattr(mem.auto, "take_screenshot", lambda: shot)
+    monkeypatch.setattr(mem.auto, "find_element", fake_find)
+    monkeypatch.setattr(mem.auto, "click_element", fake_click_element)
+    monkeypatch.setattr(mem.auto, "mouse_to_blank", lambda: None)
+    monkeypatch.setattr(
+        mem.auto,
+        "find_language_text",
+        lambda zh, _en, my_crop=None: [170, 50] if zh == "确认" and my_crop is not None else False,
+    )
+    monkeypatch.setattr(mem.auto, "mouse_click", fake_mouse_click)
+
+    mem.lunacy_to_enkephalin(times=2)
+
+    assert stage[0] == 2
+    assert ocr_clicks == [(1470, 1065), (1470, 1065)]
+
+
+def test_lunacy_to_enkephalin_skips_second_craft_if_nothing_purchased(monkeypatch):
+    from tasks.base import make_enkephalin_module as mem
+
+    shot = Image.new("L", (2560, 1440), 40)
+    craft_calls = []
+
+    monkeypatch.setattr(mem, "sleep", lambda _s: None)
+    monkeypatch.setattr(mem, "make_enkephalin_module", lambda **kw: craft_calls.append(kw) or True)
+    monkeypatch.setattr(mem, "retry", lambda: True)
+    monkeypatch.setattr(mem.cfg, "Dr_Grandet_mode", False)
+    monkeypatch.setattr(mem.auto, "take_screenshot", lambda: shot)
+    monkeypatch.setattr(mem.auto, "find_element", lambda *_a, **_kw: None)
+    monkeypatch.setattr(mem.auto, "click_element", lambda *_a, **_kw: True)
+    monkeypatch.setattr(mem.auto, "mouse_to_blank", lambda: None)
+
+    mem.lunacy_to_enkephalin(times=2)
+
+    assert len(craft_calls) == 1
+
+
+def test_build_script_task_plan_runs_refill_and_daily_before_rewards(monkeypatch):
+    from tasks.base import script_task_scheme
+
+    monkeypatch.setattr(script_task_scheme.cfg, "buy_enkephalin", True)
+    monkeypatch.setattr(script_task_scheme.cfg, "daily_task", True)
+    monkeypatch.setattr(script_task_scheme.cfg, "get_reward", True)
+    monkeypatch.setattr(script_task_scheme.cfg, "mirror", True)
+
+    plan = script_task_scheme.build_script_task_plan()
+    assert len(plan) == 4
+    assert plan[0] is script_task_scheme.Buy_enkephalin
+    assert plan[1].__name__ == "wrapper"  # Daily_task_wrapper closure
+    assert plan[2] is script_task_scheme.to_get_reward
+    assert plan[3] is script_task_scheme.Mirror_task
+
+    # 验证左侧 UI 选项排布与实际执行顺序一致
+    app = QApplication.instance() or QApplication([])
+    assert app is not None
+    monkeypatch.setattr(farming_interface.FarmingInterface, "_listener_start", lambda _self: None)
+    fi = farming_interface.FarmingInterface()
+    layout = fi.interface_left.setting_options
+    widgets = [layout.itemAt(i).widget() for i in range(layout.count())]
+    assert widgets.index(fi.interface_left.buy_enkephalin) < widgets.index(fi.interface_left.daily_task)
+    assert widgets.index(fi.interface_left.daily_task) < widgets.index(fi.interface_left.get_reward)
+    assert widgets.index(fi.interface_left.get_reward) < widgets.index(fi.interface_left.mirror)
+    fi.close()

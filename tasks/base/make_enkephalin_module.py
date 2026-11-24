@@ -7,6 +7,34 @@ from module.logger import log
 
 from .retry import retry
 
+_ENKEPHALIN_CONFIRM_ROI_REF = (1300, 1015, 1760, 1125)
+
+
+def _click_enkephalin_confirm() -> bool:
+    """点击补充脑啡肽确认按钮，并在点击后移开光标避免悬停高亮影响下一次模板识别。"""
+    if auto.click_element("enkephalin/enkephalin_confirm_assets.png"):
+        auto.mouse_to_blank()
+        return True
+    # 光标停留在“确认”按钮上时会触发橙色高亮导致相似度骤降，先移开光标重拍再试
+    auto.mouse_to_blank()
+    sleep(0.15)
+    if auto.take_screenshot() is not None and auto.click_element("enkephalin/enkephalin_confirm_assets.png"):
+        auto.mouse_to_blank()
+        return True
+    scale = cfg.set_win_size / 1440
+    roi = (
+        round(_ENKEPHALIN_CONFIRM_ROI_REF[0] * scale),
+        round(_ENKEPHALIN_CONFIRM_ROI_REF[1] * scale),
+        round(_ENKEPHALIN_CONFIRM_ROI_REF[2] * scale),
+        round(_ENKEPHALIN_CONFIRM_ROI_REF[3] * scale),
+    )
+    pos = auto.find_language_text("确认", "Confirm", my_crop=roi)
+    if pos:
+        auto.mouse_click(roi[0] + pos[0], roi[1] + pos[1])
+        auto.mouse_to_blank()
+        return True
+    return False
+
 
 def get_the_timing(return_time=False):
     if module_position := auto.find_element("enkephalin/lunacy_assets.png", take_screenshot=True):
@@ -154,16 +182,18 @@ def make_enkephalin_module(cancel=True, skip=True, *, task_name: str = "体力�
             "enkephalin/all_in_assets.png",
             threshold=all_in_threshold,
         ):
+            auto.mouse_to_blank()
             sleep(0.2)
             if auto.take_screenshot() is None:
                 continue
-            auto.click_element("enkephalin/enkephalin_confirm_assets.png")
+            _click_enkephalin_confirm()
             sleep(0.4)
             if retry() is False:
                 log.error(f"{task_name}时因网络原因执行失败")
                 return False
             if cancel:
                 auto.click_element("enkephalin/enkephalin_cancel_assets.png")
+                auto.mouse_to_blank()
             return True
         elif panel_visible:
             # 如果可见换体界面但不可见全换按钮, 则说明上次操作未恢复初始界面
@@ -176,9 +206,12 @@ def make_enkephalin_module(cancel=True, skip=True, *, task_name: str = "体力�
 
 @begin_and_finish_time_log(task_name="狂气换体", calculate_time=False)
 def lunacy_to_enkephalin(times=0):
+    if times <= 0:
+        return
     make_enkephalin_module(cancel=False, skip=False, task_name="狂气换体")
     auto.click_element("enkephalin/use_lunacy_assets.png")
-    sleep(0.5)
+    auto.mouse_to_blank()
+    sleep(0.35)
     Grandet = False
     lunacy_map = {
         1: "26",
@@ -188,12 +221,19 @@ def lunacy_to_enkephalin(times=0):
     forward = True
     # 前向模式标识 处于判断当前换体次数时
     time = 1
-    while time < times + 1:
-        if auto.take_screenshot() is None:
-            sleep(0.5)
+    need_screenshot = True
+    purchased_count = 0
+    max_attempts = max(12, times * 6)
+    attempts = 0
+    while time < times + 1 and attempts < max_attempts:
+        attempts += 1
+        if need_screenshot:
             if auto.take_screenshot() is None:
-                log.error("狂气换体时截图失败")
-                break
+                sleep(0.5)
+                if auto.take_screenshot() is None:
+                    log.error("狂气换体时截图失败")
+                    break
+        need_screenshot = True
         used_lunacy = lunacy_map.get(time)
         if not used_lunacy:
             log.error(f"无法识别的狂气换体次数: {time}")
@@ -208,11 +248,16 @@ def lunacy_to_enkephalin(times=0):
                         break
                     sleep(2)
                 Grandet = True
-            auto.click_element("enkephalin/enkephalin_confirm_assets.png")
-            sleep(1)
+            if not _click_enkephalin_confirm():
+                log.debug(f"狂气换体第 {time} 次未找到确认按钮，重试")
+                continue
+            sleep(0.45)
             if retry() is False:
                 log.error("狂气换体时重试失败")
                 break
+            purchased_count += 1
+            # retry() 已捕获提交后的新截图，下轮直接复用，无需额外等待截图间隔
+            need_screenshot = False
         elif not forward:
             forward = True
             # 非前向模式时, 遇到寻找失败可能是上一次点击时出错
@@ -227,9 +272,12 @@ def lunacy_to_enkephalin(times=0):
             # 如果是非前向模式, 则说明至少换过一次体力
             if auto.find_element(lunacy_asset):
                 # 如果仍然可见, 则说明换体失败, 继续尝试
+                need_screenshot = True
                 continue
 
         time += 1
     auto.click_element("enkephalin/enkephalin_cancel_assets.png")
-    sleep(1)
-    make_enkephalin_module(skip=False)
+    auto.mouse_to_blank()
+    if purchased_count > 0:
+        sleep(0.5)
+        make_enkephalin_module(skip=False)
