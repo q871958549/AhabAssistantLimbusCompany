@@ -1,7 +1,9 @@
+import ctypes
 import random
+import threading
 from datetime import datetime
 from threading import Event
-from time import sleep, time
+from time import time
 
 from playsound3 import playsound
 from PySide6.QtCore import QT_TRANSLATE_NOOP, QMutex, QThread
@@ -14,6 +16,7 @@ from module.decorator.decorator import begin_and_finish_time_log
 from module.game_and_screen import game_process, screen
 from module.logger import log
 from module.my_error.my_error import (
+    ScriptStopInterrupt,
     backMainWinError,
     cannotOperateGameError,
     netWorkUnstableError,
@@ -171,14 +174,14 @@ def init_game():
             # screen.init_handle() 统一负责首次启动，避免这里先启动一次、
             # init_handle() 再因暂时看不到进程而重复拉起 Steam。
             while not screen.init_handle():
-                sleep(10)
+                auto.sleep(10)
             auto.prepare_input()
             if cfg.set_windows:
                 screen.set_win()
             return
         game_process.start_game()
         while not screen.init_handle():
-            sleep(10)
+            auto.sleep(10)
         if cfg.set_windows:
             screen.set_win()
 
@@ -493,17 +496,52 @@ def script_task() -> None | int:
         return 0
 
 
+def _inject_async_exception(thread_id: int | None, exc_type: type[BaseException]) -> bool:
+    """向仍在运行的目标 Python 线程注入异步异常，促使阻塞逻辑安全展开退出。"""
+    if not thread_id:
+        return False
+    res = ctypes.pythonapi.PyThreadState_SetAsyncExc(
+        ctypes.c_ulong(thread_id),
+        ctypes.py_object(exc_type),
+    )
+    if res == 0:
+        return False
+    if res > 1:
+        ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(thread_id), ctypes.c_void_p(0))
+        log.error(f"向线程 {thread_id} 注入急停异常返回异常计数: {res}")
+        return False
+    return True
+
+
 class my_script_task(QThread):
     def __init__(self):
         # 初始化，构造函数
         super().__init__()
         self.mutex = QMutex()
+        self.exception = None
+        self._state_lock = threading.Lock()
+        self._py_tid: int | None = None
+        self._allow_async_interrupt = False
+        self._stop_requested = False
 
     def run(self):
         self.mutex.lock()
-
+        self.exception = None
         try:
+            with self._state_lock:
+                if self._stop_requested:
+                    self.exception = userStopError("用户手动急停")
+                    log.info("脚本启动前已收到急停请求，已安全退出")
+                    return
+                auto.clear_stop()
+                battle.running = True
+                self._py_tid = threading.get_ident()
+                self._allow_async_interrupt = True
+
             self._run()
+        except ScriptStopInterrupt as e:
+            self.exception = userStopError(str(e))
+            log.info("脚本已响应急停并安全退出")
         except (
             ConnectionError,
             userStopError,
@@ -519,21 +557,47 @@ class my_script_task(QThread):
         ) as e:
             self.exception = e
         except Exception as e:
-            self.exception = e
-            log.exception("脚本线程执行失败")
+            if self._stop_requested or auto.is_stop_requested():
+                self.exception = userStopError("用户手动急停")
+                log.info("脚本已响应急停并安全退出")
+            else:
+                self.exception = e
+                log.exception("脚本线程执行失败")
+        except BaseException as e:
+            if self._stop_requested or auto.is_stop_requested():
+                self.exception = userStopError("用户手动急停")
+                log.info("脚本已响应急停并安全退出")
+            else:
+                self.exception = e
+                log.exception("脚本线程异常中断")
         finally:
+            with self._state_lock:
+                self._allow_async_interrupt = False
+                self._py_tid = None
             retry_monitor.stop()
+            auto.clear_stop()
             self.mutex.unlock()
 
-    def terminate(self):
-        retry_monitor.stop()
-        super().terminate()
-        # TerminateThread 不会释放被杀线程持有的 RLock,换新锁防止后续任务取锁永久阻塞
-        auto.reset_safety_locks()
+    def nudge_stop(self) -> bool:
+        """向仍在退出途中的脚本线程补发异步急停中断，绝不强杀线程。"""
+        with self._state_lock:
+            if not self._allow_async_interrupt or self._py_tid is None:
+                return False
+            tid = self._py_tid
+        return _inject_async_exception(tid, ScriptStopInterrupt)
 
-    """def stop(self):
-        self.running=False
-        self.finished_signal.emit()"""
+    def request_stop(self) -> None:
+        """以协作标志 + 异步异常安全停止脚本线程，彻底避免强杀导致的 RLock 死锁。"""
+        with self._state_lock:
+            self._stop_requested = True
+            battle.running = False
+            auto.request_stop()
+        retry_monitor.stop(wait=False)
+        self.nudge_stop()
+
+    def terminate(self):
+        """覆盖 QThread.terminate：改用安全急停替代危险的线程强杀。"""
+        self.request_stop()
 
     def _run(self):
         keep_awake_enabled = bool(cfg.get_value("experimental_keep_screen_awake", False))
@@ -544,9 +608,12 @@ class my_script_task(QThread):
             if ret == 0:
                 mediator.kill_signal.emit()
         finally:
+            with self._state_lock:
+                self._allow_async_interrupt = False
             if keep_awake_enabled:
-                # 先切回 AALC 再释放线程级防息屏，避免游戏仍持有前台时继续阻止息屏。
-                mediator.request_focus.emit()
-                self.msleep(800)  # 覆盖 WinRT toast 异步归还焦点（延迟约 600ms），再释放防息屏
+                if not (self._stop_requested or auto.is_stop_requested()):
+                    # 先切回 AALC 再释放线程级防息屏，避免游戏仍持有前台时继续阻止息屏。
+                    mediator.request_focus.emit()
+                    self.msleep(800)  # 覆盖 WinRT toast 异步归还焦点（延迟约 600ms），再释放防息屏
                 apply_power_keep_awake(False)
             auto.clear_img_cache()

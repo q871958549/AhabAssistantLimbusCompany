@@ -1,6 +1,8 @@
-from time import sleep, time
+import threading
+from time import time
 
 from module.logger import log
+from module.my_error.my_error import ScriptStopInterrupt
 
 
 class AbstractInput:
@@ -12,29 +14,59 @@ class AbstractInput:
     def __init__(self) -> None:
         self.is_pause: bool = False
         self.restore_time: float | None = None
+        self._stop_event: threading.Event | None = None
+        self._pause_event = threading.Event()
+        self._pause_event.set()
+
+    def bind_stop_event(self, stop_event: threading.Event) -> None:
+        """绑定急停事件，确保暂停等待可被急停立即唤醒。"""
+        self._stop_event = stop_event
+
+    def _get_pause_event(self) -> threading.Event:
+        event = getattr(self, "_pause_event", None)
+        if event is None:
+            event = threading.Event()
+            if not self.is_pause:
+                event.set()
+            self._pause_event = event
+        return event
 
     def set_pause(self) -> None:
         """
         设置暂停状态
         """
         self.is_pause = not self.is_pause  # 设置暂停状态
+        pause_event = self._get_pause_event()
         if self.is_pause:
+            pause_event.clear()
             msg = "操作将在下一次点击时暂停"
         else:
+            pause_event.set()
             msg = "继续操作"
         log.info(msg)
 
+    def clear_pause_for_stop(self) -> None:
+        """急停时静默解除暂停并立即唤醒 wait_pause。"""
+        self.is_pause = False
+        self._get_pause_event().set()
+
     def wait_pause(self) -> None:
         """
-        当处于暂停状态时堵塞的进行等待
+        当处于暂停状态时阻塞等待；收到继续或急停信号时立即响应。
         """
-        pause_identity = False
+        stop_event = getattr(self, "_stop_event", None)
+        if stop_event is not None and stop_event.is_set():
+            raise ScriptStopInterrupt("用户手动急停")
+        pause_logged = False
+        pause_event = self._get_pause_event()
         while self.is_pause:
-            if pause_identity is not False:
+            if not pause_logged:
                 log.info("AALC 已暂停")
-                pause_identity = True
-            sleep(1)
+                pause_logged = True
+            pause_event.wait(timeout=0.1)
             self.restore_time = time()
+            if stop_event is not None and stop_event.is_set():
+                raise ScriptStopInterrupt("用户手动急停")
 
     def mouse_click(self, x, y, times=1, move_back=False) -> bool:
         """在指定坐标上执行点击操作

@@ -7,7 +7,11 @@ from PIL import Image, ImageDraw
 from PySide6.QtWidgets import QApplication
 
 from app import farming_interface
-from app.widget.emergency_stop_bar import EmergencyStopOverlay, to_qt_key_sequence
+from app.widget.emergency_stop_bar import (
+    EmergencyStopOverlay,
+    format_elapsed_duration,
+    to_qt_key_sequence,
+)
 from tasks.base import retry as retry_module
 from tasks.daily import get_prize
 from tasks.teams import team_formation
@@ -392,6 +396,9 @@ def test_emergency_stop_overlay_and_hotkey_translation():
     assert to_qt_key_sequence("<ctrl>+q") == "Ctrl+Q"
     assert to_qt_key_sequence("<ctrl>+<shift>+s") == "Ctrl+Shift+S"
     assert to_qt_key_sequence("f12") == "F12"
+    assert format_elapsed_duration(0) == "00:00"
+    assert format_elapsed_duration(65) == "01:05"
+    assert format_elapsed_duration(3661) == "1:01:01"
 
     app = QApplication.instance() or QApplication([])
     assert app is not None
@@ -406,29 +413,59 @@ def test_emergency_stop_overlay_and_hotkey_translation():
     assert overlay.isVisible() is True
     assert overlay.pause_button.text() == "暂停"
     assert overlay.stop_button.text() == "急停"
+    assert overlay.shortcut_label.text() == "Ctrl+Q"
+    assert overlay.shortcut_label.isVisible() is True
+    assert overlay.elapsed_label.text() == "00:00"
+    assert overlay.container.property("state") == "running"
 
     overlay.sync_state(paused=True)
     assert overlay.pause_button.text() == "继续"
     assert "已暂停" in overlay.status_label.text()
+    assert overlay.container.property("state") == "paused"
 
     overlay.pause_button.click()
     overlay.stop_button.click()
     assert pauses == [True]
     assert stops == [True]
 
+    overlay.sync_state(paused=False, stopping=True)
+    assert "正在急停" in overlay.status_label.text()
+    assert overlay.stop_button.text() == "停止中..."
+    assert overlay.stop_button.isEnabled() is False
+    assert overlay.pause_button.isEnabled() is False
+    assert overlay.container.property("state") == "stopping"
+    overlay.pause_button.click()
+    overlay.stop_button.click()
+    assert pauses == [True]
+    assert stops == [True]
+
+    overlay.set_shortcut_hint("")
+    assert overlay.shortcut_label.isHidden() is True
+
     overlay.hide_overlay(close=True)
     assert overlay.isVisible() is False
 
 
 def test_stop_path_skips_simulator_cleanup_when_simulator_disabled(monkeypatch):
+    running = [True]
+
+    def _terminate():
+        running[0] = False
+
     fake = SimpleNamespace(
-        my_script=SimpleNamespace(isRunning=lambda: True, terminate=Mock(), wait=Mock()),
+        my_script=SimpleNamespace(
+            isRunning=lambda: running[0],
+            terminate=Mock(side_effect=_terminate),
+            wait=Mock(),
+        ),
         link_start_button=SimpleNamespace(get_text=lambda: "S t o p !", set_text=Mock()),
         parent=lambda: None,
         _enable_setting=Mock(),
         reset_pause_resume_button=Mock(),
         hide_emergency_stop_overlay=Mock(),
         stop_script=lambda: farming_interface.FarmingInterfaceLeft.stop_script(fake),
+        _STOP_SYNC_WAIT_MS=200,
+        _SIMULATOR_CLEANUP_RETRIES=3,
     )
 
     monkeypatch.setattr(farming_interface.cfg, "simulator", False)
@@ -450,7 +487,6 @@ def test_stop_path_skips_simulator_cleanup_when_simulator_disabled(monkeypatch):
 
     fake.hide_emergency_stop_overlay.assert_called_once()
     fake.my_script.terminate.assert_called_once()
-    fake.my_script.wait.assert_called_once_with(1500)
     reset_locks_mock.assert_called_once()
     clear_cache_mock.assert_called_once()
     reset_win_mock.assert_not_called()
@@ -1138,3 +1174,169 @@ def test_build_script_task_plan_runs_refill_and_daily_before_rewards(monkeypatch
     assert widgets.index(fi.interface_left.daily_task) < widgets.index(fi.interface_left.get_reward)
     assert widgets.index(fi.interface_left.get_reward) < widgets.index(fi.interface_left.mirror)
     fi.close()
+
+
+def test_emergency_stop_unwinds_worker_without_deadlocking_logging_rlock(monkeypatch):
+    import threading
+
+    from module.logger import log
+    from module.my_error.my_error import userStopError
+    from tasks.base import script_task_scheme
+
+    app = QApplication.instance() or QApplication([])
+    assert app is not None
+
+    monkeypatch.setattr(script_task_scheme.cfg, "get_value", lambda key, default=None: False)
+
+    for round_idx in range(5):
+        entered = threading.Event()
+
+        def noisy_worker():
+            entered.set()
+            counter = 0
+            while True:
+                log.debug(f"stress-log-{round_idx}-{counter}")
+                counter += 1
+                script_task_scheme.auto.sleep(0.002)
+
+        monkeypatch.setattr(script_task_scheme, "script_task", noisy_worker)
+        worker = script_task_scheme.my_script_task()
+        worker.start()
+        assert entered.wait(timeout=2.0) is True
+
+        worker.terminate()
+        assert worker.wait(3000) is True
+        assert isinstance(worker.exception, userStopError)
+
+        # 若线程被强杀并泄漏 logging.Handler.lock，此处会立即永久死锁。
+        log.debug(f"main-thread-after-stop-{round_idx}")
+        script_task_scheme.auto.clear_img_cache()
+
+
+def test_emergency_stop_immediately_blocks_inputs_and_wakes_paused_worker(monkeypatch):
+    import threading
+    import time
+
+    from module.automation import auto
+    from module.automation.input_handlers import AbstractInput
+    from module.my_error.my_error import ScriptStopInterrupt
+
+    clicks = []
+
+    class DummyInput(AbstractInput):
+        def mouse_click(self, x, y, times=1, move_back=False):
+            clicks.append((x, y, times))
+            return True
+
+    original_handler = auto.input_handler
+    dummy = DummyInput()
+    dummy.bind_stop_event(auto._stop_event)
+    monkeypatch.setattr(auto, "input_handler", dummy)
+    monkeypatch.setattr(auto, "mouse_click", auto._run_business_interaction("mouse_click"))
+
+    try:
+        auto.clear_stop()
+        assert auto.mouse_click(10, 20) is True
+        assert clicks == [(10, 20, 1)]
+
+        # 触发急停后所有后续输入、截图与等待均被立即拦截
+        auto.request_stop()
+        with pytest.raises(ScriptStopInterrupt):
+            auto.mouse_click(30, 40)
+        with pytest.raises(ScriptStopInterrupt):
+            auto.take_screenshot()
+        with pytest.raises(ScriptStopInterrupt):
+            auto.sleep(5)
+        assert auto.monitor_mouse_click(50, 60) is False
+        assert clicks == [(10, 20, 1)]
+
+        # 处于暂停等待的线程在急停时应被毫秒级唤醒并抛出 ScriptStopInterrupt
+        auto.clear_stop()
+        dummy.set_pause()
+        assert dummy.is_pause is True
+        caught: list[BaseException] = []
+        started = threading.Event()
+
+        def paused_runner():
+            started.set()
+            try:
+                dummy.wait_pause()
+            except BaseException as exc:
+                caught.append(exc)
+
+        thread = threading.Thread(target=paused_runner, daemon=True)
+        thread.start()
+        assert started.wait(timeout=1.0) is True
+        time.sleep(0.05)
+
+        t0 = time.monotonic()
+        auto.request_stop()
+        thread.join(timeout=1.0)
+        elapsed = time.monotonic() - t0
+        assert thread.is_alive() is False
+        assert elapsed < 0.5
+        assert len(caught) == 1 and isinstance(caught[0], ScriptStopInterrupt)
+    finally:
+        auto.clear_stop()
+        auto.input_handler = original_handler
+
+
+def test_farming_interface_async_stop_keeps_ui_responsive_until_thread_exits(monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    assert app is not None
+
+    monkeypatch.setattr(farming_interface.cfg, "simulator", False)
+    monkeypatch.setattr(farming_interface.cfg, "set_reduce_miscontact", False)
+    monkeypatch.setattr(farming_interface.auto, "reset_safety_locks", Mock())
+    clear_cache_mock = Mock()
+    monkeypatch.setattr(farming_interface.auto, "clear_img_cache", clear_cache_mock)
+
+    left = farming_interface.FarmingInterfaceLeft()
+    running = [True]
+    nudges = []
+    fake_script = SimpleNamespace(
+        isRunning=lambda: running[0],
+        terminate=Mock(),
+        wait=Mock(),
+        nudge_stop=lambda: nudges.append(True) or True,
+    )
+    left.my_script = fake_script
+    left._set_link_start_visual_state("running")
+    left.sync_pause_resume_button()
+    left.show_emergency_stop_overlay()
+
+    # 第一次点击急停：线程尚未在 200ms 内退出，UI 应立即进入“停止中...”且保持响应
+    left.start_and_stop_tasks()
+    assert left._stopping is True
+    assert left.link_start_button.get_text() == "停止中..."
+    assert left.link_start_button.button.isEnabled() is False
+    assert left.pause_resume_button.button.isEnabled() is False
+    assert left._emergency_stop_overlay.isVisible() is True
+    assert left._emergency_stop_overlay.stop_button.isEnabled() is False
+    assert "正在急停" in left._emergency_stop_overlay.status_label.text()
+    assert left._stop_poll_timer.isActive() is True
+    fake_script.terminate.assert_called_once()
+    fake_script.wait.assert_called_once_with(left._STOP_SYNC_WAIT_MS)
+
+    # 停止中重复按急停快捷键只补发中断，不重置或重复切换状态
+    left.my_stop_shortcut()
+    assert len(nudges) == 1
+    assert left._stopping is True
+
+    # 轮询时线程仍运行则继续补发中断
+    left._poll_script_stop()
+    assert len(nudges) == 2
+    assert left._stopping is True
+
+    # 线程最终退出后，UI 立即完成收尾恢复可操作状态
+    running[0] = False
+    left._poll_script_stop()
+    assert left._stopping is False
+    assert left._stop_poll_timer.isActive() is False
+    assert left.link_start_button.get_text() == "Link Start!"
+    assert left.link_start_button.button.isEnabled() is True
+    assert left._emergency_stop_overlay.isVisible() is False
+    clear_cache_mock.assert_called_once()
+
+    left.hide_emergency_stop_overlay(close=True)
+    left.close()

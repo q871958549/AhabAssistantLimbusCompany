@@ -1,7 +1,8 @@
 import sys
+import time
 from typing import Callable
 
-from PySide6.QtCore import QT_TRANSLATE_NOOP, Qt
+from PySide6.QtCore import QT_TRANSLATE_NOOP, Qt, QTimer
 from PySide6.QtGui import QTextCursor
 from PySide6.QtWidgets import QApplication, QDialog, QTextEdit
 from qfluentwidgets import (
@@ -421,12 +422,61 @@ class FarmingInterface(QWidget):
 
 
 class FarmingInterfaceLeft(QWidget):
+    _STOP_SYNC_WAIT_MS = 200
+    _STOP_POLL_INTERVAL_MS = 100
+    _STOP_UI_TIMEOUT_SECONDS = 5.0
+    _SIMULATOR_CLEANUP_RETRIES = 3
+
+    _STOP_BUTTON_RUNNING_QSS = """
+        PushButton {
+            background-color: #DC2626;
+            color: #FFFFFF;
+            border: 1px solid #F87171;
+            border-radius: 6px;
+            font-weight: 700;
+        }
+        PushButton:hover {
+            background-color: #EF4444;
+            border: 1px solid #FCA5A5;
+        }
+        PushButton:pressed {
+            background-color: #B91C1C;
+        }
+    """
+    _STOP_BUTTON_STOPPING_QSS = """
+        PushButton {
+            background-color: rgba(153, 27, 27, 210);
+            color: rgba(255, 255, 255, 200);
+            border: 1px solid rgba(248, 113, 113, 110);
+            border-radius: 6px;
+            font-weight: 600;
+        }
+    """
+    _PAUSE_BUTTON_PAUSED_QSS = """
+        PushButton {
+            background-color: rgba(245, 158, 11, 48);
+            color: #FDE68A;
+            border: 1px solid rgba(245, 158, 11, 185);
+            border-radius: 6px;
+            font-weight: 600;
+        }
+        PushButton:hover {
+            background-color: rgba(245, 158, 11, 76);
+        }
+    """
+
     def __init__(self, parent=None):
         super().__init__(parent=parent)
 
         self.setObjectName("FarmingInterfaceLeft")
 
         self.my_script = None
+        self._stopping = False
+        self._stop_thread_was_running = False
+        self._stop_started_monotonic = 0.0
+        self._stop_poll_timer = QTimer(self)
+        self._stop_poll_timer.setInterval(self._STOP_POLL_INTERVAL_MS)
+        self._stop_poll_timer.timeout.connect(self._poll_script_stop)
 
         self.__init_widget()
         self.__init_card()
@@ -627,58 +677,194 @@ class FarmingInterfaceLeft(QWidget):
             mediator.tasks_warning.emit()
             return False
 
+    @staticmethod
+    def _tr_text(obj, text: str) -> str:
+        tr = getattr(obj, "tr", None)
+        return tr(text) if callable(tr) else text
+
+    def _set_link_start_visual_state(self, state: str) -> None:
+        button_wrap = getattr(self, "link_start_button", None)
+        if button_wrap is None:
+            return
+        hint = to_qt_key_sequence(getattr(cfg, "shutdown_hotkey", "<ctrl>+q"))
+        hint_suffix = f" ({hint})" if hint else ""
+        inner_btn = getattr(button_wrap, "button", None)
+
+        if state == "running":
+            button_wrap.set_text("S t o p !")
+            if inner_btn is not None:
+                inner_btn.setEnabled(True)
+                setCustomStyleSheet(
+                    inner_btn,
+                    FarmingInterfaceLeft._STOP_BUTTON_RUNNING_QSS,
+                    FarmingInterfaceLeft._STOP_BUTTON_RUNNING_QSS,
+                )
+                inner_btn.setToolTip(
+                    FarmingInterfaceLeft._tr_text(self, "立即停止当前运行的脚本") + hint_suffix
+                )
+        elif state == "stopping":
+            button_wrap.set_text(FarmingInterfaceLeft._tr_text(self, "停止中..."))
+            if inner_btn is not None:
+                inner_btn.setEnabled(False)
+                setCustomStyleSheet(
+                    inner_btn,
+                    FarmingInterfaceLeft._STOP_BUTTON_STOPPING_QSS,
+                    FarmingInterfaceLeft._STOP_BUTTON_STOPPING_QSS,
+                )
+                inner_btn.setToolTip(
+                    FarmingInterfaceLeft._tr_text(self, "正在安全停止脚本并释放输入，请稍候...")
+                )
+        else:
+            button_wrap.set_text("Link Start!")
+            if inner_btn is not None:
+                inner_btn.setEnabled(True)
+                setCustomStyleSheet(inner_btn, "", "")
+                inner_btn.setToolTip(FarmingInterfaceLeft._tr_text(self, "开始执行已勾选的任务"))
+
+    def _set_pause_button_visual_state(self, paused: bool, enabled: bool = True) -> None:
+        button_wrap = getattr(self, "pause_resume_button", None)
+        if button_wrap is None:
+            return
+        inner_btn = getattr(button_wrap, "button", None)
+        if inner_btn is not None:
+            inner_btn.setEnabled(enabled)
+            if paused and enabled:
+                setCustomStyleSheet(
+                    inner_btn,
+                    FarmingInterfaceLeft._PAUSE_BUTTON_PAUSED_QSS,
+                    FarmingInterfaceLeft._PAUSE_BUTTON_PAUSED_QSS,
+                )
+            else:
+                setCustomStyleSheet(inner_btn, "", "")
+
+    def _cleanup_after_manual_stop(self, thread_was_running: bool) -> None:
+        if thread_was_running:
+            auto.clear_img_cache()
+        if cfg.simulator is False:
+            if cfg.set_reduce_miscontact:
+                # 手动停止时仍需恢复游戏窗口，但这里不再要求抢前台。
+                screen.reset_win(activate=False)
+            return
+
+        if cfg.simulator_type == 0 and IS_WINDOWS:
+            from module.automation.input_handlers.simulator.mumu_control import (
+                MumuControl,
+            )
+
+            cleaner = MumuControl.clean_connect
+        else:
+            from module.automation.input_handlers.simulator.simulator_control import (
+                SimulatorControl,
+            )
+
+            cleaner = SimulatorControl.clean_connect
+
+        retries = getattr(self, "_SIMULATOR_CLEANUP_RETRIES", FarmingInterfaceLeft._SIMULATOR_CLEANUP_RETRIES)
+        for attempt in range(1, retries + 1):
+            try:
+                cleaner()
+                return
+            except Exception as exc:
+                if attempt >= retries:
+                    log.warning(f"急停清理模拟器连接失败，已跳过避免界面卡死: {exc}")
+
+    def _finalize_stop_ui(self, manual_stop: bool, thread_was_running: bool = False) -> None:
+        poll_timer = getattr(self, "_stop_poll_timer", None)
+        if poll_timer is not None and poll_timer.isActive():
+            poll_timer.stop()
+
+        self._stopping = False
+        self._stop_thread_was_running = False
+        self._stop_started_monotonic = 0.0
+
+        self.hide_emergency_stop_overlay()
+        if manual_stop:
+            FarmingInterfaceLeft._cleanup_after_manual_stop(self, thread_was_running)
+
+        FarmingInterfaceLeft._set_link_start_visual_state(self, "idle")
+        self._enable_setting(self.parent())
+        self.reset_pause_resume_button()
+        mediator.refresh_teams_order.emit()
+        mediator.mirror_bar_kill_signal.emit()
+
+    def _poll_script_stop(self) -> None:
+        if not getattr(self, "_stopping", False):
+            poll_timer = getattr(self, "_stop_poll_timer", None)
+            if poll_timer is not None and poll_timer.isActive():
+                poll_timer.stop()
+            return
+
+        still_running = self.my_script is not None and self.my_script.isRunning()
+        if not still_running:
+            FarmingInterfaceLeft._finalize_stop_ui(
+                self,
+                manual_stop=True,
+                thread_was_running=getattr(self, "_stop_thread_was_running", True),
+            )
+            return
+
+        nudge = getattr(self.my_script, "nudge_stop", None)
+        if callable(nudge):
+            nudge()
+
+        started_at = getattr(self, "_stop_started_monotonic", 0.0)
+        if started_at > 0 and time.monotonic() - started_at >= self._STOP_UI_TIMEOUT_SECONDS:
+            log.warning("等待脚本线程退出超时，已先行恢复界面交互（后续游戏输入已拦截）")
+            FarmingInterfaceLeft._finalize_stop_ui(
+                self,
+                manual_stop=True,
+                thread_was_running=getattr(self, "_stop_thread_was_running", True),
+            )
+
     def start_and_stop_tasks(self):
+        # 正在急停收尾期间再次触发，仅补发急停信号，不重复切换状态
+        if getattr(self, "_stopping", False):
+            nudge = getattr(self.my_script, "nudge_stop", None)
+            if callable(nudge):
+                nudge()
+            return
+
         # 设置按下启动与停止按钮时，其他模块的启用与停用
         current_text = self.link_start_button.get_text()
         if current_text == "Link Start!":
             # 启动前检查设置，防呆
             if self.check_setting() is False:
                 return
-            self.link_start_button.set_text("S t o p !")
+            self._stopping = False
+            FarmingInterfaceLeft._set_link_start_visual_state(self, "running")
             self.sync_pause_resume_button()
             self._disable_setting(self.parent())
             self.create_and_start_script()
         else:
-            self.hide_emergency_stop_overlay()
+            self._stopping = True
             thread_was_running = self.my_script is not None and self.my_script.isRunning()
+            self._stop_thread_was_running = thread_was_running
+            self._stop_started_monotonic = time.monotonic()
+
+            FarmingInterfaceLeft._set_link_start_visual_state(self, "stopping")
+            FarmingInterfaceLeft._set_pause_button_visual_state(self, paused=False, enabled=False)
+            sync_overlay = getattr(self, "_sync_emergency_stop_overlay", None)
+            if callable(sync_overlay):
+                sync_overlay(paused=False, stopping=True)
+
             self.stop_script()
-            if thread_was_running:
-                auto.clear_img_cache()
-            if cfg.simulator is False:
-                if cfg.set_reduce_miscontact:
-                    # 手动停止时仍需恢复游戏窗口，但这里不再要求抢前台。
-                    screen.reset_win(activate=False)
+            still_running = self.my_script is not None and self.my_script.isRunning()
+            if not still_running:
+                FarmingInterfaceLeft._finalize_stop_ui(
+                    self,
+                    manual_stop=True,
+                    thread_was_running=thread_was_running,
+                )
             else:
-                if cfg.simulator_type == 0 and IS_WINDOWS:
-                    from module.automation.input_handlers.simulator.mumu_control import (
-                        MumuControl,
-                    )
-
-                    while True:
-                        try:
-                            MumuControl.clean_connect()
-                            break
-                        except Exception:
-                            continue
-                else:
-                    from module.automation.input_handlers.simulator.simulator_control import (
-                        SimulatorControl,
-                    )
-
-                    while True:
-                        try:
-                            SimulatorControl.clean_connect()
-                            break
-                        except Exception:
-                            continue
-            self.link_start_button.set_text("Link Start!")
-            self._enable_setting(self.parent())
-            self.reset_pause_resume_button()
-            mediator.refresh_teams_order.emit()
-            mediator.mirror_bar_kill_signal.emit()
+                poll_timer = getattr(self, "_stop_poll_timer", None)
+                if poll_timer is not None and not poll_timer.isActive():
+                    poll_timer.start()
 
     def start_tasks_from_command(self):
         """Start a command/scheduled task without toggling a running task to stop."""
+        if getattr(self, "_stopping", False):
+            log.warning("收到命令行或定时启动请求，但脚本正在急停收尾，本次启动请求已安全跳过")
+            return
         if self.my_script is not None and self.my_script.isRunning():
             log.warning("收到命令行或定时启动请求，但已有脚本正在运行，本次启动请求已安全跳过")
             return
@@ -688,16 +874,26 @@ class FarmingInterfaceLeft(QWidget):
         self.start_and_stop_tasks()
 
     def _on_script_finished(self):
+        if getattr(self, "_stopping", False):
+            if self.my_script is None or not self.my_script.isRunning():
+                FarmingInterfaceLeft._finalize_stop_ui(
+                    self,
+                    manual_stop=True,
+                    thread_was_running=getattr(self, "_stop_thread_was_running", True),
+                )
+            return
+        if self.my_script is not None and self.my_script.isRunning():
+            # 旧脚本退出信号晚于新任务启动到达，安全忽略
+            return
+        if self.link_start_button.get_text() == "Link Start!":
+            return
         # 自然结束只做 UI 收尾；不要复用“手动停止”入口，否则会重复触发窗口清理。
         log.debug("脚本自然结束，执行 UI 收尾，不再重复重置游戏窗口")
-        self.hide_emergency_stop_overlay()
-        self.link_start_button.set_text("Link Start!")
-        self._enable_setting(self.parent())
-        self.reset_pause_resume_button()
-        mediator.refresh_teams_order.emit()
-        mediator.mirror_bar_kill_signal.emit()
+        FarmingInterfaceLeft._finalize_stop_ui(self, manual_stop=False, thread_was_running=False)
 
     def _disable_setting(self, parent):
+        if parent is None:
+            return
         for child in parent.children():
             # 跳过非 QWidget 类型的子对象（如信号、槽等）
             if not isinstance(child, QWidget):
@@ -722,6 +918,8 @@ class FarmingInterfaceLeft(QWidget):
                 self._disable_setting(child)
 
     def _enable_setting(self, parent):
+        if parent is None:
+            return
         for child in parent.children():
             # 跳过非 QWidget 类型的子对象（如信号、槽等）
             if not isinstance(child, QWidget):
@@ -773,10 +971,10 @@ class FarmingInterfaceLeft(QWidget):
             if close:
                 self._emergency_stop_overlay = None
 
-    def _sync_emergency_stop_overlay(self, paused: bool) -> None:
+    def _sync_emergency_stop_overlay(self, paused: bool, stopping: bool = False) -> None:
         overlay = getattr(self, "_emergency_stop_overlay", None)
         if overlay is not None:
-            overlay.sync_state(paused=paused)
+            overlay.sync_state(paused=paused, stopping=stopping)
 
     def create_and_start_script(self):
         try:
@@ -792,24 +990,31 @@ class FarmingInterfaceLeft(QWidget):
             self.show_emergency_stop_overlay()
         except Exception as e:
             log.error(f"启动脚本失败: {e}")
-            self.hide_emergency_stop_overlay()
-            self.link_start_button.set_text("Link Start!")
-            self._enable_setting(self.parent())
-            self.reset_pause_resume_button()
+            FarmingInterfaceLeft._finalize_stop_ui(self, manual_stop=False, thread_was_running=False)
 
-    def stop_script(self):
+    def stop_script(self, wait_ms: int | None = None):
+        if wait_ms is None:
+            wait_ms = getattr(self, "_STOP_SYNC_WAIT_MS", FarmingInterfaceLeft._STOP_SYNC_WAIT_MS)
         if self.my_script and self.my_script.isRunning():
-            log.debug("正在终止脚本线程...")
-            self.my_script.terminate()  # 终止线程
-            self.my_script.wait(1500)
+            log.debug("正在安全终止脚本线程...")
+            self.my_script.terminate()
         auto.reset_safety_locks()
+        if self.my_script and self.my_script.isRunning() and wait_ms > 0:
+            self.my_script.wait(wait_ms)
 
     def my_stop_shortcut(self):
+        if getattr(self, "_stopping", False):
+            nudge = getattr(self.my_script, "nudge_stop", None)
+            if callable(nudge):
+                nudge()
+            return
         current_text = self.link_start_button.get_text()
         if current_text != "Link Start!":
-            self.link_start_button.be_click()
+            self.start_and_stop_tasks()
 
     def pause_or_resume_tasks(self):
+        if getattr(self, "_stopping", False):
+            return
         if self.link_start_button.get_text() == "Link Start!":
             self.reset_pause_resume_button()
             return
@@ -817,6 +1022,8 @@ class FarmingInterfaceLeft(QWidget):
         self.sync_pause_resume_button()
 
     def sync_pause_resume_button(self):
+        if getattr(self, "_stopping", False):
+            return
         if self.link_start_button.get_text() == "Link Start!":
             self.reset_pause_resume_button()
             return
@@ -827,6 +1034,7 @@ class FarmingInterfaceLeft(QWidget):
             log.debug(f"同步暂停状态失败: {e}")
         self.pause_resume_button.set_text(self.tr("继续" if paused else "暂停"))
         self.pause_resume_button.setVisible(True)
+        FarmingInterfaceLeft._set_pause_button_visual_state(self, paused=paused, enabled=True)
         self._sync_emergency_stop_overlay(paused)
 
     def reset_pause_resume_button(self):
@@ -836,7 +1044,8 @@ class FarmingInterfaceLeft(QWidget):
         except Exception as e:
             log.debug(f"重置暂停状态失败: {e}")
         self.pause_resume_button.setVisible(False)
-        self._sync_emergency_stop_overlay(False)
+        FarmingInterfaceLeft._set_pause_button_visual_state(self, paused=False, enabled=True)
+        self._sync_emergency_stop_overlay(False, stopping=False)
 
     def connect_mediator(self):
         # 连接所有可能信号
@@ -859,7 +1068,14 @@ class FarmingInterfaceLeft(QWidget):
         self.after_completion_selector.retranslateUi()
         self.select_all.retranslateUi()
         self.clear_all.retranslateUi()
-        self.sync_pause_resume_button()
+        if getattr(self, "_stopping", False):
+            FarmingInterfaceLeft._set_link_start_visual_state(self, "stopping")
+        elif self.link_start_button.get_text() != "Link Start!":
+            FarmingInterfaceLeft._set_link_start_visual_state(self, "running")
+            self.sync_pause_resume_button()
+        else:
+            FarmingInterfaceLeft._set_link_start_visual_state(self, "idle")
+            self.sync_pause_resume_button()
         overlay = getattr(self, "_emergency_stop_overlay", None)
         if overlay is not None:
             overlay.retranslateUi()

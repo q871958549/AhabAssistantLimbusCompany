@@ -19,6 +19,7 @@ from utils.singletonmeta import SingletonMeta
 
 from ..config import cfg
 from ..logger import log
+from ..my_error.my_error import ScriptStopInterrupt
 from ..ocr import ocr
 from ..platform_compat import IS_WINDOWS
 from .input_handlers import AbstractInput
@@ -51,6 +52,7 @@ class Automation(metaclass=SingletonMeta):
         self._input_lock = threading.RLock()
         self._interaction_gate = threading.Event()
         self._interaction_gate.set()
+        self._stop_event = threading.Event()
 
         self.init_input()
 
@@ -106,6 +108,9 @@ class Automation(metaclass=SingletonMeta):
 
                 self.input_handler = LinuxInput()
         assert isinstance(self.input_handler, AbstractInput), "输入处理器必须是AbstractInput的实例"
+        bind_stop_event = getattr(self.input_handler, "bind_stop_event", None)
+        if callable(bind_stop_event):
+            bind_stop_event(self._get_stop_event())
         self.set_pause = self.input_handler.set_pause
         self.wait_pause = self.input_handler.wait_pause
 
@@ -132,6 +137,46 @@ class Automation(metaclass=SingletonMeta):
         if not IS_WINDOWS and not cfg.simulator:
             self.input_handler.prepare()
 
+    def _get_stop_event(self) -> threading.Event:
+        event = getattr(self, "_stop_event", None)
+        if event is None:
+            event = threading.Event()
+            self._stop_event = event
+        return event
+
+    def clear_stop(self) -> None:
+        """清除急停标记，供新任务启动或任务收尾后复用。"""
+        self._get_stop_event().clear()
+
+    def is_stop_requested(self) -> bool:
+        """返回当前是否已触发急停请求。"""
+        return self._get_stop_event().is_set()
+
+    def check_stop(self) -> None:
+        """若已触发急停则立即抛出 ScriptStopInterrupt 中断当前脚本步骤。"""
+        if self._get_stop_event().is_set():
+            raise ScriptStopInterrupt("用户手动急停")
+
+    def request_stop(self) -> None:
+        """触发协作急停：立即拦截后续输入并唤醒交互门与暂停等待。"""
+        self._get_stop_event().set()
+        self._interaction_gate.set()
+        handler = getattr(self, "input_handler", None)
+        if handler is not None:
+            clear_pause = getattr(handler, "clear_pause_for_stop", None)
+            if callable(clear_pause):
+                clear_pause()
+            elif getattr(handler, "is_pause", False):
+                handler.is_pause = False
+
+    def sleep(self, seconds: float) -> None:
+        """可被急停信号毫秒级打断的等待。"""
+        if seconds <= 0:
+            self.check_stop()
+            return
+        if self._get_stop_event().wait(timeout=seconds):
+            raise ScriptStopInterrupt("用户手动急停")
+
     def suspend_interactions(self) -> None:
         """暂时阻止业务线程继续点击。"""
         self._interaction_gate.clear()
@@ -141,11 +186,7 @@ class Automation(metaclass=SingletonMeta):
         self._interaction_gate.set()
 
     def reset_safety_locks(self) -> None:
-        """线程被强制终止后换新锁,清除可能残留的持有状态。
-
-        仅应在 my_script_task.terminate() 等硬杀路径调用:被杀线程持有的
-        RLock 计数不会释放,不换锁则后续任务取锁永久阻塞。
-        """
+        """清理安全锁与底层输入会话状态（取消未完成的 Wayland 授权并释放残留按键）。"""
         self._input_lock = threading.RLock()
         self._screenshot_lock = threading.RLock()
         if not IS_WINDOWS:
@@ -169,8 +210,11 @@ class Automation(metaclass=SingletonMeta):
 
         def wrapper(*args, **kwargs):
             while True:
+                self.check_stop()
                 gate_open = self._interaction_gate.wait(timeout=GATE_WAIT_TIMEOUT)
+                self.check_stop()
                 with self._input_lock:
+                    self.check_stop()
                     if gate_open and self._interaction_gate.is_set():
                         method = getattr(self.input_handler, method_name)
                         return method(*args, **kwargs)
@@ -183,7 +227,11 @@ class Automation(metaclass=SingletonMeta):
 
     def monitor_mouse_click(self, x, y, times=1):
         """由系统监控线程点击，不等待该监控线程设置的互斥门。"""
+        if self.is_stop_requested():
+            return False
         with self._input_lock:
+            if self.is_stop_requested():
+                return False
             return self.input_handler.mouse_click(x, y, times=times)
 
     def _remember_screenshot(self, screenshot: Image | None) -> None:
@@ -335,11 +383,13 @@ class Automation(metaclass=SingletonMeta):
 
         if self.last_click_time == 0:
             self.last_click_time = time.time()
+        self.check_stop()
         wait_time = max(0, interval - (time.time() - self.last_click_time))
-        time.sleep(wait_time)
+        self.sleep(wait_time)
 
         # 计算传入的位置
         self._interaction_gate.wait(timeout=GATE_WAIT_TIMEOUT)
+        self.check_stop()
         x, y = self.calculate_click_position(coordinates, offset)
 
         # 定义鼠标操作映射
@@ -377,14 +427,16 @@ class Automation(metaclass=SingletonMeta):
         start_time = time.time()
         screenshot_interval_time = cfg.screenshot_interval if cfg.screenshot_interval else 0.85
         while True:
+            self.check_stop()
             try:
                 if time.time() - self.last_screenshot_time < screenshot_interval_time:
                     wait_time = max(
                         screenshot_interval_time - (time.time() - self.last_screenshot_time),
                         0,
                     )
-                    time.sleep(wait_time)
+                    self.sleep(wait_time)
 
+                self.check_stop()
                 with self._screenshot_lock:
                     result = ScreenShot.take_screenshot(gray)
                     self._remember_screenshot(result)
@@ -396,7 +448,7 @@ class Automation(metaclass=SingletonMeta):
                     return None
             except Exception as e:
                 log.error(f"截图失败:{e}")
-            time.sleep(1)
+            self.sleep(1)
             if time.time() - start_time > 60:
                 log.error("截图超时，尝试重启游戏")
                 from module.game_and_screen import screen
@@ -411,7 +463,7 @@ class Automation(metaclass=SingletonMeta):
                         pid = screen.handle.pid
                     if pid:
                         kill_pid(pid)
-                except:
+                except Exception:
                     pass
                 from tasks.base.script_task_scheme import init_game
 
@@ -467,9 +519,11 @@ class Automation(metaclass=SingletonMeta):
         # 如果不需要截图，则重试次数设置为1
         max_retries = 1 if not take_screenshot else max_retries
         for i in range(max_retries):
+            self.check_stop()
             if take_screenshot:
                 # 截图并根据裁剪参数获取截图结果
                 while self.take_screenshot() is None:
+                    self.check_stop()
                     continue
             # 根据查找类型执行不同的查找策略
             if find_type in ["image", "text"]:
@@ -499,7 +553,7 @@ class Automation(metaclass=SingletonMeta):
                 raise ValueError("错误的类型")
 
             if i < max_retries - 1:
-                time.sleep(1)  # 在重试前等待一定时间
+                self.sleep(1)  # 在重试前等待一定时间
         return None
 
     def find_image_with_multiple_targets(
@@ -549,6 +603,7 @@ class Automation(metaclass=SingletonMeta):
             list[(cx, cy, area)]: 颜色区域质心与面积；无匹配返回 []，匹配出错返回 None
         """
         while self.take_screenshot(gray=False) is None:
+            self.check_stop()
             continue
         color_image = np.array(self.screenshot)
         if self.screenshot.mode != "L":
@@ -575,6 +630,7 @@ class Automation(metaclass=SingletonMeta):
         return False
 
     def _run_ocr_for_text(self, my_crop=None, only_text=False, additional_stack=0):
+        self.check_stop()
         if my_crop is not None:
             cropped_image = self.screenshot.crop(my_crop)
             ocr_result = ocr.run(cropped_image)
@@ -685,6 +741,7 @@ class Automation(metaclass=SingletonMeta):
         """
         从屏幕截图中提取文字
         """
+        self.check_stop()
         if my_crop is not None:
             # 根据my_crop（为左上与右下四个坐标），截取self.screenshot的部分区域进行ocr
             cropped_image = self.screenshot.crop(my_crop)
@@ -859,6 +916,7 @@ class Automation(metaclass=SingletonMeta):
         """
         在当前截图中查找目标图像的位置
         """
+        self.check_stop()
         try:
             if self.memory_protection:
                 memory = psutil.virtual_memory()

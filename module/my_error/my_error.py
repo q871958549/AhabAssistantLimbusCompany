@@ -111,6 +111,22 @@ class userStopError(Exception):
         return self.errorInfo
 
 
+class ScriptStopInterrupt(BaseException):
+    """用户触发急停时向脚本线程注入的协作中断信号。
+
+    继承 BaseException 以绕过业务代码中的 ``except Exception`` 兜底捕获，
+    同时保证所有 ``with`` 锁与 ``finally`` 清理块正常展开释放，
+    避免强杀线程导致的 RLock 死锁。
+    """
+
+    def __init__(self, ErrorInfo: str = "用户手动急停"):
+        super().__init__(ErrorInfo)
+        self.errorInfo = ErrorInfo
+
+    def __str__(self):
+        return self.errorInfo
+
+
 class logTypeError(Exception):
     """日志级别不在可选范围内，或没有设置"""
 

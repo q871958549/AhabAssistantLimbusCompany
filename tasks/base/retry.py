@@ -163,6 +163,7 @@ def retry():
     if is_windows:
         saved_hwnd = screen.handle.hwnd
     while True:
+        auto.check_stop()
         if ensure_simulator_game_started():
             start_time = time.time()
             continue
@@ -179,7 +180,7 @@ def retry():
         if auto.find_element("base/connecting_assets.png", threshold=0.74):
             continue
         if position := auto.find_element("base/retry_countdown.png"):
-            sleep(5)
+            auto.sleep(5)
             auto.mouse_click(position[0], position[1], times=3)
             continue
         if auto.click_element("base/retry.png", threshold=0.9):
@@ -198,7 +199,7 @@ def retry():
             click_title_screen_safely()
             continue
         if auto.click_element("base/only_option_assets.png", model="clam"):
-            sleep(5)
+            auto.sleep(5)
             if not check_game_running():
                 log.debug("检测到游戏未运行，调用 init_game() 重新初始化")
                 from tasks.base.script_task_scheme import init_game
@@ -214,5 +215,5 @@ def restart_game():
     from tasks.base.script_task_scheme import init_game
 
     init_game()
-    sleep(3)
+    auto.sleep(3)
     back_init_menu()

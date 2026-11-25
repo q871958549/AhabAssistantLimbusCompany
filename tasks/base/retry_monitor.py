@@ -53,13 +53,17 @@ class RetryMonitor:
             self._thread.start()
             log.debug("通用服务器重试监控线程已启动")
 
-    def stop(self) -> None:
-        """停止监控并确保业务点击门恢复。"""
+    def stop(self, wait: bool = True) -> None:
+        """停止监控并确保业务点击门恢复。
+
+        Args:
+            wait: 为 False 时仅发停止信号并放行交互门，避免在 GUI 主线程阻塞等待 join。
+        """
         with self._lifecycle_lock:
             thread = self._thread
             self._thread = None
             self._stop_event.set()
-        if thread is not None and thread is not threading.current_thread():
+        if wait and thread is not None and thread is not threading.current_thread():
             thread.join(timeout=2)
         self._handling_retry = False
         self._clear_frames = 0
@@ -137,6 +141,8 @@ class RetryMonitor:
 
     def _run(self) -> None:
         while not self._stop_event.wait(self.poll_interval):
+            if auto.is_stop_requested():
+                break
             try:
                 self.check_once()
             except Exception:
