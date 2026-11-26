@@ -23,6 +23,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 from qfluentwidgets import (
+    InfoBarPosition,
+    PrimaryPushButton,
     ProgressRing,
     RoundMenu,
     Theme,
@@ -32,12 +34,13 @@ from qfluentwidgets import (
     setThemeColor,
 )
 from qfluentwidgets.components.widgets.frameless_window import FramelessWindow
+from qfluentwidgets.components.widgets.info_bar import InfoBarIcon
 from qframelesswindow import StandardTitleBar
 from qframelesswindow.titlebar.title_bar_buttons import TitleBarButtonState
 
 from app import AnnouncementStatus, mediator
 from app.announcement_board import AnnouncementBoard, AnnouncementThread
-from app.card.messagebox_custom import MessageBoxConfirm, MessageBoxWarning
+from app.card.messagebox_custom import BaseInfoBar, MessageBoxConfirm, MessageBoxWarning
 from app.custom_pivot import FullWidthPivot
 from app.farming_interface import FarmingInterface
 from app.language_manager import LanguageManager
@@ -270,6 +273,35 @@ class MainWindow(FramelessWindow):
         self.show_announcement_board()
         self.command_start(argv)
         self.init_system_tray()
+        if QApplication.platformName() != "offscreen":
+            QTimer.singleShot(1500, self._start_silent_llc_update_check)
+
+    def _start_silent_llc_update_check(self) -> None:
+        self.tools_interface.start_llc_silent_check(self._on_llc_update_available)
+
+    def _on_llc_update_available(self, result) -> None:
+        content = self.tr("本地 {0} → 最新 {1}").format(result.local_version, result.remote_version)
+        info_bar = BaseInfoBar(
+            InfoBarIcon.INFORMATION,
+            self.tr("发现零协会汉化新版本"),
+            content,
+            orient=Qt.Horizontal,
+            isClosable=True,
+            duration=15000,
+            position=InfoBarPosition.BOTTOM_RIGHT,
+            parent=self,
+        )
+        update_btn = PrimaryPushButton(self.tr("立即更新"), info_bar)
+
+        def _trigger_update() -> None:
+            info_bar.close()
+            self.pivot.setCurrentItem(self.tools_interface.objectName())
+            self.stackedWidget.setCurrentWidget(self.tools_interface)
+            self.tools_interface.start_llc_update(force=False)
+
+        update_btn.clicked.connect(_trigger_update)
+        info_bar.addWidget(update_btn)
+        info_bar.show()
 
     def _has_running_script(self) -> bool:
         """判断当前是否存在正在运行的主脚本任务。
@@ -541,6 +573,7 @@ class MainWindow(FramelessWindow):
             else:
                 e.ignore()
                 return
+        self.tools_interface.wait_llc_workers(1500)
         self.farming_interface.interface_left.hide_emergency_stop_overlay(close=True)
         return super().closeEvent(e)
 
