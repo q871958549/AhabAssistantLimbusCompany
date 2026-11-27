@@ -3,7 +3,6 @@ from enum import Enum
 from PySide6.QtCore import QT_TRANSLATE_NOOP
 
 from app.mediator import Mediator
-from module.config import cfg
 
 mediator = Mediator()
 
