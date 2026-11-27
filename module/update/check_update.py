@@ -60,7 +60,7 @@ class UpdateThread(QThread):
         self.flag = flag  # 标志位，用于控制是否执行检查更新
         self.error_msg = ""  # 错误信息
 
-        self.user = "KIYI671"
+        self.user = "q871958549"
         self.repo = "AhabAssistantLimbusCompany"
         self.new_version = ""
         # 记录本次检查后“当前版本是否已追平最新版本”，供资源同步门禁读取。
