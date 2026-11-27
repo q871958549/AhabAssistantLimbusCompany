@@ -1,5 +1,3 @@
-from time import sleep
-
 from module.automation import TextMatchResult, auto
 from module.config import cfg, theme_list
 from module.decorator.decorator import begin_and_finish_time_log
@@ -26,7 +24,7 @@ def switch_theme_pack_difficulty(hard_mode=False):
     if not auto.click_element(f"mirror/theme_pack/{current}_assets.png"):
         log.info("无法确认当前镜牢主题包难度，继续选择主题包")
         return
-    sleep(2)  # 等待难度切换动画结束及主题包重新加载
+    auto.sleep(2)  # 等待难度切换动画结束及主题包重新加载
     switched = get_theme_pack_difficulty()
     log.info(f"镜牢主题包难度切换{'成功' if switched == target else '失败'}: {current} -> {switched}")
 
@@ -60,6 +58,7 @@ def select_theme_pack(hard_mode=False, floor=None, team_num=None, use_custom_the
     if auto.find_element("mirror/road_in_mir/legend_assets.png", take_screenshot=True):
         return
     while True:
+        auto.check_stop()
         # 自动截图
         if auto.take_screenshot() is None:
             continue
@@ -73,7 +72,7 @@ def select_theme_pack(hard_mode=False, floor=None, team_num=None, use_custom_the
                     all_theme_pack.sort(key=lambda pos: (pos[0], pos[1]))
                     auto.mouse_drag_down(all_theme_pack[0][0], all_theme_pack[0][1])
                     log.debug(f"选择卡包: {all_theme_pack[0]}")
-                    sleep(3)
+                    auto.sleep(3)
                     msg = "此次主题包选择了最左边的（活动）卡包"
                     log.info(msg)
                     return
@@ -117,7 +116,7 @@ def select_theme_pack(hard_mode=False, floor=None, team_num=None, use_custom_the
                     pack = all_theme_pack[max_index]
                     auto.mouse_drag_down(pack[0], pack[1])
                     log.debug(f"选择卡包: {pack}")
-                    sleep(3)
+                    auto.sleep(3)
                     msg = f"此次选择卡包关键词：{pack_name[max_index]}"
                     log.info(msg)
                     return
@@ -129,7 +128,7 @@ def select_theme_pack(hard_mode=False, floor=None, team_num=None, use_custom_the
         if refresh_times >= 0 and auto.click_element("mirror/theme_pack/refresh_assets.png"):
             refresh_times -= 1
             auto.mouse_to_blank()
-            sleep(1)
+            auto.sleep(1)
             continue
         if refresh_times >= 0 and loop_count < 15:
             auto.mouse_to_blank(move_back=False)
@@ -142,7 +141,7 @@ def select_theme_pack(hard_mode=False, floor=None, team_num=None, use_custom_the
                 pack = all_theme_pack[max_index]
                 auto.mouse_drag_down(pack[0], pack[1])
                 log.debug(f"选择卡包: {pack}")
-                sleep(3)
+                auto.sleep(3)
                 log.debug("无匹配最低阈值的主题包，选择最高权重主题包")
                 msg = f"无匹配最低阈值的主题包，选择最高权重主题包\n此次选择卡包关键词：{pack_name[max_index]}"
                 log.info(msg)

@@ -142,7 +142,7 @@ class MNTDevice(object):
 
             adbutils.adb.kill_server()
             self.start()
-        except:
+        except Exception:
             self.start()
         # real connection
         self.connection = MNTConnection(self.server.port)
@@ -336,9 +336,6 @@ class MNTDevice(object):
             all_points.append(last_target)
 
         total = len(all_points)
-        unique = len(set(all_points))
-        head = all_points[:10]
-        tail = all_points[-10:] if total > 10 else []
 
         # 统计连续重复点数量
         consecutive_dups = 0

@@ -1,6 +1,5 @@
 import re
 import time
-from time import sleep
 
 import numpy as np
 
@@ -182,14 +181,14 @@ class Mirror:
             if not auto.find_text_element(["off", "ff","of"], infinity_bbox):
                 auto.click_element("mirror/road_to_mir/infinity_mirror_enter_assets.png",take_screenshot=True)
             if auto.click_element("mirror/road_to_mir/enter_assets.png"):
-                sleep(0.5)
+                auto.sleep(0.5)
                 continue
             if auto.click_element("home/mirror_dungeons_assets.png"):
                 continue
             if auto.find_element("home/inferno_bus_assets.png") and not auto.find_element(
                 "home/mirror_dungeons_assets.png"
             ):
-                sleep(1)
+                auto.sleep(1)
                 if not auto.find_element("home/mirror_dungeons_assets.png"):
                     auto.click_element("home/window_assets.png")
                     continue
@@ -203,7 +202,7 @@ class Mirror:
             # if auto.click_element("mirror/road_to_mir/quick_start_assets.png"):
             #     continue
             if auto.click_element("home/drive_assets.png", model="normal"):
-                sleep(0.5)
+                auto.sleep(0.5)
                 continue
             if auto.find_element("mirror/road_to_mir/select_team_stars_assets.png"):
                 break
@@ -228,7 +227,7 @@ class Mirror:
         run_start_time = time.time()
 
         if auto.click_element("home/drive_assets.png") or auto.find_element("home/window_assets.png"):
-            sleep(0.5)
+            auto.sleep(0.5)
             make_enkephalin_module()
 
         main_loop_count = self.LOOP_COUNT
@@ -286,7 +285,7 @@ class Mirror:
             if auto.find_element("mirror/theme_pack/feature_theme_pack_assets.png"):
                 new_floor = not theme_pack_active or preparing
                 if new_floor:
-                    sleep(2)  # 等待主题包页面加载完成再打开楼层设置
+                    auto.sleep(2)  # 等待主题包页面加载完成再打开楼层设置
                     previous_floor = self.floor
                     self.floor = get_floor(self.floor, "mirror/theme_pack/theme_pack_setting_assets.png")
                     self.floor_detect_failed = self.floor == 0
@@ -476,7 +475,7 @@ class Mirror:
 
             # 在主界面时，开始进入镜牢
             if auto.click_element("home/drive_assets.png") or auto.find_element("home/window_assets.png"):
-                sleep(0.5)
+                auto.sleep(0.5)
                 if self.road_to_mir() and self.bequest_from_the_previous_game:
                     break
                 continue
@@ -578,7 +577,7 @@ class Mirror:
                 continue
             if failed:
                 auto.mouse_click_blank()
-                sleep(0.5)
+                auto.sleep(0.5)
                 complete_mirror_bbox = ImageUtils.get_bbox(
                     ImageUtils.load_image("mirror/claim_reward/complete_mirror_100%_assets.png")
                 )
@@ -586,23 +585,23 @@ class Mirror:
                     failed = False
                     continue
                 if auto.click_element("mirror/claim_reward/claim_rewards_assets.png"):
-                    sleep(1)
+                    auto.sleep(1)
                 if auto.click_element("mirror/claim_reward/claim_forfeit_assets.png", model="normal", take_screenshot=True):
                     continue
             else:
                 if self.hard_reward_eligible and cfg.save_rewards:
                     auto.click_element("mirror/claim_reward/claim_rewards_assets.png")
-                    sleep(1)
+                    auto.sleep(1)
                     pos = auto.find_element(
                         "mirror/claim_reward/use_enkephalin_assets.png",
                         take_screenshot=True,
                     )
                     if pos:
                         auto.mouse_click(pos[0] - 300 * (cfg.set_win_size / 1440), pos[1])
-                        sleep(1)
+                        auto.sleep(1)
                     continue
                 elif auto.click_element("mirror/claim_reward/claim_rewards_assets.png"):
-                    sleep(1)
+                    auto.sleep(1)
                     if cfg.no_weekly_bonuses:
                         bonuses = auto.find_element(
                             "mirror/claim_reward/weekly_bonuses.png",
@@ -615,7 +614,7 @@ class Mirror:
                                 auto.mouse_click(position[0], position[1])
                     if cfg.hard_mirror_single_bonuses:
                         log.debug("开启了困牢单次领取奖励，如果存在多次奖励，则将单次领取")
-                        sleep(1)
+                        auto.sleep(1)
                         bonuses = auto.find_element(
                             "mirror/claim_reward/weekly_bonuses.png",
                             find_type="image_with_multiple_targets",
@@ -640,7 +639,7 @@ class Mirror:
                                 ocr_result = ocr_result.split("x")
                                 self.pass_coins = int(ocr_result[-1])
                                 break
-                        except:
+                        except Exception:
                             continue
                     if self.pass_coins is None:
                         for _ in range(5):
@@ -662,7 +661,7 @@ class Mirror:
                                         ocr_result = ocr_result.split("x")
                                         self.pass_coins = int(ocr_result[-1])
                                         break
-                            except:
+                            except Exception:
                                 continue
                     if self.pass_coins:
                         msg = f"本次镜牢领取{self.pass_coins}个通行证经验"
@@ -674,11 +673,11 @@ class Mirror:
                         "mirror/claim_reward/use_enkephalin_assets.png",
                         take_screenshot=True,
                     ):
-                        sleep(1)
+                        auto.sleep(1)
                     retry()
                     continue
             if auto.click_element("mirror/claim_reward/use_enkephalin_assets.png", threshold=0.75):  # 降低识别阈值
-                sleep(1)
+                auto.sleep(1)
                 continue
             # 处理周年活动弹出的窗口
             if auto.click_element("home/close_anniversary_event_assets.png"):
@@ -797,10 +796,6 @@ class Mirror:
         starlights_X = [first_starlight[0] + (i % 5) * 400 * scale for i in range(10)]
         starlights_Y = [first_starlight[1] + (i // 5) * 480 * scale for i in range(10)]
 
-        first_single_plus = (first_starlight[0] - 80 * scale, first_starlight[1] + 320 * scale)
-        double_plus_offset = 80 * scale * 2
-        star_card_size = (400 * scale, 480 * scale)
-
         loop_count = 30
         auto.model = "clam"
         while True:
@@ -852,7 +847,7 @@ class Mirror:
                         )
 
             if auto.click_element("mirror/road_to_mir/dreaming_star/dreaming_star_enter_assets.png"):
-                sleep(0.5)
+                auto.sleep(0.5)
                 continue
 
             if retry() is False:
@@ -880,7 +875,7 @@ class Mirror:
             return False
         s = cfg.set_win_size / 1080
         auto.mouse_click(confirm_pos[0] - 340 * s, confirm_pos[1] + row_dy[gift_id] * s)
-        sleep(cfg.mouse_action_interval)
+        auto.sleep(cfg.mouse_action_interval)
         return True
 
     def select_init_ego_gift(self):
@@ -923,10 +918,10 @@ class Mirror:
                     "mirror/road_to_mir/observe_ego_gift/burn.png",my_crop=self.observe_bbox):
                 break
 
-            if (team_system == "slash" or team_system == "pierce" or team_system == "blunt") and scroll == False:
+            if team_system in ("slash", "pierce", "blunt") and not scroll:
                 while slash_button := auto.find_element("mirror/road_to_mir/slash_gift_1.png"):
                     auto.mouse_drag(slash_button[0], slash_button[1], drag_time=0.2, dx=0, dy=-400)
-                    sleep(0.5)
+                    auto.sleep(0.5)
                     if auto.find_element(
                         "mirror/road_to_mir/blunt_gift_1_assets.png",
                         take_screenshot=True,
@@ -934,7 +929,7 @@ class Mirror:
                         scroll = True
                         break
 
-            if auto.click_element(f"mirror/road_to_mir/{team_system}_gift_assets.png") and select_system == False:
+            if auto.click_element(f"mirror/road_to_mir/{team_system}_gift_assets.png") and not select_system:
                 select_system = True
                 continue
 
@@ -952,7 +947,7 @@ class Mirror:
                 auto.click_element("mirror/road_to_mir/activate_gift_search_off_assets.png")
 
             if auto.click_element("mirror/road_to_mir/select_init_ego_gifts_confirm_assets.png"):
-                sleep(1)
+                auto.sleep(1)
                 continue
 
             if retry() is False:
@@ -987,7 +982,7 @@ class Mirror:
                         dy=-s,
                         drag_time=1.5,
                     )
-                    sleep(1.5)
+                    auto.sleep(1.5)
                 auto.mouse_click(select_gift_point[0], select_gift_point[1] - height)
 
         log.debug("开始选择观测EGO饰品")
@@ -1003,19 +998,19 @@ class Mirror:
                 if point := auto.find_element("mirror/road_to_mir/observe_ego_gift/bleed.png",my_crop=self.observe_bbox,take_screenshot=True):
                     second_point = point
                     auto.mouse_click(point[0], point[1])
-                    sleep(0.5)
+                    auto.sleep(0.5)
             if not first_point:
                 if point := auto.find_element("mirror/road_to_mir/observe_ego_gift/burn.png",my_crop=self.observe_bbox,take_screenshot=True):
                     first_point = point
                     auto.mouse_click(point[0], point[1])
-                    sleep(0.5)
+                    auto.sleep(0.5)
 
         if not first_point or not second_point:
             return
 
         # 体系之间的间距
         system_distance = second_point[0] - first_point[0]
-        print(system_distance)
+        log.debug(f"观测饰品体系间距: {system_distance}")
 
         gift_box = ImageUtils.get_bbox(ImageUtils.load_image("mirror/road_to_mir/observe_ego_gift/gift_box_bbox.png"))
 
@@ -1038,14 +1033,14 @@ class Mirror:
             else:
                 system_index = [k for k, v in observe_system.items() if v == file_system][0]
 
-            print(system_index)
+            log.debug(f"观测饰品体系索引: {system_index}")
             # 选择体系，先点一下其他体系，再点回来，重置页面
             auto.mouse_click(first_point[0], first_point[1])
-            sleep(0.5)
+            auto.sleep(0.5)
             auto.mouse_click(second_point[0], second_point[1])
-            sleep(0.5)
+            auto.sleep(0.5)
             auto.mouse_click(first_point[0] + system_distance * system_index, first_point[1])
-            sleep(0.5)
+            auto.sleep(0.5)
 
             if level_point := auto.find_element(f"mirror/road_to_mir/observe_ego_gift/Level_{"I"*gift_level}.png",threshold=0.85,take_screenshot=True):
                 _select_gift(level_point)
@@ -1064,7 +1059,7 @@ class Mirror:
                 if level_point is None:
                     continue
                 _select_gift(level_point)
-                sleep(0.5)
+                auto.sleep(0.5)
 
 
         # 观测饰品选择完毕
@@ -1073,7 +1068,7 @@ class Mirror:
             ocr_result = auto.find_language_text("选择", "select",bbox )
             if ocr_result:
                 auto.mouse_click((bbox[0] + bbox[2]) / 2, (bbox[1] + bbox[3]) / 2)
-                sleep(1)
+                auto.sleep(1)
                 if auto.click_element("mirror/shop/leave_shop_confirm_assets.png",take_screenshot=True):
                     break
         for _ in range(5):
@@ -1085,7 +1080,7 @@ class Mirror:
             ocr_result = auto.find_language_text("拒绝", "reject", bbox)
             if ocr_result:
                 auto.mouse_click((bbox[0] + bbox[2]) / 2, (bbox[1] + bbox[3]) / 2)
-                sleep(1)
+                auto.sleep(1)
                 if auto.click_element("mirror/shop/leave_shop_confirm_assets.png",take_screenshot=True):
                     return
 
@@ -1128,11 +1123,11 @@ class Mirror:
             if auto.click_element("mirror/road_to_mir/level_confirm_assets.png"):
                 continue
             if auto.click_element("mirror/road_to_mir/select_team_confirm_assets.png"):
-                sleep(0.5)
+                auto.sleep(0.5)
                 loop_count -= 1
                 continue
 
-        time.sleep(3)
+        auto.sleep(3)
 
     @begin_and_finish_time_log(task_name="镜牢寻路")
     def search_road(self):
@@ -1157,7 +1152,7 @@ class Mirror:
                 while auto.take_screenshot() is None:
                     continue
                 if search_road_default_distance():
-                    sleep(1)
+                    auto.sleep(1)
                     return True
                 if auto.click_element("mirror/road_in_mir/enter_assets.png"):
                     return True
@@ -1169,7 +1164,7 @@ class Mirror:
                 while auto.take_screenshot() is None:
                     continue
                 if search_road_farthest_distance():
-                    sleep(1)
+                    auto.sleep(1)
                     return True
                 if retry() is False:
                     return False
@@ -1198,14 +1193,14 @@ class Mirror:
             if auto.click_element("mirror/road_in_mir/enter_assets.png"):
                 return True
             if auto.click_element("home/drive_assets.png") or auto.find_element("home/window_assets.png"):
-                sleep(0.5)
+                auto.sleep(0.5)
                 break
             if auto.click_element("mirror/road_in_mir/towindow&forfeit_confirm_assets.png"):
                 break
             if auto.click_element("mirror/road_in_mir/to_window_assets.png", threshold=0.75):
                 continue
             if auto.click_element("mirror/road_in_mir/setting_assets.png"):
-                sleep(1)
+                auto.sleep(1)
                 continue
             if retry() is False:
                 return False
@@ -1224,7 +1219,7 @@ class Mirror:
             if auto.click_element("mirror/road_in_mir/setting_assets.png"):
                 continue
             auto.key_press("esc")
-            time.sleep(1)
+            auto.sleep(1)
             if retry() is False:
                 return False
         # TODO耗时
@@ -1380,11 +1375,11 @@ class Mirror:
         if type == 2:
             pos = auto.find_element("mirror/road_in_mir/acquire_ego_gift_refuse_assets.png")
             auto.mouse_click(pos[0] - 500 * my_scale, pos[1] - 500 * my_scale)
-            sleep(cfg.mouse_action_interval)
+            auto.sleep(cfg.mouse_action_interval)
             auto.mouse_click(pos[0], pos[1] - 500 * my_scale)
-            sleep(cfg.mouse_action_interval)
+            auto.sleep(cfg.mouse_action_interval)
             auto.click_element("mirror/road_in_mir/acquire_ego_gift_select_assets.png", model="normal")
-            time.sleep(2)
+            auto.sleep(2)
             if retry() is False:
                 return False
             return
@@ -1425,7 +1420,7 @@ class Mirror:
                             "mirror/road_in_mir/acquire_ego_gift_select_assets.png",
                             model="normal",
                         )
-                        time.sleep(2)
+                        auto.sleep(2)
                         if retry() is False:
                             return False
                         return
@@ -1441,27 +1436,27 @@ class Mirror:
                             ocr_result = auto.find_language_text("白棉花", ["white", "gossypium"], bbox)
                             if isinstance(ocr_result, list):
                                 if len(ocr_result) >= 2:
-                                    time.sleep(1)
+                                    auto.sleep(1)
                                     auto.click_element(
                                         "mirror/road_in_mir/refuse_gift_assets.png",
                                         take_screenshot=True,
                                     )
-                                    sleep(1)
+                                    auto.sleep(1)
                                     auto.click_element(
                                         "mirror/road_in_mir/refuse_gift_confirm_assets.png",
                                         take_screenshot=True,
                                     )
-                                    time.sleep(2)
+                                    auto.sleep(2)
                                     if retry() is False:
                                         return False
                                     return
                         auto.mouse_click(button[0], button[1])
-                        time.sleep(1)
+                        auto.sleep(1)
                         auto.click_element(
                             "mirror/road_in_mir/acquire_ego_gift_select_assets.png",
                             model="normal",
                         )
-                        time.sleep(2)
+                        auto.sleep(2)
                         if retry() is False:
                             return False
                         return
@@ -1516,36 +1511,36 @@ class Mirror:
                 if auto.find_text_element(["0/2", "02", "2/2", "22", "/2"], my_crop=select_bbox):
                     for gift in my_list[:2]:
                         auto.mouse_click(gift[0], gift[1])
-                        sleep(cfg.mouse_action_interval)
+                        auto.sleep(cfg.mouse_action_interval)
                     auto.click_element(
                         "mirror/road_in_mir/acquire_ego_gift_select_assets.png",
                         model="normal",
                     )
-                    time.sleep(2)
+                    auto.sleep(2)
                     if retry() is False:
                         return False
                     return
                 elif auto.find_text_element(["0/1", "01", "1/1", "11", "1/2", "12", "/1"], my_crop=select_bbox):
                     for gift in my_list[:1]:
                         auto.mouse_click(gift[0], gift[1])
-                        sleep(cfg.mouse_action_interval)
+                        auto.sleep(cfg.mouse_action_interval)
                     auto.click_element(
                         "mirror/road_in_mir/acquire_ego_gift_select_assets.png",
                         model="normal",
                     )
-                    time.sleep(2)
+                    auto.sleep(2)
                     if retry() is False:
                         return False
                     return
                 else:
                     for gift in my_list:
                         auto.mouse_click(gift[0], gift[1])
-                        sleep(cfg.mouse_action_interval)
+                        auto.sleep(cfg.mouse_action_interval)
                     auto.click_element(
                         "mirror/road_in_mir/acquire_ego_gift_select_assets.png",
                         model="normal",
                     )
-                    time.sleep(2)
+                    auto.sleep(2)
                     if retry() is False:
                         return False
                     return
@@ -1572,17 +1567,17 @@ class Mirror:
                 continue
             if self.hard_reward_eligible and cfg.save_rewards:
                 auto.click_element("mirror/claim_reward/claim_rewards_assets.png")
-                sleep(1)
+                auto.sleep(1)
                 pos = auto.find_element(
                     "mirror/claim_reward/use_enkephalin_assets.png",
                     take_screenshot=True,
                 )
                 if pos:
                     auto.mouse_click(pos[0] - 300 * (cfg.set_win_size / 1440), pos[1])
-                    sleep(1)
+                    auto.sleep(1)
                 continue
             elif auto.click_element("mirror/claim_reward/claim_rewards_assets.png"):
-                sleep(1)
+                auto.sleep(1)
                 if cfg.no_weekly_bonuses:
                     bonuses = auto.find_element(
                         "mirror/claim_reward/weekly_bonuses.png",
@@ -1608,11 +1603,11 @@ class Mirror:
                     "mirror/claim_reward/use_enkephalin_assets.png",
                     take_screenshot=True,
                 ):
-                    sleep(1)
+                    auto.sleep(1)
                 # TODO: 统计获取的coins
                 continue
             if auto.click_element("mirror/claim_reward/use_enkephalin_assets.png", threshold=0.75):  # 降低识别阈值
-                sleep(1)
+                auto.sleep(1)
                 continue
             # 处理周年活动弹出的窗口
             if auto.click_element("home/close_anniversary_event_assets.png"):

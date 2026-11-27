@@ -1,5 +1,4 @@
 import time
-from time import sleep
 
 import psutil
 
@@ -48,7 +47,7 @@ def ensure_simulator_game_started() -> bool:
 
     log.info("检测到游戏未运行或不在前台，尝试自动启动游戏")
     connection_device.start_game()
-    sleep(3)
+    auto.sleep(3)
     return True
 
 
@@ -100,9 +99,10 @@ def kill_game():
         from module.platform_compat import kill_process_by_name
 
         kill_process_by_name(cfg.game_process_name)
-    sleep(10)
+    auto.sleep(10)
     wait_start = time.time()
     while True:
+        auto.check_stop()
         game_running = False
         for proc in psutil.process_iter(["name"]):
             try:
@@ -120,7 +120,7 @@ def kill_game():
         if time.time() - wait_start > 30:
             log.warning("等待游戏进程退出超时(30s)，继续后续流程")
             break
-        sleep(1)
+        auto.sleep(1)
 
 
 def get_task_stall_timeout() -> int:
@@ -143,7 +143,7 @@ def check_times(start_time, timeout=None, logs=True):
             f"此刻时间为{time.strftime('%H:%M:%S', time.localtime(now_time))}，"
             f"已卡死{int(now_time - start_time)}秒"
         )
-        sleep(1)
+        auto.sleep(1)
     if now_time - start_time > timeout:
         log.info(f"已卡死超过{timeout}秒，尝试关闭重启游戏")
         kill_game()

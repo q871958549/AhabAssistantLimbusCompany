@@ -53,7 +53,7 @@ def test_get_pass_prize_uses_ocr_fallback_and_throttles_missions_click(monkeypat
         now[0] += seconds
 
     monkeypatch.setattr(get_prize, "time", lambda: now[0])
-    monkeypatch.setattr(get_prize, "sleep", fake_sleep)
+    monkeypatch.setattr(get_prize.auto, "sleep", fake_sleep)
     monkeypatch.setattr(get_prize, "check_times", lambda _start: False)
     monkeypatch.setattr(get_prize, "retry", lambda: True)
     monkeypatch.setattr(get_prize.auto, "screenshot", shot, raising=False)
@@ -1066,7 +1066,7 @@ def test_lunacy_to_enkephalin_clears_hover_and_fast_chains_purchases(monkeypatch
     def fake_to_blank():
         hovered_confirm[0] = False
 
-    monkeypatch.setattr(mem, "sleep", lambda _s: None)
+    monkeypatch.setattr(mem.auto, "sleep", lambda _s: None)
     monkeypatch.setattr(mem, "make_enkephalin_module", fake_craft)
     monkeypatch.setattr(mem, "retry", lambda: True)
     monkeypatch.setattr(mem.cfg, "Dr_Grandet_mode", False)
@@ -1106,7 +1106,7 @@ def test_lunacy_to_enkephalin_falls_back_to_confirm_ocr_when_hovered(monkeypatch
         stage[0] += 1
         return True
 
-    monkeypatch.setattr(mem, "sleep", lambda _s: None)
+    monkeypatch.setattr(mem.auto, "sleep", lambda _s: None)
     monkeypatch.setattr(mem, "make_enkephalin_module", lambda **_kw: True)
     monkeypatch.setattr(mem, "retry", lambda: True)
     monkeypatch.setattr(mem.cfg, "Dr_Grandet_mode", False)
@@ -1134,7 +1134,7 @@ def test_lunacy_to_enkephalin_skips_second_craft_if_nothing_purchased(monkeypatc
     shot = Image.new("L", (2560, 1440), 40)
     craft_calls = []
 
-    monkeypatch.setattr(mem, "sleep", lambda _s: None)
+    monkeypatch.setattr(mem.auto, "sleep", lambda _s: None)
     monkeypatch.setattr(mem, "make_enkephalin_module", lambda **kw: craft_calls.append(kw) or True)
     monkeypatch.setattr(mem, "retry", lambda: True)
     monkeypatch.setattr(mem.cfg, "Dr_Grandet_mode", False)

@@ -1,4 +1,4 @@
-from time import sleep, time
+from time import time
 
 import numpy as np
 
@@ -25,6 +25,7 @@ def pass_red_dot_mask(roi_rgb):
 def _claim_pass_missions(start_time):
     """领取通行证经验"""
     while True:
+        auto.check_stop()
         start_time = max(start_time, auto.get_restore_time() or start_time)
         if check_times(start_time):
             log.error("等待通行证任务截图超时")
@@ -45,7 +46,7 @@ def _scroll_pass_missions():
         round(1200 * scale),
         dy=-round(PASS_MISSION_PAGE_HEIGHT * scale),
     )
-    sleep(0.5)
+    auto.sleep(0.5)
 
 
 _PASS_TABS_ROI_REF = (470, 360, 640, 1230)
@@ -116,6 +117,7 @@ def get_pass_prize(*, claim_missions=True, claim_rewards=True):
     last_missions_click = 0.0
     start_time = time()
     while True:
+        auto.check_stop()
         start_time = max(start_time, auto.get_restore_time() or start_time)
         if check_times(start_time):
             log.error("无法收取任务奖励：进入任务页面超时")
@@ -128,17 +130,17 @@ def get_pass_prize(*, claim_missions=True, claim_rewards=True):
             break
         if time() - last_missions_click >= 2.5 and auto.click_element("pass/pass_missions_assets.png"):
             last_missions_click = time()
-            sleep(1.0)
+            auto.sleep(1.0)
             continue
         if auto.find_element("pass/pass_missions_assets.png"):
-            sleep(0.3)
+            auto.sleep(0.3)
             continue
         if auto.find_element("home/mail_assets.png", model="normal"):
             if season_position is None:
                 log.error("无法收取任务奖励：赛季入口模板没有有效坐标")
                 return False
             auto.mouse_click(*season_position)
-            sleep(0.8)
+            auto.sleep(0.8)
             continue
         auto.mouse_to_blank()
     for name, _target, tab_roi in (
@@ -149,6 +151,7 @@ def get_pass_prize(*, claim_missions=True, claim_rewards=True):
         log.info(f"正在领取 {name} 任务奖励")
         start_time = time()
         while True:
+            auto.check_stop()
             start_time = max(start_time, auto.get_restore_time() or start_time)
             if check_times(start_time):
                 log.error(f"无法收取 {name} 任务奖励：领取超时")
@@ -163,10 +166,10 @@ def get_pass_prize(*, claim_missions=True, claim_rewards=True):
             if name == "Seasonal":
                 if not _click_pass_tab("Weekly"):
                     continue
-                sleep(0.4)
+                auto.sleep(0.4)
             if not _click_pass_tab(name):
                 continue
-            sleep(0.4)
+            auto.sleep(0.4)
             if not _claim_pass_missions(start_time):
                 return False
             if name == "Seasonal":
@@ -180,6 +183,7 @@ def get_pass_prize(*, claim_missions=True, claim_rewards=True):
     log.info("正在领取通行证奖励")
     start_time = time()
     while True:
+        auto.check_stop()
         start_time = max(start_time, auto.get_restore_time() or start_time)
         if check_times(start_time):
             log.error("无法收取通行证奖励：进入奖励页面超时")
@@ -190,7 +194,7 @@ def get_pass_prize(*, claim_missions=True, claim_rewards=True):
             continue
         if auto.click_element("pass/battle_pass_assets.png"):
             break
-    sleep(0.5)
+    auto.sleep(0.5)
     if retry() is False:
         return False
     if auto.click_element("pass/claim_all_assets.png"):
@@ -213,6 +217,7 @@ def get_mail_prize():
     auto.model = "clam"
     start_time = time()
     while True:
+        auto.check_stop()
         start_time = max(start_time, auto.get_restore_time() or start_time)
         if check_times(start_time):
             log.error("无法收取邮件奖励：领取超时")
@@ -225,7 +230,7 @@ def get_mail_prize():
             auto.click_element("mail/close_assets.png")
             break
         if auto.click_element("mail/claim_all_assets.png"):
-            sleep(3)
+            auto.sleep(3)
             if retry():
                 continue
             auto.click_element("mail/close_assets.png")

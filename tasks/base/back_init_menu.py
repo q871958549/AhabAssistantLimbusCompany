@@ -1,4 +1,4 @@
-from time import monotonic, sleep
+from time import monotonic
 
 from module.automation import auto
 from module.decorator.decorator import begin_and_finish_time_log
@@ -16,6 +16,7 @@ def back_init_menu(*, allow_restart: bool = True):
     recovery_timeout = get_task_stall_timeout()
     auto.model = "clam"
     while True:
+        auto.check_stop()
         # 次数只用于升级识别模式，重启由实际等待时间决定。
         loop_count = max(0, loop_count - 1)
         update_model_for_retry(loop_count, normal_at=20, aggressive_at=10)
@@ -31,7 +32,7 @@ def back_init_menu(*, allow_restart: bool = True):
             recovery_started_at = monotonic()
             loop_count = LOOP_COUNT
             auto.model = "clam"
-            sleep(1)
+            auto.sleep(1)
             continue
         if ensure_simulator_game_started():
             recovery_started_at = monotonic()
@@ -61,7 +62,7 @@ def back_init_menu(*, allow_restart: bool = True):
                     total_seconds = int(time_remaining.total_seconds())
                     msg = f"当前时间为Limbus周常维护时间，距离正常维护时间结束还有{total_seconds}秒，脚本程序将暂停同样时间"
                     log.info(msg)
-                    sleep(total_seconds)
+                    auto.sleep(total_seconds)
             if not allow_restart:
                 log.warning("检测到维护提示且本次调用禁用内部重启，返回失败")
                 return False
@@ -99,7 +100,7 @@ def back_init_menu(*, allow_restart: bool = True):
 
         # 在战斗中
         if auto.click_element("battle/setting_assets.png"):
-            sleep(1)
+            auto.sleep(1)
             auto.click_element("battle/give_up_assets.png", take_screenshot=True)
             auto.click_element("battle/normal_give_up_assets.png")
             continue

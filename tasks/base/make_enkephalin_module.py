@@ -1,5 +1,3 @@
-from time import sleep
-
 from module.automation import auto
 from module.config import cfg
 from module.decorator.decorator import begin_and_finish_time_log
@@ -17,7 +15,7 @@ def _click_enkephalin_confirm() -> bool:
         return True
     # 光标停留在“确认”按钮上时会触发橙色高亮导致相似度骤降，先移开光标重拍再试
     auto.mouse_to_blank()
-    sleep(0.15)
+    auto.sleep(0.15)
     if auto.take_screenshot() is not None and auto.click_element("enkephalin/enkephalin_confirm_assets.png"):
         auto.mouse_to_blank()
         return True
@@ -52,15 +50,15 @@ def get_the_timing(return_time=False):
                 for ocr in ocr_result:
                     s += str(ocr)
                 if ":" in s:
-                    l = s.split(":")
-                    minute = int(l[0][-2:])
-                    seconds = int(l[1][:2])
+                    parts = s.split(":")
+                    minute = int(parts[0][-2:])
+                    seconds = int(parts[1][:2])
                     if return_time:
                         return minute * 60 + seconds
                     if minute >= 5 and seconds >= 20:
                         log.debug(f"生成下一点体力的时间为{minute}分{seconds}秒，符合葛朗台模式操作")
                         return True
-            except:
+            except Exception:
                 return False
         return False
 
@@ -76,6 +74,7 @@ def get_current_enkephalin():
     for _ in range(5):
         try:
             while auto.take_screenshot() is None:
+                auto.check_stop()
                 continue
             sc = ImageUtils.crop(np.array(auto.screenshot), enkephalin_bbox)
             _, binary_image = cv2.threshold(sc, 110, 255, cv2.THRESH_BINARY)
@@ -88,7 +87,7 @@ def get_current_enkephalin():
                 ocr_result_int = "".join(char for char in ocr_result[0] if char.isdigit())
                 current_enkephalin = int(ocr_result_int)
                 return current_enkephalin
-        except:
+        except Exception:
             continue
     try:
         sc = ImageUtils.crop(np.array(auto.screenshot), enkephalin_bbox)
@@ -98,7 +97,7 @@ def get_current_enkephalin():
         ocr_result = "".join(ocr_result)
         current_enkephalin = int(ocr_result[0])
         return current_enkephalin
-    except:
+    except Exception:
         pass
     return None
 
@@ -124,6 +123,7 @@ def make_enkephalin_module(cancel=True, skip=True, *, task_name: str = "体力�
     last_open_panel_click_time = 0.0
 
     while True:
+        auto.check_stop()
         now_time = time.time()
         if auto.get_restore_time() is not None:
             start_time = max(start_time, auto.get_restore_time())
@@ -176,18 +176,18 @@ def make_enkephalin_module(cancel=True, skip=True, *, task_name: str = "体力�
                 offset=False,
             ):
                 last_open_panel_click_time = now_time
-                sleep(0.5)
+                auto.sleep(0.5)
             continue
         if auto.click_element(
             "enkephalin/all_in_assets.png",
             threshold=all_in_threshold,
         ):
             auto.mouse_to_blank()
-            sleep(0.2)
+            auto.sleep(0.2)
             if auto.take_screenshot() is None:
                 continue
             _click_enkephalin_confirm()
-            sleep(0.4)
+            auto.sleep(0.4)
             if retry() is False:
                 log.error(f"{task_name}时因网络原因执行失败")
                 return False
@@ -200,7 +200,7 @@ def make_enkephalin_module(cancel=True, skip=True, *, task_name: str = "体力�
             if not auto.click_element("enkephalin/enkephalin_cancel_assets.png"):
                 auto.mouse_click_blank()
 
-        sleep(0.2)
+        auto.sleep(0.2)
         continue
 
 
@@ -211,7 +211,7 @@ def lunacy_to_enkephalin(times=0):
     make_enkephalin_module(cancel=False, skip=False, task_name="狂气换体")
     auto.click_element("enkephalin/use_lunacy_assets.png")
     auto.mouse_to_blank()
-    sleep(0.35)
+    auto.sleep(0.35)
     Grandet = False
     lunacy_map = {
         1: "26",
@@ -226,10 +226,11 @@ def lunacy_to_enkephalin(times=0):
     max_attempts = max(12, times * 6)
     attempts = 0
     while time < times + 1 and attempts < max_attempts:
+        auto.check_stop()
         attempts += 1
         if need_screenshot:
             if auto.take_screenshot() is None:
-                sleep(0.5)
+                auto.sleep(0.5)
                 if auto.take_screenshot() is None:
                     log.error("狂气换体时截图失败")
                     break
@@ -246,12 +247,12 @@ def lunacy_to_enkephalin(times=0):
                 while get_the_timing() is False:
                     if Grandet:
                         break
-                    sleep(2)
+                    auto.sleep(2)
                 Grandet = True
             if not _click_enkephalin_confirm():
                 log.debug(f"狂气换体第 {time} 次未找到确认按钮，重试")
                 continue
-            sleep(0.45)
+            auto.sleep(0.45)
             if retry() is False:
                 log.error("狂气换体时重试失败")
                 break
@@ -279,5 +280,5 @@ def lunacy_to_enkephalin(times=0):
     auto.click_element("enkephalin/enkephalin_cancel_assets.png")
     auto.mouse_to_blank()
     if purchased_count > 0:
-        sleep(0.5)
+        auto.sleep(0.5)
         make_enkephalin_module(skip=False)
