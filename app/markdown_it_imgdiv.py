@@ -207,11 +207,13 @@ if __name__ == "__main__":
         "![](image.jpg)\n\nSome paragraph text.",
     ]
 
-    print("Testing markdown-it-imgdiv plugin:")
-    print("=" * 50)
+    import sys
+
+    sys.stdout.write("Testing markdown-it-imgdiv plugin:\n")
+    sys.stdout.write("=" * 50 + "\n")
 
     for i, test in enumerate(test_cases, 1):
-        print(f"\nTest {i}: {test}")
-        print("-" * 30)
+        sys.stdout.write(f"\nTest {i}: {test}\n")
+        sys.stdout.write("-" * 30 + "\n")
         result = md.render(test)
-        print(result)
+        sys.stdout.write(f"{result}\n")
