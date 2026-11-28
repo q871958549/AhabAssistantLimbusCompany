@@ -11,7 +11,7 @@ from app import tools_interface
 from module.update import llc_localize
 
 
-def _make_fake_game_dir(base: Path, local_version: int | None = 2026111901) -> Path:
+def _make_fake_game_dir(base: Path, local_version: int | None = 2026111901, with_font: bool = True) -> Path:
     game_dir = base / "Limbus Company"
     lang_root = game_dir / "LimbusCompany_Data" / "Lang"
     lang_root.mkdir(parents=True, exist_ok=True)
@@ -24,6 +24,12 @@ def _make_fake_game_dir(base: Path, local_version: int | None = 2026111901) -> P
             encoding="utf-8",
         )
         (llc_dir / "stale_old_file.json").write_text("{}", encoding="utf-8")
+        if with_font:
+            context_dir = llc_dir / "Font" / "Context"
+            title_dir = llc_dir / "Font" / "Title"
+            context_dir.mkdir(parents=True, exist_ok=True)
+            title_dir.mkdir(parents=True, exist_ok=True)
+            (context_dir / "ChineseFont.ttf").write_bytes(b"fake-ttf-data")
     return game_dir
 
 
@@ -394,3 +400,150 @@ def test_main_window_llc_update_infobar_triggers_tools_update(tmp_path: Path):
     assert stack.currentWidget() is tools_page
     assert started == [False]
     host.close()
+
+
+def test_install_llc_update_preserves_font_and_backup_font(monkeypatch, tmp_path: Path):
+    game_dir = _make_fake_game_dir(tmp_path, local_version=2026111901, with_font=True)
+    lang_root = game_dir / "LimbusCompany_Data" / "Lang"
+    llc_dir = lang_root / "LLC_zh-CN"
+    font_file = llc_dir / "Font" / "Context" / "ChineseFont.ttf"
+    font_file.write_bytes(b"existing-custom-font")
+    backup_dir = llc_dir / "BackupFont"
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    (backup_dir / "ChineseFont.ttf.bak").write_bytes(b"backup-font")
+
+    zip_path = tmp_path / "pkg.zip"
+    _build_llc_zip(zip_path, 2026112801)
+    zip_bytes = zip_path.read_bytes()
+
+    requested_urls = []
+
+    def fake_get(url, **_kw):
+        requested_urls.append(url)
+        if url == llc_localize.ZEROASSO_VERSION_URL:
+            return _DummyResponse({"version": 2026112801, "notice": ""})
+        return _DummyResponse(content=zip_bytes)
+
+    monkeypatch.setattr(llc_localize.requests, "get", fake_get)
+    monkeypatch.setattr(llc_localize, "is_limbus_company_running", lambda: False)
+
+    res = llc_localize.install_llc_update(game_dir=game_dir)
+    assert res.updated is True
+    assert res.installed_version == 2026112801
+    assert llc_localize.has_llc_font(game_dir) is True
+    assert font_file.read_bytes() == b"existing-custom-font"
+    assert (llc_dir / "Font" / "Title").is_dir()
+    assert (llc_dir / "BackupFont" / "ChineseFont.ttf.bak").read_bytes() == b"backup-font"
+    assert not (llc_dir / "stale_old_file.json").exists()
+    assert llc_localize.GITHUB_FONT_7Z_URL not in requested_urls
+    assert llc_localize.GITHUB_FONT_TTF_URL not in requested_urls
+
+
+def test_install_llc_update_repairs_missing_font_without_redownloading_text(monkeypatch, tmp_path: Path):
+    game_dir = _make_fake_game_dir(tmp_path, local_version=2026112801, with_font=False)
+    lang_root = game_dir / "LimbusCompany_Data" / "Lang"
+    (lang_root / "config.json").write_text(
+        json.dumps(
+            {
+                "lang": "",
+                "titleFont": "",
+                "contextFont": "",
+                "samplingPointSize": 88,
+                "padding": 5,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    requested_urls = []
+    stages = []
+
+    def fake_get(url, **_kw):
+        requested_urls.append(url)
+        if url == llc_localize.ZEROASSO_VERSION_URL:
+            return _DummyResponse({"version": 2026112801, "notice": ""})
+        if url == llc_localize.GITHUB_FONT_7Z_URL:
+            raise ConnectionError("7z mirror unavailable")
+        if url == llc_localize.GITHUB_FONT_TTF_URL:
+            return _DummyResponse(content=b"ttf-binary-content")
+        raise AssertionError(f"unexpected download url: {url}")
+
+    monkeypatch.setattr(llc_localize.requests, "get", fake_get)
+    monkeypatch.setattr(llc_localize, "is_limbus_company_running", lambda: False)
+
+    res = llc_localize.install_llc_update(
+        game_dir=game_dir,
+        progress_cb=lambda stage, pct: stages.append((stage, pct)),
+    )
+    assert res.updated is True
+    assert "字体包" in res.message
+    assert llc_localize.has_llc_font(game_dir) is True
+    assert (lang_root / "LLC_zh-CN" / "Font" / "Context" / "ChineseFont.ttf").read_bytes() == b"ttf-binary-content"
+    assert (lang_root / "LLC_zh-CN" / "Font" / "Title").is_dir()
+    cfg_data = json.loads((lang_root / "config.json").read_text(encoding="utf-8"))
+    assert cfg_data["lang"] == "LLC_zh-CN"
+    assert cfg_data["samplingPointSize"] == 88
+    assert not any(url.endswith(".zip") for url in requested_urls)
+    assert "downloading_font" in [s[0] for s in stages]
+    assert not list(lang_root.glob(".llc_font_*"))
+
+
+def test_install_llc_update_fresh_install_downloads_text_and_font(monkeypatch, tmp_path: Path):
+    game_dir = _make_fake_game_dir(tmp_path, local_version=None)
+    lang_root = game_dir / "LimbusCompany_Data" / "Lang"
+    zip_path = tmp_path / "pkg.zip"
+    _build_llc_zip(zip_path, 2026112801)
+    zip_bytes = zip_path.read_bytes()
+
+    requested_urls = []
+
+    def fake_get(url, **_kw):
+        requested_urls.append(url)
+        if url == llc_localize.ZEROASSO_VERSION_URL:
+            return _DummyResponse({"version": 2026112801, "notice": ""})
+        if url == llc_localize.GITHUB_FONT_7Z_URL:
+            return _DummyResponse(content=b"fake-7z-archive")
+        if url.endswith("LimbusLocalize_2026112801.zip"):
+            return _DummyResponse(content=zip_bytes)
+        raise AssertionError(f"unexpected url: {url}")
+
+    real_extract = llc_localize._extract_archive
+
+    def fake_extract(archive_path: Path, dest_dir: Path) -> None:
+        if archive_path.suffix.lower() == ".7z":
+            ctx = dest_dir / "LimbusCompany_Data" / "Lang" / "LLC_zh-CN" / "Font" / "Context"
+            ctx.mkdir(parents=True, exist_ok=True)
+            (ctx / "ChineseFont.ttf").write_bytes(b"7z-font-bytes")
+            return
+        real_extract(archive_path, dest_dir)
+
+    monkeypatch.setattr(llc_localize.requests, "get", fake_get)
+    monkeypatch.setattr(llc_localize, "_extract_archive", fake_extract)
+    monkeypatch.setattr(llc_localize.shutil, "which", lambda cmd: f"/usr/bin/{cmd}")
+    monkeypatch.setattr(llc_localize, "is_limbus_company_running", lambda: False)
+
+    res = llc_localize.install_llc_update(game_dir=game_dir)
+    assert res.updated is True
+    assert res.previous_version is None
+    assert res.installed_version == 2026112801
+    assert "已同步补全中文字体包" in res.message
+    assert llc_localize.read_local_llc_version(game_dir) == 2026112801
+    assert (lang_root / "LLC_zh-CN" / "Font" / "Context" / "ChineseFont.ttf").read_bytes() == b"7z-font-bytes"
+    assert (lang_root / "LLC_zh-CN" / "Font" / "Title").is_dir()
+    assert json.loads((lang_root / "config.json").read_text(encoding="utf-8"))["lang"] == "LLC_zh-CN"
+    assert llc_localize.GITHUB_FONT_7Z_URL in requested_urls
+
+
+def test_cli_check_reports_missing_font(monkeypatch, tmp_path: Path, capsys):
+    game_dir = _make_fake_game_dir(tmp_path, local_version=2026112801, with_font=False)
+    monkeypatch.setattr(
+        llc_localize.requests,
+        "get",
+        lambda _url, **_kw: _DummyResponse({"version": 2026112801, "notice": ""}),
+    )
+
+    rc = llc_localize.main(["--check", "--game-dir", str(game_dir)])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "中文字体: 缺失" in out
+    assert "缺失中文字体包" in out

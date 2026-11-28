@@ -17,6 +17,7 @@ from module.logger import log
 from module.update.llc_localize import (
     check_llc_update,
     find_limbus_game_dir,
+    has_llc_font,
     install_llc_update,
     read_local_llc_version,
 )
@@ -50,6 +51,9 @@ class LLCLocalizeWorker(QThread):
                 self.progress_changed.emit("检查中...")
             elif stage == "downloading":
                 label = f"下载中 {pct}%" if pct is not None else "下载中..."
+                self.progress_changed.emit(label)
+            elif stage == "downloading_font":
+                label = f"下载字体 {pct}%" if pct is not None else "下载字体中..."
                 self.progress_changed.emit(label)
             elif stage == "extracting":
                 self.progress_changed.emit("解压中...")
@@ -216,6 +220,11 @@ class ToolsInterface(ScrollArea):
         if effective_remote is not None and (local_version is None or effective_remote > local_version):
             self.llc_localize_card.contentLabel.setText(
                 self.tr("当前本地版本：{0} → 线上最新：{1}（点击立即更新）").format(local_label, effective_remote)
+            )
+            return
+        if local_version is not None and not has_llc_font(game_dir):
+            self.llc_localize_card.contentLabel.setText(
+                self.tr("当前本地版本：{0} · 缺失中文字体（点击自动补全）").format(local_label)
             )
             return
         self.llc_localize_card.contentLabel.setText(

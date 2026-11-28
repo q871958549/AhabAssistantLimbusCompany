@@ -29,8 +29,16 @@ GITHUB_RELEASE_7Z_URL = (
     "https://github.com/LocalizeLimbusCompany/LocalizeLimbusCompany/releases/download/{version}/"
     "LimbusLocalize_{version}.7z"
 )
+GITHUB_FONT_7Z_URL = (
+    "https://raw.githubusercontent.com/LocalizeLimbusCompany/LocalizeLimbusCompany/refs/heads/main/Fonts/LLCCN-Font.7z"
+)
+GITHUB_FONT_TTF_URL = (
+    "https://raw.githubusercontent.com/LocalizeLimbusCompany/LocalizeLimbusCompany/refs/heads/main/Fonts/ChineseFont.ttf"
+)
 
 LLC_LANG_NAME = "LLC_zh-CN"
+PRESERVED_LLC_SUBDIRS = ("Font", "BackupFont")
+_FONT_SUFFIXES = (".ttf", ".otf", ".ttc")
 DEFAULT_LANG_CONFIG = {
     "lang": LLC_LANG_NAME,
     "titleFont": "",
@@ -51,6 +59,7 @@ class LLCUpdateCheckResult:
     notice: str
     has_update: bool
     download_url: str
+    font_installed: bool = True
 
 
 @dataclass(frozen=True)
@@ -152,6 +161,21 @@ def _parse_version_int(raw_value: object) -> int | None:
     return None
 
 
+def _has_font_files(font_dir: Path) -> bool:
+    if not font_dir.is_dir():
+        return False
+    return any(
+        path.is_file() and path.suffix.lower() in _FONT_SUFFIXES and path.stat().st_size > 0
+        for path in font_dir.rglob("*")
+    )
+
+
+def has_llc_font(game_dir: Path) -> bool:
+    """检查 LLC_zh-CN/Font 下是否存在有效字体文件。"""
+    font_root = Path(game_dir) / "LimbusCompany_Data" / "Lang" / LLC_LANG_NAME / "Font"
+    return _has_font_files(font_root)
+
+
 def read_local_llc_version(game_dir: Path) -> int | None:
     """读取游戏目录下当前已安装的 LLC_zh-CN 汉化版本号。"""
     version_file = Path(game_dir) / "LimbusCompany_Data" / "Lang" / LLC_LANG_NAME / "Info" / "version.json"
@@ -238,6 +262,7 @@ def check_llc_update(
         else find_limbus_game_dir(configured_game_path=configured_game_path)
     )
     local_version = read_local_llc_version(resolved_dir) if resolved_dir is not None else None
+    font_installed = has_llc_font(resolved_dir) if resolved_dir is not None else False
     remote_version, notice, download_url = fetch_remote_llc_version(timeout=timeout)
     has_update = local_version is None or remote_version > local_version
     return LLCUpdateCheckResult(
@@ -247,6 +272,7 @@ def check_llc_update(
         notice=notice,
         has_update=has_update,
         download_url=download_url,
+        font_installed=font_installed,
     )
 
 
@@ -335,6 +361,7 @@ def _download_archive(
     dest_path: Path,
     timeout: float,
     progress_cb: Callable[[str, int | None], None] | None,
+    stage: str = "downloading",
 ) -> None:
     with requests.get(url, headers={"User-Agent": "AALC-LLC-Updater"}, stream=True, timeout=timeout) as resp:
         resp.raise_for_status()
@@ -343,7 +370,7 @@ def _download_archive(
         downloaded = 0
         last_pct = -1
         if progress_cb is not None:
-            progress_cb("downloading", 0 if total_bytes > 0 else None)
+            progress_cb(stage, 0 if total_bytes > 0 else None)
         with dest_path.open("wb") as handle:
             for chunk in resp.iter_content(chunk_size=65536):
                 if not chunk:
@@ -354,11 +381,115 @@ def _download_archive(
                     pct = min(100, int(downloaded * 100 / total_bytes))
                     if pct != last_pct:
                         last_pct = pct
-                        progress_cb("downloading", pct)
+                        progress_cb(stage, pct)
+
+
+def _ensure_lang_config(lang_root: Path) -> None:
+    config_path = lang_root / "config.json"
+    if not config_path.exists():
+        config_path.write_text(
+            json.dumps(DEFAULT_LANG_CONFIG, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        return
+    try:
+        data = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if isinstance(data, dict) and not str(data.get("lang") or "").strip():
+        data["lang"] = LLC_LANG_NAME
+        config_path.write_text(
+            json.dumps(data, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+
+
+def _locate_extracted_font_dir(staging_dir: Path) -> Path:
+    candidates = [
+        staging_dir / "LimbusCompany_Data" / "Lang" / LLC_LANG_NAME / "Font",
+        staging_dir / LLC_LANG_NAME / "Font",
+        staging_dir / "Font",
+    ]
+    for font_dir in candidates:
+        if _has_font_files(font_dir):
+            return font_dir
+    raise RuntimeError("解压后的字体包中未找到有效字体文件")
+
+
+def _install_llc_font(
+    game_dir: Path,
+    timeout: float = 60.0,
+    progress_cb: Callable[[str, int | None], None] | None = None,
+) -> None:
+    """下载并安装零协会汉化所需中文字体包（优先 .7z，失败或缺少解压工具时回退 .ttf）。"""
+    lang_root = Path(game_dir) / "LimbusCompany_Data" / "Lang"
+    llc_dir = lang_root / LLC_LANG_NAME
+    llc_dir.mkdir(parents=True, exist_ok=True)
+    tmp_dir = Path(tempfile.mkdtemp(prefix=".llc_font_", dir=lang_root))
+
+    try:
+        installed_from_7z = False
+        has_7z_tool = bool(shutil.which("bsdtar") or shutil.which("7z") or shutil.which("7zz"))
+        if has_7z_tool:
+            archive_path = tmp_dir / "LLCCN-Font.7z"
+            staging_dir = tmp_dir / "extracted"
+            staging_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                _download_archive(
+                    GITHUB_FONT_7Z_URL,
+                    archive_path,
+                    timeout=timeout,
+                    progress_cb=progress_cb,
+                    stage="downloading_font",
+                )
+                _extract_archive(archive_path, staging_dir)
+                new_font_dir = _locate_extracted_font_dir(staging_dir)
+                (new_font_dir / "Title").mkdir(parents=True, exist_ok=True)
+                (new_font_dir / "Context").mkdir(parents=True, exist_ok=True)
+                target_font_dir = llc_dir / "Font"
+                if target_font_dir.exists():
+                    shutil.rmtree(target_font_dir, ignore_errors=True)
+                shutil.move(str(new_font_dir), str(target_font_dir))
+                installed_from_7z = True
+            except Exception:
+                installed_from_7z = False
+
+        if not installed_from_7z:
+            ttf_tmp = tmp_dir / "ChineseFont.ttf"
+            _download_archive(
+                GITHUB_FONT_TTF_URL,
+                ttf_tmp,
+                timeout=timeout,
+                progress_cb=progress_cb,
+                stage="downloading_font",
+            )
+            if not ttf_tmp.is_file() or ttf_tmp.stat().st_size <= 0:
+                raise RuntimeError("下载的 ChineseFont.ttf 无效")
+            context_dir = llc_dir / "Font" / "Context"
+            title_dir = llc_dir / "Font" / "Title"
+            context_dir.mkdir(parents=True, exist_ok=True)
+            title_dir.mkdir(parents=True, exist_ok=True)
+            dest_ttf = context_dir / "ChineseFont.ttf"
+            tmp_dest = context_dir / f".ChineseFont.ttf.tmp.{uuid.uuid4().hex}"
+            shutil.move(str(ttf_tmp), str(tmp_dest))
+            tmp_dest.replace(dest_ttf)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    if not has_llc_font(game_dir):
+        raise RuntimeError("零协会中文字体包安装后校验失败")
 
 
 def _atomic_replace_lang_dir(lang_root: Path, new_lang_dir: Path) -> None:
     target = lang_root / LLC_LANG_NAME
+    if target.is_dir():
+        # 汉化文本包不含字体文件；替换目录前必须先迁移保留现有的 Font / BackupFont
+        for subdir_name in PRESERVED_LLC_SUBDIRS:
+            existing_sub = target / subdir_name
+            dest_sub = new_lang_dir / subdir_name
+            if existing_sub.is_dir() and not dest_sub.exists():
+                shutil.copytree(existing_sub, dest_sub)
+
     backup = lang_root / f".{LLC_LANG_NAME}.bak.{uuid.uuid4().hex}"
     had_existing = target.exists()
     if had_existing:
@@ -372,12 +503,7 @@ def _atomic_replace_lang_dir(lang_root: Path, new_lang_dir: Path) -> None:
     if had_existing and backup.exists():
         shutil.rmtree(backup, ignore_errors=True)
 
-    config_path = lang_root / "config.json"
-    if not config_path.exists():
-        config_path.write_text(
-            json.dumps(DEFAULT_LANG_CONFIG, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
+    _ensure_lang_config(lang_root)
 
 
 def install_llc_update(
@@ -387,7 +513,7 @@ def install_llc_update(
     timeout: float = 60.0,
     progress_cb: Callable[[str, int | None], None] | None = None,
 ) -> LLCInstallResult:
-    """下载并干净替换安装最新零协会汉化语言包，保留现有 Lang/config.json。"""
+    """下载并干净替换安装最新零协会汉化语言包，保留现有 Font 字体与 Lang/config.json。"""
     if progress_cb is not None:
         progress_cb("checking", None)
 
@@ -399,8 +525,12 @@ def install_llc_update(
     if check.game_dir is None:
         raise FileNotFoundError("未找到《边狱巴士》安装目录（请检查 Steam 库或设置中的游戏路径）")
 
+    lang_root = check.game_dir / "LimbusCompany_Data" / "Lang"
+    lang_root.mkdir(parents=True, exist_ok=True)
     game_running = is_limbus_company_running()
-    if not check.has_update and not force:
+    font_missing = not has_llc_font(check.game_dir)
+
+    if not check.has_update and not force and not font_missing:
         return LLCInstallResult(
             game_dir=check.game_dir,
             previous_version=check.local_version,
@@ -410,8 +540,20 @@ def install_llc_update(
             message=f"当前汉化包已是最新版本 ({check.remote_version})，无需更新",
         )
 
-    lang_root = check.game_dir / "LimbusCompany_Data" / "Lang"
-    lang_root.mkdir(parents=True, exist_ok=True)
+    suffix = "（检测到游戏正在运行，重启游戏后生效）" if game_running else ""
+    if not check.has_update and not force and font_missing:
+        _install_llc_font(check.game_dir, timeout=timeout, progress_cb=progress_cb)
+        _ensure_lang_config(lang_root)
+        installed_version = check.local_version or check.remote_version
+        return LLCInstallResult(
+            game_dir=check.game_dir,
+            previous_version=check.local_version,
+            installed_version=installed_version,
+            updated=True,
+            game_running=game_running,
+            message=f"已自动补全零协会中文字体包（当前汉化版本 {installed_version}）{suffix}",
+        )
+
     tmp_dir = Path(tempfile.mkdtemp(prefix=".llc_update_", dir=lang_root))
 
     try:
@@ -433,10 +575,15 @@ def install_llc_update(
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
+    repaired_font = False
+    if not has_llc_font(check.game_dir):
+        _install_llc_font(check.game_dir, timeout=timeout, progress_cb=progress_cb)
+        repaired_font = True
+
     installed_version = read_local_llc_version(check.game_dir) or check.remote_version
-    suffix = "（检测到游戏正在运行，重启游戏后生效）" if game_running else ""
     prev_label = str(check.local_version) if check.local_version is not None else "未安装"
-    msg = f"零协会汉化包已更新：{prev_label} → {installed_version}{suffix}"
+    font_note = "（已同步补全中文字体包）" if repaired_font else ""
+    msg = f"零协会汉化包已更新：{prev_label} → {installed_version}{font_note}{suffix}"
     return LLCInstallResult(
         game_dir=check.game_dir,
         previous_version=check.local_version,
@@ -459,10 +606,15 @@ def _print_cli_progress(stage: str, pct: int | None) -> None:
     elif stage == "downloading":
         if pct in (0, 25, 50, 75, 100):
             _write_cli(f"正在下载汉化包: {pct}%")
+    elif stage == "downloading_font":
+        if pct in (0, 25, 50, 75, 100):
+            _write_cli(f"正在下载中文字体包: {pct}%")
+        elif pct is None:
+            _write_cli("正在下载中文字体包...")
     elif stage == "extracting":
         _write_cli("正在解压汉化包...")
     elif stage == "installing":
-        _write_cli("正在干净替换 LLC_zh-CN 语言包（保留 config.json）...")
+        _write_cli("正在干净替换 LLC_zh-CN 语言包（保留 Font 字体与 config.json）...")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -478,9 +630,17 @@ def main(argv: list[str] | None = None) -> int:
             _write_cli(f"游戏目录: {result.game_dir or '未检测到'}")
             _write_cli(f"本地版本: {result.local_version if result.local_version is not None else '未安装'}")
             _write_cli(f"线上最新: {result.remote_version}")
+            font_state = "已安装" if result.font_installed else "缺失（可执行 update-llc 自动补全）"
+            _write_cli(f"中文字体: {font_state}")
             if result.notice:
                 _write_cli(f"公告备注: {result.notice}")
-            _write_cli("状态结果: 发现新版本，可执行 `update-llc` 一键更新" if result.has_update else "状态结果: 已是最新版本")
+            if result.has_update:
+                status_text = "发现新版本，可执行 `update-llc` 一键更新"
+            elif not result.font_installed:
+                status_text = "文本已是最新，但缺失中文字体包，可执行 `update-llc` 自动补全"
+            else:
+                status_text = "已是最新版本"
+            _write_cli(f"状态结果: {status_text}")
             return 0
 
         result = install_llc_update(
