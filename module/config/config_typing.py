@@ -423,6 +423,9 @@ class ConfigModel(BaseModel):
     daily_teams: int
     """设置日常本使用的队伍"""
 
+    daily_sinner_order: List[int]
+    """日常任务默认罪人出战顺序（12 位，0 表示未选中；全 0 时自动沿用镜牢同编号队伍或默认顺选）"""
+
     targeted_teaming_EXP: bool
     """经验本指定队伍"""
 

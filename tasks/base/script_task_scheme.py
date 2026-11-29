@@ -44,9 +44,29 @@ from tasks.battle import battle
 from tasks.daily.get_prize import get_mail_prize, get_pass_prize
 from tasks.daily.luxcavation import EXP_luxcavation, query_thread_daily_bonus, thread_luxcavation
 from tasks.mirror.mirror import Mirror
-from tasks.teams.team_formation import select_battle_team
+from tasks.teams.team_formation import (
+    dismiss_no_sinner_popup,
+    ensure_daily_team_formation,
+    resolve_daily_sinner_order,
+    select_battle_team,
+    team_formation,
+)
 from utils.path_manager import path_manager
 from utils.utils import calculate_the_teams, check_hard_mirror_time, get_day_of_week
+
+
+def _enter_daily_battle(team: int) -> bool:
+    """进入日常战斗前检查是否已编队；未编队时自动编队，并在开战弹窗兜底重试一次。"""
+    ensure_daily_team_formation(team)
+    if battle.to_battle() is False:
+        return False
+    if dismiss_no_sinner_popup(take_screenshot=False):
+        log.warning("点击开始战斗后仍弹出未编队提示，自动补编队并重试开战")
+        sinner_order, _ = resolve_daily_sinner_order(team)
+        team_formation(sinner_order, clear_first=False)
+        if battle.to_battle() is False:
+            return False
+    return True
 
 
 @begin_and_finish_time_log(task_name="一次经验本")
@@ -59,7 +79,7 @@ def onetime_EXP_process(combat_count: int = 1):
     if EXP_luxcavation(combat_count) is False:
         return False
     select_battle_team(team)
-    if battle.to_battle() is False:
+    if _enter_daily_battle(team) is False:
         return False
     battle.fight(combat_count=combat_count)
     back_init_menu()
@@ -76,7 +96,7 @@ def onetime_thread_process(combat_count: int = 1):
     if thread_luxcavation(combat_count) is False:
         return False
     select_battle_team(team)
-    if battle.to_battle() is False:
+    if _enter_daily_battle(team) is False:
         return False
     battle.fight(combat_count=combat_count)
     back_init_menu()

@@ -17,6 +17,7 @@ from qfluentwidgets import (
     InfoBarPosition,
     MessageBox,
     PopUpAniStackedWidget,
+    PushButton,
     RoundMenu,
     ScrollArea,
     SmoothMode,
@@ -46,10 +47,11 @@ from app.base_combination import (
     MirrorTeamCombination,
     TextProgressBar,
 )
-from app.base_tools import BaseCheckBox
+from app.base_tools import BaseCheckBox, BaseLabel
 from app.common.ui_config import get_theme_aware_text_browser_qss
 from app.language_manager import LanguageManager
 from app.widget.custom_segmented_widget import CustomSegmentedWidget
+from app.widget.daily_formation_dialog import DailyFormationDialog, format_daily_formation_summary
 from module.config import TeamSetting, cfg, theme_list
 from module.config.team_import_export import apply_team_settings, import_team_settings
 from module.logger import log
@@ -212,6 +214,21 @@ class PageDailyTask(PageCard):
         self.team_select = LabelWithComboBox(
             QT_TRANSLATE_NOOP("LabelWithComboBox", "使用编队"), "daily_teams", all_teams
         )
+        self.daily_formation_widget = QFrame(self)
+        self.daily_formation_widget.setMaximumHeight(80)
+        formation_layout = QVBoxLayout(self.daily_formation_widget)
+        formation_layout.setContentsMargins(0, 0, 0, 0)
+        formation_layout.setAlignment(Qt.AlignCenter)
+        self.daily_formation_label = BaseLabel(QT_TRANSLATE_NOOP("PageDailyTask", "出战编队"))
+        self.daily_formation_button = PushButton(self.daily_formation_widget)
+        self.daily_formation_button.setToolTip(
+            self.tr("仅在游戏内当前未指定任何罪人（0人出战）时自动编队；已有编队则跳过，不会重复重设")
+        )
+        self.daily_formation_button.clicked.connect(self.open_daily_formation_dialog)
+        formation_layout.addWidget(self.daily_formation_label)
+        formation_layout.addWidget(self.daily_formation_button)
+        self.team_select.combo_box.combo_box.currentIndexChanged.connect(self.refresh_daily_formation_button)
+        self.refresh_daily_formation_button()
 
         self.coutinuous_combat = CheckBoxWithComboBox(
             "use_continuous_combat",
@@ -292,6 +309,7 @@ class PageDailyTask(PageCard):
         self.vbox_general.addWidget(self.EXP_count)
         self.vbox_general.addWidget(self.thread_count)
         self.vbox_general.addWidget(self.team_select)
+        self.vbox_general.addWidget(self.daily_formation_widget)
         self.vbox_general.addWidget(self.coutinuous_combat)
 
         self.vbox_advanced.addWidget(self.targeted_teaming_EXP)
@@ -309,10 +327,40 @@ class PageDailyTask(PageCard):
         self.vbox_advanced.addWidget(self.thread_day_6)
         self.vbox_advanced.addWidget(self.thread_day_7)
 
+    def _current_daily_team_number(self) -> int:
+        base_combo = self.team_select.combo_box
+        inner_combo = base_combo.combo_box
+        items = getattr(base_combo, "items", None) or {}
+        if isinstance(items, dict):
+            selected = items.get(inner_combo.currentText())
+            if isinstance(selected, int) and not isinstance(selected, bool):
+                return selected
+        return int(getattr(cfg, "daily_teams", 1) or 1)
+
+    def refresh_daily_formation_button(self, *_args):
+        text = format_daily_formation_summary(
+            getattr(cfg, "daily_sinner_order", [0] * 12),
+            self._current_daily_team_number(),
+        )
+        self.daily_formation_button.setText(self.tr(text))
+
+    def open_daily_formation_dialog(self):
+        dialog = DailyFormationDialog(
+            getattr(cfg, "daily_sinner_order", [0] * 12),
+            team_number=self._current_daily_team_number(),
+            parent=self.window(),
+        )
+        if dialog.exec():
+            cfg.set_value("daily_sinner_order", dialog.get_sinner_order())
+            cfg.flush()
+            self.refresh_daily_formation_button()
+
     def retranslateUi(self):
         self.EXP_count.retranslateUi()
         self.thread_count.retranslateUi()
         self.team_select.retranslateUi()
+        self.daily_formation_label.label.setText(self.tr("出战编队"))
+        self.refresh_daily_formation_button()
         self.coutinuous_combat.retranslateUi()
         self.targeted_teaming_EXP.retranslateUi()
         self.targeted_teaming_thread.retranslateUi()

@@ -52,10 +52,11 @@ def clean_team():
 
 @begin_and_finish_time_log(task_name="罪人编队")
 # 编队
-def team_formation(sinner_team):
+def team_formation(sinner_team, clear_first: bool = True):
     scale = cfg.set_win_size / 1440
 
-    clean_team()
+    if clear_first:
+        clean_team()
     while auto.take_screenshot() is None:
         continue
     if reset_team := auto.find_element("teams/identify_assets.png"):
@@ -576,3 +577,209 @@ def load_team_code_in_game(team_code: str) -> bool:
     auto.mouse_click(100, 100)  # 点击左上角关闭
     log.warning(f"加载编队码失败，已重试{max_retries}次: {team_code}")
     return False
+
+
+_SINNER_GRID_ROI_REF = (380, 200, 2120, 1180)
+_SINNER_COUNT_FALLBACK_ROI_REF = (2130, 980, 2450, 1110)
+_SINNER_COUNT_FRACTION_RE = re.compile(r"(\d+)\s*/\s*(\d+)")
+_SINNER_COUNT_SLASH_ONLY_RE = re.compile(r"/\s*(\d+)")
+
+
+def _clamp_roi(roi, screenshot=None) -> tuple[int, int, int, int] | None:
+    x1 = max(0, int(round(roi[0])))
+    y1 = max(0, int(round(roi[1])))
+    x2 = int(round(roi[2]))
+    y2 = int(round(roi[3]))
+    shot = screenshot if screenshot is not None else getattr(auto, "screenshot", None)
+    size = getattr(shot, "size", None)
+    if size:
+        x2 = min(size[0], x2)
+        y2 = min(size[1], y2)
+    if x2 <= x1 or y2 <= y1:
+        return None
+    return (x1, y1, x2, y2)
+
+
+def normalize_sinner_order(raw_order) -> list[int]:
+    """标准化 12 罪人出战顺序，保留正序相对优先级并压缩为连续 1..k。"""
+    if not isinstance(raw_order, (list, tuple)) or len(raw_order) != 12:
+        return [0] * 12
+    cleaned: list[int] = []
+    for item in raw_order:
+        if isinstance(item, bool):
+            return [0] * 12
+        try:
+            val = int(item)
+        except (TypeError, ValueError):
+            return [0] * 12
+        cleaned.append(max(0, val))
+
+    indexed = sorted(
+        ((val, idx) for idx, val in enumerate(cleaned) if val > 0),
+        key=lambda pair: (pair[0], pair[1]),
+    )
+    normalized = [0] * 12
+    for rank, (_, idx) in enumerate(indexed, start=1):
+        normalized[idx] = rank
+    return normalized
+
+
+def find_matching_mirror_sinner_order(team_number: int) -> tuple[list[int] | None, str | None]:
+    """从镜牢队伍配置中查找同编号且已配置出战顺序的队伍，优先返回已启用的队伍。"""
+    config_obj = getattr(cfg, "config", None)
+    teams = getattr(config_obj, "teams", None)
+    if not isinstance(teams, dict):
+        return None, None
+
+    selected_flags = getattr(cfg, "teams_be_select", []) or []
+    candidates: list[tuple[bool, int, str, list[int]]] = []
+    for key, team_setting in teams.items():
+        if getattr(team_setting, "team_number", None) != team_number:
+            continue
+        order = normalize_sinner_order(getattr(team_setting, "sinner_order", None))
+        if not any(order):
+            continue
+        key_str = str(key)
+        key_num = int(key_str) if key_str.isdigit() else 999
+        enabled = 1 <= key_num <= len(selected_flags) and bool(selected_flags[key_num - 1])
+        candidates.append((not enabled, key_num, key_str, order))
+
+    if not candidates:
+        return None, None
+    candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+    _, _, matched_key, matched_order = candidates[0]
+    return matched_order, matched_key
+
+
+def resolve_daily_sinner_order(
+    team_number: int, max_sinners: int | None = None
+) -> tuple[list[int], str]:
+    """解析日常任务应使用的 12 罪人出战顺序：日常自定义 > 镜牢同编号队伍 > 默认顺选。"""
+    raw_daily = getattr(cfg, "daily_sinner_order", None)
+    if raw_daily is None:
+        raw_daily = cfg.get_value("daily_sinner_order", [0] * 12)
+    daily_order = normalize_sinner_order(raw_daily)
+    if any(daily_order):
+        return daily_order, "daily"
+
+    mirror_order, mirror_key = find_matching_mirror_sinner_order(team_number)
+    if mirror_order is not None and mirror_key is not None:
+        return mirror_order, f"mirror:{mirror_key}"
+
+    cap = max(1, min(12, int(max_sinners))) if isinstance(max_sinners, int) and max_sinners > 0 else 12
+    fallback_order = [idx + 1 if idx < cap else 0 for idx in range(12)]
+    return fallback_order, "fallback"
+
+
+def _parse_sinner_count_texts(texts) -> tuple[int | None, int | None]:
+    """解析“参战人数 X/Y”；若红色 0 被灰度丢字仅识别出 '/12'，返回 (0, 12)。"""
+    if not isinstance(texts, list):
+        return None, None
+    joined = " ".join(str(item) for item in texts if item is not None)
+    for match in _SINNER_COUNT_FRACTION_RE.finditer(joined):
+        now_cnt = int(match.group(1))
+        max_cnt = int(match.group(2))
+        if 1 <= max_cnt <= 12 and 0 <= now_cnt <= 12:
+            return now_cnt, max_cnt
+    for match in _SINNER_COUNT_SLASH_ONLY_RE.finditer(joined):
+        max_cnt = int(match.group(1))
+        if 1 <= max_cnt <= 12:
+            return 0, max_cnt
+    return None, None
+
+
+def read_battle_sinner_counts(scale: float) -> tuple[int | None, int | None]:
+    """OCR 读取备战界面右下角参战人数 (current_count, max_count)。"""
+    from utils.image_utils import ImageUtils
+
+    roi = None
+    anchor_img = ImageUtils.load_image("battle/normal_to_battle_assets.png")
+    if anchor_img is not None:
+        anchor_bbox = ImageUtils.get_bbox(anchor_img)
+        if anchor_bbox:
+            roi = _clamp_roi(
+                (
+                    anchor_bbox[0] - 20 * scale,
+                    anchor_bbox[1] - 150 * scale,
+                    anchor_bbox[2] + 20 * scale,
+                    anchor_bbox[1] - 20 * scale,
+                )
+            )
+    if roi is None:
+        roi = _clamp_roi(tuple(coord * scale for coord in _SINNER_COUNT_FALLBACK_ROI_REF))
+    if roi is None:
+        return None, None
+    texts = auto.find_text_element("", my_crop=roi, only_text=True)
+    return _parse_sinner_count_texts(texts)
+
+
+def dismiss_no_sinner_popup(take_screenshot: bool = False) -> bool:
+    """检测并关闭“没有指定编队顺序的罪人”提示弹窗。"""
+    if take_screenshot or getattr(auto, "screenshot", None) is None:
+        if auto.take_screenshot() is None:
+            return False
+    if auto.find_element("teams/none_sinner_assets.png", model="clam"):
+        auto.click_element("teams/none_sinner_assets.png", model="clam")
+    elif auto.find_element("battle/select_none_assets.png", model="normal"):
+        auto.mouse_click_blank()
+    else:
+        return False
+    sleep(0.4)
+    auto.take_screenshot()
+    return True
+
+
+def is_battle_team_formed(scale: float | None = None) -> tuple[bool, int | None]:
+    """判断当前备战界面是否已选定罪人；已选定则返回 (True, ...)，避免重复重设。"""
+    resolved_scale = scale if scale is not None else (cfg.set_win_size / 1440)
+    grid_roi = _clamp_roi(tuple(coord * resolved_scale for coord in _SINNER_GRID_ROI_REF))
+    selected_matches = auto.find_element(
+        "teams/selected.png",
+        find_type="image_with_multiple_targets",
+        threshold=0.82,
+        my_crop=grid_roi,
+    )
+    if selected_matches:
+        return True, None
+    current_count, max_count = read_battle_sinner_counts(resolved_scale)
+    if current_count is not None and current_count > 0:
+        return True, max_count
+    return False, max_count
+
+
+@begin_and_finish_time_log(task_name="检查并补充日常编队")
+def ensure_daily_team_formation(team_number: int) -> bool:
+    """仅在日常备战界面未指定任何出战罪人时自动编队；已有编队直接跳过。"""
+    shot = getattr(auto, "screenshot", None)
+    for _ in range(3):
+        taken = auto.take_screenshot()
+        if taken is not None:
+            shot = taken
+            break
+    if shot is None:
+        return False
+
+    scale = cfg.set_win_size / 1440
+    popup_dismissed = dismiss_no_sinner_popup(take_screenshot=False)
+    max_sinners: int | None = None
+    if not popup_dismissed:
+        if not auto.find_element("teams/identify_assets.png"):
+            return False
+        formed, max_sinners = is_battle_team_formed(scale)
+        if formed:
+            log.info("日常编队已就绪，跳过重复编队")
+            return False
+    else:
+        _, max_sinners = read_battle_sinner_counts(scale)
+
+    sinner_order, source = resolve_daily_sinner_order(team_number, max_sinners=max_sinners)
+    selected_total = sum(1 for val in sinner_order if val > 0)
+    if source == "daily":
+        source_label = "日常自定义编队"
+    elif source.startswith("mirror:"):
+        source_label = f"镜牢同编号队伍(TEAM_{source.split(':', 1)[1]})"
+    else:
+        source_label = "默认顺选"
+    log.info(f"检测到当前日常编队为空（0人出战），按{source_label}自动编队（共 {selected_total} 人）")
+    team_formation(sinner_order, clear_first=False)
+    return True
