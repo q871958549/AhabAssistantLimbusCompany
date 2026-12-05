@@ -1,7 +1,11 @@
+pub mod events;
 pub mod pack_selector;
 pub mod synthesis;
 pub mod trials;
 
+pub use events::{
+    evaluate_event_choices, EventDecisionRequest, EventDecisionResult, EventOptionInput, ScoredEventOption,
+};
 pub use pack_selector::{rank_theme_packs, PackCandidate, PackDecision, PackRankRequest, ScoredPack};
 pub use synthesis::{plan_shop_actions, ShopAction, ShopItem, ShopPlan, ShopState};
 pub use trials::{evaluate_trial_choices, ScoredTrialChoice, TrialChoiceOption, TrialDecisionRequest, TrialDecisionResult};
@@ -121,5 +125,37 @@ mod tests {
         };
         let decision = rank_theme_packs(&req, &kb);
         assert_eq!(decision.recommended_index, 1);
+    }
+
+    #[test]
+    fn event_evaluator_prefers_safe_gift_and_avoids_high_floor_combat_and_solo_curse() {
+        let kb = sample_kb();
+        let req = EventDecisionRequest {
+            floor: 13,
+            hard_mode: true,
+            archetype: Archetype::Poise,
+            avg_hp_pct: 0.55,
+            solo_mode: true,
+            options: vec![
+                EventOptionInput {
+                    index: 0,
+                    text: "进入未知 ??? 选项".into(),
+                    is_unknown: true,
+                },
+                EventOptionInput {
+                    index: 1,
+                    text: "进行判定（极高）获得四叶草饰品".into(),
+                    is_unknown: false,
+                },
+                EventOptionInput {
+                    index: 2,
+                    text: "直接进入战斗并受到伤害".into(),
+                    is_unknown: false,
+                },
+            ],
+        };
+        let res = evaluate_event_choices(&req, &kb);
+        assert_eq!(res.recommended_index, 1);
+        assert_ne!(res.ranked.last().unwrap().index, 1);
     }
 }

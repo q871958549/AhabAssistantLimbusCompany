@@ -1,10 +1,12 @@
 use aalc_knowledge::{parse_trial_effects, KnowledgeBase, RailwayPlaybook};
 use aalc_macro::{
-    evaluate_trial_choices, plan_shop_actions, rank_theme_packs, PackRankRequest, ShopState, TrialDecisionRequest,
+    evaluate_event_choices, evaluate_trial_choices, plan_shop_actions, rank_theme_packs, EventDecisionRequest,
+    PackRankRequest, ShopState, TrialDecisionRequest,
 };
 use aalc_perception::{
-    analyze_rgb_rois, detect_red_coin_ratio as rust_detect_red_coin_ratio,
-    parse_clash_label as rust_parse_clash_label, run_replay_suite, ReplaySuite, RoiRect,
+    analyze_rgb_rois, classify_sin_rois, detect_red_coin_ratio as rust_detect_red_coin_ratio,
+    parse_clash_label as rust_parse_clash_label, parse_fraction_pair as rust_parse_fraction_pair,
+    parse_signed_int as rust_parse_signed_int, run_replay_suite, ReplaySuite, RoiRect,
 };
 use aalc_tactics::{solve_turn_with_playbook, BattleState};
 use pyo3::exceptions::PyValueError;
@@ -97,6 +99,33 @@ fn parse_trial_effects_json(text: &str) -> PyResult<String> {
     serde_json::to_string(&effects).map_err(|e| PyValueError::new_err(format!("serialize error: {e}")))
 }
 
+#[pyfunction]
+fn score_event_choices_json(request_json: &str, kb_json: &str) -> PyResult<String> {
+    let req: EventDecisionRequest =
+        serde_json::from_str(request_json).map_err(|e| PyValueError::new_err(format!("invalid request_json: {e}")))?;
+    let kb = parse_kb(kb_json)?;
+    let result = evaluate_event_choices(&req, &kb);
+    serde_json::to_string(&result).map_err(|e| PyValueError::new_err(format!("serialize error: {e}")))
+}
+
+#[pyfunction]
+fn classify_sin_rois_json(rgb_bytes: &[u8], width: usize, height: usize, rois_json: &str) -> PyResult<String> {
+    let rois: Vec<RoiRect> =
+        serde_json::from_str(rois_json).map_err(|e| PyValueError::new_err(format!("invalid rois_json: {e}")))?;
+    let classes = classify_sin_rois(rgb_bytes, width, height, &rois).map_err(PyValueError::new_err)?;
+    serde_json::to_string(&classes).map_err(|e| PyValueError::new_err(format!("serialize error: {e}")))
+}
+
+#[pyfunction]
+fn parse_signed_int(text: &str) -> Option<i32> {
+    rust_parse_signed_int(text)
+}
+
+#[pyfunction]
+fn parse_fraction_pair(text: &str) -> Option<(u32, u32)> {
+    rust_parse_fraction_pair(text)
+}
+
 #[pymodule]
 fn aalc_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(version, m)?)?;
@@ -109,5 +138,9 @@ fn aalc_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(run_replay_suite_json, m)?)?;
     m.add_function(wrap_pyfunction!(analyze_rgb_rois_json, m)?)?;
     m.add_function(wrap_pyfunction!(parse_trial_effects_json, m)?)?;
+    m.add_function(wrap_pyfunction!(score_event_choices_json, m)?)?;
+    m.add_function(wrap_pyfunction!(classify_sin_rois_json, m)?)?;
+    m.add_function(wrap_pyfunction!(parse_signed_int, m)?)?;
+    m.add_function(wrap_pyfunction!(parse_fraction_pair, m)?)?;
     Ok(())
 }

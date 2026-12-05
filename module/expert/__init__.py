@@ -86,5 +86,25 @@ class ExpertEngine:
         raw = self.core.parse_trial_effects_json(text)
         return json.loads(raw)
 
+    def score_event_choices(self, request: dict[str, Any]) -> dict[str, Any]:
+        raw = self.core.score_event_choices_json(json.dumps(request, ensure_ascii=False), self.kb_json)
+        return json.loads(raw)
+
+    def classify_sin_rois(
+        self,
+        rgb_bytes: bytes,
+        width: int,
+        height: int,
+        rois: list[dict[str, int]],
+    ) -> list[dict[str, Any]]:
+        raw = self.core.classify_sin_rois_json(rgb_bytes, width, height, json.dumps(rois))
+        return json.loads(raw)
+
+    def parse_signed_int(self, text: str) -> int | None:
+        return self.core.parse_signed_int(text)
+
+    def parse_fraction_pair(self, text: str) -> tuple[int, int] | None:
+        return self.core.parse_fraction_pair(text)
+
 
 __all__ = ["DEFAULT_KB_PATH", "ExpertEngine"]

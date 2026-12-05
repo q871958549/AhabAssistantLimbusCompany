@@ -1,0 +1,34 @@
+{
+  "name": "15牢高层Boss通用生存轴模板",
+  "line": 15,
+  "description": "面向第11-15层高危集中遭遇：首回合保留回复/广域E.G.O罪孽，次回合集火核心部位，血线或理智失守自动退回求生",
+  "fallback": {
+    "min_alive_allies": 4,
+    "min_avg_hp_pct": 0.45,
+    "min_sanity": -20
+  },
+  "turns": [
+    {
+      "turn": 1,
+      "wave": 1,
+      "priority_parts": ["手臂", "武器", "核心"],
+      "ego_triggers": [],
+      "preserve_sin": {
+        "gloom": 3,
+        "lust": 2,
+        "wrath": 3
+      },
+      "notes": "首回合优先压制高威胁部位并蓄积关键E.G.O资源"
+    },
+    {
+      "turn": 2,
+      "wave": 1,
+      "priority_parts": ["核心", "躯干"],
+      "ego_triggers": ["浮士德水袋", "水袋", "森罗炎象"],
+      "preserve_sin": {
+        "gloom": 2
+      },
+      "notes": "次回合视全队血线释放E.G.O压制并集火核心部位打入混乱"
+    }
+  ]
+}

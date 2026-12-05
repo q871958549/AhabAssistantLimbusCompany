@@ -347,6 +347,128 @@
           "target_enemy_slot": 1
         }
       ]
+    },
+    {
+      "kind": "event",
+      "name": "15牢第13层事件抉择：优先安全高概率饰品并避开战斗",
+      "request": {
+        "floor": 13,
+        "hard_mode": true,
+        "archetype": "poise",
+        "avg_hp_pct": 0.75,
+        "solo_mode": false,
+        "options": [
+          {"index": 0, "text": "进入战斗并承受伤害", "is_unknown": false},
+          {"index": 1, "text": "低概率判定提升属性（低）", "is_unknown": false},
+          {"index": 2, "text": "极高概率判定获得四叶草饰品（极高）", "is_unknown": false}
+        ]
+      },
+      "expected_recommended_index": 2
+    },
+    {
+      "kind": "battle",
+      "name": "多敌群清杂场景：高攻击权重广域E.G.O优先覆盖",
+      "state": {
+        "turn": 1,
+        "wave": 1,
+        "floor": 11,
+        "mode": "endless_high_floor",
+        "sin_pool": {"gloom": 5, "lust": 4},
+        "allies": [
+          {
+            "slot_id": 0,
+            "sinner_name": "浮士德",
+            "speed": 6,
+            "hp_pct": 0.95,
+            "sanity": 35,
+            "is_staggered": false,
+            "skills": [
+              {"slot_row": 0, "kind": "skill2", "sin": "gloom", "damage_type": "blunt", "clash_estimate": "favored", "expected_damage": 28.0, "attack_weight": 1}
+            ],
+            "egos": [
+              {"name": "水袋", "sin": "gloom", "cost": {"gloom": 3, "lust": 2}, "sanity_cost": 18, "clash_estimate": "dominating", "expected_damage": 45.0, "is_healing": true, "attack_weight": 5}
+            ]
+          }
+        ],
+        "enemies": [
+          {"slot_id": 0, "enemy_name": "A", "part_name": "本体", "speed": 4, "incoming_damage": 20.0, "target_ally_slot": 0},
+          {"slot_id": 1, "enemy_name": "B", "part_name": "本体", "speed": 3, "incoming_damage": 18.0},
+          {"slot_id": 2, "enemy_name": "C", "part_name": "本体", "speed": 2, "incoming_damage": 16.0}
+        ]
+      },
+      "expected_ally_actions": [
+        {"ally_slot_id": 0, "action": "ego", "ego_name": "水袋"}
+      ]
+    },
+    {
+      "kind": "battle",
+      "name": "物理抗性克制选择：打击弱点优于斩击耐性",
+      "state": {
+        "turn": 1,
+        "wave": 1,
+        "floor": 9,
+        "mode": "focused",
+        "allies": [
+          {
+            "slot_id": 0,
+            "sinner_name": "默尔索",
+            "speed": 6,
+            "hp_pct": 0.9,
+            "sanity": 25,
+            "is_staggered": false,
+            "skills": [
+              {"slot_row": 0, "kind": "skill1", "sin": "wrath", "damage_type": "slash", "clash_estimate": "favored", "expected_damage": 30.0},
+              {"slot_row": 1, "kind": "skill2", "sin": "sloth", "damage_type": "blunt", "clash_estimate": "favored", "expected_damage": 30.0}
+            ],
+            "egos": []
+          }
+        ],
+        "enemies": [
+          {"slot_id": 0, "enemy_name": "铁壁", "part_name": "护甲", "speed": 4, "incoming_damage": 22.0, "target_ally_slot": 0, "weak_damage_types": ["blunt"], "resist_damage_types": ["slash"]}
+        ]
+      },
+      "expected_ally_actions": [
+        {"ally_slot_id": 0, "action": "skill2"}
+      ]
+    },
+    {
+      "kind": "battle",
+      "name": "折射轨道剧本熔断：平均血线低于阈值自动退回求生",
+      "state": {
+        "turn": 2,
+        "wave": 1,
+        "floor": 1,
+        "mode": "railway",
+        "allies": [
+          {
+            "slot_id": 0,
+            "sinner_name": "浮士德",
+            "speed": 6,
+            "hp_pct": 0.2,
+            "sanity": 20,
+            "is_staggered": false,
+            "skills": [
+              {"slot_row": 0, "kind": "skill2", "sin": "gloom", "damage_type": "blunt", "clash_estimate": "favored", "expected_damage": 30.0}
+            ],
+            "egos": []
+          }
+        ],
+        "enemies": [
+          {"slot_id": 0, "enemy_name": "Boss", "part_name": "核心", "speed": 4, "incoming_damage": 25.0, "target_ally_slot": 0}
+        ]
+      },
+      "playbook": {
+        "name": "RR5 Low HP Fallback Test",
+        "line": 5,
+        "fallback": {"min_alive_allies": 1, "min_avg_hp_pct": 0.4, "min_sanity": -25},
+        "turns": [
+          {"turn": 2, "wave": 1, "priority_parts": ["核心"], "ego_triggers": [], "preserve_sin": {}}
+        ]
+      },
+      "expected_fallback_triggered": true,
+      "expected_ally_actions": [
+        {"ally_slot_id": 0, "target_enemy_slot": 0}
+      ]
     }
   ]
 }

@@ -79,6 +79,18 @@ impl SinPool {
         self.envy -= cost.envy;
         true
     }
+
+    pub fn count_for(&self, sin: Sin) -> u16 {
+        match sin {
+            Sin::Wrath => self.wrath,
+            Sin::Lust => self.lust,
+            Sin::Sloth => self.sloth,
+            Sin::Gluttony => self.gluttony,
+            Sin::Gloom => self.gloom,
+            Sin::Pride => self.pride,
+            Sin::Envy => self.envy,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -95,6 +107,12 @@ pub struct SkillOption {
     pub expected_damage: f64,
     #[serde(default)]
     pub power_rating: i32,
+    #[serde(default = "default_attack_weight")]
+    pub attack_weight: u8,
+}
+
+fn default_attack_weight() -> u8 {
+    1
 }
 
 fn default_slash() -> DamageType {
@@ -119,6 +137,8 @@ pub struct EgoOption {
     pub expected_damage: f64,
     #[serde(default)]
     pub is_healing: bool,
+    #[serde(default = "default_attack_weight")]
+    pub attack_weight: u8,
 }
 
 fn default_ego_sanity() -> i32 {
@@ -180,6 +200,10 @@ pub struct EnemySlot {
     pub target_ally_slot: Option<usize>,
     #[serde(default = "default_weight")]
     pub priority_weight: f64,
+    #[serde(default)]
+    pub weak_damage_types: Vec<DamageType>,
+    #[serde(default)]
+    pub resist_damage_types: Vec<DamageType>,
 }
 
 fn default_incoming() -> f64 {

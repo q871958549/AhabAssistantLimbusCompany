@@ -22,10 +22,10 @@ fn generate_candidates_for_ally(
     for enemy in &state.enemies {
         let already_clashed = node.clashed_enemy_slots.contains(&enemy.slot_id);
         for skill in &ally.skills {
-            candidates.push(score_skill_vs_enemy(ally, skill, enemy, already_clashed, state));
+            candidates.push(score_skill_vs_enemy(ally, skill, enemy, already_clashed, &node.remaining_sin, state));
         }
         if let Some(def) = &ally.defense {
-            candidates.push(score_skill_vs_enemy(ally, def, enemy, already_clashed, state));
+            candidates.push(score_skill_vs_enemy(ally, def, enemy, already_clashed, &node.remaining_sin, state));
         }
         for ego in &ally.egos {
             if let Some(mv) = score_ego_vs_enemy(ally, ego, enemy, already_clashed, &node.remaining_sin, state) {

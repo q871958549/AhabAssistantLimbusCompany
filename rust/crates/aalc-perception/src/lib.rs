@@ -8,12 +8,12 @@ pub use hud::{parse_fraction_pair, parse_signed_int};
 pub use replay::{
     run_replay_suite, ExpectedAllyAction, ReplayCaseResult, ReplayReport, ReplayScenario, ReplaySuite,
 };
-pub use vision::{analyze_rgb_rois, RoiRect, RoiVisualMetrics};
+pub use vision::{analyze_rgb_rois, classify_sin_rois, RoiRect, RoiVisualMetrics, SinColorClassification};
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aalc_knowledge::{ClashOutcome, KnowledgeBase};
+    use aalc_knowledge::{ClashOutcome, KnowledgeBase, Sin};
 
     #[test]
     fn parses_clash_labels_and_detects_red_coins() {
@@ -52,6 +52,36 @@ mod tests {
         assert!((metrics[0].red_coin_ratio - 1.0).abs() < 1e-5);
         assert!((metrics[1].green_hp_ratio - 1.0).abs() < 1e-5);
         assert!((metrics[2].amber_ratio - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn sin_classifier_distinguishes_all_seven_sins() {
+        // 8x1 strip: Wrath, Lust, Sloth, Gluttony, Gloom, Pride, Envy, neutral dark gray
+        let rgb = [
+            230u8, 30, 30,
+            235, 115, 25,
+            230, 200, 30,
+            45, 200, 60,
+            30, 195, 225,
+            35, 75, 225,
+            165, 45, 220,
+            40, 40, 40,
+        ];
+        let rois: Vec<RoiRect> = (0..8).map(|x| RoiRect { x, y: 0, w: 1, h: 1 }).collect();
+        let classes = classify_sin_rois(&rgb, 8, 1, &rois).unwrap();
+        let expected = [
+            Some(Sin::Wrath),
+            Some(Sin::Lust),
+            Some(Sin::Sloth),
+            Some(Sin::Gluttony),
+            Some(Sin::Gloom),
+            Some(Sin::Pride),
+            Some(Sin::Envy),
+            None,
+        ];
+        for (got, exp) in classes.iter().zip(expected.iter()) {
+            assert_eq!(got.sin, *exp);
+        }
     }
 
     #[test]

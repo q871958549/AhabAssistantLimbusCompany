@@ -2,8 +2,8 @@ use std::time::Instant;
 
 use aalc_knowledge::{ActionKind, KnowledgeBase, RailwayPlaybook};
 use aalc_macro::{
-    evaluate_trial_choices, plan_shop_actions, rank_theme_packs, PackRankRequest, ShopAction, ShopState,
-    TrialDecisionRequest,
+    evaluate_event_choices, evaluate_trial_choices, plan_shop_actions, rank_theme_packs, EventDecisionRequest,
+    PackRankRequest, ShopAction, ShopState, TrialDecisionRequest,
 };
 use aalc_tactics::{solve_turn_with_playbook, BattleState};
 use serde::{Deserialize, Serialize};
@@ -49,6 +49,14 @@ pub enum ReplayScenario {
         beam_width: usize,
         #[serde(default)]
         expected_ally_actions: Vec<ExpectedAllyAction>,
+        #[serde(default)]
+        expected_fallback_triggered: Option<bool>,
+    },
+    Event {
+        name: String,
+        request: EventDecisionRequest,
+        #[serde(default)]
+        expected_recommended_index: Option<usize>,
     },
 }
 
@@ -159,9 +167,15 @@ pub fn run_replay_suite(suite: &ReplaySuite, kb: &KnowledgeBase) -> ReplayReport
                 playbook,
                 beam_width,
                 expected_ally_actions,
+                expected_fallback_triggered,
             } => {
                 let plan = solve_turn_with_playbook(state, playbook.as_ref(), *beam_width);
                 let mut ok = !plan.assignments.is_empty();
+                if let Some(exp_fb) = expected_fallback_triggered {
+                    if plan.fallback_triggered != *exp_fb {
+                        ok = false;
+                    }
+                }
                 for exp in expected_ally_actions {
                     let Some(found) = plan.assignments.iter().find(|a| a.ally_slot_id == exp.ally_slot_id) else {
                         ok = false;
@@ -199,6 +213,24 @@ pub fn run_replay_suite(suite: &ReplaySuite, kb: &KnowledgeBase) -> ReplayReport
                         plan.fallback_triggered,
                         plan.solve_time_us
                     ),
+                });
+            }
+            ReplayScenario::Event {
+                name,
+                request,
+                expected_recommended_index,
+            } => {
+                let res = evaluate_event_choices(request, kb);
+                let ok = expected_recommended_index
+                    .map(|exp| res.recommended_index == exp)
+                    .unwrap_or(true);
+                let top_reason = res.ranked.first().map(|r| r.reason.as_str()).unwrap_or("");
+                cases.push(ReplayCaseResult {
+                    name: name.clone(),
+                    kind: "event".into(),
+                    passed: ok,
+                    elapsed_us: start.elapsed().as_micros() as u64,
+                    summary: format!("推荐选项 #{}: {}", res.recommended_index, top_reason),
                 });
             }
         }

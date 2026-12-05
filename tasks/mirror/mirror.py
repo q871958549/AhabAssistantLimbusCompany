@@ -1332,8 +1332,18 @@ class Mirror:
             if auto.find_element("event/choices_assets.png") and auto.find_element(
                 "event/select_first_option_assets.png"
             ):
-                auto.click_element("event/select_first_option_assets.png")
+                option_positions = auto.find_element(
+                    "event/select_first_option_assets.png",
+                    find_type="image_with_multiple_targets",
+                )
+                if not (
+                    isinstance(option_positions, list)
+                    and len(option_positions) >= 2
+                    and self._try_expert_event_choice(option_positions)
+                ):
+                    auto.click_element("event/select_first_option_assets.png")
                 event_chance -= 1
+                continue
             if auto.find_element(
                 "event/perform_the_check_feature_assets.png",
                 threshold=0.75,
@@ -1443,6 +1453,49 @@ class Mirror:
         auto.click_element("mirror/road_in_mir/acquire_ego_gift_select_assets.png", model="normal")
         auto.sleep(2)
         return True, (retry() is not False)
+
+    def _try_expert_event_choice(self, option_positions, my_scale: float | None = None) -> bool:
+        """当启用 Rust 专家决策引擎时，结合楼层与单通状态评估事件选项。"""
+        advisor = getattr(self, "expert_advisor", None)
+        if advisor is None or not advisor.is_enabled:
+            return False
+
+        scale = cfg.set_win_size / 1440 if my_scale is None else my_scale
+        sorted_opts = sorted(option_positions, key=lambda pos: pos[1])
+        parsed_options = []
+        for idx, pos in enumerate(sorted_opts):
+            bbox = (
+                max(0, pos[0] - 500 * scale),
+                max(0, pos[1] - 45 * scale),
+                min(cfg.set_win_size * 16 / 9, pos[0] + 150 * scale),
+                min(cfg.set_win_size, pos[1] + 45 * scale),
+            )
+            raw_lines = auto.find_text_element("", my_crop=bbox, only_text=True)
+            text = " ".join(str(line).strip() for line in raw_lines if str(line).strip()) if isinstance(raw_lines, list) else ""
+            if text:
+                parsed_options.append(
+                    {
+                        "index": idx,
+                        "text": text,
+                        "is_unknown": ("???" in text or "未知" in text),
+                    }
+                )
+
+        if len(parsed_options) < 2:
+            return False
+
+        rec_idx = advisor.choose_event_option(
+            floor=self.floor or 1,
+            options=parsed_options,
+            solo_mode=bool(getattr(self, "defense_for_solo", False)),
+            screenshot=auto.screenshot,
+        )
+        if rec_idx is None or not (0 <= rec_idx < len(sorted_opts)):
+            return False
+
+        target_pos = sorted_opts[rec_idx]
+        auto.mouse_click(target_pos[0], target_pos[1])
+        return True
 
     def acquire_ego_gift(self, type: int = 1):
         my_scale = cfg.set_win_size / 1440

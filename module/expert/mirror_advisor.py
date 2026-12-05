@@ -239,5 +239,90 @@ class MirrorExpertAdvisor:
         )
         return best_idx, should_refresh
 
+    def choose_shop_actions(
+        self,
+        floor: int,
+        cost: int,
+        shop_items: list[dict[str, Any]],
+        refresh_cost: int = 80,
+        free_refreshes: int = 0,
+        screenshot: Any = None,
+    ) -> dict[str, Any] | None:
+        engine = self._get_engine()
+        if engine is None:
+            return None
+
+        resolved_floor = max(1, int(floor or 1))
+        state = {
+            "floor": resolved_floor,
+            "cost": max(0, int(cost)),
+            "archetype": self.archetype,
+            "owned_gifts": list(self.owned_gifts),
+            "shop_items": list(shop_items),
+            "refresh_cost": max(0, int(refresh_cost)),
+            "free_refreshes": max(0, int(free_refreshes)),
+        }
+        try:
+            plan = engine.plan_shop(state)
+        except Exception as exc:
+            log.debug(f"Rust 商店规划失败（回退旧逻辑）: {exc}")
+            return None
+
+        log.info(
+            f"Rust 专家生成第 {resolved_floor} 层商店方案：阶段={plan.get('phase')}，"
+            f"动作数={len(plan.get('actions') or [])}，预计余款={plan.get('remaining_cost')}"
+        )
+        self.record_stage(
+            f"mirror_shop_f{resolved_floor}",
+            {"state": state, "plan": plan},
+            screenshot=screenshot,
+        )
+        return plan
+
+    def choose_event_option(
+        self,
+        floor: int,
+        options: list[dict[str, Any]],
+        avg_hp_pct: float = 1.0,
+        solo_mode: bool = False,
+        screenshot: Any = None,
+    ) -> int | None:
+        engine = self._get_engine()
+        if engine is None or not options:
+            return None
+
+        resolved_floor = max(1, int(floor or 1))
+        request = {
+            "floor": resolved_floor,
+            "hard_mode": self.hard_mode,
+            "archetype": self.archetype,
+            "avg_hp_pct": max(0.05, min(1.0, float(avg_hp_pct))),
+            "solo_mode": bool(solo_mode),
+            "options": [
+                {
+                    "index": int(opt.get("index", idx)),
+                    "text": str(opt.get("text") or ""),
+                    "is_unknown": bool(opt.get("is_unknown", False)),
+                }
+                for idx, opt in enumerate(options)
+            ],
+        }
+        try:
+            result = engine.score_event_choices(request)
+        except Exception as exc:
+            log.debug(f"Rust 事件抉择失败（回退旧逻辑）: {exc}")
+            return None
+
+        rec_idx = int(result.get("recommended_index", 0))
+        ranked = result.get("ranked") or []
+        if ranked:
+            log.info(f"Rust 专家建议第 {resolved_floor} 层事件选择 #{rec_idx}: {ranked[0].get('reason', '')}")
+        self.record_stage(
+            f"mirror_event_f{resolved_floor}",
+            {"request": request, "result": result},
+            screenshot=screenshot,
+        )
+        return rec_idx
+
 
 __all__ = ["MirrorExpertAdvisor"]

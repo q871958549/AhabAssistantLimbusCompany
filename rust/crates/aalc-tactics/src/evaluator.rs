@@ -1,4 +1,4 @@
-use aalc_knowledge::{ActionKind, ClashOutcome, CoinKind, Sin};
+use aalc_knowledge::{ActionKind, ClashOutcome, CoinKind, DamageType, Sin};
 
 use crate::state::{AllySlot, BattleMode, BattleState, EgoOption, EnemySlot, SinPool, SkillOption};
 
@@ -43,6 +43,32 @@ fn enemy_part_multiplier(enemy: &EnemySlot, state: &BattleState) -> f64 {
     mult
 }
 
+fn damage_type_multiplier(dmg: DamageType, enemy: &EnemySlot) -> f64 {
+    if enemy.weak_damage_types.contains(&dmg) {
+        1.6
+    } else if enemy.resist_damage_types.contains(&dmg) {
+        0.65
+    } else {
+        1.0
+    }
+}
+
+fn aoe_target_multiplier(attack_weight: u8, state: &BattleState) -> f64 {
+    if attack_weight <= 1 {
+        return 1.0;
+    }
+    let targets = attack_weight.min(state.enemies.len().max(1) as u8);
+    1.0 + 0.52 * f64::from(targets.saturating_sub(1))
+}
+
+fn sin_generation_bonus(sin: Sin, remaining_sin: &SinPool, state: &BattleState) -> f64 {
+    if state.preserve_sin.count_for(sin) > remaining_sin.count_for(sin) {
+        9.0
+    } else {
+        0.0
+    }
+}
+
 fn best_non_ego_clash(ally: &AllySlot) -> Option<ClashOutcome> {
     ally.skills
         .iter()
@@ -55,6 +81,7 @@ pub fn score_skill_vs_enemy(
     skill: &SkillOption,
     enemy: &EnemySlot,
     enemy_already_clashed: bool,
+    remaining_sin: &SinPool,
     state: &BattleState,
 ) -> CandidateMove {
     let redirect_ok = can_redirect(ally, enemy);
@@ -62,6 +89,9 @@ pub fn score_skill_vs_enemy(
     let part_mult = enemy_part_multiplier(enemy, state);
     let priority_flat = if is_priority_part(enemy, state) { 35.0 } else { 0.0 };
     let unbreakable = enemy.coin_kind == CoinKind::Unbreakable || enemy.unbreakable_coins > 0;
+    let dmg_mult = damage_type_multiplier(skill.damage_type, enemy);
+    let aoe_mult = aoe_target_multiplier(skill.attack_weight, state);
+    let sin_gen = sin_generation_bonus(skill.sin, remaining_sin, state);
 
     if skill.kind.is_defense() {
         let mut score = 8.0;
@@ -96,12 +126,18 @@ pub fn score_skill_vs_enemy(
 
     let clash = skill.clash_estimate.unwrap_or(ClashOutcome::Neutral);
     let win_prob = clash.win_probability();
-    let mut score = 0.0;
+    let mut score = sin_gen;
     let mut reasons: Vec<String> = Vec::new();
+    if enemy.weak_damage_types.contains(&skill.damage_type) {
+        reasons.push("命中弱点克制".to_string());
+    }
+    if sin_gen > 0.0 {
+        reasons.push("补充急需保留罪孽".to_string());
+    }
 
     if initiates_clash {
         score += win_prob * 42.0 + enemy.incoming_damage * win_prob * 0.9;
-        score += skill.expected_damage * win_prob * 0.55 * part_mult + priority_flat * 0.5;
+        score += skill.expected_damage * dmg_mult * aoe_mult * win_prob * 0.55 * part_mult + priority_flat * 0.5;
         if ally.speed > enemy.speed && enemy.target_ally_slot != Some(ally.slot_id) {
             reasons.push("高速截击抢拼点".to_string());
         } else {
@@ -121,7 +157,7 @@ pub fn score_skill_vs_enemy(
         }
     } else {
         // One-sided / unopposed attack (against staggered or already-clashed slot)
-        score += skill.expected_damage * 0.95 * part_mult + priority_flat;
+        score += skill.expected_damage * dmg_mult * aoe_mult * 0.95 * part_mult + priority_flat;
         if enemy.is_staggered {
             reasons.push("集火混乱目标".to_string());
         } else if enemy_already_clashed {
@@ -170,15 +206,20 @@ pub fn score_ego_vs_enemy(
 
     let win_prob = ego.clash_estimate.win_probability();
     let part_mult = enemy_part_multiplier(enemy, state);
+    let aoe_mult = aoe_target_multiplier(ego.attack_weight, state);
     let priority_flat = if is_priority_part(enemy, state) { 35.0 } else { 0.0 };
 
     let mut score = if initiates_clash {
-        win_prob * 44.0 + enemy.incoming_damage * win_prob * 1.05 + ego.expected_damage * 0.45 * part_mult + priority_flat * 0.5
+        win_prob * 44.0 + enemy.incoming_damage * win_prob * 1.05 + ego.expected_damage * aoe_mult * 0.45 * part_mult + priority_flat * 0.5
     } else {
-        ego.expected_damage * 0.70 * part_mult + priority_flat
+        ego.expected_damage * aoe_mult * 0.70 * part_mult + priority_flat
     };
 
     let mut reasons = vec![format!("E.G.O「{}」({})", ego.name, ego.clash_estimate.as_str())];
+    if ego.attack_weight >= 3 && state.enemies.len() >= 2 {
+        score += 18.0;
+        reasons.push("多目标广域压制".to_string());
+    }
 
     if initiates_clash && normal_fails {
         score += 34.0;

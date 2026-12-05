@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable
 
 from module.expert import ExpertEngine
@@ -13,37 +15,66 @@ class BattleSlotGeometry:
     """以 2560x1440 为基准分辨率计算敌我槽位与 ROI 区域。"""
 
     win_height: int = 1440
+    ally_x0: int = 430
+    ally_dx: int = 235
+    ally_portrait_y: int = 1060
+    ally_skill_row0_y: int = 955
+    ally_skill_row1_y: int = 865
+    ally_defense_y: int = 1135
+    ally_hp_y: int = 1175
+    enemy_x0: int = 780
+    enemy_dx: int = 240
+    enemy_target_y: int = 420
 
     @property
     def scale(self) -> float:
         return self.win_height / 1440.0
 
     def ally_portrait_pos(self, slot_idx: int) -> tuple[int, int]:
-        x = round((430 + slot_idx * 235) * self.scale)
-        y = round(1060 * self.scale)
+        x = round((self.ally_x0 + slot_idx * self.ally_dx) * self.scale)
+        y = round(self.ally_portrait_y * self.scale)
         return (x, y)
 
     def ally_skill_pos(self, slot_idx: int, slot_row: int = 0) -> tuple[int, int]:
-        x = round((430 + slot_idx * 235) * self.scale)
-        base_y = 955 if slot_row == 0 else 865
+        x = round((self.ally_x0 + slot_idx * self.ally_dx) * self.scale)
+        base_y = self.ally_skill_row0_y if slot_row == 0 else self.ally_skill_row1_y
         return (x, round(base_y * self.scale))
 
     def ally_defense_pos(self, slot_idx: int) -> tuple[int, int]:
-        x = round((430 + slot_idx * 235) * self.scale)
-        return (x, round(1135 * self.scale))
+        x = round((self.ally_x0 + slot_idx * self.ally_dx) * self.scale)
+        return (x, round(self.ally_defense_y * self.scale))
 
     def ally_hp_roi(self, slot_idx: int) -> dict[str, int]:
         cx, _ = self.ally_portrait_pos(slot_idx)
         return {
             "x": max(0, cx - round(70 * self.scale)),
-            "y": round(1175 * self.scale),
+            "y": round(self.ally_hp_y * self.scale),
             "w": max(1, round(140 * self.scale)),
             "h": max(1, round(18 * self.scale)),
         }
 
+    def ally_skill_roi(self, slot_idx: int, slot_row: int = 0) -> dict[str, int]:
+        cx, cy = self.ally_skill_pos(slot_idx, slot_row)
+        return {
+            "x": max(0, cx - round(42 * self.scale)),
+            "y": max(0, cy - round(42 * self.scale)),
+            "w": max(1, round(84 * self.scale)),
+            "h": max(1, round(84 * self.scale)),
+        }
+
+    def sin_pool_roi(self, sin_index: int) -> dict[str, int]:
+        x = round((2240 + (sin_index % 4) * 70) * self.scale)
+        y = round((880 + (sin_index // 4) * 65) * self.scale)
+        return {
+            "x": max(0, x),
+            "y": max(0, y),
+            "w": max(1, round(56 * self.scale)),
+            "h": max(1, round(44 * self.scale)),
+        }
+
     def enemy_target_pos(self, enemy_slot_idx: int) -> tuple[int, int]:
-        x = round((780 + enemy_slot_idx * 240) * self.scale)
-        y = round(420 * self.scale)
+        x = round((self.enemy_x0 + enemy_slot_idx * self.enemy_dx) * self.scale)
+        y = round(self.enemy_target_y * self.scale)
         return (x, y)
 
     def enemy_coin_roi(self, enemy_slot_idx: int) -> dict[str, int]:
@@ -61,6 +92,84 @@ class BattleSlotGeometry:
             round(160 * self.scale),
             round(1580 * self.scale),
             round(290 * self.scale),
+        )
+
+
+@dataclass
+class BattleCalibrationProfile:
+    """可持久化的实机坐标标定配置（按 2560x1440 基准分辨率记录）。"""
+
+    ally_x0: int = 430
+    ally_dx: int = 235
+    ally_portrait_y: int = 1060
+    ally_skill_row0_y: int = 955
+    ally_skill_row1_y: int = 865
+    ally_defense_y: int = 1135
+    ally_hp_y: int = 1175
+    enemy_x0: int = 780
+    enemy_dx: int = 240
+    enemy_target_y: int = 420
+    ego_select_offsets: dict[str, tuple[int, int]] = field(default_factory=dict)
+
+    def to_geometry(self, win_height: int = 1440) -> BattleSlotGeometry:
+        return BattleSlotGeometry(
+            win_height=win_height,
+            ally_x0=self.ally_x0,
+            ally_dx=self.ally_dx,
+            ally_portrait_y=self.ally_portrait_y,
+            ally_skill_row0_y=self.ally_skill_row0_y,
+            ally_skill_row1_y=self.ally_skill_row1_y,
+            ally_defense_y=self.ally_defense_y,
+            ally_hp_y=self.ally_hp_y,
+            enemy_x0=self.enemy_x0,
+            enemy_dx=self.enemy_dx,
+            enemy_target_y=self.enemy_target_y,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ally_x0": self.ally_x0,
+            "ally_dx": self.ally_dx,
+            "ally_portrait_y": self.ally_portrait_y,
+            "ally_skill_row0_y": self.ally_skill_row0_y,
+            "ally_skill_row1_y": self.ally_skill_row1_y,
+            "ally_defense_y": self.ally_defense_y,
+            "ally_hp_y": self.ally_hp_y,
+            "enemy_x0": self.enemy_x0,
+            "enemy_dx": self.enemy_dx,
+            "enemy_target_y": self.enemy_target_y,
+            "ego_select_offsets": {k: list(v) for k, v in self.ego_select_offsets.items()},
+        }
+
+    def to_json_file(self, path: Path | str) -> None:
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(self.to_dict(), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    @classmethod
+    def from_json_file(cls, path: Path | str) -> BattleCalibrationProfile:
+        src = Path(path)
+        if not src.is_file():
+            return cls()
+        data = json.loads(src.read_text(encoding="utf-8"))
+        raw_offsets = data.get("ego_select_offsets") or {}
+        parsed_offsets = {
+            str(k): (int(v[0]), int(v[1]))
+            for k, v in raw_offsets.items()
+            if isinstance(v, (list, tuple)) and len(v) == 2
+        }
+        return cls(
+            ally_x0=int(data.get("ally_x0", 430)),
+            ally_dx=int(data.get("ally_dx", 235)),
+            ally_portrait_y=int(data.get("ally_portrait_y", 1060)),
+            ally_skill_row0_y=int(data.get("ally_skill_row0_y", 955)),
+            ally_skill_row1_y=int(data.get("ally_skill_row1_y", 865)),
+            ally_defense_y=int(data.get("ally_defense_y", 1135)),
+            ally_hp_y=int(data.get("ally_hp_y", 1175)),
+            enemy_x0=int(data.get("enemy_x0", 780)),
+            enemy_dx=int(data.get("enemy_dx", 240)),
+            enemy_target_y=int(data.get("enemy_target_y", 420)),
+            ego_select_offsets=parsed_offsets,
         )
 
 
@@ -142,5 +251,22 @@ class BattleFramePerceptor:
             "priority_parts": list(priority_parts or []),
         }
 
+    def classify_skill_sins(self, image: Any, rois: list[dict[str, int]]) -> list[str | None]:
+        """批量识别技能槽背景对应的七罪色属性。"""
+        if not rois:
+            return []
+        rgb_img = image.convert("RGB")
+        width, height = rgb_img.size
+        classes = self.engine.classify_sin_rois(rgb_img.tobytes(), width, height, rois)
+        return [item.get("sin") for item in classes]
 
-__all__ = ["BattleFramePerceptor", "BattleSlotGeometry"]
+    def read_clash_preview(
+        self,
+        ocr_reader: Callable[[tuple[int, int, int, int]], str],
+    ) -> str | None:
+        """读取屏幕上方拼点预览判定文字并归一化为五档结果。"""
+        raw_text = ocr_reader(self.geometry.clash_preview_roi())
+        return self.engine.parse_clash_label(raw_text)
+
+
+__all__ = ["BattleCalibrationProfile", "BattleFramePerceptor", "BattleSlotGeometry"]

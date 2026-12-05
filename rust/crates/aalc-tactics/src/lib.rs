@@ -14,7 +14,7 @@ pub use state::{
 mod tests {
     use super::*;
     use aalc_knowledge::{
-        ActionKind, ClashOutcome, CoinKind, FallbackPolicy, RailwayPlaybook, Sin, SinPoolSpec, TurnDirective,
+        ActionKind, ClashOutcome, CoinKind, DamageType, FallbackPolicy, RailwayPlaybook, Sin, SinPoolSpec, TurnDirective,
     };
 
     fn skill(kind: ActionKind, sin: Sin, clash: ClashOutcome, dmg: f64) -> SkillOption {
@@ -22,10 +22,30 @@ mod tests {
             slot_row: 0,
             kind,
             sin,
-            damage_type: aalc_knowledge::DamageType::Slash,
+            damage_type: DamageType::Slash,
             clash_estimate: Some(clash),
             expected_damage: dmg,
             power_rating: 12,
+            attack_weight: 1,
+        }
+    }
+
+    fn base_enemy(slot_id: usize, speed: i32, target_ally_slot: Option<usize>) -> EnemySlot {
+        EnemySlot {
+            slot_id,
+            enemy_name: "Enemy".into(),
+            part_name: "Body".into(),
+            speed,
+            hp_pct: 1.0,
+            stagger_distance: 0.6,
+            is_staggered: false,
+            incoming_damage: 25.0,
+            coin_kind: CoinKind::Normal,
+            unbreakable_coins: 0,
+            target_ally_slot,
+            priority_weight: 1.0,
+            weak_damage_types: vec![],
+            resist_damage_types: vec![],
         }
     }
 
@@ -66,6 +86,7 @@ mod tests {
                         clash_estimate: ClashOutcome::Dominating,
                         expected_damage: 70.0,
                         is_healing: false,
+                        attack_weight: 1,
                     }],
                 },
                 AllySlot {
@@ -81,18 +102,15 @@ mod tests {
                 },
             ],
             enemies: vec![EnemySlot {
-                slot_id: 0,
-                enemy_name: "Boss".into(),
-                part_name: "躯干".into(),
+                target_ally_slot: Some(1),
+                priority_weight: 1.5,
+                incoming_damage: 65.0,
                 speed: 5,
                 hp_pct: 0.8,
                 stagger_distance: 0.5,
-                is_staggered: false,
-                incoming_damage: 65.0,
-                coin_kind: CoinKind::Normal,
-                unbreakable_coins: 0,
-                target_ally_slot: Some(1),
-                priority_weight: 1.5,
+                enemy_name: "Boss".into(),
+                part_name: "躯干".into(),
+                ..base_enemy(0, 5, Some(1))
             }],
             priority_parts: vec![],
             preserve_sin: SinPool::default(),
@@ -136,22 +154,10 @@ mod tests {
                     clash_estimate: ClashOutcome::Dominating,
                     expected_damage: 90.0,
                     is_healing: false,
+                    attack_weight: 1,
                 }],
             }],
-            enemies: vec![EnemySlot {
-                slot_id: 0,
-                enemy_name: "Enemy".into(),
-                part_name: "Body".into(),
-                speed: 4,
-                hp_pct: 1.0,
-                stagger_distance: 0.6,
-                is_staggered: false,
-                incoming_damage: 25.0,
-                coin_kind: CoinKind::Normal,
-                unbreakable_coins: 0,
-                target_ally_slot: Some(0),
-                priority_weight: 1.0,
-            }],
+            enemies: vec![base_enemy(0, 4, Some(0))],
             priority_parts: vec![],
             preserve_sin: SinPool::default(),
             use_playbook: false,
@@ -181,18 +187,14 @@ mod tests {
                 egos: vec![],
             }],
             enemies: vec![EnemySlot {
-                slot_id: 0,
                 enemy_name: "高难BOSS".into(),
                 part_name: "武器".into(),
-                speed: 4,
                 hp_pct: 0.7,
                 stagger_distance: 0.8,
-                is_staggered: false,
                 incoming_damage: 50.0,
                 coin_kind: CoinKind::Unbreakable,
                 unbreakable_coins: 3,
-                target_ally_slot: Some(0),
-                priority_weight: 1.0,
+                ..base_enemy(0, 4, Some(0))
             }],
             priority_parts: vec![],
             preserve_sin: SinPool::default(),
@@ -249,32 +251,19 @@ mod tests {
             }],
             enemies: vec![
                 EnemySlot {
-                    slot_id: 0,
                     enemy_name: "Boss".into(),
                     part_name: "装甲".into(),
-                    speed: 3,
-                    hp_pct: 1.0,
                     stagger_distance: 0.5,
-                    is_staggered: false,
                     incoming_damage: 15.0,
-                    coin_kind: CoinKind::Normal,
-                    unbreakable_coins: 0,
-                    target_ally_slot: Some(0),
-                    priority_weight: 1.0,
+                    ..base_enemy(0, 3, Some(0))
                 },
                 EnemySlot {
-                    slot_id: 1,
                     enemy_name: "Boss".into(),
                     part_name: "核心".into(),
-                    speed: 4,
                     hp_pct: 0.7,
                     stagger_distance: 0.4,
-                    is_staggered: false,
                     incoming_damage: 20.0,
-                    coin_kind: CoinKind::Normal,
-                    unbreakable_coins: 0,
-                    target_ally_slot: None,
-                    priority_weight: 1.0,
+                    ..base_enemy(1, 4, None)
                 },
             ],
             priority_parts: vec![],
@@ -292,5 +281,134 @@ mod tests {
         let fallback_plan = solve_turn_with_playbook(&state, Some(&playbook), 8);
         assert!(!fallback_plan.used_playbook);
         assert!(fallback_plan.fallback_triggered);
+    }
+
+    #[test]
+    fn aoe_ego_preferred_against_dense_enemy_wave() {
+        let state = BattleState {
+            turn: 1,
+            wave: 1,
+            floor: 11,
+            mode: BattleMode::EndlessHighFloor,
+            sin_pool: SinPool {
+                gloom: 5,
+                lust: 4,
+                ..Default::default()
+            },
+            allies: vec![AllySlot {
+                slot_id: 0,
+                sinner_name: "浮士德".into(),
+                speed: 6,
+                hp_pct: 0.95,
+                sanity: 35,
+                is_staggered: false,
+                skills: vec![skill(ActionKind::Skill2, Sin::Gloom, ClashOutcome::Favored, 28.0)],
+                defense: None,
+                egos: vec![EgoOption {
+                    name: "水袋".into(),
+                    sin: Sin::Gloom,
+                    cost: SinPool {
+                        gloom: 3,
+                        lust: 2,
+                        ..Default::default()
+                    },
+                    sanity_cost: 18,
+                    clash_estimate: ClashOutcome::Dominating,
+                    expected_damage: 45.0,
+                    is_healing: true,
+                    attack_weight: 5,
+                }],
+            }],
+            enemies: vec![
+                base_enemy(0, 4, Some(0)),
+                base_enemy(1, 3, None),
+                base_enemy(2, 2, None),
+            ],
+            priority_parts: vec![],
+            preserve_sin: SinPool::default(),
+            use_playbook: false,
+        };
+
+        let plan = solve_turn(&state, 8);
+        assert_eq!(plan.assignments[0].action, ActionKind::Ego);
+        assert_eq!(plan.assignments[0].ego_name.as_deref(), Some("水袋"));
+    }
+
+    #[test]
+    fn damage_type_weakness_guides_skill_selection() {
+        let slash_skill = skill(ActionKind::Skill1, Sin::Wrath, ClashOutcome::Favored, 30.0);
+        let blunt_skill = SkillOption {
+            damage_type: DamageType::Blunt,
+            ..skill(ActionKind::Skill2, Sin::Sloth, ClashOutcome::Favored, 30.0)
+        };
+        let state = BattleState {
+            turn: 1,
+            wave: 1,
+            floor: 8,
+            mode: BattleMode::Focused,
+            sin_pool: SinPool::default(),
+            allies: vec![AllySlot {
+                slot_id: 0,
+                sinner_name: "默尔索".into(),
+                speed: 6,
+                hp_pct: 0.9,
+                sanity: 25,
+                is_staggered: false,
+                skills: vec![slash_skill, blunt_skill],
+                defense: None,
+                egos: vec![],
+            }],
+            enemies: vec![EnemySlot {
+                weak_damage_types: vec![DamageType::Blunt],
+                resist_damage_types: vec![DamageType::Slash],
+                ..base_enemy(0, 4, Some(0))
+            }],
+            priority_parts: vec![],
+            preserve_sin: SinPool::default(),
+            use_playbook: false,
+        };
+
+        let plan = solve_turn(&state, 8);
+        assert_eq!(plan.assignments[0].action, ActionKind::Skill2);
+    }
+
+    #[test]
+    fn sin_generation_bonus_prefers_scarce_preserved_sin() {
+        let state = BattleState {
+            turn: 1,
+            wave: 1,
+            floor: 1,
+            mode: BattleMode::Railway,
+            sin_pool: SinPool {
+                wrath: 5,
+                gloom: 0,
+                ..Default::default()
+            },
+            allies: vec![AllySlot {
+                slot_id: 0,
+                sinner_name: "以实玛利".into(),
+                speed: 6,
+                hp_pct: 1.0,
+                sanity: 20,
+                is_staggered: false,
+                skills: vec![
+                    skill(ActionKind::Skill1, Sin::Wrath, ClashOutcome::Favored, 24.0),
+                    skill(ActionKind::Skill2, Sin::Gloom, ClashOutcome::Favored, 24.0),
+                ],
+                defense: None,
+                egos: vec![],
+            }],
+            enemies: vec![base_enemy(0, 3, Some(0))],
+            priority_parts: vec![],
+            preserve_sin: SinPool {
+                gloom: 3,
+                ..Default::default()
+            },
+            use_playbook: false,
+        };
+
+        let plan = solve_turn(&state, 8);
+        assert_eq!(plan.assignments[0].action, ActionKind::Skill2);
+        assert_eq!(plan.assignments[0].sin, Sin::Gloom);
     }
 }
