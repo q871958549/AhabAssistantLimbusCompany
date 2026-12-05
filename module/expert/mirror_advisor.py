@@ -457,5 +457,43 @@ class MirrorExpertAdvisor:
                 self._coach.analyze_anomaly(ev, learned_memory_path=self.memory_path)
         return ev
 
+    def on_hidden_encounter(
+        self,
+        *,
+        floor: int,
+        avoided: bool,
+        detail: str = "",
+        screenshot: Any = None,
+    ) -> dict[str, Any] | None:
+        ev = self.watchdog.record_hidden_encounter(
+            floor=max(1, int(floor or 11)),
+            avoided=bool(avoided),
+            detail=detail,
+        )
+        self.record_stage(
+            f"hidden_encounter_f{max(1, int(floor or 11))}",
+            {"avoided": bool(avoided), "detail": detail, "anomaly": ev},
+            screenshot=screenshot,
+        )
+        return ev
+
+    def on_extreme_battle_finished(
+        self,
+        *,
+        floor: int,
+        summary: dict[str, Any],
+        screenshot: Any = None,
+    ) -> dict[str, Any] | None:
+        ev = self.watchdog.record_extreme_battle_summary(
+            floor=max(1, int(floor or 11)),
+            summary=summary,
+        )
+        self.record_stage(
+            f"extreme_battle_f{max(1, int(floor or 11))}",
+            {"summary": dict(summary), "anomaly": ev},
+            screenshot=screenshot,
+        )
+        return ev
+
 
 __all__ = ["MirrorExpertAdvisor", "count_alive_sinners_from_bar"]

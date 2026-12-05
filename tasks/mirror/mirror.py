@@ -130,13 +130,19 @@ class Mirror:
             from module.expert.mirror_advisor import count_alive_sinners_from_bar
 
             pre_alive = count_alive_sinners_from_bar(getattr(auto, "screenshot", None))
-        _, elapsed = self._time_call(
-            battle.fight,
-            avoid_skill_3=self.avoid_skill_3,
-            prioritize_skill_3=self.prioritize_skill_3,
-            defense_first_round=self.defense_first_round,
-            defense_for_solo_state=self.defense_for_solo_state,
-        )
+
+        if (self.floor or 0) >= 11 and advisor is not None and advisor.is_enabled:
+            from module.expert.extreme_battle import run_extreme_battle
+
+            _, elapsed = self._time_call(run_extreme_battle, self.floor or 11, advisor=advisor)
+        else:
+            _, elapsed = self._time_call(
+                battle.fight,
+                avoid_skill_3=self.avoid_skill_3,
+                prioritize_skill_3=self.prioritize_skill_3,
+                defense_first_round=self.defense_first_round,
+                defense_for_solo_state=self.defense_for_solo_state,
+            )
         self.battle_total_time += elapsed
         if advisor is not None and advisor.is_enabled:
             from module.expert.mirror_advisor import count_alive_sinners_from_bar
@@ -150,6 +156,54 @@ class Mirror:
                 elapsed_sec=elapsed,
                 screenshot=post_shot,
             )
+
+    def _try_escape_hidden_encounter(self) -> bool:
+        """进入高层节点前识别『次元反转区域 / 脱离』隐藏 Boss 警告并自动脱离。"""
+        if not auto.find_element("mirror/road_in_mir/enter_assets.png"):
+            return False
+
+        shot = getattr(auto, "screenshot", None)
+        if shot is None:
+            shot = auto.take_screenshot()
+        if shot is None:
+            return False
+        arr = np.array(shot)
+        if arr.ndim < 2 or arr.size == 0:
+            return False
+
+        h, w = arr.shape[:2]
+        x1, x2 = int(w * 0.50), int(w * 0.98)
+        y1, y2 = int(h * 0.21), int(h * 0.84)
+        res = ocr.run(arr[y1:y2, x1:x2])
+        txts = [str(t) for t in (getattr(res, "txts", None) or [])]
+        boxes = getattr(res, "boxes", None)
+        joined = " ".join(txts)
+        has_hidden_marker = any(k in joined for k in ("次元反转", "认知错误", "HIDDEN"))
+        has_escape_btn = "脱离" in joined
+        if not (has_hidden_marker or (has_escape_btn and ("进入" in joined or "战斗" in joined))):
+            return False
+
+        scale = max(int(getattr(cfg, "set_win_size", 1440) or 1440), 720) / 1440.0
+        target = (int(round(1988 * scale)), int(round(1088 * scale)))
+        if boxes is not None and len(boxes) == len(txts):
+            for box, txt in zip(boxes, txts):
+                if "脱离" in txt:
+                    cx = x1 + int(np.mean([p[0] for p in box]))
+                    cy = y1 + int(np.mean([p[1] for p in box]))
+                    target = (cx, cy)
+                    break
+
+        auto.mouse_click(target[0], target[1])
+        auto.sleep(1.0)
+        advisor = getattr(self, "expert_advisor", None)
+        if advisor is not None and hasattr(advisor, "on_hidden_encounter"):
+            advisor.on_hidden_encounter(
+                floor=self.floor or 11,
+                avoided=True,
+                detail=joined[:120],
+                screenshot=shot,
+            )
+        return True
 
     def _enter_hard_mode_if_needed(self):
         if self.normal_to_hard_floor > 0 and self.floor >= self.normal_to_hard_floor:
@@ -379,6 +433,10 @@ class Mirror:
                 if auto.find_element("mirror/road_in_mir/legend_assets.png"):
                     _, elapsed = self._time_call(self.search_road)
                     self.find_road_total_time += elapsed
+                continue
+
+            # 隐藏 Boss『! HIDDEN ! / 次元反转区域』优先尝试脱离，禁止无脑进战
+            if self._try_escape_hidden_encounter():
                 continue
 
             # 进入节点

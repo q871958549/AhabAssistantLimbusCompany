@@ -10,6 +10,11 @@ from types import SimpleNamespace
 import numpy as np
 
 from module.expert import ExpertEngine
+from module.expert.extreme_battle import (
+    classify_clash_badge_bgr,
+    detect_ego_wheel_card_target,
+    slot_has_s3_glow,
+)
 from module.expert.gemini_coach import GeminiCoach, parse_gemini_coaching_payload
 from module.expert.mirror_advisor import MirrorExpertAdvisor
 from module.expert.self_audit import (
@@ -238,3 +243,92 @@ def test_mirror_run_checks_infinity_modal_before_search_road_legend() -> None:
     idx_leg = src.find('mirror/road_in_mir/legend_assets.png')
     assert idx_inf != -1 and idx_leg != -1
     assert idx_inf < idx_leg
+
+
+def test_try_escape_hidden_encounter_detects_and_clicks_escape(tmp_path: Path, monkeypatch) -> None:
+    import tasks.mirror.mirror as mirror_mod
+
+    m = object.__new__(Mirror)
+    m.floor = 11
+    m.expert_advisor = MirrorExpertAdvisor(archetype="poise", hard_mode=True, memory_path=tmp_path / "mem.json")
+
+    clicks: list[tuple[int, int]] = []
+    fake_auto = SimpleNamespace(
+        screenshot=np.zeros((1440, 2560, 3), dtype=np.uint8),
+        find_element=lambda path, **kw: path == "mirror/road_in_mir/enter_assets.png",
+        take_screenshot=lambda: np.zeros((1440, 2560, 3), dtype=np.uint8),
+        mouse_click=lambda x, y, **kw: clicks.append((x, y)),
+        sleep=lambda _s: None,
+    )
+    fake_ocr = SimpleNamespace(
+        run=lambda _img: SimpleNamespace(
+            txts=("次元反转区域 - 认知错误警告", "脱离", "进入战斗"),
+            boxes=[
+                np.array([[100, 50], [400, 50], [400, 90], [100, 90]]),
+                np.array([[700, 760], [760, 760], [760, 810], [700, 810]]),
+                np.array([[980, 760], [1060, 760], [1060, 810], [980, 810]]),
+            ],
+        )
+    )
+    monkeypatch.setattr(mirror_mod, "auto", fake_auto)
+    monkeypatch.setattr(mirror_mod, "ocr", fake_ocr)
+
+    assert Mirror._try_escape_hidden_encounter(m) is True
+    assert len(clicks) == 1
+    cx, cy = clicks[0]
+    assert cx > 1900 and cy > 900
+    assert m.expert_advisor.watchdog.memory["run_stats"]["hidden_encounters_avoided"] == 1
+
+    # Normal battle node (no 次元反转 / 脱离) must return False
+    fake_ocr.run = lambda _img: SimpleNamespace(txts=("常规遭遇战", "进入战斗"), boxes=[])
+    assert Mirror._try_escape_hidden_encounter(m) is False
+
+
+def test_extreme_battle_detectors_and_watchdog_persistence(tmp_path: Path) -> None:
+    # 1. detect_ego_wheel_card_target: 3-card Ryoshu -> center, 3-card Yi Sang -> left, 2-card -> left, 1-card -> center
+    frame_3 = np.zeros((1440, 2560, 3), dtype=np.uint8)
+    frame_3[288:605, 640:972] = 120
+    frame_3[288:605, 1664:1996] = 120
+    t_match = detect_ego_wheel_card_target(frame_3, ocr_fn=lambda _c: "侵蚀概率 0% 第四根火柴之焰")
+    assert t_match == (1280, 420)
+    t_left3 = detect_ego_wheel_card_target(frame_3, ocr_fn=lambda _c: "侵蚀概率 0% 乌瞰刀")
+    assert t_left3 == (730, 420)
+
+    frame_2 = np.zeros((1440, 2560, 3), dtype=np.uint8)
+    frame_2[288:605, 640:972] = 120
+    t_left2 = detect_ego_wheel_card_target(frame_2, ocr_fn=lambda _c: "侵蚀概率 0% 更多信息")
+    assert t_left2 == (781, 420)
+
+    frame_1 = np.zeros((1440, 2560, 3), dtype=np.uint8)
+    t_one = detect_ego_wheel_card_target(frame_1, ocr_fn=lambda _c: "侵蚀概率 0% 更多信息")
+    assert t_one == (1280, 420)
+    assert detect_ego_wheel_card_target(frame_1, ocr_fn=lambda _c: "") is None
+
+    # 2. classify_clash_badge_bgr & slot_has_s3_glow
+    red_badge = np.zeros((60, 90, 3), dtype=np.uint8)
+    red_badge[10:30, 10:30] = [20, 30, 220]  # BGR red text
+    assert classify_clash_badge_bgr(red_badge, ocr_fn=lambda _c: "绝对劣势") == "绝对劣势"
+    assert classify_clash_badge_bgr(np.zeros((60, 90, 3), dtype=np.uint8)) == "favorable"
+
+    glow_frame = np.zeros((1440, 2560, 3), dtype=np.uint8)
+    glow_frame[970:1030, 1520:1590] = [240, 170, 50]  # BGR cyan 5-petal aura at x=1555
+    assert slot_has_s3_glow(glow_frame, 1555, 1.0) is True
+    assert slot_has_s3_glow(glow_frame, 730, 1.0) is False
+
+    # 3. SelfAuditWatchdog persistence for hidden encounters & extreme battles
+    mem_path = tmp_path / "learned_memory.json"
+    wd = SelfAuditWatchdog(hard_mode=True, memory_path=mem_path, anomalies_dir=tmp_path / "anomalies")
+    assert wd.record_hidden_encounter(floor=11, avoided=True, detail="次元反转") is None
+    ev = wd.record_extreme_battle_summary(
+        floor=12,
+        summary={"turns": 4, "ego_overrides": 6, "morositas_used": False, "outcome": "victory"},
+    )
+    assert ev is None
+    ev_def = wd.record_extreme_battle_summary(
+        floor=13,
+        summary={"turns": 5, "ego_overrides": 9, "morositas_used": True, "outcome": "defeat"},
+    )
+    assert ev_def is not None and ev_def["kind"] == "extreme_battle_defeat"
+    reloaded = load_learned_memory(mem_path)
+    assert reloaded["run_stats"]["hidden_encounters_avoided"] == 1
+    assert len(reloaded["extreme_battles"]) == 2

@@ -40,8 +40,10 @@ def _default_memory() -> dict[str, Any]:
         "run_stats": {
             "total_anomalies": 0,
             "total_casualties": 0,
+            "hidden_encounters_avoided": 0,
             "last_updated": "",
         },
+        "extreme_battles": [],
     }
 
 
@@ -69,6 +71,8 @@ def load_learned_memory(path: Path | str | None = None) -> dict[str, Any]:
         base["needs_shop_revive"] = raw["needs_shop_revive"]
     if isinstance(raw.get("anomaly_history"), list):
         base["anomaly_history"] = list(raw["anomaly_history"])[-50:]
+    if isinstance(raw.get("extreme_battles"), list):
+        base["extreme_battles"] = list(raw["extreme_battles"])[-30:]
     return base
 
 
@@ -421,6 +425,63 @@ class SelfAuditWatchdog:
             f"第 {floor} 层战后自检触发（减员={casualties}，耗时={elapsed_sec:.1f}s，卡包={pack_name}）：{pm_path}"
         )
         return ev
+
+    def record_hidden_encounter(
+        self,
+        *,
+        floor: int,
+        avoided: bool,
+        detail: str = "",
+    ) -> dict[str, Any] | None:
+        """记录高层『! HIDDEN ! / 次元反转区域』隐藏 Boss 遭遇与脱离结果。"""
+        stats = self.memory.setdefault("run_stats", {})
+        if avoided:
+            stats["hidden_encounters_avoided"] = int(stats.get("hidden_encounters_avoided", 0)) + 1
+            save_learned_memory(self.memory, self.memory_path)
+            log.info(f"第 {floor} 层已自动识别并脱离隐藏 Boss 节点：{detail or '次元反转区域'}")
+            return None
+
+        ev = self._record_anomaly(
+            AnomalyEvent(
+                kind="hidden_boss_entered",
+                floor=floor,
+                severity="critical",
+                details={"detail": detail},
+            )
+        )
+        log.warning(f"第 {floor} 层未能脱离隐藏 Boss 节点：{detail}")
+        return ev
+
+    def record_extreme_battle_summary(
+        self,
+        *,
+        floor: int,
+        summary: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """持久化 11–15 层极难战斗接管摘要，若出现 DEFEAT 则发出告警。"""
+        entries = list(self.memory.get("extreme_battles") or [])
+        entry = {
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "floor": int(floor),
+            "turns": int(summary.get("turns", 0)),
+            "ego_overrides": int(summary.get("ego_overrides", 0)),
+            "morositas_used": bool(summary.get("morositas_used", False)),
+            "outcome": str(summary.get("outcome", "unknown")),
+        }
+        entries.append(entry)
+        self.memory["extreme_battles"] = entries[-30:]
+        save_learned_memory(self.memory, self.memory_path)
+
+        if entry["outcome"] != "defeat":
+            return None
+        return self._record_anomaly(
+            AnomalyEvent(
+                kind="extreme_battle_defeat",
+                floor=floor,
+                severity="critical",
+                details=entry,
+            )
+        )
 
 
 __all__ = [
