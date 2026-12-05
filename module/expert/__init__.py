@@ -72,5 +72,19 @@ class ExpertEngine:
         raw = self.core.run_replay_suite_json(json.dumps(suite, ensure_ascii=False), self.kb_json)
         return json.loads(raw)
 
+    def analyze_rgb_rois(
+        self,
+        rgb_bytes: bytes,
+        width: int,
+        height: int,
+        rois: list[dict[str, int]],
+    ) -> list[dict[str, float]]:
+        raw = self.core.analyze_rgb_rois_json(rgb_bytes, width, height, json.dumps(rois))
+        return json.loads(raw)
+
+    def parse_trial_effects(self, text: str) -> list[dict[str, Any]]:
+        raw = self.core.parse_trial_effects_json(text)
+        return json.loads(raw)
+
 
 __all__ = ["DEFAULT_KB_PATH", "ExpertEngine"]

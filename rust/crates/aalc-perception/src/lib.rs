@@ -1,12 +1,14 @@
 pub mod clash;
 pub mod hud;
 pub mod replay;
+pub mod vision;
 
 pub use clash::{detect_red_coin_ratio, parse_clash_label};
 pub use hud::{parse_fraction_pair, parse_signed_int};
 pub use replay::{
     run_replay_suite, ExpectedAllyAction, ReplayCaseResult, ReplayReport, ReplayScenario, ReplaySuite,
 };
+pub use vision::{analyze_rgb_rois, RoiRect, RoiVisualMetrics};
 
 #[cfg(test)]
 mod tests {
@@ -29,6 +31,27 @@ mod tests {
         ];
         let ratio = detect_red_coin_ratio(&rgb, 2, 2).unwrap();
         assert!((ratio - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn batch_roi_vision_detects_red_coin_green_hp_and_amber() {
+        // 4x1 RGB strip: [red, green, amber, dark]
+        let rgb = [
+            230u8, 25, 25,
+            30, 210, 40,
+            235, 165, 30,
+            20, 20, 20,
+        ];
+        let rois = [
+            RoiRect { x: 0, y: 0, w: 1, h: 1 },
+            RoiRect { x: 1, y: 0, w: 1, h: 1 },
+            RoiRect { x: 2, y: 0, w: 1, h: 1 },
+        ];
+        let metrics = analyze_rgb_rois(&rgb, 4, 1, &rois).unwrap();
+        assert_eq!(metrics.len(), 3);
+        assert!((metrics[0].red_coin_ratio - 1.0).abs() < 1e-5);
+        assert!((metrics[1].green_hp_ratio - 1.0).abs() < 1e-5);
+        assert!((metrics[2].amber_ratio - 1.0).abs() < 1e-5);
     }
 
     #[test]

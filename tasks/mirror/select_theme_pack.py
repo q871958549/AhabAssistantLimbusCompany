@@ -31,7 +31,13 @@ def switch_theme_pack_difficulty(hard_mode=False):
 
 @begin_and_finish_time_log(task_name="选择镜牢主题包")
 # 选择镜牢主题包
-def select_theme_pack(hard_mode=False, floor=None, team_num=None, use_custom_theme_pack_weight=False):
+def select_theme_pack(
+    hard_mode=False,
+    floor=None,
+    team_num=None,
+    use_custom_theme_pack_weight=False,
+    expert_advisor=None,
+):
     loop_count = 30
     auto.model = "clam"
     scale = cfg.set_win_size / 1080
@@ -107,11 +113,34 @@ def select_theme_pack(hard_mode=False, floor=None, team_num=None, use_custom_the
                     weight_list.append(theme_pack_weight)  # 采用最大值的形式，权重越大，优先级越高
                     pack_name.append(theme_pack_name)
 
+                skip_legacy_pick = False
+                if expert_advisor is not None and expert_advisor.is_enabled and pack_name:
+                    expert_choice = expert_advisor.choose_theme_pack(
+                        floor=floor or 1,
+                        hard_mode=bool(hard_mode),
+                        pack_names=pack_name,
+                        legacy_weights=weight_list,
+                        refreshes_left=max(0, refresh_times),
+                        preferred_threshold=int(theme_list.preferred_thresholds),
+                        screenshot=auto.screenshot,
+                    )
+                    if expert_choice is not None:
+                        best_idx, should_refresh = expert_choice
+                        if not should_refresh:
+                            pack = all_theme_pack[best_idx]
+                            auto.mouse_drag_down(pack[0], pack[1])
+                            log.debug(f"选择卡包: {pack}")
+                            auto.sleep(3)
+                            log.info(f"Rust 专家选定卡包：{pack_name[best_idx]}")
+                            return
+                        log.info("Rust 专家判定当前卡包全劣且剩余可刷新，准备刷新主题卡包")
+                        skip_legacy_pick = True
+
                 # 选择权重最大的主题包
                 max_weight = max(weight_list)
                 log.debug(f"当前主题包权重列表：{list(zip(pack_name, weight_list))}")
                 # 如果存在权重最大值大于等于优选阈值的主题包，则选择该主题包
-                if max_weight >= int(theme_list.preferred_thresholds):
+                if not skip_legacy_pick and max_weight >= int(theme_list.preferred_thresholds):
                     max_index = weight_list.index(max_weight)
                     pack = all_theme_pack[max_index]
                     auto.mouse_drag_down(pack[0], pack[1])
@@ -123,6 +152,11 @@ def select_theme_pack(hard_mode=False, floor=None, team_num=None, use_custom_the
 
         except Exception as e:
             log.error(f"识别主题包出错:{e}")
+            loop_count -= 1
+            if loop_count < 0:
+                log.error("无法选取主题包,尝试回到初始界面")
+                back_init_menu()
+                break
             continue
 
         if refresh_times >= 0 and auto.click_element("mirror/theme_pack/refresh_assets.png"):

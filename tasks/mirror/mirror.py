@@ -6,6 +6,7 @@ import numpy as np
 from module.automation import auto
 from module.config import TeamSetting, cfg
 from module.decorator.decorator import begin_and_finish_time_log
+from module.expert.mirror_advisor import MirrorExpertAdvisor
 from module.logger import log
 from module.my_error.my_error import (
     InputAttributeError,
@@ -105,6 +106,7 @@ class Mirror:
         self.pass_coins = None
 
         self.bequest_from_the_previous_game = False
+        self.expert_advisor = MirrorExpertAdvisor(archetype=self.system, hard_mode=self.hard_mode)
 
     def _time_call(self, fn, *args, **kwargs):
         """调用 fn 并返回 (result, elapsed_time)，用于显式计时替代装饰器返回值。"""
@@ -293,7 +295,13 @@ class Mirror:
                     if self.floor > 0:
                         self._enter_hard_mode_if_needed()
                         switch_theme_pack_difficulty(self.hard_mode)
-                select_theme_pack(self.hard_mode, self.floor, self.team_order, self.use_custom_theme_pack_weight)
+                select_theme_pack(
+                    self.hard_mode,
+                    self.floor,
+                    self.team_order,
+                    self.use_custom_theme_pack_weight,
+                    expert_advisor=self.expert_advisor,
+                )
                 if self.re_formation_each_floor:
                     self.first_battle = True
                 if new_floor:
@@ -1368,6 +1376,74 @@ class Mirror:
         self.event_total_time += event_elapsed_time
         self.event_times += 1
 
+    def _try_expert_trial_pick(self, acquire_card, my_scale: float) -> tuple[bool, bool]:
+        """当启用 Rust 专家决策引擎时，评估各饰品与苦难词条的净收益并择优选择。"""
+        advisor = getattr(self, "expert_advisor", None)
+        if advisor is None or not advisor.is_enabled:
+            return False, True
+
+        cards = []
+        for button in acquire_card:
+            bbox = (
+                button[0] - 50 * my_scale,
+                button[1] - 300 * my_scale,
+                button[0] + 450 * my_scale,
+                button[1] + 350 * my_scale,
+            )
+            if not cfg.not_skip_whitegossypium:
+                ocr_white = auto.find_language_text("白棉花", ["white", "gossypium"], bbox)
+                if isinstance(ocr_white, list) and len(ocr_white) >= 1:
+                    continue
+            raw_lines = auto.find_text_element("", my_crop=bbox, only_text=True)
+            texts = [str(t).strip() for t in raw_lines if str(t).strip()] if isinstance(raw_lines, list) else []
+            gift_name = ""
+            for text in texts:
+                if text not in ("已持有", "Owned") and not text.isdigit():
+                    gift_name = text
+                    break
+            cards.append(
+                {
+                    "button": button,
+                    "gift_name": gift_name,
+                    "trial_text": "\n".join(texts),
+                    "gift_tier": 2,
+                }
+            )
+        if not cards:
+            return False, True
+
+        pick_count = 1
+        if len(cards) > 2:
+            img = ImageUtils.load_image("mirror/road_in_mir/ego_gift_get_bbox.png")
+            select_bbox = ImageUtils.get_bbox(img) if img is not None else None
+            if select_bbox:
+                select_bbox = (
+                    max(select_bbox[0] - 100, 0),
+                    max(select_bbox[1] - 100, 0),
+                    min(select_bbox[2] + 100, cfg.set_win_size * 16 / 9),
+                    min(select_bbox[3] + 100, cfg.set_win_size),
+                )
+            if auto.find_text_element(["0/2", "02", "2/2", "22", "/2"], my_crop=select_bbox):
+                pick_count = 2
+
+        ordered = advisor.choose_trial_gift_order(
+            floor=self.floor or 1,
+            cards=cards,
+            pick_count=pick_count,
+            screenshot=auto.screenshot,
+        )
+        if not ordered:
+            return False, True
+
+        for idx in ordered:
+            card = cards[idx]
+            auto.mouse_click(card["button"][0], card["button"][1])
+            auto.sleep(cfg.mouse_action_interval)
+            advisor.record_picked_trial(card["gift_name"], card["trial_text"])
+        auto.click_element("mirror/road_in_mir/acquire_ego_gift_select_assets.png", model="normal")
+        auto.sleep(2)
+        return True, (retry() is not False)
+
     def acquire_ego_gift(self, type: int = 1):
         my_scale = cfg.set_win_size / 1440
         auto.model = "clam"
@@ -1383,7 +1459,10 @@ class Mirror:
             if retry() is False:
                 return False
             return
-        while True:
+        loop_count = 60
+        error_count = 0
+        while loop_count > 0:
+            loop_count -= 1
             if auto.take_screenshot() is None:
                 continue
 
@@ -1394,6 +1473,10 @@ class Mirror:
                     "mirror/road_in_mir/acquire_ego_gift_card.png",
                     find_type="image_with_multiple_targets",
                 )
+                if acquire_card and len(acquire_card) >= 2:
+                    handled, retry_ok = self._try_expert_trial_pick(acquire_card, my_scale)
+                    if handled:
+                        return False if not retry_ok else None
                 my_list = []
                 if len(acquire_card) == 2:
                     gift_candidates = []
@@ -1546,7 +1629,11 @@ class Mirror:
                     return
 
             except Exception as e:
+                error_count += 1
                 log.error(e)
+                if error_count >= 20:
+                    log.error("获取EGO饰品连续异常过多，提前退出循环")
+                    break
                 continue
 
     def get_reward_in_road(self):

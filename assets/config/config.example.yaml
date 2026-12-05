@@ -59,6 +59,8 @@ resonate_with_Ahab: False # 是否播放亚哈语录
 # 实验性功能
 experimental_keep_screen_awake: False # 运行期间阻止系统与显示器休眠，任务结束自动恢复
 experimental_hdr_warning: True # 任务启动时检测游戏显示器 HDR 状态并提示潜在识别问题
+experimental_rust_expert: True # 启用 Rust 15牢专家决策引擎（苦难避雷、卡包风险评分与合成规划）
+experimental_record_keyframes: False # 自动录制镜牢苦难/卡包/战斗关键帧到 recordings/ 供离线回放评测
 
 
 

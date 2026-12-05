@@ -348,6 +348,12 @@ class ConfigModel(BaseModel):
     experimental_hdr_warning: bool
     """任务启动时检测游戏显示器 HDR 状态并提示潜在识别问题"""
 
+    experimental_rust_expert: bool
+    """启用 Rust 15牢专家决策引擎（苦难避雷、卡包风险评分与合成规划）"""
+
+    experimental_record_keyframes: bool
+    """自动录制镜牢苦难/卡包/战斗关键帧到 recordings/ 供离线回放评测"""
+
     simulator: bool
     """是否使用模拟器"""
 

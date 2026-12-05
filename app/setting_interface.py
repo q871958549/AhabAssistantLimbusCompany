@@ -491,6 +491,26 @@ class SettingInterface(QWidget):
             config_name="experimental_hdr_warning",
             parent=self.experimental_group,
         )
+        self.rust_expert_card = SwitchSettingCard(
+            FIF.ROBOT,
+            QT_TRANSLATE_NOOP("SwitchSettingCard", "Rust 15牢专家决策引擎"),
+            QT_TRANSLATE_NOOP(
+                "SwitchSettingCard",
+                "镜牢选苦难与主题卡包时调用 Rust 核心评估叠加威胁、卡包风险与合成缺口（异常自动回退）",
+            ),
+            config_name="experimental_rust_expert",
+            parent=self.experimental_group,
+        )
+        self.record_keyframes_card = SwitchSettingCard(
+            FIF.CAMERA,
+            QT_TRANSLATE_NOOP("SwitchSettingCard", "录制高难关键帧"),
+            QT_TRANSLATE_NOOP(
+                "SwitchSettingCard",
+                "将镜牢苦难、卡包与战斗决策帧保存到 recordings/ 目录，供离线回放台评测优化",
+            ),
+            config_name="experimental_record_keyframes",
+            parent=self.experimental_group,
+        )
 
     def _on_hard_mirror_chance_confirm(self, _: int) -> None:
         """手动调整困难模式次数后，同步刷新自动切换时间戳。
@@ -556,6 +576,8 @@ class SettingInterface(QWidget):
 
         self.experimental_group.addSettingCard(self.hdr_warning_card)
         self.experimental_group.addSettingCard(self.keep_screen_awake_card)
+        self.experimental_group.addSettingCard(self.rust_expert_card)
+        self.experimental_group.addSettingCard(self.record_keyframes_card)
 
         # 再把各个分组按页面顺序加入主滚动布局。
         self.expand_layout.addWidget(self.game_setting_group)
@@ -818,6 +840,8 @@ class SettingInterface(QWidget):
         self.experimental_group.retranslateUi()
         self.hdr_warning_card.retranslateUi()
         self.keep_screen_awake_card.retranslateUi()
+        self.rust_expert_card.retranslateUi()
+        self.record_keyframes_card.retranslateUi()
 
     def __onThemeCardChanged(self):
         theme_mode = cfg.get_value("theme_mode")

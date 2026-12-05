@@ -1,10 +1,10 @@
-use aalc_knowledge::{KnowledgeBase, RailwayPlaybook};
+use aalc_knowledge::{parse_trial_effects, KnowledgeBase, RailwayPlaybook};
 use aalc_macro::{
     evaluate_trial_choices, plan_shop_actions, rank_theme_packs, PackRankRequest, ShopState, TrialDecisionRequest,
 };
 use aalc_perception::{
-    detect_red_coin_ratio as rust_detect_red_coin_ratio, parse_clash_label as rust_parse_clash_label,
-    run_replay_suite, ReplaySuite,
+    analyze_rgb_rois, detect_red_coin_ratio as rust_detect_red_coin_ratio,
+    parse_clash_label as rust_parse_clash_label, run_replay_suite, ReplaySuite, RoiRect,
 };
 use aalc_tactics::{solve_turn_with_playbook, BattleState};
 use pyo3::exceptions::PyValueError;
@@ -83,6 +83,20 @@ fn run_replay_suite_json(suite_json: &str, kb_json: &str) -> PyResult<String> {
     serde_json::to_string(&report).map_err(|e| PyValueError::new_err(format!("serialize error: {e}")))
 }
 
+#[pyfunction]
+fn analyze_rgb_rois_json(rgb_bytes: &[u8], width: usize, height: usize, rois_json: &str) -> PyResult<String> {
+    let rois: Vec<RoiRect> =
+        serde_json::from_str(rois_json).map_err(|e| PyValueError::new_err(format!("invalid rois_json: {e}")))?;
+    let metrics = analyze_rgb_rois(rgb_bytes, width, height, &rois).map_err(PyValueError::new_err)?;
+    serde_json::to_string(&metrics).map_err(|e| PyValueError::new_err(format!("serialize error: {e}")))
+}
+
+#[pyfunction]
+fn parse_trial_effects_json(text: &str) -> PyResult<String> {
+    let effects = parse_trial_effects(text);
+    serde_json::to_string(&effects).map_err(|e| PyValueError::new_err(format!("serialize error: {e}")))
+}
+
 #[pymodule]
 fn aalc_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(version, m)?)?;
@@ -93,5 +107,7 @@ fn aalc_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(parse_clash_label, m)?)?;
     m.add_function(wrap_pyfunction!(detect_red_coin_ratio, m)?)?;
     m.add_function(wrap_pyfunction!(run_replay_suite_json, m)?)?;
+    m.add_function(wrap_pyfunction!(analyze_rgb_rois_json, m)?)?;
+    m.add_function(wrap_pyfunction!(parse_trial_effects_json, m)?)?;
     Ok(())
 }
