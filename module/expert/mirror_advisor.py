@@ -324,5 +324,43 @@ class MirrorExpertAdvisor:
         )
         return rec_idx
 
+    def choose_next_node(
+        self,
+        floor: int,
+        nodes: list[dict[str, Any]],
+        avg_hp_pct: float = 1.0,
+        cost: int = 0,
+        screenshot: Any = None,
+    ) -> dict[str, Any] | None:
+        engine = self._get_engine()
+        if engine is None or not nodes:
+            return None
+
+        resolved_floor = max(1, int(floor or 1))
+        request = {
+            "floor": resolved_floor,
+            "hard_mode": self.hard_mode,
+            "avg_hp_pct": max(0.05, min(1.0, float(avg_hp_pct))),
+            "cost": max(0, int(cost)),
+            "ledger": dict(self.trial_ledger),
+            "nodes": list(nodes),
+        }
+        try:
+            decision = engine.plan_mirror_route(request)
+        except Exception as exc:
+            log.debug(f"Rust 路线规划失败（回退旧逻辑）: {exc}")
+            return None
+
+        log.info(
+            f"Rust 专家第 {resolved_floor} 层路线建议：首选节点「{decision.get('recommended_node_id')}」，"
+            f"前瞻路径={decision.get('best_path')}"
+        )
+        self.record_stage(
+            f"mirror_route_f{resolved_floor}",
+            {"request": request, "decision": decision},
+            screenshot=screenshot,
+        )
+        return decision
+
 
 __all__ = ["MirrorExpertAdvisor"]

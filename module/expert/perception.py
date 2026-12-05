@@ -72,6 +72,33 @@ class BattleSlotGeometry:
             "h": max(1, round(44 * self.scale)),
         }
 
+    def ally_speed_roi(self, slot_idx: int) -> tuple[int, int, int, int]:
+        cx, _ = self.ally_portrait_pos(slot_idx)
+        return (
+            max(0, cx - round(35 * self.scale)),
+            round(760 * self.scale),
+            cx + round(35 * self.scale),
+            round(820 * self.scale),
+        )
+
+    def ally_sp_roi(self, slot_idx: int) -> tuple[int, int, int, int]:
+        cx, _ = self.ally_portrait_pos(slot_idx)
+        return (
+            max(0, cx + round(35 * self.scale)),
+            round(1110 * self.scale),
+            cx + round(95 * self.scale),
+            round(1165 * self.scale),
+        )
+
+    def enemy_speed_roi(self, enemy_slot_idx: int) -> tuple[int, int, int, int]:
+        cx, cy = self.enemy_target_pos(enemy_slot_idx)
+        return (
+            max(0, cx - round(35 * self.scale)),
+            max(0, cy - round(165 * self.scale)),
+            cx + round(35 * self.scale),
+            max(0, cy - round(115 * self.scale)),
+        )
+
     def enemy_target_pos(self, enemy_slot_idx: int) -> tuple[int, int]:
         x = round((self.enemy_x0 + enemy_slot_idx * self.enemy_dx) * self.scale)
         y = round(self.enemy_target_y * self.scale)
@@ -269,4 +296,184 @@ class BattleFramePerceptor:
         return self.engine.parse_clash_label(raw_text)
 
 
-__all__ = ["BattleCalibrationProfile", "BattleFramePerceptor", "BattleSlotGeometry"]
+_SIN_ORDER = ("wrath", "lust", "sloth", "gluttony", "gloom", "pride", "envy")
+
+
+class LiveBattleFrameExtractor:
+    """无预设配置时直接从实机截图扫描槽位、血量、红币与技能罪色生成 `BattleState`。"""
+
+    def __init__(
+        self,
+        engine: ExpertEngine,
+        geometry: BattleSlotGeometry | None = None,
+        max_allies: int = 6,
+        max_enemies: int = 5,
+    ) -> None:
+        self.engine = engine
+        self.geometry = geometry or BattleSlotGeometry()
+        self.max_allies = max(1, int(max_allies))
+        self.max_enemies = max(1, int(max_enemies))
+
+    def detect_active_slots(
+        self,
+        image: Any,
+    ) -> tuple[list[int], list[int], list[dict[str, float]], list[dict[str, float]]]:
+        """单次批量 ROI 分析探测画面中出战的我方与敌方槽位。"""
+        rgb_img = image.convert("RGB")
+        width, height = rgb_img.size
+        rgb_bytes = rgb_img.tobytes()
+
+        rois = [self.geometry.ally_hp_roi(i) for i in range(self.max_allies)] + [
+            self.geometry.enemy_coin_roi(i) for i in range(self.max_enemies)
+        ]
+        metrics = self.engine.analyze_rgb_rois(rgb_bytes, width, height, rois)
+        ally_metrics = metrics[: self.max_allies]
+        enemy_metrics = metrics[self.max_allies :]
+
+        active_allies = [
+            idx
+            for idx, m in enumerate(ally_metrics)
+            if float(m["green_hp_ratio"]) >= 0.04 or float(m["mean_luma"]) >= 45.0
+        ]
+        active_enemies = [
+            idx
+            for idx, m in enumerate(enemy_metrics)
+            if float(m["red_coin_ratio"]) >= 0.05 or float(m["mean_luma"]) >= 35.0
+        ]
+        return active_allies, active_enemies, ally_metrics, enemy_metrics
+
+    def is_focused_encounter(self, image: Any) -> bool:
+        """判断是否处于至少存在 1 名我方与 1 个敌方目标槽位的集中战斗界面。"""
+        active_allies, active_enemies, _, _ = self.detect_active_slots(image)
+        return bool(active_allies and active_enemies)
+
+    def extract_battle_state(
+        self,
+        image: Any,
+        *,
+        ocr_reader: Callable[[tuple[int, int, int, int]], str] | None = None,
+        turn: int = 1,
+        wave: int = 1,
+        floor: int = 1,
+        mode: str = "focused",
+        priority_parts: list[str] | None = None,
+        default_sinner_names: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """从单帧图像全自动提取敌我槽位、血线、红币与七罪色技能构造 `BattleState`。"""
+        active_allies, active_enemies, ally_metrics, enemy_metrics = self.detect_active_slots(image)
+
+        rgb_img = image.convert("RGB")
+        width, height = rgb_img.size
+        rgb_bytes = rgb_img.tobytes()
+
+        skill_rois = [self.geometry.ally_skill_roi(slot_id, row) for slot_id in active_allies for row in (0, 1)]
+        sin_classes = self.engine.classify_sin_rois(rgb_bytes, width, height, skill_rois) if skill_rois else []
+
+        sin_pool: dict[str, int] = {}
+        if ocr_reader is not None:
+            for idx, sin_name in enumerate(_SIN_ORDER):
+                roi_dict = self.geometry.sin_pool_roi(idx)
+                crop_box = (roi_dict["x"], roi_dict["y"], roi_dict["x"] + roi_dict["w"], roi_dict["y"] + roi_dict["h"])
+                parsed = self.engine.parse_signed_int(ocr_reader(crop_box))
+                if parsed is not None and parsed > 0:
+                    sin_pool[sin_name] = int(parsed)
+
+        allies: list[dict[str, Any]] = []
+        for idx, slot_id in enumerate(active_allies):
+            m = ally_metrics[slot_id]
+            hp_pct = max(0.05, min(1.0, round(float(m["green_hp_ratio"]), 3)))
+            speed = 5
+            sanity = 15
+            if ocr_reader is not None:
+                spd_val = self.engine.parse_signed_int(ocr_reader(self.geometry.ally_speed_roi(slot_id)))
+                if spd_val is not None:
+                    speed = max(1, min(20, int(spd_val)))
+                sp_val = self.engine.parse_signed_int(ocr_reader(self.geometry.ally_sp_roi(slot_id)))
+                if sp_val is not None:
+                    sanity = max(-45, min(45, int(sp_val)))
+
+            s0_cls = sin_classes[idx * 2] if idx * 2 < len(sin_classes) else {}
+            s1_cls = sin_classes[idx * 2 + 1] if idx * 2 + 1 < len(sin_classes) else {}
+            sin0 = str(s0_cls.get("sin") or "wrath")
+            sin1 = str(s1_cls.get("sin") or "gloom")
+            sinner_name = (
+                default_sinner_names[slot_id]
+                if default_sinner_names and slot_id < len(default_sinner_names)
+                else f"Sinner_{slot_id}"
+            )
+            allies.append(
+                {
+                    "slot_id": slot_id,
+                    "sinner_name": sinner_name,
+                    "speed": speed,
+                    "hp_pct": hp_pct,
+                    "sanity": sanity,
+                    "skills": [
+                        {
+                            "slot_row": 0,
+                            "kind": "skill1",
+                            "sin": sin0,
+                            "clash_estimate": "neutral",
+                            "expected_damage": 20.0,
+                        },
+                        {
+                            "slot_row": 1,
+                            "kind": "skill2",
+                            "sin": sin1,
+                            "clash_estimate": "favored",
+                            "expected_damage": 30.0,
+                        },
+                    ],
+                    "defense": {
+                        "slot_row": 0,
+                        "kind": "evade",
+                        "sin": sin0,
+                        "clash_estimate": "neutral",
+                        "expected_damage": 0.0,
+                    },
+                    "egos": [],
+                }
+            )
+
+        enemies: list[dict[str, Any]] = []
+        for idx, slot_id in enumerate(active_enemies):
+            m = enemy_metrics[slot_id]
+            red_ratio = float(m["red_coin_ratio"])
+            speed = 4
+            if ocr_reader is not None:
+                spd_val = self.engine.parse_signed_int(ocr_reader(self.geometry.enemy_speed_roi(slot_id)))
+                if spd_val is not None:
+                    speed = max(1, min(20, int(spd_val)))
+            unbreakable = red_ratio >= 0.08
+            target_ally = active_allies[idx % len(active_allies)] if active_allies else None
+            enemies.append(
+                {
+                    "slot_id": slot_id,
+                    "enemy_name": f"Enemy_{slot_id}",
+                    "part_name": f"Slot_{slot_id}",
+                    "speed": speed,
+                    "incoming_damage": 32.0 if unbreakable else 22.0,
+                    "coin_kind": "unbreakable" if unbreakable else "normal",
+                    "unbreakable_coins": 2 if unbreakable else 0,
+                    "target_ally_slot": target_ally,
+                }
+            )
+
+        return {
+            "turn": int(turn),
+            "wave": int(wave),
+            "floor": int(floor),
+            "mode": mode,
+            "sin_pool": sin_pool,
+            "allies": allies,
+            "enemies": enemies,
+            "priority_parts": list(priority_parts or []),
+        }
+
+
+__all__ = [
+    "BattleCalibrationProfile",
+    "BattleFramePerceptor",
+    "BattleSlotGeometry",
+    "LiveBattleFrameExtractor",
+]

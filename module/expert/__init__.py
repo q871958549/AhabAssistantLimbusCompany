@@ -106,5 +106,9 @@ class ExpertEngine:
     def parse_fraction_pair(self, text: str) -> tuple[int, int] | None:
         return self.core.parse_fraction_pair(text)
 
+    def plan_mirror_route(self, request: dict[str, Any]) -> dict[str, Any]:
+        raw = self.core.plan_mirror_route_json(json.dumps(request, ensure_ascii=False))
+        return json.loads(raw)
+
 
 __all__ = ["DEFAULT_KB_PATH", "ExpertEngine"]

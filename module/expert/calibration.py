@@ -11,7 +11,8 @@ from typing import Any
 from PIL import Image, ImageDraw
 
 from module.expert import ExpertEngine
-from module.expert.perception import BattleCalibrationProfile
+from module.expert.battle_controller import load_playbook
+from module.expert.perception import BattleCalibrationProfile, LiveBattleFrameExtractor
 
 
 def _draw_roi(draw: ImageDraw.ImageDraw, roi: dict[str, int], color: tuple[int, int, int], label: str) -> None:
@@ -86,24 +87,130 @@ def inspect_battle_frame(
     }
 
 
+def dryrun_battle_frame(
+    image_path: Path | str,
+    *,
+    output_overlay_path: Path | str | None = None,
+    calibration_path: Path | str | None = None,
+    playbook_path: Path | str | None = None,
+    win_height: int | None = None,
+    ally_count: int = 6,
+    enemy_count: int = 5,
+    floor: int = 1,
+    turn: int = 1,
+    mode: str = "focused",
+) -> dict[str, Any]:
+    """零键鼠输入对单张截图执行完整感知+Rust求解推演，并可选绘制连线可视化叠加图。"""
+    src = Path(image_path)
+    img = Image.open(src).convert("RGB")
+    width, height = img.size
+    resolved_h = int(win_height or height)
+
+    profile = BattleCalibrationProfile.from_json_file(calibration_path) if calibration_path else BattleCalibrationProfile()
+    geom = profile.to_geometry(win_height=resolved_h)
+    engine = ExpertEngine()
+    extractor = LiveBattleFrameExtractor(
+        engine=engine,
+        geometry=geom,
+        max_allies=ally_count,
+        max_enemies=enemy_count,
+    )
+    battle_state = extractor.extract_battle_state(
+        img,
+        turn=turn,
+        floor=floor,
+        mode=mode,
+    )
+    playbook = load_playbook(playbook_path) if playbook_path else None
+    plan = engine.solve_battle_turn(battle_state, playbook=playbook)
+
+    if output_overlay_path is not None:
+        overlay = img.copy()
+        draw = ImageDraw.Draw(overlay)
+        for ally in battle_state.get("allies", []):
+            slot_id = int(ally["slot_id"])
+            _draw_roi(draw, geom.ally_hp_roi(slot_id), (50, 220, 80), f"A{slot_id} HP:{ally['hp_pct']:.2f}")
+            for row, skill in enumerate(ally.get("skills", [])):
+                _draw_roi(draw, geom.ally_skill_roi(slot_id, row), (240, 190, 60), f"{skill.get('sin', '?')}")
+        for enemy in battle_state.get("enemies", []):
+            eslot = int(enemy["slot_id"])
+            _draw_roi(
+                draw,
+                geom.enemy_coin_roi(eslot),
+                (235, 65, 65),
+                f"E{eslot}:{'UNBRK' if enemy.get('coin_kind') == 'unbreakable' else 'NORM'}",
+            )
+
+        for assignment in plan.get("assignments", []):
+            ally_id = int(assignment["ally_slot_id"])
+            enemy_id = int(assignment["target_enemy_slot"])
+            action = str(assignment["action"]).lower()
+            if action == "ego":
+                start = geom.ally_portrait_pos(ally_id)
+                color = (255, 110, 40)
+            elif action in ("guard", "evade", "counter"):
+                start = geom.ally_defense_pos(ally_id)
+                color = (80, 190, 255)
+            else:
+                row = 1 if action in ("skill2", "skill3") else 0
+                start = geom.ally_skill_pos(ally_id, row)
+                color = (120, 255, 140)
+            end = geom.enemy_target_pos(enemy_id)
+            draw.line([start, end], fill=color, width=3)
+            draw.ellipse([end[0] - 6, end[1] - 6, end[0] + 6, end[1] + 6], fill=color)
+            mid = ((start[0] + end[0]) // 2, (start[1] + end[1]) // 2)
+            tag = assignment.get("ego_name") or action.upper()
+            draw.text(mid, f"{tag} ({float(assignment.get('score', 0.0)):.0f})", fill=color)
+
+        out_path = Path(output_overlay_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        overlay.save(out_path)
+
+    return {
+        "image_size": [width, height],
+        "win_height": resolved_h,
+        "battle_state": battle_state,
+        "plan": plan,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="检查集中战斗关键帧 ROI 与罪孽色彩标定")
+    parser = argparse.ArgumentParser(description="检查集中战斗关键帧 ROI 与 Rust 战术离线推演可视化 CLI")
     parser.add_argument("image", help="输入战斗截图路径")
     parser.add_argument("--out", default=None, help="输出标注叠加图 PNG 路径")
     parser.add_argument("--calibration", default=None, help="可选自定义标定 JSON 路径")
     parser.add_argument("--height", type=int, default=None, help="覆盖窗口逻辑高度")
     parser.add_argument("--allies", type=int, default=6, help="我方槽位数量")
-    parser.add_argument("--enemies", type=int, default=4, help="敌方槽位数量")
+    parser.add_argument("--enemies", type=int, default=5, help="敌方槽位数量")
+    parser.add_argument("--dryrun", action="store_true", help="对截图执行全自动感知+Rust连线推演并输出路径连线图")
+    parser.add_argument("--playbook", default=None, help="dryrun 模式下可选折射轨道剧本 JSON 路径")
+    parser.add_argument("--floor", type=int, default=1, help="dryrun 模式下当前楼层")
+    parser.add_argument("--turn", type=int, default=1, help="dryrun 模式下当前回合")
+    parser.add_argument("--mode", default="focused", help="dryrun 模式下战斗模式 (focused/endless_high_floor/railway)")
     args = parser.parse_args(argv)
 
-    report = inspect_battle_frame(
-        image_path=args.image,
-        win_height=args.height,
-        output_overlay_path=args.out,
-        ally_count=args.allies,
-        enemy_count=args.enemies,
-        calibration_path=args.calibration,
-    )
+    if args.dryrun:
+        report = dryrun_battle_frame(
+            image_path=args.image,
+            output_overlay_path=args.out,
+            calibration_path=args.calibration,
+            playbook_path=args.playbook,
+            win_height=args.height,
+            ally_count=args.allies,
+            enemy_count=args.enemies,
+            floor=args.floor,
+            turn=args.turn,
+            mode=args.mode,
+        )
+    else:
+        report = inspect_battle_frame(
+            image_path=args.image,
+            win_height=args.height,
+            output_overlay_path=args.out,
+            ally_count=args.allies,
+            enemy_count=args.enemies,
+            calibration_path=args.calibration,
+        )
     sys.stdout.write(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
     return 0
 

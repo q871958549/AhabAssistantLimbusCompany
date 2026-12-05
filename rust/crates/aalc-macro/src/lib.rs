@@ -1,5 +1,6 @@
 pub mod events;
 pub mod pack_selector;
+pub mod route;
 pub mod synthesis;
 pub mod trials;
 
@@ -7,6 +8,9 @@ pub use events::{
     evaluate_event_choices, EventDecisionRequest, EventDecisionResult, EventOptionInput, ScoredEventOption,
 };
 pub use pack_selector::{rank_theme_packs, PackCandidate, PackDecision, PackRankRequest, ScoredPack};
+pub use route::{
+    plan_mirror_route, MirrorNodeKind, RouteDecisionRequest, RouteDecisionResult, RouteNodeInput, ScoredRouteNode,
+};
 pub use synthesis::{plan_shop_actions, ShopAction, ShopItem, ShopPlan, ShopState};
 pub use trials::{evaluate_trial_choices, ScoredTrialChoice, TrialChoiceOption, TrialDecisionRequest, TrialDecisionResult};
 
@@ -157,5 +161,52 @@ mod tests {
         let res = evaluate_event_choices(&req, &kb);
         assert_eq!(res.recommended_index, 1);
         assert_ne!(res.ranked.last().unwrap().index, 1);
+    }
+
+    #[test]
+    fn route_planner_prefers_rest_and_event_over_risky_battle_on_floor_13() {
+        let req = RouteDecisionRequest {
+            floor: 13,
+            hard_mode: true,
+            avg_hp_pct: 0.52,
+            cost: 400,
+            ledger: TrialLedger {
+                coin_power: 2,
+                ..Default::default()
+            },
+            nodes: vec![
+                RouteNodeInput {
+                    id: "risky_1".into(),
+                    kind: MirrorNodeKind::RiskyBattle,
+                    is_reachable: true,
+                    next_ids: vec!["boss".into()],
+                    label: "高危遇敌".into(),
+                },
+                RouteNodeInput {
+                    id: "rest_1".into(),
+                    kind: MirrorNodeKind::RestStop,
+                    is_reachable: true,
+                    next_ids: vec!["event_2".into()],
+                    label: "休息站".into(),
+                },
+                RouteNodeInput {
+                    id: "event_2".into(),
+                    kind: MirrorNodeKind::AbnormalityEvent,
+                    is_reachable: false,
+                    next_ids: vec!["boss".into()],
+                    label: "异想体事件".into(),
+                },
+                RouteNodeInput {
+                    id: "boss".into(),
+                    kind: MirrorNodeKind::Boss,
+                    is_reachable: false,
+                    next_ids: vec![],
+                    label: "关底Boss".into(),
+                },
+            ],
+        };
+        let dec = plan_mirror_route(&req);
+        assert_eq!(dec.recommended_node_id, "rest_1");
+        assert_eq!(dec.best_path, vec!["rest_1", "event_2", "boss"]);
     }
 }

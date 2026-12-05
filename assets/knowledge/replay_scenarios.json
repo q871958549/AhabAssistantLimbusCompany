@@ -469,6 +469,121 @@
       "expected_ally_actions": [
         {"ally_slot_id": 0, "target_enemy_slot": 0}
       ]
+    },
+    {
+      "kind": "route",
+      "name": "15牢第13层地图路线规划：优先休息站+事件避开高危苦难节点",
+      "request": {
+        "floor": 13,
+        "hard_mode": true,
+        "avg_hp_pct": 0.52,
+        "cost": 400,
+        "ledger": {"coin_power": 2},
+        "nodes": [
+          {"id": "risky_1", "kind": "risky_battle", "is_reachable": true, "next_ids": ["boss"], "label": "高危遇敌"},
+          {"id": "rest_1", "kind": "rest_stop", "is_reachable": true, "next_ids": ["event_2"], "label": "休息站"},
+          {"id": "event_2", "kind": "abnormality_event", "is_reachable": false, "next_ids": ["boss"], "label": "异想体事件"},
+          {"id": "boss", "kind": "boss", "is_reachable": false, "next_ids": [], "label": "关底Boss"}
+        ]
+      },
+      "expected_recommended_node_id": "rest_1"
+    },
+    {
+      "kind": "battle",
+      "name": "高速截击救援残血队友：放弃略高伤害目标转救28%血队友",
+      "state": {
+        "turn": 2,
+        "wave": 1,
+        "floor": 13,
+        "mode": "endless_high_floor",
+        "allies": [
+          {
+            "slot_id": 0,
+            "sinner_name": "良秀",
+            "speed": 7,
+            "hp_pct": 0.95,
+            "sanity": 30,
+            "skills": [
+              {"slot_row": 0, "kind": "skill2", "sin": "wrath", "clash_estimate": "favored", "expected_damage": 30.0}
+            ]
+          },
+          {
+            "slot_id": 1,
+            "sinner_name": "堂吉诃德",
+            "speed": 2,
+            "hp_pct": 0.28,
+            "sanity": 15,
+            "skills": [
+              {"slot_row": 0, "kind": "skill1", "sin": "lust", "clash_estimate": "hopeless", "expected_damage": 14.0}
+            ]
+          }
+        ],
+        "enemies": [
+          {"slot_id": 0, "enemy_name": "护卫", "part_name": "左翼", "speed": 4, "incoming_damage": 32.0, "target_ally_slot": 0},
+          {"slot_id": 1, "enemy_name": "收割者", "part_name": "镰刀", "speed": 5, "incoming_damage": 28.0, "target_ally_slot": 1}
+        ]
+      },
+      "expected_ally_actions": [
+        {"ally_slot_id": 0, "target_enemy_slot": 1}
+      ]
+    },
+    {
+      "kind": "battle",
+      "name": "混乱线击破收割：优先击破剩余18%混乱阈值目标",
+      "state": {
+        "turn": 2,
+        "wave": 1,
+        "floor": 10,
+        "mode": "focused",
+        "allies": [
+          {
+            "slot_id": 0,
+            "sinner_name": "希斯克利夫",
+            "speed": 6,
+            "hp_pct": 0.9,
+            "sanity": 25,
+            "skills": [
+              {"slot_row": 0, "kind": "skill2", "sin": "envy", "clash_estimate": "favored", "expected_damage": 32.0}
+            ]
+          }
+        ],
+        "enemies": [
+          {"slot_id": 0, "enemy_name": "目标A", "speed": 4, "stagger_distance": 0.9, "target_ally_slot": 0},
+          {"slot_id": 1, "enemy_name": "目标B", "speed": 4, "stagger_distance": 0.18}
+        ]
+      },
+      "expected_ally_actions": [
+        {"ally_slot_id": 0, "target_enemy_slot": 1}
+      ]
+    },
+    {
+      "kind": "battle",
+      "name": "高血线重坦反击：常规拼点惨败时启用反击换伤",
+      "state": {
+        "turn": 3,
+        "wave": 1,
+        "floor": 9,
+        "mode": "focused",
+        "allies": [
+          {
+            "slot_id": 0,
+            "sinner_name": "默尔索",
+            "speed": 3,
+            "hp_pct": 0.88,
+            "sanity": 20,
+            "skills": [
+              {"slot_row": 0, "kind": "skill1", "sin": "pride", "clash_estimate": "hopeless", "expected_damage": 12.0}
+            ],
+            "defense": {"slot_row": 0, "kind": "counter", "sin": "pride", "clash_estimate": "neutral", "expected_damage": 26.0}
+          }
+        ],
+        "enemies": [
+          {"slot_id": 0, "enemy_name": "Enemy", "speed": 5, "incoming_damage": 24.0, "target_ally_slot": 0}
+        ]
+      },
+      "expected_ally_actions": [
+        {"ally_slot_id": 0, "action": "counter"}
+      ]
     }
   ]
 }

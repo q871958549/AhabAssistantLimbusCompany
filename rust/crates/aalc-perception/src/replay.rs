@@ -2,8 +2,8 @@ use std::time::Instant;
 
 use aalc_knowledge::{ActionKind, KnowledgeBase, RailwayPlaybook};
 use aalc_macro::{
-    evaluate_event_choices, evaluate_trial_choices, plan_shop_actions, rank_theme_packs, EventDecisionRequest,
-    PackRankRequest, ShopAction, ShopState, TrialDecisionRequest,
+    evaluate_event_choices, evaluate_trial_choices, plan_mirror_route, plan_shop_actions, rank_theme_packs,
+    EventDecisionRequest, PackRankRequest, RouteDecisionRequest, ShopAction, ShopState, TrialDecisionRequest,
 };
 use aalc_tactics::{solve_turn_with_playbook, BattleState};
 use serde::{Deserialize, Serialize};
@@ -57,6 +57,12 @@ pub enum ReplayScenario {
         request: EventDecisionRequest,
         #[serde(default)]
         expected_recommended_index: Option<usize>,
+    },
+    Route {
+        name: String,
+        request: RouteDecisionRequest,
+        #[serde(default)]
+        expected_recommended_node_id: Option<String>,
     },
 }
 
@@ -231,6 +237,25 @@ pub fn run_replay_suite(suite: &ReplaySuite, kb: &KnowledgeBase) -> ReplayReport
                     passed: ok,
                     elapsed_us: start.elapsed().as_micros() as u64,
                     summary: format!("推荐选项 #{}: {}", res.recommended_index, top_reason),
+                });
+            }
+            ReplayScenario::Route {
+                name,
+                request,
+                expected_recommended_node_id,
+            } => {
+                let dec = plan_mirror_route(request);
+                let ok = expected_recommended_node_id
+                    .as_ref()
+                    .map(|exp| dec.recommended_node_id == *exp)
+                    .unwrap_or(true);
+                let top_reason = dec.ranked.first().map(|r| r.reason.as_str()).unwrap_or("");
+                cases.push(ReplayCaseResult {
+                    name: name.clone(),
+                    kind: "route".into(),
+                    passed: ok,
+                    elapsed_us: start.elapsed().as_micros() as u64,
+                    summary: format!("推荐路线 {:?}: {}", dec.best_path, top_reason),
                 });
             }
         }

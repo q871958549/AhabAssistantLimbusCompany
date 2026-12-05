@@ -411,4 +411,132 @@ mod tests {
         assert_eq!(plan.assignments[0].action, ActionKind::Skill2);
         assert_eq!(plan.assignments[0].sin, Sin::Gloom);
     }
+
+    #[test]
+    fn fast_ally_rescues_low_hp_teammate_via_redirect() {
+        let state = BattleState {
+            turn: 2,
+            wave: 1,
+            floor: 13,
+            mode: BattleMode::EndlessHighFloor,
+            sin_pool: SinPool::default(),
+            allies: vec![
+                AllySlot {
+                    slot_id: 0,
+                    sinner_name: "良秀".into(),
+                    speed: 7,
+                    hp_pct: 0.95,
+                    sanity: 30,
+                    is_staggered: false,
+                    skills: vec![skill(ActionKind::Skill2, Sin::Wrath, ClashOutcome::Favored, 30.0)],
+                    defense: None,
+                    egos: vec![],
+                },
+                AllySlot {
+                    slot_id: 1,
+                    sinner_name: "堂吉诃德".into(),
+                    speed: 2,
+                    hp_pct: 0.28,
+                    sanity: 15,
+                    is_staggered: false,
+                    skills: vec![skill(ActionKind::Skill1, Sin::Lust, ClashOutcome::Hopeless, 14.0)],
+                    defense: None,
+                    egos: vec![],
+                },
+            ],
+            enemies: vec![
+                EnemySlot {
+                    enemy_name: "护卫".into(),
+                    part_name: "左翼".into(),
+                    incoming_damage: 32.0,
+                    ..base_enemy(0, 4, Some(0))
+                },
+                EnemySlot {
+                    enemy_name: "收割者".into(),
+                    part_name: "镰刀".into(),
+                    incoming_damage: 28.0,
+                    ..base_enemy(1, 5, Some(1))
+                },
+            ],
+            priority_parts: vec![],
+            preserve_sin: SinPool::default(),
+            use_playbook: false,
+        };
+
+        let plan = solve_turn(&state, 8);
+        let ryoshu = plan.assignments.iter().find(|a| a.ally_slot_id == 0).unwrap();
+        assert_eq!(ryoshu.target_enemy_slot, 1);
+    }
+
+    #[test]
+    fn stagger_break_bonus_prioritizes_nearly_staggered_enemy() {
+        let state = BattleState {
+            turn: 2,
+            wave: 1,
+            floor: 10,
+            mode: BattleMode::Focused,
+            sin_pool: SinPool::default(),
+            allies: vec![AllySlot {
+                slot_id: 0,
+                sinner_name: "希斯克利夫".into(),
+                speed: 6,
+                hp_pct: 0.9,
+                sanity: 25,
+                is_staggered: false,
+                skills: vec![skill(ActionKind::Skill2, Sin::Envy, ClashOutcome::Favored, 32.0)],
+                defense: None,
+                egos: vec![],
+            }],
+            enemies: vec![
+                EnemySlot {
+                    enemy_name: "目标A".into(),
+                    stagger_distance: 0.90,
+                    ..base_enemy(0, 4, Some(0))
+                },
+                EnemySlot {
+                    enemy_name: "目标B".into(),
+                    stagger_distance: 0.18,
+                    ..base_enemy(1, 4, None)
+                },
+            ],
+            priority_parts: vec![],
+            preserve_sin: SinPool::default(),
+            use_playbook: false,
+        };
+
+        let plan = solve_turn(&state, 8);
+        assert_eq!(plan.assignments[0].target_enemy_slot, 1);
+    }
+
+    #[test]
+    fn high_hp_tank_chooses_counter_against_hopeless_clash() {
+        let state = BattleState {
+            turn: 3,
+            wave: 1,
+            floor: 9,
+            mode: BattleMode::Focused,
+            sin_pool: SinPool::default(),
+            allies: vec![AllySlot {
+                slot_id: 0,
+                sinner_name: "默尔索".into(),
+                speed: 3,
+                hp_pct: 0.88,
+                sanity: 20,
+                is_staggered: false,
+                skills: vec![skill(ActionKind::Skill1, Sin::Pride, ClashOutcome::Hopeless, 12.0)],
+                defense: Some(skill(ActionKind::Counter, Sin::Pride, ClashOutcome::Neutral, 26.0)),
+                egos: vec![],
+            }],
+            enemies: vec![EnemySlot {
+                incoming_damage: 24.0,
+                ..base_enemy(0, 5, Some(0))
+            }],
+            priority_parts: vec![],
+            preserve_sin: SinPool::default(),
+            use_playbook: false,
+        };
+
+        let plan = solve_turn(&state, 8);
+        assert_eq!(plan.assignments[0].action, ActionKind::Counter);
+    }
 }

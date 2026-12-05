@@ -69,6 +69,55 @@ fn sin_generation_bonus(sin: Sin, remaining_sin: &SinPool, state: &BattleState) 
     }
 }
 
+fn rescue_teammate_bonus(
+    ally: &AllySlot,
+    enemy: &EnemySlot,
+    initiates_clash: bool,
+    state: &BattleState,
+    reasons: &mut Vec<String>,
+) -> f64 {
+    if !initiates_clash || ally.speed <= enemy.speed {
+        return 0.0;
+    }
+    let Some(tgt_id) = enemy.target_ally_slot else {
+        return 0.0;
+    };
+    if tgt_id == ally.slot_id {
+        return 0.0;
+    }
+    let Some(target_ally) = state.allies.iter().find(|a| a.slot_id == tgt_id) else {
+        return 0.0;
+    };
+    let unbreakable = enemy.coin_kind == CoinKind::Unbreakable || enemy.unbreakable_coins > 0;
+    let target_can_evade_unbreakable = unbreakable
+        && !target_ally.is_staggered
+        && target_ally
+            .defense
+            .as_ref()
+            .is_some_and(|d| d.kind == ActionKind::Evade);
+    if target_can_evade_unbreakable {
+        return 0.0;
+    }
+    if target_ally.is_staggered {
+        reasons.push("高速截击救援混乱队友".to_string());
+        34.0
+    } else if target_ally.hp_pct < 0.45 {
+        reasons.push("高速截击救援残血队友".to_string());
+        26.0
+    } else {
+        0.0
+    }
+}
+
+fn stagger_break_bonus(enemy: &EnemySlot, effective_damage: f64, reasons: &mut Vec<String>) -> f64 {
+    if !enemy.is_staggered && enemy.stagger_distance <= 0.30 && effective_damage >= 24.0 {
+        reasons.push("击破混乱线打断敌方行动".to_string());
+        18.0
+    } else {
+        0.0
+    }
+}
+
 fn best_non_ego_clash(ally: &AllySlot) -> Option<ClashOutcome> {
     ally.skills
         .iter()
@@ -108,6 +157,9 @@ pub fn score_skill_vs_enemy(
         } else if skill.kind == ActionKind::Guard && targeted_here && (losing_clash || vulnerable) {
             score += enemy.incoming_damage * 0.95 + 14.0;
             reasons.push("防御减伤保命");
+        } else if skill.kind == ActionKind::Counter && targeted_here && losing_clash && ally.hp_pct >= 0.55 {
+            score += 22.0 + skill.expected_damage * dmg_mult * 0.55 + enemy.incoming_damage * 0.35;
+            reasons.push("高血线反击换伤");
         } else {
             score -= 6.0;
             reasons.push("低收益防御");
@@ -134,6 +186,8 @@ pub fn score_skill_vs_enemy(
     if sin_gen > 0.0 {
         reasons.push("补充急需保留罪孽".to_string());
     }
+    score += rescue_teammate_bonus(ally, enemy, initiates_clash, state, &mut reasons);
+    score += stagger_break_bonus(enemy, skill.expected_damage * dmg_mult, &mut reasons);
 
     if initiates_clash {
         score += win_prob * 42.0 + enemy.incoming_damage * win_prob * 0.9;
@@ -216,6 +270,8 @@ pub fn score_ego_vs_enemy(
     };
 
     let mut reasons = vec![format!("E.G.O「{}」({})", ego.name, ego.clash_estimate.as_str())];
+    score += rescue_teammate_bonus(ally, enemy, initiates_clash, state, &mut reasons);
+    score += stagger_break_bonus(enemy, ego.expected_damage, &mut reasons);
     if ego.attack_weight >= 3 && state.enemies.len() >= 2 {
         score += 18.0;
         reasons.push("多目标广域压制".to_string());

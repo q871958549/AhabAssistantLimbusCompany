@@ -1,7 +1,7 @@
 use aalc_knowledge::{parse_trial_effects, KnowledgeBase, RailwayPlaybook};
 use aalc_macro::{
-    evaluate_event_choices, evaluate_trial_choices, plan_shop_actions, rank_theme_packs, EventDecisionRequest,
-    PackRankRequest, ShopState, TrialDecisionRequest,
+    evaluate_event_choices, evaluate_trial_choices, plan_mirror_route, plan_shop_actions, rank_theme_packs,
+    EventDecisionRequest, PackRankRequest, RouteDecisionRequest, ShopState, TrialDecisionRequest,
 };
 use aalc_perception::{
     analyze_rgb_rois, classify_sin_rois, detect_red_coin_ratio as rust_detect_red_coin_ratio,
@@ -126,6 +126,14 @@ fn parse_fraction_pair(text: &str) -> Option<(u32, u32)> {
     rust_parse_fraction_pair(text)
 }
 
+#[pyfunction]
+fn plan_mirror_route_json(request_json: &str) -> PyResult<String> {
+    let req: RouteDecisionRequest =
+        serde_json::from_str(request_json).map_err(|e| PyValueError::new_err(format!("invalid request_json: {e}")))?;
+    let decision = plan_mirror_route(&req);
+    serde_json::to_string(&decision).map_err(|e| PyValueError::new_err(format!("serialize error: {e}")))
+}
+
 #[pymodule]
 fn aalc_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(version, m)?)?;
@@ -142,5 +150,6 @@ fn aalc_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(classify_sin_rois_json, m)?)?;
     m.add_function(wrap_pyfunction!(parse_signed_int, m)?)?;
     m.add_function(wrap_pyfunction!(parse_fraction_pair, m)?)?;
+    m.add_function(wrap_pyfunction!(plan_mirror_route_json, m)?)?;
     Ok(())
 }
