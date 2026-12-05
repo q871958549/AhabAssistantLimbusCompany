@@ -37,6 +37,7 @@ def test_resolve_daily_sinner_order_priority(monkeypatch):
 def test_ensure_daily_team_formation_skips_when_selected_badges_present(monkeypatch):
     shot = _dummy_shot()
     monkeypatch.setattr(team_formation.cfg, "set_win_size", 1440)
+    monkeypatch.setattr(team_formation.cfg, "daily_sinner_order", [0] * 12, raising=False)
     monkeypatch.setattr(team_formation.auto, "screenshot", shot, raising=False)
     monkeypatch.setattr(team_formation.auto, "take_screenshot", lambda: shot)
     monkeypatch.setattr(team_formation.auto, "find_element", lambda target, **_kw: [(450, 500)] if target in ("teams/identify_assets.png", "teams/selected.png") else None)
@@ -57,6 +58,7 @@ def pytest_fail_if_called():
 def test_ensure_daily_team_formation_skips_when_ocr_shows_nonzero_count(monkeypatch):
     shot = _dummy_shot()
     monkeypatch.setattr(team_formation.cfg, "set_win_size", 1440)
+    monkeypatch.setattr(team_formation.cfg, "daily_sinner_order", [0] * 12, raising=False)
     monkeypatch.setattr(team_formation.auto, "screenshot", shot, raising=False)
     monkeypatch.setattr(team_formation.auto, "take_screenshot", lambda: shot)
     monkeypatch.setattr(
@@ -237,3 +239,132 @@ def test_daily_formation_dialog_and_page_daily_task_integration(monkeypatch):
     assert daily_page.daily_formation_button.text() == "已选 3 人"
     dialog.close()
     fi.close()
+
+
+def _slot_center(slot: int, identify_pos=(2400, 355), scale: float = 1.0):
+    first_x = identify_pos[0] - 1800 * scale
+    first_y = identify_pos[1] + 130 * scale
+    return (int(first_x + 270 * (slot % 6) * scale), int(first_y + 500 * (slot // 6) * scale))
+
+
+def test_ensure_daily_team_formation_reforms_with_clear_when_only_1_sinner_selected_but_6_configured(monkeypatch):
+    shot = _dummy_shot()
+    user_order = [0, 3, 0, 1, 5, 0, 0, 0, 6, 2, 0, 4]
+    identify_pos = (2400, 355)
+    monkeypatch.setattr(team_formation.cfg, "set_win_size", 1440)
+    monkeypatch.setattr(team_formation.cfg, "daily_sinner_order", user_order, raising=False)
+    monkeypatch.setattr(team_formation.auto, "screenshot", shot, raising=False)
+    monkeypatch.setattr(team_formation.auto, "take_screenshot", lambda: shot)
+    monkeypatch.setattr(
+        team_formation.auto,
+        "find_element",
+        lambda target, **_kw: (
+            [(855, 499)]
+            if target == "teams/selected.png"
+            else (identify_pos if target == "teams/identify_assets.png" else None)
+        ),
+    )
+    monkeypatch.setattr(team_formation.auto, "find_text_element", lambda *_a, **_kw: ["参战人数", "1/12"])
+
+    form_calls = []
+    monkeypatch.setattr(
+        team_formation,
+        "team_formation",
+        lambda order, clear_first=True: form_calls.append((list(order), clear_first)),
+    )
+
+    assert team_formation.ensure_daily_team_formation(1) is True
+    assert form_calls == [(user_order, True)]
+
+
+def test_ensure_daily_team_formation_skips_with_zero_ocr_when_all_6_configured_slots_match(monkeypatch):
+    shot = _dummy_shot()
+    user_order = [0, 3, 0, 1, 5, 0, 0, 0, 6, 2, 0, 4]
+    identify_pos = (2400, 355)
+    expected_badges = [_slot_center(slot, identify_pos) for slot in (1, 3, 4, 8, 9, 11)]
+    monkeypatch.setattr(team_formation.cfg, "set_win_size", 1440)
+    monkeypatch.setattr(team_formation.cfg, "daily_sinner_order", user_order, raising=False)
+    monkeypatch.setattr(team_formation.auto, "screenshot", shot, raising=False)
+    monkeypatch.setattr(team_formation.auto, "take_screenshot", lambda: shot)
+    monkeypatch.setattr(
+        team_formation.auto,
+        "find_element",
+        lambda target, **_kw: (
+            expected_badges
+            if target == "teams/selected.png"
+            else (identify_pos if target == "teams/identify_assets.png" else None)
+        ),
+    )
+    monkeypatch.setattr(team_formation.auto, "find_text_element", lambda *_a, **_kw: pytest_fail_if_called())
+
+    called = []
+    monkeypatch.setattr(team_formation, "team_formation", lambda *a, **kw: called.append((a, kw)))
+    monkeypatch.setattr(team_formation, "clean_team", lambda: called.append(("clean",)))
+
+    assert team_formation.ensure_daily_team_formation(1) is False
+    assert called == []
+
+
+def test_ensure_daily_team_formation_skips_when_stage_caps_configured_sinners(monkeypatch):
+    shot = _dummy_shot()
+    configured_8 = [1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0]
+    identify_pos = (2400, 355)
+    badges_6 = [_slot_center(slot, identify_pos) for slot in range(6)]
+    monkeypatch.setattr(team_formation.cfg, "set_win_size", 1440)
+    monkeypatch.setattr(team_formation.cfg, "daily_sinner_order", configured_8, raising=False)
+    monkeypatch.setattr(team_formation.auto, "screenshot", shot, raising=False)
+    monkeypatch.setattr(team_formation.auto, "take_screenshot", lambda: shot)
+    monkeypatch.setattr(
+        team_formation.auto,
+        "find_element",
+        lambda target, **_kw: (
+            badges_6
+            if target == "teams/selected.png"
+            else (identify_pos if target == "teams/identify_assets.png" else None)
+        ),
+    )
+    monkeypatch.setattr(team_formation.auto, "find_text_element", lambda *_a, **_kw: ["参战人数", "6/6"])
+
+    called = []
+    monkeypatch.setattr(team_formation, "team_formation", lambda *a, **kw: called.append((a, kw)))
+
+    assert team_formation.ensure_daily_team_formation(1) is False
+    assert called == []
+
+
+def test_ensure_daily_team_formation_reforms_when_backup_count_short(monkeypatch):
+    shot = _dummy_shot()
+    configured_8 = [1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0]
+    identify_pos = (2400, 355)
+    badges_7 = [_slot_center(slot, identify_pos) for slot in range(7)]
+    monkeypatch.setattr(team_formation.cfg, "set_win_size", 1440)
+    monkeypatch.setattr(team_formation.cfg, "daily_sinner_order", configured_8, raising=False)
+    monkeypatch.setattr(team_formation.auto, "screenshot", shot, raising=False)
+    monkeypatch.setattr(team_formation.auto, "take_screenshot", lambda: shot)
+    monkeypatch.setattr(
+        team_formation.auto,
+        "find_element",
+        lambda target, **_kw: (
+            badges_7
+            if target == "teams/selected.png"
+            else (identify_pos if target == "teams/identify_assets.png" else None)
+        ),
+    )
+
+    form_calls = []
+    monkeypatch.setattr(
+        team_formation,
+        "team_formation",
+        lambda order, clear_first=True: form_calls.append((list(order), clear_first)),
+    )
+
+    # 7/12：前线 7 个相同，但缺少第 8 号替补 -> 清空重编
+    monkeypatch.setattr(team_formation.auto, "find_text_element", lambda *_a, **_kw: ["参战人数", "7/12"])
+    assert team_formation.ensure_daily_team_formation(1) is True
+    assert form_calls == [(configured_8, True)]
+
+    # 8/12：替补也齐了 -> 直接跳过
+    form_calls.clear()
+    monkeypatch.setattr(team_formation.auto, "find_text_element", lambda *_a, **_kw: ["参战人数", "8/12"])
+    assert team_formation.ensure_daily_team_formation(1) is False
+    assert form_calls == []

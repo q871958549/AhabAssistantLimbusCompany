@@ -222,7 +222,7 @@ class PageDailyTask(PageCard):
         self.daily_formation_label = BaseLabel(QT_TRANSLATE_NOOP("PageDailyTask", "出战编队"))
         self.daily_formation_button = PushButton(self.daily_formation_widget)
         self.daily_formation_button.setToolTip(
-            self.tr("仅在游戏内当前未指定任何罪人（0人出战）时自动编队；已有编队则跳过，不会重复重设")
+            self.tr("已设置编队时仅在游戏内为空或与配置不一致时自动修正；留空时仅在 0 人出战时自动补全，已编好不重复操作")
         )
         self.daily_formation_button.clicked.connect(self.open_daily_formation_dialog)
         formation_layout.addWidget(self.daily_formation_label)

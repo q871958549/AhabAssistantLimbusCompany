@@ -729,17 +729,58 @@ def dismiss_no_sinner_popup(take_screenshot: bool = False) -> bool:
     return True
 
 
+def _find_selected_badges(scale: float) -> list:
+    grid_roi = _clamp_roi(tuple(coord * scale for coord in _SINNER_GRID_ROI_REF))
+    return (
+        auto.find_element(
+            "teams/selected.png",
+            find_type="image_with_multiple_targets",
+            threshold=0.82,
+            my_crop=grid_roi,
+        )
+        or []
+    )
+
+
+def _map_selected_matches_to_slots(matches, identify_pos, scale: float) -> set[int]:
+    """将 teams/selected.png 的屏幕坐标映射为 0..11 号罪人卡片槽位索引。"""
+    if not matches or not identify_pos:
+        return set()
+    first_x = identify_pos[0] - 1800 * scale
+    first_y = identify_pos[1] + 130 * scale
+    col_step = 270 * scale
+    row_step = 500 * scale
+    slots: set[int] = set()
+    for match in matches:
+        mx, my = match[0], match[1]
+        col = round((mx - first_x) / col_step)
+        row = round((my - first_y) / row_step)
+        if not (0 <= col <= 5 and 0 <= row <= 1):
+            continue
+        if abs(mx - (first_x + col * col_step)) <= 130 * scale and abs(my - (first_y + row * row_step)) <= 200 * scale:
+            slots.add(row * 6 + col)
+    return slots
+
+
+def _expected_frontline_slots(sinner_order: list[int], target_count: int) -> set[int]:
+    """返回前线主战位（1..7 名，对应游戏金色 SELECTED 丝带）期望占用的卡片槽位。"""
+    limit = min(7, max(0, target_count))
+    return {idx for idx, val in enumerate(sinner_order) if 1 <= val <= limit}
+
+
+def _get_explicit_daily_sinner_order() -> list[int] | None:
+    """仅当用户显式配置了日常出战顺序（非全 0）时返回标准化列表，否则返回 None。"""
+    raw_daily = getattr(cfg, "daily_sinner_order", None)
+    if raw_daily is None:
+        raw_daily = cfg.get_value("daily_sinner_order", [0] * 12)
+    order = normalize_sinner_order(raw_daily)
+    return order if any(order) else None
+
+
 def is_battle_team_formed(scale: float | None = None) -> tuple[bool, int | None]:
     """判断当前备战界面是否已选定罪人；已选定则返回 (True, ...)，避免重复重设。"""
     resolved_scale = scale if scale is not None else (cfg.set_win_size / 1440)
-    grid_roi = _clamp_roi(tuple(coord * resolved_scale for coord in _SINNER_GRID_ROI_REF))
-    selected_matches = auto.find_element(
-        "teams/selected.png",
-        find_type="image_with_multiple_targets",
-        threshold=0.82,
-        my_crop=grid_roi,
-    )
-    if selected_matches:
+    if _find_selected_badges(resolved_scale):
         return True, None
     current_count, max_count = read_battle_sinner_counts(resolved_scale)
     if current_count is not None and current_count > 0:
@@ -747,9 +788,48 @@ def is_battle_team_formed(scale: float | None = None) -> tuple[bool, int | None]
     return False, max_count
 
 
+def _evaluate_daily_formation_state(
+    scale: float,
+    identify_pos,
+    explicit_order: list[int] | None,
+) -> tuple[bool, bool, int | None, int | None]:
+    """评估当前界面编队是否满足日常需求，返回 (是否就绪, 是否已有选中罪人, 当前人数, 关卡上限)。"""
+    selected_matches = _find_selected_badges(scale)
+    if explicit_order is None:
+        if selected_matches:
+            return True, True, len(selected_matches), None
+        current_count, max_count = read_battle_sinner_counts(scale)
+        if current_count is not None and current_count > 0:
+            return True, True, current_count, max_count
+        return False, False, current_count, max_count
+
+    expected_total = sum(1 for val in explicit_order if val > 0)
+    detected_slots = _map_selected_matches_to_slots(selected_matches, identify_pos, scale)
+    full_frontline = _expected_frontline_slots(explicit_order, expected_total)
+    if expected_total <= 7 and detected_slots == full_frontline:
+        return True, True, expected_total, None
+
+    current_count, max_count = read_battle_sinner_counts(scale)
+    stage_target = min(expected_total, max_count) if (max_count is not None and max_count > 0) else expected_total
+    stage_frontline = _expected_frontline_slots(explicit_order, stage_target)
+    has_existing = bool(selected_matches) or (current_count is not None and current_count > 0)
+
+    if stage_target <= 7:
+        matches = detected_slots == stage_frontline or (
+            not selected_matches and current_count is not None and current_count == stage_target
+        )
+    else:
+        matches = (
+            detected_slots == stage_frontline and (current_count is None or current_count >= stage_target)
+        ) or (not selected_matches and current_count is not None and current_count >= stage_target)
+
+    observed_count = current_count if current_count is not None else len(detected_slots)
+    return matches, has_existing, observed_count, max_count
+
+
 @begin_and_finish_time_log(task_name="检查并补充日常编队")
 def ensure_daily_team_formation(team_number: int) -> bool:
-    """仅在日常备战界面未指定任何出战罪人时自动编队；已有编队直接跳过。"""
+    """确保日常出战编队与配置一致；已就绪则跳过，空编队或人数/槽位不符时自动补全或重编。"""
     shot = getattr(auto, "screenshot", None)
     for _ in range(3):
         taken = auto.take_screenshot()
@@ -761,14 +841,22 @@ def ensure_daily_team_formation(team_number: int) -> bool:
 
     scale = cfg.set_win_size / 1440
     popup_dismissed = dismiss_no_sinner_popup(take_screenshot=False)
+    explicit_order = _get_explicit_daily_sinner_order()
     max_sinners: int | None = None
+    clear_first = False
+    observed_count: int | None = 0
+
     if not popup_dismissed:
-        if not auto.find_element("teams/identify_assets.png"):
+        identify_pos = auto.find_element("teams/identify_assets.png")
+        if not identify_pos:
             return False
-        formed, max_sinners = is_battle_team_formed(scale)
-        if formed:
+        is_ready, has_existing, observed_count, max_sinners = _evaluate_daily_formation_state(
+            scale, identify_pos, explicit_order
+        )
+        if is_ready:
             log.info("日常编队已就绪，跳过重复编队")
             return False
+        clear_first = has_existing
     else:
         _, max_sinners = read_battle_sinner_counts(scale)
 
@@ -780,6 +868,12 @@ def ensure_daily_team_formation(team_number: int) -> bool:
         source_label = f"镜牢同编号队伍(TEAM_{source.split(':', 1)[1]})"
     else:
         source_label = "默认顺选"
-    log.info(f"检测到当前日常编队为空（0人出战），按{source_label}自动编队（共 {selected_total} 人）")
-    team_formation(sinner_order, clear_first=False)
+
+    if clear_first:
+        log.info(
+            f"检测到当前日常编队与配置不一致（当前已选 {observed_count} 人），按{source_label}重新编队（共 {selected_total} 人）"
+        )
+    else:
+        log.info(f"检测到当前日常编队为空（0人出战），按{source_label}自动编队（共 {selected_total} 人）")
+    team_formation(sinner_order, clear_first=clear_first)
     return True

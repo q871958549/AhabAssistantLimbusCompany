@@ -136,7 +136,7 @@ class DailyFormationDialog(QDialog):
 
         title_label = SubtitleLabel("日常出战罪人编队", self)
         desc_label = BodyLabel(
-            "按点击顺序编号（1~12）；仅当游戏内当前编队为 0 人出战时自动编队，已有编队则跳过不重设。",
+            "按点击顺序编号（1~12）；游戏内已按此编队选好时直接跳过不重设，空编队或与配置不一致时自动补全/修正。",
             self,
         )
         desc_label.setWordWrap(True)
