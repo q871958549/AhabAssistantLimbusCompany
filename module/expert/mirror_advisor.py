@@ -1,12 +1,20 @@
-"""将 Rust 15 牢专家大脑（苦难避雷、主题卡包风控、关键帧采集）接入实际镜牢流程。"""
+"""将 Rust 15 牢专家大脑（苦难避雷、主题卡包风控、自检持久化与 Gemini 教练复盘）接入实际镜牢流程。"""
 
 from __future__ import annotations
 
+import threading
+from pathlib import Path
 from typing import Any
 
 from module.config import cfg
 from module.expert import ExpertEngine
+from module.expert.gemini_coach import GeminiCoach
 from module.expert.recorder import GameplayRecorder
+from module.expert.self_audit import (
+    DEFAULT_LEARNED_MEMORY_PATH,
+    SelfAuditWatchdog,
+    count_alive_sinners_from_bar,
+)
 from module.logger import log
 
 _VALID_ARCHETYPES = frozenset(
@@ -44,17 +52,31 @@ class MirrorExpertAdvisor:
         hard_mode: bool = False,
         engine: ExpertEngine | None = None,
         recorder: GameplayRecorder | None = None,
+        memory_path: Path | str | None = None,
+        coach: GeminiCoach | None = None,
     ) -> None:
         self.archetype = _normalize_archetype(archetype)
         self.hard_mode = bool(hard_mode)
         self._engine = engine
         self._engine_failed = False
         self._recorder = recorder
+        self.memory_path = Path(memory_path) if memory_path else DEFAULT_LEARNED_MEMORY_PATH
+        self.watchdog = SelfAuditWatchdog(
+            hard_mode=self.hard_mode,
+            memory_path=self.memory_path,
+            anomalies_dir=self.memory_path.parent / "anomalies",
+        )
+        self._coach = coach
+        self.current_pack_name = ""
         self.reset()
 
     def reset(self) -> None:
         self.trial_ledger = _empty_trial_ledger()
         self.owned_gifts: list[str] = []
+        self.current_pack_name = ""
+        if hasattr(self, "watchdog"):
+            self.watchdog.hard_mode = bool(self.hard_mode)
+            self.watchdog.reload()
 
     @property
     def is_enabled(self) -> bool:
@@ -119,6 +141,24 @@ class MirrorExpertAdvisor:
             log.debug(f"Rust 苦难评估失败（回退旧逻辑）: {exc}")
             return None
 
+        # 叠加持久化学习词条覆盖并执行自检防毒苦难纠偏
+        ranked_items = list(result.get("ranked") or [])
+        for item in ranked_items:
+            idx = int(item.get("index", -1))
+            if 0 <= idx < len(cards):
+                extra = self.watchdog.extra_trial_penalty(str(cards[idx].get("trial_text") or ""))
+                if extra > 0:
+                    item["threat_penalty"] = float(item.get("threat_penalty") or 0.0) + extra
+                    item["net_score"] = float(item.get("net_score") or 0.0) - extra
+                    item["reason"] = f"[记忆避雷 +{extra:.0f}] {item.get('reason', '')}"
+        ranked_items.sort(key=lambda it: (-float(it.get("net_score") or 0.0), int(it.get("index") or 0)))
+        result = {**result, "ranked": ranked_items}
+        if ranked_items:
+            result["recommended_index"] = int(ranked_items[0]["index"])
+
+        self.watchdog.hard_mode = bool(self.hard_mode)
+        result, _ = self.watchdog.audit_trial_decision(request["floor"], cards, result)
+
         ranked = result.get("ranked") or []
         ordered_indices = [int(item["index"]) for item in ranked if 0 <= int(item["index"]) < len(cards)]
         if not ordered_indices:
@@ -137,7 +177,14 @@ class MirrorExpertAdvisor:
         )
         return ordered_indices[: max(1, int(pick_count))]
 
-    def record_picked_trial(self, gift_name: str, trial_text: str) -> None:
+    def record_picked_trial(
+        self,
+        gift_name: str,
+        trial_text: str,
+        *,
+        floor: int = 1,
+        has_trial: bool = False,
+    ) -> None:
         cleaned_gift = gift_name.strip()
         if cleaned_gift and cleaned_gift not in self.owned_gifts:
             self.owned_gifts.append(cleaned_gift)
@@ -150,6 +197,7 @@ class MirrorExpertAdvisor:
         except Exception:
             return
 
+        before = dict(self.trial_ledger)
         for eff in effects:
             kind = eff.get("kind")
             val = int(eff.get("value") or 0)
@@ -169,6 +217,7 @@ class MirrorExpertAdvisor:
                 self.trial_ledger["revive_count"] += 1
             elif kind == "unbreakable_coins":
                 self.trial_ledger["unbreakable_count"] += 1
+        self.watchdog.audit_ledger_progression(floor, has_trial, before, self.trial_ledger)
 
     def choose_theme_pack(
         self,
@@ -206,13 +255,17 @@ class MirrorExpertAdvisor:
         if not ranked:
             return None
 
+        self.watchdog.hard_mode = bool(hard_mode)
+        self.watchdog.audit_pack_decision(resolved_floor, pack_names, decision)
+
         rust_scores = {int(item["index"]): float(item["score"]) for item in ranked}
         rust_reasons = {int(item["index"]): str(item.get("reason") or "") for item in ranked}
         combined: list[tuple[float, int]] = []
         for idx, legacy_w in enumerate(legacy_weights):
-            # 融合用户自定义卡包权重与 Rust 15 牢风险模型；第 11-15 层放大风险避雷权重
+            # 融合用户自定义卡包权重与 Rust 15 牢风险模型；叠加历史战损卡包黑名单惩罚
             legacy_scale = 4.0 if resolved_floor >= 11 else 6.0
-            total = float(legacy_w) * legacy_scale + rust_scores.get(idx, 0.0)
+            learned_danger = self.watchdog.extra_pack_danger(pack_names[idx])
+            total = float(legacy_w) * legacy_scale + rust_scores.get(idx, 0.0) - learned_danger
             combined.append((total, idx))
         combined.sort(key=lambda pair: (-pair[0], pair[1]))
 
@@ -221,6 +274,9 @@ class MirrorExpertAdvisor:
         should_refresh = bool(decision.get("should_refresh", False)) and max_legacy < preferred_threshold
         if not should_refresh and refreshes_left > 0 and max_legacy < preferred_threshold and best_score < -25.0:
             should_refresh = True
+
+        if not should_refresh and 0 <= best_idx < len(pack_names):
+            self.current_pack_name = str(pack_names[best_idx])
 
         log.info(
             f"Rust 专家评估第 {resolved_floor} 层卡包：推荐 #{best_idx}「{pack_names[best_idx]}」"
@@ -362,5 +418,44 @@ class MirrorExpertAdvisor:
         )
         return decision
 
+    def on_battle_finished(
+        self,
+        *,
+        floor: int,
+        pre_alive: int | None,
+        post_alive: int | None,
+        elapsed_sec: float,
+        screenshot: Any = None,
+        async_coach: bool = True,
+    ) -> dict[str, Any] | None:
+        """战后核查：检测减员或卡顿并持久化，必要时后台触发 Gemini CLI 复盘。"""
+        ev = self.watchdog.audit_battle_outcome(
+            floor=max(1, int(floor or 1)),
+            pack_name=self.current_pack_name,
+            pre_alive=pre_alive,
+            post_alive=post_alive,
+            elapsed_sec=float(elapsed_sec),
+            trial_ledger=self.trial_ledger,
+        )
+        if ev and ev.get("kind") == "battle_casualty":
+            self.record_stage(
+                f"battle_casualty_f{max(1, int(floor or 1))}",
+                ev,
+                screenshot=screenshot,
+            )
+            if self._coach is None:
+                self._coach = GeminiCoach(learned_memory_path=self.memory_path)
+            if async_coach:
+                t = threading.Thread(
+                    target=self._coach.analyze_anomaly,
+                    args=(ev,),
+                    kwargs={"learned_memory_path": self.memory_path},
+                    daemon=True,
+                )
+                t.start()
+            else:
+                self._coach.analyze_anomaly(ev, learned_memory_path=self.memory_path)
+        return ev
 
-__all__ = ["MirrorExpertAdvisor"]
+
+__all__ = ["MirrorExpertAdvisor", "count_alive_sinners_from_bar"]

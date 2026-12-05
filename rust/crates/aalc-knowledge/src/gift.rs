@@ -132,10 +132,21 @@ impl KnowledgeBase {
 
     pub fn pack_meta(&self, pack_name: &str) -> Option<&PackMeta> {
         let lower = pack_name.trim().to_ascii_lowercase();
+        if lower.is_empty() || lower == "unknown" || lower == "未知" {
+            return None;
+        }
+        let lower_chars = lower.chars().count();
         self.dangerous_packs.iter().find(|meta| {
-            let kw = meta.keyword.to_ascii_lowercase();
-            let disp = meta.display_name.to_ascii_lowercase();
-            lower.contains(&kw) || lower.contains(&disp) || disp.contains(&lower)
+            let match_field = |field: &str| {
+                field
+                    .split(['/', ',', '|', '、'])
+                    .map(|tok| tok.trim().to_ascii_lowercase())
+                    .filter(|tok| !tok.is_empty())
+                    .any(|tok| {
+                        lower.contains(&tok) || (lower_chars >= 2 && tok.contains(&lower))
+                    })
+            };
+            match_field(&meta.keyword) || match_field(&meta.display_name)
         })
     }
 }

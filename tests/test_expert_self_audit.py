@@ -1,0 +1,230 @@
+"""Tests for Rust trial/pack bugfixes, SelfAuditWatchdog, and GeminiCoach."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+
+from module.expert import ExpertEngine
+from module.expert.gemini_coach import GeminiCoach, parse_gemini_coaching_payload
+from module.expert.mirror_advisor import MirrorExpertAdvisor
+from module.expert.self_audit import (
+    SelfAuditWatchdog,
+    count_alive_sinners_from_bar,
+    load_learned_memory,
+)
+from tasks.mirror.mirror import Mirror
+
+
+def test_recorded_f6_to_f9_trials_avoid_lethal_power_and_update_ledger(tmp_path: Path) -> None:
+    advisor = MirrorExpertAdvisor(
+        archetype="poise",
+        hard_mode=True,
+        memory_path=tmp_path / "learned_memory.json",
+    )
+
+    f6_cards = [
+        {
+            "gift_name": "血香降临",
+            "gift_tier": 2,
+            "trial_text": "获得E.G.O饰品\n血香降临\n追加的苦难\n敌方等级增加\n+2\n强韧VI",
+        },
+        {
+            "gift_name": "吞噬一切的魔方",
+            "gift_tier": 2,
+            "trial_text": "获得E.G.O饰品\n吞噬一切的魔方\n追加的苦难\n敌方等级增加\n+2\n破坏力川",
+        },
+        {
+            "gift_name": "留恋",
+            "gift_tier": 2,
+            "trial_text": "获得E.G.O饰品\n留恋\n[第1、第2顺位人格专属]\n拼点威力+1并获得1层伤害强化\n追加的苦难\n敌方等级增加\n+2\n肉体强化VI",
+        },
+        {
+            "gift_name": "胜利之证",
+            "gift_tier": 2,
+            "trial_text": "获得E.G.O饰品\n胜利之证\n追加的苦难\n敌方等级增加\n+1\n生长VI",
+        },
+    ]
+    order_f6 = advisor.choose_trial_gift_order(floor=6, cards=f6_cards, pick_count=2)
+    assert order_f6 is not None
+    # Index 1 (破坏力川) MUST NOT be selected over safe 强韧VI / 肉体强化VI / 生长VI
+    assert 1 not in order_f6
+
+    f9_cards = [
+        {
+            "gift_name": "翻新的商品",
+            "gift_tier": 2,
+            "trial_text": "已持有\n获得E.G.O饰品\n翻新的商品\n追加的苦难\n敌方等级增加\n+2\n最终威力增强VI",
+        },
+        {
+            "gift_name": "融化的眼球",
+            "gift_tier": 2,
+            "trial_text": "已持有\n获得E.G.O饰品\n融化的眼球\n下回合对其施加5层攻击等级降低\n追加的苦难\n敌方等级增加\n+2\n强韧X",
+        },
+        {
+            "gift_name": "齿轮发条",
+            "gift_tier": 2,
+            "trial_text": "获得E.G.O饰品\n齿轮发条\n拼点威力+1\n追加的苦难\n敌方等级增加\n+2\n生长IX",
+        },
+        {
+            "gift_name": "幻痛",
+            "gift_tier": 2,
+            "trial_text": "已持有\n获得E.G.O饰品\n幻痛\n追加的苦难\n敌方等级增加\n+2\n拼点威力增强VI",
+        },
+    ]
+    order_f9 = advisor.choose_trial_gift_order(floor=9, cards=f9_cards, pick_count=2)
+    assert order_f9 is not None
+    assert set(order_f9) == {1, 2}
+
+    before = dict(advisor.trial_ledger)
+    advisor.record_picked_trial("融化的眼球", f9_cards[1]["trial_text"], floor=9, has_trial=True)
+    assert advisor.trial_ledger != before
+    assert advisor.trial_ledger["defense_level"] > 0 or advisor.trial_ledger["max_hp_pct"] > 0
+
+
+def test_pure_gift_cards_without_trial_header_have_zero_threat(tmp_path: Path) -> None:
+    engine = ExpertEngine()
+    res = engine.score_trial_choices(
+        {
+            "floor": 1,
+            "archetype": "poise",
+            "owned_gifts": [],
+            "ledger": {},
+            "choices": [
+                {
+                    "index": 0,
+                    "gift_name": "齿轮发条",
+                    "gift_tier": 2,
+                    "trial_text": "获得E.G.O饰品\n齿轮发条\n[第1、第2顺位人格专属]\n拼点威力+1",
+                }
+            ],
+        }
+    )
+    assert res["ranked"][0]["threat_penalty"] == 0.0
+
+
+def test_chinese_theme_pack_keywords_produce_nonzero_danger_ranking() -> None:
+    engine = ExpertEngine()
+    dec = engine.rank_theme_packs(
+        {
+            "floor": 11,
+            "hard_mode": True,
+            "archetype": "poise",
+            "owned_gifts": [],
+            "refreshes_left": 2,
+            "candidates": [
+                {"index": 0, "name": "终焉", "reward_gifts": []},
+                {"index": 1, "name": "观望", "reward_gifts": []},
+                {"index": 2, "name": "地震", "reward_gifts": []},
+                {"index": 3, "name": "解放的", "reward_gifts": []},
+                {"index": 4, "name": "纷繁", "reward_gifts": []},
+            ],
+        }
+    )
+    by_name = {item["name"]: item for item in dec["ranked"]}
+    assert by_name["终焉"]["danger_penalty"] > 40.0
+    assert by_name["观望"]["danger_penalty"] > 40.0
+    assert by_name["解放的"]["danger_penalty"] > 40.0
+    assert by_name["纷繁"]["danger_penalty"] > by_name["地震"]["danger_penalty"]
+    assert dec["recommended_index"] == 2
+
+
+def test_self_audit_watchdog_reranks_misscored_trial_and_persists_casualties(tmp_path: Path) -> None:
+    mem_path = tmp_path / "learned_memory.json"
+    watchdog = SelfAuditWatchdog(
+        hard_mode=True,
+        memory_path=mem_path,
+        anomalies_dir=tmp_path / "anomalies",
+    )
+
+    cards = [
+        {"gift_name": "魔方", "trial_text": "获得E.G.O饰品\n魔方\n追加的苦难\n破坏力IV"},
+        {"gift_name": "急救包", "trial_text": "获得E.G.O饰品\n急救包\n追加的苦难\n生长VII"},
+    ]
+    bad_result = {
+        "recommended_index": 0,
+        "ranked": [
+            {"index": 0, "gift_name": "魔方", "net_score": 14.0, "threat_penalty": 0.0, "reason": "bad"},
+            {"index": 1, "gift_name": "急救包", "net_score": 5.0, "threat_penalty": 9.0, "reason": "safe"},
+        ],
+    }
+    fixed, anomalies = watchdog.audit_trial_decision(floor=8, cards=cards, result=bad_result)
+    assert len(anomalies) == 1
+    assert anomalies[0]["kind"] == "trial_zero_threat_mismatch"
+    assert fixed["recommended_index"] == 1
+
+    ev = watchdog.audit_battle_outcome(
+        floor=10,
+        pack_name="纷繁",
+        pre_alive=7,
+        post_alive=5,
+        elapsed_sec=80.0,
+        trial_ledger={"coin_power": 2},
+    )
+    assert ev is not None
+    assert ev["kind"] == "battle_casualty"
+    reloaded = load_learned_memory(mem_path)
+    assert reloaded["pack_danger_overrides"]["纷繁"] == 16.0
+    assert reloaded["needs_shop_revive"] is True
+    assert list((tmp_path / "anomalies").glob("postmortem_*.json"))
+
+
+def test_extract_trial_card_fields_splits_gift_name_and_trial_section() -> None:
+    gift_name, trial_sec, has_trial = Mirror._extract_trial_card_fields(
+        ["已持有", "获得E.G.O饰品", "融化的眼球", "下回合施加5层攻击等级降低", "追加的苦难", "敌方等级增加", "+2", "强韧X"]
+    )
+    assert gift_name == "融化的眼球"
+    assert has_trial is True
+    assert "追加的苦难" in trial_sec and "强韧X" in trial_sec
+
+    pure_name, pure_sec, pure_has = Mirror._extract_trial_card_fields(["获得E.G.O饰品", "内啡肽试剂组", "呼吸法强度+1"])
+    assert pure_name == "内啡肽试剂组"
+    assert pure_has is False
+    assert pure_sec == ""
+
+
+def test_count_alive_sinners_from_bar_detects_bright_vs_dark_slots() -> None:
+    img = np.zeros((360, 640, 3), dtype=np.uint8)
+    y1, y2 = int(360 * 0.855), int(360 * 0.925)
+    x_start, x_end = int(640 * 0.145), int(640 * 0.855)
+    slot_w = (x_end - x_start) // 12
+    # Illuminate first 7 sinner slots vividly, leave last 5 dark
+    for i in range(7):
+        sx1 = x_start + i * slot_w
+        img[y1:y2, sx1 : sx1 + slot_w] = [180, 110, 50]
+    assert count_alive_sinners_from_bar(img) == 7
+    assert count_alive_sinners_from_bar(None) is None
+
+
+def test_gemini_coach_parses_envelope_and_merges_validated_overrides(tmp_path: Path, monkeypatch) -> None:
+    mem_path = tmp_path / "learned_memory.json"
+    fake_inner = json.dumps(
+        {
+            "diagnosis": "第6-9层误将破坏力苦难判为0威胁",
+            "suspected_code_bug": "trial.rs",
+            "pack_danger_overrides": {"纷繁": 22.0, "非法超大值": 999.0},
+            "trial_keyword_overrides": {"破坏力": 50.0},
+            "tactical_advice": ["优先选凤皇或地震"],
+        },
+        ensure_ascii=False,
+    )
+    fake_envelope = json.dumps({"session_id": "test", "response": f"```json\n{fake_inner}\n```"})
+    parsed = parse_gemini_coaching_payload(fake_envelope)
+    assert parsed is not None
+    assert parsed["suspected_code_bug"] == "trial.rs"
+
+    def fake_run(*args, **kwargs):
+        return SimpleNamespace(returncode=0, stdout=fake_envelope, stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    coach = GeminiCoach(gemini_bin="/fake/gemini", learned_memory_path=mem_path)
+    res = coach.analyze_anomaly({"kind": "trial_zero_threat_mismatch", "floor": 7}, learned_memory_path=mem_path)
+    assert res is not None
+    mem = load_learned_memory(mem_path)
+    assert mem["pack_danger_overrides"]["纷繁"] == 22.0
+    assert "非法超大值" not in mem["pack_danger_overrides"]
+    assert mem["trial_keyword_overrides"]["破坏力"] == 50.0

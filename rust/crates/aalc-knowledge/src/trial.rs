@@ -90,9 +90,56 @@ fn extract_first_signed_int(segment: &str) -> Option<i32> {
     None
 }
 
+fn isolate_trial_section(text: &str) -> Option<&str> {
+    let lower = text.to_ascii_lowercase();
+    for marker in ["追加的苦难", "additional trial", "mounting trial"] {
+        if let Some(idx) = text.find(marker) {
+            return Some(&text[idx + marker.len()..]);
+        }
+        if marker.is_ascii() {
+            if let Some(idx) = lower.find(marker) {
+                return Some(&text[idx + marker.len()..]);
+            }
+        }
+    }
+    if text.contains("获得E.G.O") || text.contains("已持有") || text.contains("人格专属") {
+        return None;
+    }
+    Some(text)
+}
+
+fn parse_roman_tier(raw: &str) -> u8 {
+    // Normalize common RapidOCR confusions (e.g. '川' -> 'III', lowercase -> uppercase)
+    let normalized = raw
+        .replace("VI川I", "VIII")
+        .replace("VIIl", "VIII")
+        .replace('川', "III")
+        .to_ascii_uppercase();
+    for (pat, val) in [
+        ("VIII", 8),
+        ("VII", 7),
+        ("III", 3),
+        ("VI", 6),
+        ("IV", 4),
+        ("IX", 9),
+        ("II", 2),
+        ("X", 10),
+        ("V", 5),
+        ("I", 1),
+    ] {
+        if normalized.contains(pat) {
+            return val;
+        }
+    }
+    1
+}
+
 pub fn parse_trial_effects(text: &str) -> Vec<TrialEffect> {
+    let Some(section) = isolate_trial_section(text) else {
+        return Vec::new();
+    };
     let mut effects = Vec::new();
-    for raw_line in text.split(['\n', ';', '；', ',', '，']) {
+    for raw_line in section.split(['\n', ';', '；', ',', '，']) {
         let line = raw_line.trim();
         if line.is_empty() {
             continue;
@@ -100,7 +147,7 @@ pub fn parse_trial_effects(text: &str) -> Vec<TrialEffect> {
         let lower = line.to_ascii_lowercase();
         let val = extract_first_signed_int(line);
 
-        if line.contains("不可破坏") || lower.contains("unbreakable") {
+        if line.contains("不可破坏") || line.contains("不可摧毁") || lower.contains("unbreakable") {
             effects.push(TrialEffect::UnbreakableCoins);
         }
         if line.contains("复活") || lower.contains("revive") {
@@ -122,10 +169,61 @@ pub fn parse_trial_effects(text: &str) -> Vec<TrialEffect> {
                 effects.push(TrialEffect::DefenseLevel(n));
             } else if line.contains("体力上限") || lower.contains("max hp") {
                 effects.push(TrialEffect::MaxHpPct(n));
-            } else if line.contains("造成伤害") || lower.contains("damage dealt") {
+            } else if line.contains("造成伤害") || line.contains("造成的伤害") || lower.contains("damage dealt") {
                 effects.push(TrialEffect::DamageDealtPct(n));
-            } else if line.contains("受到伤害") || lower.contains("damage taken") {
+            } else if line.contains("受到伤害") || line.contains("受到的伤害") || lower.contains("damage taken") {
                 effects.push(TrialEffect::DamageTakenPct(n));
+            }
+        }
+    }
+
+    // Fallback: if OCR truncated the numeric stat lines below the trial title (e.g. "破坏力IV"),
+    // infer conservative effects directly from the named Chinese trial title + Roman tier.
+    let has_specific_modifier = effects.iter().any(|e| {
+        matches!(
+            e,
+            TrialEffect::CoinPower(_)
+                | TrialEffect::ClashPower(_)
+                | TrialEffect::FinalPower(_)
+                | TrialEffect::BasePower(_)
+                | TrialEffect::DefenseLevel(_)
+                | TrialEffect::MaxHpPct(_)
+                | TrialEffect::DamageDealtPct(_)
+                | TrialEffect::DamageTakenPct(_)
+        )
+    });
+    if !has_specific_modifier {
+        for raw_line in section.split(['\n', ';', '；', ',', '，']) {
+            let line = raw_line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let tier = parse_roman_tier(line);
+            if line.contains("破坏力") {
+                effects.push(TrialEffect::CoinPower(if tier >= 5 { 2 } else { 1 }));
+                effects.push(TrialEffect::DamageDealtPct(5 * i32::from(tier)));
+            } else if line.contains("最终威力") {
+                effects.push(TrialEffect::FinalPower(1 + i32::from(tier) / 3));
+            } else if line.contains("拼点威力") {
+                effects.push(TrialEffect::ClashPower(1 + i32::from(tier) / 3));
+            } else if line.contains("基础威力") {
+                effects.push(TrialEffect::BasePower(1 + i32::from(tier) / 3));
+            } else if line.contains("锐利") {
+                effects.push(TrialEffect::OffenseLevel(i32::from(tier) / 2 + 1));
+                effects.push(TrialEffect::DamageDealtPct(5 * i32::from(tier)));
+                if tier >= 6 {
+                    effects.push(TrialEffect::ClashPower(1));
+                }
+            } else if line.contains("肉体强化") {
+                effects.push(TrialEffect::OffenseLevel(i32::from(tier) / 2 + 1));
+                effects.push(TrialEffect::DefenseLevel(2));
+                effects.push(TrialEffect::MaxHpPct(5));
+            } else if line.contains("强韧") {
+                effects.push(TrialEffect::DefenseLevel(i32::from(tier) / 2 + 1));
+                effects.push(TrialEffect::MaxHpPct(10));
+            } else if line.contains("生长") {
+                effects.push(TrialEffect::MaxHpPct(15 + 3 * i32::from(tier)));
+                effects.push(TrialEffect::OffenseLevel(1));
             }
         }
     }

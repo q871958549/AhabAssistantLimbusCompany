@@ -124,6 +124,12 @@ class Mirror:
         to_log_with_time(msg, end_time - self.current_floor_start_time)
 
     def _fight(self) -> None:
+        advisor = getattr(self, "expert_advisor", None)
+        pre_alive = None
+        if advisor is not None and advisor.is_enabled:
+            from module.expert.mirror_advisor import count_alive_sinners_from_bar
+
+            pre_alive = count_alive_sinners_from_bar(getattr(auto, "screenshot", None))
         _, elapsed = self._time_call(
             battle.fight,
             avoid_skill_3=self.avoid_skill_3,
@@ -132,6 +138,18 @@ class Mirror:
             defense_for_solo_state=self.defense_for_solo_state,
         )
         self.battle_total_time += elapsed
+        if advisor is not None and advisor.is_enabled:
+            from module.expert.mirror_advisor import count_alive_sinners_from_bar
+
+            post_shot = auto.take_screenshot()
+            post_alive = count_alive_sinners_from_bar(post_shot)
+            advisor.on_battle_finished(
+                floor=self.floor or 1,
+                pre_alive=pre_alive,
+                post_alive=post_alive,
+                elapsed_sec=elapsed,
+                screenshot=post_shot,
+            )
 
     def _enter_hard_mode_if_needed(self):
         if self.normal_to_hard_floor > 0 and self.floor >= self.normal_to_hard_floor:
@@ -1386,6 +1404,35 @@ class Mirror:
         self.event_total_time += event_elapsed_time
         self.event_times += 1
 
+    @staticmethod
+    def _extract_trial_card_fields(texts: list[str]) -> tuple[str, str, bool]:
+        """从单张苦难/饰品卡的 OCR 行中准确分离饰品名与苦难正文。"""
+        skip_tokens = {
+            "已持有",
+            "Owned",
+            "获得E.G.O饰品",
+            "获得E.G.O",
+            "E.G.O饰品",
+            "DISCOUNT",
+            "DISOOUNT",
+            "I",
+            "II",
+            "III",
+            "IV",
+        }
+        gift_name = ""
+        trial_start_idx: int | None = None
+        for idx, line in enumerate(texts):
+            if trial_start_idx is None and any(tok in line for tok in ("追加的苦难", "Additional", "Mounting")):
+                trial_start_idx = idx
+            if not gift_name and idx < (trial_start_idx if trial_start_idx is not None else len(texts)):
+                if line not in skip_tokens and not line.isdigit():
+                    gift_name = line
+
+        if trial_start_idx is not None:
+            return gift_name, "\n".join(texts[trial_start_idx:]), True
+        return gift_name, "", False
+
     def _try_expert_trial_pick(self, acquire_card, my_scale: float) -> tuple[bool, bool]:
         """当启用 Rust 专家决策引擎时，评估各饰品与苦难词条的净收益并择优选择。"""
         advisor = getattr(self, "expert_advisor", None)
@@ -1395,10 +1442,10 @@ class Mirror:
         cards = []
         for button in acquire_card:
             bbox = (
-                button[0] - 50 * my_scale,
-                button[1] - 300 * my_scale,
-                button[0] + 450 * my_scale,
-                button[1] + 350 * my_scale,
+                max(0.0, button[0] - 50 * my_scale),
+                max(0.0, button[1] - 300 * my_scale),
+                min(cfg.set_win_size * 16 / 9, button[0] + 450 * my_scale),
+                min(float(cfg.set_win_size), button[1] + 820 * my_scale),
             )
             if not cfg.not_skip_whitegossypium:
                 ocr_white = auto.find_language_text("白棉花", ["white", "gossypium"], bbox)
@@ -1406,16 +1453,13 @@ class Mirror:
                     continue
             raw_lines = auto.find_text_element("", my_crop=bbox, only_text=True)
             texts = [str(t).strip() for t in raw_lines if str(t).strip()] if isinstance(raw_lines, list) else []
-            gift_name = ""
-            for text in texts:
-                if text not in ("已持有", "Owned") and not text.isdigit():
-                    gift_name = text
-                    break
+            gift_name, trial_section, has_trial = self._extract_trial_card_fields(texts)
             cards.append(
                 {
                     "button": button,
                     "gift_name": gift_name,
                     "trial_text": "\n".join(texts),
+                    "has_trial": has_trial,
                     "gift_tier": 2,
                 }
             )
@@ -1433,8 +1477,10 @@ class Mirror:
                     min(select_bbox[2] + 100, cfg.set_win_size * 16 / 9),
                     min(select_bbox[3] + 100, cfg.set_win_size),
                 )
-            if auto.find_text_element(["0/2", "02", "2/2", "22", "/2"], my_crop=select_bbox):
-                pick_count = 2
+            if auto.find_text_element(["0/3", "1/3", "2/3", "3/3", "/3"], my_crop=select_bbox):
+                pick_count = min(3, len(cards))
+            elif len(cards) > 2 and auto.find_text_element(["0/2", "02", "2/2", "22", "/2"], my_crop=select_bbox):
+                pick_count = min(2, len(cards))
 
         ordered = advisor.choose_trial_gift_order(
             floor=self.floor or 1,
@@ -1449,7 +1495,12 @@ class Mirror:
             card = cards[idx]
             auto.mouse_click(card["button"][0], card["button"][1])
             auto.sleep(cfg.mouse_action_interval)
-            advisor.record_picked_trial(card["gift_name"], card["trial_text"])
+            advisor.record_picked_trial(
+                card["gift_name"],
+                card["trial_text"],
+                floor=self.floor or 1,
+                has_trial=bool(card.get("has_trial", False)),
+            )
         auto.click_element("mirror/road_in_mir/acquire_ego_gift_select_assets.png", model="normal")
         auto.sleep(2)
         return True, (retry() is not False)
