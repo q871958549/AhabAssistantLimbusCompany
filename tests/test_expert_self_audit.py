@@ -228,3 +228,13 @@ def test_gemini_coach_parses_envelope_and_merges_validated_overrides(tmp_path: P
     assert mem["pack_danger_overrides"]["纷繁"] == 22.0
     assert "非法超大值" not in mem["pack_danger_overrides"]
     assert mem["trial_keyword_overrides"]["破坏力"] == 50.0
+
+
+def test_mirror_run_checks_infinity_modal_before_search_road_legend() -> None:
+    import inspect
+
+    src = inspect.getsource(Mirror.run)
+    idx_inf = src.find('mirror/infinity_mirror_assets.png')
+    idx_leg = src.find('mirror/road_in_mir/legend_assets.png')
+    assert idx_inf != -1 and idx_leg != -1
+    assert idx_inf < idx_leg

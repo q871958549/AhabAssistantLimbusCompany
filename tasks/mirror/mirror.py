@@ -343,6 +343,11 @@ class Mirror:
                 auto.click_element("mirror/road_in_mir/select_event_effect_confirm.png")
                 continue
 
+            # 无尽模式 / 取消十层弹窗须优先于地图寻路检测，避免半透明遮罩下误点地图节点触发「取消」
+            if auto.find_element("mirror/infinity_mirror_assets.png"):
+                auto.click_element("mirror/infinity_mirror_close_assets.png")
+                continue
+
             # 在镜牢中寻路
             if auto.find_element("mirror/road_in_mir/legend_assets.png"):
                 theme_pack_active = False
@@ -525,11 +530,6 @@ class Mirror:
                 preparing = True
                 self.current_floor_start_time = None
                 self.select_observe_ego_gift()
-                continue
-
-            # 取消十层
-            if auto.find_element("mirror/infinity_mirror_assets.png"):
-                auto.click_element("mirror/infinity_mirror_close_assets.png")
                 continue
 
             if auto.find_element("home/first_prompt_assets.png", model="clam", threshold=0.9):
