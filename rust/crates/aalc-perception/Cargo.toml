@@ -1,0 +1,12 @@
+[package]
+name = "aalc-perception"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aalc-knowledge = { path = "../aalc-knowledge" }
+aalc-macro = { path = "../aalc-macro" }
+aalc-tactics = { path = "../aalc-tactics" }
+serde.workspace = true
+serde_json.workspace = true

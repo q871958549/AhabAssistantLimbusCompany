@@ -40,3 +40,9 @@ image_resource_state.json
 
 # 其他
 .worktrees
+
+# Rust core & generated expert artifacts
+rust/target/
+module/expert/*.so
+module/expert/*.pyd
+recordings/

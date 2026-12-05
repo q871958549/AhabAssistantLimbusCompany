@@ -1,0 +1,125 @@
+pub mod pack_selector;
+pub mod synthesis;
+pub mod trials;
+
+pub use pack_selector::{rank_theme_packs, PackCandidate, PackDecision, PackRankRequest, ScoredPack};
+pub use synthesis::{plan_shop_actions, ShopAction, ShopItem, ShopPlan, ShopState};
+pub use trials::{evaluate_trial_choices, ScoredTrialChoice, TrialChoiceOption, TrialDecisionRequest, TrialDecisionResult};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aalc_knowledge::{Archetype, KnowledgeBase, TrialLedger};
+
+    fn sample_kb() -> KnowledgeBase {
+        KnowledgeBase::from_json_str(
+            r#"{
+                "version": "test",
+                "gifts": [
+                    {"id": 9001, "name": "四叶草", "tier": 2, "archetype": "poise", "price": 180, "clash_power_bonus": 0.0},
+                    {"id": 9002, "name": "绿松石", "tier": 2, "archetype": "poise", "price": 180, "clash_power_bonus": 1.0},
+                    {"id": 9003, "name": "明镜止水", "tier": 4, "archetype": "poise", "price": 450, "clash_power_bonus": 2.0},
+                    {"id": 9004, "name": "血雾", "tier": 4, "archetype": "bleed", "price": 450, "clash_power_bonus": 2.0}
+                ],
+                "recipes": [
+                    {"id": "rec_lunar", "result_name": "明镜止水", "result_tier": 4, "archetype": "poise", "ingredients": ["四叶草", "绿松石"], "priority": 100, "min_floor": 1}
+                ],
+                "dangerous_packs": [
+                    {"keyword": "abyss", "display_name": "深渊/人皮预言者", "base_danger": 30.0, "lethal_unbreakable": true, "min_safe_floor": 1, "max_safe_floor": 8},
+                    {"keyword": "seismic", "display_name": "震动/妖精", "base_danger": 8.0, "lethal_unbreakable": false, "min_safe_floor": 1, "max_safe_floor": 15}
+                ]
+            }"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn floor_13_trial_selector_avoids_coin_power_trap() {
+        let kb = sample_kb();
+        let req = TrialDecisionRequest {
+            floor: 13,
+            archetype: Archetype::Poise,
+            owned_gifts: vec![],
+            ledger: TrialLedger {
+                coin_power: 2,
+                ..Default::default()
+            },
+            choices: vec![
+                TrialChoiceOption {
+                    index: 0,
+                    gift_name: "四叶草".into(),
+                    gift_tier: 2,
+                    trial_text: "硬币威力 +1，最终威力 +2".into(),
+                },
+                TrialChoiceOption {
+                    index: 1,
+                    gift_name: "普通杯".into(),
+                    gift_tier: 1,
+                    trial_text: "体力上限 +25%".into(),
+                },
+            ],
+        };
+        let res = evaluate_trial_choices(&req, &kb);
+        assert_eq!(res.recommended_index, 1);
+    }
+
+    #[test]
+    fn shop_planner_buys_missing_ingredient_and_synthesizes_t4() {
+        let kb = sample_kb();
+        let state = ShopState {
+            floor: 4,
+            cost: 420,
+            archetype: Archetype::Poise,
+            owned_gifts: vec!["四叶草".into()],
+            shop_items: vec![
+                ShopItem {
+                    slot: 0,
+                    name: "血雾".into(),
+                    price: 380,
+                    tier: 4,
+                    owned: false,
+                    enhanced_level: 0,
+                },
+                ShopItem {
+                    slot: 1,
+                    name: "绿松石".into(),
+                    price: 180,
+                    tier: 2,
+                    owned: false,
+                    enhanced_level: 0,
+                },
+            ],
+            refresh_cost: 80,
+            free_refreshes: 1,
+        };
+        let plan = plan_shop_actions(&state, &kb);
+        assert!(plan.actions.iter().any(|a| matches!(a, ShopAction::Buy { name, .. } if name == "绿松石")));
+        assert!(plan.actions.iter().any(|a| matches!(a, ShopAction::Synthesize { target_name, .. } if target_name == "明镜止水")));
+    }
+
+    #[test]
+    fn pack_ranker_avoids_lethal_pack_on_floor_13() {
+        let kb = sample_kb();
+        let req = PackRankRequest {
+            floor: 13,
+            hard_mode: true,
+            archetype: Archetype::Poise,
+            owned_gifts: vec![],
+            candidates: vec![
+                PackCandidate {
+                    index: 0,
+                    name: "深渊/人皮预言者 abyss".into(),
+                    reward_gifts: vec!["四叶草".into()],
+                },
+                PackCandidate {
+                    index: 1,
+                    name: "seismic".into(),
+                    reward_gifts: vec![],
+                },
+            ],
+            refreshes_left: 2,
+        };
+        let decision = rank_theme_packs(&req, &kb);
+        assert_eq!(decision.recommended_index, 1);
+    }
+}

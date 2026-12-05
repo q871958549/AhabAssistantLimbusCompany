@@ -1,0 +1,352 @@
+{
+  "scenarios": [
+    {
+      "kind": "trial",
+      "name": "15牢第13层苦难避雷：拒绝硬币威力+最终威力",
+      "request": {
+        "floor": 13,
+        "archetype": "poise",
+        "owned_gifts": [],
+        "ledger": {
+          "coin_power": 2
+        },
+        "choices": [
+          {
+            "index": 0,
+            "gift_name": "四叶草",
+            "gift_tier": 2,
+            "trial_text": "硬币威力 +1，最终威力 +2"
+          },
+          {
+            "index": 1,
+            "gift_name": "普通纪念品",
+            "gift_tier": 1,
+            "trial_text": "体力上限 +25%"
+          }
+        ]
+      },
+      "expected_recommended_index": 1
+    },
+    {
+      "kind": "shop",
+      "name": "15牢商店规划：购入缺口素材并合成四级核心",
+      "state": {
+        "floor": 4,
+        "cost": 450,
+        "archetype": "poise",
+        "owned_gifts": ["四叶草", "福荫"],
+        "shop_items": [
+          {
+            "slot": 0,
+            "name": "绿松石",
+            "price": 180,
+            "tier": 2,
+            "owned": false,
+            "enhanced_level": 0
+          },
+          {
+            "slot": 1,
+            "name": "血雾",
+            "price": 380,
+            "tier": 4,
+            "owned": false,
+            "enhanced_level": 0
+          }
+        ],
+        "refresh_cost": 80,
+        "free_refreshes": 1
+      },
+      "expected_actions": ["buy", "synthesize"]
+    },
+    {
+      "kind": "pack",
+      "name": "15牢第13层卡包选择：避开高危人皮预言者",
+      "request": {
+        "floor": 13,
+        "hard_mode": true,
+        "archetype": "poise",
+        "owned_gifts": [],
+        "refreshes_left": 2,
+        "candidates": [
+          {
+            "index": 0,
+            "name": "深渊/人皮预言者 abyss",
+            "reward_gifts": ["四叶草"]
+          },
+          {
+            "index": 1,
+            "name": "妖精/震动 seismic",
+            "reward_gifts": []
+          }
+        ]
+      },
+      "expected_recommended_index": 1
+    },
+    {
+      "kind": "battle",
+      "name": "15牢高层映射战斗：高速截击 + E.G.O救拼点 + 不可破坏硬币闪避保命",
+      "state": {
+        "turn": 3,
+        "wave": 1,
+        "floor": 13,
+        "mode": "endless_high_floor",
+        "sin_pool": {
+          "wrath": 5,
+          "pride": 4,
+          "sloth": 3
+        },
+        "allies": [
+          {
+            "slot_id": 0,
+            "sinner_name": "良秀",
+            "speed": 7,
+            "hp_pct": 0.9,
+            "sanity": 35,
+            "is_staggered": false,
+            "skills": [
+              {
+                "slot_row": 0,
+                "kind": "skill1",
+                "sin": "wrath",
+                "damage_type": "slash",
+                "clash_estimate": "hopeless",
+                "expected_damage": 18.0
+              },
+              {
+                "slot_row": 1,
+                "kind": "skill2",
+                "sin": "lust",
+                "damage_type": "slash",
+                "clash_estimate": "struggling",
+                "expected_damage": 26.0
+              }
+            ],
+            "egos": [
+              {
+                "name": "森罗炎象",
+                "sin": "wrath",
+                "cost": {"wrath": 3, "pride": 2},
+                "sanity_cost": 20,
+                "clash_estimate": "dominating",
+                "expected_damage": 70.0,
+                "is_healing": false
+              }
+            ]
+          },
+          {
+            "slot_id": 1,
+            "sinner_name": "默尔索",
+            "speed": 6,
+            "hp_pct": 0.25,
+            "sanity": 20,
+            "is_staggered": false,
+            "skills": [
+              {
+                "slot_row": 0,
+                "kind": "skill1",
+                "sin": "sloth",
+                "damage_type": "blunt",
+                "clash_estimate": "struggling",
+                "expected_damage": 14.0
+              }
+            ],
+            "defense": {
+              "slot_row": 1,
+              "kind": "evade",
+              "sin": "sloth",
+              "damage_type": "blunt",
+              "expected_damage": 0.0
+            },
+            "egos": []
+          }
+        ],
+        "enemies": [
+          {
+            "slot_id": 0,
+            "enemy_name": "13层Boss",
+            "part_name": "躯干",
+            "speed": 5,
+            "hp_pct": 0.8,
+            "stagger_distance": 0.5,
+            "is_staggered": false,
+            "incoming_damage": 65.0,
+            "coin_kind": "normal",
+            "unbreakable_coins": 0,
+            "target_ally_slot": 0,
+            "priority_weight": 1.4
+          },
+          {
+            "slot_id": 1,
+            "enemy_name": "13层Boss",
+            "part_name": "重臂",
+            "speed": 4,
+            "hp_pct": 0.7,
+            "stagger_distance": 0.7,
+            "is_staggered": false,
+            "incoming_damage": 55.0,
+            "coin_kind": "unbreakable",
+            "unbreakable_coins": 3,
+            "target_ally_slot": 1,
+            "priority_weight": 1.0
+          }
+        ]
+      },
+      "expected_ally_actions": [
+        {
+          "ally_slot_id": 0,
+          "action": "ego",
+          "ego_name": "森罗炎象",
+          "target_enemy_slot": 0
+        },
+        {
+          "ally_slot_id": 1,
+          "action": "evade",
+          "target_enemy_slot": 1
+        }
+      ]
+    },
+    {
+      "kind": "battle",
+      "name": "折射轨道剧本执行：Turn 2 集火核心部位",
+      "state": {
+        "turn": 2,
+        "wave": 1,
+        "floor": 1,
+        "mode": "railway",
+        "sin_pool": {"gloom": 6, "lust": 4},
+        "allies": [
+          {
+            "slot_id": 0,
+            "sinner_name": "浮士德",
+            "speed": 6,
+            "hp_pct": 0.85,
+            "sanity": 25,
+            "is_staggered": false,
+            "skills": [
+              {
+                "slot_row": 0,
+                "kind": "skill2",
+                "sin": "gloom",
+                "damage_type": "blunt",
+                "clash_estimate": "favored",
+                "expected_damage": 34.0
+              }
+            ],
+            "egos": []
+          },
+          {
+            "slot_id": 1,
+            "sinner_name": "李箱",
+            "speed": 5,
+            "hp_pct": 0.9,
+            "sanity": 25,
+            "is_staggered": false,
+            "skills": [
+              {
+                "slot_row": 0,
+                "kind": "skill2",
+                "sin": "sloth",
+                "damage_type": "pierce",
+                "clash_estimate": "favored",
+                "expected_damage": 30.0
+              }
+            ],
+            "egos": []
+          },
+          {
+            "slot_id": 2,
+            "sinner_name": "以实玛利",
+            "speed": 5,
+            "hp_pct": 0.9,
+            "sanity": 25,
+            "is_staggered": false,
+            "skills": [
+              {
+                "slot_row": 0,
+                "kind": "skill1",
+                "sin": "gloom",
+                "damage_type": "blunt",
+                "clash_estimate": "neutral",
+                "expected_damage": 22.0
+              }
+            ],
+            "egos": []
+          },
+          {
+            "slot_id": 3,
+            "sinner_name": "鸿璐",
+            "speed": 4,
+            "hp_pct": 0.9,
+            "sanity": 25,
+            "is_staggered": false,
+            "skills": [
+              {
+                "slot_row": 0,
+                "kind": "skill2",
+                "sin": "gloom",
+                "damage_type": "slash",
+                "clash_estimate": "favored",
+                "expected_damage": 32.0
+              }
+            ],
+            "egos": []
+          }
+        ],
+        "enemies": [
+          {
+            "slot_id": 0,
+            "enemy_name": "Boss",
+            "part_name": "装甲",
+            "speed": 3,
+            "hp_pct": 1.0,
+            "stagger_distance": 0.6,
+            "is_staggered": false,
+            "incoming_damage": 15.0,
+            "coin_kind": "normal",
+            "unbreakable_coins": 0,
+            "target_ally_slot": 0,
+            "priority_weight": 1.0
+          },
+          {
+            "slot_id": 1,
+            "enemy_name": "Boss",
+            "part_name": "核心",
+            "speed": 4,
+            "hp_pct": 0.65,
+            "stagger_distance": 0.3,
+            "is_staggered": false,
+            "incoming_damage": 20.0,
+            "coin_kind": "normal",
+            "unbreakable_coins": 0,
+            "priority_weight": 1.0
+          }
+        ]
+      },
+      "playbook": {
+        "name": "RR5 Sample",
+        "line": 5,
+        "description": "Turn 2 集火核心",
+        "fallback": {
+          "min_alive_allies": 4,
+          "min_avg_hp_pct": 0.4,
+          "min_sanity": -25
+        },
+        "turns": [
+          {
+            "turn": 2,
+            "wave": 1,
+            "priority_parts": ["核心"],
+            "ego_triggers": ["水袋"],
+            "preserve_sin": {"gloom": 3}
+          }
+        ]
+      },
+      "expected_ally_actions": [
+        {
+          "ally_slot_id": 0,
+          "target_enemy_slot": 1
+        }
+      ]
+    }
+  ]
+}

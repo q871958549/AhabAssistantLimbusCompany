@@ -1,0 +1,97 @@
+use aalc_knowledge::{KnowledgeBase, RailwayPlaybook};
+use aalc_macro::{
+    evaluate_trial_choices, plan_shop_actions, rank_theme_packs, PackRankRequest, ShopState, TrialDecisionRequest,
+};
+use aalc_perception::{
+    detect_red_coin_ratio as rust_detect_red_coin_ratio, parse_clash_label as rust_parse_clash_label,
+    run_replay_suite, ReplaySuite,
+};
+use aalc_tactics::{solve_turn_with_playbook, BattleState};
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+
+fn parse_kb(kb_json: &str) -> PyResult<KnowledgeBase> {
+    if kb_json.trim().is_empty() {
+        return Ok(KnowledgeBase::default());
+    }
+    KnowledgeBase::from_json_str(kb_json).map_err(|e| PyValueError::new_err(format!("invalid kb_json: {e}")))
+}
+
+#[pyfunction]
+fn version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+#[pyfunction]
+fn score_trial_choices_json(request_json: &str, kb_json: &str) -> PyResult<String> {
+    let req: TrialDecisionRequest =
+        serde_json::from_str(request_json).map_err(|e| PyValueError::new_err(format!("invalid request_json: {e}")))?;
+    let kb = parse_kb(kb_json)?;
+    let result = evaluate_trial_choices(&req, &kb);
+    serde_json::to_string(&result).map_err(|e| PyValueError::new_err(format!("serialize error: {e}")))
+}
+
+#[pyfunction]
+fn plan_shop_json(request_json: &str, kb_json: &str) -> PyResult<String> {
+    let state: ShopState =
+        serde_json::from_str(request_json).map_err(|e| PyValueError::new_err(format!("invalid request_json: {e}")))?;
+    let kb = parse_kb(kb_json)?;
+    let plan = plan_shop_actions(&state, &kb);
+    serde_json::to_string(&plan).map_err(|e| PyValueError::new_err(format!("serialize error: {e}")))
+}
+
+#[pyfunction]
+fn rank_theme_packs_json(request_json: &str, kb_json: &str) -> PyResult<String> {
+    let req: PackRankRequest =
+        serde_json::from_str(request_json).map_err(|e| PyValueError::new_err(format!("invalid request_json: {e}")))?;
+    let kb = parse_kb(kb_json)?;
+    let decision = rank_theme_packs(&req, &kb);
+    serde_json::to_string(&decision).map_err(|e| PyValueError::new_err(format!("serialize error: {e}")))
+}
+
+#[pyfunction]
+#[pyo3(signature = (state_json, playbook_json=None, beam_width=8))]
+fn solve_battle_turn_json(state_json: &str, playbook_json: Option<&str>, beam_width: usize) -> PyResult<String> {
+    let state: BattleState =
+        serde_json::from_str(state_json).map_err(|e| PyValueError::new_err(format!("invalid state_json: {e}")))?;
+    let playbook: Option<RailwayPlaybook> = match playbook_json {
+        Some(raw) if !raw.trim().is_empty() => Some(
+            serde_json::from_str(raw).map_err(|e| PyValueError::new_err(format!("invalid playbook_json: {e}")))?,
+        ),
+        _ => None,
+    };
+    let plan = solve_turn_with_playbook(&state, playbook.as_ref(), beam_width);
+    serde_json::to_string(&plan).map_err(|e| PyValueError::new_err(format!("serialize error: {e}")))
+}
+
+#[pyfunction]
+fn parse_clash_label(text: &str) -> Option<String> {
+    rust_parse_clash_label(text).map(|c| c.as_str().to_string())
+}
+
+#[pyfunction]
+fn detect_red_coin_ratio(rgb_bytes: &[u8], width: usize, height: usize) -> PyResult<f32> {
+    rust_detect_red_coin_ratio(rgb_bytes, width, height).map_err(PyValueError::new_err)
+}
+
+#[pyfunction]
+fn run_replay_suite_json(suite_json: &str, kb_json: &str) -> PyResult<String> {
+    let suite: ReplaySuite =
+        serde_json::from_str(suite_json).map_err(|e| PyValueError::new_err(format!("invalid suite_json: {e}")))?;
+    let kb = parse_kb(kb_json)?;
+    let report = run_replay_suite(&suite, &kb);
+    serde_json::to_string(&report).map_err(|e| PyValueError::new_err(format!("serialize error: {e}")))
+}
+
+#[pymodule]
+fn aalc_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(version, m)?)?;
+    m.add_function(wrap_pyfunction!(score_trial_choices_json, m)?)?;
+    m.add_function(wrap_pyfunction!(plan_shop_json, m)?)?;
+    m.add_function(wrap_pyfunction!(rank_theme_packs_json, m)?)?;
+    m.add_function(wrap_pyfunction!(solve_battle_turn_json, m)?)?;
+    m.add_function(wrap_pyfunction!(parse_clash_label, m)?)?;
+    m.add_function(wrap_pyfunction!(detect_red_coin_ratio, m)?)?;
+    m.add_function(wrap_pyfunction!(run_replay_suite_json, m)?)?;
+    Ok(())
+}

@@ -1,0 +1,23 @@
+{
+  "name": "折射轨道5号线样本战术轴",
+  "line": 5,
+  "description": "演示跨波次罪孽保留 + 关键回合部位集火 + 低血线/低理智自动退回求生",
+  "fallback": {
+    "min_alive_allies": 4,
+    "min_avg_hp_pct": 0.4,
+    "min_sanity": -25
+  },
+  "turns": [
+    {
+      "turn": 2,
+      "wave": 1,
+      "priority_parts": ["核心"],
+      "ego_triggers": ["浮士德水袋", "森罗炎象"],
+      "preserve_sin": {
+        "gloom": 3,
+        "lust": 2
+      },
+      "notes": "第二回合集火核心部位突破混乱线，同时为第2波保留忧郁与色欲罪孽"
+    }
+  ]
+}

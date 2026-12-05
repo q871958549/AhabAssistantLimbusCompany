@@ -1,0 +1,10 @@
+[package]
+name = "aalc-tactics"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aalc-knowledge = { path = "../aalc-knowledge" }
+serde.workspace = true
+serde_json.workspace = true
