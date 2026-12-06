@@ -378,14 +378,14 @@ def run_extreme_battle(
             bad: list[int] = []
             h_i, w_i = img.shape[:2]
             for slot_x in _SLOT_X_1440:
-                if slot_has_s3_glow(img, slot_x, scale):
-                    continue
                 bx1 = max(0, min(w_i - 1, int(round((slot_x + 5) * scale))))
                 bx2 = max(bx1 + 1, min(w_i, int(round((slot_x + 95) * scale))))
                 by1 = max(0, min(h_i - 1, int(round(1110 * scale))))
                 by2 = max(by1 + 1, min(h_i, int(round(1190 * scale))))
                 verdict = classify_clash_badge_bgr(img[by1:by2, bx1:bx2])
-                if verdict in {"绝对劣势", "劣势"}:
+                if verdict == "绝对劣势":
+                    bad.append(slot_x)
+                elif verdict == "劣势" and not slot_has_s3_glow(img, slot_x, scale):
                     bad.append(slot_x)
             return bad
 

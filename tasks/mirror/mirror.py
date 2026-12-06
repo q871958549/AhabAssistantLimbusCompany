@@ -131,10 +131,10 @@ class Mirror:
 
             pre_alive = count_alive_sinners_from_bar(getattr(auto, "screenshot", None))
 
-        if (self.floor or 0) >= 11 and advisor is not None and advisor.is_enabled:
+        if self.hard_mode and (self.floor or 0) >= 8 and advisor is not None and advisor.is_enabled:
             from module.expert.extreme_battle import run_extreme_battle
 
-            _, elapsed = self._time_call(run_extreme_battle, self.floor or 11, advisor=advisor)
+            _, elapsed = self._time_call(run_extreme_battle, self.floor or 8, advisor=advisor)
         else:
             _, elapsed = self._time_call(
                 battle.fight,
