@@ -193,6 +193,15 @@ _CURATED_PACK_RISK: tuple[dict[str, Any], ...] = (
         "max_safe_floor": 9,
         "notes": "高攻等与高伤害硬币密集",
     },
+    {
+        "keyword": "dawn/library/crying/parade/黎明/图书馆/哭泣之子/无尽的游行/某人的世界",
+        "display_name": "黎明事务所/哭泣之子/图书馆",
+        "base_danger": 27.0,
+        "lethal_unbreakable": True,
+        "min_safe_floor": 1,
+        "max_safe_floor": 9,
+        "notes": "多波次集中遭遇战叠加高烧伤/AOE，易减员翻车",
+    },
     # --- Medium-danger Packs (prefer avoiding in 11-15F) ---
     {
         "keyword": "anarchy/creed/readvent/纷繁/保存的/暴食",

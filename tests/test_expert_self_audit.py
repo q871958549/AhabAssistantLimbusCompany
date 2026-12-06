@@ -285,13 +285,36 @@ def test_try_escape_hidden_encounter_detects_and_clicks_escape(tmp_path: Path, m
 
 
 def test_extreme_battle_detectors_and_watchdog_persistence(tmp_path: Path) -> None:
-    # 1. detect_ego_wheel_card_target: 3-card Ryoshu -> center, 3-card Yi Sang -> left, 2-card -> left, 1-card -> center
+    # 1. detect_ego_wheel_card_target: 3-card WAW 0% -> right, 3-card Ryoshu 25% -> center, 3-card Yi Sang 25% -> left
     frame_3 = np.zeros((1440, 2560, 3), dtype=np.uint8)
     frame_3[288:605, 640:972] = 120
     frame_3[288:605, 1664:1996] = 120
-    t_match = detect_ego_wheel_card_target(frame_3, ocr_fn=lambda _c: "侵蚀概率 0% 第四根火柴之焰")
+    t_waw0 = detect_ego_wheel_card_target(
+        frame_3,
+        ocr_fn=lambda crop: (
+            "侵蚀概率"
+            if crop.shape[0] > 200
+            else ("侵蚀概率 0%" if crop.shape[0] > 155 else "三千大世界")
+        ),
+    )
+    assert t_waw0 == (1830, 420)
+    t_match = detect_ego_wheel_card_target(
+        frame_3,
+        ocr_fn=lambda crop: (
+            "侵蚀概率"
+            if crop.shape[0] > 200
+            else ("侵蚀概率 25%" if crop.shape[0] > 155 else "第四根火柴之焰")
+        ),
+    )
     assert t_match == (1280, 420)
-    t_left3 = detect_ego_wheel_card_target(frame_3, ocr_fn=lambda _c: "侵蚀概率 0% 乌瞰刀")
+    t_left3 = detect_ego_wheel_card_target(
+        frame_3,
+        ocr_fn=lambda crop: (
+            "侵蚀概率"
+            if crop.shape[0] > 200
+            else ("侵蚀概率 25%" if crop.shape[0] > 155 else "乌瞰刀")
+        ),
+    )
     assert t_left3 == (730, 420)
 
     frame_2 = np.zeros((1440, 2560, 3), dtype=np.uint8)

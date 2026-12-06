@@ -165,6 +165,10 @@ def detect_ego_wheel_card_target(
 
     # 3 卡轮盘（良秀/李箱）
     if right_mean > 45.0:
+        right_banner_crop = frame_bgr[int(0.14 * h) : int(0.26 * h), int(0.62 * w) : int(0.82 * w)]
+        right_banner_txt = _default_ocr_text(right_banner_crop, ocr_fn=ocr_fn)
+        if "0%" in right_banner_txt:
+            return (int(round(0.715 * w)), card_y)
         mid_name_crop = frame_bgr[int(0.36 * h) : int(0.46 * h), int(0.40 * w) : int(0.60 * w)]
         mid_txt = _default_ocr_text(mid_name_crop, ocr_fn=ocr_fn)
         if "第四根火柴" in mid_txt or "火柴之焰" in mid_txt:
@@ -293,8 +297,8 @@ def _detect_screen_phase(frame: np.ndarray | None, scale: float) -> str:
         return "loading"
     h, w = frame.shape[:2]
     ui_crop = frame[
-        min(h - 1, int(round(970 * scale))) : min(h, int(round(1150 * scale))),
-        min(w - 1, int(round(1980 * scale))) : min(w, int(round(2420 * scale))),
+        min(h - 1, int(round(960 * scale))) : min(h, int(round(1260 * scale))),
+        min(w - 1, int(round(1840 * scale))) : min(w, int(round(2460 * scale))),
     ]
     txt_ui = _default_ocr_text(ui_crop)
     if "START" in txt_ui.upper() or "胜率" in txt_ui or "伤害" in txt_ui:
@@ -379,6 +383,13 @@ def run_extreme_battle(
             bad: list[int] = []
             h_i, w_i = img.shape[:2]
             for slot_x in _SLOT_X_1440:
+                px1 = max(0, min(w_i - 1, int(round((slot_x - 45) * scale))))
+                px2 = max(px1 + 1, min(w_i, int(round((slot_x + 45) * scale))))
+                py1 = max(0, min(h_i - 1, int(round(1245 * scale))))
+                py2 = max(py1 + 1, min(h_i, int(round(1355 * scale))))
+                portrait = img[py1:py2, px1:px2]
+                if portrait.size == 0 or float(portrait.std()) < 22.0:
+                    continue
                 bx1 = max(0, min(w_i - 1, int(round((slot_x + 5) * scale))))
                 bx2 = max(bx1 + 1, min(w_i, int(round((slot_x + 95) * scale))))
                 by1 = max(0, min(h_i - 1, int(round(1110 * scale))))
