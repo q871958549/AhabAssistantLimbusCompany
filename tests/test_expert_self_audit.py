@@ -356,6 +356,17 @@ def test_extreme_battle_detectors_and_watchdog_persistence(tmp_path: Path) -> No
     ):
         assert eb._detect_screen_phase(np.zeros((1440, 2560, 3), dtype=np.uint8), 1.0) == "defeat"
 
+    class _EmptyOcr:
+        txts = None
+
+    assert eb._default_ocr_text(np.zeros((20, 20, 3), dtype=np.uint8), ocr_fn=lambda _c: _EmptyOcr()) == ""
+    assert eb._read_wave_turn(
+        np.zeros((1440, 2560, 3), dtype=np.uint8),
+        1.0,
+        ocr_fn=lambda _c: "WAVE 1/3 TURN 7",
+    ) == ("1/3", "7")
+    assert eb.ExtremeBattleConfig(debug_dir=str(tmp_path)).debug_dir == str(tmp_path)
+
     # 2. classify_clash_badge_bgr & slot_has_s3_glow
     red_badge = np.zeros((60, 90, 3), dtype=np.uint8)
     red_badge[10:30, 10:30] = [20, 30, 220]  # BGR red text

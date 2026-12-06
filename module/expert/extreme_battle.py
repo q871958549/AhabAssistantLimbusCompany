@@ -10,6 +10,7 @@ import re
 import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from typing import Any
 
 import cv2
@@ -37,6 +38,7 @@ class ExtremeBattleConfig:
     long_press_sec: float = 0.95
     turn_poll_interval_sec: float = 1.5
     turn_poll_timeout_sec: float = 150.0
+    debug_dir: str | None = None
 
 
 @dataclass
@@ -65,11 +67,12 @@ def _default_ocr_text(crop_bgr: np.ndarray, ocr_fn: Callable[[np.ndarray], Any] 
         return ""
     if isinstance(res, str):
         return res
-    txts = getattr(res, "txts", None)
-    if txts is None and isinstance(res, dict):
+    if hasattr(res, "txts"):
+        txts = getattr(res, "txts", None)
+        return " ".join(str(t) for t in txts) if txts else ""
+    if isinstance(res, dict):
         txts = res.get("txts")
-    if txts:
-        return " ".join(str(t) for t in txts)
+        return " ".join(str(t) for t in txts) if txts else ""
     return str(res)
 
 
@@ -149,6 +152,33 @@ def _has_zero_corrosion(text: str) -> bool:
     return bool(re.search(r"(?<!\d)0%", text or ""))
 
 
+def _read_wave_turn(
+    frame_bgr: np.ndarray | None,
+    scale: float = 1.0,
+    ocr_fn: Callable[[np.ndarray], Any] | None = None,
+) -> tuple[str, str]:
+    """识别左上角当前波次 (如 '1/3') 与回合数。"""
+    if frame_bgr is None or getattr(frame_bgr, "size", 0) == 0:
+        return ("", "")
+    h, w = frame_bgr.shape[:2]
+    crop = frame_bgr[
+        max(0, min(h - 1, int(round(15 * scale)))) : max(1, min(h, int(round(195 * scale)))),
+        max(0, min(w - 1, int(round(15 * scale)))) : max(1, min(w, int(round(235 * scale)))),
+    ]
+    txt = _default_ocr_text(crop, ocr_fn=ocr_fn)
+    wave_m = re.search(r"\b(\d+/\d+)\b", txt)
+    turn_m = re.search(r"TURN\D*(\d+)", txt, flags=re.IGNORECASE)
+    return (wave_m.group(1) if wave_m else "", turn_m.group(1) if turn_m else "")
+
+
+def _save_debug_jpeg(frame_bgr: np.ndarray | None, out_path: Path) -> None:
+    if frame_bgr is None or getattr(frame_bgr, "size", 0) == 0:
+        return
+    h, w = frame_bgr.shape[:2]
+    resized = cv2.resize(frame_bgr, (max(1, w // 2), max(1, h // 2)), interpolation=cv2.INTER_AREA)
+    cv2.imwrite(str(out_path), resized, [cv2.IMWRITE_JPEG_QUALITY, 80])
+
+
 def classify_slot_ribbon_bgr(
     frame_bgr: np.ndarray | None,
     slot_idx: int,
@@ -173,12 +203,12 @@ def classify_slot_ribbon_bgr(
         max(0, min(w - 1, sx - int(round(35 * scale)))) : max(1, min(w, sx + int(round(35 * scale)))),
     ]
     top_hex = frame_bgr[
-        max(0, min(h - 1, int(round(1015 * scale)))) : max(1, min(h, int(round(1075 * scale)))),
-        max(0, min(w - 1, sx - int(round(35 * scale)))) : max(1, min(w, sx + int(round(35 * scale)))),
+        max(0, min(h - 1, int(round(985 * scale)))) : max(1, min(h, int(round(1085 * scale)))),
+        max(0, min(w - 1, sx - int(round(50 * scale)))) : max(1, min(w, sx + int(round(50 * scale)))),
     ]
     bot_mean = float(bot_hex.mean()) if bot_hex.size else 0.0
-    top_mean = float(top_hex.mean()) if top_hex.size else 0.0
-    top_active = (bot_mean < 52.0) and (top_mean > 65.0)
+    top_p90 = float(np.percentile(top_hex, 90)) if top_hex.size else 0.0
+    top_active = (bot_mean < 52.0) and (top_p90 > 38.0)
 
     cy = int(round((1096 if top_active else 1189) * scale))
     half_w = max(8, int(round(70 * scale)))
@@ -194,20 +224,7 @@ def classify_slot_ribbon_bgr(
     rot = cv2.warpAffine(patch, rot_mat, (pw, ph), borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0))
 
     s_w = max(8, int(round(54 * scale)))
-    if top_active:
-        sy1 = max(0, ph // 2 - max(4, int(round(8 * scale))))
-        sy2 = min(ph, ph // 2 + max(5, int(round(10 * scale))))
-        strip = rot[sy1:sy2, max(0, pw // 2 - s_w) : min(pw, pw // 2 + s_w)]
-        if strip.size == 0:
-            return "favorable"
-        r_bgr = cv2.cvtColor(strip[:, :, 2], cv2.COLOR_GRAY2BGR)
-        up = cv2.resize(r_bgr, None, fx=3.0, fy=3.0, interpolation=cv2.INTER_CUBIC)
-        txt = _default_ocr_text(up, ocr_fn=ocr_fn)
-        if "劣" in txt or "绝" in txt:
-            return "绝对劣势"
-        return "favorable"
-
-    s_h = max(4, int(round(12 * scale)))
+    s_h = max(4, int(round((10 if top_active else 12) * scale)))
     strip = rot[
         max(0, ph // 2 - s_h) : min(ph, ph // 2 + s_h),
         max(0, pw // 2 - s_w) : min(pw, pw // 2 + s_w),
@@ -221,7 +238,22 @@ def classify_slot_ribbon_bgr(
     red_px = int(((r > 155) & (g < 85) & ((r - g) > 85)).sum())
     gold_px = int(((r > 165) & (g > 125) & (b < 110) & ((r - b) > 75)).sum())
     scale2 = scale * scale
-    if red_px >= int(round(180 * scale2)) and red_px > gold_px * 1.5:
+
+    if top_active:
+        r_bgr = cv2.cvtColor(strip[:, :, 2], cv2.COLOR_GRAY2BGR)
+        up = cv2.resize(r_bgr, None, fx=3.0, fy=3.0, interpolation=cv2.INTER_CUBIC)
+        txt = _default_ocr_text(up, ocr_fn=ocr_fn)
+        if "劣" in txt or "绝" in txt:
+            return "绝对劣势"
+        if (
+            red_px >= int(round(45 * scale2))
+            and gold_px < int(round(20 * scale2))
+            and not any(k in txt for k in ("单方面", "攻击", "优势", "反击"))
+        ):
+            return "绝对劣势"
+        return "favorable"
+
+    if red_px >= int(round(140 * scale2)) and red_px > gold_px * 1.5:
         r_bgr = cv2.cvtColor(strip[:, :, 2], cv2.COLOR_GRAY2BGR)
         up = cv2.resize(r_bgr, None, fx=3.0, fy=3.0, interpolation=cv2.INTER_CUBIC)
         txt = _default_ocr_text(up, ocr_fn=ocr_fn)
@@ -474,6 +506,13 @@ def run_extreme_battle(
             time.sleep(6.0)
             continue
 
+        wave_str, game_turn_str = _read_wave_turn(frame, scale)
+        debug_path: Path | None = None
+        if cfg_obj.debug_dir:
+            debug_path = Path(cfg_obj.debug_dir)
+            debug_path.mkdir(parents=True, exist_ok=True)
+            _save_debug_jpeg(frame, debug_path / f"turn_{turn:02d}_p.jpg")
+
         def _scan_bad_slots(img: np.ndarray) -> list[int]:
             bad: list[int] = []
             h_i, w_i = img.shape[:2]
@@ -513,17 +552,30 @@ def run_extreme_battle(
                 summary.ego_overrides += 1
                 ego_equipped.append(slot_x)
 
+        if debug_path is not None and ego_equipped:
+            post_frame = _safe_color_screenshot(retries=2)
+            _save_debug_jpeg(post_frame, debug_path / f"turn_{turn:02d}_post.jpg")
+
         summary.turn_logs.append(
             {
                 "turn": turn,
+                "wave": wave_str,
+                "game_turn": game_turn_str,
                 "bad_slots": bad_slots,
                 "ego_equipped": ego_equipped,
             }
         )
-        log.info(f"第 {summary.floor} 层极难战斗 Turn {turn}: bad_slots={bad_slots}, ego_equipped={ego_equipped}")
+        log.info(
+            f"第 {summary.floor} 层极难战斗 Turn {turn} (wave={wave_str or '?'} game_turn={game_turn_str or '?'}): "
+            f"bad_slots={bad_slots}, ego_equipped={ego_equipped}"
+        )
 
         auto.input_handler.key_press("return")
-        time.sleep(7.0)
+        time.sleep(1.5)
+        check_frame = _safe_color_screenshot(retries=1)
+        if _detect_screen_phase(check_frame, scale) == "select":
+            auto.input_handler.key_press("return")
+        time.sleep(5.5)
 
     if advisor is not None and hasattr(advisor, "on_extreme_battle_finished"):
         advisor.on_extreme_battle_finished(
