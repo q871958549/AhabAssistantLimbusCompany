@@ -6,9 +6,10 @@
 
 from __future__ import annotations
 
+import re
 import time
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from typing import Any
 
 import cv2
@@ -20,8 +21,9 @@ from module.config import cfg
 from module.logger import log
 from module.ocr import ocr
 
-# 2560x1440 基准下的 7 个罪人头像/技能槽横向中心坐标
+# 2560x1440 基准下的 7 个罪人头像/技能槽横向中心坐标与斜向拼点标签中心
 _SLOT_X_1440 = (730, 895, 1060, 1225, 1390, 1555, 1720)
+_RIBBON_X_1440 = (789, 942, 1096, 1249, 1403, 1557, 1711)
 _SLOT_PORTRAIT_Y_1440 = 1305
 
 
@@ -46,6 +48,7 @@ class ExtremeBattleSummary:
     ego_overrides: int = 0
     morositas_used: bool = False
     outcome: str = "victory"
+    turn_logs: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -142,6 +145,92 @@ def slot_has_s3_glow(frame_bgr: np.ndarray | None, slot_x: int, scale: float = 1
     return int(cyan_aura.sum()) >= 220
 
 
+def _has_zero_corrosion(text: str) -> bool:
+    return bool(re.search(r"(?<!\d)0%", text or ""))
+
+
+def classify_slot_ribbon_bgr(
+    frame_bgr: np.ndarray | None,
+    slot_idx: int,
+    scale: float = 1.0,
+    ocr_fn: Callable[[np.ndarray], Any] | None = None,
+) -> str:
+    """精确去斜裁剪并识别单个技能槽（含上下排）的拼点标签，避免红框误判与斜字漏判。"""
+    if (
+        frame_bgr is None
+        or getattr(frame_bgr, "size", 0) == 0
+        or frame_bgr.ndim < 3
+        or not (0 <= slot_idx < len(_RIBBON_X_1440))
+    ):
+        return "unknown"
+
+    h, w = frame_bgr.shape[:2]
+    cx = int(round(_RIBBON_X_1440[slot_idx] * scale))
+    sx = int(round(_SLOT_X_1440[slot_idx] * scale))
+
+    bot_hex = frame_bgr[
+        max(0, min(h - 1, int(round(1115 * scale)))) : max(1, min(h, int(round(1175 * scale)))),
+        max(0, min(w - 1, sx - int(round(35 * scale)))) : max(1, min(w, sx + int(round(35 * scale)))),
+    ]
+    top_hex = frame_bgr[
+        max(0, min(h - 1, int(round(1015 * scale)))) : max(1, min(h, int(round(1075 * scale)))),
+        max(0, min(w - 1, sx - int(round(35 * scale)))) : max(1, min(w, sx + int(round(35 * scale)))),
+    ]
+    bot_mean = float(bot_hex.mean()) if bot_hex.size else 0.0
+    top_mean = float(top_hex.mean()) if top_hex.size else 0.0
+    top_active = (bot_mean < 52.0) and (top_mean > 65.0)
+
+    cy = int(round((1096 if top_active else 1189) * scale))
+    half_w = max(8, int(round(70 * scale)))
+    half_h = max(8, int(round(45 * scale)))
+    x1, x2 = max(0, cx - half_w), min(w, cx + half_w)
+    y1, y2 = max(0, cy - half_h), min(h, cy + half_h)
+    patch = frame_bgr[y1:y2, x1:x2]
+    if patch.size == 0:
+        return "unknown"
+
+    ph, pw = patch.shape[:2]
+    rot_mat = cv2.getRotationMatrix2D((pw / 2.0, ph / 2.0), -28.0, 1.0)
+    rot = cv2.warpAffine(patch, rot_mat, (pw, ph), borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0))
+
+    s_w = max(8, int(round(54 * scale)))
+    if top_active:
+        sy1 = max(0, ph // 2 - max(4, int(round(8 * scale))))
+        sy2 = min(ph, ph // 2 + max(5, int(round(10 * scale))))
+        strip = rot[sy1:sy2, max(0, pw // 2 - s_w) : min(pw, pw // 2 + s_w)]
+        if strip.size == 0:
+            return "favorable"
+        r_bgr = cv2.cvtColor(strip[:, :, 2], cv2.COLOR_GRAY2BGR)
+        up = cv2.resize(r_bgr, None, fx=3.0, fy=3.0, interpolation=cv2.INTER_CUBIC)
+        txt = _default_ocr_text(up, ocr_fn=ocr_fn)
+        if "劣" in txt or "绝" in txt:
+            return "绝对劣势"
+        return "favorable"
+
+    s_h = max(4, int(round(12 * scale)))
+    strip = rot[
+        max(0, ph // 2 - s_h) : min(ph, ph // 2 + s_h),
+        max(0, pw // 2 - s_w) : min(pw, pw // 2 + s_w),
+    ]
+    if strip.size == 0:
+        return "favorable"
+
+    b = strip[:, :, 0].astype(np.int16)
+    g = strip[:, :, 1].astype(np.int16)
+    r = strip[:, :, 2].astype(np.int16)
+    red_px = int(((r > 155) & (g < 85) & ((r - g) > 85)).sum())
+    gold_px = int(((r > 165) & (g > 125) & (b < 110) & ((r - b) > 75)).sum())
+    scale2 = scale * scale
+    if red_px >= int(round(180 * scale2)) and red_px > gold_px * 1.5:
+        r_bgr = cv2.cvtColor(strip[:, :, 2], cv2.COLOR_GRAY2BGR)
+        up = cv2.resize(r_bgr, None, fx=3.0, fy=3.0, interpolation=cv2.INTER_CUBIC)
+        txt = _default_ocr_text(up, ocr_fn=ocr_fn)
+        if any(k in txt for k in ("单方面", "攻击", "优势", "反击")):
+            return "favorable"
+        return "绝对劣势"
+    return "favorable"
+
+
 def detect_ego_wheel_card_target(
     frame_bgr: np.ndarray | None,
     ocr_fn: Callable[[np.ndarray], Any] | None = None,
@@ -157,17 +246,19 @@ def detect_ego_wheel_card_target(
         return None
 
     card_y = int(round(0.292 * h))  # 2560x1440 下为 420
-    right_probe = frame_bgr[int(0.20 * h) : int(0.42 * h), int(0.65 * w) : int(0.78 * w)]
+    far_right_probe = frame_bgr[int(0.20 * h) : int(0.42 * h), int(0.72 * w) : int(0.80 * w)]
     left_probe = frame_bgr[int(0.20 * h) : int(0.42 * h), int(0.25 * w) : int(0.38 * w)]
+    mid_left_probe = frame_bgr[int(0.20 * h) : int(0.42 * h), int(0.32 * w) : int(0.44 * w)]
 
-    right_mean = float(right_probe.mean()) if right_probe.size else 0.0
+    far_right_mean = float(far_right_probe.mean()) if far_right_probe.size else 0.0
     left_mean = float(left_probe.mean()) if left_probe.size else 0.0
+    mid_left_mean = float(mid_left_probe.mean()) if mid_left_probe.size else 0.0
 
     # 3 卡轮盘（良秀/李箱）
-    if right_mean > 45.0:
+    if far_right_mean > 38.0:
         right_banner_crop = frame_bgr[int(0.14 * h) : int(0.26 * h), int(0.62 * w) : int(0.82 * w)]
         right_banner_txt = _default_ocr_text(right_banner_crop, ocr_fn=ocr_fn)
-        if "0%" in right_banner_txt:
+        if _has_zero_corrosion(right_banner_txt):
             return (int(round(0.715 * w)), card_y)
         mid_name_crop = frame_bgr[int(0.36 * h) : int(0.46 * h), int(0.40 * w) : int(0.60 * w)]
         mid_txt = _default_ocr_text(mid_name_crop, ocr_fn=ocr_fn)
@@ -176,8 +267,8 @@ def detect_ego_wheel_card_target(
         return (int(round(0.285 * w)), card_y)
 
     # 2 卡轮盘（浮士德表象放射器 / 奥提斯覆水难收）
-    if left_mean > 45.0:
-        return (int(round(0.305 * w)), card_y)
+    if left_mean > 38.0 or mid_left_mean > 38.0:
+        return (int(round(0.385 * w)), card_y)
 
     # 1 卡轮盘
     return (int(round(0.500 * w)), card_y)
@@ -305,13 +396,17 @@ def _detect_screen_phase(frame: np.ndarray | None, scale: float) -> str:
         return "select"
 
     mid_crop = frame[
-        min(h - 1, int(round(300 * scale))) : min(h, int(round(750 * scale))),
-        min(w - 1, int(round(750 * scale))) : min(w, int(round(1800 * scale))),
+        min(h - 1, int(round(250 * scale))) : min(h, int(round(1050 * scale))),
+        min(w - 1, int(round(600 * scale))) : min(w, int(round(1950 * scale))),
     ]
     txt_mid = _default_ocr_text(mid_crop)
     if "胜利" in txt_mid or "VICTORY" in txt_mid.upper():
         return "victory"
-    if "失败" in txt_mid or "DEFEAT" in txt_mid.upper():
+    if (
+        "失败" in txt_mid
+        or "DEFEAT" in txt_mid.upper()
+        or any(k in txt_mid for k in ("全体罪人", "已经死亡", "前往关卡入场界面", "接受结果"))
+    ):
         return "defeat"
 
     return "animating"
@@ -382,7 +477,7 @@ def run_extreme_battle(
         def _scan_bad_slots(img: np.ndarray) -> list[int]:
             bad: list[int] = []
             h_i, w_i = img.shape[:2]
-            for slot_x in _SLOT_X_1440:
+            for slot_idx, slot_x in enumerate(_SLOT_X_1440):
                 px1 = max(0, min(w_i - 1, int(round((slot_x - 45) * scale))))
                 px2 = max(px1 + 1, min(w_i, int(round((slot_x + 45) * scale))))
                 py1 = max(0, min(h_i - 1, int(round(1245 * scale))))
@@ -390,14 +485,8 @@ def run_extreme_battle(
                 portrait = img[py1:py2, px1:px2]
                 if portrait.size == 0 or float(portrait.std()) < 22.0:
                     continue
-                bx1 = max(0, min(w_i - 1, int(round((slot_x + 5) * scale))))
-                bx2 = max(bx1 + 1, min(w_i, int(round((slot_x + 95) * scale))))
-                by1 = max(0, min(h_i - 1, int(round(1110 * scale))))
-                by2 = max(by1 + 1, min(h_i, int(round(1190 * scale))))
-                verdict = classify_clash_badge_bgr(img[by1:by2, bx1:bx2])
-                if verdict == "绝对劣势":
-                    bad.append(slot_x)
-                elif verdict == "劣势" and not slot_has_s3_glow(img, slot_x, scale):
+                verdict = classify_slot_ribbon_bgr(img, slot_idx, scale)
+                if verdict in {"绝对劣势", "劣势"}:
                     bad.append(slot_x)
             return bad
 
@@ -418,9 +507,20 @@ def run_extreme_battle(
                     frame = frame2
                     bad_slots = _scan_bad_slots(frame)
 
+        ego_equipped: list[int] = []
         for slot_x in bad_slots:
             if _equip_ego_on_slot(slot_x, scale, cfg_obj):
                 summary.ego_overrides += 1
+                ego_equipped.append(slot_x)
+
+        summary.turn_logs.append(
+            {
+                "turn": turn,
+                "bad_slots": bad_slots,
+                "ego_equipped": ego_equipped,
+            }
+        )
+        log.info(f"第 {summary.floor} 层极难战斗 Turn {turn}: bad_slots={bad_slots}, ego_equipped={ego_equipped}")
 
         auto.input_handler.key_press("return")
         time.sleep(7.0)
@@ -438,6 +538,7 @@ __all__ = [
     "ExtremeBattleConfig",
     "ExtremeBattleSummary",
     "classify_clash_badge_bgr",
+    "classify_slot_ribbon_bgr",
     "detect_ego_wheel_card_target",
     "run_extreme_battle",
     "slot_has_s3_glow",

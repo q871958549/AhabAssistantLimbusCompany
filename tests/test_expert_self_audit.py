@@ -298,6 +298,24 @@ def test_extreme_battle_detectors_and_watchdog_persistence(tmp_path: Path) -> No
         ),
     )
     assert t_waw0 == (1830, 420)
+    t_waw20 = detect_ego_wheel_card_target(
+        frame_3,
+        ocr_fn=lambda crop: (
+            "侵蚀概率"
+            if crop.shape[0] > 200
+            else ("侵蚀概率 20%" if crop.shape[0] > 155 else "乌瞰刀")
+        ),
+    )
+    assert t_waw20 == (730, 420)
+    t_waw100 = detect_ego_wheel_card_target(
+        frame_3,
+        ocr_fn=lambda crop: (
+            "侵蚀概率"
+            if crop.shape[0] > 200
+            else ("侵蚀概率 100%" if crop.shape[0] > 155 else "乌瞰刀")
+        ),
+    )
+    assert t_waw100 == (730, 420)
     t_match = detect_ego_wheel_card_target(
         frame_3,
         ocr_fn=lambda crop: (
@@ -320,12 +338,23 @@ def test_extreme_battle_detectors_and_watchdog_persistence(tmp_path: Path) -> No
     frame_2 = np.zeros((1440, 2560, 3), dtype=np.uint8)
     frame_2[288:605, 640:972] = 120
     t_left2 = detect_ego_wheel_card_target(frame_2, ocr_fn=lambda _c: "侵蚀概率 0% 更多信息")
-    assert t_left2 == (781, 420)
+    assert t_left2 == (986, 420)
 
     frame_1 = np.zeros((1440, 2560, 3), dtype=np.uint8)
     t_one = detect_ego_wheel_card_target(frame_1, ocr_fn=lambda _c: "侵蚀概率 0% 更多信息")
     assert t_one == (1280, 420)
     assert detect_ego_wheel_card_target(frame_1, ocr_fn=lambda _c: "") is None
+
+    from unittest.mock import patch
+
+    from module.expert import extreme_battle as eb
+
+    with patch.object(
+        eb,
+        "_default_ocr_text",
+        side_effect=["", "当前阶层 8/10 参加战斗的全体罪人已经死亡 前往关卡入场界面"],
+    ):
+        assert eb._detect_screen_phase(np.zeros((1440, 2560, 3), dtype=np.uint8), 1.0) == "defeat"
 
     # 2. classify_clash_badge_bgr & slot_has_s3_glow
     red_badge = np.zeros((60, 90, 3), dtype=np.uint8)
