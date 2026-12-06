@@ -194,7 +194,7 @@ _CURATED_PACK_RISK: tuple[dict[str, Any], ...] = (
         "notes": "高攻等与高伤害硬币密集",
     },
     {
-        "keyword": "dawn/library/crying/parade/黎明/图书馆/哭泣之子/无尽的游行/某人的世界",
+        "keyword": "dawn/library/crying/parade/wedge/黎明/图书馆/哭泣之子/无尽的游行/某人的世界/楔子/帕梅拉/帕梅莉/奥斯卡/蜡翼",
         "display_name": "黎明事务所/哭泣之子/图书馆",
         "base_danger": 27.0,
         "lethal_unbreakable": True,

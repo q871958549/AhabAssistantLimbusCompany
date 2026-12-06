@@ -37,7 +37,7 @@ class ExtremeBattleConfig:
     morositas_min_hopeless: int = 5
     long_press_sec: float = 0.95
     turn_poll_interval_sec: float = 1.5
-    turn_poll_timeout_sec: float = 150.0
+    turn_poll_timeout_sec: float = 240.0
     debug_dir: str | None = None
 
 

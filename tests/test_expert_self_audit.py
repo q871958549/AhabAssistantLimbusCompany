@@ -388,6 +388,7 @@ def test_extreme_battle_detectors_and_watchdog_persistence(tmp_path: Path) -> No
     ) == ("1/3", "7")
     assert eb.ExtremeBattleConfig(debug_dir=str(tmp_path)).debug_dir == str(tmp_path)
     assert eb.ExtremeBattleConfig().morositas_min_floor == 8
+    assert eb.ExtremeBattleConfig().turn_poll_timeout_sec == 240.0
 
     # 2. classify_clash_badge_bgr & slot_has_s3_glow
     red_badge = np.zeros((60, 90, 3), dtype=np.uint8)
@@ -417,3 +418,20 @@ def test_extreme_battle_detectors_and_watchdog_persistence(tmp_path: Path) -> No
     reloaded = load_learned_memory(mem_path)
     assert reloaded["run_stats"]["hidden_encounters_avoided"] == 1
     assert len(reloaded["extreme_battles"]) == 2
+
+
+def test_unknown_pack_penalized_on_high_hard_floor(tmp_path: Path) -> None:
+    advisor = MirrorExpertAdvisor(
+        archetype="poise",
+        hard_mode=True,
+        memory_path=tmp_path / "learned_memory.json",
+    )
+    choice = advisor.choose_theme_pack(
+        floor=8,
+        hard_mode=True,
+        pack_names=["unknown", "地震"],
+        legacy_weights=[0, 0],
+        refreshes_left=1,
+    )
+    assert choice is not None
+    assert choice[0] == 1

@@ -262,17 +262,19 @@ class MirrorExpertAdvisor:
         rust_reasons = {int(item["index"]): str(item.get("reason") or "") for item in ranked}
         combined: list[tuple[float, int]] = []
         for idx, legacy_w in enumerate(legacy_weights):
-            # 融合用户自定义卡包权重与 Rust 15 牢风险模型；叠加历史战损卡包黑名单惩罚
+            # 融合用户自定义卡包权重与 Rust 15 牢风险模型；叠加历史战损卡包黑名单惩罚与 OCR 未识别盲盒惩罚
             legacy_scale = 4.0 if resolved_floor >= 11 else 6.0
             learned_danger = self.watchdog.extra_pack_danger(pack_names[idx])
-            total = float(legacy_w) * legacy_scale + rust_scores.get(idx, 0.0) - learned_danger
+            raw_name = str(pack_names[idx] or "").strip().lower()
+            unknown_penalty = 20.0 if (hard_mode and resolved_floor >= 6 and raw_name in {"", "unknown"}) else 0.0
+            total = float(legacy_w) * legacy_scale + rust_scores.get(idx, 0.0) - learned_danger - unknown_penalty
             combined.append((total, idx))
         combined.sort(key=lambda pair: (-pair[0], pair[1]))
 
         best_score, best_idx = combined[0]
         max_legacy = max(legacy_weights) if legacy_weights else -99
         should_refresh = bool(decision.get("should_refresh", False)) and max_legacy < preferred_threshold
-        if not should_refresh and refreshes_left > 0 and max_legacy < preferred_threshold and best_score < -25.0:
+        if not should_refresh and refreshes_left > 0 and max_legacy < preferred_threshold and best_score < -18.0:
             should_refresh = True
 
         if not should_refresh and 0 <= best_idx < len(pack_names):
