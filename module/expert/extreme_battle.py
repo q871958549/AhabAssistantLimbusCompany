@@ -432,12 +432,10 @@ def _detect_screen_phase(frame: np.ndarray | None, scale: float) -> str:
         min(w - 1, int(round(600 * scale))) : min(w, int(round(1950 * scale))),
     ]
     txt_mid = _default_ocr_text(mid_crop)
-    if "胜利" in txt_mid or "VICTORY" in txt_mid.upper():
+    if "VICTORY" in txt_mid.upper():
         return "victory"
-    if (
-        "失败" in txt_mid
-        or "DEFEAT" in txt_mid.upper()
-        or any(k in txt_mid for k in ("全体罪人", "已经死亡", "前往关卡入场界面", "接受结果"))
+    if "DEFEAT" in txt_mid.upper() or any(
+        k in txt_mid for k in ("全体罪人", "已经死亡", "前往关卡入场界面", "接受结果")
     ):
         return "defeat"
 
@@ -472,6 +470,7 @@ def run_extreme_battle(
             if miss_count % 4 == 0 and (
                 auto.find_element("mirror/in_mirror_assets.png", take_screenshot=True)
                 or auto.find_element("mirror/road_in_mir/select_encounter_reward_card_assets.png")
+                or auto.find_element("battle/battle_finish_confirm_assets.png")
             ):
                 phase = "victory"
                 break

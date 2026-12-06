@@ -352,9 +352,25 @@ def test_extreme_battle_detectors_and_watchdog_persistence(tmp_path: Path) -> No
     with patch.object(
         eb,
         "_default_ocr_text",
-        side_effect=["", "当前阶层 8/10 参加战斗的全体罪人已经死亡 前往关卡入场界面"],
+        side_effect=[
+            "",
+            "当前阶层 8/10 参加战斗的全体罪人已经死亡 前往关卡入场界面",
+            "",
+            "[拼点胜利] 使自身获得1层呼吸法",
+            "",
+            "[拼点失败] 受到额外烧伤",
+            "",
+            "VICTORY",
+            "",
+            "DEFEAT",
+        ],
     ):
-        assert eb._detect_screen_phase(np.zeros((1440, 2560, 3), dtype=np.uint8), 1.0) == "defeat"
+        blank_frame = np.zeros((1440, 2560, 3), dtype=np.uint8)
+        assert eb._detect_screen_phase(blank_frame, 1.0) == "defeat"
+        assert eb._detect_screen_phase(blank_frame, 1.0) == "animating"
+        assert eb._detect_screen_phase(blank_frame, 1.0) == "animating"
+        assert eb._detect_screen_phase(blank_frame, 1.0) == "victory"
+        assert eb._detect_screen_phase(blank_frame, 1.0) == "defeat"
 
     class _EmptyOcr:
         txts = None
