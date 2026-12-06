@@ -33,8 +33,8 @@ class ExtremeBattleConfig:
     morositas_min_floor: int = 13
     morositas_min_hopeless: int = 5
     long_press_sec: float = 0.95
-    turn_poll_interval_sec: float = 1.4
-    turn_poll_timeout_sec: float = 65.0
+    turn_poll_interval_sec: float = 1.5
+    turn_poll_timeout_sec: float = 150.0
 
 
 @dataclass
@@ -338,13 +338,14 @@ def run_extreme_battle(
             phase = _detect_screen_phase(frame, scale)
             if phase in {"select", "victory", "defeat"}:
                 break
-            if auto.find_element("mirror/in_mirror_assets.png") or auto.find_element(
-                "mirror/road_in_mir/select_encounter_reward_card_assets.png"
+            if miss_count % 4 == 0 and (
+                auto.find_element("mirror/in_mirror_assets.png", take_screenshot=True)
+                or auto.find_element("mirror/road_in_mir/select_encounter_reward_card_assets.png")
             ):
                 phase = "victory"
                 break
             miss_count += 1
-            if turn > 1 and miss_count >= 12 and auto.find_element("battle/in_mirror_assets.png") is False:
+            if turn > 1 and miss_count >= 12 and miss_count % 4 == 0 and auto.find_element("battle/in_mirror_assets.png") is False:
                 # 若战斗 UI 已完全退出到结算或大地图
                 if auto.find_element("mirror/road_in_mir/enter_assets.png"):
                     phase = "victory"
