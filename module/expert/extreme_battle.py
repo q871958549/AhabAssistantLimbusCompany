@@ -33,7 +33,7 @@ class ExtremeBattleConfig:
     """高层极难战斗控制器配置。"""
 
     max_turns: int = 25
-    morositas_min_floor: int = 13
+    morositas_min_floor: int = 8
     morositas_min_hopeless: int = 5
     long_press_sec: float = 0.95
     turn_poll_interval_sec: float = 1.5
@@ -381,25 +381,39 @@ def _try_activate_morositas(scale: float) -> bool:
         cx = x1 + int(np.mean([p[0] for p in box]))
         cy = y1 + int(np.mean([p[1] for p in box]))
         if "MOROSITAS" in str(txt).upper():
-            moro_pt = (cx, cy + int(round(20 * scale)))
+            moro_pt = (cx, cy)
         if "发动" in str(txt):
             act_pt = (cx, cy)
 
-    if moro_pt is None or act_pt is None:
+    if act_pt is None:
         auto.input_handler.key_press("escape")
         time.sleep(0.3)
         return False
 
-    auto.mouse_click(*moro_pt)
-    time.sleep(0.45)
+    if moro_pt is not None:
+        auto.mouse_click(*moro_pt)
+        time.sleep(0.45)
 
-    frame2 = _safe_color_screenshot(retries=3)
+    def _read_moro_panel() -> tuple[np.ndarray | None, str]:
+        fr = _safe_color_screenshot(retries=3)
+        if fr is None:
+            return (None, "")
+        r2 = ocr.run(fr[int(round(320 * scale)) : min(h, int(round(1000 * scale))), x1:x2])
+        return (fr, " ".join(str(t) for t in (getattr(r2, "txts", None) or [])))
+
+    frame2, txt2 = _read_moro_panel()
     if frame2 is None:
         auto.input_handler.key_press("escape")
         return False
 
-    res2 = ocr.run(frame2[int(round(320 * scale)) : min(h, int(round(1000 * scale))), x1:x2])
-    txt2 = " ".join(str(t) for t in (getattr(res2, "txts", None) or []))
+    if "攻击等级" not in txt2 or "生成1次无需消耗" in txt2:
+        auto.mouse_click(int(round(955 * scale)), int(round(620 * scale)))
+        time.sleep(0.45)
+        frame2, txt2 = _read_moro_panel()
+        if frame2 is None:
+            auto.input_handler.key_press("escape")
+            return False
+
     ax, ay = act_pt
     pad_y, pad_x = int(round(25 * scale)), int(round(60 * scale))
     act_patch = frame2[max(0, ay - pad_y) : min(h, ay + pad_y), max(0, ax - pad_x) : min(w, ax + pad_x)]
@@ -424,7 +438,7 @@ def _detect_screen_phase(frame: np.ndarray | None, scale: float) -> str:
         min(w - 1, int(round(1840 * scale))) : min(w, int(round(2460 * scale))),
     ]
     txt_ui = _default_ocr_text(ui_crop)
-    if "START" in txt_ui.upper() or "胜率" in txt_ui or "伤害" in txt_ui:
+    if "START" in txt_ui.upper() or "胜率" in txt_ui:
         return "select"
 
     mid_crop = frame[

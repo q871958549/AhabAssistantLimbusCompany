@@ -363,6 +363,9 @@ def test_extreme_battle_detectors_and_watchdog_persistence(tmp_path: Path) -> No
             "VICTORY",
             "",
             "DEFEAT",
+            "伤害强化 2",
+            "",
+            "胜率",
         ],
     ):
         blank_frame = np.zeros((1440, 2560, 3), dtype=np.uint8)
@@ -371,6 +374,8 @@ def test_extreme_battle_detectors_and_watchdog_persistence(tmp_path: Path) -> No
         assert eb._detect_screen_phase(blank_frame, 1.0) == "animating"
         assert eb._detect_screen_phase(blank_frame, 1.0) == "victory"
         assert eb._detect_screen_phase(blank_frame, 1.0) == "defeat"
+        assert eb._detect_screen_phase(blank_frame, 1.0) == "animating"
+        assert eb._detect_screen_phase(blank_frame, 1.0) == "select"
 
     class _EmptyOcr:
         txts = None
@@ -382,6 +387,7 @@ def test_extreme_battle_detectors_and_watchdog_persistence(tmp_path: Path) -> No
         ocr_fn=lambda _c: "WAVE 1/3 TURN 7",
     ) == ("1/3", "7")
     assert eb.ExtremeBattleConfig(debug_dir=str(tmp_path)).debug_dir == str(tmp_path)
+    assert eb.ExtremeBattleConfig().morositas_min_floor == 8
 
     # 2. classify_clash_badge_bgr & slot_has_s3_glow
     red_badge = np.zeros((60, 90, 3), dtype=np.uint8)
