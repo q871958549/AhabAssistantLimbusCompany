@@ -1721,6 +1721,29 @@ def test_mirror_fight_sets_forfeit_settle_on_hopeless_abort(monkeypatch) -> None
     assert m._request_forfeit_settle is True
 
 
+def test_true_rgb_classic_wide_orange_glow_does_not_shift_hp_onto_sp() -> None:
+    """Wide orange fire/skill glow on true-RGB Classic frame must not shift hp_cx onto the +45 blue SP orb."""
+    import cv2
+
+    golden_path = Path(__file__).resolve().parent / "fixtures" / "golden" / "run4_f11_t2_p.png"
+    img = cv2.imread(str(golden_path))
+    assert img is not None
+    # Inject several wide (>50px) orange patches into y=1360..1410 to bias median_orange_w >= 38
+    patched = img.copy()
+    for px in (250, 1920, 2060):
+        patched[1360:1410, px : px + 60] = (30, 120, 235)
+
+    cols = extreme_battle.detect_battle_columns_bgr(patched, scale=patched.shape[0] / 1440.0)
+    portraits = [c for c in cols if c["is_portrait"]]
+    assert len(portraits) == 7
+    vitals = [
+        extreme_battle.read_column_vitals_bgr(patched, c, scale=patched.shape[0] / 1440.0)
+        for c in portraits
+    ]
+    assert [sp for _, sp in vitals] == [45, 45, 45, 45, 17, 45, 45]
+    assert all(hp is not None and hp >= 100 for hp, _ in vitals)
+
+
 
 
 

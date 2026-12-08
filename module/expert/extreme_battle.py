@@ -487,7 +487,8 @@ def detect_battle_columns_bgr(frame_bgr: np.ndarray | None, scale: float = 1.0) 
     p_cxs: list[float] = []
     if orange_runs:
         median_orange_w = float(np.median([(e - s) / inv_scale for s, e, _, _ in orange_runs]))
-        if median_orange_w < 38.0:
+        wide_blue_orbs = [r for r in blue_runs if (r[1] - r[0]) / inv_scale >= 40.0 and r[3] >= 0.35]
+        if wide_blue_orbs or median_orange_w < 38.0:
             # 经典双环布局：橙环窄(w~27)为左侧 HP，蓝圈宽(w~53)为右侧 SP
             for s_b, e_b, bmid, bfill in blue_runs:
                 has_left_orange = any(60.0 <= (bmid - omid) / inv_scale <= 105.0 for _, _, omid, _ in orange_runs)
@@ -641,7 +642,7 @@ def _read_vitals_at_centers_bgr(
             if float(orange_mask.mean()) > 0.34:
                 return None
             blue_mask = (c_b > 110) & ((c_b - c_r) > 25)
-            if float(blue_mask.mean()) > 0.45:
+            if float(blue_mask.mean()) > 0.25:
                 return None
 
         def _run_int_ocr(roi_crop: np.ndarray) -> int | None:

@@ -152,6 +152,35 @@ def back_init_menu(*, allow_restart: bool = True):
             continue
         if auto.click_element("mirror/road_in_mir/to_window_assets.png", threshold=0.75):
             continue
+        if loop_count % 3 == 0 and getattr(auto, "screenshot", None) is not None:
+            pause_shot = auto.screenshot
+            pause_arr = (
+                np.asarray(pause_shot.convert("RGB"))
+                if hasattr(pause_shot, "convert")
+                else np.asarray(pause_shot)
+            )
+            if pause_arr.ndim >= 2 and pause_arr.size > 0:
+                pause_res = ocr.run(pause_arr)
+                p_txts_raw = getattr(pause_res, "txts", None)
+                p_boxes_raw = getattr(pause_res, "boxes", None)
+                p_txts = [str(t).strip() for t in p_txts_raw] if p_txts_raw is not None else []
+                p_boxes = list(p_boxes_raw) if p_boxes_raw is not None else []
+                p_joined = " ".join(p_txts)
+                if "迷宫进度" in p_joined or "Dungeon Progress" in p_joined:
+                    clicked_win = False
+                    for t_item, b_item in zip(p_txts, p_boxes):
+                        if any(k in t_item for k in ("返回玻璃", "返回主", "Window")):
+                            try:
+                                cx_b = int(round(sum(float(p[0]) for p in b_item) / len(b_item)))
+                                cy_b = int(round(sum(float(p[1]) for p in b_item) / len(b_item)))
+                                auto.mouse_click(cx_b, cy_b)
+                                auto.sleep(0.8)
+                                clicked_win = True
+                                break
+                            except Exception:
+                                continue
+                    if clicked_win:
+                        continue
         if auto.find_element("mirror/road_in_mir/legend_assets.png"):
             auto.click_element("mirror/road_in_mir/setting_assets.png")
             continue
