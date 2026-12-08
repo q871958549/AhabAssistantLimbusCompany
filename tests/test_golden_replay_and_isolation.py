@@ -1744,6 +1744,46 @@ def test_true_rgb_classic_wide_orange_glow_does_not_shift_hp_onto_sp() -> None:
     assert all(hp is not None and hp >= 100 for hp, _ in vitals)
 
 
+def test_extreme_battle_detects_mirror_settlement_as_victory(monkeypatch) -> None:
+    """F5/F15 Boss 击杀后若立即跳至战斗统计/领奖或无尽模式弹窗，应直接判定为 victory 而非干等超时。"""
+    frame = np.full((1440, 2560, 3), 25, dtype=np.uint8)
+    monkeypatch.setattr(
+        extreme_battle,
+        "_default_ocr_text",
+        lambda crop: "战斗统计 领取奖励" if crop.shape[0] > 400 else "",
+    )
+    assert extreme_battle._detect_screen_phase(frame, 1.0) == "victory"
+
+    monkeypatch.setattr(extreme_battle, "_safe_color_screenshot", lambda retries=1: frame)
+    monkeypatch.setattr(extreme_battle, "_detect_screen_phase", lambda _f, _s: "animating")
+    monkeypatch.setattr(extreme_battle, "_save_debug_jpeg", lambda *_a, **_kw: None)
+    monkeypatch.setattr(extreme_battle.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(
+        extreme_battle,
+        "auto",
+        SimpleNamespace(
+            input_handler=SimpleNamespace(key_press=lambda _k: None),
+            find_element=lambda asset, *_a, **_kw: (
+                (1280, 720)
+                if asset == "mirror/claim_reward/battle_statistics_assets.png"
+                else False
+            ),
+            mouse_click=lambda *_a, **_kw: None,
+        ),
+    )
+
+    cfg_test = extreme_battle.ExtremeBattleConfig(
+        max_turns=3,
+        turn_poll_interval_sec=0.0,
+        turn_poll_timeout_sec=5.0,
+        enable_post_p_tactics=False,
+        enable_focused_redirect=False,
+    )
+    summary = extreme_battle.run_extreme_battle(5, advisor=None, config=cfg_test)
+    assert summary.outcome == "victory"
+    assert summary.turns == 0
+
+
 
 
 

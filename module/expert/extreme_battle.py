@@ -1280,8 +1280,24 @@ def _detect_screen_phase(frame: np.ndarray | None, scale: float) -> str:
         min(w - 1, int(round(600 * scale))) : min(w, int(round(1950 * scale))),
     ]
     txt_mid = _default_ocr_text(mid_crop)
-    if "VICTORY" in txt_mid.upper() or any(
-        k in txt_mid for k in ("战斗胜利", "优秀员工", "遭遇战奖励", "奖励卡", "获得E.G.O", "平行叠加")
+    upper_mid = txt_mid.upper()
+    if any(
+        k in upper_mid
+        for k in ("VICTORY", "BATTLE STATISTICS", "CLAIM REWARDS", "EXPLORATION COMPLETE")
+    ) or any(
+        k in txt_mid
+        for k in (
+            "战斗胜利",
+            "优秀员工",
+            "遭遇战奖励",
+            "奖励卡",
+            "获得E.G.O",
+            "平行叠加",
+            "战斗统计",
+            "领取奖励",
+            "探索完成",
+            "探索成功",
+        )
     ):
         return "victory"
     if "DEFEAT" in txt_mid.upper() or any(
@@ -1436,6 +1452,10 @@ def run_extreme_battle(
                 or auto.find_element("mirror/shop/shop_coins_assets.png")
                 or auto.find_element("event/skip_assets.png")
                 or auto.find_element("mirror/theme_pack/feature_theme_pack_assets.png")
+                or auto.find_element("mirror/infinity_mirror_assets.png")
+                or auto.find_element("mirror/claim_reward/battle_statistics_assets.png")
+                or auto.find_element("mirror/claim_reward/claim_rewards_assets.png")
+                or auto.find_element("mirror/claim_reward/complete_mirror_100%_assets.png")
             ):
                 phase = "victory"
                 break
