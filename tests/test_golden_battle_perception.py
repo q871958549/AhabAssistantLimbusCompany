@@ -1,0 +1,94 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+import cv2
+import pytest
+
+from module.expert.extreme_battle import (
+    _classify_ribbon_at_cx_bgr,
+    detect_battle_columns_bgr,
+    read_column_vitals_bgr,
+)
+from tasks.mirror.in_shop import detect_revivable_sinner_slots
+
+GOLDEN_DIR = Path(__file__).resolve().parent / "fixtures" / "golden"
+
+_BAD_LABELS = {"劣势", "绝对劣势"}
+
+
+@pytest.mark.parametrize(
+    ("filename", "expected_bad_indices"),
+    [
+        ("run4_f11_t2_p.png", {1, 2, 3, 4, 5, 6}),
+        ("run5_f8_p.png", {0, 2, 3, 5}),
+        ("rien_opt_t1_p.png", {0, 1, 2, 5, 6}),
+        ("live_s8_unopposed.png", {0}),
+    ],
+)
+def test_golden_battle_columns_and_clash_classification(
+    filename: str, expected_bad_indices: set[int]
+) -> None:
+    """Real Classic & Season-8 2560x1440 screenshots yield 7 true portraits and 0 clash drift."""
+    img = cv2.imread(str(GOLDEN_DIR / filename))
+    assert img is not None, f"Missing golden fixture: {filename}"
+    scale = img.shape[0] / 1440.0
+
+    cols = detect_battle_columns_bgr(img, scale=scale)
+    assert len(cols) == 7
+    assert all(bool(col["is_portrait"]) for col in cols)
+
+    verdicts = [
+        _classify_ribbon_at_cx_bgr(
+            img,
+            ribbon_cx_1440=float(col["ribbon_x"]),
+            col_x_1440=float(col["cx"]),
+            scale=scale,
+        )
+        for col in cols
+    ]
+    bad_indices = {idx for idx, verdict in enumerate(verdicts) if verdict in _BAD_LABELS}
+    assert bad_indices == expected_bad_indices, f"{filename}: verdicts={verdicts}"
+
+
+def test_golden_battle_vitals_classic_and_season8() -> None:
+    """True-RGB Classic and Season-8 screenshots decode low HP and SP accurately."""
+    s8_img = cv2.imread(str(GOLDEN_DIR / "live_s8_unopposed.png"))
+    assert s8_img is not None
+    s8_cols = detect_battle_columns_bgr(s8_img, scale=s8_img.shape[0] / 1440.0)
+    s8_vitals = [read_column_vitals_bgr(s8_img, col, scale=s8_img.shape[0] / 1440.0) for col in s8_cols]
+    assert [sp for _, sp in s8_vitals] == [45, 45, 15, 45, 45, 45, 45]
+    assert [hp for hp, _ in s8_vitals] == [296, 143, 185, 263, 30, 113, 191]
+
+    classic_img = cv2.imread(str(GOLDEN_DIR / "run4_f11_t2_p.png"))
+    assert classic_img is not None
+    classic_cols = detect_battle_columns_bgr(classic_img, scale=classic_img.shape[0] / 1440.0)
+    classic_vitals = [
+        read_column_vitals_bgr(classic_img, col, scale=classic_img.shape[0] / 1440.0)
+        for col in classic_cols
+    ]
+    assert [sp for _, sp in classic_vitals] == [45, 45, 45, 45, 17, 45, 45]
+    assert classic_vitals[0][0] == 305
+    assert classic_vitals[3][0] == 241
+    assert classic_vitals[4][0] == 246
+
+
+def test_golden_shop_revive_screen2_slots() -> None:
+    """Screen-2 '选择要复活' true-RGB screenshot identifies all 6 dead slots even without blue SP."""
+    shop_img = cv2.imread(str(GOLDEN_DIR / "shop_revive_screen2.png"))
+    assert shop_img is not None
+    slots = detect_revivable_sinner_slots(shop_img)
+    assert [idx for idx, _, _ in slots] == [1, 2, 5, 6, 9, 11]
+
+    # Simulate a sinner dying at SP <= 0 on dead slot 5 by masking out blue SP orb pixels
+    no_blue_sp_img = shop_img.copy()
+    h, w = no_blue_sp_img.shape[:2]
+    scale = h / 1440.0
+    cx5 = int(round((182.0 + 5 * 155.5) * scale))
+    y1, y2 = int(0.865 * h), int(0.955 * h)
+    x1, x2 = max(0, cx5 - int(round(65 * scale))), min(w, cx5 + int(round(65 * scale)))
+    roi = no_blue_sp_img[y1:y2, x1:x2]
+    blue = roi[:, :, 0].astype(int)
+    red = roi[:, :, 2].astype(int)
+    roi[(blue > 95) & ((blue - red) > 30)] = (40, 40, 40)
+    assert [idx for idx, _, _ in detect_revivable_sinner_slots(no_blue_sp_img)] == [1, 2, 5, 6, 9, 11]

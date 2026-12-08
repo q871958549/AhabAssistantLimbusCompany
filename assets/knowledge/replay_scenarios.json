@@ -584,6 +584,117 @@
       "expected_ally_actions": [
         {"ally_slot_id": 0, "action": "counter"}
       ]
+    },
+    {
+      "kind": "shop",
+      "name": "Run11流血合成规划：购入烟霾与铁丝网并合成血雾",
+      "state": {
+        "floor": 3,
+        "cost": 480,
+        "archetype": "bleed",
+        "owned_gifts": ["红染棉花"],
+        "shop_items": [
+          {
+            "slot": 0,
+            "name": "烟霾与铁丝网",
+            "price": 180,
+            "tier": 2,
+            "owned": false,
+            "enhanced_level": 0
+          },
+          {
+            "slot": 1,
+            "name": "四叶草",
+            "price": 180,
+            "tier": 2,
+            "owned": false,
+            "enhanced_level": 0
+          }
+        ],
+        "refresh_cost": 80,
+        "free_refreshes": 1
+      },
+      "expected_actions": ["buy", "synthesize"]
+    },
+    {
+      "kind": "shop",
+      "name": "Run11通用合成规划：购入粉碎的记忆并合成月之记忆",
+      "state": {
+        "floor": 6,
+        "cost": 650,
+        "archetype": "bleed",
+        "owned_gifts": ["切开的记忆", "洞穿的记忆"],
+        "shop_items": [
+          {
+            "slot": 0,
+            "name": "粉碎的记忆",
+            "price": 280,
+            "tier": 3,
+            "owned": false,
+            "enhanced_level": 0
+          }
+        ],
+        "refresh_cost": 80,
+        "free_refreshes": 1
+      },
+      "expected_actions": ["buy", "synthesize"]
+    },
+    {
+      "kind": "pack",
+      "name": "Run10实录F6卡包选择：纷繁优于凄惨的与束缚的(卡塞蒂)",
+      "request": {
+        "floor": 6,
+        "hard_mode": true,
+        "archetype": "bleed",
+        "owned_gifts": ["红染棉花"],
+        "refreshes_left": 0,
+        "candidates": [
+          {
+            "index": 0,
+            "name": "纷繁",
+            "reward_gifts": []
+          },
+          {
+            "index": 1,
+            "name": "凄惨的",
+            "reward_gifts": []
+          },
+          {
+            "index": 2,
+            "name": "束缚的",
+            "reward_gifts": []
+          }
+        ]
+      },
+      "expected_recommended_index": 0
+    },
+    {
+      "kind": "trial",
+      "name": "Run10第8层苦难避雷：拒绝破坏力IV加硬币威力",
+      "request": {
+        "floor": 8,
+        "archetype": "bleed",
+        "owned_gifts": ["血雾"],
+        "ledger": {
+          "coin_power": 1,
+          "clash_power": 1
+        },
+        "choices": [
+          {
+            "index": 0,
+            "gift_name": "魔方",
+            "gift_tier": 2,
+            "trial_text": "获得E.G.O饰品\n魔方\n追加的苦难\n敌方等级增加\n+2\n破坏力IV"
+          },
+          {
+            "index": 1,
+            "gift_name": "急救包",
+            "gift_tier": 2,
+            "trial_text": "获得E.G.O饰品\n急救包\n追加的苦难\n体力上限 +25%"
+          }
+        ]
+      },
+      "expected_recommended_index": 1
     }
   ]
 }

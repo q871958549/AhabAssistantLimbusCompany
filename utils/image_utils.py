@@ -234,6 +234,8 @@ class ImageUtils:
                 height, width = shape
             elif len(shape) == 3:
                 height, width, _ = shape
+            else:
+                return None
             if model == "normal":
                 if bbox:
                     bbox = (

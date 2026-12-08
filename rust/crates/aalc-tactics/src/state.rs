@@ -232,6 +232,8 @@ pub struct BattleState {
     pub priority_parts: Vec<String>,
     #[serde(default)]
     pub preserve_sin: SinPool,
+    #[serde(default)]
+    pub preferred_sins: Vec<Sin>,
     #[serde(default = "default_true")]
     pub use_playbook: bool,
 }

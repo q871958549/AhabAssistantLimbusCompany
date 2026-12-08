@@ -93,6 +93,9 @@ class TeamSetting(BaseModel):
     use_starlight: bool = False
     """开局星光换钱"""
 
+    shop_fuse_use_starlight: bool | None = None
+    """商店激进合成是否消耗星芒（None 时兼容回退至 use_starlight）"""
+
     aggressive_also_enhance: bool = False
     """激进合成期间也升级饰品"""
 

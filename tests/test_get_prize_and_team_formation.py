@@ -629,6 +629,51 @@ def test_read_thread_daily_bonus_handles_ocr_fraction_and_gold_bars(monkeypatch)
     assert luxcavation._read_thread_daily_bonus(1.0) is None
 
 
+def test_read_thread_daily_bonus_rejects_swapped_cyan_and_handles_flipped_full_ocr(monkeypatch):
+    from tasks.daily import luxcavation
+
+    monkeypatch.setattr(luxcavation.cfg, "set_win_size", 1440)
+
+    def make_bar_shot(slot_color: tuple[int, int, int]):
+        img = Image.new("RGB", (2560, 1440), (30, 25, 20))
+        arr = np.array(img)
+        for x1, x2 in luxcavation._THREAD_BONUS_BAR_SLOTS_X_REF:
+            arr[luxcavation._THREAD_BONUS_BAR_Y_REF[0] : luxcavation._THREAD_BONUS_BAR_Y_REF[1], x1:x2] = slot_color
+        return Image.fromarray(arr)
+
+    # 1. OCR 将倒置 "3/3" 误识为 "E/E"，正常金色进度条读出 (3, 3)
+    monkeypatch.setattr(luxcavation.auto, "screenshot", make_bar_shot((215, 178, 30)), raising=False)
+    monkeypatch.setattr(
+        luxcavation.auto,
+        "find_text_element",
+        lambda _t, my_crop=None, only_text=False: ["E/E", "每日加成"] if only_text else None,
+    )
+    assert luxcavation._read_thread_daily_bonus(1.0) == (3, 3)
+
+    # 2. 若进度条被红蓝反转为蓝青色 (30, 178, 215)，金条计数返回 None 绝不误报 0/3
+    cyan_shot = make_bar_shot((30, 178, 215))
+    assert luxcavation._count_thread_bonus_gold_bars(cyan_shot, 1.0) is None
+    monkeypatch.setattr(luxcavation.auto, "screenshot", cyan_shot, raising=False)
+    assert luxcavation._read_thread_daily_bonus(1.0) == (3, 3)
+
+    # 3. 纯黑 / 高亮空白非金条区域不得触发 0/3，必须返回 None；仅真实暗槽才返回 0/3
+    monkeypatch.setattr(
+        luxcavation.auto,
+        "find_text_element",
+        lambda _t, my_crop=None, only_text=False: ["每日加成"] if only_text else None,
+    )
+    for bad_color in ((0, 0, 0), (200, 200, 200)):
+        bad_shot = make_bar_shot(bad_color)
+        assert luxcavation._count_thread_bonus_gold_bars(bad_shot, 1.0) is None
+        monkeypatch.setattr(luxcavation.auto, "screenshot", bad_shot, raising=False)
+        assert luxcavation._read_thread_daily_bonus(1.0) is None
+
+    unlit_shot = make_bar_shot((54, 36, 21))
+    assert luxcavation._count_thread_bonus_gold_bars(unlit_shot, 1.0) == 0
+    monkeypatch.setattr(luxcavation.auto, "screenshot", unlit_shot, raising=False)
+    assert luxcavation._read_thread_daily_bonus(1.0) == (0, 3)
+
+
 def test_prepare_continuous_combat_count_reads_ocr_and_tops_up(monkeypatch):
     from tasks.daily import luxcavation
 

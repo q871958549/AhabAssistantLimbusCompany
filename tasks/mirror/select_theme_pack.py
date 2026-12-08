@@ -1,9 +1,33 @@
+import numpy as np
+
 from module.automation import TextMatchResult, auto
 from module.config import cfg, theme_list
 from module.decorator.decorator import begin_and_finish_time_log
 from module.logger import log
 from tasks.base.back_init_menu import back_init_menu
 from utils.path_manager import path_manager
+
+
+def _is_refresh_button_active(screenshot, pos, scale: float) -> bool:
+    """检查卡包刷新按钮区域是否为亮白可点状态（灰显不可点返回 False）。"""
+    if screenshot is None or pos is None:
+        return True
+    try:
+        arr = np.asarray(screenshot)
+        if arr.ndim < 2 or arr.size == 0:
+            return True
+        h, w = arr.shape[:2]
+        cx, cy = int(round(pos[0])), int(round(pos[1]))
+        half_w = max(24, int(round(130 * scale)))
+        half_h = max(12, int(round(26 * scale)))
+        x1, x2 = max(0, cx - half_w), min(w, cx + half_w)
+        y1, y2 = max(0, cy - half_h), min(h, cy + half_h)
+        if x2 <= x1 or y2 <= y1:
+            return True
+        crop = arr[y1:y2, x1:x2]
+        return float(np.percentile(crop, 95)) >= 80.0 and float(crop.max()) >= 100.0
+    except Exception:
+        return True
 
 
 def get_theme_pack_difficulty():
@@ -63,6 +87,29 @@ def select_theme_pack(
     refresh_times = 3
     if auto.find_element("mirror/road_in_mir/legend_assets.png", take_screenshot=True):
         return
+    def _commit_pack_pick(pack_pos, chosen_name: str, note: str) -> None:
+        auto.mouse_drag_down(pack_pos[0], pack_pos[1])
+        log.debug(f"选择卡包: {pack_pos}")
+        auto.sleep(3)
+        still_on_pack = bool(auto.find_element("mirror/theme_pack/feature_theme_pack_assets.png", take_screenshot=True))
+        if still_on_pack:
+            retry_y = min(cfg.set_win_size - 80, pack_pos[1] + int(40 * scale))
+            auto.mouse_drag_down(pack_pos[0], retry_y)
+            log.debug(f"主题卡包拖拽未离开选择页，二次重试: {(pack_pos[0], retry_y)}")
+            auto.sleep(2.5)
+            still_on_pack = bool(
+                auto.find_element("mirror/theme_pack/feature_theme_pack_assets.png", take_screenshot=True)
+            )
+        if expert_advisor is not None and hasattr(expert_advisor, "record_action_verification"):
+            expert_advisor.record_action_verification(
+                floor=floor or 1,
+                stage="theme_pack",
+                action=chosen_name,
+                verified=not still_on_pack,
+                screenshot=auto.screenshot,
+            )
+        log.info(note)
+
     while True:
         auto.check_stop()
         # 自动截图
@@ -76,11 +123,7 @@ def select_theme_pack(
                     find_type="image_with_multiple_targets",
                 ):
                     all_theme_pack.sort(key=lambda pos: (pos[0], pos[1]))
-                    auto.mouse_drag_down(all_theme_pack[0][0], all_theme_pack[0][1])
-                    log.debug(f"选择卡包: {all_theme_pack[0]}")
-                    auto.sleep(3)
-                    msg = "此次主题包选择了最左边的（活动）卡包"
-                    log.info(msg)
+                    _commit_pack_pick(all_theme_pack[0], "event_pack", "此次主题包选择了最左边的（活动）卡包")
                     return
             weight_list = []
             pack_name = []
@@ -89,8 +132,8 @@ def select_theme_pack(
                 find_type="image_with_multiple_targets",
                 take_screenshot=True,
             ):
+                all_theme_pack.sort(key=lambda pos: (pos[0], pos[1]))
                 if floor == 5 and cfg.skip_event_pack:
-                    all_theme_pack.sort(key=lambda pos: (pos[0], pos[1]))
                     all_theme_pack.pop(0)  # 删除最左边的卡包
                 for pack in all_theme_pack:
                     top_left = (
@@ -109,29 +152,45 @@ def select_theme_pack(
                     else:
                         theme_pack_weight = unknown_weight
                         theme_pack_name = "unknown"
+                        try:
+                            raw_lines = auto.find_text_element("", my_crop=crop, only_text=True)
+                            if isinstance(raw_lines, list):
+                                joined = " ".join(str(t).strip() for t in raw_lines if str(t).strip())
+                                if joined:
+                                    theme_pack_name = joined[:24]
+                        except Exception:
+                            pass
 
                     weight_list.append(theme_pack_weight)  # 采用最大值的形式，权重越大，优先级越高
                     pack_name.append(theme_pack_name)
 
                 skip_legacy_pick = False
+                refresh_pos = auto.find_element("mirror/theme_pack/refresh_assets.png")
+                effective_refreshes = (
+                    max(0, refresh_times)
+                    if (refresh_times > 0 and _is_refresh_button_active(auto.screenshot, refresh_pos, scale))
+                    else 0
+                )
+                if effective_refreshes == 0:
+                    refresh_times = 0
                 if expert_advisor is not None and expert_advisor.is_enabled and pack_name:
                     expert_choice = expert_advisor.choose_theme_pack(
                         floor=floor or 1,
                         hard_mode=bool(hard_mode),
                         pack_names=pack_name,
                         legacy_weights=weight_list,
-                        refreshes_left=max(0, refresh_times),
+                        refreshes_left=effective_refreshes,
                         preferred_threshold=int(theme_list.preferred_thresholds),
                         screenshot=auto.screenshot,
                     )
                     if expert_choice is not None:
                         best_idx, should_refresh = expert_choice
                         if not should_refresh:
-                            pack = all_theme_pack[best_idx]
-                            auto.mouse_drag_down(pack[0], pack[1])
-                            log.debug(f"选择卡包: {pack}")
-                            auto.sleep(3)
-                            log.info(f"Rust 专家选定卡包：{pack_name[best_idx]}")
+                            _commit_pack_pick(
+                                all_theme_pack[best_idx],
+                                pack_name[best_idx],
+                                f"Rust 专家选定卡包：{pack_name[best_idx]}",
+                            )
                             return
                         log.info("Rust 专家判定当前卡包全劣且剩余可刷新，准备刷新主题卡包")
                         skip_legacy_pick = True
@@ -142,12 +201,11 @@ def select_theme_pack(
                 # 如果存在权重最大值大于等于优选阈值的主题包，则选择该主题包
                 if not skip_legacy_pick and max_weight >= int(theme_list.preferred_thresholds):
                     max_index = weight_list.index(max_weight)
-                    pack = all_theme_pack[max_index]
-                    auto.mouse_drag_down(pack[0], pack[1])
-                    log.debug(f"选择卡包: {pack}")
-                    auto.sleep(3)
-                    msg = f"此次选择卡包关键词：{pack_name[max_index]}"
-                    log.info(msg)
+                    _commit_pack_pick(
+                        all_theme_pack[max_index],
+                        pack_name[max_index],
+                        f"此次选择卡包关键词：{pack_name[max_index]}",
+                    )
                     return
 
         except Exception as e:
@@ -159,10 +217,14 @@ def select_theme_pack(
                 break
             continue
 
-        if refresh_times >= 0 and auto.click_element("mirror/theme_pack/refresh_assets.png"):
+        refresh_pos = auto.find_element("mirror/theme_pack/refresh_assets.png") if refresh_times > 0 else None
+        if refresh_pos and not _is_refresh_button_active(auto.screenshot, refresh_pos, scale):
+            log.info("主题卡包刷新按钮已灰显，不再重复刷新")
+            refresh_times = 0
+        if refresh_times > 0 and auto.click_element("mirror/theme_pack/refresh_assets.png"):
             refresh_times -= 1
             auto.mouse_to_blank()
-            auto.sleep(1)
+            auto.sleep(1.5)
             continue
         if refresh_times >= 0 and loop_count < 15:
             auto.mouse_to_blank(move_back=False)
@@ -172,13 +234,11 @@ def select_theme_pack(
             try:
                 max_weight = max(weight_list)
                 max_index = weight_list.index(max_weight)
-                pack = all_theme_pack[max_index]
-                auto.mouse_drag_down(pack[0], pack[1])
-                log.debug(f"选择卡包: {pack}")
-                auto.sleep(3)
-                log.debug("无匹配最低阈值的主题包，选择最高权重主题包")
-                msg = f"无匹配最低阈值的主题包，选择最高权重主题包\n此次选择卡包关键词：{pack_name[max_index]}"
-                log.info(msg)
+                _commit_pack_pick(
+                    all_theme_pack[max_index],
+                    pack_name[max_index],
+                    f"无匹配最低阈值的主题包，选择最高权重主题包\n此次选择卡包关键词：{pack_name[max_index]}",
+                )
                 return
             except Exception as e:
                 log.error(f"选择主题包出错:{e},尝试回到初始界面")

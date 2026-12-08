@@ -16,6 +16,7 @@ _THREAD_BONUS_BAR_Y_REF = (124, 136)
 _THREAD_BONUS_BAR_SLOTS_X_REF = ((975, 1079), (1108, 1213), (1241, 1346))
 _THREAD_BONUS_FRACTION_RE = re.compile(r"([0-3])\s*/\s*([1-3])")
 _THREAD_BONUS_OCR_NOISE_RE = re.compile(r"([0-3])\s*/?\s*月")
+_THREAD_BONUS_FLIPPED_FULL_RE = re.compile(r"^(?:E\s*/\s*E|3\s*/\s*E|E\s*/\s*3)$", re.IGNORECASE)
 _EXP_LEFT_TAB_ROI_REF = (60, 420, 440, 620)
 _THREAD_MODAL_LIST_ROI_REF = (840, 440, 1765, 1065)
 _THREAD_MODAL_CONSUME_COL_ROI_REF = (1480, 430, 1740, 1110)
@@ -224,14 +225,17 @@ def _parse_thread_bonus_texts(texts) -> tuple[int | None, int | None, bool]:
         noise = _THREAD_BONUS_OCR_NOISE_RE.search(text)
         if noise and hint is None:
             hint = int(noise.group(1))
+        if has_label and hint is None and _THREAD_BONUS_FLIPPED_FULL_RE.match(text.strip()):
+            hint = _THREAD_DAILY_BONUS_TOTAL
     return None, hint, has_label
 
 
 def _count_thread_bonus_gold_bars(screenshot, scale: float) -> int | None:
-    """读取每日加成下方 3 格金色进度条点亮数（须从左向右连续点亮）。"""
+    """读取每日加成下方 3 格金色进度条点亮数（须从左向右连续点亮；拒绝蓝青反色与空白过渡帧）。"""
     if screenshot is None or getattr(screenshot, "mode", None) == "L" or not hasattr(screenshot, "crop"):
         return None
     lit: list[bool] = []
+    slot_lumas: list[float] = []
     for x1, x2 in _THREAD_BONUS_BAR_SLOTS_X_REF:
         roi = _scaled_roi((x1, _THREAD_BONUS_BAR_Y_REF[0], x2, _THREAD_BONUS_BAR_Y_REF[1]), scale, screenshot)
         if roi is None:
@@ -241,9 +245,16 @@ def _count_thread_bonus_gold_bars(screenshot, scale: float) -> int | None:
             return None
         r, g, b = patch[:, :, 0], patch[:, :, 1], patch[:, :, 2]
         gold = (r > 170) & (g > 120) & (b < 100) & (r - b > 80)
+        swapped_cyan = (b > 170) & (g > 120) & (r < 100) & (b - r > 80)
+        if float(swapped_cyan.mean()) >= 0.40:
+            log.warning("检测到纺锤本每日加成条呈蓝青色（疑似截图红蓝通道反转），放弃进度条计数")
+            return None
+        slot_lumas.append(float(patch[:, :, :3].mean()))
         lit.append(float(gold.mean()) >= 0.40)
     count = sum(lit)
     if lit != [idx < count for idx in range(len(lit))]:
+        return None
+    if count == 0 and not all(5.0 <= luma <= 130.0 for luma in slot_lumas):
         return None
     return count
 
@@ -278,6 +289,9 @@ def _read_thread_daily_bonus(scale: float) -> tuple[int, int] | None:
     if has_label or hint is not None:
         color_shot = _capture_color_screenshot()
         bars = _count_thread_bonus_gold_bars(color_shot, scale)
+        if bars == 0 and hint == _THREAD_DAILY_BONUS_TOTAL:
+            log.warning("每日加成 OCR('E/E')与进度条(0/3)冲突，按未耗尽处理避免误跳过日常")
+            return _THREAD_DAILY_BONUS_TOTAL, _THREAD_DAILY_BONUS_TOTAL
         if bars is not None:
             return bars, _THREAD_DAILY_BONUS_TOTAL
     if hint is not None and has_label:

@@ -22,10 +22,12 @@ from module.config import cfg
 from module.logger import log
 from module.ocr import ocr
 
-# 2560x1440 基准下的 7 个罪人头像/技能槽横向中心坐标与斜向拼点标签中心
+# 2560x1440 基准下的 7 个罪人头像/技能槽默认坐标及动态列点阵参数
 _SLOT_X_1440 = (730, 895, 1060, 1225, 1390, 1555, 1720)
 _RIBBON_X_1440 = (789, 942, 1096, 1249, 1403, 1557, 1711)
 _SLOT_PORTRAIT_Y_1440 = 1305
+_LATTICE_CENTER_1440 = 1206.5
+_LATTICE_PITCH_1440 = 162.125
 
 
 @dataclass(frozen=True)
@@ -37,8 +39,15 @@ class ExtremeBattleConfig:
     morositas_min_hopeless: int = 5
     long_press_sec: float = 0.95
     turn_poll_interval_sec: float = 1.5
-    turn_poll_timeout_sec: float = 240.0
+    turn_poll_timeout_sec: float = 120.0
     debug_dir: str | None = None
+    proactive_heal_hp: int = 55
+    proactive_sp_threshold: int = -5
+    proactive_heal_cooldown_turns: int = 3
+    enable_post_p_tactics: bool = True
+    enable_resonance_toggle: bool = False
+    enable_focused_redirect: bool | None = None
+    combat_tier: str = "auto"
 
 
 @dataclass
@@ -50,10 +59,52 @@ class ExtremeBattleSummary:
     ego_overrides: int = 0
     morositas_used: bool = False
     outcome: str = "victory"
+    proactive_heals: int = 0
+    proactive_sp_egos: int = 0
+    resonance_toggles: int = 0
+    min_hp_seen: int | None = None
+    focused_redirects: int = 0
     turn_logs: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+_HEAL_EGO_KEYWORDS: tuple[str, ...] = ("液囊", "水袋", "执行", "荆棘花园", "提灯", "低泣", "我出剪刀")
+_SP_EGO_KEYWORDS: tuple[str, ...] = ("液囊", "表象放射器", "太虚幻境", "空即是色", "盲目")
+_AOE_BURST_EGO_KEYWORDS: tuple[str, ...] = (
+    "水袋",
+    "液囊",
+    "第四根火柴",
+    "火柴之焰",
+    "三千大世界",
+    "表象放射器",
+    "太虚幻境",
+    "乌瞰刀",
+    "盲目",
+    "黑檀",
+    "黑枝",
+    "拘束",
+    "提灯",
+    "狐雨",
+    "执行",
+    "荆棘花园",
+    "覆水难收",
+)
+_ARCHETYPE_PREFERRED_SINS: dict[str, list[str]] = {
+    "bleed": ["lust", "envy"],
+    "burn": ["wrath", "lust"],
+    "poise": ["pride", "envy"],
+    "tremor": ["sloth", "wrath"],
+    "rupture": ["gluttony", "gloom"],
+    "sinking": ["gloom", "envy"],
+    "charge": ["envy", "gloom"],
+    "slash": ["lust", "wrath", "pride"],
+}
+
+_SLOT_HP_CX_1440 = (688, 849, 1010, 1174, 1336, 1500, 1660)
+_SLOT_SP_CX_1440 = (762, 924, 1086, 1249, 1409, 1572, 1734)
+_SIN_ORDER = ("wrath", "lust", "sloth", "gluttony", "gloom", "pride", "envy")
 
 
 def _scale() -> float:
@@ -69,10 +120,10 @@ def _default_ocr_text(crop_bgr: np.ndarray, ocr_fn: Callable[[np.ndarray], Any] 
         return res
     if hasattr(res, "txts"):
         txts = getattr(res, "txts", None)
-        return " ".join(str(t) for t in txts) if txts else ""
+        return " ".join(str(t) for t in txts) if txts is not None else ""
     if isinstance(res, dict):
         txts = res.get("txts")
-        return " ".join(str(t) for t in txts) if txts else ""
+        return " ".join(str(t) for t in txts) if txts is not None else ""
     return str(res)
 
 
@@ -86,7 +137,7 @@ def _safe_color_screenshot(retries: int = 5) -> np.ndarray | None:
         if pil is not None:
             arr = np.array(pil)
             if arr.ndim == 3 and arr.shape[2] == 4:
-                return cv2.cvtColor(arr, cv2.COLOR_BGRA2BGR)
+                return cv2.cvtColor(arr, cv2.COLOR_RGBA2BGR)
             if arr.ndim == 3:
                 return cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)
             if arr.ndim == 2:
@@ -179,95 +230,585 @@ def _save_debug_jpeg(frame_bgr: np.ndarray | None, out_path: Path) -> None:
     cv2.imwrite(str(out_path), resized, [cv2.IMWRITE_JPEG_QUALITY, 80])
 
 
+def _perspective_ribbon_x_1440(cx_1440: float) -> float:
+    """按屏幕横坐标线性透视修正技能栏右下角拼点条中心 X（1440p 基准）。"""
+    return float(cx_1440) + 42.5 - 0.028 * (float(cx_1440) - _LATTICE_CENTER_1440)
+
+
+def _parse_ribbon_text(txt: str, crimson_px: int = 0, scale2: float = 1.0) -> str | None:
+    """解析拼点条 OCR 文本：正向词优先于负面词，容忍轻微残缺字。"""
+    if not txt:
+        return None
+    if any(k in txt for k in ("绝对优势", "优势", "单方面", "攻击", "反击", "均势")) or (
+        "优" in txt and "劣" not in txt
+    ):
+        return "favorable"
+    if "绝对劣势" in txt:
+        return "绝对劣势"
+    if "劣势" in txt or ("劣" in txt and "优" not in txt):
+        return "绝对劣势" if ("绝" in txt or "对" in txt) else "劣势"
+    if "绝" in txt and "优" not in txt and ("势" in txt or crimson_px >= int(round(120 * scale2))):
+        return "绝对劣势"
+    return None
+
+
+def _classify_ribbon_at_cx_bgr(
+    frame_bgr: np.ndarray | None,
+    ribbon_cx_1440: float,
+    col_x_1440: float,
+    scale: float = 1.0,
+    ocr_fn: Callable[[np.ndarray], Any] | None = None,
+) -> str:
+    """精确去斜裁剪并识别单个技能列（含上下排）的拼点标签，修复『绝』字误判与上排偏心漏检。"""
+    if (
+        frame_bgr is None
+        or getattr(frame_bgr, "size", 0) == 0
+        or frame_bgr.ndim < 3
+    ):
+        return "unknown"
+
+    h, w = frame_bgr.shape[:2]
+    cx = int(round(ribbon_cx_1440 * scale))
+    sx = int(round(col_x_1440 * scale))
+
+    top_box = frame_bgr[
+        max(0, min(h - 1, int(round(1035 * scale)))) : max(1, min(h, int(round(1125 * scale)))),
+        max(0, min(w - 1, sx - int(round(42 * scale)))) : max(1, min(w, sx + int(round(42 * scale)))),
+    ]
+    bot_box = frame_bgr[
+        max(0, min(h - 1, int(round(1150 * scale)))) : max(1, min(h, int(round(1240 * scale)))),
+        max(0, min(w - 1, sx - int(round(42 * scale)))) : max(1, min(w, sx + int(round(42 * scale)))),
+    ]
+    top_std = float(top_box.std()) if top_box.size else 0.0
+    bot_std = float(bot_box.std()) if bot_box.size else 0.0
+    top_mean = float(top_box.mean()) if top_box.size else 0.0
+    bot_mean = float(bot_box.mean()) if bot_box.size else 0.0
+    top_max = float(top_box.max()) if top_box.size else 0.0
+    top_active = (top_std > bot_std * 1.08 and top_mean > 40.0) or (bot_mean < 48.0 and top_max > 60.0)
+
+    half_w = max(8, int(round(72 * scale)))
+    half_h = max(8, int(round(44 * scale)))
+    s_w = max(8, int(round(58 * scale)))
+    s_h = max(4, int(round(14 * scale)))
+    pad_y = max(8, int(round(20 * scale)))
+    pad_x = max(12, int(round(28 * scale)))
+    scale2 = scale * scale
+
+    def _extract_strip(cy_1440: float) -> tuple[np.ndarray, int, int, int, int] | None:
+        cy = int(round(cy_1440 * scale))
+        x1, x2 = max(0, cx - half_w), min(w, cx + half_w)
+        y1, y2 = max(0, cy - half_h), min(h, cy + half_h)
+        patch = frame_bgr[y1:y2, x1:x2]
+        if patch.size == 0:
+            return None
+        ph, pw = patch.shape[:2]
+        rot_mat = cv2.getRotationMatrix2D((pw / 2.0, ph / 2.0), -28.0, 1.0)
+        rot = cv2.warpAffine(patch, rot_mat, (pw, ph), borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0))
+        strip = rot[
+            max(0, ph // 2 - s_h) : min(ph, ph // 2 + s_h),
+            max(0, pw // 2 - s_w) : min(pw, pw // 2 + s_w),
+        ]
+        if strip.size == 0:
+            return None
+        core = rot[
+            max(0, ph // 2 - max(4, int(round(11 * scale)))) : min(ph, ph // 2 + max(4, int(round(11 * scale)))),
+            max(0, pw // 2 - max(6, int(round(32 * scale)))) : min(pw, pw // 2 + max(8, int(round(52 * scale)))),
+        ]
+        if core.size == 0:
+            core = strip
+        cb = core[:, :, 0].astype(np.int16)
+        cg = core[:, :, 1].astype(np.int16)
+        cr = core[:, :, 2].astype(np.int16)
+        crimson = int(((cr > 130) & (cg < 85) & ((cr - cg) > 65)).sum())
+        gold = int(((cr > 165) & (cg >= 110) & (cb < 85) & ((cr - cb) > 95)).sum())
+        indigo = int(((cb > 145) & ((cb - cg) > 55) & ((cb - cr) > 55)).sum())
+        return strip, crimson, gold, indigo, int(core.shape[0] * core.shape[1])
+
+    def _pad_for_ocr(img_bgr: np.ndarray) -> np.ndarray:
+        up = cv2.resize(img_bgr, None, fx=3.0, fy=3.0, interpolation=cv2.INTER_CUBIC)
+        return cv2.copyMakeBorder(up, pad_y, pad_y, pad_x, pad_x, cv2.BORDER_CONSTANT, value=(0, 0, 0))
+
+    primary_cy = 1122.0 if top_active else 1189.0
+    if ocr_fn is not None:
+        ext = _extract_strip(primary_cy)
+        if ext is None:
+            return "favorable"
+        strip, crimson, _, _, _ = ext
+        r_bgr = cv2.cvtColor(strip[:, :, 2], cv2.COLOR_GRAY2BGR)
+        txt = _default_ocr_text(_pad_for_ocr(r_bgr), ocr_fn=ocr_fn)
+        return _parse_ribbon_text(txt, crimson_px=crimson, scale2=scale2) or "favorable"
+
+    cy_candidates = (1122.0, 1106.0, 1189.0) if top_active else (1189.0, 1122.0, 1106.0)
+    for idx_c, cy_cand in enumerate(cy_candidates):
+        ext = _extract_strip(cy_cand)
+        if ext is None:
+            continue
+        strip, crimson, gold, indigo, core_pixels = ext
+        if max(crimson, gold, indigo) < int(round(20 * scale2)):
+            # 白色/灰字「单方面攻击」同样需要跑一次彩图 OCR
+            txt_light = _default_ocr_text(_pad_for_ocr(strip), ocr_fn=None)
+            parsed = _parse_ribbon_text(txt_light, crimson_px=crimson, scale2=scale2)
+            if parsed is not None:
+                return parsed
+            continue
+
+        r_bgr = cv2.cvtColor(strip[:, :, 2], cv2.COLOR_GRAY2BGR)
+        parsed = _parse_ribbon_text(_default_ocr_text(_pad_for_ocr(r_bgr)), crimson_px=crimson, scale2=scale2)
+        if parsed is not None:
+            return parsed
+
+        parsed_col = _parse_ribbon_text(_default_ocr_text(_pad_for_ocr(strip)), crimson_px=crimson, scale2=scale2)
+        if parsed_col is not None:
+            return parsed_col
+
+        if indigo >= int(round(35 * scale2)):
+            inv_b = 255 - strip[:, :, 0]
+            parsed_inv_b = _parse_ribbon_text(
+                _default_ocr_text(_pad_for_ocr(cv2.cvtColor(inv_b, cv2.COLOR_GRAY2BGR))),
+                crimson_px=crimson,
+                scale2=scale2,
+            )
+            if parsed_inv_b is not None:
+                return parsed_inv_b
+
+            sb = strip[:, :, 0].astype(np.int16)
+            sg = strip[:, :, 1].astype(np.int16)
+            sr = strip[:, :, 2].astype(np.int16)
+            indigo_mask = (((sb > 140) & ((sb - sg) > 45) & ((sb - sr) > 25)).astype(np.uint8)) * 255
+            parsed_ind = _parse_ribbon_text(
+                _default_ocr_text(_pad_for_ocr(cv2.cvtColor(indigo_mask, cv2.COLOR_GRAY2BGR))),
+                crimson_px=crimson,
+                scale2=scale2,
+            )
+            if parsed_ind is not None:
+                return parsed_ind
+
+        if gold >= int(round(260 * scale2)) and gold > crimson:
+            return "favorable"
+        if (
+            crimson >= int(round(260 * scale2))
+            and gold < crimson * 0.35
+            and (crimson / max(1, core_pixels)) < 0.75
+        ):
+            return "绝对劣势"
+
+        if idx_c == 0 and max(crimson, gold) >= int(round(120 * scale2)):
+            break
+
+    return "favorable"
+
+
+def classify_column_ribbon_bgr(
+    frame_bgr: np.ndarray | None,
+    col_x_1440: float,
+    scale: float = 1.0,
+    ocr_fn: Callable[[np.ndarray], Any] | None = None,
+) -> str:
+    """按动态列横向中心识别拼点标签。"""
+    return _classify_ribbon_at_cx_bgr(
+        frame_bgr,
+        ribbon_cx_1440=_perspective_ribbon_x_1440(float(col_x_1440)),
+        col_x_1440=float(col_x_1440),
+        scale=scale,
+        ocr_fn=ocr_fn,
+    )
+
+
 def classify_slot_ribbon_bgr(
     frame_bgr: np.ndarray | None,
     slot_idx: int,
     scale: float = 1.0,
     ocr_fn: Callable[[np.ndarray], Any] | None = None,
 ) -> str:
-    """精确去斜裁剪并识别单个技能槽（含上下排）的拼点标签，避免红框误判与斜字漏判。"""
-    if (
-        frame_bgr is None
-        or getattr(frame_bgr, "size", 0) == 0
-        or frame_bgr.ndim < 3
-        or not (0 <= slot_idx < len(_RIBBON_X_1440))
-    ):
+    """兼容固定槽位索引的拼点标签识别入口。"""
+    if not (0 <= slot_idx < len(_RIBBON_X_1440)):
         return "unknown"
+    return _classify_ribbon_at_cx_bgr(
+        frame_bgr,
+        ribbon_cx_1440=float(_RIBBON_X_1440[slot_idx]),
+        col_x_1440=float(_SLOT_X_1440[slot_idx]),
+        scale=scale,
+        ocr_fn=ocr_fn,
+    )
+
+
+def detect_battle_columns_bgr(frame_bgr: np.ndarray | None, scale: float = 1.0) -> list[dict[str, Any]]:
+    """按蓝色理智圆圈与点阵节距动态定位当前回合底部全部技能列（兼容增援与多槽位伸展）。"""
+    if frame_bgr is None or getattr(frame_bgr, "size", 0) == 0 or frame_bgr.ndim < 3:
+        return []
 
     h, w = frame_bgr.shape[:2]
-    cx = int(round(_RIBBON_X_1440[slot_idx] * scale))
-    sx = int(round(_SLOT_X_1440[slot_idx] * scale))
+    y1 = max(0, min(h - 1, int(round(1355 * scale))))
+    y2 = max(y1 + 1, min(h, int(round(1415 * scale))))
+    x1 = max(0, min(w - 1, int(round(180 * scale))))
+    x2 = max(x1 + 1, min(w, int(round(2260 * scale))))
+    band = frame_bgr[y1:y2, x1:x2]
+    if band.size == 0:
+        return []
 
+    b = band[:, :, 0].astype(np.int16)
+    g = band[:, :, 1].astype(np.int16)
+    r = band[:, :, 2].astype(np.int16)
+    orange_sp_mask = (r > 175) & (g > 65) & (g < 175) & (b < 85) & ((r - b) > 105)
+    blue_sp_mask = (b > 135) & ((b - r) > 45)
+
+    min_run_h = max(3, int(round(8 * scale)))
+    min_run_w = max(8, int(round(18 * scale)))
+    max_run_w = max(24, int(round(76 * scale)))
+
+    def _find_runs(mask: np.ndarray) -> list[tuple[int, int, float, float]]:
+        col_sum = mask.sum(axis=0)
+        runs: list[tuple[int, int, float, float]] = []
+        in_run = False
+        start = 0
+        for idx_col, val in enumerate(col_sum):
+            if val >= min_run_h and not in_run:
+                in_run = True
+                start = idx_col
+            elif val < min_run_h and in_run:
+                in_run = False
+                run_w = idx_col - start
+                if min_run_w <= run_w <= max_run_w:
+                    fill = float(mask[:, start:idx_col].mean())
+                    runs.append((start + x1, idx_col + x1, (start + idx_col) / 2.0 + x1, fill))
+        if in_run and min_run_w <= (len(col_sum) - start) <= max_run_w:
+            fill = float(mask[:, start:].mean())
+            runs.append((start + x1, len(col_sum) + x1, (start + len(col_sum)) / 2.0 + x1, fill))
+        return runs
+
+    orange_runs = _find_runs(orange_sp_mask)
+    blue_runs = _find_runs(blue_sp_mask)
+    inv_scale = max(0.2, scale)
+
+    def _dedup_append(centers: list[float], cand: float, tol: float = 65.0) -> None:
+        if all(abs(cand - prev) > tol for prev in centers):
+            centers.append(cand)
+
+    p_cxs: list[float] = []
+    if orange_runs:
+        median_orange_w = float(np.median([(e - s) / inv_scale for s, e, _, _ in orange_runs]))
+        if median_orange_w < 38.0:
+            # 经典双环布局：橙环窄(w~27)为左侧 HP，蓝圈宽(w~53)为右侧 SP
+            for s_b, e_b, bmid, bfill in blue_runs:
+                has_left_orange = any(60.0 <= (bmid - omid) / inv_scale <= 105.0 for _, _, omid, _ in orange_runs)
+                if has_left_orange or (bfill >= 0.35 and (e_b - s_b) / inv_scale >= 46.0):
+                    _dedup_append(p_cxs, bmid / inv_scale - 42.0)
+            for _, _, omid, _ in orange_runs:
+                _dedup_append(p_cxs, omid / inv_scale + 39.5)
+            hp_offset = 39.5
+            sp_offset = 42.0
+        else:
+            # Season 8 配色布局：橙圈宽(w~52)为右侧 SP，蓝圈为左侧 HP
+            for _, _, omid, _ in orange_runs:
+                _dedup_append(p_cxs, omid / inv_scale - 42.0)
+            for _, _, bmid, bfill in blue_runs:
+                if bfill >= 0.30:
+                    _dedup_append(p_cxs, bmid / inv_scale + 34.0)
+            hp_offset = 32.0
+            sp_offset = 42.0
+    else:
+        paired_blue = any(
+            60.0 <= (r2[2] - r1[2]) / inv_scale <= 90.0
+            for i, r1 in enumerate(blue_runs)
+            for r2 in blue_runs[i + 1 :]
+        )
+        if paired_blue:
+            kept = [
+                mid
+                for _, _, mid, fill in blue_runs
+                if fill >= 0.30
+                and not any(
+                    60.0 <= (o_mid - mid) / inv_scale <= 90.0 and o_fill >= 0.30
+                    for _, _, o_mid, o_fill in blue_runs
+                )
+            ]
+            if not kept:
+                kept = [mid for _, _, mid, fill in blue_runs if fill >= 0.30] or [mid for _, _, mid, _ in blue_runs]
+            p_cxs = [c / inv_scale - 37.0 for c in kept]
+            hp_offset = 37.0
+            sp_offset = 37.0
+        else:
+            p_cxs = [mid / inv_scale - 42.0 for _, _, mid, _ in blue_runs]
+            hp_offset = 32.0
+            sp_offset = 42.0
+
+    p_cxs.sort()
+    if not p_cxs:
+        return []
+
+    err_odd = sum(abs(((x - _LATTICE_CENTER_1440) / _LATTICE_PITCH_1440) - round((x - _LATTICE_CENTER_1440) / _LATTICE_PITCH_1440)) for x in p_cxs)
+    err_even = sum(abs(((x - _LATTICE_CENTER_1440 - _LATTICE_PITCH_1440 * 0.5) / _LATTICE_PITCH_1440) - round((x - _LATTICE_CENTER_1440 - _LATTICE_PITCH_1440 * 0.5) / _LATTICE_PITCH_1440)) for x in p_cxs)
+    is_even = err_even < err_odd
+
+    offsets = [k + (0.5 if is_even else 0.0) for k in range(-6, 7)]
+    cands = [
+        _LATTICE_CENTER_1440 + off * _LATTICE_PITCH_1440
+        for off in offsets
+        if 240.0 <= (_LATTICE_CENTER_1440 + off * _LATTICE_PITCH_1440) <= 2180.0
+    ]
+
+    active: list[tuple[float, bool]] = []
+    for cx in cands:
+        has_sp = any(abs(px - cx) <= 24.0 for px in p_cxs)
+        hx1 = max(0, min(w - 1, int(round((cx - 45) * scale))))
+        hx2 = max(hx1 + 1, min(w, int(round((cx + 45) * scale))))
+        hy1 = max(0, min(h - 1, int(round(1255 * scale))))
+        hy2 = max(hy1 + 1, min(h, int(round(1345 * scale))))
+        patch = frame_bgr[hy1:hy2, hx1:hx2]
+
+        sx1 = max(0, min(w - 1, int(round((cx - 40) * scale))))
+        sx2 = max(sx1 + 1, min(w, int(round((cx + 40) * scale))))
+        sy1 = max(0, min(h - 1, int(round(1110 * scale))))
+        sy2 = max(sy1 + 1, min(h, int(round(1185 * scale))))
+        spatch = frame_bgr[sy1:sy2, sx1:sx2]
+
+        has_skill_hex = (
+            spatch.size > 0
+            and patch.size > 0
+            and float(np.percentile(spatch, 90)) > 65.0
+            and float(patch.std()) > 26.0
+        )
+        if has_sp or has_skill_hex:
+            active.append((cx, has_sp))
+
+    sp_indices = [i for i, (_, has_sp) in enumerate(active) if has_sp]
+    if not sp_indices:
+        return []
+
+    lo = sp_indices[0]
+    hi = min(len(active) - 1, sp_indices[-1] + 1)
+    # 尾随非头像加号槽仅当紧邻末尾头像且拥有实心技能底框时保留，避免右侧 START 齿轮误入
+    if hi > sp_indices[-1]:
+        tail_cx = active[hi][0]
+        fy1 = max(0, min(h - 1, int(round(1215 * scale))))
+        fy2 = max(fy1 + 1, min(h, int(round(1265 * scale))))
+        fx1 = max(0, min(w - 1, int(round((tail_cx - 40) * scale))))
+        fx2 = max(fx1 + 1, min(w, int(round((tail_cx + 40) * scale))))
+        fpatch = frame_bgr[fy1:fy2, fx1:fx2]
+        fpatch_mean = float(fpatch.mean()) if fpatch.size else 0.0
+        if (tail_cx - active[sp_indices[-1]][0]) > _LATTICE_PITCH_1440 * 1.25 or (
+            tail_cx >= 1760.0 and fpatch_mean < 45.0
+        ):
+            hi = sp_indices[-1]
+
+    cols: list[dict[str, Any]] = []
+    owner_cx: float | None = None
+    for idx_out, (cx, has_sp) in enumerate(active[lo : hi + 1]):
+        if has_sp:
+            owner_cx = cx
+        resolved_owner = owner_cx if owner_cx is not None else cx
+        cols.append(
+            {
+                "col_idx": idx_out,
+                "cx": round(cx, 1),
+                "ribbon_x": round(_perspective_ribbon_x_1440(cx), 1),
+                "hp_cx": round(cx - hp_offset, 1),
+                "sp_cx": round(cx + sp_offset, 1),
+                "is_portrait": has_sp,
+                "owner_portrait_cx": round(resolved_owner, 1),
+            }
+        )
+    return cols
+
+
+def _read_vitals_at_centers_bgr(
+    frame_bgr: np.ndarray | None,
+    hp_cx: float,
+    sp_cx: float,
+    sp_hw: int,
+    max_hp_val: int,
+    scale: float = 1.0,
+    ocr_fn: Callable[[np.ndarray], Any] | None = None,
+) -> tuple[int | None, int | None]:
+    if frame_bgr is None or getattr(frame_bgr, "size", 0) == 0 or frame_bgr.ndim < 3:
+        return (None, None)
+
+    h, w = frame_bgr.shape[:2]
+    y1 = max(0, min(h - 1, int(round(1358 * scale))))
+    y2 = max(y1 + 1, min(h, int(round(1408 * scale))))
+
+    def _ocr_int(center_x: float, half_w_1440: int, lo: int, hi: int, *, check_sp_orb: bool = False) -> int | None:
+        x1 = max(0, min(w - 1, int(round((center_x - half_w_1440) * scale))))
+        x2 = max(x1 + 1, min(w, int(round((center_x + half_w_1440) * scale))))
+        crop = frame_bgr[y1:y2, x1:x2]
+        if crop.size == 0:
+            return None
+        if check_sp_orb and ocr_fn is None and crop.ndim >= 3 and crop.shape[2] >= 3:
+            c_b = crop[:, :, 0].astype(np.int16)
+            c_g = crop[:, :, 1].astype(np.int16)
+            c_r = crop[:, :, 2].astype(np.int16)
+            orange_mask = (c_r > 175) & (c_g > 65) & (c_g < 175) & (c_b < 85) & ((c_r - c_b) > 105)
+            if float(orange_mask.mean()) > 0.34:
+                return None
+            blue_mask = (c_b > 110) & ((c_b - c_r) > 25)
+            if float(blue_mask.mean()) > 0.45:
+                return None
+
+        def _run_int_ocr(roi_crop: np.ndarray) -> int | None:
+            if roi_crop.size == 0:
+                return None
+            proc = roi_crop
+            if ocr_fn is None:
+                proc = cv2.resize(proc, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+                proc = cv2.copyMakeBorder(proc, 16, 16, 24, 24, cv2.BORDER_CONSTANT, value=(0, 0, 0))
+            raw = (
+                _default_ocr_text(proc, ocr_fn=ocr_fn)
+                .replace(",", "")
+                .strip()
+                .translate(str.maketrans({"O": "0", "o": "0", "I": "1", "l": "1", "G": "6", "S": "5", "B": "8"}))
+            )
+            for tok in re.findall(r"-?\d+", raw):
+                val = int(tok)
+                if lo <= val <= hi:
+                    return val
+            return None
+
+        val = _run_int_ocr(crop)
+        if val is None and check_sp_orb and ocr_fn is None:
+            ty1 = max(0, min(h - 1, int(round(1362 * scale))))
+            ty2 = max(ty1 + 1, min(h, int(round(1406 * scale))))
+            tx1 = max(0, min(w - 1, int(round((center_x - 26) * scale))))
+            tx2 = max(tx1 + 1, min(w, int(round((center_x + 32) * scale))))
+            return _run_int_ocr(frame_bgr[ty1:ty2, tx1:tx2])
+        return val
+
+    hp = _ocr_int(hp_cx, 38, 1, max_hp_val, check_sp_orb=True)
+    sp = _ocr_int(sp_cx, sp_hw, -45, 45)
+    return (hp, sp)
+
+
+def read_column_vitals_bgr(
+    frame_bgr: np.ndarray | None,
+    col: dict[str, Any],
+    scale: float = 1.0,
+    ocr_fn: Callable[[np.ndarray], Any] | None = None,
+) -> tuple[int | None, int | None]:
+    """根据动态列坐标读取对应罪人头像下方 (HP, SP)，非头像扩槽返回 (None, None)。"""
+    if not col or not col.get("is_portrait"):
+        return (None, None)
+    return _read_vitals_at_centers_bgr(
+        frame_bgr,
+        hp_cx=float(col["hp_cx"]),
+        sp_cx=float(col["sp_cx"]),
+        sp_hw=26,
+        max_hp_val=500,
+        scale=scale,
+        ocr_fn=ocr_fn,
+    )
+
+
+def read_slot_vitals_bgr(
+    frame_bgr: np.ndarray | None,
+    slot_idx: int,
+    scale: float = 1.0,
+    ocr_fn: Callable[[np.ndarray], Any] | None = None,
+) -> tuple[int | None, int | None]:
+    """读取底部第 slot_idx 个罪人头像下方的 (HP, SP)，不可识别时返回 None。"""
+    if not (0 <= slot_idx < len(_SLOT_X_1440)):
+        return (None, None)
+    return _read_vitals_at_centers_bgr(
+        frame_bgr,
+        hp_cx=float(_SLOT_HP_CX_1440[slot_idx]),
+        sp_cx=float(_SLOT_SP_CX_1440[slot_idx]),
+        sp_hw=34,
+        max_hp_val=999,
+        scale=scale,
+        ocr_fn=ocr_fn,
+    )
+
+
+def _classify_sin_hsv_fallback(patch_bgr: np.ndarray) -> str:
+    if patch_bgr.size == 0 or patch_bgr.ndim < 3:
+        return "lust"
+    b = float(patch_bgr[:, :, 0].mean())
+    g = float(patch_bgr[:, :, 1].mean())
+    r = float(patch_bgr[:, :, 2].mean())
+    if b > r + 15 and b > g + 5:
+        return "gloom" if g >= r + 5 else ("envy" if r > g else "pride")
+    if g > r + 8 and g > b + 10:
+        return "gluttony"
+    if r > b + 20:
+        if g > r * 0.85:
+            return "sloth"
+        if r - g >= 22:
+            return "wrath"
+        return "lust"
+    return "lust"
+
+
+def classify_column_sins_bgr(
+    frame_bgr: np.ndarray | None,
+    col_x_1440: float,
+    scale: float = 1.0,
+    engine: Any = None,
+) -> tuple[str, str, bool]:
+    """识别任意动态列下排/上排技能的罪孽属性与当前上排是否激活。"""
+    if frame_bgr is None or getattr(frame_bgr, "size", 0) == 0 or frame_bgr.ndim < 3:
+        return ("lust", "lust", False)
+
+    h, w = frame_bgr.shape[:2]
+    sx = int(round(col_x_1440 * scale))
     bot_hex = frame_bgr[
-        max(0, min(h - 1, int(round(1115 * scale)))) : max(1, min(h, int(round(1175 * scale)))),
-        max(0, min(w - 1, sx - int(round(35 * scale)))) : max(1, min(w, sx + int(round(35 * scale)))),
+        max(0, min(h - 1, int(round(1120 * scale)))) : max(1, min(h, int(round(1170 * scale)))),
+        max(0, min(w - 1, sx - int(round(25 * scale)))) : max(1, min(w, sx + int(round(25 * scale)))),
     ]
     top_hex = frame_bgr[
-        max(0, min(h - 1, int(round(985 * scale)))) : max(1, min(h, int(round(1085 * scale)))),
-        max(0, min(w - 1, sx - int(round(50 * scale)))) : max(1, min(w, sx + int(round(50 * scale)))),
+        max(0, min(h - 1, int(round(1005 * scale)))) : max(1, min(h, int(round(1055 * scale)))),
+        max(0, min(w - 1, sx - int(round(25 * scale)))) : max(1, min(w, sx + int(round(25 * scale)))),
     ]
     bot_mean = float(bot_hex.mean()) if bot_hex.size else 0.0
     top_p90 = float(np.percentile(top_hex, 90)) if top_hex.size else 0.0
     top_active = (bot_mean < 52.0) and (top_p90 > 38.0)
 
-    cy = int(round((1096 if top_active else 1189) * scale))
-    half_w = max(8, int(round(70 * scale)))
-    half_h = max(8, int(round(45 * scale)))
-    x1, x2 = max(0, cx - half_w), min(w, cx + half_w)
-    y1, y2 = max(0, cy - half_h), min(h, cy + half_h)
-    patch = frame_bgr[y1:y2, x1:x2]
-    if patch.size == 0:
-        return "unknown"
+    if engine is not None and hasattr(engine, "classify_sin_rois"):
+        try:
+            half = max(4, int(round(25 * scale)))
+            rois = [
+                {
+                    "x": max(0, sx - half),
+                    "y": max(0, int(round(1120 * scale))),
+                    "w": min(w - max(0, sx - half), 2 * half),
+                    "h": min(h - max(0, int(round(1120 * scale))), 2 * half),
+                },
+                {
+                    "x": max(0, sx - half),
+                    "y": max(0, int(round(1005 * scale))),
+                    "w": min(w - max(0, sx - half), 2 * half),
+                    "h": min(h - max(0, int(round(1005 * scale))), 2 * half),
+                },
+            ]
+            rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+            res = engine.classify_sin_rois(rgb.tobytes(), w, h, rois)
+            if isinstance(res, list) and len(res) == 2:
+                b_sin = res[0].get("sin") or _classify_sin_hsv_fallback(bot_hex)
+                t_sin = res[1].get("sin") or _classify_sin_hsv_fallback(top_hex)
+                if b_sin in _SIN_ORDER and t_sin in _SIN_ORDER:
+                    return (b_sin, t_sin, top_active)
+        except Exception:
+            pass
 
-    ph, pw = patch.shape[:2]
-    rot_mat = cv2.getRotationMatrix2D((pw / 2.0, ph / 2.0), -28.0, 1.0)
-    rot = cv2.warpAffine(patch, rot_mat, (pw, ph), borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0))
+    return (_classify_sin_hsv_fallback(bot_hex), _classify_sin_hsv_fallback(top_hex), top_active)
 
-    s_w = max(8, int(round(54 * scale)))
-    s_h = max(4, int(round((10 if top_active else 12) * scale)))
-    strip = rot[
-        max(0, ph // 2 - s_h) : min(ph, ph // 2 + s_h),
-        max(0, pw // 2 - s_w) : min(pw, pw // 2 + s_w),
-    ]
-    if strip.size == 0:
-        return "favorable"
 
-    b = strip[:, :, 0].astype(np.int16)
-    g = strip[:, :, 1].astype(np.int16)
-    r = strip[:, :, 2].astype(np.int16)
-    red_px = int(((r > 155) & (g < 85) & ((r - g) > 85)).sum())
-    gold_px = int(((r > 165) & (g > 125) & (b < 110) & ((r - b) > 75)).sum())
-    scale2 = scale * scale
-
-    if top_active:
-        r_bgr = cv2.cvtColor(strip[:, :, 2], cv2.COLOR_GRAY2BGR)
-        up = cv2.resize(r_bgr, None, fx=3.0, fy=3.0, interpolation=cv2.INTER_CUBIC)
-        txt = _default_ocr_text(up, ocr_fn=ocr_fn)
-        if "劣" in txt or "绝" in txt:
-            return "绝对劣势"
-        if (
-            red_px >= int(round(45 * scale2))
-            and gold_px < int(round(20 * scale2))
-            and not any(k in txt for k in ("单方面", "攻击", "优势", "反击"))
-        ):
-            return "绝对劣势"
-        return "favorable"
-
-    if red_px >= int(round(140 * scale2)) and red_px > gold_px * 1.5:
-        r_bgr = cv2.cvtColor(strip[:, :, 2], cv2.COLOR_GRAY2BGR)
-        up = cv2.resize(r_bgr, None, fx=3.0, fy=3.0, interpolation=cv2.INTER_CUBIC)
-        txt = _default_ocr_text(up, ocr_fn=ocr_fn)
-        if any(k in txt for k in ("单方面", "攻击", "优势", "反击")):
-            return "favorable"
-        return "绝对劣势"
-    return "favorable"
+def classify_slot_sins_bgr(
+    frame_bgr: np.ndarray | None,
+    slot_idx: int,
+    scale: float = 1.0,
+    engine: Any = None,
+) -> tuple[str, str, bool]:
+    """识别第 slot_idx 个固定槽位下排/上排技能的罪孽属性与当前上排是否激活。"""
+    if not (0 <= slot_idx < len(_SLOT_X_1440)):
+        return ("lust", "lust", False)
+    return classify_column_sins_bgr(frame_bgr, float(_SLOT_X_1440[slot_idx]), scale=scale, engine=engine)
 
 
 def detect_ego_wheel_card_target(
     frame_bgr: np.ndarray | None,
     ocr_fn: Callable[[np.ndarray], Any] | None = None,
+    preferred_keywords: tuple[str, ...] = (),
+    require_preferred_match: bool = False,
 ) -> tuple[int, int] | None:
-    """动态识别当前开启的 E.G.O 轮盘张数与低侵蚀安全点击坐标 `(card_x, card_y)`。"""
+    """动态识别当前开启的 E.G.O 轮盘张数与安全点击坐标 `(card_x, card_y)`；可选严格关键词匹配。"""
     if frame_bgr is None or getattr(frame_bgr, "size", 0) == 0:
         return None
     h, w = frame_bgr.shape[:2]
@@ -286,8 +827,66 @@ def detect_ego_wheel_card_target(
     left_mean = float(left_probe.mean()) if left_probe.size else 0.0
     mid_left_mean = float(mid_left_probe.mean()) if mid_left_probe.size else 0.0
 
+    def _pick_preferred(x_fracs: tuple[float, ...]) -> tuple[int, int] | None:
+        if not preferred_keywords:
+            return None
+        for frac in x_fracs:
+            cx = int(round(frac * w))
+            x1 = max(0, int(round((frac - 0.09) * w)))
+            x2 = min(w, int(round((frac + 0.09) * w)))
+            banner = frame_bgr[int(0.14 * h) : int(0.26 * h), x1:x2]
+            name_crop = frame_bgr[int(0.35 * h) : int(0.47 * h), x1:x2]
+            banner_txt = _default_ocr_text(banner, ocr_fn=ocr_fn)
+            name_txt = _default_ocr_text(name_crop, ocr_fn=ocr_fn)
+            if any(kw in name_txt for kw in preferred_keywords):
+                # 避免高侵蚀度过载风险卡（除非是 ZAYIN / 0% 侵蚀）
+                pct_m = re.search(r"(\d+)\s*%", banner_txt)
+                if pct_m and int(pct_m.group(1)) >= 40:
+                    continue
+                return (cx, card_y)
+        return None
+
+    def _scan_full_wheel_preferred() -> tuple[int, int] | None:
+        if not preferred_keywords or ocr_fn is not None:
+            return None
+        wx1, wy1 = int(0.06 * w), int(0.25 * h)
+        wx2, wy2 = int(0.94 * w), int(0.72 * h)
+        wheel_crop = frame_bgr[wy1:wy2, wx1:wx2]
+        if wheel_crop.size == 0:
+            return None
+        try:
+            res = ocr.run(wheel_crop)
+        except Exception:
+            return None
+        txts_raw = getattr(res, "txts", None)
+        boxes_raw = getattr(res, "boxes", None)
+        if txts_raw is None or boxes_raw is None:
+            return None
+        for txt_item, box_item in zip(list(txts_raw), list(boxes_raw)):
+            txt_s = str(txt_item).strip()
+            if not any(kw in txt_s for kw in preferred_keywords):
+                continue
+            try:
+                xs = [float(p[0]) for p in box_item]
+                abs_cx = wx1 + int(round(sum(xs) / len(xs)))
+            except Exception:
+                continue
+            bx1 = max(0, abs_cx - int(round(0.08 * w)))
+            bx2 = min(w, abs_cx + int(round(0.08 * w)))
+            banner = frame_bgr[int(0.14 * h) : int(0.26 * h), bx1:bx2]
+            banner_txt = _default_ocr_text(banner)
+            pct_m = re.search(r"(\d+)\s*%", banner_txt)
+            if pct_m and int(pct_m.group(1)) >= 40:
+                continue
+            return (abs_cx, card_y)
+        return None
+
     # 3 卡轮盘（良秀/李箱）
     if far_right_mean > 38.0:
+        if pref := (_pick_preferred((0.285, 0.500, 0.715)) or _scan_full_wheel_preferred()):
+            return pref
+        if require_preferred_match:
+            return None
         right_banner_crop = frame_bgr[int(0.14 * h) : int(0.26 * h), int(0.62 * w) : int(0.82 * w)]
         right_banner_txt = _default_ocr_text(right_banner_crop, ocr_fn=ocr_fn)
         if _has_zero_corrosion(right_banner_txt):
@@ -298,11 +897,19 @@ def detect_ego_wheel_card_target(
             return (int(round(0.500 * w)), card_y)
         return (int(round(0.285 * w)), card_y)
 
-    # 2 卡轮盘（浮士德表象放射器 / 奥提斯覆水难收）
+    # 2 卡轮盘（浮士德表象放射器 / 辛克莱提灯 / 奥提斯空即是色）
     if left_mean > 38.0 or mid_left_mean > 38.0:
+        if pref := (_pick_preferred((0.385, 0.615)) or _scan_full_wheel_preferred()):
+            return pref
+        if require_preferred_match:
+            return None
         return (int(round(0.385 * w)), card_y)
 
     # 1 卡轮盘
+    if pref := (_pick_preferred((0.500,)) or _scan_full_wheel_preferred()):
+        return pref
+    if require_preferred_match:
+        return None
     return (int(round(0.500 * w)), card_y)
 
 
@@ -323,9 +930,11 @@ def _long_press_portrait(px: int, py: int, hold_sec: float) -> None:
 
 
 def _equip_ego_on_slot(
-    slot_x_1440: int,
+    slot_x_1440: float,
     scale: float,
     cfg_obj: ExtremeBattleConfig,
+    preferred_keywords: tuple[str, ...] = (),
+    require_preferred_match: bool = False,
 ) -> bool:
     px = int(round(slot_x_1440 * scale))
     py = int(round(_SLOT_PORTRAIT_Y_1440 * scale))
@@ -333,9 +942,33 @@ def _equip_ego_on_slot(
     time.sleep(0.4)
 
     frame = _safe_color_screenshot(retries=2)
-    target = detect_ego_wheel_card_target(frame)
+    target = detect_ego_wheel_card_target(
+        frame,
+        preferred_keywords=preferred_keywords,
+        require_preferred_match=require_preferred_match,
+    )
+    hdr_diag = ""
+    wheel_diag = ""
+    if target is None and frame is not None and getattr(frame, "size", 0) > 0:
+        fh, fw = frame.shape[:2]
+        hdr_crop = frame[int(0.11 * fh) : int(0.32 * fh), int(0.15 * fw) : int(0.85 * fw)]
+        hdr_txt = _default_ocr_text(hdr_crop)
+        hdr_diag = f" hdr={hdr_txt[:36]!r}"
+        if "侵蚀" in hdr_txt or "更多信息" in hdr_txt:
+            w_crop = frame[int(0.25 * fh) : int(0.72 * fh), int(0.06 * fw) : int(0.94 * fw)]
+            try:
+                w_res = ocr.run(w_crop)
+                w_txts_raw = getattr(w_res, "txts", None)
+                w_txts = [str(t).strip() for t in w_txts_raw] if w_txts_raw is not None else []
+            except Exception:
+                w_txts = []
+            wheel_diag = f" wheel={w_txts[:8]}"
+    log.info(
+        f"[ExtremeBattle EGO] slot_x={slot_x_1440:.1f} target={target} "
+        f"req_pref={require_preferred_match} kw={list(preferred_keywords[:3])}{hdr_diag}{wheel_diag}"
+    )
     if target is None:
-        # 收尾以防轮盘边缘点击未识别，点安全空白收起
+        # 收尾以防轮盘边缘点击未识别或未匹配到治疗/SP卡，点安全空白收起
         auto.mouse_click(int(round(1280 * scale)), int(round(200 * scale)))
         time.sleep(0.25)
         return False
@@ -344,16 +977,212 @@ def _equip_ego_on_slot(
     time.sleep(0.35)
 
     frame2 = _safe_color_screenshot(retries=2)
-    if detect_ego_wheel_card_target(frame2) is not None:
+    if detect_ego_wheel_card_target(
+        frame2,
+        preferred_keywords=preferred_keywords,
+        require_preferred_match=require_preferred_match,
+    ) is not None:
         auto.mouse_click(target[0], target[1])
         time.sleep(0.35)
 
     frame3 = _safe_color_screenshot(retries=1)
-    if detect_ego_wheel_card_target(frame3) is not None:
+    if detect_ego_wheel_card_target(
+        frame3,
+        preferred_keywords=preferred_keywords,
+        require_preferred_match=require_preferred_match,
+    ) is not None:
         auto.mouse_click(int(round(1280 * scale)), int(round(200 * scale)))
         time.sleep(0.25)
         return False
     return True
+
+
+def _map_clash_label_for_rust(label: str) -> str:
+    if label == "绝对劣势":
+        return "hopeless"
+    if label == "劣势":
+        return "struggling"
+    if label == "均势":
+        return "neutral"
+    if label == "优势":
+        return "dominating"
+    return "favored"
+
+
+def plan_post_p_board(
+    slot_states: list[dict[str, Any]],
+    *,
+    archetype: str = "bleed",
+    floor: int = 8,
+    turn: int = 1,
+    enemy_all_staggered: bool = False,
+    proactive_heal_hp: int = 115,
+    proactive_sp_threshold: int = 10,
+    engine: Any = None,
+) -> dict[str, Any]:
+    """调用 Rust 精确棋盘求解器计算 Post-P 优化动作，不可用时回退纯 Python 规则。"""
+    if not slot_states:
+        return {"actions": []}
+
+    pref = _ARCHETYPE_PREFERRED_SINS.get(str(archetype or "bleed").lower(), ["lust", "envy"])
+    req = {
+        "archetype": str(archetype or "bleed"),
+        "preferred_sins": pref,
+        "slots": slot_states,
+        "enemy_all_staggered": bool(enemy_all_staggered),
+        "floor": int(floor or 1),
+        "turn": int(turn or 1),
+        "proactive_heal_hp": int(proactive_heal_hp),
+        "proactive_sp_threshold": int(proactive_sp_threshold),
+    }
+    if engine is not None and hasattr(engine, "solve_post_p_board"):
+        try:
+            return engine.solve_post_p_board(req)
+        except Exception as exc:
+            log.debug(f"Rust Post-P 求解失败，启用 Python 回退: {exc}")
+
+    # 纯 Python 安全回退（仅触发劣势 EGO 与低血主动治疗）
+    actions = []
+    heal_picked = False
+    need_heal = any((s.get("hp") or 999) <= proactive_heal_hp for s in slot_states)
+    for s in slot_states:
+        idx = int(s["slot_idx"])
+        active_row = int(s.get("active_row", 0))
+        clash = str(s.get("clash_outcome", "favored"))
+        if clash in {"hopeless", "struggling"}:
+            act = "use_defense" if (s.get("can_defense") and s.get("is_rouge_drain") and (s.get("hp") or 999) <= proactive_heal_hp) else "use_clash_ego"
+            actions.append({"slot_idx": idx, "action": act, "target_row": active_row, "reason": "py_fallback_clash"})
+        elif need_heal and not heal_picked and s.get("has_heal_ego"):
+            heal_picked = True
+            actions.append({"slot_idx": idx, "action": "use_heal_ego", "target_row": active_row, "reason": "py_fallback_heal"})
+        else:
+            actions.append({"slot_idx": idx, "action": "keep", "target_row": active_row, "reason": "keep"})
+    return {"actions": actions}
+
+
+def plan_focused_redirection(
+    frame_bgr: np.ndarray | None,
+    slot_states: list[dict[str, Any]],
+    scale: float = 1.0,
+    engine: Any = None,
+) -> list[dict[str, Any]]:
+    """Layer 3：识别敌方含红币/不可破坏硬币高危插槽，通过 Rust Beam Search 规划高速截击重连目标。"""
+    if frame_bgr is None or getattr(frame_bgr, "size", 0) == 0 or not slot_states or engine is None:
+        return []
+    h, w = frame_bgr.shape[:2]
+    enemy_count = min(5, max(2, len(slot_states)))
+    x_start = int(round(650 * scale))
+    x_end = min(w, int(round(1950 * scale)))
+    y1 = max(0, min(h - 1, int(round(120 * scale))))
+    y2 = max(y1 + 1, min(h, int(round(340 * scale))))
+    band = frame_bgr[y1:y2, x_start:x_end]
+    if band.size == 0:
+        return []
+
+    band_rgb = cv2.cvtColor(band, cv2.COLOR_BGR2RGB)
+    slot_w = max(1, (x_end - x_start) // enemy_count)
+    enemies = []
+    for e_idx in range(enemy_count):
+        sx1 = e_idx * slot_w
+        sx2 = min(band_rgb.shape[1], (e_idx + 1) * slot_w)
+        patch = band_rgb[:, sx1:sx2]
+        ratio = 0.0
+        if patch.size > 0 and hasattr(engine, "detect_red_coin_ratio"):
+            try:
+                ratio = float(engine.detect_red_coin_ratio(patch.tobytes(), patch.shape[1], patch.shape[0]))
+            except Exception:
+                ratio = 0.0
+        unbreakable = ratio >= 0.04
+        enemies.append(
+            {
+                "slot_id": e_idx,
+                "enemy_name": f"Enemy#{e_idx}",
+                "part_name": "Core" if unbreakable else "Slot",
+                "speed": 4 + (e_idx % 3),
+                "hp_pct": 0.85,
+                "stagger_distance": 0.45,
+                "is_staggered": False,
+                "incoming_damage": 48.0 if unbreakable else 22.0,
+                "coin_kind": "unbreakable" if unbreakable else "normal",
+                "unbreakable_coins": 2 if unbreakable else 0,
+                "target_ally_slot": min(e_idx, len(slot_states) - 1),
+                "priority_weight": 1.6 if unbreakable else 1.0,
+            }
+        )
+
+    allies = []
+    for pos, s in enumerate(slot_states):
+        hp = float(s.get("hp") or 200)
+        mhp = float(s.get("max_hp") or max(200.0, hp))
+        allies.append(
+            {
+                "slot_id": int(s["slot_idx"]),
+                "sinner_name": str(s.get("sinner_name") or f"Slot{pos}"),
+                "speed": max(2, 7 - pos),
+                "hp_pct": max(0.05, min(1.0, hp / mhp)),
+                "sanity": int(s.get("sp") if s.get("sp") is not None else 20),
+                "is_staggered": False,
+                "skills": [
+                    {
+                        "slot_row": 0,
+                        "kind": "skill1",
+                        "sin": str(s.get("bot_sin", "lust")),
+                        "damage_type": "slash",
+                        "clash_estimate": str(s.get("clash_outcome", "favored")),
+                        "expected_damage": 26.0,
+                        "power_rating": 12,
+                        "attack_weight": 1,
+                    },
+                    {
+                        "slot_row": 1,
+                        "kind": "skill2",
+                        "sin": str(s.get("top_sin", "lust")),
+                        "damage_type": "slash",
+                        "clash_estimate": str(s.get("clash_outcome", "favored")),
+                        "expected_damage": 34.0,
+                        "power_rating": 14,
+                        "attack_weight": 1,
+                    },
+                ],
+                "defense": (
+                    {
+                        "slot_row": 0,
+                        "kind": "guard",
+                        "sin": str(s.get("bot_sin", "lust")),
+                        "damage_type": "slash",
+                        "clash_estimate": "neutral",
+                        "expected_damage": 0.0,
+                        "power_rating": 12,
+                        "attack_weight": 1,
+                    }
+                    if s.get("can_defense")
+                    else None
+                ),
+                "egos": [],
+            }
+        )
+
+    state = {
+        "turn": 1,
+        "wave": 1,
+        "floor": 11,
+        "mode": "focused",
+        "allies": allies,
+        "enemies": enemies,
+        "priority_parts": ["Core"],
+        "preferred_sins": ["lust", "envy"],
+        "use_playbook": False,
+    }
+    try:
+        plan = engine.solve_battle_turn(state, beam_width=6)
+        unbreakable_slots = {int(e["slot_id"]) for e in enemies if e.get("coin_kind") == "unbreakable"}
+        assignments = list(plan.get("assignments") or [])
+        for act in assignments:
+            if isinstance(act, dict) and act.get("target_enemy_slot") in unbreakable_slots:
+                act["unbreakable_enemy"] = True
+        return assignments
+    except Exception:
+        return []
 
 
 def _try_activate_morositas(scale: float) -> bool:
@@ -434,11 +1263,15 @@ def _detect_screen_phase(frame: np.ndarray | None, scale: float) -> str:
         return "loading"
     h, w = frame.shape[:2]
     ui_crop = frame[
-        min(h - 1, int(round(960 * scale))) : min(h, int(round(1260 * scale))),
-        min(w - 1, int(round(1840 * scale))) : min(w, int(round(2460 * scale))),
+        min(h - 1, int(round(940 * scale))) : min(h, int(round(1260 * scale))),
+        min(w - 1, int(round(1100 * scale))) : min(w, int(round(2460 * scale))),
     ]
     txt_ui = _default_ocr_text(ui_crop)
-    if "START" in txt_ui.upper() or "胜率" in txt_ui:
+    if (
+        any(k in txt_ui.upper() for k in ("START", "WIN RATE", "WINRATE"))
+        or "胜率" in txt_ui
+        or ("伤害" in txt_ui.split() and "正在探索" not in txt_ui)
+    ):
         return "select"
 
     mid_crop = frame[
@@ -446,14 +1279,83 @@ def _detect_screen_phase(frame: np.ndarray | None, scale: float) -> str:
         min(w - 1, int(round(600 * scale))) : min(w, int(round(1950 * scale))),
     ]
     txt_mid = _default_ocr_text(mid_crop)
-    if "VICTORY" in txt_mid.upper():
+    if "VICTORY" in txt_mid.upper() or any(
+        k in txt_mid for k in ("战斗胜利", "优秀员工", "遭遇战奖励", "奖励卡", "获得E.G.O", "平行叠加")
+    ):
         return "victory"
     if "DEFEAT" in txt_mid.upper() or any(
         k in txt_mid for k in ("全体罪人", "已经死亡", "前往关卡入场界面", "接受结果")
     ):
         return "defeat"
 
+    map_crop = frame[
+        min(h - 1, int(round(h * 0.10))) : min(h, int(round(h * 0.22))),
+        0 : min(w, int(round(w * 0.28))),
+    ]
+    if map_crop.size > 0 and float(map_crop.std()) >= 12.0:
+        txt_map = _default_ocr_text(map_crop)
+        if "正在探索" in txt_map or "EXPLORING" in txt_map.upper():
+            return "victory"
+
     return "animating"
+
+
+def _evaluate_hopeless_battle_state(
+    *,
+    total_cols: int,
+    active_portraits: int,
+    bad_count: int,
+    hopeless_count: int,
+    consec_hopeless_turns: int,
+    prev_turn_all_unmitigated: bool,
+) -> str | None:
+    """判定极难/常规战斗是否已毫无胜率；满足时禁止使用 E.G.O 并触发直接结算。"""
+    if total_cols <= 0 or bad_count < total_cols:
+        return None
+    if active_portraits <= 2:
+        if (total_cols >= 2 and hopeless_count >= 2) or (consec_hopeless_turns >= 2 and hopeless_count >= 1):
+            return f"squad_collapsed(portraits={active_portraits},bad={bad_count}/{total_cols})"
+        return None
+    severe_wall = hopeless_count >= max(2, total_cols - 1)
+    if total_cols >= 3 and severe_wall:
+        if active_portraits <= 3:
+            return f"depleted_all_hopeless(portraits={active_portraits},hopeless={hopeless_count}/{total_cols})"
+        if consec_hopeless_turns >= 2 or prev_turn_all_unmitigated:
+            return (
+                f"sustained_all_hopeless(consec={consec_hopeless_turns},"
+                f"hopeless={hopeless_count}/{total_cols})"
+            )
+    return None
+
+
+def _give_up_hopeless_battle(scale: float) -> bool:
+    """毫无胜率时通过 ESC -> 放弃/确认快速退出战斗，交由外层直接结算。"""
+    try:
+        auto.input_handler.key_press("escape")
+    except Exception:
+        try:
+            auto.key_press("esc")
+        except Exception:
+            return False
+    time.sleep(0.6)
+    triggered = False
+    for _ in range(4):
+        if auto.click_element("battle/give_up_assets.png") or auto.click_element(
+            "放弃", find_type="text", model="clam"
+        ):
+            triggered = True
+            time.sleep(0.45)
+        if auto.click_element("mirror/road_in_mir/towindow&forfeit_confirm_assets.png") or auto.click_element(
+            "确认", find_type="text", model="clam"
+        ):
+            triggered = True
+            time.sleep(0.8)
+            break
+        chk = _safe_color_screenshot(retries=1)
+        if chk is not None and _detect_screen_phase(chk, scale) != "select":
+            break
+        time.sleep(0.6)
+    return triggered
 
 
 def run_extreme_battle(
@@ -467,9 +1369,54 @@ def run_extreme_battle(
     scale = _scale()
     summary = ExtremeBattleSummary(floor=max(1, int(floor or 11)))
     morositas_attempted = False
+    consec_hopeless_turns = 0
+    prev_turn_all_unmitigated = False
     last_frame: np.ndarray | None = None
 
+    engine = None
+    if bool(getattr(cfg, "experimental_rust_expert", False)):
+        try:
+            from module.expert import ExpertEngine
+
+            engine = ExpertEngine()
+        except Exception:
+            engine = None
+
+    tactical_params = {}
+    if advisor is not None and hasattr(advisor, "get_tactical_params"):
+        try:
+            tactical_params = dict(advisor.get_tactical_params() or {})
+        except Exception:
+            tactical_params = {}
+    eff_heal_hp = int(tactical_params.get("proactive_heal_hp_threshold", cfg_obj.proactive_heal_hp))
+    eff_sp_thresh = int(tactical_params.get("proactive_sp_threshold", cfg_obj.proactive_sp_threshold))
+    enable_toggle = bool(tactical_params.get("resonance_toggle_enabled", cfg_obj.enable_resonance_toggle)) and cfg_obj.enable_resonance_toggle
+    archetype = str(getattr(advisor, "archetype", "bleed") or "bleed")
+    req_tier = str(getattr(cfg_obj, "combat_tier", "auto") or "auto").lower()
+    if req_tier in {"guard", "extreme"}:
+        tier = req_tier
+    else:
+        tier = "guard" if summary.floor <= 4 else "extreme"
+    if tier == "extreme" and summary.floor >= 5:
+        eff_heal_hp = max(eff_heal_hp, 75)
+    use_focused_redirect = (
+        bool(cfg_obj.enable_focused_redirect)
+        if cfg_obj.enable_focused_redirect is not None
+        else (tier == "extreme" and summary.floor >= 5)
+    )
+    last_proactive_turn = -99
+    last_heal_portrait_x: float | None = None
+    pack_label = str(getattr(advisor, "current_pack_name", "") or "")
+    rose_gimmick_active = any(tok in pack_label for tok in ("号线", "玫瑰", "Rose"))
+    aoe_portrait_cxs: list[float] = []
+    eff_proactive_cooldown = (
+        1
+        if rose_gimmick_active
+        else (2 if summary.floor >= 8 else cfg_obj.proactive_heal_cooldown_turns)
+    )
+
     for turn in range(1, cfg_obj.max_turns + 1):
+        turn_t0 = time.monotonic()
         # 等待选牌界面、胜利或失败
         phase = "loading"
         miss_count = 0
@@ -481,15 +1428,18 @@ def run_extreme_battle(
             phase = _detect_screen_phase(frame, scale)
             if phase in {"select", "victory", "defeat"}:
                 break
-            if miss_count % 4 == 0 and (
-                auto.find_element("mirror/in_mirror_assets.png", take_screenshot=True)
+            if miss_count % 2 == 0 and (
+                auto.find_element("mirror/road_in_mir/legend_assets.png", take_screenshot=True)
                 or auto.find_element("mirror/road_in_mir/select_encounter_reward_card_assets.png")
                 or auto.find_element("battle/battle_finish_confirm_assets.png")
+                or auto.find_element("mirror/shop/shop_coins_assets.png")
+                or auto.find_element("event/skip_assets.png")
+                or auto.find_element("mirror/theme_pack/feature_theme_pack_assets.png")
             ):
                 phase = "victory"
                 break
             miss_count += 1
-            if turn > 1 and miss_count >= 12 and miss_count % 4 == 0 and auto.find_element("battle/in_mirror_assets.png") is False:
+            if turn > 1 and miss_count >= 8 and miss_count % 2 == 0 and auto.find_element("battle/in_mirror_assets.png") is False:
                 # 若战斗 UI 已完全退出到结算或大地图
                 if auto.find_element("mirror/road_in_mir/enter_assets.png"):
                     phase = "victory"
@@ -520,34 +1470,163 @@ def run_extreme_battle(
             continue
 
         wave_str, game_turn_str = _read_wave_turn(frame, scale)
+        if tier == "extreme" and (not rose_gimmick_active) and turn <= 2 and getattr(frame, "size", 0) > 0:
+            fh_r, fw_r = frame.shape[:2]
+            rose_crop = frame[int(0.08 * fh_r) : int(0.55 * fh_r), int(0.08 * fw_r) : int(0.92 * fw_r)]
+            if rose_crop.size > 0:
+                rose_txt = _default_ocr_text(rose_crop)
+                if any(tok in rose_txt for tok in ("玫瑰", "告示牌", "Rose")):
+                    rose_gimmick_active = True
+                    log.info(
+                        f"[ExtremeBattle F{summary.floor} T{turn}] 检测到玫瑰告示牌/轨道机制，启用群体E.G.O清花压制模式"
+                    )
+        if rose_gimmick_active:
+            eff_proactive_cooldown = 1
         debug_path: Path | None = None
         if cfg_obj.debug_dir:
             debug_path = Path(cfg_obj.debug_dir)
             debug_path.mkdir(parents=True, exist_ok=True)
             _save_debug_jpeg(frame, debug_path / f"turn_{turn:02d}_p.jpg")
 
-        def _scan_bad_slots(img: np.ndarray) -> list[int]:
-            bad: list[int] = []
-            h_i, w_i = img.shape[:2]
-            for slot_idx, slot_x in enumerate(_SLOT_X_1440):
-                px1 = max(0, min(w_i - 1, int(round((slot_x - 45) * scale))))
-                px2 = max(px1 + 1, min(w_i, int(round((slot_x + 45) * scale))))
-                py1 = max(0, min(h_i - 1, int(round(1245 * scale))))
-                py2 = max(py1 + 1, min(h_i, int(round(1355 * scale))))
-                portrait = img[py1:py2, px1:px2]
-                if portrait.size == 0 or float(portrait.std()) < 22.0:
-                    continue
-                verdict = classify_slot_ribbon_bgr(img, slot_idx, scale)
-                if verdict in {"绝对劣势", "劣势"}:
-                    bad.append(slot_x)
-            return bad
+        def _active_columns_info(
+            img: np.ndarray, *, scan_vitals: bool = True
+        ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], int | None, int]:
+            cols = detect_battle_columns_bgr(img, scale)
+            if not cols:
+                # 兜底：若无法定位蓝 SP 圈，退回 7 个固定槽位布局
+                h_i, w_i = img.shape[:2]
+                for idx_fb, slot_x in enumerate(_SLOT_X_1440):
+                    px1 = max(0, min(w_i - 1, int(round((slot_x - 45) * scale))))
+                    px2 = max(px1 + 1, min(w_i, int(round((slot_x + 45) * scale))))
+                    py1 = max(0, min(h_i - 1, int(round(1245 * scale))))
+                    py2 = max(py1 + 1, min(h_i, int(round(1355 * scale))))
+                    portrait = img[py1:py2, px1:px2]
+                    if portrait.size == 0 or float(portrait.std()) < 22.0:
+                        continue
+                    cols.append(
+                        {
+                            "col_idx": idx_fb,
+                            "cx": float(slot_x),
+                            "ribbon_x": float(_RIBBON_X_1440[idx_fb]),
+                            "hp_cx": float(_SLOT_HP_CX_1440[idx_fb]),
+                            "sp_cx": float(_SLOT_SP_CX_1440[idx_fb]),
+                            "is_portrait": True,
+                            "owner_portrait_cx": float(slot_x),
+                        }
+                    )
 
-        bad_slots = _scan_bad_slots(frame)
+            bad_cols: list[dict[str, Any]] = []
+            hopeless_count = 0
+            slot_states: list[dict[str, Any]] = []
+            turn_min_hp: int | None = None
+            proactive_ready = (turn - last_proactive_turn) >= eff_proactive_cooldown
+            for col in cols:
+                c_idx = int(col["col_idx"])
+                col_x = float(col["cx"])
+                verdict = _classify_ribbon_at_cx_bgr(
+                    img,
+                    ribbon_cx_1440=float(col["ribbon_x"]),
+                    col_x_1440=col_x,
+                    scale=scale,
+                )
+                if verdict in {"绝对劣势", "劣势"}:
+                    bad_cols.append(col)
+                    if verdict == "绝对劣势":
+                        hopeless_count += 1
+                hp, sp = read_column_vitals_bgr(img, col, scale) if scan_vitals else (None, None)
+                if hp is not None:
+                    if turn_min_hp is None or hp < turn_min_hp:
+                        turn_min_hp = hp
+                    if summary.min_hp_seen is None or hp < summary.min_hp_seen:
+                        summary.min_hp_seen = hp
+                bot_sin, top_sin, top_active = classify_column_sins_bgr(img, col_x, scale, engine=engine)
+                s3_glow = slot_has_s3_glow(img, int(round(col_x)), scale)
+                slot_states.append(
+                    {
+                        "slot_idx": c_idx,
+                        "sinner_name": f"Col{c_idx}",
+                        "active_row": 1 if top_active else 0,
+                        "bot_sin": bot_sin,
+                        "top_sin": top_sin,
+                        "bot_is_s3": (not top_active) and s3_glow,
+                        "top_is_s3": top_active and s3_glow,
+                        "clash_outcome": _map_clash_label_for_rust(verdict),
+                        "hp": hp,
+                        "max_hp": None,
+                        "sp": sp,
+                        "can_defense": True,
+                        "has_heal_ego": bool(col.get("is_portrait") and proactive_ready),
+                        "has_sp_ego": bool(col.get("is_portrait") and proactive_ready),
+                        "is_rouge_drain": bool(col.get("is_portrait") and c_idx in (2, 3, 4, 5)),
+                    }
+                )
+            return cols, bad_cols, slot_states, turn_min_hp, hopeless_count
+
+        if tier == "guard":
+            want_vitals = turn % 3 == 1
+        else:
+            want_vitals = (
+                (turn == 1)
+                or (turn % 2 == 1)
+                or (summary.min_hp_seen is not None and summary.min_hp_seen <= eff_heal_hp + 45)
+            )
+        cols, bad_cols, slot_states, turn_min_hp, hopeless_count = _active_columns_info(
+            frame, scan_vitals=want_vitals
+        )
+        if not want_vitals and bad_cols:
+            bad_owners = {float(c["owner_portrait_cx"]) for c in bad_cols}
+            state_by_idx = {int(s["slot_idx"]): s for s in slot_states}
+            for col in cols:
+                if col.get("is_portrait") and float(col["owner_portrait_cx"]) in bad_owners:
+                    hp, sp = read_column_vitals_bgr(frame, col, scale)
+                    c_idx = int(col["col_idx"])
+                    if c_idx in state_by_idx:
+                        state_by_idx[c_idx]["hp"] = hp
+                        state_by_idx[c_idx]["sp"] = sp
+                    if hp is not None:
+                        if turn_min_hp is None or hp < turn_min_hp:
+                            turn_min_hp = hp
+                        if summary.min_hp_seen is None or hp < summary.min_hp_seen:
+                            summary.min_hp_seen = hp
+
+        if tier == "guard" and not bad_cols and (turn_min_hp is None or turn_min_hp > eff_heal_hp):
+            turn_elapsed = round(time.monotonic() - turn_t0, 2)
+            summary.turn_logs.append(
+                {
+                    "turn": turn,
+                    "tier": tier,
+                    "wave": wave_str,
+                    "game_turn": game_turn_str,
+                    "cols": len(cols),
+                    "min_hp": turn_min_hp,
+                    "bad_cols": [],
+                    "ego_equipped": [],
+                    "defense_fallbacks": [],
+                    "toggled_slots": [],
+                    "unmitigated_bad_clashes": [],
+                    "elapsed_sec": turn_elapsed,
+                }
+            )
+            log.info(
+                f"[ExtremeBattle F{summary.floor} T{turn}] cols={len(cols)} min_hp={turn_min_hp} "
+                f"bad=0 ego=0 def=0 dt={turn_elapsed:.1f}s tier={tier} "
+                f"(wave={wave_str or '?'} game_turn={game_turn_str or '?'})"
+            )
+            auto.input_handler.key_press("return")
+            time.sleep(1.5)
+            check_frame = _safe_color_screenshot(retries=1)
+            if _detect_screen_phase(check_frame, scale) == "select":
+                auto.input_handler.key_press("return")
+            time.sleep(5.5)
+            prev_turn_all_unmitigated = False
+            continue
+
         if (
-            not morositas_attempted
+            tier == "extreme"
+            and not morositas_attempted
             and summary.floor >= cfg_obj.morositas_min_floor
             and turn == 1
-            and len(bad_slots) >= cfg_obj.morositas_min_hopeless
+            and len(bad_cols) >= cfg_obj.morositas_min_hopeless
         ):
             morositas_attempted = True
             if _try_activate_morositas(scale):
@@ -557,32 +1636,360 @@ def run_extreme_battle(
                 frame2 = _safe_color_screenshot(retries=2)
                 if frame2 is not None:
                     frame = frame2
-                    bad_slots = _scan_bad_slots(frame)
+                    cols, bad_cols, slot_states, turn_min_hp, hopeless_count = _active_columns_info(
+                        frame, scan_vitals=True
+                    )
 
-        ego_equipped: list[int] = []
-        for slot_x in bad_slots:
-            if _equip_ego_on_slot(slot_x, scale, cfg_obj):
+        active_portraits = sum(1 for c in cols if c.get("is_portrait"))
+        consec_hopeless_turns = (consec_hopeless_turns + 1) if (cols and len(bad_cols) == len(cols)) else 0
+        hopeless_reason = _evaluate_hopeless_battle_state(
+            total_cols=len(cols),
+            active_portraits=active_portraits,
+            bad_count=len(bad_cols),
+            hopeless_count=hopeless_count,
+            consec_hopeless_turns=consec_hopeless_turns,
+            prev_turn_all_unmitigated=prev_turn_all_unmitigated,
+        )
+        if hopeless_reason is not None:
+            log.warning(
+                f"[ExtremeBattle F{summary.floor} T{turn}] 判定毫无胜率({hopeless_reason})，"
+                "禁止使用E.G.O垂死挣扎，直接放弃并结算"
+            )
+            summary.outcome = "hopeless_abort"
+            summary.turn_logs.append(
+                {
+                    "turn": turn,
+                    "tier": tier,
+                    "wave": wave_str,
+                    "game_turn": game_turn_str,
+                    "cols": len(cols),
+                    "min_hp": turn_min_hp,
+                    "bad_cols": [float(c["cx"]) for c in bad_cols],
+                    "ego_equipped": [],
+                    "defense_fallbacks": [],
+                    "toggled_slots": [],
+                    "unmitigated_bad_clashes": [],
+                    "hopeless_abort": True,
+                    "hopeless_reason": hopeless_reason,
+                    "elapsed_sec": round(time.monotonic() - turn_t0, 2),
+                }
+            )
+            _give_up_hopeless_battle(scale)
+            break
+
+        ego_equipped: list[float] = []
+        toggled_slots: list[float] = []
+        defense_fallbacks: list[float] = []
+        proactive_used = False
+        unmitigated_bad_clashes: list[float] = []
+        col_lookup = {int(c["col_idx"]): c for c in cols}
+
+        def _try_proactive_ego(start_portrait_x: float, keywords: tuple[str, ...], counter_attr: str) -> None:
+            nonlocal last_proactive_turn, last_heal_portrait_x, proactive_used
+            cand_portraits: list[float] = []
+
+            def _push_cand(val: float, min_dist: float) -> None:
+                if not any(abs(val - existing) < min_dist for existing in cand_portraits):
+                    cand_portraits.append(val)
+
+            _push_cand(float(start_portrait_x), 1.0)
+            for c in cols:
+                if c.get("is_portrait"):
+                    _push_cand(float(c["owner_portrait_cx"]), 1.0)
+            for c in cols:
+                _push_cand(float(c["cx"]), 90.0)
+
+            if counter_attr == "proactive_heals" and last_heal_portrait_x is not None:
+                cand_portraits = sorted(cand_portraits, key=lambda px: abs(px - last_heal_portrait_x))
+            proactive_used = True
+            # 高层极难全队轮询（最多 9 位避免额外槽位挤掉治疗位）；常规守备层保持最多 2 次探测
+            max_probes = min(len(cand_portraits), 9) if tier == "extreme" else 2
+            found_ego = False
+            for px_try in cand_portraits[:max_probes]:
+                if any(abs(px_try - ex) < 45.0 for ex in ego_equipped):
+                    continue
+                if _equip_ego_on_slot(
+                    px_try,
+                    scale,
+                    cfg_obj,
+                    preferred_keywords=keywords,
+                    require_preferred_match=True,
+                ):
+                    setattr(summary, counter_attr, getattr(summary, counter_attr) + 1)
+                    ego_equipped.append(px_try)
+                    found_ego = True
+                    if counter_attr == "proactive_heals":
+                        last_heal_portrait_x = px_try
+                    break
+            if found_ego:
+                last_proactive_turn = turn
+            else:
+                last_proactive_turn = turn - max(0, eff_proactive_cooldown - 1)
+
+        if cfg_obj.enable_post_p_tactics and slot_states:
+            post_plan = plan_post_p_board(
+                slot_states,
+                archetype=archetype,
+                floor=summary.floor,
+                turn=turn,
+                enemy_all_staggered=False,
+                proactive_heal_hp=eff_heal_hp,
+                proactive_sp_threshold=eff_sp_thresh,
+                engine=engine,
+            )
+            slot_lookup = {s["slot_idx"]: s for s in slot_states}
+            for dec in post_plan.get("actions") or []:
+                s_idx = int(dec.get("slot_idx", -1))
+                act = str(dec.get("action") or "keep")
+                target_row = int(dec.get("target_row", 0))
+                col = col_lookup.get(s_idx)
+                if col is None:
+                    continue
+                col_x = float(col["cx"])
+                portrait_x = float(col["owner_portrait_cx"])
+                if act == "toggle_row" and enable_toggle:
+                    target_y = int(round((1025 if target_row == 1 else 1145) * scale))
+                    orig_y = int(round((1145 if target_row == 1 else 1025) * scale))
+                    auto.mouse_click(int(round(col_x * scale)), target_y)
+                    time.sleep(0.35)
+                    chk = _safe_color_screenshot(retries=1)
+                    if chk is not None and _classify_ribbon_at_cx_bgr(
+                        chk,
+                        ribbon_cx_1440=float(col["ribbon_x"]),
+                        col_x_1440=col_x,
+                        scale=scale,
+                    ) in {"绝对劣势", "劣势"}:
+                        auto.mouse_click(int(round(col_x * scale)), orig_y)
+                        time.sleep(0.25)
+                    else:
+                        summary.resonance_toggles += 1
+                        toggled_slots.append(col_x)
+                elif act == "use_heal_ego" and not proactive_used:
+                    _try_proactive_ego(portrait_x, _HEAL_EGO_KEYWORDS, "proactive_heals")
+                elif act == "use_sp_ego" and not proactive_used:
+                    _try_proactive_ego(portrait_x, _SP_EGO_KEYWORDS, "proactive_sp_egos")
+                elif act == "use_defense" and slot_lookup.get(s_idx, {}).get("is_rouge_drain"):
+                    if portrait_x not in defense_fallbacks:
+                        auto.mouse_click(int(round(portrait_x * scale)), int(round(_SLOT_PORTRAIT_Y_1440 * scale)))
+                        time.sleep(0.25)
+                        defense_fallbacks.append(portrait_x)
+
+        if tier == "extreme" and rose_gimmick_active and cols:
+            eff_proactive_cooldown = 1
+            if (not proactive_used) and (turn == 1 or turn_min_hp is None or turn_min_hp <= 175):
+                _try_proactive_ego(
+                    float(cols[0].get("owner_portrait_cx", cols[0]["cx"])),
+                    _HEAL_EGO_KEYWORDS,
+                    "proactive_heals",
+                )
+            if len(ego_equipped) < 3:
+                aoe_candidates: list[float] = []
+
+                def _push_aoe(val: float, min_dist: float) -> None:
+                    if not any(abs(val - existing) < min_dist for existing in aoe_candidates):
+                        aoe_candidates.append(val)
+
+                for ax in aoe_portrait_cxs:
+                    _push_aoe(float(ax), 45.0)
+                for c in cols:
+                    if c.get("is_portrait"):
+                        _push_aoe(float(c["owner_portrait_cx"]), 45.0)
+                for c in cols:
+                    _push_aoe(float(c["cx"]), 90.0)
+
+                filtered_aoe = [
+                    px_try
+                    for px_try in aoe_candidates
+                    if not any(abs(px_try - ex) < 45.0 for ex in ego_equipped)
+                    and not any(abs(px_try - dx) < 45.0 for dx in defense_fallbacks)
+                ]
+                probe_cap = 6 if turn <= 2 else 4
+                for px_try in filtered_aoe[:probe_cap]:
+                    if len(ego_equipped) >= 3:
+                        break
+                    if _equip_ego_on_slot(
+                        px_try,
+                        scale,
+                        cfg_obj,
+                        preferred_keywords=_AOE_BURST_EGO_KEYWORDS,
+                        require_preferred_match=True,
+                    ):
+                        ego_equipped.append(px_try)
+                        if not any(abs(px_try - ax) < 45.0 for ax in aoe_portrait_cxs):
+                            aoe_portrait_cxs.append(px_try)
+                        summary.ego_overrides += 1
+                        log.info(
+                            f"[ExtremeBattle F{summary.floor} T{turn}] 玫瑰清花群体E.G.O装填 "
+                            f"cx={px_try:.1f} (本回合EGO总数={len(ego_equipped)})"
+                        )
+
+        if use_focused_redirect and slot_states and engine is not None:
+            redir = plan_focused_redirection(frame, slot_states, scale=scale, engine=engine)
+            summary.focused_redirects += len(redir)
+            redir_def_slots = {
+                int(a["ally_slot_id"])
+                for a in redir
+                if isinstance(a, dict)
+                and a.get("unbreakable_enemy")
+                and str(a.get("action") or "").lower() in {"guard", "evade", "defense", "counter"}
+            }
+            bad_portrait_cxs = {float(c["owner_portrait_cx"]) for c in bad_cols}
+            for s in slot_states:
+                s_idx = int(s["slot_idx"])
+                col = col_lookup.get(s_idx)
+                if col is None:
+                    continue
+                portrait_x = float(col["owner_portrait_cx"])
+                low_hp_facing_bad = (
+                    s.get("hp") is not None
+                    and int(s["hp"]) <= eff_heal_hp + 35
+                    and portrait_x in bad_portrait_cxs
+                )
+                if (s_idx in redir_def_slots or low_hp_facing_bad) and (
+                    portrait_x not in ego_equipped and portrait_x not in defense_fallbacks
+                ):
+                    auto.mouse_click(int(round(portrait_x * scale)), int(round(_SLOT_PORTRAIT_Y_1440 * scale)))
+                    time.sleep(0.25)
+                    defense_fallbacks.append(portrait_x)
+                    log.info(f"[ExtremeBattle F{summary.floor} T{turn}] 红币/低血先手切守备 cx={portrait_x}")
+
+        if tier == "extreme" and not ego_equipped:
+            crit_hp_cap = 80 if summary.floor >= 6 else 65
+            for s in slot_states:
+                if s.get("hp") is None or not (1 <= int(s["hp"]) <= crit_hp_cap):
+                    continue
+                col = col_lookup.get(int(s["slot_idx"]))
+                if col is None or not col.get("is_portrait"):
+                    continue
+                portrait_x = float(col["owner_portrait_cx"])
+                if portrait_x not in ego_equipped and portrait_x not in defense_fallbacks:
+                    auto.mouse_click(int(round(portrait_x * scale)), int(round(_SLOT_PORTRAIT_Y_1440 * scale)))
+                    time.sleep(0.25)
+                    defense_fallbacks.append(portrait_x)
+                    log.info(f"[ExtremeBattle F{summary.floor} T{turn}] 残血(HP={s['hp']})切守备保命 cx={portrait_x}")
+
+        ego_failed_streak = 0
+        aborted_hopeless_midturn = False
+        for bad_col in bad_cols:
+            col_x = float(bad_col["cx"])
+            portrait_x = float(bad_col["owner_portrait_cx"])
+            if portrait_x in ego_equipped or portrait_x in defense_fallbacks:
+                continue
+            equipped = _equip_ego_on_slot(
+                portrait_x,
+                scale,
+                cfg_obj,
+                require_preferred_match=False,
+            )
+            if equipped:
                 summary.ego_overrides += 1
-                ego_equipped.append(slot_x)
+                ego_equipped.append(portrait_x)
+            chk_after = _safe_color_screenshot(retries=1)
+            after_verdict: str | None = None
+            if chk_after is not None:
+                after_verdict = _classify_ribbon_at_cx_bgr(
+                    chk_after,
+                    ribbon_cx_1440=float(bad_col["ribbon_x"]),
+                    col_x_1440=col_x,
+                    scale=scale,
+                )
+            chk_def = None
+            if (not equipped) or (after_verdict in {"绝对劣势", "劣势"}):
+                if portrait_x not in defense_fallbacks:
+                    auto.mouse_click(int(round(portrait_x * scale)), int(round(_SLOT_PORTRAIT_Y_1440 * scale)))
+                    time.sleep(0.25)
+                    defense_fallbacks.append(portrait_x)
+                chk_def = _safe_color_screenshot(retries=1)
+                if chk_def is not None:
+                    after_verdict = _classify_ribbon_at_cx_bgr(
+                        chk_def,
+                        ribbon_cx_1440=float(bad_col["ribbon_x"]),
+                        col_x_1440=col_x,
+                        scale=scale,
+                    )
+            still_bad = (after_verdict in {"绝对劣势", "劣势"}) or (
+                chk_def is None and chk_after is None and not equipped
+            )
+            if (not equipped) or still_bad:
+                ego_failed_streak += 1
+            else:
+                ego_failed_streak = 0
+            if still_bad:
+                unmitigated_bad_clashes.append(col_x)
+                log.warning(
+                    f"[ExtremeBattle F{summary.floor} T{turn}] 列 cx={col_x} 拼点仍为 {after_verdict or 'unknown'} "
+                    f"(equipped={equipped}, def={portrait_x in defense_fallbacks})"
+                )
+                forensic_frame = chk_def if chk_def is not None else (chk_after if chk_after is not None else frame)
+                anom_dir = (
+                    (advisor.memory_path.parent / "anomalies")
+                    if (advisor is not None and hasattr(advisor, "memory_path"))
+                    else Path("recordings/anomalies")
+                )
+                anom_dir.mkdir(parents=True, exist_ok=True)
+                _save_debug_jpeg(
+                    forensic_frame,
+                    anom_dir / f"unmitigated_clash_f{summary.floor}_t{turn}_{int(time.time())}.jpg",
+                )
+            if len(bad_cols) == len(cols) and len(bad_cols) >= 4 and ego_failed_streak >= 2:
+                log.warning(
+                    f"[ExtremeBattle F{summary.floor} T{turn}] 全槽劣势且连续{ego_failed_streak}次E.G.O无法逆转，"
+                    "中止垂死挣扎，直接放弃并结算"
+                )
+                summary.outcome = "hopeless_abort"
+                summary.turn_logs.append(
+                    {
+                        "turn": turn,
+                        "tier": tier,
+                        "wave": wave_str,
+                        "game_turn": game_turn_str,
+                        "cols": len(cols),
+                        "min_hp": turn_min_hp,
+                        "bad_cols": [float(c["cx"]) for c in bad_cols],
+                        "ego_equipped": ego_equipped,
+                        "defense_fallbacks": defense_fallbacks,
+                        "toggled_slots": toggled_slots,
+                        "unmitigated_bad_clashes": unmitigated_bad_clashes,
+                        "hopeless_abort": True,
+                        "hopeless_reason": f"ego_futility(failed={ego_failed_streak})",
+                        "elapsed_sec": round(time.monotonic() - turn_t0, 2),
+                    }
+                )
+                _give_up_hopeless_battle(scale)
+                aborted_hopeless_midturn = True
+                break
 
-        if debug_path is not None and ego_equipped:
+        if aborted_hopeless_midturn:
+            break
+
+        if debug_path is not None and (ego_equipped or toggled_slots or defense_fallbacks):
             post_frame = _safe_color_screenshot(retries=2)
             _save_debug_jpeg(post_frame, debug_path / f"turn_{turn:02d}_post.jpg")
 
+        turn_elapsed = round(time.monotonic() - turn_t0, 2)
         summary.turn_logs.append(
             {
                 "turn": turn,
+                "tier": tier,
                 "wave": wave_str,
                 "game_turn": game_turn_str,
-                "bad_slots": bad_slots,
+                "cols": len(cols),
+                "min_hp": turn_min_hp,
+                "bad_cols": [float(c["cx"]) for c in bad_cols],
                 "ego_equipped": ego_equipped,
+                "defense_fallbacks": defense_fallbacks,
+                "toggled_slots": toggled_slots,
+                "unmitigated_bad_clashes": unmitigated_bad_clashes,
+                "elapsed_sec": turn_elapsed,
             }
         )
         log.info(
-            f"第 {summary.floor} 层极难战斗 Turn {turn} (wave={wave_str or '?'} game_turn={game_turn_str or '?'}): "
-            f"bad_slots={bad_slots}, ego_equipped={ego_equipped}"
+            f"[ExtremeBattle F{summary.floor} T{turn}] cols={len(cols)} min_hp={turn_min_hp} "
+            f"bad={len(bad_cols)} ego={len(ego_equipped)} def={len(defense_fallbacks)} "
+            f"dt={turn_elapsed:.1f}s tier={tier} (wave={wave_str or '?'} game_turn={game_turn_str or '?'})"
         )
 
+        prev_turn_all_unmitigated = bool(cols and len(unmitigated_bad_clashes) >= max(3, len(cols) - 1))
         auto.input_handler.key_press("return")
         time.sleep(1.5)
         check_frame = _safe_color_screenshot(retries=1)
@@ -602,9 +2009,14 @@ def run_extreme_battle(
 __all__ = [
     "ExtremeBattleConfig",
     "ExtremeBattleSummary",
+    "_evaluate_hopeless_battle_state",
+    "_give_up_hopeless_battle",
     "classify_clash_badge_bgr",
+    "classify_column_ribbon_bgr",
     "classify_slot_ribbon_bgr",
+    "detect_battle_columns_bgr",
     "detect_ego_wheel_card_target",
+    "read_column_vitals_bgr",
     "run_extreme_battle",
     "slot_has_s3_glow",
 ]

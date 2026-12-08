@@ -15,8 +15,22 @@ IS_WINDOWS = os.name == "nt"
 IS_LINUX = sys.platform.startswith("linux")
 
 
+def get_isolated_x11_display() -> str | None:
+    """若 Limbus 运行在独立 XWayland / Gamescope 显示器，返回其隔离 `DISPLAY`。"""
+    if not IS_LINUX:
+        return None
+    try:
+        from module.automation.isolated_display import resolve_isolated_display
+
+        return resolve_isolated_display()
+    except Exception:
+        return None
+
+
 def is_wayland_session() -> bool:
-    """识别 Wayland 桌面；DISPLAY 同时存在只说明提供了 XWayland。"""
+    """识别 Wayland 桌面；若已接入隔离 X11 显示器则直接走隔离 X11 通道。"""
+    if get_isolated_x11_display():
+        return False
     session_type = os.environ.get("XDG_SESSION_TYPE", "").casefold()
     return IS_LINUX and (session_type == "wayland" or (session_type != "x11" and bool(os.environ.get("WAYLAND_DISPLAY"))))
 

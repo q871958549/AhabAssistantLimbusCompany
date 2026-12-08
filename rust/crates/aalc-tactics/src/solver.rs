@@ -2,7 +2,7 @@ use std::time::Instant;
 
 use aalc_knowledge::RailwayPlaybook;
 
-use crate::evaluator::{score_ego_vs_enemy, score_sin_resonance, score_skill_vs_enemy, CandidateMove};
+use crate::evaluator::{score_ego_vs_enemy, score_sin_resonance_weighted, score_skill_vs_enemy, CandidateMove};
 use crate::state::{AllySlot, BattleState, PlannedAssignment, SinPool, TurnPlan};
 
 #[derive(Debug, Clone)]
@@ -126,9 +126,15 @@ fn solve_turn_with_meta(
         }
         next_beam.sort_by(|a, b| {
             let sa = a.total_local_score
-                + score_sin_resonance(&a.assignments.iter().map(|x| x.sin).collect::<Vec<_>>());
+                + score_sin_resonance_weighted(
+                    &a.assignments.iter().map(|x| x.sin).collect::<Vec<_>>(),
+                    &effective_state.preferred_sins,
+                );
             let sb = b.total_local_score
-                + score_sin_resonance(&b.assignments.iter().map(|x| x.sin).collect::<Vec<_>>());
+                + score_sin_resonance_weighted(
+                    &b.assignments.iter().map(|x| x.sin).collect::<Vec<_>>(),
+                    &effective_state.preferred_sins,
+                );
             sb.total_cmp(&sa)
         });
         next_beam.truncate(width);
@@ -142,7 +148,7 @@ fn solve_turn_with_meta(
         assignments: Vec::new(),
     });
     let sins: Vec<_> = best.assignments.iter().map(|x| x.sin).collect();
-    let resonance_bonus = score_sin_resonance(&sins);
+    let resonance_bonus = score_sin_resonance_weighted(&sins, &effective_state.preferred_sins);
 
     TurnPlan {
         used_playbook,

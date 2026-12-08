@@ -62,6 +62,10 @@ class ExpertEngine:
         )
         return json.loads(raw)
 
+    def solve_post_p_board(self, request: dict[str, Any]) -> dict[str, Any]:
+        raw = self.core.solve_post_p_board_json(json.dumps(request, ensure_ascii=False))
+        return json.loads(raw)
+
     def parse_clash_label(self, text: str) -> str | None:
         return self.core.parse_clash_label(text)
 

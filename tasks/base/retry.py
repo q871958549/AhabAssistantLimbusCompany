@@ -6,7 +6,7 @@ from module.automation import auto
 from module.config import cfg
 from module.game_and_screen import screen
 from module.logger import log
-from module.platform_compat import IS_WINDOWS, kill_pid
+from module.platform_compat import IS_WINDOWS, get_isolated_x11_display, kill_pid
 from utils.utils import check_game_running
 
 _last_title_screen_tap_time = 0.0
@@ -145,6 +145,9 @@ def check_times(start_time, timeout=None, logs=True):
         )
         auto.sleep(1)
     if now_time - start_time > timeout:
+        if get_isolated_x11_display():
+            log.warning(f"已卡死超过{timeout}秒，隔离显示模式下跳过杀进程重启，交由上层处理")
+            return True
         log.info(f"已卡死超过{timeout}秒，尝试关闭重启游戏")
         kill_game()
         restart_game()

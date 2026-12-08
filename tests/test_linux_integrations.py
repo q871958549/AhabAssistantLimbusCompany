@@ -193,3 +193,68 @@ def test_linux_secrets_read_legacy_lnx1_configuration(monkeypatch, tmp_path):
     monkeypatch.setattr(utils, "_KEY_FILE", str(key_file))
     monkeypatch.setattr(utils, "IS_WINDOWS", False)
     assert utils.decrypt_string("LNX1:mDllyJCAhNlpmA==") == "legacy cdk"
+
+
+def test_key_press_deactivates_fcitx5_before_pressing(monkeypatch):
+    calls: list[list[str]] = []
+    monkeypatch.setattr(linux_input.shutil, "which", lambda cmd: "/usr/bin/fcitx5-remote" if cmd == "fcitx5-remote" else None)
+
+    def fake_run(cmd, **_kwargs):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(linux_input.subprocess, "run", fake_run)
+    monkeypatch.setattr(linux_input.screen, "handle", SimpleNamespace(_hwnd=1, isActive=True, rect=lambda _: (0, 0, 2560, 1440)))
+    backend = SimpleNamespace(press=Mock(side_effect=lambda k: calls.append(["press", k])))
+    handler = object.__new__(linux_input.LinuxInput)
+    monkeypatch.setattr(linux_input.LinuxInput, "backend", property(lambda _self: backend))
+
+    handler.key_press("p")
+    assert calls == [["/usr/bin/fcitx5-remote", "--check", "-c"], ["press", "p"]]
+
+
+def test_deactivate_ime_fallbacks_to_fcitx_and_ibus(monkeypatch):
+    # Fallback to fcitx-remote when fcitx5-remote is unavailable
+    monkeypatch.setattr(linux_input.shutil, "which", lambda cmd: "/usr/bin/fcitx-remote" if cmd == "fcitx-remote" else None)
+    run_fcitx = Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
+    monkeypatch.setattr(linux_input.subprocess, "run", run_fcitx)
+    assert linux_input.deactivate_linux_ime() is True
+    assert run_fcitx.call_args.args[0] == ["/usr/bin/fcitx-remote", "-c"]
+
+    # Fallback to ibus: switches non-xkb engine to xkb:us::eng, skips already-xkb
+    monkeypatch.setattr(linux_input.shutil, "which", lambda cmd: "/usr/bin/ibus" if cmd == "ibus" else None)
+    ibus_calls: list[list[str]] = []
+
+    def fake_ibus(cmd, **_kwargs):
+        ibus_calls.append(cmd)
+        if cmd == ["/usr/bin/ibus", "engine"]:
+            return subprocess.CompletedProcess(cmd, 0, "rime\n", "")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(linux_input.subprocess, "run", fake_ibus)
+    assert linux_input.deactivate_linux_ime() is True
+    assert ibus_calls == [["/usr/bin/ibus", "engine"], ["/usr/bin/ibus", "engine", "xkb:us::eng"]]
+
+    ibus_calls.clear()
+    monkeypatch.setattr(
+        linux_input.subprocess,
+        "run",
+        lambda cmd, **_kw: ibus_calls.append(cmd) or subprocess.CompletedProcess(cmd, 0, "xkb:us::eng\n", ""),
+    )
+    assert linux_input.deactivate_linux_ime() is False
+    assert ibus_calls == [["/usr/bin/ibus", "engine"]]
+
+
+def test_key_press_ignores_ime_errors_and_missing_tools(monkeypatch):
+    monkeypatch.setattr(linux_input.shutil, "which", lambda _cmd: None)
+    monkeypatch.setattr(linux_input.screen, "handle", SimpleNamespace(_hwnd=0, rect=lambda _: (0, 0, 2560, 1440)))
+    backend = SimpleNamespace(press=Mock())
+    handler = object.__new__(linux_input.LinuxInput)
+    monkeypatch.setattr(linux_input.LinuxInput, "backend", property(lambda _self: backend))
+    handler.key_press("p")
+    backend.press.assert_called_once_with("p")
+
+    monkeypatch.setattr(linux_input.shutil, "which", lambda cmd: "/usr/bin/fcitx5-remote" if cmd == "fcitx5-remote" else None)
+    monkeypatch.setattr(linux_input.subprocess, "run", Mock(side_effect=subprocess.TimeoutExpired("fcitx5-remote", 0.5)))
+    handler.key_press("enter")
+    backend.press.assert_called_with("enter")

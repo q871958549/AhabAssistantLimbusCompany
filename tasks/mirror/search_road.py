@@ -167,6 +167,99 @@ def search_road_simple_keyboard():
     return False
 
 
+def _pan_bus_into_safe_zone(
+    bus_position,
+    target_x: float,
+    target_y: float,
+    x_bounds: tuple[float, float],
+    y_bounds: tuple[float, float],
+    scale: float,
+    start_time: float,
+    max_drags: int = 3,
+):
+    """Damped, bounded map pan inside the safe viewport with border-stall and lost-bus recovery."""
+    from tasks.base.retry import check_times
+
+    if bus_position is None:
+        return None
+    if x_bounds[0] <= bus_position[0] <= x_bounds[1] and y_bounds[0] <= bus_position[1] <= y_bounds[1]:
+        return bus_position
+
+    min_x, max_x = 360 * scale, 2200 * scale
+    min_y, max_y = 280 * scale, 1100 * scale
+
+    for _ in range(max_drags):
+        if auto.get_restore_time() is not None:
+            start_time = max(start_time, auto.get_restore_time())
+        if check_times(start_time, logs=False):
+            from tasks.base.back_init_menu import back_init_menu
+
+            back_init_menu()
+            return None
+
+        step_dx = max(-420 * scale, min(420 * scale, (target_x - bus_position[0]) * 0.65))
+        step_dy = max(-360 * scale, min(360 * scale, (target_y - bus_position[1]) * 0.65))
+        if abs(step_dx) < 20 * scale and abs(step_dy) < 20 * scale:
+            return bus_position
+
+        sx_low, sx_high = max(min_x, min_x - step_dx), min(max_x, max_x - step_dx)
+        sy_low, sy_high = max(min_y, min_y - step_dy), min(max_y, max_y - step_dy)
+        sx = max(sx_low, min(sx_high, 1280 * scale - step_dx * 0.5))
+        sy = max(sy_low, min(sy_high, 700 * scale - step_dy * 0.5))
+
+        auto.mouse_drag(sx, sy, drag_time=0.6, dx=step_dx, dy=step_dy)
+        sleep(0.45)
+        auto.mouse_to_blank()
+
+        new_bus = auto.find_element("mirror/mybus_default_distance.png", take_screenshot=True)
+        if new_bus is None:
+            auto.mouse_drag(
+                1280 * scale,
+                700 * scale,
+                drag_time=0.5,
+                dx=-step_dx * 0.6,
+                dy=-step_dy * 0.6,
+            )
+            sleep(0.45)
+            auto.mouse_to_blank()
+            return auto.find_element("mirror/mybus_default_distance.png", take_screenshot=True)
+
+        if abs(new_bus[0] - bus_position[0]) < 25 * scale and abs(new_bus[1] - bus_position[1]) < 25 * scale:
+            return new_bus
+
+        bus_position = new_bus
+        if x_bounds[0] <= bus_position[0] <= x_bounds[1] and y_bounds[0] <= bus_position[1] <= y_bounds[1]:
+            return bus_position
+
+    return bus_position
+
+
+def _recover_bus_to_viewport(scale: float) -> tuple[str, list | tuple | None]:
+    """Recover map camera when the Bus icon has been dragged off-screen."""
+    if cfg.mirror_keyboard_navigation:
+        auto.key_press("left")
+        sleep(0.6)
+        if bus_pos := auto.find_element("mirror/mybus_default_distance.png", take_screenshot=True):
+            return "bus", bus_pos
+
+        for key in ("right", "up", "down"):
+            auto.key_press(key)
+            sleep(0.7)
+            if auto.click_element("mirror/road_in_mir/enter_assets.png", take_screenshot=True):
+                return "entered", None
+            if bus_pos := auto.find_element("mirror/mybus_default_distance.png", take_screenshot=True):
+                return "bus", bus_pos
+
+    for pull_dx in (420 * scale, -420 * scale):
+        auto.mouse_drag(1280 * scale, 700 * scale, drag_time=0.5, dx=pull_dx, dy=0)
+        sleep(0.45)
+        auto.mouse_to_blank()
+        if bus_pos := auto.find_element("mirror/mybus_default_distance.png", take_screenshot=True):
+            return "bus", bus_pos
+
+    return "lost", None
+
+
 # 在默认缩放情况下，进行镜牢寻路
 def search_road_default_distance():
     start_time = time.time()
@@ -201,26 +294,16 @@ def search_road_default_distance():
                     return True
     # 如果中、下两个节点没有权重3的节点，查看所有节点的权重，选择权重最大的节点进入
     if bus_position := auto.find_element("mirror/mybus_default_distance.png", take_screenshot=True):
-        from tasks.base.retry import check_times
-
-        while True:
-            if auto.get_restore_time() is not None:
-                start_time = max(start_time, auto.get_restore_time())
-            if check_times(start_time, logs=False):
-                from tasks.base.back_init_menu import back_init_menu
-
-                back_init_menu()
-                return False
-            if 600 * scale < bus_position[1] < 700 * scale:
-                break
-            dy = 650 * scale - bus_position[1]
-            auto.mouse_drag(bus_position[0], bus_position[1], drag_time=1.5, dx=0, dy=dy)
-            sleep(1)
-            auto.mouse_to_blank()
-
-            bus_position = auto.find_element("mirror/mybus_default_distance.png", take_screenshot=True)
-            if bus_position is None:
-                break
+        _pan_bus_into_safe_zone(
+            bus_position,
+            target_x=bus_position[0],
+            target_y=650 * scale,
+            x_bounds=(0, 2560 * scale),
+            y_bounds=(540 * scale, 760 * scale),
+            scale=scale,
+            start_time=start_time,
+            max_drags=3,
+        )
 
     node_list = []
     if bus_position := auto.find_element("mirror/mybus_default_distance.png", take_screenshot=True):
@@ -280,44 +363,36 @@ def search_road_farthest_distance():
 def search_road_from_road_map(hard_mode=False):
     start_time = time.time()
     scale = cfg.set_win_size / 1440
-    bus = None
 
     if auto.click_element("mirror/mybus_default_distance.png", take_screenshot=True):
         sleep(0.75)
         if auto.click_element("mirror/road_in_mir/enter_assets.png", take_screenshot=True):
             return True, True
 
-    if bus_position := auto.find_element("mirror/mybus_default_distance.png", take_screenshot=True):
-        from tasks.base.retry import check_times
+    bus_pos = auto.find_element("mirror/mybus_default_distance.png", take_screenshot=True)
+    if bus_pos is None:
+        status, bus_pos = _recover_bus_to_viewport(scale)
+        if status == "entered":
+            return True, True
+        if bus_pos is None:
+            log.warning("未能找回地图巴士坐标，跳过本轮拖屏寻路")
+            return [], []
 
-        change_times = 5
-        while True:
-            if auto.get_restore_time() is not None:
-                start_time = max(start_time, auto.get_restore_time())
-            if check_times(start_time, logs=False):
-                from tasks.base.back_init_menu import back_init_menu
+    max_bus_x = 1300 * scale if hard_mode else 900 * scale
+    bus_pos = _pan_bus_into_safe_zone(
+        bus_pos,
+        target_x=420 * scale,
+        target_y=690 * scale,
+        x_bounds=(180 * scale, max_bus_x),
+        y_bounds=(280 * scale, 1120 * scale),
+        scale=scale,
+        start_time=start_time,
+        max_drags=3,
+    )
+    if bus_pos is None:
+        return [], []
 
-                back_init_menu()
-                return False, []
-            if 675 * scale < bus_position[1] < 700 * scale and 150 * scale > bus_position[0]:
-                bus = bus_position
-                break
-            dx = 80 * scale - bus_position[0]
-            dy = 690 * scale - bus_position[1]
-            auto.mouse_drag(bus_position[0], bus_position[1], drag_time=1.5, dx=dx, dy=dy)
-            sleep(0.5)
-            auto.mouse_to_blank()
-
-            bus_position = auto.find_element("mirror/mybus_default_distance.png", take_screenshot=True)
-            if bus_position is None:
-                break
-            change_times -= 1
-            if change_times <= 0:
-                bus = bus_position
-                break
-
-    bus_pos = auto.find_element("mirror/mybus_default_distance.png") or bus
-    all_nodes = identify_nodes(bus[0])
+    all_nodes = identify_nodes(bus_pos[0])
     if not all_nodes:  # identify_nodes() 可能返回 None（如只剩得分低于阈值的 Boss 节点）
         log.warning("未识别到地图节点，无法规划路线")
         return [], []
@@ -333,7 +408,7 @@ def search_road_from_road_map(hard_mode=False):
             bus_row = Row.TOP
     elif len(y_area) == 1:
         nodes_column = divide_the_area_by_x(all_nodes)
-        connections = identify_road(bus, nodes_column[:1], bus_row)
+        connections = identify_road(bus_pos, nodes_column[:1], bus_row)
         # 没有 Bus 到首列的连线时，无法推导下一步方向。
         if not connections:
             return [], []
@@ -342,48 +417,31 @@ def search_road_from_road_map(hard_mode=False):
         row_delta = target_position.value - source_position.value
         return [{1: "U", 0: "M", -1: "D"}[row_delta]], ["unknown"]
     if reset_position is not False:
-        if reset_position == "Bottom":
-            set_y_position = 1100 * scale
-        else:
-            set_y_position = 250 * scale
-        if bus_position := auto.find_element("mirror/mybus_default_distance.png", take_screenshot=True):
-            from tasks.base.retry import check_times
-
-            while True:
-                if auto.get_restore_time() is not None:
-                    start_time = max(start_time, auto.get_restore_time())
-                if check_times(start_time, logs=False):
-                    from tasks.base.back_init_menu import back_init_menu
-
-                    back_init_menu()
-                    return False, []
-                if (
-                    set_y_position - 50 * scale < bus_position[1] < set_y_position + 50 * scale
-                    and 500 * scale < bus_position[0] < 600 * scale
-                ):
-                    bus = bus_position
-                    break
-                dx = 550 * scale - bus_position[0]
-                dy = set_y_position - bus_position[1]
-                auto.mouse_drag(bus_position[0], bus_position[1], drag_time=1.5, dx=dx, dy=dy)
-                sleep(0.5)
-                auto.mouse_to_blank()
-
-                bus_position = auto.find_element("mirror/mybus_default_distance.png", take_screenshot=True)
-                if bus_position is None:
-                    break
-        all_nodes = identify_nodes(bus[0])
+        set_y_position = 920 * scale if reset_position == "Bottom" else 420 * scale
+        bus_pos = _pan_bus_into_safe_zone(
+            bus_pos,
+            target_x=520 * scale,
+            target_y=set_y_position,
+            x_bounds=(260 * scale, 1150 * scale),
+            y_bounds=(set_y_position - 90 * scale, set_y_position + 90 * scale),
+            scale=scale,
+            start_time=start_time,
+            max_drags=2,
+        )
+        if bus_pos is None:
+            return [], []
+        all_nodes = identify_nodes(bus_pos[0])
         if not all_nodes:  # identify_nodes() 可能返回 None，无法继续按列分组。
             log.warning("调整地图位置后未识别到节点")
             return [], []
 
     nodes_column = divide_the_area_by_x(all_nodes)
-    connections = identify_road(bus, nodes_column, bus_row)
+    connections = identify_road(bus_pos, nodes_column, bus_row)
 
     route_graph = RouteGraph(
         nodes_column,
         bus_row=bus_row,
-        bus_position=bus,
+        bus_position=bus_pos,
         hard_mode=hard_mode,
     )
     route_graph.init_road(connections)

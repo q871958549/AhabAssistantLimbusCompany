@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import json
+import os
 import threading
 from pathlib import Path
 from typing import Any
 
 from module.config import cfg
-from module.expert import ExpertEngine
+from module.expert import DEFAULT_KB_PATH, ExpertEngine
 from module.expert.gemini_coach import GeminiCoach
+from module.expert.health_gate import FloorHealthGate
 from module.expert.recorder import GameplayRecorder
 from module.expert.self_audit import (
     DEFAULT_LEARNED_MEMORY_PATH,
@@ -22,9 +25,42 @@ _VALID_ARCHETYPES = frozenset(
 )
 
 
+_GIFT_DESC_MARKERS = (
+    "。",
+    "（",
+    "(",
+    "%",
+    "回合",
+    "敌方",
+    "友方",
+    "使带有",
+    "使目标",
+    "使其",
+    "攻击技能",
+    "造成",
+    "恢复",
+    "触发",
+    "通过阶层",
+    "通过技能",
+    "经费",
+    "固定伤害",
+    "若该",
+    "关卡开始",
+    "战斗开始",
+)
+
+
 def _normalize_archetype(raw: str | None) -> str:
     val = str(raw or "").strip().lower()
     return val if val in _VALID_ARCHETYPES else "universal"
+
+
+def _is_valid_gift_name(name: str) -> bool:
+    """校验传入账本的 E.G.O 饰品名是否为有效名称，过滤效果描述 OCR 片段。"""
+    cleaned = str(name or "").strip()
+    if not cleaned or cleaned.isdigit() or len(cleaned) > 16:
+        return False
+    return not any(marker in cleaned for marker in _GIFT_DESC_MARKERS)
 
 
 def _empty_trial_ledger() -> dict[str, int]:
@@ -68,12 +104,22 @@ class MirrorExpertAdvisor:
         )
         self._coach = coach
         self.current_pack_name = ""
+        self._kb_pack_rules: list[dict[str, Any]] | None = None
+        self.last_health_halt: dict[str, Any] | None = None
+        self.health_gate = FloorHealthGate()
+        self._pending_extreme_battle_counted: bool = False
+        self._pending_extreme_casualties: int = 0
         self.reset()
 
     def reset(self) -> None:
         self.trial_ledger = _empty_trial_ledger()
         self.owned_gifts: list[str] = []
         self.current_pack_name = ""
+        self.last_health_halt = None
+        self._pending_extreme_battle_counted = False
+        self._pending_extreme_casualties = 0
+        if hasattr(self, "health_gate"):
+            self.health_gate.reset_floor(1)
         if hasattr(self, "watchdog"):
             self.watchdog.hard_mode = bool(self.hard_mode)
             self.watchdog.reload()
@@ -186,7 +232,7 @@ class MirrorExpertAdvisor:
         has_trial: bool = False,
     ) -> None:
         cleaned_gift = gift_name.strip()
-        if cleaned_gift and cleaned_gift not in self.owned_gifts:
+        if _is_valid_gift_name(cleaned_gift) and cleaned_gift not in self.owned_gifts:
             self.owned_gifts.append(cleaned_gift)
 
         engine = self._get_engine()
@@ -262,20 +308,53 @@ class MirrorExpertAdvisor:
         rust_reasons = {int(item["index"]): str(item.get("reason") or "") for item in ranked}
         combined: list[tuple[float, int]] = []
         for idx, legacy_w in enumerate(legacy_weights):
-            # 融合用户自定义卡包权重与 Rust 15 牢风险模型；叠加历史战损卡包黑名单惩罚与 OCR 未识别盲盒惩罚
+            # 融合用户自定义卡包权重与 Rust 15 牢风险模型；默认未知权重 -5 视为中立 0，避免把安全包拖到刷新线以下
             legacy_scale = 4.0 if resolved_floor >= 11 else 6.0
+            if legacy_w == -5:
+                legacy_delta = 0.0
+            elif legacy_w < -5:
+                legacy_delta = float(legacy_w + 5) * legacy_scale
+            else:
+                legacy_delta = float(legacy_w) * legacy_scale
             learned_danger = self.watchdog.extra_pack_danger(pack_names[idx])
             raw_name = str(pack_names[idx] or "").strip().lower()
-            unknown_penalty = 20.0 if (hard_mode and resolved_floor >= 6 and raw_name in {"", "unknown"}) else 0.0
-            total = float(legacy_w) * legacy_scale + rust_scores.get(idx, 0.0) - learned_danger - unknown_penalty
+            unknown_penalty = 10.0 if (hard_mode and resolved_floor >= 6 and raw_name in {"", "unknown"}) else 0.0
+            early_bonus = 0.0
+            if resolved_floor <= 5 and raw_name:
+                base_danger = self._lookup_pack_base_danger(pack_names[idx])
+                if base_danger is None or base_danger <= 10.0:
+                    early_synergy_tokens = (
+                        "地狱鸡",
+                        "当斩",
+                        "渗出的",
+                        "凤皇",
+                        "地震",
+                        "电闪雷鸣",
+                        "经验",
+                        "动力",
+                        "工坊",
+                        "情感",
+                    )
+                    if any(tok in raw_name for tok in early_synergy_tokens):
+                        early_bonus = 4.0
+            total = legacy_delta + rust_scores.get(idx, 0.0) + early_bonus - learned_danger - unknown_penalty
             combined.append((total, idx))
         combined.sort(key=lambda pair: (-pair[0], pair[1]))
 
         best_score, best_idx = combined[0]
         max_legacy = max(legacy_weights) if legacy_weights else -99
-        should_refresh = bool(decision.get("should_refresh", False)) and max_legacy < preferred_threshold
-        if not should_refresh and refreshes_left > 0 and max_legacy < preferred_threshold and best_score < -18.0:
-            should_refresh = True
+        if self.hard_mode and resolved_floor >= 6:
+            floor_mult = 1.0 + 0.16 * max(0, resolved_floor - 5)
+            best_base = self._lookup_pack_base_danger(pack_names[best_idx]) if 0 <= best_idx < len(pack_names) else None
+            should_refresh = bool(
+                refreshes_left > 0
+                and max_legacy < preferred_threshold
+                and (best_score < -(21.0 * floor_mult) or (best_base is not None and best_base >= 22.0))
+            )
+        else:
+            should_refresh = bool(decision.get("should_refresh", False)) and max_legacy < preferred_threshold
+            if not should_refresh and refreshes_left > 0 and max_legacy < preferred_threshold and best_score < -18.0:
+                should_refresh = True
 
         if not should_refresh and 0 <= best_idx < len(pack_names):
             self.current_pack_name = str(pack_names[best_idx])
@@ -373,6 +452,19 @@ class MirrorExpertAdvisor:
 
         rec_idx = int(result.get("recommended_index", 0))
         ranked = result.get("ranked") or []
+        top_score = float(ranked[0].get("score", 0.0)) if ranked else 0.0
+        if (
+            0 <= rec_idx < len(options)
+            and "拒绝" in str(options[rec_idx].get("text") or "")
+            and top_score <= 0.0
+        ):
+            accept_opt = next(
+                (opt for opt in options if "接受" in str(opt.get("text") or "")),
+                None,
+            )
+            if accept_opt is not None:
+                rec_idx = int(accept_opt.get("index", rec_idx))
+                log.info("[EventRule] 玫瑰告示牌事件优先选择接受提议（避免全队-10%降伤）")
         if ranked:
             log.info(f"Rust 专家建议第 {resolved_floor} 层事件选择 #{rec_idx}: {ranked[0].get('reason', '')}")
         self.record_stage(
@@ -420,6 +512,72 @@ class MirrorExpertAdvisor:
         )
         return decision
 
+    def _lookup_pack_base_danger(self, pack_name: str) -> float | None:
+        """从本地知识库 `pack_rules` 查询主题包基础危险度（未命中返回 None）。"""
+        cleaned = str(pack_name or "").strip().lower()
+        if not cleaned:
+            return None
+
+        if self._kb_pack_rules is None:
+            rules: list[dict[str, Any]] = []
+            raw_kb = ""
+            if self._engine is not None and isinstance(getattr(self._engine, "kb_json", None), str):
+                raw_kb = self._engine.kb_json
+            elif DEFAULT_KB_PATH.is_file():
+                try:
+                    raw_kb = DEFAULT_KB_PATH.read_text(encoding="utf-8")
+                except OSError:
+                    raw_kb = ""
+            if raw_kb:
+                try:
+                    parsed = json.loads(raw_kb)
+                    raw_rules = (parsed.get("dangerous_packs") or parsed.get("pack_rules")) if isinstance(parsed, dict) else None
+                    if isinstance(raw_rules, list):
+                        rules = [r for r in raw_rules if isinstance(r, dict)]
+                except ValueError:
+                    rules = []
+            self._kb_pack_rules = rules
+
+        for rule in self._kb_pack_rules:
+            keywords = str(rule.get("keyword") or "")
+            for raw_tok in keywords.split("/"):
+                tok = raw_tok.strip().lower()
+                if tok and tok in cleaned and rule.get("base_danger") is not None:
+                    try:
+                        return float(rule["base_danger"])
+                    except (TypeError, ValueError):
+                        break
+        return None
+
+    def get_combat_escalation_floor(self) -> int:
+        """返回专家局内战斗接管触发楼层（困难模式最迟第 4 层，普通最迟第 8 层）。"""
+        cap = 4 if self.hard_mode else 8
+        raw = int(self.watchdog.memory.get("combat_escalation_floor", cap) or cap)
+        return max(1, min(cap, raw))
+
+    def get_tactical_params(self) -> dict[str, Any]:
+        """返回闭环持久化的战术阈值参数。"""
+        return self.watchdog.get_tactical_params()
+
+    def record_acquired_gift(self, gift_name: str, source: str = "shop") -> None:
+        """统一同步商店/事件/合成新获取的 E.G.O 饰品至全局 owned_gifts 账本。"""
+        cleaned = str(gift_name or "").strip()
+        if _is_valid_gift_name(cleaned) and cleaned not in self.owned_gifts:
+            self.owned_gifts.append(cleaned)
+            log.debug(f"[Ledger:{source}] 新增持有饰品: {cleaned} (总计 {len(self.owned_gifts)})")
+
+    def evaluate_floor_health(self, floor: int) -> dict[str, Any]:
+        """执行单层健康门禁校验并在 warning/halt 时落盘诊断报告。"""
+        report = self.health_gate.evaluate_floor(floor)
+        payload = report.to_dict()
+        if report.status != "healthy":
+            anom_dir = self.memory_path.parent / "anomalies"
+            anom_dir.mkdir(parents=True, exist_ok=True)
+            out_path = anom_dir / f"health_gate_f{report.floor}_{report.status}.json"
+            out_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            log.warning(f"[HealthGate] 第 {report.floor} 层健康检查={report.status}: {report.violations}")
+        return payload
+
     def on_battle_finished(
         self,
         *,
@@ -429,34 +587,102 @@ class MirrorExpertAdvisor:
         elapsed_sec: float,
         screenshot: Any = None,
         async_coach: bool = True,
+        used_extreme_battle: bool = False,
+        unmitigated_bad_clashes: int = 0,
     ) -> dict[str, Any] | None:
-        """战后核查：检测减员或卡顿并持久化，必要时后台触发 Gemini CLI 复盘。"""
+        """战后核查：检测减员或卡顿并持久化，触发本地自省与单层健康门禁。"""
+        floor_num = max(1, int(floor or 1))
+        casualties = (
+            max(0, int(pre_alive) - int(post_alive))
+            if (pre_alive is not None and post_alive is not None)
+            else 0
+        )
+        already_counted_extreme = bool(
+            used_extreme_battle
+            and self._pending_extreme_battle_counted
+            and self.health_gate.battles_count > 0
+        )
+        recorded_casualties = (
+            max(0, casualties - self._pending_extreme_casualties)
+            if already_counted_extreme
+            else casualties
+        )
+        self._pending_extreme_battle_counted = False
+        self._pending_extreme_casualties = 0
+        bad_clashes = max(0, int(unmitigated_bad_clashes or 0))
+        pack_base_danger = self._lookup_pack_base_danger(self.current_pack_name)
+        allow_pack_penalty = bool(
+            used_extreme_battle or (pack_base_danger is None) or (pack_base_danger > 12.0)
+        )
+        self.health_gate.record_battle_metrics(
+            pre_alive=pre_alive,
+            post_alive=post_alive,
+            casualties=recorded_casualties,
+            elapsed_sec=float(elapsed_sec),
+            unmitigated_bad_clashes=0 if used_extreme_battle else bad_clashes,
+            increment_battle_count=not already_counted_extreme,
+        )
         ev = self.watchdog.audit_battle_outcome(
-            floor=max(1, int(floor or 1)),
+            floor=floor_num,
             pack_name=self.current_pack_name,
             pre_alive=pre_alive,
             post_alive=post_alive,
             elapsed_sec=float(elapsed_sec),
             trial_ledger=self.trial_ledger,
+            allow_pack_penalty=allow_pack_penalty,
         )
+        telemetry_rec = {
+            "source": "extreme_battle_post" if used_extreme_battle else "legacy_battle",
+            "floor": floor_num,
+            "pack": self.current_pack_name,
+            "archetype": self.archetype,
+            "pre_alive": pre_alive,
+            "post_alive": post_alive,
+            "casualties": casualties,
+            "used_extreme_battle": bool(used_extreme_battle),
+            "unmitigated_bad_clashes": bad_clashes,
+            "elapsed_sec": round(float(elapsed_sec), 2),
+            "outcome": "casualty" if casualties > 0 else "victory",
+        }
+        self.watchdog.record_battle_telemetry(
+            telemetry_rec,
+            telemetry_path=self.memory_path.parent / "telemetry" / "battle_telemetry.jsonl",
+        )
+        self.watchdog.learn_from_battle_telemetry(telemetry_rec)
+        if ev is not None or casualties > 0 or bad_clashes > 0:
+            self.watchdog.reflect_on_anomaly(
+                event=ev
+                or {
+                    "kind": "battle_anomaly",
+                    "floor": floor_num,
+                    "details": {"pack_name": self.current_pack_name, "casualties": casualties},
+                },
+                used_extreme_battle=bool(used_extreme_battle),
+                unmitigated_bad_clashes=bad_clashes,
+                pack_base_danger=pack_base_danger,
+            )
+        health_report = self.evaluate_floor_health(floor_num)
+        if health_report.get("status") == "halt":
+            self.last_health_halt = health_report
         if ev and ev.get("kind") == "battle_casualty":
             self.record_stage(
-                f"battle_casualty_f{max(1, int(floor or 1))}",
+                f"battle_casualty_f{floor_num}",
                 ev,
                 screenshot=screenshot,
             )
-            if self._coach is None:
-                self._coach = GeminiCoach(learned_memory_path=self.memory_path)
-            if async_coach:
-                t = threading.Thread(
-                    target=self._coach.analyze_anomaly,
-                    args=(ev,),
-                    kwargs={"learned_memory_path": self.memory_path},
-                    daemon=True,
-                )
-                t.start()
-            else:
-                self._coach.analyze_anomaly(ev, learned_memory_path=self.memory_path)
+            if os.environ.get("AALC_ENABLE_GEMINI_COACH") == "1":
+                if self._coach is None:
+                    self._coach = GeminiCoach(learned_memory_path=self.memory_path)
+                if async_coach:
+                    t = threading.Thread(
+                        target=self._coach.analyze_anomaly,
+                        args=(ev,),
+                        kwargs={"learned_memory_path": self.memory_path},
+                        daemon=True,
+                    )
+                    t.start()
+                else:
+                    self._coach.analyze_anomaly(ev, learned_memory_path=self.memory_path)
         return ev
 
     def on_hidden_encounter(
@@ -486,16 +712,101 @@ class MirrorExpertAdvisor:
         summary: dict[str, Any],
         screenshot: Any = None,
     ) -> dict[str, Any] | None:
+        floor_num = max(1, int(floor or 11))
         ev = self.watchdog.record_extreme_battle_summary(
-            floor=max(1, int(floor or 11)),
+            floor=floor_num,
             summary=summary,
         )
+        telemetry_rec = {
+            "source": "extreme_battle",
+            "floor": floor_num,
+            "pack": self.current_pack_name,
+            "archetype": self.archetype,
+            "turns": int(summary.get("turns", 0) or 0),
+            "ego_overrides": int(summary.get("ego_overrides", 0) or 0),
+            "proactive_heals": int(summary.get("proactive_heals", 0) or 0),
+            "proactive_sp_egos": int(summary.get("proactive_sp_egos", 0) or 0),
+            "resonance_toggles": int(summary.get("resonance_toggles", 0) or 0),
+            "focused_redirects": int(summary.get("focused_redirects", 0) or 0),
+            "min_hp_seen": summary.get("min_hp_seen"),
+            "casualties": 1 if str(summary.get("outcome", "")) == "defeat" else 0,
+            "outcome": str(summary.get("outcome", "unknown")),
+        }
+        unmitigated = sum(
+            len(t.get("unmitigated_bad_clashes") or [])
+            for t in (summary.get("turn_logs") or [])
+            if isinstance(t, dict)
+        )
+        casualties_cnt = 1 if str(summary.get("outcome", "")) == "defeat" else 0
+        battle_outcome = str(summary.get("outcome", "unknown"))
+        self.health_gate.record_battle_metrics(
+            pre_alive=6,
+            post_alive=0 if casualties_cnt else 6,
+            casualties=casualties_cnt,
+            ego_overrides=int(summary.get("ego_overrides", 0) or 0),
+            unmitigated_bad_clashes=unmitigated,
+            outcome=battle_outcome,
+            increment_battle_count=True,
+        )
+        self._pending_extreme_battle_counted = True
+        self._pending_extreme_casualties = casualties_cnt
+        self.watchdog.record_battle_telemetry(
+            telemetry_rec,
+            telemetry_path=self.memory_path.parent / "telemetry" / "battle_telemetry.jsonl",
+        )
+        self.watchdog.learn_from_battle_telemetry(telemetry_rec)
+        if ev is not None or unmitigated > 0 or casualties_cnt > 0 or battle_outcome.lower() == "timeout":
+            self.watchdog.reflect_on_anomaly(
+                event=ev
+                or {
+                    "kind": "battle_stall" if battle_outcome.lower() == "timeout" else "extreme_battle_unmitigated_clash",
+                    "floor": floor_num,
+                    "pack_name": self.current_pack_name,
+                    "details": {
+                        "pack_name": self.current_pack_name,
+                        "casualties": casualties_cnt,
+                        "outcome": battle_outcome,
+                    },
+                },
+                used_extreme_battle=True,
+                unmitigated_bad_clashes=unmitigated,
+                pack_base_danger=self._lookup_pack_base_danger(self.current_pack_name),
+            )
+        health_report = self.evaluate_floor_health(floor_num)
+        if health_report.get("status") == "halt":
+            self.last_health_halt = health_report
         self.record_stage(
-            f"extreme_battle_f{max(1, int(floor or 11))}",
+            f"extreme_battle_f{floor_num}",
             {"summary": dict(summary), "anomaly": ev},
             screenshot=screenshot,
         )
         return ev
+
+    def record_action_verification(
+        self,
+        *,
+        floor: int,
+        stage: str,
+        action: str,
+        verified: bool,
+        detail: str = "",
+        screenshot: Any = None,
+    ) -> dict[str, Any] | None:
+        """记录关键 UI 动作的落盘后效验；连续失败时取证并触发健康门禁停机。"""
+        floor_num = max(1, int(floor or 1))
+        msg = self.health_gate.record_action_outcome(stage, action, bool(verified), detail)
+        if not verified and screenshot is not None:
+            self.record_stage(
+                f"action_fail_{stage}_f{floor_num}",
+                {"stage": stage, "action": action, "detail": detail, "violation": msg},
+                screenshot=screenshot,
+            )
+        if msg or not verified:
+            report = self.evaluate_floor_health(floor_num)
+            if report.get("status") == "halt":
+                self.last_health_halt = report
+            return report
+        return None
 
 
 __all__ = ["MirrorExpertAdvisor", "count_alive_sinners_from_bar"]

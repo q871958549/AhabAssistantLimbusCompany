@@ -8,7 +8,7 @@ use aalc_perception::{
     parse_clash_label as rust_parse_clash_label, parse_fraction_pair as rust_parse_fraction_pair,
     parse_signed_int as rust_parse_signed_int, run_replay_suite, ReplaySuite, RoiRect,
 };
-use aalc_tactics::{solve_turn_with_playbook, BattleState};
+use aalc_tactics::{solve_post_p_board, solve_turn_with_playbook, BattleState, PostPBoardRequest};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
@@ -49,6 +49,14 @@ fn rank_theme_packs_json(request_json: &str, kb_json: &str) -> PyResult<String> 
     let kb = parse_kb(kb_json)?;
     let decision = rank_theme_packs(&req, &kb);
     serde_json::to_string(&decision).map_err(|e| PyValueError::new_err(format!("serialize error: {e}")))
+}
+
+#[pyfunction]
+fn solve_post_p_board_json(request_json: &str) -> PyResult<String> {
+    let req: PostPBoardRequest =
+        serde_json::from_str(request_json).map_err(|e| PyValueError::new_err(format!("invalid request_json: {e}")))?;
+    let plan = solve_post_p_board(&req);
+    serde_json::to_string(&plan).map_err(|e| PyValueError::new_err(format!("serialize error: {e}")))
 }
 
 #[pyfunction]
@@ -141,6 +149,7 @@ fn aalc_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(plan_shop_json, m)?)?;
     m.add_function(wrap_pyfunction!(rank_theme_packs_json, m)?)?;
     m.add_function(wrap_pyfunction!(solve_battle_turn_json, m)?)?;
+    m.add_function(wrap_pyfunction!(solve_post_p_board_json, m)?)?;
     m.add_function(wrap_pyfunction!(parse_clash_label, m)?)?;
     m.add_function(wrap_pyfunction!(detect_red_coin_ratio, m)?)?;
     m.add_function(wrap_pyfunction!(run_replay_suite_json, m)?)?;

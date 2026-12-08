@@ -1,13 +1,87 @@
 from time import monotonic
 
+import numpy as np
+
 from module.automation import auto
+from module.config import cfg
 from module.decorator.decorator import begin_and_finish_time_log
 from module.logger import log
+from module.ocr import ocr
+from module.platform_compat import get_isolated_x11_display
 from tasks.base import update_model_for_retry
 from tasks.base.retry import click_title_screen_safely, ensure_simulator_game_started, get_task_stall_timeout, retry
 from tasks.mirror.reward_card import get_reward_card
 
 LOOP_COUNT = 30
+
+
+def dismiss_battle_defeat_modal() -> bool:
+    """检测并收尾战斗全灭(DEFEAT)弹窗，优先选择中间返回关卡入场界面/重试关卡。"""
+    if auto.find_element("battle/dead_all.png") and auto.find_element("battle/dead_all_confirm_assets.png"):
+        dead_select = auto.find_element("battle/dead_all.png", find_type="image_with_multiple_targets")
+        if isinstance(dead_select, (list, tuple)) and len(dead_select) == 3:
+            dead_select = sorted(dead_select, key=lambda pt: pt[1])
+            auto.mouse_click(dead_select[1][0], dead_select[1][1])
+        else:
+            confirm_button = auto.find_element("battle/dead_all_confirm_assets.png")
+            if confirm_button:
+                try:
+                    my_scale = int(getattr(cfg, "set_win_size", 1440) or 1440) / 1440
+                    auto.mouse_click(
+                        confirm_button[0] + 200 * my_scale,
+                        confirm_button[1] - 350 * my_scale,
+                    )
+                except Exception:
+                    return False
+        auto.click_element("battle/dead_all_confirm_assets.png")
+        auto.sleep(1)
+        return True
+
+    shot = getattr(auto, "screenshot", None)
+    if shot is None:
+        take_fn = getattr(auto, "take_screenshot", None)
+        if callable(take_fn):
+            shot = take_fn()
+    if shot is None:
+        return False
+
+    rgb_img = shot.convert("RGB") if hasattr(shot, "convert") else shot
+    arr = np.array(rgb_img)
+    if arr.ndim < 2 or arr.size == 0:
+        return False
+    h, w = arr.shape[:2]
+    res = ocr.run(arr)
+    txts_raw = getattr(res, "txts", None)
+    boxes_raw = getattr(res, "boxes", None)
+    txts = [str(t).strip() for t in txts_raw] if txts_raw is not None else []
+    boxes = list(boxes_raw) if boxes_raw is not None else []
+    joined = " ".join(txts)
+    if not (
+        "全体罪人" in joined
+        or "已经死亡" in joined
+        or ("重试关卡" in joined and "前往关卡入场界面" in joined)
+    ):
+        return False
+
+    retry_pos: tuple[int, int] = (int(round(0.523 * w)), int(round(0.463 * h)))
+    confirm_pos: tuple[int, int] = (int(round(0.520 * w)), int(round(0.731 * h)))
+    for txt_item, box_item in zip(txts, boxes):
+        try:
+            cx_b = int(round(sum(float(p[0]) for p in box_item) / len(box_item)))
+            cy_b = int(round(sum(float(p[1]) for p in box_item) / len(box_item)))
+        except Exception:
+            continue
+        if "重试关卡" in txt_item:
+            retry_pos = (cx_b, cy_b)
+        elif "确认" in txt_item and 0.35 * w <= cx_b <= 0.65 * w and 0.62 * h <= cy_b <= 0.85 * h:
+            confirm_pos = (cx_b, cy_b)
+
+    auto.mouse_click(retry_pos[0], retry_pos[1])
+    auto.sleep(0.45)
+    auto.mouse_click(confirm_pos[0], confirm_pos[1])
+    auto.sleep(1.5)
+    log.info("[DefeatModal] OCR识别全灭弹窗，点击「重试关卡」+「确认」重试本关")
+    return True
 
 @begin_and_finish_time_log(task_name="返回主界面")
 def back_init_menu(*, allow_restart: bool = True):
@@ -21,8 +95,8 @@ def back_init_menu(*, allow_restart: bool = True):
         loop_count = max(0, loop_count - 1)
         update_model_for_retry(loop_count, normal_at=20, aggressive_at=10)
         if monotonic() - recovery_started_at >= recovery_timeout:
-            if not allow_restart:
-                log.warning("无法返回主界面，本次调用禁用内部重启，返回失败")
+            if not allow_restart or get_isolated_x11_display():
+                log.warning("无法返回主界面，隔离模式或禁用内部重启配置已跳过杀进程重启，返回失败")
                 return False
             from tasks.base.retry import kill_game, restart_game
 
@@ -44,6 +118,9 @@ def back_init_menu(*, allow_restart: bool = True):
             return True
 
         if auto.find_element("base/notification_close_assets.png"):
+            if not allow_restart or get_isolated_x11_display():
+                log.warning("检测到维护或系统弹窗提示，隔离模式或禁用内部重启配置已跳过杀进程重启，返回失败")
+                return False
             from datetime import datetime
             from zoneinfo import ZoneInfo
 
@@ -81,6 +158,9 @@ def back_init_menu(*, allow_restart: bool = True):
 
         if auto.find_element("mirror/road_in_mir/select_encounter_reward_card_assets.png"):
             get_reward_card()
+
+        if dismiss_battle_defeat_modal():
+            continue
 
         # 在剧情中
         if auto.click_element("scenes/story_skip_confirm_assets.png"):

@@ -141,3 +141,65 @@ def test_linux_team_scroll_uses_input_gate_and_existing_swipe(monkeypatch, gate_
     assert plan[0][0] == (110, 220)
     assert plan[-1][0] == (110, -180)
     assert drag.call_args.kwargs["move_back"] is False
+
+
+def test_x11_handle_resets_poisoned_display_on_broken_pipe_typeerror() -> None:
+    handle = object.__new__(X11Handle)
+    handle._hwnd = 0
+    handle._enum_windows_list = []
+    handle._display_name = ":2"
+    closed_calls: list[str] = []
+    close_calls: list[str] = []
+    fake_inner = SimpleNamespace(close_internal=lambda whom: closed_calls.append(whom))
+    handle._disp = SimpleNamespace(display=fake_inner, close=lambda: close_calls.append("close"))
+    handle._enum_windows = lambda: (_ for _ in ()).throw(
+        TypeError("'BrokenPipeError' object is not subscriptable")
+    )
+
+    assert X11Handle.init_handle(handle, "LimbusCompany") == 0
+    assert handle._disp is None
+    assert handle._display_name is None
+    assert closed_calls == ["client"]
+    assert close_calls == []
+
+
+def test_x11_handle_hwnd_property_resets_display_on_broken_pipe_typeerror() -> None:
+    handle = object.__new__(X11Handle)
+    handle._hwnd = 1234
+    handle._display_name = ":2"
+    closed_calls: list[str] = []
+    fake_inner = SimpleNamespace(close_internal=lambda whom: closed_calls.append(whom))
+    fake_disp = SimpleNamespace(display=fake_inner, close=Mock())
+    handle._disp = fake_disp
+    handle._is_simulator_mode = lambda: False
+    handle._window_obj = lambda _wid=None: SimpleNamespace(
+        get_attributes=lambda: (_ for _ in ()).throw(TypeError("'BrokenPipeError' object is not subscriptable"))
+    )
+
+    def fake_init_handle(*_a, **_kw) -> int:
+        handle._hwnd = 0
+        return 0
+
+    handle.init_handle = Mock(side_effect=fake_init_handle)
+
+    assert handle.hwnd == 0
+    assert handle._disp is None
+    assert closed_calls == ["client"]
+    fake_disp.close.assert_not_called()
+    handle.init_handle.assert_called_once_with()
+
+
+def test_x11_init_game_handle_no_property_reentry_and_isolated_guard(monkeypatch) -> None:
+    import module.game_and_screen.x11_handle as x11_mod
+
+    handle = object.__new__(X11Handle)
+    handle._hwnd = 0
+    handle._disp = None
+    handle._display_name = None
+    handle.init_handle = Mock(return_value=0)
+    monkeypatch.setattr(x11_mod, "get_isolated_x11_display", lambda: ":2")
+    game = SimpleNamespace(check_game_alive=Mock(return_value=False), start_game=Mock())
+
+    assert X11Handle.init_game_handle(handle, "LimbusCompany", game) is False
+    assert handle.init_handle.call_count == 1
+    game.start_game.assert_not_called()

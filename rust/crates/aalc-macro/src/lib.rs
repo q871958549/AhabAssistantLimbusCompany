@@ -132,6 +132,44 @@ mod tests {
     }
 
     #[test]
+    fn pack_ranker_penalizes_unknown_and_triggers_refresh_on_floor_7() {
+        let kb = KnowledgeBase::from_json_str(
+            r#"{
+                "version": "test",
+                "gifts": [],
+                "recipes": [],
+                "dangerous_packs": [
+                    {"keyword": "开园/曼却领", "display_name": "重新开园的拉·曼却领", "base_danger": 34.0, "lethal_unbreakable": true, "min_safe_floor": 1, "max_safe_floor": 5},
+                    {"keyword": "seismic/地震", "display_name": "地震", "base_danger": 6.0, "lethal_unbreakable": false, "min_safe_floor": 1, "max_safe_floor": 15}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let req = PackRankRequest {
+            floor: 7,
+            hard_mode: true,
+            archetype: Archetype::Bleed,
+            owned_gifts: vec![],
+            candidates: vec![
+                PackCandidate {
+                    index: 0,
+                    name: "开园".into(),
+                    reward_gifts: vec![],
+                },
+                PackCandidate {
+                    index: 1,
+                    name: "unknown".into(),
+                    reward_gifts: vec![],
+                },
+            ],
+            refreshes_left: 2,
+        };
+        let decision = rank_theme_packs(&req, &kb);
+        assert!(decision.should_refresh);
+        assert!(decision.ranked.iter().all(|r| r.score < -20.0));
+    }
+
+    #[test]
     fn event_evaluator_prefers_safe_gift_and_avoids_high_floor_combat_and_solo_curse() {
         let kb = sample_kb();
         let req = EventDecisionRequest {

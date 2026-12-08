@@ -8325,9 +8325,9 @@
       "result_tier": 4,
       "archetype": "universal",
       "ingredients": [
-        "斩击记忆",
-        "突刺记忆",
-        "打击记忆"
+        "切开的记忆",
+        "洞穿的记忆",
+        "粉碎的记忆"
       ],
       "priority": 120,
       "min_floor": 4,
@@ -8348,13 +8348,26 @@
       "result_id": 9070
     },
     {
+      "id": "recipe_lucky_pouch",
+      "result_name": "福袋",
+      "result_tier": 3,
+      "archetype": "poise",
+      "ingredients": [
+        "四叶草",
+        "马蹄铁饰物"
+      ],
+      "priority": 99,
+      "min_floor": 1,
+      "result_id": 9098
+    },
+    {
       "id": "recipe_bloody_mist",
       "result_name": "血雾",
       "result_tier": 4,
       "archetype": "bleed",
       "ingredients": [
-        "沾血棉花",
-        "铁丝网"
+        "红染棉花",
+        "烟霾与铁丝网"
       ],
       "priority": 100,
       "min_floor": 1,
@@ -8367,7 +8380,7 @@
       "archetype": "burn",
       "ingredients": [
         "地狱蝶之梦",
-        "灼热羽毛"
+        "炽热的羽毛"
       ],
       "priority": 98,
       "min_floor": 1,
@@ -8392,8 +8405,8 @@
       "result_tier": 4,
       "archetype": "tremor",
       "ingredients": [
-        "振荡手镯",
-        "酸性粘液"
+        "震荡手环",
+        "黏性淤浆"
       ],
       "priority": 95,
       "min_floor": 1,
@@ -8405,8 +8418,8 @@
       "result_tier": 4,
       "archetype": "sinking",
       "ingredients": [
-        "残破的罗盘",
-        "冰霜碎片"
+        "破碎罗盘",
+        "霜冻足迹"
       ],
       "priority": 95,
       "min_floor": 1,
@@ -8469,7 +8482,7 @@
       "notes": "多目标与强制点名压力高"
     },
     {
-      "keyword": "heartb/sunk/pitiful/corpses/心意相/沉溺的/凄惨的/血海/狼夫",
+      "keyword": "heartb/sunk/pitiful/心意相/沉溺的/凄惨的/狼夫",
       "display_name": "凄惨的/心意相/狼夫",
       "base_danger": 28.0,
       "lethal_unbreakable": true,
@@ -8478,7 +8491,16 @@
       "notes": "高理智惩罚与爆发伤害"
     },
     {
-      "keyword": "warp/tangling/谋杀/束缚的/卡塞蒂",
+      "keyword": "corpses/尸山血海/血海",
+      "display_name": "尸山血海",
+      "base_danger": 38.0,
+      "lethal_unbreakable": true,
+      "min_safe_floor": 1,
+      "max_safe_floor": 3,
+      "notes": "中指大哥里卡多/幼妹高频不可破坏硬币与高伤反击极易减员团灭"
+    },
+    {
+      "keyword": "warp/谋杀/卡塞蒂",
       "display_name": "WARP快车谋杀案/卡塞蒂",
       "base_danger": 26.0,
       "lethal_unbreakable": true,
@@ -8487,13 +8509,22 @@
       "notes": "高速群体与回血拖战"
     },
     {
+      "keyword": "tangling/束缚的/束缚的色欲",
+      "display_name": "束缚的色欲",
+      "base_danger": 21.0,
+      "lethal_unbreakable": false,
+      "min_safe_floor": 1,
+      "max_safe_floor": 10,
+      "notes": "Hard 罪孽主题包（含高流血/缠斗机制，中高层优先于暴毙包但劣于常规安全包）"
+    },
+    {
       "keyword": "line/号线/轨道/5号线/1号线/2号线/3号线/4号线",
       "display_name": "折射轨道/号线",
-      "base_danger": 25.0,
+      "base_danger": 34.0,
       "lethal_unbreakable": true,
       "min_safe_floor": 1,
-      "max_safe_floor": 9,
-      "notes": "长线连战 Boss 车轮战压力极高"
+      "max_safe_floor": 5,
+      "notes": "长线连战 Boss 车轮战与2号线玫瑰即死机制，6层以上高危严禁选入"
     },
     {
       "keyword": "sweep/清扫/深夜清扫",
@@ -8505,7 +8536,7 @@
       "notes": "清道夫车轮战与复活高伤"
     },
     {
-      "keyword": "text/blade/unsever/spring/教材/刀与作/割舍/琢春/切琢",
+      "keyword": "text/blade/unsever/spring/教材/刀与作/刃与作/刃与作品/割舍/琢春/切琢",
       "display_name": "高层重压新章包(教材/刀与作/割舍/琢春)",
       "base_danger": 26.0,
       "lethal_unbreakable": true,
@@ -8602,6 +8633,33 @@
       "min_safe_floor": 1,
       "max_safe_floor": 15,
       "notes": "无致命不可破坏机理的安全替代包"
+    },
+    {
+      "keyword": "lamancha/carnival/开园/曼却领/拉·曼却/血魔/神父/理发师/杜尔西内娅",
+      "display_name": "重新开园的拉·曼却领",
+      "base_danger": 34.0,
+      "lethal_unbreakable": true,
+      "min_safe_floor": 1,
+      "max_safe_floor": 5,
+      "notes": "血宴与高频不可破坏硬币，流血队更易反哺敌方血宴"
+    },
+    {
+      "keyword": "绞丝/蛛巢/丝线",
+      "display_name": "绞丝/蛛巢",
+      "base_danger": 28.0,
+      "lethal_unbreakable": true,
+      "min_safe_floor": 1,
+      "max_safe_floor": 8,
+      "notes": "束缚与高伤连击，中高层容错率偏低"
+    },
+    {
+      "keyword": "experience/经验记忆/经验/경험",
+      "display_name": "经验记忆",
+      "base_danger": 6.5,
+      "lethal_unbreakable": false,
+      "min_safe_floor": 1,
+      "max_safe_floor": 15,
+      "notes": "常规安全刷经验包，无致命机制"
     },
     {
       "keyword": "chick/lake/workshop/dregs/miracle/地狱鸡/湖的/工坊/宅邸/区的奇",

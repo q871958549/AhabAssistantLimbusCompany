@@ -1,9 +1,14 @@
 
+import re
+import time
+
+import numpy as np
 from PIL import Image
 
 from module.automation import auto
 from module.config import TeamSetting, cfg
 from module.logger import log
+from module.my_error.my_error import InputAttributeError
 from module.ocr import ocr
 from tasks import all_sinners_name, all_sinners_name_zh, all_systems, system_cn_zh
 from tasks.base.back_init_menu import back_init_menu
@@ -11,11 +16,389 @@ from tasks.base.retry import retry
 from tasks.mirror import fusion_result, must_be_abandoned, must_purchase
 from utils.image_utils import ImageUtils
 
+try:
+    from module.automation.screenshot import ScreenShot
+except ImportError:
+    ScreenShot = None  # type: ignore[assignment]
+
+
+def detect_revivable_sinner_slots(frame_bgr: np.ndarray) -> list[tuple[int, int, int]]:
+    """Return selectable dead-sinner bottom-bar slots [(idx, cx, cy), ...] on '选择要复活的罪人。'."""
+    if frame_bgr is None or not isinstance(frame_bgr, np.ndarray) or frame_bgr.ndim != 3:
+        return []
+    height, width = frame_bgr.shape[:2]
+    if height < 120 or width < 200:
+        return []
+    scale = height / 1440.0
+    min_red = max(30, int(round(150 * (scale**2))))
+    y1, y2 = int(0.865 * height), int(0.955 * height)
+    cy1, cy2 = int(0.885 * height), int(0.950 * height)
+    half_bx = int(round(65 * scale))
+    half_cx = int(round(35 * scale))
+    matches: list[tuple[int, int, int]] = []
+    for idx in range(12):
+        cx = int(round((182.0 + idx * 155.5) * scale))
+        cy = int(round(1315.0 * scale))
+        x1, x2 = max(0, cx - half_bx), min(width, cx + half_bx)
+        cx1, cx2 = max(0, cx - half_cx), min(width, cx + half_cx)
+        if x2 <= x1 or cx2 <= cx1 or y2 <= y1 or cy2 <= cy1:
+            continue
+        roi = frame_bgr[y1:y2, x1:x2]
+        blue = roi[:, :, 0].astype(np.int16)
+        red = roi[:, :, 2].astype(np.int16)
+        red_hex = int(((red > 95) & ((red - blue) > 30)).sum())
+        cp = frame_bgr[cy1:cy2, cx1:cx2]
+        chroma = float((cp.max(axis=2).astype(np.float32) - cp.min(axis=2).astype(np.float32)).mean())
+        if red_hex >= min_red and chroma >= 14.5:
+            matches.append((idx, cx, cy))
+    return matches
+
+
+def _shop_shelf_has_more_below(screenshot) -> bool:
+    """Detect the beige down-arrow indicator showing hidden shop shelf rows below."""
+    if screenshot is None:
+        return False
+    width, height = screenshot.size
+    if not width or not height:
+        return False
+    roi = (
+        int(round(0.650 * width)),
+        int(round(0.690 * height)),
+        int(round(0.686 * width)),
+        int(round(0.732 * height)),
+    )
+    arr = np.asarray(screenshot.crop(roi).convert("RGB"))
+    if arr.size == 0:
+        return False
+    red = arr[:, :, 0].astype(np.int16)
+    green = arr[:, :, 1].astype(np.int16)
+    blue = arr[:, :, 2].astype(np.int16)
+    mask = (red >= 190) & (green >= 165) & (blue >= 120) & (red >= blue + 30)
+    return float(np.mean(mask)) >= 0.10
+
+
+def _scroll_shop_shelf_down(scale: float) -> bool:
+    """Scroll the shop shelf down one page and return True only if shelf pixels changed."""
+    before_img = auto.screenshot or auto.take_screenshot()
+    if before_img is None:
+        return False
+    width, height = before_img.size
+    shelf_roi = (
+        int(round(0.42 * width)),
+        int(round(0.30 * height)),
+        int(round(0.92 * width)),
+        int(round(0.72 * height)),
+    )
+    before_arr = np.asarray(before_img.crop(shelf_roi).convert("RGB"), dtype=np.int16)
+
+    if hasattr(auto, "mouse_move"):
+        auto.mouse_move((1710 * scale, 700 * scale))
+    try:
+        scrolled = bool(auto.mouse_scroll(-6))
+    except InputAttributeError:
+        scrolled = False
+    if not scrolled:
+        auto.mouse_swipe_for_scroll(1710 * scale, 880 * scale, duration=0.35, dx=0, dy=-340 * scale)
+
+    auto.sleep(0.45)
+    after_img = auto.take_screenshot()
+    if after_img is None:
+        return False
+    after_arr = np.asarray(after_img.crop(shelf_roi).convert("RGB"), dtype=np.int16)
+    return float(np.mean(np.abs(after_arr - before_arr))) > 2.0
+
+
+def _is_region_enabled_bright(
+    screenshot,
+    center: tuple[float, float] | list[float],
+    half_w: float,
+    half_h: float,
+    p95_threshold: float = 150.0,
+) -> bool:
+    """Return True when the button crop has bright enabled foreground pixels."""
+    if screenshot is None or not center:
+        return True
+    width, height = screenshot.size
+    if not width or not height:
+        return True
+    cx, cy = float(center[0]), float(center[1])
+    x1 = max(0, int(round(cx - half_w)))
+    y1 = max(0, int(round(cy - half_h)))
+    x2 = min(width, int(round(cx + half_w)))
+    y2 = min(height, int(round(cy + half_h)))
+    if x2 <= x1 or y2 <= y1:
+        return True
+    arr = np.asarray(screenshot.crop((x1, y1, x2, y2)).convert("RGB"))
+    if arr.size == 0:
+        return True
+    max_rgb = np.max(arr, axis=2)
+    return float(np.percentile(max_rgb, 95)) >= p95_threshold
+
+
+MIN_GIFT_PURCHASE_COST = 100
+MIN_BUY_AFTER_REFRESH = 150
+MIN_KEYWORD_REFRESH_BUDGET = 350
+MIN_NORMAL_REFRESH_BUDGET = 250
+MIN_ENHANCE_COST = 75
+
+
+def _has_red_cost_text(screenshot, roi: tuple[int, int, int, int]) -> bool:
+    """Return True when roi contains red text indicating insufficient Cost."""
+    if screenshot is None or not roi:
+        return False
+    width, height = screenshot.size
+    if not width or not height:
+        return False
+    src = screenshot
+    if getattr(src, "mode", "") == "L":
+        try:
+            color_shot = ScreenShot.take_screenshot_x11(gray=False)
+            if color_shot is not None and getattr(color_shot, "size", None) == (width, height):
+                src = color_shot
+        except Exception:
+            pass
+    x1 = max(0, min(width - 1, int(roi[0])))
+    y1 = max(0, min(height - 1, int(roi[1])))
+    x2 = max(x1 + 1, min(width, int(roi[2])))
+    y2 = max(y1 + 1, min(height, int(roi[3])))
+    arr = np.asarray(src.crop((x1, y1, x2, y2)).convert("RGB"))
+    if arr.size == 0:
+        return False
+    r = arr[:, :, 0].astype(np.int16)
+    g = arr[:, :, 1].astype(np.int16)
+    b = arr[:, :, 2].astype(np.int16)
+    red_mask = (r > 165) & ((r - g) > 65) & ((r - b) > 65)
+    return float(np.mean(red_mask)) >= 0.015
+
+
+def _extract_first_int_from_roi(
+    screenshot,
+    roi: tuple[int, int, int, int],
+    *,
+    min_value: int = 10,
+    max_value: int = 9999,
+) -> int | None:
+    """OCR roi and parse the first integer within [min_value, max_value]."""
+    if screenshot is None or not roi:
+        return None
+    width, height = screenshot.size
+    if not width or not height:
+        return None
+    x1 = max(0, min(width - 1, int(roi[0])))
+    y1 = max(0, min(height - 1, int(roi[1])))
+    x2 = max(x1 + 1, min(width, int(roi[2])))
+    y2 = max(y1 + 1, min(height, int(roi[3])))
+    if x2 <= x1 or y2 <= y1:
+        return None
+    try:
+        texts = auto.get_text_from_screenshot((x1, y1, x2, y2))
+    except Exception:
+        return None
+    if not texts:
+        return None
+    for text in texts:
+        cleaned = str(text).replace(",", "").strip()
+        for tok in re.findall(r"\d+", cleaned):
+            val = int(tok)
+            if min_value <= val <= max_value:
+                return val
+    return None
+
+
+def _is_button_unaffordable(
+    screenshot,
+    btn_pos,
+    scale: float,
+    remaining_money: int | None = None,
+    *,
+    min_cost: int = 50,
+    max_cost: int = 999,
+    reserve_after: int = 0,
+) -> bool:
+    """Return True if button region shows red text, insufficient text, or parsed price > remaining_money."""
+    if screenshot is None or not btn_pos:
+        return False
+    width, height = screenshot.size
+    if not width or not height:
+        return False
+    bx, by = float(btn_pos[0]), float(btn_pos[1])
+    roi = (
+        max(0, int(round(bx - 140 * scale))),
+        max(0, int(round(by - 45 * scale))),
+        min(width, int(round(bx + 140 * scale))),
+        min(height, int(round(by + 75 * scale))),
+    )
+    if _has_red_cost_text(screenshot, roi):
+        return True
+    try:
+        texts = auto.get_text_from_screenshot(roi)
+    except Exception:
+        texts = []
+    if texts:
+        joined = " ".join(str(t) for t in texts).lower()
+        if any(kw in joined for kw in ("无法", "不可", "上限", "不足", "disabled", "cannot", "insufficient")):
+            return True
+    if remaining_money is not None and remaining_money >= 0:
+        parsed_cost = _extract_first_int_from_roi(screenshot, roi, min_value=min_cost, max_value=max_cost)
+        if parsed_cost is not None and remaining_money < parsed_cost + reserve_after:
+            return True
+    return False
+
+
+def _is_refresh_button_disabled(
+    screenshot,
+    btn_pos,
+    scale: float,
+    remaining_money: int | None = None,
+    *,
+    reserve_after: int = MIN_BUY_AFTER_REFRESH,
+) -> bool:
+    """Detect disabled/exhausted/unaffordable shop refresh buttons via dimmed RGB, red Cost, and OCR."""
+    if not btn_pos:
+        return True
+    if not _is_region_enabled_bright(screenshot, btn_pos, 90 * scale, 28 * scale, p95_threshold=145.0):
+        return True
+    return _is_button_unaffordable(
+        screenshot,
+        btn_pos,
+        scale,
+        remaining_money=remaining_money,
+        min_cost=50,
+        max_cost=500,
+        reserve_after=reserve_after,
+    )
+
+
+def _is_shop_slot_purchased(screenshot, pos, scale: float) -> bool:
+    """Return True if the slot header above pos reads 已购买 / sold."""
+    if screenshot is None or not pos:
+        return False
+    width, height = screenshot.size
+    if not width or not height:
+        return False
+    px, py = float(pos[0]), float(pos[1])
+    roi = (
+        max(0, int(round(px - 180 * scale))),
+        max(0, int(round(py - 190 * scale))),
+        min(width, int(round(px + 140 * scale))),
+        max(0, int(round(py - 10 * scale))),
+    )
+    if roi[2] <= roi[0] or roi[3] <= roi[1]:
+        return False
+    try:
+        texts = auto.get_text_from_screenshot(roi)
+    except Exception:
+        return False
+    if not texts:
+        return False
+    joined = " ".join(str(t) for t in texts).lower()
+    return any(kw in joined for kw in ("已购买", "已购", "sold", "purchased"))
+
+
+def _is_enhance_card_dimmed(screenshot, pos, scale: float) -> bool:
+    """Return True when an inventory gift card is clearly darkened (maxed/non-upgradable)."""
+    if screenshot is None or not pos:
+        return False
+    width, height = screenshot.size
+    if not width or not height:
+        return False
+    px, py = float(pos[0]), float(pos[1])
+    x1 = max(0, int(round(px - 45 * scale)))
+    y1 = max(0, int(round(py - 45 * scale)))
+    x2 = min(width, int(round(px + 45 * scale)))
+    y2 = min(height, int(round(py + 45 * scale)))
+    if x2 <= x1 or y2 <= y1:
+        return False
+    arr = np.asarray(screenshot.crop((x1, y1, x2, y2)).convert("RGB"))
+    if arr.size == 0:
+        return False
+    mean_rgb = float(np.mean(arr))
+    p95_max = float(np.percentile(np.max(arr, axis=2), 95))
+    return mean_rgb < 58.0 and p95_max < 125.0
+
+
+def _card_has_max_badge(screenshot, pos, scale: float) -> bool:
+    """Return True when top-right card badge OCR shows ++ or MAX."""
+    if screenshot is None or not pos:
+        return False
+    width, height = screenshot.size
+    if not width or not height:
+        return False
+    px, py = float(pos[0]), float(pos[1])
+    badge_roi = (
+        max(0, int(round(px + 10 * scale))),
+        max(0, int(round(py - 68 * scale))),
+        min(width, int(round(px + 68 * scale))),
+        max(1, min(height, int(round(py - 12 * scale)))),
+    )
+    if badge_roi[2] <= badge_roi[0] or badge_roi[3] <= badge_roi[1]:
+        return False
+    try:
+        texts = auto.get_text_from_screenshot(badge_roi)
+    except Exception:
+        return False
+    if not texts:
+        return False
+    joined = " ".join(str(t) for t in texts).upper()
+    return "++" in joined or "MAX" in joined
+
+
+def _is_enhance_card_unupgradable(screenshot, pos, scale: float) -> bool:
+    """Return True when an inventory gift card is dimmed or shows a ++ / MAX rank badge."""
+    return _is_enhance_card_dimmed(screenshot, pos, scale) or _card_has_max_badge(screenshot, pos, scale)
+
+
+def _is_selected_gift_maxed() -> bool:
+    """Check whether the currently selected gift's left-pane status indicates max rank (++) or un-upgradable."""
+    if auto.screenshot is None:
+        return False
+    width, height = auto.screenshot.size
+    if not width or not height:
+        return False
+    roi = (
+        int(round(0.06 * width)),
+        int(round(0.22 * height)),
+        int(round(0.49 * width)),
+        int(round(0.90 * height)),
+    )
+    try:
+        texts = auto.get_text_from_screenshot(roi)
+    except Exception:
+        return False
+    if not texts:
+        return False
+    joined = " ".join(str(t) for t in texts).lower()
+    return any(
+        kw in joined
+        for kw in (
+            "最大",
+            "最高",
+            "已强化",
+            "强化完成",
+            "无法强化",
+            "不可强化",
+            "不能强化",
+            "无法进行",
+            "不可升级",
+            "已达上限",
+            "无法升级",
+            "max",
+            "++",
+        )
+    )
+
 
 class Shop:
     def __init__(self, team_setting: TeamSetting):
         self.system = all_systems[team_setting.team_system]  # 队伍体系
         self.sinner_team = team_setting.sinner_order  # 选择的罪人序列
+        shop_star_flag = getattr(team_setting, "shop_fuse_use_starlight", None)
+        self.shop_fuse_use_starlight = (
+            bool(getattr(team_setting, "use_starlight", False))
+            if shop_star_flag is None
+            else bool(shop_star_flag)
+        )
+        self.use_starlight = self.shop_fuse_use_starlight
         # 获取舍弃的饰品体系列表
         self.shop_sell_list = []
         for system in list(all_systems.values()):
@@ -45,6 +428,8 @@ class Shop:
         self.second_system_select = all_systems[team_setting.second_system_select]
         self.second_system_setting = team_setting.second_system_setting
         self.second_system_action = team_setting.second_system_action
+        if self.second_system and self.second_system_select in self.shop_sell_list:
+            self.shop_sell_list.remove(self.second_system_select)
         # 技能替换
         self.skill_replacement = team_setting.skill_replacement
         self.skill_replacement_select = team_setting.skill_replacement_select
@@ -65,281 +450,538 @@ class Shop:
         # 用于记录已升级的ego饰品
         self.enhance_gifts_list = []
         self.first_gift_enhance = False
+        self._skill_search_checked = False
 
     class RestartGame(Exception):
         pass
 
     def ego_gift_to_power_up(self):
-        loop_count = 30
+        """Upgrade the currently selected gift at most twice (0 -> + -> ++), stopping cleanly on ++/dimmed/low Cost."""
         auto.model = "clam"
-        while True:
-            # 自动截图
+        scale = cfg.set_win_size / 1440
+        for _ in range(2):
             if auto.take_screenshot() is None:
                 continue
+            if _is_selected_gift_maxed():
+                return True
+
+            btn_pos = None
+            for _attempt in range(2):
+                btn_pos = auto.find_element("mirror/shop/power_up_assets.png", take_screenshot=True)
+                if btn_pos:
+                    break
+                auto.sleep(0.25)
+            if not btn_pos:
+                return True
+            if not _is_region_enabled_bright(auto.screenshot, btn_pos, 90 * scale, 28 * scale, p95_threshold=145.0):
+                return True
+
+            cur_cost = self._read_cost_quiet(report_health=False)
+            if _is_button_unaffordable(
+                auto.screenshot,
+                btn_pos,
+                scale,
+                remaining_money=cur_cost if cur_cost >= 0 else None,
+                min_cost=MIN_ENHANCE_COST,
+                max_cost=600,
+            ):
+                if 0 <= cur_cost < MIN_ENHANCE_COST:
+                    return False
+                return True
+
+            auto.mouse_click(btn_pos[0], btn_pos[1])
             auto.mouse_to_blank()
-            if auto.click_element("mirror/shop/power_up_assets.png"):
-                auto.mouse_to_blank()
-                auto.sleep(0.5)
-                if auto.click_element("mirror/shop/power_up_confirm_assets.png", take_screenshot=True) is False:
-                    return True
-                auto.sleep(3)
+            auto.sleep(0.35)
+
+            confirm_pos = None
+            for _poll in range(2):
+                confirm_pos = auto.find_element("mirror/shop/power_up_confirm_assets.png", take_screenshot=True)
+                if confirm_pos:
+                    break
+                auto.sleep(0.25)
+            if not confirm_pos:
+                return True
+
+            auto.mouse_click(confirm_pos[0], confirm_pos[1])
+            still_open = True
+            for _wait in range(5):
+                auto.sleep(0.3)
+                if not auto.find_element("mirror/shop/power_up_confirm_assets.png", take_screenshot=True):
+                    still_open = False
+                    break
+            if still_open:
+                auto.mouse_click_blank()
+                if hasattr(auto, "key_press"):
+                    try:
+                        auto.key_press("escape")
+                    except Exception:
+                        pass
+                auto.sleep(0.25)
                 if retry() is False:
                     raise self.RestartGame()
-            if auto.find_element("mirror/shop/power_up_confirm_assets.png"):
                 return False
-            loop_count -= 1
-            if loop_count < 20:
-                auto.model = "normal"
-            if loop_count < 10:
-                auto.model = "aggressive"
-            if loop_count < 0:
-                log.error("无法升级ego饰品")
-                break
+
+            auto.sleep(0.4)
+            if retry() is False:
+                raise self.RestartGame()
+            after_cost = self._read_cost_quiet(report_health=False)
+            if 0 <= after_cost < MIN_ENHANCE_COST:
+                return False
+        return True
 
     def buy_gifts(self):
-        def sort_points(points, complete=0, threshold=40):
-            # 第一步：先按 X 坐标排好（左右顺序）
-            points.sort(key=lambda p: p[0])
-            # 第二步：按 Y 坐标“归一化”后排序（上下顺序）
-            points.sort(key=lambda p: p[1] // threshold)
+        scale = cfg.set_win_size / 1440
 
-            return points[:-complete] if complete > 0 else points
+        def sort_points(points, threshold=40):
+            """Sort detected shelf coordinates row-major and deduplicate close matches."""
+            ordered = sorted(points, key=lambda p: (int(p[1] // threshold), int(p[0])))
+            deduped = []
+            for p in ordered:
+                if not any(abs(p[0] - q[0]) <= 40 * scale and abs(p[1] - q[1]) <= 40 * scale for q in deduped):
+                    deduped.append([p[0], p[1]])
+            return deduped
 
-        def re_sort_points(points):
-            commodity_every_line = 4
-            coins_point = auto.find_element("mirror/shop/shop_coins_assets.png", take_screenshot=True)
-            scale = cfg.set_win_size / 1440
-            if not coins_point or not points:
-                auto.mouse_click_blank(times=3)
-                coins_point = auto.find_element("mirror/shop/shop_coins_assets.png", take_screenshot=True)
-                if not coins_point or not points:
-                    return points
-            step = 300 * scale
-            first_grid_x = coins_point[0] + 150 * scale
-            new_points = []
-            for p in points:
-                orig_x, orig_y = p[0], p[1]
+        def _is_blocked_gift(for_system: str | None = None) -> bool:
+            if auto.find_language_text("赤红纠缠", ["crimson", "entangled"], all_text=True):
+                return True
+            if for_system == "bleed" and not cfg.not_skip_whitegossypium:
+                if auto.find_language_text("白棉花", ["white", "gossypium"], all_text=True):
+                    return True
+            return False
 
-                # 计算当前所在的列索引 (0, 1, 2, 3...)
-                # 注意：这里只用 x 判定列，不需要 round 整个坐标，只需要知道它在哪一列
-                col = round((orig_x - first_grid_x) / step)
+        advisor = getattr(self, "expert_advisor", None)
+        tac = advisor.get_tactical_params() if (advisor is not None and hasattr(advisor, "get_tactical_params")) else {}
+        min_buy_cost = int(tac.get("min_shop_buy_cost", MIN_GIFT_PURCHASE_COST) or MIN_GIFT_PURCHASE_COST)
+        min_refresh_reserve = int(tac.get("min_shop_refresh_reserve", MIN_BUY_AFTER_REFRESH) or MIN_BUY_AFTER_REFRESH)
 
-                if col > 0:
-                    # --- 情况 A: 还在同行 ---
-                    # y 值绝对不变，x 值减去一个 step
-                    new_x = orig_x - step
-                    new_y = orig_y
-                else:
-                    # --- 情况 B: 跨行移动 (col == 0) ---
-                    # x 值跳到最后一列：增加 (每行个数 - 1) 个 step
-                    # y 值向上移动一个 step
-                    new_x = orig_x + (commodity_every_line - 1) * step
-                    new_y = orig_y - step
+        visited_slots: list[tuple[float, float]] = []
+        budget = {"cost": -1, "broke": False}
 
-                new_points.append([new_x, new_y])
+        def _sync_budget(value: int | None = None) -> int:
+            cost_val = self._get_cost() if value is None else value
+            if cost_val >= 0:
+                budget["cost"] = cost_val
+                if cost_val < min_buy_cost:
+                    budget["broke"] = True
+            return budget["cost"]
 
-            return new_points
+        def _can_afford_buying() -> bool:
+            if budget["broke"]:
+                return False
+            return not (0 <= budget["cost"] < min_buy_cost)
 
-        log.debug("开始执行饰品购买模块")
-        keyword_refresh_count = 0
-        normal_refresh_count = 0
-        complete_count = 0
-        while True:
-            # 自动截图
-            if auto.take_screenshot() is None:
-                continue
+        def _slot_visited(pos) -> bool:
+            return any(abs(pos[0] - vx) <= 90 * scale and abs(pos[1] - vy) <= 90 * scale for vx, vy in visited_slots)
+
+        def _mark_visited(pos) -> None:
+            visited_slots.append((float(pos[0]), float(pos[1])))
+
+        def _card_too_expensive(pos) -> bool:
+            if not (0 <= budget["cost"] and auto.screenshot is not None):
+                return False
+            px, py = float(pos[0]), float(pos[1])
+            price_roi = (
+                int(round(px - 95 * scale)),
+                int(round(py + 35 * scale)),
+                int(round(px + 95 * scale)),
+                int(round(py + 145 * scale)),
+            )
+            if _has_red_cost_text(auto.screenshot, price_roi):
+                return True
+            price = _extract_first_int_from_roi(auto.screenshot, price_roi, min_value=50, max_value=999)
+            return price is not None and budget["cost"] < price
+
+        def _read_selected_gift_name(purchase_pos) -> str:
+            if advisor is None or auto.screenshot is None or not purchase_pos:
+                return ""
+            try:
+                shot = auto.screenshot
+                sw, sh = shot.size
+                if not sw or not sh:
+                    return ""
+                px, py = float(purchase_pos[0]), float(purchase_pos[1])
+                roi = (
+                    max(0, int(round(px - 220 * scale))),
+                    max(0, int(round(py - 460 * scale))),
+                    min(sw, int(round(px + 220 * scale))),
+                    max(1, int(round(py - 160 * scale))),
+                )
+                if roi[2] <= roi[0] or roi[3] <= roi[1]:
+                    return ""
+                res = ocr.run(shot.crop(roi))
+                for raw in getattr(res, "txts", None) or []:
+                    cand = str(raw).strip()
+                    if (
+                        2 <= len(cand) <= 14
+                        and not cand.isdigit()
+                        and not any(
+                            p in cand
+                            for p in (
+                                "。",
+                                "，",
+                                "%",
+                                "购买",
+                                "确认",
+                                "Tier",
+                                "使带有",
+                                "均带有",
+                                "生效",
+                                "拼点",
+                                "施加",
+                                "友方",
+                                "敌方",
+                                "单位",
+                                "回合",
+                                "技能",
+                                "层",
+                                "（",
+                                "）",
+                                "(",
+                                ")",
+                            )
+                        )
+                    ):
+                        return cand
+            except Exception:
+                return ""
+            return ""
+
+        def _attempt_purchase_selected(*, need_retry: bool = False) -> bool:
+            purchase_pos = auto.find_element("mirror/shop/purchase_assets.png", take_screenshot=True)
+            if purchase_pos and _is_button_unaffordable(
+                auto.screenshot,
+                purchase_pos,
+                scale,
+                remaining_money=budget["cost"] if budget["cost"] >= 0 else None,
+                min_cost=50,
+                max_cost=999,
+            ):
+                auto.mouse_click_blank(times=1)
+                auto.sleep(0.25)
+                _sync_budget()
+                return False
+            selected_name = _read_selected_gift_name(purchase_pos)
+            if auto.click_element("mirror/shop/purchase_assets.png", take_screenshot=True):
+                auto.sleep(0.55)
+                if need_retry and retry() is False:
+                    raise self.RestartGame()
+                auto.click_element(
+                    "mirror/road_in_mir/ego_gift_get_confirm_assets.png",
+                    take_screenshot=True,
+                )
+                auto.mouse_click_blank(times=1)
+                if selected_name and advisor is not None and hasattr(advisor, "record_acquired_gift"):
+                    advisor.record_acquired_gift(selected_name, source="shop")
+                _sync_budget()
+                return True
+            if auto.click_element("mirror/road_in_mir/ego_gift_get_confirm_assets.png", take_screenshot=True):
+                auto.sleep(0.3)
+            auto.mouse_click_blank(times=1)
+            auto.sleep(0.3)
+            _sync_budget()
+            return False
+
+        def _buy_system_gifts(system_name: str) -> None:
+            if not _can_afford_buying():
+                return
+            system_gift = auto.find_element(
+                f"mirror/shop/enhance_gifts/shop_{system_name}.png",
+                find_type="image_with_multiple_targets",
+                threshold=0.85,
+                take_screenshot=True,
+            )
+            if not system_gift:
+                return
+            for gift in sort_points(system_gift):
+                if not _can_afford_buying():
+                    return
+                if _slot_visited(gift) or _is_shop_slot_purchased(auto.screenshot, gift, scale) or _card_too_expensive(gift):
+                    _mark_visited(gift)
+                    continue
+                _mark_visited(gift)
+                auto.mouse_action_with_pos((gift[0], gift[1]), offset=True)
+                auto.sleep(0.55)
+                while auto.take_screenshot() is None:
+                    continue
+                if _is_blocked_gift(system_name):
+                    auto.mouse_click_blank(times=1)
+                    auto.sleep(0.3)
+                    continue
+                _attempt_purchase_selected()
+
+        def _buy_visible_shelf(rich_floor: bool = False, super_rich: bool = False) -> None:
+            if not _can_afford_buying():
+                return
             if self.shopping_strategy is False or (
                 self.shopping_strategy and self.shopping_strategy_select in (0, 1, 5)
             ):
-                # 购买必买项（回血饰品）
                 log.debug("开始购买必买项")
                 for commodity in must_purchase:
-                    if auto.click_element(commodity, threshold=0.85):
-                        buy_chance = 10
-                        while auto.click_element("mirror/shop/purchase_assets.png") is False:
-                            while auto.take_screenshot() is None:
-                                continue
-                            if retry() is False:
-                                raise self.RestartGame()
-                            if auto.click_element("mirror/road_in_mir/ego_gift_get_confirm_assets.png"):
-                                complete_count += 1
-                                break
-                            buy_chance -= 1
-                            if buy_chance <= 5:
-                                auto.click_element(commodity, threshold=0.85)
-                            if buy_chance <= 0:
-                                auto.mouse_click_blank(times=3)
-                                break
-                        auto.sleep(1)
-                        auto.click_element(
-                            "mirror/road_in_mir/ego_gift_get_confirm_assets.png",
-                            take_screenshot=True,
-                        )
-                        while auto.take_screenshot() is None:
-                            continue
+                    if not _can_afford_buying():
+                        return
+                    pos = auto.find_element(commodity, threshold=0.85, take_screenshot=True)
+                    if not pos:
+                        continue
+                    if _slot_visited(pos) or _is_shop_slot_purchased(auto.screenshot, pos, scale) or _card_too_expensive(pos):
+                        _mark_visited(pos)
+                        continue
+                    _mark_visited(pos)
+                    auto.mouse_click(pos[0], pos[1])
+                    auto.sleep(0.45)
+                    while auto.take_screenshot() is None:
+                        continue
+                    if _is_blocked_gift():
+                        auto.mouse_click_blank(times=1)
+                        auto.sleep(0.3)
+                        continue
+                    _attempt_purchase_selected()
+                    while auto.take_screenshot() is None:
+                        continue
 
-            if self.fuse_aggressive_switch:
-                log.debug("开始购买强化素材")
+            if not _can_afford_buying():
+                return
+            if self.fuse_aggressive_switch or rich_floor:
+                log.debug("开始购买高阶/强化素材")
                 if self.shopping_strategy is False or (
                     self.shopping_strategy and self.shopping_strategy_select in (1, 3, 4)
                 ):
-                    if auto.click_element("mirror/shop/level_IV_to_buy.png", threshold=0.82):
-                        auto.sleep(1)
-                        while auto.take_screenshot() is None:
+                    for tier_tmpl in ("mirror/shop/level_IV_to_buy.png", "mirror/shop/level_III_to_buy.png"):
+                        if not _can_afford_buying():
+                            return
+                        tier_matches = auto.find_element(
+                            tier_tmpl,
+                            find_type="image_with_multiple_targets",
+                            threshold=0.82,
+                            take_screenshot=True,
+                        )
+                        if not tier_matches:
                             continue
-                        if auto.click_element("mirror/shop/purchase_assets.png"):
-                            auto.sleep(1)
+                        if isinstance(tier_matches, tuple):
+                            tier_matches = [tier_matches]
+                        for t_pos in sort_points(list(tier_matches))[:3]:
+                            if not _can_afford_buying():
+                                return
+                            if (
+                                _slot_visited(t_pos)
+                                or _is_shop_slot_purchased(auto.screenshot, t_pos, scale)
+                                or _card_too_expensive(t_pos)
+                            ):
+                                _mark_visited(t_pos)
+                                continue
+                            _mark_visited(t_pos)
+                            auto.mouse_click(t_pos[0], t_pos[1])
+                            auto.sleep(0.55)
                             while auto.take_screenshot() is None:
                                 continue
-                            if retry() is False:
-                                raise self.RestartGame()
-                            auto.click_element("mirror/road_in_mir/ego_gift_get_confirm_assets.png")
-                            complete_count += 1
-                            continue
-                        else:
-                            auto.mouse_click_blank()
-
-                    if auto.click_element("mirror/shop/level_III_to_buy.png", threshold=0.82):
-                        auto.sleep(1)
-                        if auto.click_element("mirror/shop/purchase_assets.png", take_screenshot=True):
-                            auto.sleep(1)
-                            if retry() is False:
-                                raise self.RestartGame()
-                            auto.click_element(
-                                "mirror/road_in_mir/ego_gift_get_confirm_assets.png",
-                                take_screenshot=True,
-                            )
-                            complete_count += 1
-                            continue
-                        else:
-                            auto.mouse_click_blank()
+                            if _is_blocked_gift():
+                                auto.mouse_click_blank(times=1)
+                                auto.sleep(0.3)
+                                continue
+                            _attempt_purchase_selected(need_retry=True)
 
             if self.shopping_strategy is False or (
                 self.shopping_strategy and self.shopping_strategy_select in (2, 4, 5)
             ):
                 log.debug("开始购买本体系饰品")
-                # 购买体系饰品
-                system_gift = auto.find_element(
-                    f"mirror/shop/enhance_gifts/shop_{self.system}.png",
-                    find_type="image_with_multiple_targets",
-                    threshold=0.85,
-                    take_screenshot=True,
-                )
-                system_gift = sort_points(system_gift, complete_count)
-                while system_gift:
-                    gift = system_gift.pop(0)
-                    auto.mouse_action_with_pos((gift[0], gift[1]), offset=True)
-                    auto.sleep(1)
-                    while auto.take_screenshot() is None:
-                        continue
-                    if self.system == "bleed" and not cfg.not_skip_whitegossypium:
-                        if auto.find_language_text("白棉花", ["white", "gossypium"], all_text=True):
-                            auto.mouse_click_blank(times=2)
-                        auto.sleep(1)
-                    if auto.click_element("mirror/shop/purchase_assets.png", take_screenshot=True):
-                        auto.sleep(1)
-                        auto.click_element(
-                            "mirror/road_in_mir/ego_gift_get_confirm_assets.png",
-                            take_screenshot=True,
-                        )
-                        complete_count += 1
-                        system_gift = re_sort_points(system_gift)
-                        auto.mouse_click_blank(times=3)
-                        continue
-                    else:
-                        if auto.click_element("mirror/road_in_mir/ego_gift_get_confirm_assets.png",take_screenshot=True):
-                            auto.sleep(0.5)
-                        auto.mouse_click_blank(times=3)
-                        auto.sleep(1)
+                _buy_system_gifts(self.system)
 
             if self.second_system and self.second_system_action[1]:
                 if self.second_system_setting == 1 or (self.second_system_setting == 0 and self.fuse_IV is True):
-                    system_gift = auto.find_element(
-                        f"mirror/shop/enhance_gifts/shop_{self.second_system_select}.png",
-                        find_type="image_with_multiple_targets",
-                        threshold=0.85,
-                    )
-                    system_gift = sort_points(system_gift, complete_count)
-                    while system_gift:
-                        gift = system_gift.pop(0)
-                        auto.mouse_action_with_pos((gift[0], gift[1]), offset=True)
-                        auto.sleep(1)
-                        while auto.take_screenshot() is None:
-                            continue
-                        if self.system == "bleed" and not cfg.not_skip_whitegossypium:
-                            if auto.find_language_text("白棉花", ["white", "gossypium"], all_text=True):
-                                auto.mouse_click_blank(times=2)
-                            auto.sleep(1)
-                        if auto.click_element("mirror/shop/purchase_assets.png", take_screenshot=True):
-                            auto.sleep(1)
-                            auto.click_element(
-                                "mirror/road_in_mir/ego_gift_get_confirm_assets.png",
-                                take_screenshot=True,
-                            )
-                            complete_count += 1
-                            system_gift = re_sort_points(system_gift)
-                            auto.mouse_click_blank(times=3)
-                            continue
-                        else:
-                            if auto.click_element("mirror/road_in_mir/ego_gift_get_confirm_assets.png",take_screenshot=True):
-                                auto.sleep(0.5)
-                            auto.mouse_click_blank(times=3)
-                            auto.sleep(1)
+                    _buy_system_gifts(self.second_system_select)
+
+            if (
+                rich_floor
+                and not super_rich
+                and self.second_system
+                and (
+                    self.shopping_strategy is False
+                    or (self.shopping_strategy and self.shopping_strategy_select in (2, 4, 5))
+                )
+            ):
+                if (
+                    "poise" not in self.shop_sell_list
+                    and "poise" != self.system
+                    and "poise" != self.second_system_select
+                ):
+                    _buy_system_gifts("poise")
+
+            if super_rich and (
+                self.shopping_strategy is False
+                or (self.shopping_strategy and self.shopping_strategy_select in (2, 4, 5))
+            ):
+                for syn_sys in ("poise", "tremor", "slash"):
+                    if (
+                        syn_sys not in self.shop_sell_list
+                        and syn_sys != self.system
+                        and (not self.second_system or syn_sys != self.second_system_select)
+                    ):
+                        _buy_system_gifts(syn_sys)
+
+        log.debug("开始执行饰品购买模块")
+        keyword_refresh_count = 0
+        normal_refresh_count = 0
+        keyword_refresh_exhausted = False
+        normal_refresh_exhausted = False
+        eff_kw_max = self.max_keyword_refresh
+        eff_norm_max = self.max_normal_refresh
+        max_outer_passes = 10
+        outer_passes = 0
+        shop_deadline = time.monotonic() + 90.0
+        while outer_passes < max_outer_passes and time.monotonic() < shop_deadline:
+            outer_passes += 1
+            if auto.take_screenshot() is None:
+                continue
+
+            visited_slots.clear()
+            page_cost = _sync_budget()
+            if not _can_afford_buying():
+                log.info(f"剩余经费不足 ({page_cost})，停止商店购买与刷新")
+                break
+            rich_floor = page_cost >= 1000
+            super_rich = page_cost >= 1800
+            _buy_visible_shelf(rich_floor=rich_floor, super_rich=super_rich)
+            for _ in range(3):
+                if not _can_afford_buying():
+                    break
+                auto.take_screenshot()
+                if not _shop_shelf_has_more_below(auto.screenshot):
+                    break
+                if not _scroll_shop_shelf_down(scale):
+                    break
+                visited_slots.clear()
+                _buy_visible_shelf(rich_floor=rich_floor, super_rich=super_rich)
 
             if retry() is False:
                 raise self.RestartGame()
 
-            my_remaining_money = self._get_cost()
+            my_remaining_money = _sync_budget()
+            if not _can_afford_buying():
+                log.info(f"购买后剩余经费不足 ({my_remaining_money})，跳过后续刷新")
+                break
+            if self.max_keyword_refresh > 0 and my_remaining_money >= 1800:
+                eff_kw_max = max(eff_kw_max, 4)
+            if self.max_normal_refresh > 0 and my_remaining_money >= 1500:
+                eff_norm_max = max(eff_norm_max, 4)
+
+            eff_norm_floor = max(MIN_NORMAL_REFRESH_BUDGET, min_refresh_reserve + 100)
+            eff_kw_floor = max(MIN_KEYWORD_REFRESH_BUDGET, min_refresh_reserve + 150)
+            can_kw_refresh = (not keyword_refresh_exhausted) and my_remaining_money >= eff_kw_floor and (
+                keyword_refresh_count < self.max_keyword_refresh
+                or (keyword_refresh_count < eff_kw_max and my_remaining_money >= 1200)
+            )
+            can_norm_refresh = (not normal_refresh_exhausted) and my_remaining_money >= eff_norm_floor and (
+                normal_refresh_count < self.max_normal_refresh
+                or (normal_refresh_count < eff_norm_max and my_remaining_money >= 1000)
+            )
 
             if my_remaining_money < 0:
                 log.warning("无法读取剩余金钱，跳过本次刷新")
-            elif keyword_refresh_count < self.max_keyword_refresh and my_remaining_money >= 300:
-                auto.mouse_click_blank(times=3)
-                if auto.click_element("mirror/shop/refresh_keyword_assets.png"):
-                    auto.sleep(1)
-                    auto.click_element(
-                        f"mirror/shop/keyword/keyword_{self.system}.png",
-                        take_screenshot=True,
+            elif can_kw_refresh:
+                refresh_kw = (
+                    self.second_system_select
+                    if (self.second_system and keyword_refresh_count % 2 == 1)
+                    else self.system
+                )
+                auto.mouse_click_blank(times=1)
+                kw_btn = auto.find_element("mirror/shop/refresh_keyword_assets.png", take_screenshot=True)
+                if not kw_btn or _is_refresh_button_disabled(
+                    auto.screenshot,
+                    kw_btn,
+                    scale,
+                    remaining_money=my_remaining_money,
+                    reserve_after=min_refresh_reserve,
+                ):
+                    keyword_refresh_exhausted = True
+                else:
+                    auto.mouse_click(kw_btn[0], kw_btn[1])
+                    auto.sleep(0.6)
+                    auto.take_screenshot()
+                    has_kw_modal = bool(
+                        auto.find_element(f"mirror/shop/keyword/keyword_{refresh_kw}.png")
+                        or auto.find_element("mirror/shop/refresh_keyword_confirm_assets.png")
                     )
-                    auto.sleep(0.5)
-                    auto.click_element("mirror/shop/refresh_keyword_confirm_assets.png")
-                    for _ in range(3):
-                        if auto.find_element(
-                            "mirror/shop/refresh_keyword_confirm_assets.png",
+                    if not has_kw_modal:
+                        keyword_refresh_exhausted = True
+                        auto.mouse_click_blank(times=1)
+                    else:
+                        auto.click_element(
+                            f"mirror/shop/keyword/keyword_{refresh_kw}.png",
                             take_screenshot=True,
-                        ):
-                            log.debug("关键词刷新确认未生效，重试中")
-                            auto.sleep(0.5)
-                            auto.click_element(
-                                f"mirror/shop/keyword/keyword_{self.system}.png",
-                                take_screenshot=True,
-                            )
-                            auto.sleep(0.5)
-                            auto.click_element(
+                        )
+                        auto.sleep(0.4)
+                        auto.click_element("mirror/shop/refresh_keyword_confirm_assets.png")
+                        for _ in range(3):
+                            if auto.find_element(
                                 "mirror/shop/refresh_keyword_confirm_assets.png",
                                 take_screenshot=True,
-                            )
-                        else:
-                            break
-                    keyword_refresh_count += 1
-                    auto.mouse_click_blank()
-                    auto.sleep(3)
-                    if retry() is False:
-                        raise self.RestartGame()
-                    if self.skill_replacement and self.replacement < 3:
-                        self.replacement_skill()
-                    continue
+                            ):
+                                log.debug("关键词刷新确认未生效，重试中")
+                                auto.sleep(0.4)
+                                auto.click_element(
+                                    f"mirror/shop/keyword/keyword_{refresh_kw}.png",
+                                    take_screenshot=True,
+                                )
+                                auto.sleep(0.4)
+                                auto.click_element(
+                                    "mirror/shop/refresh_keyword_confirm_assets.png",
+                                    take_screenshot=True,
+                                )
+                            else:
+                                break
+                        keyword_refresh_count += 1
+                        auto.mouse_click_blank(times=1)
+                        auto.sleep(1.5)
+                        if retry() is False:
+                            raise self.RestartGame()
+                        if self.skill_replacement and self.replacement < 3:
+                            self.replacement_skill()
+                        continue
 
-            if normal_refresh_count < self.max_normal_refresh and my_remaining_money >= 200:
-                auto.mouse_click_blank(times=3)
-                if auto.click_element("mirror/shop/refresh_assets.png"):
-                    normal_refresh_count += 1
-                    auto.sleep(3)
-                    if retry() is False:
-                        raise self.RestartGame()
-                    if self.skill_replacement and self.replacement < 3:
-                        self.replacement_skill()
-                    continue
+            if can_norm_refresh:
+                auto.mouse_click_blank(times=1)
+                norm_btn = auto.find_element("mirror/shop/refresh_assets.png", take_screenshot=True)
+                if not norm_btn or _is_refresh_button_disabled(
+                    auto.screenshot,
+                    norm_btn,
+                    scale,
+                    remaining_money=my_remaining_money,
+                    reserve_after=min_refresh_reserve,
+                ):
+                    normal_refresh_exhausted = True
+                    break
+                before_arr = None
+                if auto.screenshot is not None:
+                    bw, bh = auto.screenshot.size
+                    if bw and bh:
+                        shelf_roi = (
+                            int(round(0.42 * bw)),
+                            int(round(0.30 * bh)),
+                            int(round(0.92 * bw)),
+                            int(round(0.72 * bh)),
+                        )
+                        before_arr = np.asarray(auto.screenshot.crop(shelf_roi).convert("RGB"), dtype=np.int16)
+                auto.mouse_click(norm_btn[0], norm_btn[1])
+                auto.sleep(1.2)
+                after_img = auto.take_screenshot()
+                if before_arr is not None and after_img is not None:
+                    aw, ah = after_img.size
+                    if aw and ah:
+                        shelf_roi = (
+                            int(round(0.42 * aw)),
+                            int(round(0.30 * ah)),
+                            int(round(0.92 * aw)),
+                            int(round(0.72 * ah)),
+                        )
+                        after_arr = np.asarray(after_img.crop(shelf_roi).convert("RGB"), dtype=np.int16)
+                        if float(np.mean(np.abs(after_arr - before_arr))) <= 2.0:
+                            normal_refresh_exhausted = True
+                            break
+                normal_refresh_count += 1
+                if retry() is False:
+                    raise self.RestartGame()
+                if self.skill_replacement and self.replacement < 3:
+                    self.replacement_skill()
+                continue
 
             break
 
@@ -460,7 +1102,7 @@ class Shop:
                 return
 
             loop_times = 15
-            fuse_use_starlight_chance = 5
+            fuse_use_starlight_chance = 5 if getattr(self, "shop_fuse_use_starlight", False) else 0
             while True:
                 auto.mouse_to_blank()
                 if auto.take_screenshot() is None:
@@ -680,16 +1322,20 @@ class Shop:
             raise self.RestartGame()
 
     def fuse_system_gifts(self):
-        """合成体系饰品"""
+        """合成主/副双体系公式饰品（如镇魂、盗来的火焰、血雾等）"""
         auto.model = "clam"
         log.debug("开始执行体系饰品合成模块")
 
-        # 获取合成结果
+        target_systems = [self.system]
+        if self.second_system and self.second_system_select not in target_systems:
+            target_systems.append(self.second_system_select)
+
+        # 获取合成结果（覆盖主体系与第二体系）
         system_gifts = []
         for gift in fusion_result:
             gift_name = gift.split("/")[-1]
             g = gift_name.split("_")
-            if g[0] == self.system:
+            if g[0] in target_systems:
                 system_gifts.append(gift)
 
         self.enter_fuse()
@@ -704,7 +1350,7 @@ class Shop:
                 take_screenshot=True,
             )
             if len(points) < 2:
-                auto.mouse_click_blank(times=3)
+                auto.mouse_click_blank(times=1)
                 return
 
             points.sort(key=lambda c: (c[1], c[0]))
@@ -725,17 +1371,18 @@ class Shop:
 
             fusion_pos = []
             if not fusion:
-                all_system_gift = auto.find_element(
-                    f"mirror/shop/enhance_gifts/{self.system}.png",
-                    find_type="image_with_multiple_targets",
-                    take_screenshot=True,
-                )
-                if len(all_system_gift) > 0:
-                    for g in all_system_gift:
-                        if g[1] < dividing_line:
-                            fusion_pos.append(g)
+                for target_sys in target_systems:
+                    all_system_gift = auto.find_element(
+                        f"mirror/shop/enhance_gifts/{target_sys}.png",
+                        find_type="image_with_multiple_targets",
+                        take_screenshot=True,
+                    )
+                    if all_system_gift and len(all_system_gift) > 0:
+                        for g in all_system_gift:
+                            if g[1] < dividing_line:
+                                fusion_pos.append(g)
                 if len(fusion_pos) == 0:
-                    auto.mouse_click_blank(times=3)
+                    auto.mouse_click_blank(times=1)
                     return
                 else:
                     fusion = True
@@ -882,9 +1529,9 @@ class Shop:
 
             if (
                 self.fuse_IV is True
-                and self.second_system is True
-                and self.fuse_second_IV is False
-                and self.second_system_action[0] is True
+                and bool(self.second_system)
+                and not self.fuse_second_IV
+                and bool(self.second_system_action[0])
                 and self.fuse_aggressive_switch is True
             ):
                 if auto.click_element(f"mirror/shop/keyword/keyword_{self.second_system_select}.png"):
@@ -919,13 +1566,17 @@ class Shop:
         return True
 
     def fuse_gift(self):
+        # 优先合成固定公式体系饰品（如血雾、镇魂等），避免素材/经费被随机合成消耗
+        if self.fuse_switch and not self.only_aggressive_fuse and not self.do_not_system_fuse:
+            self.fuse_system_gifts()
+            auto.mouse_click_blank(times=1)
         # 激进合成
         if self.fuse_aggressive_switch and not self.only_system_fuse:
             log.debug("开始执行第一次激进合成")
             if self.enter_fuse() is False:
                 return False
             self.fuse_useless_gifts_aggressive()
-            auto.mouse_click_blank(times=3)
+            auto.mouse_click_blank(times=1)
         if self.fuse_switch is False:
             if self.fuse_IV is True and self.after_level_IV is True and self.after_level_IV_select == 3:
                 log.debug("合成四级后跳过商店，执行最后一次升级饰品")
@@ -939,7 +1590,7 @@ class Shop:
             if self.enter_fuse() is False:
                 return False
             self.fuse_useless_gifts()
-            auto.mouse_click_blank(times=3)
+            auto.mouse_click_blank(times=1)
 
         # 再次激进合成
         if self.fuse_aggressive_switch and self.fuse_IV is not True and not self.only_system_fuse:
@@ -947,55 +1598,436 @@ class Shop:
             if self.enter_fuse() is False:
                 return False
             self.fuse_useless_gifts_aggressive()
-            auto.mouse_click_blank(times=3)
+            auto.mouse_click_blank(times=1)
         if self.fuse_switch is False:
             if self.fuse_IV is True and self.after_level_IV is True and self.after_level_IV_select == 3:
                 log.debug("合成四级后跳过商店，执行最后一次升级饰品")
                 self.enhance_gifts()
             return
-        # 合成体系饰品
-        if not self.only_aggressive_fuse and not self.do_not_system_fuse:
-            self.fuse_system_gifts()
-            auto.mouse_click_blank(times=3)
 
-    def heal_sinner(self):
-        # 全体治疗
-        loop_count = 10
+    def heal_sinner(self, always_check_revive: bool = False):
+        # 全体治疗与阵亡罪人复活
+        advisor = getattr(self, "expert_advisor", None)
+        needs_revive = bool(
+            getattr(getattr(advisor, "watchdog", None), "memory", {}).get("needs_shop_revive", False)
+        )
+        checked_bar_revive = False
+        max_revive_attempts = 12
+        loop_count = 44 if needs_revive else 8
         auto.model = "clam"
         log.debug("开始执行罪人治疗模块")
         sinner_be_heal = False
+        revived_any = False
+        revive_attempts = 0
+        healed_all = False
+        no_dead_left = False
+        revive_blocked_by_cost = False
+        last_known_cost: int | None = None
+        cost_seeded = False
+
+        def _confirm_cost_below_100() -> tuple[bool, int]:
+            nonlocal last_known_cost
+            m1 = self._get_cost(in_heal=True, report_health=False)
+            if m1 >= 100:
+                last_known_cost = m1
+                return (False, m1)
+            if m1 < 0:
+                return (False, m1)
+            auto.sleep(0.8)
+            auto.take_screenshot()
+            m2 = self._get_cost(in_heal=True, report_health=False)
+            if m2 >= 100:
+                last_known_cost = m2
+                return (False, m2)
+            opt3_red = False
+            shot_chk = getattr(auto, "screenshot", None)
+            if shot_chk is not None and getattr(shot_chk, "size", None):
+                sw_c, sh_c = shot_chk.size
+                if sw_c and sh_c:
+                    opt3_roi = (
+                        int(round(0.885 * sw_c)),
+                        int(round(0.215 * sh_c)),
+                        int(round(0.960 * sw_c)),
+                        int(round(0.285 * sh_c)),
+                    )
+                    opt3_red = _has_red_cost_text(shot_chk, opt3_roi)
+            if 0 <= m2 < 100 and (
+                (last_known_cost is not None and last_known_cost <= 250)
+                or opt3_red
+                or (last_known_cost is None and m1 == m2 and m2 >= 10)
+            ):
+                return (True, m2)
+            log.info(
+                f"[ShopRevive] 忽略异常低经费误读 ({m1}/{m2}, last_known_cost={last_known_cost}, opt3_red={opt3_red})"
+            )
+            return (False, m2)
+
+        def _clear_revive_flag() -> None:
+            if advisor is not None and hasattr(advisor, "watchdog"):
+                mem = getattr(advisor.watchdog, "memory", None)
+                if isinstance(mem, dict) and mem.get("needs_shop_revive"):
+                    from module.expert.self_audit import save_learned_memory
+
+                    mem["needs_shop_revive"] = False
+                    save_learned_memory(mem, advisor.memory_path)
+                    log.info("[SelfAudit] 商店复活/治疗完成，已清除 needs_shop_revive")
+
+        def _capture_color_or_fallback():
+            try:
+                shot_rgb = ScreenShot.take_screenshot(gray=False)
+                if shot_rgb is not None:
+                    return shot_rgb
+            except Exception:
+                pass
+            return auto.take_screenshot()
+
+        def _to_bgr(shot_img) -> np.ndarray | None:
+            if shot_img is None:
+                return None
+            mode = getattr(shot_img, "mode", None)
+            arr = np.array(shot_img)
+            if arr.ndim == 3 and arr.shape[2] >= 3 and mode != "L":
+                return arr[:, :, :3][:, :, ::-1]
+            return None
+
+        def _safe_ocr_txts_boxes(shot_img) -> tuple[list[str], list]:
+            res = ocr.run(shot_img)
+            txts_raw = getattr(res, "txts", None)
+            boxes_raw = getattr(res, "boxes", None)
+            txts = [str(t).strip() for t in txts_raw] if txts_raw is not None else []
+            boxes = list(boxes_raw) if boxes_raw is not None else []
+            return txts, boxes
+
+        def _find_bottom_right_select_pos(
+            txts_list: list[str],
+            boxes_list: list,
+            sw_val: int,
+            sh_val: int,
+        ) -> tuple[int, int] | None:
+            if not sw_val or not sh_val:
+                return None
+            for txt_item, box_item in zip(txts_list, boxes_list):
+                clean = str(txt_item).strip()
+                if not clean or "要复活" in clean or "所选" in clean:
+                    continue
+                if any(tok in clean for tok in ("选择", "Select", "确认", "Confirm")):
+                    try:
+                        xs = [float(p[0]) for p in box_item]
+                        ys = [float(p[1]) for p in box_item]
+                        cx_b = sum(xs) / len(xs)
+                        cy_b = sum(ys) / len(ys)
+                        if cx_b >= 0.78 * sw_val and cy_b >= 0.80 * sh_val:
+                            return (int(round(cx_b)), int(round(cy_b)))
+                    except Exception:
+                        continue
+            return None
+
+        def _try_single_revive() -> bool:
+            nonlocal sinner_be_heal
+            auto.sleep(0.45)
+            shot = _capture_color_or_fallback()
+            if shot is None:
+                return False
+            txts, boxes = _safe_ocr_txts_boxes(shot)
+            joined = " ".join(txts)
+            sw, sh = getattr(shot, "size", (0, 0))
+            existing_select_pos = _find_bottom_right_select_pos(txts, boxes, sw, sh)
+            in_selector = ("选择要复活" in joined) or ("确认" in joined)
+            bgr_before = _to_bgr(shot)
+            before_slots = detect_revivable_sinner_slots(bgr_before) if bgr_before is not None else []
+            if (
+                not in_selector
+                and existing_select_pos is None
+                and not (any(k in joined for k in ("阵亡", "DEAD")) and before_slots)
+            ):
+                return False
+
+            clicked_sinner = False
+            clicked_slot_idx: int | None = None
+            select_pos: tuple[int, int] | None = existing_select_pos
+            if existing_select_pos is not None:
+                clicked_slot_idx = before_slots[0][0] if before_slots else None
+                clicked_sinner = True
+                log.info(
+                    f"[ShopRevive] 检测到已选中槽位且右下选择按钮就绪 pos={existing_select_pos} "
+                    f"(待复活数={len(before_slots)})"
+                )
+            elif before_slots:
+                clicked_slot_idx, cx_slot, cy_slot = before_slots[0]
+                auto.mouse_click(cx_slot, cy_slot)
+                clicked_sinner = True
+                log.info(
+                    f"[ShopRevive] 选中底栏阵亡罪人槽位 idx={clicked_slot_idx} pos=({cx_slot}, {cy_slot}) "
+                    f"(待复活数={len(before_slots)})"
+                )
+            else:
+                for txt, box in zip(txts, boxes):
+                    if txt in {"0", "阵亡", "DEAD"} or txt.startswith("0/"):
+                        try:
+                            xs = [float(p[0]) for p in box]
+                            ys = [float(p[1]) for p in box]
+                            cx_b = sum(xs) / len(xs)
+                            cy_b = sum(ys) / len(ys)
+                            if 0.05 * sw <= cx_b <= 0.90 * sw and 0.18 * sh <= cy_b <= 0.96 * sh:
+                                target_y = cy_b if cy_b >= 0.84 * sh else max(0.20 * sh, cy_b - 60 * (cfg.set_win_size / 1440))
+                                auto.mouse_click(cx_b, target_y)
+                                clicked_sinner = True
+                                break
+                        except Exception:
+                            continue
+
+            if not clicked_sinner:
+                log.info("[ShopRevive] 选择要复活界面未发现可点击的阵亡罪人槽位")
+                return False
+
+            if existing_select_pos is None:
+                auto.sleep(0.55)
+                shot_sel = _capture_color_or_fallback()
+                if shot_sel is not None:
+                    txts_sel, boxes_sel = _safe_ocr_txts_boxes(shot_sel)
+                    sw_sel, sh_sel = getattr(shot_sel, "size", (0, 0))
+                    select_pos = _find_bottom_right_select_pos(txts_sel, boxes_sel, sw_sel, sh_sel)
+
+            if select_pos is not None:
+                auto.mouse_click(select_pos[0], select_pos[1])
+                log.info(f"[ShopRevive] 点击右下确认选择按钮 pos={select_pos}")
+                auto.sleep(0.65)
+            else:
+                auto.sleep(0.55)
+
+            auto.take_screenshot()
+            if auto.click_element("确认", find_type="text", model="clam") or auto.click_element(
+                "mirror/shop/purchase_assets.png", model="clam"
+            ):
+                auto.sleep(0.65)
+                sinner_be_heal = True
+                log.info(f"[ShopRevive] 复活单名罪人已确认 (slot={clicked_slot_idx})")
+                return True
+
+            shot_after = _capture_color_or_fallback()
+            if shot_after is not None:
+                txts_after, boxes_after = _safe_ocr_txts_boxes(shot_after)
+                joined_after = " ".join(txts_after)
+                sw_after, sh_after = getattr(shot_after, "size", (0, 0))
+                after_select_pos = _find_bottom_right_select_pos(txts_after, boxes_after, sw_after, sh_after)
+                entered_result = any(k in joined_after for k in ("结果", "额外恢复", "选择恢复类型", "离开"))
+                bgr_after = _to_bgr(shot_after)
+                if ("选择要复活" in joined_after) and (not entered_result) and bgr_after is not None:
+                    after_slots = detect_revivable_sinner_slots(bgr_after)
+                else:
+                    after_slots = []
+                remaining_ids = {s[0] for s in after_slots}
+                slot_gone = (
+                    clicked_slot_idx is not None
+                    and bgr_after is not None
+                    and (not entered_result)
+                    and (clicked_slot_idx not in remaining_ids or len(after_slots) < len(before_slots))
+                )
+                preselected_confirmed = (
+                    existing_select_pos is not None
+                    and after_select_pos is None
+                    and len(after_slots) <= len(before_slots)
+                )
+                if entered_result or ("选择要复活" not in joined_after) or slot_gone or preselected_confirmed:
+                    sinner_be_heal = True
+                    log.info(
+                        f"[ShopRevive] 复活单名罪人已直接生效 (slot={clicked_slot_idx}, "
+                        f"result={entered_result}, 剩余待复活={len(after_slots)})"
+                    )
+                    return True
+
+            auto.click_element("取消", find_type="text", model="clam")
+            auto.sleep(0.3)
+            return False
+
         while True:
-            # 自动截图
             if auto.take_screenshot() is None:
                 continue
 
+            if (not cost_seeded) or (last_known_cost is None):
+                on_main_shop = bool(auto.find_element("mirror/shop/shop_coins_assets.png"))
+                init_cost = self._read_cost_quiet(in_heal=(not on_main_shop), report_health=False)
+                if init_cost >= 100:
+                    last_known_cost = init_cost
+                    cost_seeded = True
+                elif on_main_shop and init_cost >= 0:
+                    last_known_cost = init_cost
+                    cost_seeded = True
+
             loop_count -= 1
-            if loop_count < 5:
-                auto.model = "normal"
             if loop_count < 2:
-                auto.model = "aggressive"
+                auto.model = "normal"
             if loop_count < 0:
-                log.error("治疗罪人失败")
+                log.debug("无需治疗或跳过治疗模块")
                 break
 
-            if sinner_be_heal is True and auto.click_element("mirror/shop/heal_sinner/heal_sinner_return_assets.png"):
-                if auto.find_element("mirror/shop/shop_coins_assets.png", take_screenshot=True):
-                    break
-                elif auto.find_element("mirror/shop/heal_sinner/heal_sinner_return_assets.png"):
-                    continue
-                elif auto.find_element("mirror/shop/heal_sinner/heal_sinner_return_assets.png"):
+            in_heal_menu = bool(auto.find_element("mirror/shop/heal_sinner/heal_sinner_return_assets.png"))
+            in_revive_select = bool(auto.find_element("选择要复活", find_type="text", model="clam"))
+            if (
+                always_check_revive
+                and (not needs_revive)
+                and (not checked_bar_revive)
+                and in_heal_menu
+                and (not in_revive_select)
+            ):
+                checked_bar_revive = True
+                if auto.click_element("复活一名罪人", find_type="text", model="clam") or auto.click_element(
+                    "复活所选罪人", find_type="text", model="clam"
+                ):
+                    auto.sleep(0.35)
+                    if auto.find_element("选择要复活", find_type="text", model="clam", take_screenshot=True):
+                        needs_revive = True
+                        loop_count = max(loop_count, 36)
+                        log.info("[ShopRevive] 硬牢高层探测第3项成功打开复活界面，自动开启复活流程")
+                        continue
+                    log.info("[ShopRevive] 硬牢高层第3项复活未激活（全员存活或经费不足），继续常规恢复")
+            in_result_screen = (
+                (not in_heal_menu)
+                and (not in_revive_select)
+                and bool(
+                    auto.find_element("额外恢复", find_type="text", model="clam")
+                    or auto.find_element("选择恢复类型", find_type="text", model="clam")
+                )
+            )
+            revive_done = (
+                (not needs_revive)
+                or no_dead_left
+                or revive_blocked_by_cost
+                or (revive_attempts >= max_revive_attempts)
+            )
+
+            if in_result_screen:
+                if not revive_done:
+                    low_cost, money = _confirm_cost_below_100()
+                    if low_cost:
+                        revive_blocked_by_cost = True
+                        revive_done = True
+                        log.info(f"[ShopRevive] 结果界面检测经费不足 100 ({money})，停止继续单人复活")
+                if (not revive_done) or (not healed_all):
+                    if auto.click_element("额外恢复", find_type="text", model="clam") or auto.click_element(
+                        "选择恢复类型", find_type="text", model="clam"
+                    ):
+                        auto.sleep(0.55)
+                        log.info("[ShopRevive] 结果界面点击额外恢复返回治疗菜单")
+                        continue
+                revive_fully_cleared = (not needs_revive and sinner_be_heal) or (
+                    revived_any and no_dead_left and not revive_blocked_by_cost
+                )
+                if auto.click_element("离开", find_type="text", model="clam") or auto.click_element(
+                    "mirror/shop/heal_sinner/heal_sinner_return_assets.png"
+                ):
+                    auto.sleep(0.6)
+                    if auto.find_element("mirror/shop/shop_coins_assets.png", take_screenshot=True):
+                        if revive_fully_cleared:
+                            _clear_revive_flag()
+                        break
                     continue
 
-            if auto.click_element("mirror/shop/heal_sinner/heal_all_sinner_assets.png"):
-                sinner_be_heal = True
+            if (
+                (in_heal_menu or in_revive_select)
+                and needs_revive
+                and not no_dead_left
+                and not revive_blocked_by_cost
+                and revive_attempts < max_revive_attempts
+            ):
+                if in_revive_select:
+                    if _try_single_revive():
+                        revived_any = True
+                        if last_known_cost is not None:
+                            last_known_cost = max(0, last_known_cost - 100)
+                        revive_attempts += 1
+                    else:
+                        no_dead_left = True
+                    continue
+
+                if revive_attempts > 0:
+                    low_cost, money = _confirm_cost_below_100()
+                    if low_cost:
+                        revive_blocked_by_cost = True
+                        log.info(f"[ShopRevive] 经费不足 100 ({money})，停止继续单人复活")
+                        continue
+
+                revive_attempts += 1
+                if auto.click_element("复活全体罪人", find_type="text", model="clam"):
+                    auto.sleep(0.6)
+                    if (
+                        auto.click_element("确认", find_type="text", model="clam")
+                        or auto.find_element("额外恢复", find_type="text", model="clam", take_screenshot=True)
+                        or auto.find_element("离开", find_type="text", model="clam")
+                    ):
+                        auto.sleep(0.6)
+                        revived_any = True
+                        sinner_be_heal = True
+                        no_dead_left = True
+                        continue
+                    auto.click_element("取消", find_type="text", model="clam")
+                    continue
+                elif auto.click_element("复活一名罪人", find_type="text", model="clam") or auto.click_element(
+                    "复活所选罪人", find_type="text", model="clam"
+                ):
+                    if _try_single_revive():
+                        revived_any = True
+                        if last_known_cost is not None:
+                            last_known_cost = max(0, last_known_cost - 100)
+                    else:
+                        no_dead_left = True
+                    continue
+                else:
+                    no_dead_left = True
+                    continue
+
+            if in_revive_select and (not needs_revive or no_dead_left or revive_blocked_by_cost or revive_attempts >= max_revive_attempts):
+                if (
+                    not auto.click_element("mirror/shop/heal_sinner/heal_sinner_return_assets.png")
+                    and not auto.click_element("取消", find_type="text", model="clam")
+                    and not auto.click_element("复活一名罪人", find_type="text", model="clam")
+                ):
+                    scale = cfg.set_win_size / 1440
+                    auto.mouse_click(int(round(1280 * scale)), int(round(200 * scale)))
+                auto.sleep(0.4)
                 continue
 
-            if loop_count < 5:
-                money = self._get_cost(in_heal=True)
-                if money < 0:
-                    log.warning("无法读取剩余金钱，跳过治疗")
+            if (
+                in_heal_menu
+                and (not in_result_screen)
+                and (not in_revive_select)
+                and (not healed_all)
+                and auto.click_element("mirror/shop/heal_sinner/heal_all_sinner_assets.png")
+            ):
+                healed_all = True
+                sinner_be_heal = True
+                auto.sleep(0.55)
+                continue
+
+            revive_done = (
+                (not needs_revive)
+                or no_dead_left
+                or revive_blocked_by_cost
+                or (revive_attempts >= max_revive_attempts)
+            )
+            revive_fully_cleared = (not needs_revive and sinner_be_heal) or (
+                revived_any and no_dead_left and not revive_blocked_by_cost
+            )
+
+            if sinner_be_heal is True and revive_done and auto.click_element(
+                "mirror/shop/heal_sinner/heal_sinner_return_assets.png"
+            ):
+                if auto.find_element("mirror/shop/shop_coins_assets.png", take_screenshot=True):
+                    if revive_fully_cleared:
+                        _clear_revive_flag()
+                    break
+                if auto.find_element("mirror/shop/heal_sinner/heal_sinner_return_assets.png"):
                     continue
-                if money < 100:
+
+            if in_heal_menu and revive_done:
+                auto.click_element("mirror/shop/heal_sinner/heal_sinner_return_assets.png")
+                if revive_fully_cleared:
+                    _clear_revive_flag()
+                break
+
+            if loop_count < (20 if needs_revive else 3):
+                low_cost, _ = _confirm_cost_below_100()
+                if low_cost:
                     log.debug("金币不足，无法治疗罪人")
                     break
 
@@ -1039,11 +2071,15 @@ class Shop:
             return False
 
         log.debug("开始执行饰品升级模块")
+        self.enhance_gifts_list = []
+        initial_cost = self._get_cost()
+        if 0 <= initial_cost < MIN_ENHANCE_COST:
+            log.info(f"剩余经费不足 ({initial_cost})，跳过饰品强化")
+            return True
 
         my_scale = cfg.set_win_size / 1440
         loop_try_count = 10
         while True:
-            # 自动截图
             if auto.take_screenshot() is None:
                 continue
             if button := auto.find_element("mirror/shop/sort_button_assets.png"):
@@ -1051,7 +2087,7 @@ class Shop:
                 auto.mouse_click(button[0], button[1] + 200 * my_scale)
                 break
             if auto.click_element("mirror/shop/enhance_gifts_assets.png"):
-                auto.sleep(1)
+                auto.sleep(0.6)
                 continue
             auto.mouse_click_blank()
             loop_try_count -= 1
@@ -1060,31 +2096,31 @@ class Shop:
                     raise self.RestartGame()
                 return False
 
-            if loop_try_count < -50:
-                log.error("不应该发生这样的问题，请提交issue")
-                return False
-
-        loop_count = 30
+        loop_count = 16
         auto.model = "clam"
         system_level_IV = False
         second_system_level_IV = False
+        piece_enhanced = False
         stale_count = 0
-        while True:
-            # 自动截图
+        scrolled_down = False
+        enhance_deadline = time.monotonic() + 90.0
+        while time.monotonic() < enhance_deadline:
             if auto.take_screenshot() is None:
                 continue
 
             next_gift = True
+            cost_exhausted = False
 
             # 升级本体系四级
             if not system_level_IV:
                 if level_IV := auto.find_element(f"mirror/shop/level_IV_gifts/{self.system}_level_IV.png"):
-                    if check_enhanced(level_IV) is False:
+                    if check_enhanced(level_IV) is False and not _card_has_max_badge(
+                        auto.screenshot, level_IV, my_scale
+                    ):
                         auto.mouse_click(level_IV[0], level_IV[1])
                         if self.ego_gift_to_power_up() is False:
                             break
-                        else:
-                            self.enhance_gifts_list.append(level_IV)
+                        self.enhance_gifts_list.append(level_IV)
                     system_level_IV = True
                     continue
 
@@ -1094,67 +2130,117 @@ class Shop:
                     if level_IV_2 := auto.find_element(
                         f"mirror/shop/level_IV_gifts/{self.second_system_select}_level_IV.png"
                     ):
-                        if check_enhanced(level_IV_2) is False:
+                        if check_enhanced(level_IV_2) is False and not _card_has_max_badge(
+                            auto.screenshot, level_IV_2, my_scale
+                        ):
                             auto.mouse_click(level_IV_2[0], level_IV_2[1])
                             if self.ego_gift_to_power_up() is False:
                                 break
-                            else:
-                                self.enhance_gifts_list.append(level_IV_2)
+                            self.enhance_gifts_list.append(level_IV_2)
                         second_system_level_IV = True
                         continue
 
+            # 优先升级缘分残片（满级+10人格等级）
+            if not piece_enhanced:
+                if piece_pos := auto.find_element("mirror/shop/must_purchase/piece_of_relationship.png"):
+                    if check_enhanced(piece_pos) is False and not _is_enhance_card_unupgradable(
+                        auto.screenshot, piece_pos, my_scale
+                    ):
+                        auto.mouse_click(piece_pos[0], piece_pos[1])
+                        if self.ego_gift_to_power_up() is False:
+                            break
+                        self.enhance_gifts_list.append(piece_pos)
+                    piece_enhanced = True
+                    continue
+                piece_enhanced = True
+
             if self.first_gift_enhance is False and system_level_IV is False:
                 if f_gift := auto.find_element(f"mirror/shop/enhance_gifts/big_{self.system}.png"):
-                    if self.ego_gift_to_power_up() is False:
-                        break
-                    else:
-                        self.enhance_gifts_list.append(f_gift)
-                        self.first_gift_enhance = True
-                        continue
-
-            if gifts := auto.find_element(
-                f"mirror/shop/enhance_gifts/{self.system}.png",
-                find_type="image_with_multiple_targets",
-            ):
-                gifts = sorted(gifts, key=lambda x: (x[1], x[0]))
-                raw_count = len(gifts)
-                screen_size = auto.screenshot.size if auto.screenshot is not None else None
-                gifts = _filter_enhance_gift_scan_points(gifts, screen_size)
-                if len(gifts) != raw_count:
-                    log.debug(f"升级扫描区域过滤：{raw_count} -> {len(gifts)}")
-                for gift in gifts:
-                    if check_enhanced(gift) is False:
-                        auto.mouse_click(gift[0], gift[1])
+                    if check_enhanced(f_gift) is False and not _card_has_max_badge(
+                        auto.screenshot, f_gift, my_scale
+                    ):
+                        auto.mouse_click(f_gift[0], f_gift[1])
                         if self.ego_gift_to_power_up() is False:
+                            break
+                        self.enhance_gifts_list.append(f_gift)
+                    self.first_gift_enhance = True
+                    continue
+
+            enhance_targets = [self.system]
+            if (
+                self.second_system
+                and self.second_system_action[3]
+                and (self.second_system_setting == 1 or self.fuse_IV is True)
+                and self.second_system_select not in enhance_targets
+            ):
+                enhance_targets.append(self.second_system_select)
+            if self.second_system:
+                for syn_sys in ("poise", "tremor"):
+                    if syn_sys not in self.shop_sell_list and syn_sys not in enhance_targets:
+                        enhance_targets.append(syn_sys)
+
+            screen_size = auto.screenshot.size if auto.screenshot is not None else None
+            for target_sys in enhance_targets:
+                if gifts := auto.find_element(
+                    f"mirror/shop/enhance_gifts/{target_sys}.png",
+                    find_type="image_with_multiple_targets",
+                ):
+                    gifts = sorted(gifts, key=lambda x: (x[1], x[0]))
+                    gifts = _filter_enhance_gift_scan_points(gifts, screen_size)
+                    for gift in gifts:
+                        cur_cost = self._read_cost_quiet(report_health=False)
+                        if 0 <= cur_cost < MIN_ENHANCE_COST:
+                            cost_exhausted = True
                             next_gift = False
                             break
-                        else:
+                        if check_enhanced(gift):
+                            continue
+                        if _is_enhance_card_unupgradable(auto.screenshot, gift, my_scale):
                             self.enhance_gifts_list.append(gift)
-                    else:
-                        continue
-                    next_gift = False
+                            continue
+                        auto.mouse_click(gift[0], gift[1])
+                        if self.ego_gift_to_power_up() is False:
+                            cost_exhausted = True
+                            next_gift = False
+                            break
+                        self.enhance_gifts_list.append(gift)
+                        next_gift = False
+                if cost_exhausted:
+                    break
 
-            # if list_block is False and auto.find_element("mirror/shop/gifts_list_block.png"):
-            #     block_position = auto.find_element("mirror/shop/gifts_list_block.png")
-            #     auto.mouse_drag(block_position[0], block_position[1], drag_time=1, dy=500)
-            #     list_block = True
-            #     continue
+            if cost_exhausted:
+                break
 
-            if next_gift is False:
+            if next_gift and not scrolled_down:
+                did_scroll = False
+                if block_pos := auto.find_element("mirror/shop/gifts_list_block.png"):
+                    auto.mouse_drag(block_pos[0], block_pos[1], drag_time=0.6, dy=360 * my_scale)
+                    did_scroll = True
+                elif auto.screenshot is not None:
+                    w, h = auto.screenshot.size
+                    if hasattr(auto, "mouse_move"):
+                        auto.mouse_move((0.70 * w, 0.52 * h))
+                    try:
+                        did_scroll = bool(auto.mouse_scroll(-6))
+                    except InputAttributeError:
+                        did_scroll = False
+                if did_scroll:
+                    scrolled_down = True
+                    self.enhance_gifts_list.clear()
+                    auto.sleep(0.45)
+                    continue
+
+            if not next_gift:
                 break
 
             stale_count += 1
-            if stale_count > 2:
-                log.debug("连续多轮未找到可升级饰品，退出升级模块")
+            if stale_count > 1:
+                log.debug("未找到可升级饰品，退出升级模块")
                 break
 
             loop_count -= 1
-            if loop_count < 20:
-                auto.model = "normal"
-            if loop_count < 10:
-                auto.model = "aggressive"
             if loop_count < 0:
-                log.error("升级ego饰品失败")
+                log.debug("升级循环达到上限，退出升级模块")
                 break
 
         if retry() is False:
@@ -1172,12 +2258,15 @@ class Shop:
                 log.info("合成四级，切换到非激进模式")
             elif (
                 self.after_level_IV_select == 2
-                and self.second_system is True
-                and self.fuse_second_IV is False
-                and self.second_system_action[0] is True
+                and bool(self.second_system)
+                and not self.fuse_second_IV
+                and bool(self.second_system_action[0])
             ):
                 self.fuse_aggressive_switch = True
                 log.debug("合成四级，切换到第二体系四级合成")
+            elif self.after_level_IV_select == 2 and bool(self.second_system) and self.fuse_second_IV:
+                self.fuse_aggressive_switch = False
+                log.info("双体系四级饰品均已合成，切换到非激进模式")
             elif self.after_level_IV_select == 3:
                 log.info("合成四级，跳过之后商店")
                 for i in range(5):
@@ -1255,6 +2344,9 @@ class Shop:
         参数:
             image_path (str): 代表该技能替换模块的图片路径。
         """
+        if self._skill_search_checked:
+            return
+        self._skill_search_checked = True
         my_scale = cfg.set_win_size / 1440
         sinner_x = [
             x * my_scale
@@ -1333,6 +2425,7 @@ class Shop:
         fuse = False
         enhance = False
         skill = False
+        self._skill_search_checked = False
         try:
             while True:
                 # 忽略楼层商店的情况
@@ -1345,9 +2438,20 @@ class Shop:
                 if auto.take_screenshot() is None:
                     continue
 
-                auto.mouse_click_blank(times=3)
-                auto.click_element("mirror/shop/return_assets.png")
-                auto.sleep(1)
+                if not auto.find_element("mirror/shop/shop_coins_assets.png"):
+                    advisor_now = getattr(self, "expert_advisor", None)
+                    hard_endless_shop_now = bool(getattr(advisor_now, "hard_mode", False)) and int(layer or 0) >= 6
+                    if heal is False and (
+                        auto.find_element("mirror/shop/heal_sinner/heal_sinner_return_assets.png")
+                        or auto.find_element("选择要复活", find_type="text", model="clam")
+                        or auto.find_element("额外恢复", find_type="text", model="clam")
+                    ):
+                        self.heal_sinner(always_check_revive=hard_endless_shop_now)
+                        heal = True
+                        continue
+                    auto.mouse_click_blank(times=1)
+                    if auto.click_element("mirror/shop/return_assets.png"):
+                        auto.sleep(0.35)
 
                 if self.skill_replacement and skill is False:
                     self.replacement_skill()
@@ -1355,10 +2459,15 @@ class Shop:
                     continue
 
                 if heal is False:
-                    if self.do_not_heal:
+                    advisor = getattr(self, "expert_advisor", None)
+                    needs_revive = bool(
+                        getattr(getattr(advisor, "watchdog", None), "memory", {}).get("needs_shop_revive", False)
+                    )
+                    hard_endless_shop = bool(getattr(advisor, "hard_mode", False)) and int(layer or 0) >= 6
+                    if self.do_not_heal and not needs_revive and not hard_endless_shop:
                         heal = True
                     else:
-                        self.heal_sinner()
+                        self.heal_sinner(always_check_revive=hard_endless_shop)
                         heal = True
                         continue
 
@@ -1437,7 +2546,16 @@ class Shop:
             log.error("执行商店操作期间出现错误，尝试重启游戏")
             return
 
-    def _get_cost(self, in_heal=False) -> int:
+    def _read_cost_quiet(self, *, in_heal: bool = False, report_health: bool = False) -> int:
+        prev = bool(getattr(self, "_quiet_cost_errors", False))
+        self._quiet_cost_errors = True
+        try:
+            return self._get_cost(in_heal=in_heal, report_health=report_health)
+        finally:
+            self._quiet_cost_errors = prev
+
+    def _get_cost(self, in_heal=False, report_health: bool = True, quiet: bool = False) -> int:
+        is_quiet = bool(quiet or getattr(self, "_quiet_cost_errors", False))
         _MONEY_OCR_TRANSLATION = str.maketrans(
             {
                 "O": "0",
@@ -1458,15 +2576,35 @@ class Shop:
             if not texts:
                 return None
 
-            cleaned_texts = [text.strip().replace(" ", "").replace(",", "") for text in texts if text]
+            cleaned_texts = [
+                str(text).strip().strip("*.,:;!?()[]{}").replace(" ", "").replace(",", "")
+                for text in texts
+                if text
+            ]
             for text in cleaned_texts:
                 if text.isdigit():
                     return int(text)
 
             for text in cleaned_texts:
+                if not text:
+                    continue
+                digit_count = sum(ch.isdigit() for ch in text)
+                if digit_count == 0 or digit_count * 2 < len(text):
+                    continue
                 normalized = text.translate(_MONEY_OCR_TRANSLATION)
                 if normalized.isdigit():
                     return int(normalized)
+
+            for text in cleaned_texts:
+                if not text:
+                    continue
+                digit_count = sum(ch.isdigit() for ch in text)
+                if digit_count == 0 or digit_count * 2 < len(text):
+                    continue
+                normalized = text.translate(_MONEY_OCR_TRANSLATION)
+                matches = re.findall(r"\d+", normalized)
+                if matches:
+                    return int(max(matches, key=len))
 
             return None
 
@@ -1506,12 +2644,86 @@ class Shop:
                     parsed_money = _extract_money_from_ocr_texts(scaled_money)
                     if parsed_money is not None:
                         my_money = scaled_money
+            if in_heal and (parsed_money is None or parsed_money < 100):
+                base_shot = getattr(auto, "screenshot", None)
+                if base_shot is not None and getattr(base_shot, "size", None):
+                    sw, sh = base_shot.size
+                    if sw and sh:
+                        heal_wide_bbox = (
+                            int(round(0.840 * sw)),
+                            int(round(0.125 * sh)),
+                            int(round(0.950 * sw)),
+                            int(round(0.198 * sh)),
+                        )
+                        wide_texts = auto.get_text_from_screenshot(heal_wide_bbox)
+                        parsed_wide = _extract_money_from_ocr_texts(wide_texts)
+                        if parsed_wide is None or (parsed_wide < 100 and parsed_money is None):
+                            scaled_wide = _retry_money_ocr_with_scaled_crop(heal_wide_bbox, scale=2)
+                            parsed_scaled_wide = _extract_money_from_ocr_texts(scaled_wide)
+                            if parsed_scaled_wide is not None:
+                                parsed_wide = max(
+                                    [v for v in (parsed_wide, parsed_scaled_wide) if v is not None]
+                                )
+                        candidates = [v for v in (parsed_money, parsed_wide) if v is not None]
+                        if candidates:
+                            parsed_money = max(candidates)
+            if parsed_money is None and not in_heal:
+                coin_pos = auto.find_element("mirror/shop/shop_coins_assets.png")
+                if coin_pos:
+                    scale = cfg.set_win_size / 1440
+                    dyn_bbox = (
+                        int(round(coin_pos[0] + 25 * scale)),
+                        int(round(coin_pos[1] - 45 * scale)),
+                        int(round(coin_pos[0] + 260 * scale)),
+                        int(round(coin_pos[1] + 45 * scale)),
+                    )
+                    dyn_texts = auto.get_text_from_screenshot(dyn_bbox)
+                    parsed_money = _extract_money_from_ocr_texts(dyn_texts)
+                    if parsed_money is None:
+                        scaled_dyn = _retry_money_ocr_with_scaled_crop(dyn_bbox, scale=2)
+                        parsed_money = _extract_money_from_ocr_texts(scaled_dyn)
+            if parsed_money is None and not in_heal:
+                base_shot = getattr(auto, "screenshot", None)
+                if base_shot is not None and getattr(base_shot, "size", None):
+                    sw, sh = base_shot.size
+                    for fx1, fy1, fx2, fy2 in (
+                        (0.845, 0.030, 0.925, 0.105),
+                        (0.860, 0.130, 0.945, 0.200),
+                        (0.750, 0.025, 0.860, 0.110),
+                        (0.800, 0.060, 0.940, 0.150),
+                    ):
+                        fb_bbox = (
+                            int(round(fx1 * sw)),
+                            int(round(fy1 * sh)),
+                            int(round(fx2 * sw)),
+                            int(round(fy2 * sh)),
+                        )
+                        fb_texts = auto.get_text_from_screenshot(fb_bbox)
+                        parsed_money = _extract_money_from_ocr_texts(fb_texts)
+                        if parsed_money is None:
+                            scaled_fb = _retry_money_ocr_with_scaled_crop(fb_bbox, scale=2)
+                            parsed_money = _extract_money_from_ocr_texts(scaled_fb)
+                        if parsed_money is not None:
+                            break
             if parsed_money is not None:
                 my_remaining_money = parsed_money
             if parsed_money is None or my_remaining_money < 0:
-                log.error("获取剩余金钱失败")
+                if is_quiet:
+                    log.debug("子界面跳过剩余金钱识别")
+                else:
+                    log.error("获取剩余金钱失败")
             else:
                 log.debug(f"剩余金钱：{my_remaining_money}")
         except Exception as e:
-            log.error(f"获取剩余金钱失败：{e}")
+            if is_quiet:
+                log.debug(f"子界面跳过剩余金钱识别：{e}")
+            else:
+                log.error(f"获取剩余金钱失败：{e}")
+        advisor = getattr(self, "expert_advisor", None)
+        if report_health and advisor is not None and hasattr(advisor, "health_gate"):
+            shop_visible = True if in_heal else bool(auto.find_element("mirror/shop/shop_coins_assets.png"))
+            if my_remaining_money >= 0 or shop_visible:
+                advisor.health_gate.record_shop_cost_read(
+                    my_remaining_money if my_remaining_money >= 0 else None
+                )
         return my_remaining_money

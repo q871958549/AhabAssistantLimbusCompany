@@ -388,7 +388,7 @@ def test_extreme_battle_detectors_and_watchdog_persistence(tmp_path: Path) -> No
     ) == ("1/3", "7")
     assert eb.ExtremeBattleConfig(debug_dir=str(tmp_path)).debug_dir == str(tmp_path)
     assert eb.ExtremeBattleConfig().morositas_min_floor == 8
-    assert eb.ExtremeBattleConfig().turn_poll_timeout_sec == 240.0
+    assert eb.ExtremeBattleConfig().turn_poll_timeout_sec == 120.0
 
     # 2. classify_clash_badge_bgr & slot_has_s3_glow
     red_badge = np.zeros((60, 90, 3), dtype=np.uint8)
@@ -435,3 +435,38 @@ def test_unknown_pack_penalized_on_high_hard_floor(tmp_path: Path) -> None:
     )
     assert choice is not None
     assert choice[0] == 1
+
+
+def test_trial_card_and_gift_ledger_filter_ocr_descriptions(tmp_path: Path) -> None:
+    assert Mirror._extract_trial_card_fields(
+        ["回合开始时，随机对1名敌方", "单位造成首次对敌方单位造成", "使带有"]
+    ) == ("", "", False)
+    assert Mirror._extract_trial_card_fields(
+        ["获得E.G.O饰品", "经费（不受通过战斗时获得经费", "若该技能为色欲技能"]
+    ) == ("", "", False)
+    assert Mirror._extract_trial_card_fields(
+        ["获得E.G.O饰品", "朱红蛾群", "回合开始时，随机对1名敌方"]
+    ) == ("朱红蛾群", "", False)
+
+    advisor = MirrorExpertAdvisor(
+        archetype="bleed",
+        hard_mode=True,
+        memory_path=tmp_path / "learned_memory.json",
+    )
+    advisor.record_picked_trial("回合开始时，随机对1名敌方", "", floor=2, has_trial=False)
+    advisor.record_acquired_gift("使带有", source="shop")
+    advisor.record_acquired_gift("经费（不受通过战斗时获得经费", source="event")
+    advisor.record_picked_trial("染血铁钉", "追加的苦难\n攻击等级 +1", floor=1, has_trial=True)
+    advisor.record_acquired_gift("由血而成之肉，由肉而成之血", source="shop")
+
+    assert advisor.owned_gifts == ["染血铁钉", "由血而成之肉，由肉而成之血"]
+
+
+def test_hud_starlight_ocr_rejects_letter_corrupted_tokens() -> None:
+    assert Mirror._parse_hud_int("G40 ? X+") is None
+    assert Mirror._parse_hud_int("O40") is None
+    assert Mirror._parse_hud_int("64O") is None
+    assert Mirror._parse_hud_int("640") == 640
+    assert Mirror._parse_hud_int("本 640") == 640
+    assert Mirror._parse_hud_int("1,250") == 1250
+    assert Mirror._parse_hud_int("50%") is None

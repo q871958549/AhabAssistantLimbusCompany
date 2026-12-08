@@ -60,8 +60,11 @@ pub fn rank_theme_packs(req: &PackRankRequest, kb: &KnowledgeBase) -> PackDecisi
                     danger_penalty += 55.0;
                     notes.push("不在安全楼层区间");
                 }
-            } else if req.hard_mode && req.floor >= 11 {
-                danger_penalty = 12.0;
+            } else if req.hard_mode && req.floor >= 6 {
+                danger_penalty = 20.0 * mult;
+                notes.push("未收录高危盲盒卡包");
+            } else {
+                danger_penalty = 12.0 * mult;
             }
 
             let mut reward_bonus = 0.0;
@@ -114,7 +117,7 @@ pub fn rank_theme_packs(req: &PackRankRequest, kb: &KnowledgeBase) -> PackDecisi
 
     let recommended_index = ranked.first().map(|p| p.index).unwrap_or(0);
     let best_score = ranked.first().map(|p| p.score).unwrap_or(0.0);
-    let should_refresh = req.refreshes_left > 0 && best_score < -35.0;
+    let should_refresh = req.refreshes_left > 0 && best_score < -20.0;
 
     PackDecision {
         recommended_index,

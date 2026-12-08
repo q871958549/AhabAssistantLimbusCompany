@@ -15,6 +15,7 @@ from module.logger import log
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_LEARNED_MEMORY_PATH = REPO_ROOT / "recordings" / "learned_memory.json"
+DEFAULT_TELEMETRY_LOG_PATH = REPO_ROOT / "recordings" / "telemetry" / "battle_telemetry.jsonl"
 
 _LETHAL_TRIAL_PENALTIES: tuple[tuple[str, float], ...] = (
     ("破坏力", 95.0),
@@ -43,7 +44,16 @@ def _default_memory() -> dict[str, Any]:
             "hidden_encounters_avoided": 0,
             "last_updated": "",
         },
+        "tactical_params": {
+            "proactive_heal_hp_threshold": 55,
+            "proactive_sp_threshold": -5,
+            "min_shop_buy_cost": 100,
+            "min_shop_refresh_reserve": 150,
+            "resonance_toggle_enabled": False,
+        },
         "extreme_battles": [],
+        "reflections": [],
+        "rejected_patches": [],
     }
 
 
@@ -60,7 +70,7 @@ def load_learned_memory(path: Path | str | None = None) -> dict[str, Any]:
     except (OSError, ValueError):
         return base
 
-    for key in ("pack_danger_overrides", "trial_keyword_overrides", "run_stats"):
+    for key in ("pack_danger_overrides", "trial_keyword_overrides", "run_stats", "tactical_params"):
         if isinstance(raw.get(key), dict):
             base[key].update(raw[key])
     if isinstance(raw.get("combat_escalation_floor"), int):
@@ -73,6 +83,10 @@ def load_learned_memory(path: Path | str | None = None) -> dict[str, Any]:
         base["anomaly_history"] = list(raw["anomaly_history"])[-50:]
     if isinstance(raw.get("extreme_battles"), list):
         base["extreme_battles"] = list(raw["extreme_battles"])[-30:]
+    if isinstance(raw.get("reflections"), list):
+        base["reflections"] = list(raw["reflections"])[-40:]
+    if isinstance(raw.get("rejected_patches"), list):
+        base["rejected_patches"] = list(raw["rejected_patches"])[-20:]
     return base
 
 
@@ -87,45 +101,62 @@ def save_learned_memory(memory: dict[str, Any], path: Path | str | None = None) 
     return resolved
 
 
-def count_alive_sinners_from_bar(screenshot: Any) -> int | None:
-    """粗略统计镜牢底部 12 罪人状态条中的存活人数（不可识别时返回 None）。"""
+def count_alive_sinners_from_bar(screenshot: Any, *, max_slots: int = 12) -> int | None:
+    """粗略统计镜牢底部状态条中的存活人数（支持 max_slots 限定对比无遮挡槽位，兼容 RGB 与灰度图）。"""
     if screenshot is None:
         return None
     try:
         arr = np.asarray(screenshot)
     except Exception:
         return None
-    if arr.ndim != 3 or arr.shape[0] < 100 or arr.shape[1] < 200:
+    if arr.ndim not in (2, 3) or arr.shape[0] < 100 or arr.shape[1] < 200:
         return None
 
-    h, w, _ = arr.shape
-    # 12 张底部罪人头像槽位大致分布于横向 14%..86%，纵向 85%..93%
-    y1, y2 = int(h * 0.855), int(h * 0.925)
+    h, w = arr.shape[:2]
+    # 12 张底部罪人头像槽位大致分布于横向 14.5%..85.5%，纵向 88.5%..95.0%
+    y1, y2 = int(h * 0.885), int(h * 0.950)
     x_start, x_end = int(w * 0.145), int(w * 0.855)
     slot_w = max(1, (x_end - x_start) // 12)
 
-    bar_crop = arr[y1:y2, x_start:x_end, :3].astype(np.float32)
+    is_color = arr.ndim == 3 and arr.shape[2] >= 3
+    bar_crop = (
+        arr[y1:y2, x_start:x_end, :3].astype(np.float32)
+        if is_color
+        else arr[y1:y2, x_start:x_end].astype(np.float32)
+    )
     if bar_crop.size == 0 or float(bar_crop.mean()) < 12.0:
         return None
 
+    limit = min(12, max(1, int(max_slots)))
     alive = 0
-    bright_slots = 0
-    for idx in range(12):
+    visible_slots = 0
+    for idx in range(limit):
         sx1 = x_start + idx * slot_w + slot_w // 5
         sx2 = x_start + (idx + 1) * slot_w - slot_w // 5
-        patch = arr[y1:y2, sx1:sx2, :3].astype(np.float32)
-        if patch.size == 0:
-            continue
-        mean_val = float(patch.mean())
-        chroma = float((patch.max(axis=2) - patch.min(axis=2)).mean())
-        if mean_val > 25.0:
-            bright_slots += 1
-        # 存活角色头像保留高亮度或彩色像素，阵亡角色显著变暗/灰化
-        if mean_val >= 42.0 and chroma >= 14.0:
-            alive += 1
+        if is_color:
+            patch = arr[y1:y2, sx1:sx2, :3].astype(np.float32)
+            if patch.size == 0:
+                continue
+            mean_val = float(patch.mean())
+            chroma = float((patch.max(axis=2) - patch.min(axis=2)).mean())
+            if mean_val >= 15.0:
+                visible_slots += 1
+            # 存活角色头像保留高饱和度彩色像素，阵亡角色显著灰化（chroma ~3.7-4.2）
+            if mean_val >= 18.0 and chroma >= 10.0:
+                alive += 1
+        else:
+            patch = arr[y1:y2, sx1:sx2].astype(np.float32)
+            if patch.size == 0:
+                continue
+            mean_val = float(patch.mean())
+            p90 = float(np.percentile(patch, 90))
+            if mean_val > 25.0:
+                visible_slots += 1
+            if mean_val >= 48.0 and p90 >= 110.0:
+                alive += 1
 
-    # 若整个区域都过暗（例如切屏/弹窗遮挡），不误报阵亡
-    if bright_slots == 0:
+    # 镜牢大地图底栏不会出现 0 名存活罪人；若全灭/无有效头像则视为非大地图页面或被弹窗遮挡
+    if visible_slots == 0 or alive == 0:
         return None
     return alive
 
@@ -381,8 +412,9 @@ class SelfAuditWatchdog:
         elapsed_sec: float,
         trial_ledger: dict[str, Any],
         screenshot_path: str | None = None,
+        allow_pack_penalty: bool = True,
     ) -> dict[str, Any] | None:
-        """战后核查：若出现减员或异常超时，写入战报并自动抬高该主题包黑名单权重。"""
+        """战后核查：若出现减员或异常超时，写入战报并按策略更新主题包风险覆盖权重。"""
         casualties = 0
         if pre_alive is not None and post_alive is not None and pre_alive > 0:
             casualties = max(0, pre_alive - post_alive)
@@ -396,7 +428,7 @@ class SelfAuditWatchdog:
             stats["total_casualties"] = int(stats.get("total_casualties", 0)) + casualties
             self.memory["needs_shop_revive"] = True
             self.memory["combat_escalation_level"] = int(self.memory.get("combat_escalation_level", 0)) + casualties
-            if pack_name:
+            if pack_name and allow_pack_penalty:
                 overrides = self.memory.setdefault("pack_danger_overrides", {})
                 cur = float(overrides.get(pack_name, 0.0))
                 overrides[pack_name] = min(40.0, cur + 8.0 * casualties)
@@ -483,10 +515,385 @@ class SelfAuditWatchdog:
             )
         )
 
+    def get_tactical_params(self) -> dict[str, Any]:
+        """返回带默认兜底的战术可调参数。"""
+        defaults = dict(_default_memory()["tactical_params"])
+        raw = self.memory.get("tactical_params")
+        if isinstance(raw, dict):
+            defaults.update(raw)
+        return defaults
+
+    def record_battle_telemetry(
+        self,
+        record: dict[str, Any],
+        telemetry_path: Path | str | None = None,
+    ) -> Path:
+        """以 JSONL 追加写入单场战斗遥测记录，用于离线复盘与闭环自调优。"""
+        target = Path(telemetry_path) if telemetry_path is not None else DEFAULT_TELEMETRY_LOG_PATH
+        target.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            **dict(record),
+        }
+        with target.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        return target
+
+    def learn_from_battle_telemetry(self, record: dict[str, Any]) -> list[str]:
+        """根据单场战斗遥测结果执行有界闭环自调优，并返回本次调整说明。"""
+        notes: list[str] = []
+        source = str(record.get("source", "") or "").lower()
+        floor = max(1, min(15, int(record.get("floor", 1) or 1)))
+        casualties = max(0, int(record.get("casualties", 0) or 0))
+        outcome = str(record.get("outcome", "unknown")).lower()
+        proactive_heals = max(0, int(record.get("proactive_heals", 0) or 0))
+        ego_overrides = max(0, int(record.get("ego_overrides", 0) or 0))
+        min_hp_seen = record.get("min_hp_seen")
+
+        params = self.get_tactical_params()
+        changed = False
+
+        # 若非遗留盲打战斗发生减员或战败且未触发主动奶 E.G.O，则温和抬高主动回血阈值（上限 85）
+        if source != "legacy_battle" and (casualties > 0 or outcome == "defeat"):
+            cur_hp_thr = int(params.get("proactive_heal_hp_threshold", 85))
+            low_hp_hint = min_hp_seen is None or int(min_hp_seen) <= cur_hp_thr + 25
+            if proactive_heals == 0 and low_hp_hint and cur_hp_thr < 85:
+                new_hp_thr = min(85, cur_hp_thr + 15)
+                params["proactive_heal_hp_threshold"] = new_hp_thr
+                changed = True
+                notes.append(f"proactive_heal_hp_threshold:{cur_hp_thr}->{new_hp_thr}")
+
+        # 若在当前预设接管楼层之前出现减员或频繁 E.G.O 救场，则将接管楼层下限平滑下移（最低可降至第 1 层）
+        cur_floor = int(self.memory.get("combat_escalation_floor", 11) or 11)
+        if floor < cur_floor and (casualties > 0 or outcome == "defeat" or ego_overrides >= 3):
+            new_floor = max(1, min(cur_floor, floor))
+            if new_floor < cur_floor:
+                self.memory["combat_escalation_floor"] = new_floor
+                changed = True
+                notes.append(f"combat_escalation_floor:{cur_floor}->{new_floor}")
+
+        if changed:
+            self.memory["tactical_params"] = params
+            save_learned_memory(self.memory, self.memory_path)
+            log.info(f"[SelfAudit] 闭环自调优生效: {', '.join(notes)}")
+        return notes
+
+    def analyze_telemetry_log(self, jsonl_path: Path | str | None = None) -> dict[str, Any]:
+        """统计历史战斗遥测 JSONL，输出胜率、减员、主动回血与耗时摘要。"""
+        target = Path(jsonl_path) if jsonl_path is not None else DEFAULT_TELEMETRY_LOG_PATH
+        summary = {
+            "total_battles": 0,
+            "defeats": 0,
+            "total_casualties": 0,
+            "total_proactive_heals": 0,
+            "total_proactive_sp_egos": 0,
+            "total_resonance_toggles": 0,
+            "total_focused_redirects": 0,
+            "avg_elapsed_sec": 0.0,
+            "worst_floor": None,
+        }
+        if not target.exists():
+            return summary
+
+        elapsed_total = 0.0
+        floor_casualties: dict[int, int] = {}
+        for raw_line in target.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except Exception:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            summary["total_battles"] += 1
+            casualties = max(0, int(rec.get("casualties", 0) or 0))
+            summary["total_casualties"] += casualties
+            if str(rec.get("outcome", "")).lower() == "defeat":
+                summary["defeats"] += 1
+            summary["total_proactive_heals"] += max(0, int(rec.get("proactive_heals", 0) or 0))
+            summary["total_proactive_sp_egos"] += max(0, int(rec.get("proactive_sp_egos", 0) or 0))
+            summary["total_resonance_toggles"] += max(0, int(rec.get("resonance_toggles", 0) or 0))
+            summary["total_focused_redirects"] += max(0, int(rec.get("focused_redirects", 0) or 0))
+            elapsed_total += float(rec.get("elapsed_sec", 0.0) or 0.0)
+            if casualties > 0 and rec.get("floor") is not None:
+                fl = int(rec["floor"])
+                floor_casualties[fl] = floor_casualties.get(fl, 0) + casualties
+
+        if summary["total_battles"] > 0:
+            summary["avg_elapsed_sec"] = round(elapsed_total / summary["total_battles"], 2)
+        if floor_casualties:
+            summary["worst_floor"] = max(floor_casualties.items(), key=lambda kv: (kv[1], kv[0]))[0]
+        return summary
+
+    def reflect_on_anomaly(
+        self,
+        *,
+        event: dict[str, Any],
+        used_extreme_battle: bool,
+        unmitigated_bad_clashes: int = 0,
+        pack_base_danger: float | None = None,
+    ) -> dict[str, Any]:
+        """确定性本地自省与归因：定位根因、保护安全卡包评分、并落盘策略修正动作。"""
+        floor = max(1, min(15, int(event.get("floor", 1) or 1)))
+        raw_details = event.get("details")
+        details = raw_details if isinstance(raw_details, dict) else {}
+        pack_name = str(event.get("pack_name") or details.get("pack_name") or details.get("pack") or "")
+        casualties = max(0, int(details.get("casualties", 0) or 0))
+        kind = str(event.get("kind") or "anomaly")
+        bad_clashes = max(0, int(unmitigated_bad_clashes))
+        detail_outcome = str(details.get("outcome", "")).lower()
+
+        actions_taken: list[str] = []
+        if casualties > 0 and not used_extreme_battle:
+            root_cause = "legacy_combat_not_escalated"
+            cur_floor = int(self.memory.get("combat_escalation_floor", 11) or 11)
+            target_floor = max(1, min(cur_floor, floor))
+            if target_floor < cur_floor:
+                self.memory["combat_escalation_floor"] = target_floor
+                actions_taken.append(f"combat_escalation_floor:{cur_floor}->{target_floor}")
+            self.memory["needs_shop_revive"] = True
+            actions_taken.append("needs_shop_revive=True")
+            if pack_base_danger is not None and pack_base_danger <= 12.0:
+                actions_taken.append("skip_safe_pack_penalty")
+        elif bad_clashes > 0:
+            root_cause = "unmitigated_clash_under_extreme"
+            cur_floor = int(self.memory.get("combat_escalation_floor", 11) or 11)
+            if floor < cur_floor:
+                target_floor = max(1, min(cur_floor, floor))
+                self.memory["combat_escalation_floor"] = target_floor
+                actions_taken.append(f"combat_escalation_floor:{cur_floor}->{target_floor}")
+            if pack_name and (pack_base_danger is None or pack_base_danger > 12.0):
+                overrides = self.memory.setdefault("pack_danger_overrides", {})
+                cur_ov = float(overrides.get(pack_name, 0.0))
+                next_ov = min(40.0, cur_ov + 6.0)
+                overrides[pack_name] = next_ov
+                actions_taken.append(f"pack_danger_overrides[{pack_name}]:{cur_ov}->{next_ov}")
+            elif pack_base_danger is not None and pack_base_danger <= 12.0:
+                actions_taken.append("skip_safe_pack_penalty")
+            if casualties > 0:
+                self.memory["needs_shop_revive"] = True
+                actions_taken.append("needs_shop_revive=True")
+        elif casualties > 0 and used_extreme_battle:
+            root_cause = "extreme_combat_casualty"
+            self.memory["needs_shop_revive"] = True
+            actions_taken.append("needs_shop_revive=True")
+            params = self.get_tactical_params()
+            cur_hp_thr = int(params.get("proactive_heal_hp_threshold", 55))
+            if cur_hp_thr < 85:
+                new_hp_thr = min(85, cur_hp_thr + 10)
+                params["proactive_heal_hp_threshold"] = new_hp_thr
+                self.memory["tactical_params"] = params
+                actions_taken.append(f"proactive_heal_hp_threshold:{cur_hp_thr}->{new_hp_thr}")
+        elif kind == "battle_stall" or detail_outcome == "timeout":
+            root_cause = "battle_exit_or_turn_stall"
+            actions_taken.append("log_stall_diagnostic")
+            if pack_base_danger is not None and pack_base_danger <= 12.0:
+                actions_taken.append("skip_safe_pack_penalty")
+        else:
+            root_cause = kind
+
+        reflection = {
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "floor": floor,
+            "pack": pack_name,
+            "kind": kind,
+            "root_cause": root_cause,
+            "used_extreme_battle": bool(used_extreme_battle),
+            "casualties": casualties,
+            "unmitigated_bad_clashes": bad_clashes,
+            "pack_base_danger": pack_base_danger,
+            "actions_taken": actions_taken,
+        }
+        reflections = list(self.memory.get("reflections") or [])
+        reflections.append(reflection)
+        self.memory["reflections"] = reflections[-40:]
+        save_learned_memory(self.memory, self.memory_path)
+        log.info(f"[SelfReflect] F{floor} {kind} -> {root_cause} actions={actions_taken}")
+        return reflection
+
+    def generate_run_postmortem(
+        self,
+        *,
+        archetype: str,
+        max_floor: int,
+        trial_ledger: dict[str, Any],
+        owned_gifts: list[str],
+        telemetry_path: Path | str | None = None,
+        output_dir: Path | str | None = None,
+        fixed_filename: bool = False,
+    ) -> dict[str, Any]:
+        """汇总整局遥测、苦难账本、饰品构筑与自省记录，输出因果复盘报告（JSON + Markdown）。"""
+        telemetry = self.analyze_telemetry_log(telemetry_path)
+        anomalies = list(self.memory.get("anomaly_history") or [])
+        reflections = list(self.memory.get("reflections") or [])
+        extreme_battles = list(self.memory.get("extreme_battles") or [])
+        ledger = dict(trial_ledger or {})
+        gifts = [str(g) for g in (owned_gifts or [])]
+        resolved_floor = max(1, int(max_floor or 1))
+        arch = str(archetype or "universal").lower()
+
+        causal_findings: list[dict[str, Any]] = []
+        coin_power = int(ledger.get("coin_power", 0) or 0)
+        clash_power = int(ledger.get("clash_power", 0) or 0)
+        final_power = int(ledger.get("final_power", 0) or 0)
+        unmitigated_any = any(int(r.get("unmitigated_bad_clashes", 0) or 0) > 0 for r in reflections)
+        if (coin_power >= 2 or coin_power + clash_power + final_power >= 3) and (
+            telemetry.get("total_casualties", 0) > 0 or unmitigated_any
+        ):
+            causal_findings.append(
+                {
+                    "kind": "trial_power_creep",
+                    "severity": "high",
+                    "detail": (
+                        f"苦难威力堆叠过高 (coin={coin_power}, clash={clash_power}, final={final_power}) "
+                        "伴随战损或未缓解劣势拼点"
+                    ),
+                }
+            )
+
+        if resolved_floor >= 6 and arch == "bleed" and not any("血雾" in g for g in gifts):
+            causal_findings.append(
+                {
+                    "kind": "missing_core_synthesis",
+                    "severity": "medium",
+                    "detail": f"第 {resolved_floor} 层仍未持有流血核心合成饰品「血雾」",
+                }
+            )
+        if resolved_floor >= 10 and not any("月之记忆" in g for g in gifts):
+            causal_findings.append(
+                {
+                    "kind": "missing_core_synthesis",
+                    "severity": "medium",
+                    "detail": f"第 {resolved_floor} 层仍未持有顶级通用合成饰品「月之记忆」",
+                }
+            )
+
+        has_timeout = any(str(eb.get("outcome", "")).lower() == "timeout" for eb in extreme_battles)
+        avg_elapsed = float(telemetry.get("avg_elapsed_sec", 0.0) or 0.0)
+        if has_timeout or avg_elapsed > 200.0:
+            causal_findings.append(
+                {
+                    "kind": "battle_exit_or_turn_stall",
+                    "severity": "high",
+                    "detail": f"存在极难战斗超时退出(timeout={has_timeout})或单场均耗过长({avg_elapsed:.1f}s)",
+                }
+            )
+
+        for rc_kind in ("legacy_combat_not_escalated", "unmitigated_clash_under_extreme"):
+            matched = [r for r in reflections if isinstance(r, dict) and r.get("root_cause") == rc_kind]
+            if matched:
+                floors = sorted({int(r.get("floor", 0) or 0) for r in matched})
+                causal_findings.append(
+                    {
+                        "kind": rc_kind,
+                        "severity": "high",
+                        "detail": f"本地自省命中 {len(matched)} 次（波及楼层: {floors}）",
+                    }
+                )
+
+        target_dir = Path(output_dir) if output_dir is not None else (self.memory_path.parent / "postmortems")
+        target_dir.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        stem = "postmortem" if fixed_filename else f"run_postmortem_{stamp}"
+        json_path = target_dir / f"{stem}.json"
+        md_path = target_dir / f"{stem}.md"
+
+        report: dict[str, Any] = {
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "archetype": arch,
+            "max_floor": resolved_floor,
+            "trial_ledger": ledger,
+            "owned_gifts_count": len(gifts),
+            "owned_gifts": gifts,
+            "telemetry_summary": telemetry,
+            "extreme_battles_count": len(extreme_battles),
+            "anomalies_count": len(anomalies),
+            "reflections_count": len(reflections),
+            "causal_findings": causal_findings,
+            "json_path": str(json_path),
+            "md_path": str(md_path),
+        }
+        json_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+        md_lines = [
+            f"# 镜牢单局因果复盘报告（第 {resolved_floor} 层 / {arch}）",
+            "",
+            f"- 生成时间: {report['ts']}",
+            f"- 战斗统计: {telemetry['total_battles']} 场，总减员 {telemetry['total_casualties']}，平均耗时 {avg_elapsed:.1f}s，主动奶 {telemetry['total_proactive_heals']}",
+            f"- 已持有饰品 ({len(gifts)}): {', '.join(gifts[:15]) if gifts else '无'}",
+            f"- 苦难账本: {json.dumps(ledger, ensure_ascii=False)}",
+            "",
+            "## 因果归因发现",
+        ]
+        if causal_findings:
+            for item in causal_findings:
+                md_lines.append(f"- **[{item['severity']}] {item['kind']}**: {item['detail']}")
+        else:
+            md_lines.append("- 未检测到显著系统性异常。")
+        if reflections:
+            md_lines.extend(["", "## 最近本地自省记录"])
+            for rf in reflections[-5:]:
+                md_lines.append(
+                    f"- F{rf.get('floor')} `{rf.get('kind')}` -> `{rf.get('root_cause')}` actions={rf.get('actions_taken')}"
+                )
+        md_path.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
+        return report
+
+    def apply_gated_memory_patch(
+        self,
+        patch: dict[str, Any],
+        *,
+        kb_path: Path | None = None,
+        suite_path: Path | None = None,
+    ) -> tuple[bool, list[str]]:
+        """离线回放与安全不变式双重门禁：通过才写入 learned_memory，未通过记录至 rejected_patches。"""
+        from module.expert import DEFAULT_KB_PATH
+        from module.expert.replay_harness import DEFAULT_SUITE_PATH, evaluate_full_regression
+
+        candidate = deepcopy(self.memory)
+        for field_name in ("pack_danger_overrides", "trial_keyword_overrides", "tactical_params"):
+            incoming = patch.get(field_name)
+            if isinstance(incoming, dict):
+                target = candidate.setdefault(field_name, {})
+                if not isinstance(target, dict):
+                    target = {}
+                    candidate[field_name] = target
+                target.update(deepcopy(incoming))
+        if "combat_escalation_floor" in patch:
+            candidate["combat_escalation_floor"] = patch["combat_escalation_floor"]
+
+        res = evaluate_full_regression(
+            suite_path=suite_path or DEFAULT_SUITE_PATH,
+            kb_path=kb_path or DEFAULT_KB_PATH,
+            candidate_memory=candidate,
+        )
+        if res["passed"]:
+            self.memory = candidate
+            save_learned_memory(self.memory, self.memory_path)
+            log.info("[SelfAudit] 离线门禁校验通过，已提交策略补丁")
+            return True, []
+
+        violations = list(res.get("violations") or [])
+        rejected = list(self.memory.get("rejected_patches") or [])
+        rejected.append(
+            {
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                "patch": deepcopy(patch),
+                "violations": violations,
+            }
+        )
+        self.memory["rejected_patches"] = rejected[-20:]
+        save_learned_memory(self.memory, self.memory_path)
+        log.warning(f"[SelfAudit] 离线门禁拒绝策略补丁: {violations}")
+        return False, violations
+
 
 __all__ = [
     "AnomalyEvent",
     "DEFAULT_LEARNED_MEMORY_PATH",
+    "DEFAULT_TELEMETRY_LOG_PATH",
     "SelfAuditWatchdog",
     "count_alive_sinners_from_bar",
     "load_learned_memory",

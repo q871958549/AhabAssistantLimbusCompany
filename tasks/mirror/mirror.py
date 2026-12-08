@@ -4,6 +4,7 @@ import time
 import numpy as np
 
 from module.automation import auto
+from module.automation.screenshot import ScreenShot
 from module.config import TeamSetting, cfg
 from module.decorator.decorator import begin_and_finish_time_log
 from module.expert.mirror_advisor import MirrorExpertAdvisor
@@ -16,7 +17,7 @@ from module.my_error.my_error import (
 )
 from module.ocr import ocr
 from tasks import all_systems, observe_system, start_gift
-from tasks.base.back_init_menu import back_init_menu
+from tasks.base.back_init_menu import back_init_menu, dismiss_battle_defeat_modal
 from tasks.base.make_enkephalin_module import make_enkephalin_module
 from tasks.base.retry import retry
 from tasks.battle import battle
@@ -95,6 +96,8 @@ class Mirror:
         self.event_times = 0
 
         self.floor = 0
+        self._pre_battle_map_alive: int | None = None
+        self._last_hud_sample_ts: float = 0.0
         self.theme_pack_timing_start_count = 0  # 从卡包页开始计时的次数，标识完整计时的楼层数
         self.current_floor_start_time = None  # 当前层开始计时的时刻
         self.current_floor_time_complete = False  # 从卡包页开始计时是完整的一层计时
@@ -106,7 +109,16 @@ class Mirror:
         self.pass_coins = None
 
         self.bequest_from_the_previous_game = False
+        self.endless_mode = bool(getattr(cfg, "endless_15f_mode", False))
         self.expert_advisor = MirrorExpertAdvisor(archetype=self.system, hard_mode=self.hard_mode)
+        self.expert_advisor.health_gate.use_starlight = bool(getattr(self.shop, "shop_fuse_use_starlight", False))
+        self.shop.expert_advisor = self.expert_advisor
+        self.entry_starlight: int | None = None
+        self.floor1_starlight: int | None = None
+        self.last_map_starlight: int | None = None
+        self.settle_on_hopeless: bool = False
+        self._request_forfeit_settle: bool = False
+        self._entry_starlight_shot_path: str | None = None
 
     def _time_call(self, fn, *args, **kwargs):
         """调用 fn 并返回 (result, elapsed_time)，用于显式计时替代装饰器返回值。"""
@@ -123,18 +135,236 @@ class Mirror:
             msg += "，计时不完整"
         to_log_with_time(msg, end_time - self.current_floor_start_time)
 
+    def _capture_bar_shot(self):
+        try:
+            color_shot = ScreenShot.take_screenshot_x11(gray=False)
+            if color_shot is not None:
+                return color_shot
+        except Exception:
+            pass
+        return getattr(auto, "screenshot", None) or auto.take_screenshot()
+
+    def _read_settled_map_alive(self, *, wait_for_map: bool = False):
+        """采样镜牢底栏存活人数，避免转场/滑入瞬间截到残缺帧误判减员。"""
+        from module.expert.mirror_advisor import count_alive_sinners_from_bar
+
+        def _map_visible() -> bool:
+            return bool(
+                auto.find_element("mirror/road_in_mir/legend_assets.png")
+                or auto.find_element("mirror/road_in_mir/setting_assets.png")
+                or auto.find_element("mirror/infinity_mirror_assets.png")
+            )
+
+        shot1 = None
+        alive1 = None
+        if wait_for_map:
+            for idx_wait in range(6):
+                if idx_wait > 0:
+                    auto.sleep(0.5)
+                shot1 = self._capture_bar_shot()
+                alive1 = count_alive_sinners_from_bar(shot1, max_slots=12)
+                if alive1 == 12:
+                    return 12, shot1
+                if _map_visible():
+                    break
+        else:
+            shot1 = self._capture_bar_shot()
+            alive1 = count_alive_sinners_from_bar(shot1, max_slots=12)
+            if alive1 == 12:
+                return 12, shot1
+
+        auto.sleep(0.8)
+        shot2 = self._capture_bar_shot()
+        alive2 = count_alive_sinners_from_bar(shot2, max_slots=12)
+        if alive2 == 12:
+            return 12, shot2
+        if alive1 is not None and alive2 is not None and alive1 == alive2 < 12:
+            if (not wait_for_map) or _map_visible():
+                return alive2, shot2
+            return None, shot2
+        if alive2 is not None and alive2 != alive1:
+            auto.sleep(0.8)
+            shot3 = self._capture_bar_shot()
+            alive3 = count_alive_sinners_from_bar(shot3, max_slots=12)
+            if alive3 == 12:
+                return 12, shot3
+            if alive3 == alive2 < 12 and ((not wait_for_map) or _map_visible()):
+                return alive3, shot3
+            return None, shot3
+        return None, shot2
+
+    def _sample_map_alive_count(self) -> int | None:
+        advisor = getattr(self, "expert_advisor", None)
+        if advisor is None or not advisor.is_enabled:
+            return None
+        from module.expert.self_audit import save_learned_memory
+
+        alive, _ = self._read_settled_map_alive(wait_for_map=False)
+        if alive is not None:
+            self._pre_battle_map_alive = alive
+            if alive < 12 and not advisor.watchdog.memory.get("needs_shop_revive"):
+                advisor.watchdog.memory["needs_shop_revive"] = True
+                save_learned_memory(advisor.watchdog.memory, advisor.memory_path)
+                log.info(f"[SelfAudit] 地图底栏采样仅 {alive}/12 存活，已标记 needs_shop_revive=True")
+        return alive
+
+    @staticmethod
+    def _parse_hud_int(raw: str) -> int | None:
+        if not raw or "%" in raw:
+            return None
+        valid: list[str] = []
+        for part in raw.split():
+            tok = part.strip("+-*?()[]{}|:;.,")
+            if tok and re.fullmatch(r"\d+(?:,\d{3})*|\d+", tok):
+                valid.append(tok)
+        if not valid:
+            return None
+        val = int(max(valid, key=len).replace(",", ""))
+        return val if 0 <= val <= 99999 else None
+
+    def _read_map_hud_telemetry(self) -> dict[str, int | str]:
+        """节流读取大地图右上角星芒/经费与左上角卡包标题，做实时门禁校验。"""
+        advisor = getattr(self, "expert_advisor", None)
+        if advisor is None or not advisor.is_enabled:
+            return {}
+        now = time.monotonic()
+        if (now - float(getattr(self, "_last_hud_sample_ts", 0.0))) < 15.0:
+            return {}
+        self._last_hud_sample_ts = now
+
+        shot = self._capture_bar_shot()
+        if shot is None:
+            return {}
+        arr = np.asarray(shot)
+        if arr.ndim < 2 or arr.shape[0] < 200 or arr.shape[1] < 320:
+            return {}
+        h, w = arr.shape[:2]
+
+        def _ocr_crop_str(crop_box: tuple[int, int, int, int]) -> str:
+            x1, y1, x2, y2 = crop_box
+            patch = arr[max(0, y1) : min(h, y2), max(0, x1) : min(w, x2)]
+            if patch.size == 0:
+                return ""
+            res = ocr.run(patch)
+            txts = getattr(res, "txts", None)
+            return " ".join(str(t).strip() for t in txts if str(t).strip()) if txts is not None else ""
+
+        star_roi = (int(w * 1945 / 2560), int(h * 38 / 1440), int(w * 2180 / 2560), int(h * 142 / 1440))
+        star_wide_roi = (int(w * 1925 / 2560), int(h * 32 / 1440), int(w * 2185 / 2560), int(h * 148 / 1440))
+        cost_roi = (int(w * 2175 / 2560), int(h * 38 / 1440), int(w * 2345 / 2560), int(h * 142 / 1440))
+        pack_roi = (int(w * 70 / 2560), int(h * 240 / 1440), int(w * 480 / 2560), int(h * 300 / 1440))
+
+        hud: dict[str, int | str] = {}
+        star_val = self._parse_hud_int(_ocr_crop_str(star_roi))
+        if star_val is not None:
+            # 星芒异常减少需二次截图复核，避免单帧 OCR 闪错误触发熔断
+            baseline = advisor.health_gate.starlight_baseline
+            if baseline is not None and not advisor.health_gate.use_starlight and star_val < baseline:
+                auto.sleep(0.6)
+                shot2 = self._capture_bar_shot()
+                if shot2 is not None:
+                    arr2 = np.asarray(shot2)
+                    if arr2.ndim >= 2 and arr2.shape[:2] == (h, w):
+                        rechecks: list[int] = []
+                        for rx1, ry1, rx2, ry2 in (star_roi, star_wide_roi):
+                            p2 = arr2[max(0, ry1) : min(h, ry2), max(0, rx1) : min(w, rx2)]
+                            r2 = ocr.run(p2) if p2.size else None
+                            txts2 = getattr(r2, "txts", None)
+                            t2 = (
+                                " ".join(str(t).strip() for t in txts2 if str(t).strip())
+                                if txts2 is not None
+                                else ""
+                            )
+                            v2 = self._parse_hud_int(t2)
+                            if v2 is not None:
+                                rechecks.append(v2)
+                        star_val = max(rechecks) if rechecks else None
+                    else:
+                        star_val = None
+                else:
+                    star_val = None
+        if star_val is not None:
+            hud["starlight"] = star_val
+            self.last_map_starlight = star_val
+            if self.floor1_starlight is None:
+                self.floor1_starlight = star_val
+            leak = advisor.health_gate.record_starlight(star_val)
+            if leak:
+                rep = advisor.evaluate_floor_health(self.floor or 1)
+                if rep.get("status") == "halt":
+                    advisor.last_health_halt = rep
+
+        cost_val = self._parse_hud_int(_ocr_crop_str(cost_roi))
+        if cost_val is not None:
+            hud["cost"] = cost_val
+
+        pack_raw = _ocr_crop_str(pack_roi).strip()
+        pack_raw = re.sub(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])", "", pack_raw)
+        if pack_raw and 2 <= len(pack_raw) <= 20 and pack_raw.lower() != "unknown" and "%" not in pack_raw:
+            hud["pack"] = pack_raw
+            advisor.current_pack_name = pack_raw
+        return hud
+
+    def _confirm_endless_modal_if_present(self, *, confirmed_present: bool = False) -> bool:
+        if not getattr(self, "endless_mode", False):
+            return False
+        shot = getattr(auto, "screenshot", None)
+        if shot is not None and hasattr(shot, "size"):
+            w, h = int(shot.size[0]), int(shot.size[1])
+        else:
+            h = int(cfg.set_win_size)
+            w = int(h * 16 / 9)
+        if w <= 0 or h <= 0:
+            return False
+
+        modal_crop = (int(w * 0.30), int(h * 0.20), int(w * 0.70), int(h * 0.62))
+        has_modal = confirmed_present or bool(auto.find_element("mirror/infinity_mirror_assets.png")) or bool(
+            auto.find_text_element(["平行叠加模式", "平行叠加", "进入下一层", "极限模式"], modal_crop)
+        )
+        if not has_modal:
+            return False
+
+        btn_crop = (int(w * 0.46), int(h * 0.58), int(w * 0.70), int(h * 0.74))
+        pos = auto.find_text_element(["确认", "Confirm"], btn_crop)
+        if pos and isinstance(pos, (list, tuple)) and len(pos) >= 2:
+            cx = int(round(btn_crop[0] + float(pos[0])))
+            cy = int(round(btn_crop[1] + float(pos[1])))
+            auto.mouse_click(cx, cy)
+        else:
+            auto.mouse_click(int(round(w * 1495 / 2560)), int(round(h * 935 / 1440)))
+        auto.sleep(1.5)
+        log.info(f"[Endless] 已自动确认平行叠加/无尽继续弹窗 (floor={self.floor})")
+        return True
+
     def _fight(self) -> None:
         advisor = getattr(self, "expert_advisor", None)
-        pre_alive = None
-        if advisor is not None and advisor.is_enabled:
-            from module.expert.mirror_advisor import count_alive_sinners_from_bar
+        pre_alive = self._pre_battle_map_alive
 
-            pre_alive = count_alive_sinners_from_bar(getattr(auto, "screenshot", None))
-
-        if self.hard_mode and (self.floor or 0) >= 8 and advisor is not None and advisor.is_enabled:
+        escalation_floor = (
+            advisor.get_combat_escalation_floor()
+            if advisor is not None and hasattr(advisor, "get_combat_escalation_floor")
+            else 8
+        )
+        used_extreme = False
+        extreme_unmitigated = 0
+        if self.hard_mode and (self.floor or 0) >= escalation_floor and advisor is not None and advisor.is_enabled:
             from module.expert.extreme_battle import run_extreme_battle
 
-            _, elapsed = self._time_call(run_extreme_battle, self.floor or 8, advisor=advisor)
+            used_extreme = True
+            extreme_summary, elapsed = self._time_call(
+                run_extreme_battle, self.floor or escalation_floor, advisor=advisor
+            )
+            if extreme_summary is not None:
+                if hasattr(extreme_summary, "turn_logs"):
+                    extreme_unmitigated = sum(
+                        len(t.get("unmitigated_bad_clashes") or [])
+                        for t in (extreme_summary.turn_logs or [])
+                        if isinstance(t, dict)
+                    )
+                outcome_now = str(getattr(extreme_summary, "outcome", "") or "").lower()
+                if outcome_now in {"hopeless_abort", "defeat"} and getattr(self, "settle_on_hopeless", False):
+                    self._request_forfeit_settle = True
+                    log.warning(f"[HopelessSettle] 极难战斗 outcome={outcome_now}，触发直接结算")
         else:
             _, elapsed = self._time_call(
                 battle.fight,
@@ -145,17 +375,28 @@ class Mirror:
             )
         self.battle_total_time += elapsed
         if advisor is not None and advisor.is_enabled:
-            from module.expert.mirror_advisor import count_alive_sinners_from_bar
+            from module.expert.self_audit import save_learned_memory
 
-            post_shot = auto.take_screenshot()
-            post_alive = count_alive_sinners_from_bar(post_shot)
+            post_alive, post_shot = self._read_settled_map_alive(wait_for_map=True)
+            if post_alive is not None:
+                self._pre_battle_map_alive = post_alive
+                if post_alive < 12 and not advisor.watchdog.memory.get("needs_shop_revive"):
+                    advisor.watchdog.memory["needs_shop_revive"] = True
+                    save_learned_memory(advisor.watchdog.memory, advisor.memory_path)
+                    log.info(f"[SelfAudit] 战后底栏仅 {post_alive}/12 存活，已标记 needs_shop_revive=True")
             advisor.on_battle_finished(
                 floor=self.floor or 1,
                 pre_alive=pre_alive,
                 post_alive=post_alive,
                 elapsed_sec=elapsed,
                 screenshot=post_shot,
+                used_extreme_battle=used_extreme,
+                unmitigated_bad_clashes=extreme_unmitigated,
             )
+
+    def _dismiss_battle_defeat_modal(self) -> bool:
+        """清理极难战斗全灭(DEFEAT)退回外层后的结算弹窗，避免主循环空识死循环。"""
+        return dismiss_battle_defeat_modal()
 
     def _try_escape_hidden_encounter(self) -> bool:
         """进入高层节点前识别『次元反转区域 / 脱离』隐藏 Boss 警告并自动脱离。"""
@@ -236,6 +477,8 @@ class Mirror:
                 break
             if auto.find_element("mirror/road_in_mir/legend_assets.png"):
                 break
+            if getattr(self, "endless_mode", False) and self._confirm_endless_modal_if_present():
+                continue
             # 中途接续可能回到事件或奖励卡页，交给主循环处理。
             if auto.find_element("event/skip_assets.png") or auto.find_element(
                 "mirror/road_in_mir/select_encounter_reward_card_assets.png"
@@ -252,8 +495,25 @@ class Mirror:
                 infinity_bbox[2] + 100,
                 infinity_bbox[3],
             )  # 临时修复措施，调整裁切大小
-            if not auto.find_text_element(["off", "ff","of"], infinity_bbox):
-                auto.click_element("mirror/road_to_mir/infinity_mirror_enter_assets.png",take_screenshot=True)
+            is_parallel_off = bool(auto.find_text_element(["off", "ff", "of"], infinity_bbox))
+            want_parallel_on = bool(getattr(self, "endless_mode", False))
+            if want_parallel_on:
+                if is_parallel_off:
+                    toggled = bool(
+                        auto.click_element("mirror/road_to_mir/infinity_mirror_enter_assets.png", take_screenshot=True)
+                    )
+                    if not toggled and auto.find_element("mirror/road_to_mir/enter_assets.png"):
+                        orig_box = ImageUtils.get_bbox(
+                            ImageUtils.load_image("mirror/road_to_mir/infinity_mirror_bbox.png")
+                        )
+                        scale = max(int(getattr(cfg, "set_win_size", 1440) or 1440), 720) / 1440.0
+                        toggle_x = int(round((orig_box[0] + orig_box[2]) / 2))
+                        toggle_y = int(round(orig_box[3] + 40 * scale))
+                        auto.mouse_click(toggle_x, toggle_y)
+                    auto.sleep(0.6)
+                    auto.take_screenshot()
+            elif not is_parallel_off:
+                auto.click_element("mirror/road_to_mir/infinity_mirror_enter_assets.png", take_screenshot=True)
             if auto.click_element("mirror/road_to_mir/enter_assets.png"):
                 auto.sleep(0.5)
                 continue
@@ -328,6 +588,29 @@ class Mirror:
                 if auto.click_element("mirror/road_in_mir/setting_assets.png"):
                     continue
 
+            if getattr(self, "_request_forfeit_settle", False):
+                if self._dismiss_battle_defeat_modal():
+                    continue
+                if auto.find_element("mirror/claim_reward/claim_rewards_assets.png") or auto.find_element(
+                    "mirror/claim_reward/battle_statistics_assets.png"
+                ):
+                    break
+                if auto.click_element("mirror/road_in_mir/towindow&forfeit_confirm_assets.png"):
+                    auto.sleep(1.0)
+                    break
+                if auto.click_element("mirror/road_in_mir/forfeit_assets.png"):
+                    auto.sleep(0.5)
+                    continue
+                if auto.click_element("battle/give_up_assets.png"):
+                    auto.sleep(0.5)
+                    continue
+                if auto.click_element("mirror/road_in_mir/setting_assets.png"):
+                    auto.sleep(0.5)
+                    continue
+                auto.key_press("esc")
+                auto.sleep(0.8)
+                continue
+
             # 镜牢结束领取奖励
             if auto.find_element("mirror/claim_reward/battle_statistics_assets.png"):
                 if auto.click_element("mirror/claim_reward/claim_rewards_assets.png") is False:
@@ -367,6 +650,12 @@ class Mirror:
                     if self.floor > 0:
                         self._enter_hard_mode_if_needed()
                         switch_theme_pack_difficulty(self.hard_mode)
+                        if (
+                            getattr(self, "expert_advisor", None) is not None
+                            and self.floor != previous_floor
+                        ):
+                            self.expert_advisor.health_gate.reset_floor(self.floor)
+                            self.expert_advisor.last_health_halt = None
                 select_theme_pack(
                     self.hard_mode,
                     self.floor,
@@ -399,7 +688,13 @@ class Mirror:
 
             # 无尽模式 / 取消十层弹窗须优先于地图寻路检测，避免半透明遮罩下误点地图节点触发「取消」
             if auto.find_element("mirror/infinity_mirror_assets.png"):
-                auto.click_element("mirror/infinity_mirror_close_assets.png")
+                if getattr(self, "endless_mode", False):
+                    if self._confirm_endless_modal_if_present(confirmed_present=True):
+                        continue
+                else:
+                    auto.click_element("mirror/infinity_mirror_close_assets.png")
+                    continue
+            elif getattr(self, "endless_mode", False) and self._confirm_endless_modal_if_present():
                 continue
 
             # 在镜牢中寻路
@@ -408,6 +703,8 @@ class Mirror:
                 auto.mouse_to_blank()
                 while auto.take_screenshot() is None:
                     continue
+                self._sample_map_alive_count()
+                self._read_map_hud_telemetry()
                 if auto.click_element("mirror/road_in_mir/ego_gift_get_confirm_assets.png"):
                     continue
                 if auto.find_element("teams/identify_assets.png"):
@@ -440,6 +737,8 @@ class Mirror:
                 continue
 
             # 进入节点
+            if auto.find_element("mirror/road_in_mir/enter_assets.png"):
+                self._sample_map_alive_count()
             if auto.click_element("mirror/road_in_mir/enter_assets.png"):
                 continue
 
@@ -450,10 +749,14 @@ class Mirror:
                 self.select_mirror_team()
                 continue
 
-            if battle.fail_times >= 5:
+            if battle.fail_times >= (1 if getattr(self, "settle_on_hopeless", False) else 5):
                 battle.fail_times = 0
-                self.re_start()
-                preparing = True
+                if getattr(self, "settle_on_hopeless", False):
+                    self._request_forfeit_settle = True
+                    log.warning("[HopelessSettle] 常规战斗失利且开启止损直接结算，跳过重开并进入结算")
+                else:
+                    self.re_start()
+                    preparing = True
                 continue
 
             # 战斗配队的情况
@@ -492,6 +795,10 @@ class Mirror:
             if auto.find_element("battle/select_none_assets.png"):
                 auto.mouse_click_blank()
                 self.first_battle = True
+                continue
+
+            # 极难战斗接管检测到全灭(DEFEAT)退回外层后，清理结算弹窗以免空识死循环
+            if self._dismiss_battle_defeat_modal():
                 continue
 
             # 在战斗中
@@ -548,8 +855,13 @@ class Mirror:
                 self.event_handling()
                 continue
 
-            # 商店事件
-            if auto.find_element("mirror/shop/shop_coins_assets.png"):
+            # 商店事件（兼容已在治疗/单人复活/结果子界面断线续跑）
+            if (
+                auto.find_element("mirror/shop/shop_coins_assets.png")
+                or auto.find_element("mirror/shop/heal_sinner/heal_sinner_return_assets.png")
+                or auto.find_element("选择要复活", find_type="text", model="clam")
+                or auto.find_element("额外恢复", find_type="text", model="clam")
+            ):
                 _, elapsed = self._time_call(self.in_shop)
                 self.shop_total_time += elapsed
                 continue
@@ -876,6 +1188,35 @@ class Mirror:
     def enter_mir_with_star(self):
         coins = auto.find_element("mirror/road_to_mir/dreaming_star/coins_assets.png",model="normal")
         scale = cfg.set_win_size / 1440
+        if coins:
+            try:
+                star_shot = self._capture_bar_shot()
+                if star_shot is not None:
+                    shot_dest = getattr(self, "_entry_starlight_shot_path", None)
+                    if shot_dest:
+                        from pathlib import Path
+
+                        Path(shot_dest).parent.mkdir(parents=True, exist_ok=True)
+                        star_shot.save(shot_dest)
+                    s_arr = np.asarray(star_shot)
+                    sh, sw = s_arr.shape[:2]
+                    rx1 = max(0, min(sw - 1, int(round(coins[0] + 20 * scale))))
+                    ry1 = max(0, min(sh - 1, int(round(coins[1] - 45 * scale))))
+                    rx2 = max(rx1 + 1, min(sw, int(round(coins[0] + 260 * scale))))
+                    ry2 = max(ry1 + 1, min(sh, int(round(coins[1] + 45 * scale))))
+                    s_res = ocr.run(s_arr[ry1:ry2, rx1:rx2])
+                    s_txts = getattr(s_res, "txts", None)
+                    s_raw = (
+                        " ".join(str(t).strip() for t in s_txts if str(t).strip())
+                        if s_txts is not None
+                        else ""
+                    )
+                    entry_val = self._parse_hud_int(s_raw)
+                    if entry_val is not None:
+                        self.entry_starlight = entry_val
+                        log.info(f"[Starlight] 开局加护页读取星芒余额={self.entry_starlight}")
+            except Exception as exc:
+                log.debug(f"[Starlight] 开局星芒余额读取跳过: {exc}")
         first_starlight = [coins[0] - 1800 * scale, coins[1] + 300 * scale]
         starlights_X = [first_starlight[0] + (i % 5) * 400 * scale for i in range(10)]
         starlights_Y = [first_starlight[1] + (i // 5) * 480 * scale for i in range(10)]
@@ -1478,13 +1819,50 @@ class Mirror:
             "III",
             "IV",
         }
+        desc_hints = (
+            "。",
+            "，",
+            "（",
+            "(",
+            "%",
+            "回合",
+            "关卡",
+            "商店",
+            "友方",
+            "敌方",
+            "技能",
+            "使用",
+            "施加",
+            "触发",
+            "战斗开始",
+            "攻击力",
+            "使带有",
+            "使目标",
+            "使其",
+            "造成",
+            "恢复",
+            "固定伤害",
+            "经费",
+            "通过阶层",
+            "通过技能",
+            "若该",
+            "均带有",
+            "生效",
+            "拼点",
+            "单位",
+            "）",
+            ")",
+            "层",
+        )
         gift_name = ""
         trial_start_idx: int | None = None
         for idx, line in enumerate(texts):
             if trial_start_idx is None and any(tok in line for tok in ("追加的苦难", "Additional", "Mounting")):
                 trial_start_idx = idx
-            if not gift_name and idx < (trial_start_idx if trial_start_idx is not None else len(texts)):
-                if line not in skip_tokens and not line.isdigit():
+                continue
+            if trial_start_idx is None and line not in skip_tokens and not line.isdigit():
+                is_desc = len(line) > 14 or any(hint in line for hint in desc_hints)
+                if not gift_name and not is_desc:
                     gift_name = line
 
         if trial_start_idx is not None:

@@ -2,6 +2,8 @@
 
 import os
 import random
+import shutil
+import subprocess
 import time
 from typing import overload
 
@@ -9,7 +11,7 @@ import pyperclip
 
 from module.config import cfg
 from module.logger import log
-from module.platform_compat import is_wayland_session
+from module.platform_compat import get_isolated_x11_display, is_wayland_session
 from utils.singletonmeta import SingletonMeta
 
 from ...game_and_screen import screen
@@ -24,11 +26,61 @@ else:
     pyautogui = None
 
 
+def deactivate_linux_ime() -> bool:
+    """在发送游戏按键前切换为英文状态，避免中文输入法拦截按键（隔离模式下严禁触碰宿主输入法）。"""
+    if get_isolated_x11_display():
+        return False
+    try:
+        if fcitx5_remote := shutil.which("fcitx5-remote"):
+            proc = subprocess.run(
+                [fcitx5_remote, "--check", "-c"],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=0.5,
+            )
+            return proc.returncode == 0
+        if fcitx_remote := shutil.which("fcitx-remote"):
+            proc = subprocess.run(
+                [fcitx_remote, "-c"],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=0.5,
+            )
+            return proc.returncode == 0
+        if ibus := shutil.which("ibus"):
+            query = subprocess.run(
+                [ibus, "engine"],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=0.5,
+            )
+            engine = query.stdout.strip() if query.returncode == 0 else ""
+            if engine and not engine.startswith("xkb:"):
+                switch = subprocess.run(
+                    [ibus, "engine", "xkb:us::eng"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=0.5,
+                )
+                return switch.returncode == 0
+    except (OSError, subprocess.SubprocessError) as exc:
+        log.debug(f"切换英文输入状态失败: {exc}")
+    return False
+
+
 class LinuxInput(AbstractInput, metaclass=SingletonMeta):
     """Linux 仅支持前台操作。backend 提供鼠标、键盘的同一坐标空间。"""
 
     @property
     def backend(self):
+        if iso_display := get_isolated_x11_display():
+            from .isolated_x11 import get_isolated_x11_backend
+
+            return get_isolated_x11_backend(iso_display)
         if is_wayland_session():
             from .wayland_backend import portal_backend
 
@@ -38,11 +90,15 @@ class LinuxInput(AbstractInput, metaclass=SingletonMeta):
         return pyautogui
 
     def prepare(self) -> None:
+        if get_isolated_x11_display():
+            self.backend.prepare(screen.handle.input_monitors())
+            return
         if is_wayland_session():
             self.backend.prepare(screen.handle.input_monitors())
             screen.handle.setForeground()
         else:
             self.backend
+        deactivate_linux_ime()
 
     @staticmethod
     def _default_blank_coordinate() -> tuple[int, int]:
@@ -176,7 +232,11 @@ class LinuxInput(AbstractInput, metaclass=SingletonMeta):
     ) -> bool:
         if not self._window_is_ready():
             return False
-        if getattr(screen.handle, "_hwnd", 0) != 0 and getattr(screen.handle, "isActive", True) is False:
+        if (
+            not get_isolated_x11_display()
+            and getattr(screen.handle, "_hwnd", 0) != 0
+            and getattr(screen.handle, "isActive", True) is False
+        ):
             log.debug("游戏窗口未处于前台，跳过空白点击以避免误触桌面/开始菜单")
             set_fg = getattr(screen.handle, "setForeground", None)
             if callable(set_fg):
@@ -218,8 +278,18 @@ class LinuxInput(AbstractInput, metaclass=SingletonMeta):
         self._drag_path([(self.pos_offset(*pos), drag_time) for pos in position], move_back=move_back)
 
     def key_press(self, key):
-        if self._window_is_ready():
-            self.backend.press(key)
+        if not self._window_is_ready():
+            return
+        if not get_isolated_x11_display():
+            if getattr(screen.handle, "_hwnd", 0) != 0 and getattr(screen.handle, "isActive", True) is False:
+                set_fg = getattr(screen.handle, "setForeground", None)
+                if callable(set_fg):
+                    try:
+                        set_fg()
+                    except Exception:
+                        pass
+            deactivate_linux_ime()
+        self.backend.press(key)
 
     def input_text(self, text: str):
         if not text:

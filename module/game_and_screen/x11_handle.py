@@ -14,14 +14,15 @@ import time
 
 import numpy as np
 from Xlib import XK, X, display
-from Xlib.error import XError
+from Xlib.error import ConnectionClosedError, XError
 from Xlib.ext import randr, xtest
 from Xlib.protocol import event as xevent
 
+from module.automation.input_handlers.isolated_x11 import close_xlib_display_safely
 from module.config import cfg
 from module.game_and_screen.screen import Handle
 from module.logger import log
-from module.platform_compat import is_wayland_session
+from module.platform_compat import get_isolated_x11_display, is_wayland_session
 
 # WM_STATE 状态码
 NormalState = 1
@@ -96,6 +97,7 @@ class _CX11Capture:
     def __init__(self) -> None:
         self._lib = None
         self._dpy = None
+        self._display_name: str | None = None
         self._init_failed = False
         self._err_cb = _XErrorHandlerFunc(_ignore_x_error)
         self._lock = threading.Lock()
@@ -103,6 +105,13 @@ class _CX11Capture:
     def _ensure_ready(self) -> bool:
         if self._init_failed:
             return False
+        target_display = get_isolated_x11_display()
+        if self._dpy and target_display != self._display_name:
+            try:
+                self._lib.XCloseDisplay(self._dpy)
+            except Exception:
+                pass
+            self._dpy = None
         if self._lib is None:
             try:
                 lib = ctypes.CDLL("libX11.so.6")
@@ -129,7 +138,9 @@ class _CX11Capture:
                 self._init_failed = True
                 return False
         if not self._dpy:
-            self._dpy = self._lib.XOpenDisplay(None)
+            dpy_arg = target_display.encode("utf-8") if target_display else None
+            self._dpy = self._lib.XOpenDisplay(dpy_arg)
+            self._display_name = target_display
             if not self._dpy:
                 return False
         return True
@@ -201,18 +212,30 @@ class X11Handle(Handle):
         self._hwnd: int = 0
         self._transparent = False
         self._disp: display.Display | None = None
+        self._display_name: str | None = get_isolated_x11_display()
         try:
-            self._disp = display.Display()
+            self._disp = display.Display(self._display_name)
         except Exception as e:
             log.error(f"无法连接 X 显示服务器（请确认 X11/XWayland 会话）: {e}")
         self._enum_windows_list: list[str] = []
         self._content_offset_cache: dict[tuple[int, int], int] = {}
 
     # ------------------------------------------------------------------ 基础
+    def _reset_display(self) -> None:
+        """丢弃已断开或状态损坏的 python-xlib Display，绕过 flush() 防止 BrokenPipeError 忙等死循环。"""
+        disp = self._disp
+        self._disp = None
+        self._display_name = None
+        close_xlib_display_safely(disp)
+
     @property
     def _dpy(self) -> display.Display:
-        if self._disp is None:
-            self._disp = display.Display()
+        target = get_isolated_x11_display()
+        if self._disp is None or target != self._display_name:
+            if self._disp is not None:
+                self._reset_display()
+            self._display_name = target
+            self._disp = display.Display(target)
         return self._disp
 
     @property
@@ -316,6 +339,7 @@ class X11Handle(Handle):
             candidates = self._enum_windows()
         except Exception as e:
             log.error(f"枚举窗口时发生错误: {e}")
+            self._reset_display()
             candidates = []
 
         title_l = self._normalize_window_name(title)
@@ -418,13 +442,14 @@ class X11Handle(Handle):
         else:
             try:
                 self._window_obj(self._hwnd).get_attributes()
-            except (XError, RuntimeError) as e:
-                # RuntimeError：X 连接应答流错乱，需重建连接后重新查找窗口
+            except (XError, ConnectionClosedError, RuntimeError, OSError, TypeError) as e:
+                # X 连接断连（含 python-xlib BrokenPipeError->TypeError）或应答流错乱，重建连接后重查
                 log.warning(
                     f"窗口句柄无效或 X 连接异常（{type(e).__name__}），重新获取, 当前句柄为 {self._hwnd}",
                     stacklevel=3,
                 )
-                self._disp = None
+                self._hwnd = 0
+                self._reset_display()
                 self.init_handle()
                 if self._hwnd:
                     log.info(f"重新获取窗口句柄成功, 新句柄为 {self._hwnd}", stacklevel=3)
@@ -843,7 +868,13 @@ class X11Handle(Handle):
                 log.debug(f"不支持的窗口颜色深度: {geo.depth}")
                 return None
             mode = "BGRX" if geo.depth in (24, 32) else "BGR;16"
-            full = _cx11_capture.capture(self._hwnd, geo.width, geo.height, mode)
+            full = None
+            if get_isolated_x11_display():
+                from module.automation.gamescope_capture import get_gamescope_capture
+
+                full = get_gamescope_capture().capture(geo.width, geo.height)
+            if full is None:
+                full = _cx11_capture.capture(self._hwnd, geo.width, geo.height, mode)
             if full is None:
                 img = win.get_image(0, 0, geo.width, geo.height, X.ZPixmap, 0xFFFFFFFF)
                 full = Image.frombytes("RGB", (geo.width, geo.height), img.data, "raw", mode)
@@ -852,6 +883,8 @@ class X11Handle(Handle):
             return full if offset == 0 else full.crop((0, offset, geo.width, geo.height))
         except Exception as e:
             log.debug(f"读取窗口图像失败: {e}")
+            if isinstance(e, (ConnectionClosedError, OSError, TypeError, RuntimeError)):
+                self._reset_display()
             return None
 
 
@@ -859,8 +892,14 @@ class X11Handle(Handle):
         """等待 Steam/Proton 的进程及窗口，避免冷启动期间重复拉起游戏。"""
         try:
             self.init_handle(title)
-            if self.hwnd == 0:
+            if self._hwnd == 0:
                 if not game.check_game_alive():
+                    iso_display = get_isolated_x11_display()
+                    if iso_display:
+                        log.error(
+                            f"隔离显示模式({iso_display})下游戏已退出，跳过 steam:// 宿主拉起，请重新启动隔离 gamescope 实例"
+                        )
+                        return False
                     log.info(f"未能获取到游戏窗口: {title},尝试启动游戏")
                     game.start_game()
                     for _ in range(12):
@@ -870,11 +909,11 @@ class X11Handle(Handle):
                 for _ in range(12):
                     time.sleep(5)
                     self.init_handle(title)
-                    if self.hwnd:
+                    if self._hwnd:
                         break
-            if not self.hwnd:
+            if not self._hwnd:
                 log.error(f"未能获取到游戏窗口: {title}")
-            return bool(self.hwnd)
+            return bool(self._hwnd)
         except Exception as error:
             log.error(f"未能获取到游戏窗口: {error}")
             return False

@@ -1,9 +1,13 @@
+pub mod board_solver;
 pub mod evaluator;
 pub mod playbook;
 pub mod solver;
 pub mod state;
 
-pub use evaluator::{can_redirect, score_sin_resonance};
+pub use board_solver::{
+    solve_post_p_board, PostPAction, PostPBoardPlan, PostPBoardRequest, PostPSlotDecision, PostPSlotState,
+};
+pub use evaluator::{can_redirect, score_sin_resonance, score_sin_resonance_weighted};
 pub use playbook::apply_playbook;
 pub use solver::{solve_turn, solve_turn_with_playbook};
 pub use state::{
@@ -114,6 +118,7 @@ mod tests {
             }],
             priority_parts: vec![],
             preserve_sin: SinPool::default(),
+            preferred_sins: vec![],
             use_playbook: false,
         };
 
@@ -160,6 +165,7 @@ mod tests {
             enemies: vec![base_enemy(0, 4, Some(0))],
             priority_parts: vec![],
             preserve_sin: SinPool::default(),
+            preferred_sins: vec![],
             use_playbook: false,
         };
 
@@ -198,6 +204,7 @@ mod tests {
             }],
             priority_parts: vec![],
             preserve_sin: SinPool::default(),
+            preferred_sins: vec![],
             use_playbook: false,
         };
 
@@ -268,6 +275,7 @@ mod tests {
             ],
             priority_parts: vec![],
             preserve_sin: SinPool::default(),
+            preferred_sins: vec![],
             use_playbook: true,
         };
 
@@ -326,6 +334,7 @@ mod tests {
             ],
             priority_parts: vec![],
             preserve_sin: SinPool::default(),
+            preferred_sins: vec![],
             use_playbook: false,
         };
 
@@ -365,6 +374,7 @@ mod tests {
             }],
             priority_parts: vec![],
             preserve_sin: SinPool::default(),
+            preferred_sins: vec![],
             use_playbook: false,
         };
 
@@ -404,6 +414,7 @@ mod tests {
                 gloom: 3,
                 ..Default::default()
             },
+            preferred_sins: vec![],
             use_playbook: false,
         };
 
@@ -460,6 +471,7 @@ mod tests {
             ],
             priority_parts: vec![],
             preserve_sin: SinPool::default(),
+            preferred_sins: vec![],
             use_playbook: false,
         };
 
@@ -501,6 +513,7 @@ mod tests {
             ],
             priority_parts: vec![],
             preserve_sin: SinPool::default(),
+            preferred_sins: vec![],
             use_playbook: false,
         };
 
@@ -533,6 +546,7 @@ mod tests {
             }],
             priority_parts: vec![],
             preserve_sin: SinPool::default(),
+            preferred_sins: vec![],
             use_playbook: false,
         };
 

@@ -183,6 +183,11 @@ class Battle:
                     pos = [pos[0] + 50 * my_scale, pos[1] - 50 * my_scale]
                     auto.mouse_click(pos[0], pos[1])
                     auto.click_element("battle/gear_right.png")
+                elif pos := auto.find_language_text("胜率", "rate"):
+                    auto.mouse_click(pos[0], pos[1])
+                    sleep(0.25)
+                    if not auto.click_element("battle/gear_right.png"):
+                        auto.mouse_click(int(pos[0] - 195 * my_scale), int(pos[1] + 50 * my_scale))
             else:
                 sleep(1)
                 if not auto.find_element("battle/pause_assets.png", threshold=0.75):
@@ -255,6 +260,8 @@ class Battle:
 
             if auto.find_element("mirror/road_in_mir/legend_assets.png"):
                 if infinite_battle:
+                    # Avoid tight PrintWindow polling spin while waiting in infinite_battle mode
+                    sleep(0.5)
                     continue
                 return False
 
@@ -475,6 +482,7 @@ class Battle:
                     continue
             if auto.find_element("mirror/road_in_mir/select_encounter_reward_card_assets.png"):
                 if infinite_battle:
+                    sleep(0.5)
                     continue
                 break
             if not self.is_tool:
@@ -510,16 +518,13 @@ class Battle:
                     continue
                 break
 
-            if auto.find_element("mirror/road_in_mir/legend_assets.png"):
+            if (
+                auto.find_element("mirror/road_in_mir/legend_assets.png")
+                or auto.find_element("mirror/road_in_mir/acquire_ego_gift_card.png")
+                or (chance <= (self.INIT_CHANCE // 2 + 1) and auto.find_element("teams/identify_assets.png"))
+            ):
                 if infinite_battle:
-                    continue
-                break
-            if auto.find_element("mirror/road_in_mir/acquire_ego_gift_card.png"):
-                if infinite_battle:
-                    continue
-                break
-            if chance <= (self.INIT_CHANCE // 2 + 1) and auto.find_element("teams/identify_assets.png"):
-                if infinite_battle:
+                    sleep(0.5)
                     continue
                 break
 

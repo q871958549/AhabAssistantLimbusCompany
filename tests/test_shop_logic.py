@@ -1,0 +1,1094 @@
+from __future__ import annotations
+
+import importlib
+import sys
+from types import ModuleType, SimpleNamespace
+
+import numpy as np
+from PIL import Image
+
+
+def _make_shelf_img(*, draw_arrow: bool, fill: int = 20) -> Image.Image:
+    """Create a 1000x500 synthetic shop screenshot with optional beige down-arrow in ROI."""
+    arr = np.full((500, 1000, 3), fill, dtype=np.uint8)
+    if draw_arrow:
+        # ROI is (0.650*W, 0.690*H, 0.686*W, 0.732*H) -> x=650..686, y=345..366
+        arr[347:364, 654:682] = [235, 200, 145]
+    return Image.fromarray(arr)
+
+
+def _load_in_shop(monkeypatch, *, not_skip_whitegossypium: bool = False):
+    """Import tasks.mirror.in_shop with isolated stubs."""
+    clicks: list[tuple] = []
+    elem_clicks: list[str] = []
+    scrolls: list[int] = []
+    swipes: list[tuple] = []
+
+    class FakeAuto:
+        def __init__(self) -> None:
+            self.model = "clam"
+            self.screenshot = _make_shelf_img(draw_arrow=False)
+            self.screenshots_queue: list[Image.Image] = []
+            self.find_map: dict[str, list[object]] = {}
+            self.click_map: dict[str, list[bool]] = {}
+            self.ocr_texts: list[str] = []
+            self.lang_texts: list[str] = []
+
+        def take_screenshot(self, **_kwargs):
+            if self.screenshots_queue:
+                self.screenshot = self.screenshots_queue.pop(0)
+            return self.screenshot
+
+        def sleep(self, _sec: float) -> None:
+            return None
+
+        def mouse_to_blank(self, *_args, **_kwargs) -> None:
+            return None
+
+        def mouse_click_blank(self, *_args, **_kwargs) -> bool:
+            return True
+
+        def mouse_move(self, *_args, **_kwargs) -> None:
+            return None
+
+        def mouse_click(self, x, y, *_args, **_kwargs) -> bool:
+            clicks.append((x, y))
+            return True
+
+        def mouse_action_with_pos(self, pos, *_args, **_kwargs) -> bool:
+            clicks.append(tuple(pos))
+            return True
+
+        def key_press(self, *_args, **_kwargs) -> None:
+            return None
+
+        def mouse_scroll(self, direction: int = -3) -> bool:
+            scrolls.append(direction)
+            return True
+
+        def mouse_swipe_for_scroll(self, x, y, duration=0.3, dx=0, dy=0) -> None:
+            swipes.append((x, y, duration, dx, dy))
+
+        def mouse_drag(self, *_args, **_kwargs) -> None:
+            return None
+
+        def find_element(self, path: str, **_kwargs):
+            if kwargs_ts := _kwargs.get("take_screenshot"):
+                if kwargs_ts:
+                    self.take_screenshot()
+            seq = self.find_map.get(path)
+            if isinstance(seq, list) and seq:
+                val = seq.pop(0) if len(seq) > 1 else seq[0]
+                return val
+            return None
+
+        def click_element(self, path: str, **kwargs) -> bool:
+            if kwargs.get("take_screenshot"):
+                self.take_screenshot()
+            elem_clicks.append(path)
+            seq = self.click_map.get(path)
+            if isinstance(seq, list) and seq:
+                return bool(seq.pop(0) if len(seq) > 1 else seq[0])
+            return False
+
+        def get_text_from_screenshot(self, *_args, **_kwargs):
+            return list(self.ocr_texts)
+
+        def find_language_text(self, cn, en=None, **_kwargs) -> bool:
+            joined = " ".join(self.lang_texts).lower()
+            candidates = list(cn if isinstance(cn, (list, tuple)) else [cn])
+            if en:
+                candidates.extend(en if isinstance(en, (list, tuple)) else [en])
+            return any(str(tok).lower() in joined for tok in candidates)
+
+    fake_auto = FakeAuto()
+
+    automation_mod = ModuleType("module.automation")
+    automation_mod.__path__ = ["module/automation"]
+    automation_mod.auto = fake_auto
+
+    screenshot_mod = ModuleType("module.automation.screenshot")
+    screenshot_mod.ScreenShot = SimpleNamespace(
+        take_screenshot=staticmethod(lambda gray=False: fake_auto.screenshot),
+        take_screenshot_x11=staticmethod(lambda gray=False: fake_auto.screenshot),
+    )
+
+    class FakeTeamSetting:
+        pass
+
+    config_mod = ModuleType("module.config")
+    config_mod.TeamSetting = FakeTeamSetting
+    config_mod.cfg = SimpleNamespace(
+        set_win_size=1440,
+        mouse_action_interval=0.05,
+        not_skip_whitegossypium=not_skip_whitegossypium,
+    )
+
+    logger_mod = ModuleType("module.logger")
+    logger_mod.log = SimpleNamespace(
+        debug=lambda *_a, **_kw: None,
+        info=lambda *_a, **_kw: None,
+        warning=lambda *_a, **_kw: None,
+        error=lambda *_a, **_kw: None,
+    )
+
+    my_error_mod = ModuleType("module.my_error.my_error")
+
+    class InputAttributeError(Exception):
+        pass
+
+    my_error_mod.InputAttributeError = InputAttributeError
+
+    ocr_mod = ModuleType("module.ocr")
+    ocr_mod.ocr = SimpleNamespace(run=lambda *_a, **_kw: SimpleNamespace(txts=[]))
+
+    tasks_mod = ModuleType("tasks")
+    tasks_mod.__path__ = ["tasks"]
+    tasks_mod.all_systems = {0: "burn", 1: "bleed", 2: "tremor"}
+    tasks_mod.system_cn_zh = {"burn": "烧伤", "bleed": "流血", "tremor": "震颤"}
+    tasks_mod.all_sinners_name = [f"S{i}" for i in range(12)]
+    tasks_mod.all_sinners_name_zh = [f"罪人{i}" for i in range(12)]
+
+    back_mod = ModuleType("tasks.base.back_init_menu")
+    back_mod.back_init_menu = lambda: None
+
+    retry_mod = ModuleType("tasks.base.retry")
+    retry_mod.retry = lambda *_a, **_kw: True
+
+    mirror_pkg = ModuleType("tasks.mirror")
+    mirror_pkg.__path__ = ["tasks/mirror"]
+    mirror_pkg.fusion_result = []
+    mirror_pkg.must_be_abandoned = []
+    mirror_pkg.must_purchase = ["mirror/shop/must_buy_1.png"]
+
+    img_utils_mod = ModuleType("utils.image_utils")
+    img_utils_mod.ImageUtils = SimpleNamespace()
+
+    for name, mod in [
+        ("module.automation", automation_mod),
+        ("module.automation.screenshot", screenshot_mod),
+        ("module.config", config_mod),
+        ("module.logger", logger_mod),
+        ("module.my_error.my_error", my_error_mod),
+        ("module.ocr", ocr_mod),
+        ("tasks", tasks_mod),
+        ("tasks.base.back_init_menu", back_mod),
+        ("tasks.base.retry", retry_mod),
+        ("tasks.mirror", mirror_pkg),
+        ("utils.image_utils", img_utils_mod),
+    ]:
+        monkeypatch.setitem(sys.modules, name, mod)
+    monkeypatch.delitem(sys.modules, "tasks.mirror.in_shop", raising=False)
+
+    mod = importlib.import_module("tasks.mirror.in_shop")
+    team_setting = SimpleNamespace(
+        team_system=0,
+        sinner_order=list(range(1, 13)),
+        shop_sell_list=[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        shop_strategy=1,
+        do_not_heal=False,
+        do_not_buy=False,
+        do_not_fuse=False,
+        do_not_sell=False,
+        do_not_enhance=False,
+        aggressive_save_systems=False,
+        only_aggressive_fuse=False,
+        do_not_system_fuse=False,
+        only_system_fuse=False,
+        shopping_strategy=False,
+        shopping_strategy_select=0,
+        second_system=True,
+        second_system_select=1,
+        second_system_setting=0,
+        second_system_action=[1, 1, 1, 1],
+        skill_replacement=True,
+        skill_replacement_select=2,
+        skill_replacement_mode=0,
+        after_level_IV=True,
+        after_level_IV_select=2,
+        max_keyword_refresh=0,
+        max_normal_refresh=0,
+        ignore_shop=[0, 0, 0, 0, 0],
+        aggressive_also_enhance=False,
+    )
+    shop = mod.Shop(team_setting)
+    monkeypatch.setattr(shop, "_get_cost", lambda **_kw: 500)
+    return mod, shop, fake_auto, clicks, elem_clicks, scrolls
+
+
+def test_shop_shelf_has_more_below_detects_down_arrow(monkeypatch) -> None:
+    """Detects beige down-arrow in shelf bottom-center ROI."""
+    mod, *_ = _load_in_shop(monkeypatch)
+    assert mod._shop_shelf_has_more_below(_make_shelf_img(draw_arrow=True)) is True
+    assert mod._shop_shelf_has_more_below(_make_shelf_img(draw_arrow=False)) is False
+    assert mod._shop_shelf_has_more_below(None) is False
+
+
+def test_buy_gifts_scrolls_when_down_arrow_present(monkeypatch) -> None:
+    """When shelf shows down-arrow, buy_gifts scrolls once and buys revealed items."""
+    _mod, shop, fake_auto, _clicks, elem_clicks, scrolls = _load_in_shop(monkeypatch)
+    top_arrow = _make_shelf_img(draw_arrow=True, fill=20)
+    bottom_plain = _make_shelf_img(draw_arrow=False, fill=60)
+    fake_auto.screenshot = top_arrow
+    fake_auto.screenshots_queue = [top_arrow] * 4 + [bottom_plain] * 4
+    fake_auto.find_map["mirror/shop/must_buy_1.png"] = [None, (600, 400), None]
+    fake_auto.click_map["mirror/shop/purchase_assets.png"] = [True]
+
+    shop.buy_gifts()
+    assert scrolls == [-6]
+    assert elem_clicks.count("mirror/shop/purchase_assets.png") == 1
+
+
+def test_ego_gift_to_power_up_skips_maxed_and_caps_at_two(monkeypatch) -> None:
+    """Verify maxed skips, single-click bailout when no confirm appears, 2-step cap, and low-Cost False."""
+    _mod, shop, fake_auto, clicks, elem_clicks, _scrolls = _load_in_shop(monkeypatch)
+    fake_auto.screenshot = _make_shelf_img(draw_arrow=False, fill=200)
+
+    # 1) Already maxed via left-pane OCR -> 0 clicks
+    fake_auto.ocr_texts = ["已强化最大"]
+    assert shop.ego_gift_to_power_up() is True
+    assert elem_clicks == [] and clicks == []
+
+    # 2) Clicking power_up produces no confirm popup -> returns True immediately
+    fake_auto.ocr_texts = ["燃烧之魂"]
+    fake_auto.find_map["mirror/shop/power_up_assets.png"] = [(300, 350)]
+    fake_auto.find_map["mirror/shop/power_up_confirm_assets.png"] = [None]
+    assert shop.ego_gift_to_power_up() is True
+    assert clicks.count((300, 350)) == 1
+
+    # 3) Normal 0 -> + -> ++ upgrade stops at 2 iterations
+    elem_clicks.clear()
+    clicks.clear()
+    fake_auto.find_map["mirror/shop/power_up_assets.png"] = [(300, 350)]
+    fake_auto.find_map["mirror/shop/power_up_confirm_assets.png"] = [
+        (100, 100),
+        None,
+        (100, 100),
+        None,
+    ]
+    assert shop.ego_gift_to_power_up() is True
+    assert clicks.count((300, 350)) == 2
+    assert clicks.count((100, 100)) == 2
+
+    # 4) Confirm dialog refuses to close (insufficient Cost) -> returns False
+    clicks.clear()
+    fake_auto.find_map["mirror/shop/power_up_confirm_assets.png"] = [(100, 100)] * 10
+    assert shop.ego_gift_to_power_up() is False
+
+
+def test_enhance_gifts_clicks_first_gift_before_power_up(monkeypatch) -> None:
+    """Verify enhance_gifts selects f_gift before calling ego_gift_to_power_up()."""
+    _mod, shop, fake_auto, clicks, _elem_clicks, _scrolls = _load_in_shop(monkeypatch)
+    fake_auto.find_map["mirror/shop/sort_button_assets.png"] = [(500, 200)]
+    fake_auto.find_map["mirror/shop/enhance_gifts/big_burn.png"] = [(777, 444), None]
+    order: list[str] = []
+
+    orig_click = fake_auto.mouse_click
+
+    def tracked_click(x, y, *a, **kw):
+        order.append(f"click:{x},{y}")
+        return orig_click(x, y, *a, **kw)
+
+    monkeypatch.setattr(fake_auto, "mouse_click", tracked_click)
+    monkeypatch.setattr(shop, "ego_gift_to_power_up", lambda: (order.append("power_up"), True)[1])
+
+    shop.enhance_gifts()
+    assert "click:777,444" in order
+    idx = order.index("click:777,444")
+    assert order[idx + 1] == "power_up"
+
+
+def test_buy_gifts_skips_blacklisted_and_second_system_white_gossypium(monkeypatch) -> None:
+    """Skip Crimson Entangled Spiderweb anywhere and White Gossypium on 2nd-system Bleed."""
+    _mod, shop, fake_auto, _clicks, elem_clicks, _scrolls = _load_in_shop(monkeypatch)
+    shop.fuse_IV = True
+    fake_auto.find_map["mirror/shop/enhance_gifts/shop_bleed.png"] = [[(600, 500), (800, 500)]]
+
+    orig_action = fake_auto.mouse_action_with_pos
+
+    def fake_action(pos, *_a, **_kw):
+        fake_auto.lang_texts = ["赤红纠缠的蜘蛛巢"] if pos[0] == 600 else ["白棉花"]
+        return orig_action(pos)
+
+    monkeypatch.setattr(fake_auto, "mouse_action_with_pos", fake_action)
+    shop.buy_gifts()
+    assert "mirror/shop/purchase_assets.png" not in elem_clicks
+
+
+def test_shop_init_protects_second_system_from_sell_list(monkeypatch) -> None:
+    """When second_system is active, its gifts must never appear in shop_sell_list."""
+    mod, *_ = _load_in_shop(monkeypatch)
+    ts = SimpleNamespace(
+        team_system=0,
+        sinner_order=list(range(1, 13)),
+        shop_sell_list=[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        system_bleed=True,
+        system_tremor=True,
+        shop_strategy=1,
+        do_not_heal=False,
+        do_not_buy=False,
+        do_not_fuse=False,
+        do_not_sell=False,
+        do_not_enhance=False,
+        aggressive_save_systems=False,
+        only_aggressive_fuse=False,
+        do_not_system_fuse=False,
+        only_system_fuse=False,
+        shopping_strategy=False,
+        shopping_strategy_select=0,
+        second_system=True,
+        second_system_select=1,
+        second_system_setting=1,
+        second_system_action=[1, 1, 1, 1],
+        skill_replacement=True,
+        skill_replacement_select=2,
+        skill_replacement_mode=0,
+        after_level_IV=True,
+        after_level_IV_select=2,
+        max_keyword_refresh=2,
+        max_normal_refresh=1,
+        ignore_shop=[0, 0, 0, 0, 0],
+        aggressive_also_enhance=False,
+    )
+    shop = mod.Shop(ts)
+    assert "bleed" not in shop.shop_sell_list
+    assert "tremor" in shop.shop_sell_list
+
+
+def test_buy_gifts_does_not_truncate_or_shift_after_purchase(monkeypatch) -> None:
+    """Buying must_purchase + 2 Burn gifts must click exact original coords without slicing or shifting."""
+    _mod, shop, fake_auto, clicks, _elem_clicks, _scrolls = _load_in_shop(monkeypatch)
+    shop.second_system_action = [1, 0, 1, 1]
+    fake_auto.find_map["mirror/shop/must_buy_1.png"] = [(600, 400)]
+    fake_auto.click_map["mirror/shop/purchase_assets.png"] = [True, True, True]
+    fake_auto.find_map["mirror/shop/enhance_gifts/shop_burn.png"] = [[(700, 300), (850, 300)]]
+
+    shop.buy_gifts()
+    assert (700, 300) in clicks
+    assert (850, 300) in clicks
+
+
+def test_buy_gifts_alternates_keyword_refresh_for_dual_system(monkeypatch) -> None:
+    """Dual-system keyword refreshes must alternate between primary (burn) and secondary (bleed)."""
+    _mod, shop, fake_auto, _clicks, elem_clicks, _scrolls = _load_in_shop(monkeypatch)
+    shop.max_keyword_refresh = 2
+    shop.second_system_action = [1, 0, 1, 1]
+    fake_auto.screenshot = _make_shelf_img(draw_arrow=False, fill=200)
+    fake_auto.find_map["mirror/shop/refresh_keyword_assets.png"] = [(800, 100)]
+    fake_auto.find_map["mirror/shop/keyword/keyword_burn.png"] = [(500, 250)]
+    fake_auto.find_map["mirror/shop/keyword/keyword_bleed.png"] = [(600, 250)]
+    fake_auto.click_map["mirror/shop/refresh_keyword_confirm_assets.png"] = [True, True]
+    fake_auto.find_map["mirror/shop/refresh_keyword_confirm_assets.png"] = [None]
+    monkeypatch.setattr(shop, "replacement_skill", lambda: None)
+
+    shop.buy_gifts()
+    kw_clicks = [c for c in elem_clicks if "mirror/shop/keyword/keyword_" in c]
+    assert kw_clicks == [
+        "mirror/shop/keyword/keyword_burn.png",
+        "mirror/shop/keyword/keyword_bleed.png",
+    ]
+
+
+def test_fuse_gift_runs_system_fusion_first_and_includes_second_system(monkeypatch) -> None:
+    """fuse_gift() runs fuse_system_gifts() before useless fusion and matches bleed recipes."""
+    mod, shop, fake_auto, clicks, _elem_clicks, _scrolls = _load_in_shop(monkeypatch)
+    monkeypatch.setitem(mod.__dict__, "fusion_result", ["mirror/shop/fusion_result/bleed_1.png"])
+
+    call_order: list[str] = []
+    monkeypatch.setattr(shop, "enter_fuse", lambda: True)
+    monkeypatch.setattr(shop, "fuse_useless_gifts", lambda: call_order.append("useless"))
+
+    def tracked_sys_fuse():
+        call_order.append("system")
+        fake_auto.find_map["mirror/shop/fuse_label.png"] = [[(100, 700), (200, 700)], [(100, 700)]]
+        fake_auto.find_map["mirror/shop/fusion_result/bleed_1.png"] = [(600, 400)]
+        fake_auto.click_map["mirror/road_in_mir/ego_gift_get_confirm_assets.png"] = [True]
+        return orig_sys_fuse()
+
+    orig_sys_fuse = shop.fuse_system_gifts
+    monkeypatch.setattr(shop, "fuse_system_gifts", tracked_sys_fuse)
+
+    shop.fuse_gift()
+    assert call_order == ["system", "useless"]
+    assert (600, 400) in clicks
+
+
+def test_get_cost_parses_noisy_ocr_and_falls_back_to_coin_anchor(monkeypatch) -> None:
+    """_get_cost extracts digits from noisy OCR strings and falls back to coin-icon anchor."""
+    mod, shop, fake_auto, *_ = _load_in_shop(monkeypatch)
+    real_get_cost = mod.Shop._get_cost.__get__(shop, mod.Shop)
+    monkeypatch.setattr(
+        mod,
+        "ImageUtils",
+        SimpleNamespace(load_image=lambda _p: object(), get_bbox=lambda _img: (100, 100, 200, 140)),
+    )
+
+    # 1) Fixed bbox returns noisy string "*5,980"
+    fake_auto.ocr_texts = ["*5,980"]
+    assert real_get_cost() == 5980
+
+    # 2) Fixed bbox returns empty; coin anchor returns "4210"
+    fake_auto.find_map["mirror/shop/shop_coins_assets.png"] = [(1070, 273)]
+    calls = {"n": 0}
+
+    def fake_get_text(bbox, **_kw):
+        calls["n"] += 1
+        return [] if calls["n"] == 1 else ["4210."]
+
+    monkeypatch.setattr(fake_auto, "get_text_from_screenshot", fake_get_text)
+    assert real_get_cost() == 4210
+
+
+def test_buy_gifts_scales_refreshes_when_rich_and_keeps_reserve(monkeypatch) -> None:
+    """With Cost >= 1800 and max_keyword_refresh=2, scales up to 4 refreshes and stops at 1100 reserve."""
+    _mod, shop, fake_auto, clicks, _elem_clicks, _scrolls = _load_in_shop(monkeypatch)
+    shop.max_keyword_refresh = 2
+    shop.second_system_action = [1, 0, 1, 1]
+    monkeypatch.setattr(shop, "replacement_skill", lambda: None)
+    costs = iter([5800, 5800, 4500, 4500, 3000, 3000, 1900, 1900, 1100, 1100])
+    monkeypatch.setattr(shop, "_get_cost", lambda **_kw: next(costs, 1100))
+
+    fake_auto.screenshot = _make_shelf_img(draw_arrow=False, fill=200)
+    fake_auto.find_map["mirror/shop/refresh_keyword_assets.png"] = [(800, 100)]
+    fake_auto.find_map["mirror/shop/keyword/keyword_burn.png"] = [(500, 250)]
+    fake_auto.find_map["mirror/shop/keyword/keyword_bleed.png"] = [(600, 250)]
+    fake_auto.click_map["mirror/shop/refresh_keyword_confirm_assets.png"] = [True] * 6
+    fake_auto.find_map["mirror/shop/refresh_keyword_confirm_assets.png"] = [None]
+
+    shop.buy_gifts()
+    assert clicks.count((800, 100)) == 4
+
+
+def test_buy_gifts_skips_disabled_refresh_and_does_not_rescan(monkeypatch) -> None:
+    """Disabled refresh ('无法刷新'/dimmed) or unchanged shelf stops without rescanning."""
+    _mod, shop, fake_auto, clicks, _elem_clicks, _scrolls = _load_in_shop(monkeypatch)
+    shop.max_keyword_refresh = 2
+    shop.max_normal_refresh = 2
+    shop.second_system_action = [1, 0, 1, 1]
+    monkeypatch.setattr(shop, "replacement_skill", lambda: None)
+
+    # Case A: keyword refresh shows "无法刷新", normal refresh dimmed (fill=20) -> 0 clicks
+    fake_auto.screenshot = _make_shelf_img(draw_arrow=False, fill=20)
+    fake_auto.ocr_texts = ["无法刷新"]
+    fake_auto.find_map["mirror/shop/refresh_keyword_assets.png"] = [(800, 100)]
+    fake_auto.find_map["mirror/shop/refresh_assets.png"] = [(700, 100)]
+    shop.buy_gifts()
+    assert clicks == []
+
+    # Case B: normal refresh is bright but clicking it does not change shelf pixels -> stops immediately
+    clicks.clear()
+    scan_calls = {"n": 0}
+    fake_auto.screenshot = _make_shelf_img(draw_arrow=False, fill=200)
+    fake_auto.ocr_texts = []
+    fake_auto.find_map["mirror/shop/refresh_keyword_assets.png"] = [None]
+    fake_auto.find_map["mirror/shop/refresh_assets.png"] = [(700, 100)]
+
+    orig_find = fake_auto.find_element
+
+    def counted_find(path, **kw):
+        if path == "mirror/shop/enhance_gifts/shop_burn.png":
+            scan_calls["n"] += 1
+        return orig_find(path, **kw)
+
+    monkeypatch.setattr(fake_auto, "find_element", counted_find)
+    shop.buy_gifts()
+    assert clicks.count((700, 100)) == 1
+    assert scan_calls["n"] == 1
+
+
+def test_buy_gifts_skips_already_purchased_slots(monkeypatch) -> None:
+    """Header '已购买' skips sold cards with 0 clicks, and multi-target Tier III/IV never repeats."""
+    _mod, shop, fake_auto, clicks, elem_clicks, _scrolls = _load_in_shop(monkeypatch)
+    shop.second_system_action = [1, 0, 1, 1]
+    monkeypatch.setattr(shop, "_get_cost", lambda **_kw: 1500)
+    fake_auto.find_map["mirror/shop/level_IV_to_buy.png"] = [[(200, 300), (550, 300)]]
+    fake_auto.find_map["mirror/shop/enhance_gifts/shop_burn.png"] = [[(700, 300), (960, 300)]]
+
+    def fake_ocr(roi, **_kw):
+        # First card in each row has "已购买" above x=200 and x=700 (cards spaced >=260px apart)
+        if roi[0] <= 200 <= roi[2] or roi[0] <= 700 <= roi[2]:
+            return ["已购买"]
+        return []
+
+    monkeypatch.setattr(fake_auto, "get_text_from_screenshot", fake_ocr)
+    fake_auto.click_map["mirror/shop/purchase_assets.png"] = [False, True]
+
+    shop.buy_gifts()
+    assert (200, 300) not in clicks
+    assert clicks.count((550, 300)) == 1
+    assert (700, 300) not in clicks
+    assert clicks.count((960, 300)) == 1
+    assert "mirror/shop/purchase_assets.png" in elem_clicks
+
+
+def test_ego_gift_to_power_up_skips_dimmed_button_and_non_upgradable_text(monkeypatch) -> None:
+    """Returns True with 0 clicks on non-upgradable OCR or dimmed power_up button."""
+    _mod, shop, fake_auto, clicks, _elem_clicks, _scrolls = _load_in_shop(monkeypatch)
+    fake_auto.screenshot = _make_shelf_img(draw_arrow=False, fill=200)
+    fake_auto.find_map["mirror/shop/power_up_assets.png"] = [(300, 350)]
+
+    # Case A: "不可强化" text in left pane
+    fake_auto.ocr_texts = ["不可强化"]
+    assert shop.ego_gift_to_power_up() is True
+    assert clicks == []
+
+    # Case B: normal text, but button area around (300, 350) is dimmed
+    fake_auto.ocr_texts = ["未知饰品"]
+    arr = np.full((500, 1000, 3), 200, dtype=np.uint8)
+    arr[300:400, 200:400] = [75, 75, 75]
+    fake_auto.screenshot = Image.fromarray(arr)
+    assert shop.ego_gift_to_power_up() is True
+    assert clicks == []
+
+
+def test_enhance_gifts_skips_dimmed_inventory_cards(monkeypatch) -> None:
+    """Darkened cards in enhance grid are skipped while bright cards are selected and enhanced."""
+    _mod, shop, fake_auto, clicks, _elem_clicks, _scrolls = _load_in_shop(monkeypatch)
+    arr = np.full((500, 1000, 3), 30, dtype=np.uint8)
+    arr[290:410, 690:810] = [200, 200, 200]  # bright card at (750, 350)
+    fake_auto.screenshot = Image.fromarray(arr)
+    fake_auto.find_map["mirror/shop/sort_button_assets.png"] = [(500, 200)]
+    fake_auto.find_map["mirror/shop/enhance_gifts/burn.png"] = [[(600, 350), (750, 350)]]
+    monkeypatch.setattr(shop, "ego_gift_to_power_up", lambda: True)
+
+    shop.enhance_gifts()
+    assert (600, 350) not in clicks
+    assert (750, 350) in clicks
+
+
+def test_buy_gifts_buys_poise_tremor_when_rich_and_caps_outer_passes(monkeypatch) -> None:
+    """Rich/super-rich shelves buy unprotected poise/tremor gifts and exit within 10 outer passes."""
+    _mod, shop, fake_auto, clicks, _elem_clicks, _scrolls = _load_in_shop(monkeypatch)
+    shop.max_normal_refresh = 20
+    shop.second_system_action = [1, 0, 1, 1]
+    monkeypatch.setattr(shop, "replacement_skill", lambda: None)
+    monkeypatch.setattr(shop, "_get_cost", lambda **_kw: 2200)
+    fake_auto.screenshot = _make_shelf_img(draw_arrow=False, fill=200)
+    fake_auto.find_map["mirror/shop/refresh_assets.png"] = [(700, 100)]
+    fake_auto.click_map["mirror/shop/refresh_confirm_assets.png"] = [True] * 25
+    fake_auto.find_map["mirror/shop/refresh_confirm_assets.png"] = [None]
+    fake_auto.find_map["mirror/shop/enhance_gifts/shop_poise.png"] = [[(620, 320)]] + [None] * 15
+    fake_auto.find_map["mirror/shop/enhance_gifts/shop_tremor.png"] = [[(780, 320)]] + [None] * 15
+    fake_auto.click_map["mirror/shop/purchase_assets.png"] = [True, True]
+    shelf_flip = {"n": 0}
+
+    def alternating_shot(**kw):
+        shelf_flip["n"] += 1
+        fake_auto.screenshot = _make_shelf_img(draw_arrow=False, fill=180 if shelf_flip["n"] % 2 else 220)
+        return fake_auto.screenshot
+
+    monkeypatch.setattr(fake_auto, "take_screenshot", alternating_shot)
+    shop.buy_gifts()
+    assert (620, 320) in clicks
+    assert (780, 320) in clicks
+    assert clicks.count((700, 100)) <= 10
+
+
+def test_enhance_gifts_prioritizes_piece_and_includes_poise(monkeypatch) -> None:
+    """enhance_gifts upgrades piece_of_relationship first and also scans unprotected poise."""
+    _mod, shop, fake_auto, clicks, _elem_clicks, _scrolls = _load_in_shop(monkeypatch)
+    fake_auto.screenshot = _make_shelf_img(draw_arrow=False, fill=200)
+    fake_auto.find_map["mirror/shop/sort_button_assets.png"] = [(500, 200)]
+    fake_auto.find_map["mirror/shop/must_purchase/piece_of_relationship.png"] = [(610, 310), None]
+    fake_auto.find_map["mirror/shop/enhance_gifts/poise.png"] = [[(760, 310)], None]
+    monkeypatch.setattr(shop, "ego_gift_to_power_up", lambda: True)
+
+    shop.enhance_gifts()
+    assert (610, 310) in clicks
+    assert (760, 310) in clicks
+    assert clicks.index((610, 310)) < clicks.index((760, 310))
+
+
+def test_buy_gifts_stops_on_low_cost_and_unaffordable_refresh(monkeypatch) -> None:
+    """Broke state skips buying/refresh; red Cost text or low post-refresh reserve skips refresh."""
+    _mod, shop, fake_auto, clicks, elem_clicks, _scrolls = _load_in_shop(monkeypatch)
+    fake_auto.screenshot = _make_shelf_img(draw_arrow=False, fill=200)
+    fake_auto.find_map["mirror/shop/enhance_gifts/shop_burn.png"] = [[(620, 300)]]
+    fake_auto.find_map["mirror/shop/refresh_assets.png"] = [(700, 100)]
+
+    # Case A: cost=80 (< 100) exits immediately with zero shelf or refresh clicks
+    monkeypatch.setattr(shop, "_get_cost", lambda **_kw: 80)
+    shop.buy_gifts()
+    assert clicks == []
+    assert elem_clicks == []
+
+    # Case B: cost=260, red Cost pixels on refresh button -> 0 clicks on refresh (700, 100)
+    clicks.clear()
+    arr = np.full((500, 1000, 3), 200, dtype=np.uint8)
+    arr[95:140, 640:760] = [235, 40, 40]
+    fake_auto.screenshot = Image.fromarray(arr)
+    monkeypatch.setattr(shop, "_get_cost", lambda **_kw: 260)
+    fake_auto.find_map["mirror/shop/enhance_gifts/shop_burn.png"] = [None]
+    shop.buy_gifts()
+    assert (700, 100) not in clicks
+
+    # Case C: cost=300, refresh OCR shows cost=200 (300 < 200 + 150 reserve) -> skipped
+    clicks.clear()
+    fake_auto.screenshot = _make_shelf_img(draw_arrow=False, fill=200)
+    fake_auto.ocr_texts = ["200"]
+    monkeypatch.setattr(shop, "_get_cost", lambda **_kw: 300)
+    shop.buy_gifts()
+    assert (700, 100) not in clicks
+
+
+def test_buy_gifts_skips_unaffordable_card_price_and_red_purchase(monkeypatch) -> None:
+    """Shelf price > cost skips card; red purchase button aborts purchase click cleanly."""
+    _mod, shop, fake_auto, clicks, elem_clicks, _scrolls = _load_in_shop(monkeypatch)
+    fake_auto.screenshot = _make_shelf_img(draw_arrow=False, fill=200)
+    monkeypatch.setattr(shop, "_get_cost", lambda **_kw: 140)
+    fake_auto.find_map["mirror/shop/enhance_gifts/shop_burn.png"] = [[(580, 300), (820, 300)]]
+    fake_auto.find_map["mirror/shop/purchase_assets.png"] = [(260, 420)]
+
+    # Draw red Cost text on purchase button region around (260, 420) far from cards
+    arr = np.full((500, 1000, 3), 200, dtype=np.uint8)
+    arr[415:465, 200:320] = [230, 35, 35]
+    fake_auto.screenshot = Image.fromarray(arr)
+
+    def fake_ocr(roi, **_kw):
+        # Card 1 at (580, 300) price ROI below y=335 says "250"; card 2 at (820, 300) says "120"
+        if roi[0] <= 580 <= roi[2] and roi[1] >= 320:
+            return ["250"]
+        if roi[0] <= 820 <= roi[2] and roi[1] >= 320:
+            return ["120"]
+        return []
+
+    monkeypatch.setattr(fake_auto, "get_text_from_screenshot", fake_ocr)
+    shop.buy_gifts()
+    assert (580, 300) not in clicks
+    assert (820, 300) in clicks
+    assert "mirror/shop/purchase_assets.png" not in elem_clicks
+
+
+def test_enhance_gifts_skips_low_cost_and_max_badge_and_red_button(monkeypatch) -> None:
+    """Low Cost (<75) skips enhance screen; '++' badge cards are skipped; red power_up returns False cleanly."""
+    _mod, shop, fake_auto, clicks, _elem_clicks, _scrolls = _load_in_shop(monkeypatch)
+    fake_auto.screenshot = _make_shelf_img(draw_arrow=False, fill=200)
+    fake_auto.find_map["mirror/shop/sort_button_assets.png"] = [(500, 200)]
+
+    # Case A: cost=60 exits before entering enhance UI
+    monkeypatch.setattr(shop, "_get_cost", lambda **_kw: 60)
+    assert shop.enhance_gifts() is True
+    assert clicks == []
+
+    # Case B: '++' badge on (600, 350) skipped; bright unmaxed (750, 350) clicked
+    monkeypatch.setattr(shop, "_get_cost", lambda **_kw: 400)
+    fake_auto.find_map["mirror/shop/enhance_gifts/burn.png"] = [[(600, 350), (750, 350)]]
+
+    def fake_ocr(roi, **_kw):
+        if roi[0] >= 605 and roi[2] <= 675 and roi[3] <= 345:
+            return ["++"]
+        return []
+
+    monkeypatch.setattr(fake_auto, "get_text_from_screenshot", fake_ocr)
+    monkeypatch.setattr(shop, "ego_gift_to_power_up", lambda: True)
+    shop.enhance_gifts()
+    assert (600, 350) not in clicks
+    assert (750, 350) in clicks
+
+    # Case C: ego_gift_to_power_up sees red Cost pixels on power_up button with cost=50 -> returns False with 0 clicks
+    clicks.clear()
+    _mod2, shop2, fake_auto2, clicks2, _el2, _sc2 = _load_in_shop(monkeypatch)
+    arr = np.full((500, 1000, 3), 200, dtype=np.uint8)
+    arr[345:395, 250:350] = [235, 30, 30]
+    fake_auto2.screenshot = Image.fromarray(arr)
+    fake_auto2.find_map["mirror/shop/power_up_assets.png"] = [(300, 350)]
+    monkeypatch.setattr(shop2, "_get_cost", lambda **_kw: 50)
+    assert shop2.ego_gift_to_power_up() is False
+    assert clicks2 == []
+
+
+def test_fuse_level_IV_skips_starlight_when_disabled(monkeypatch) -> None:
+    """use_starlight=False disables Starlight confirmation even during Level IV synthesis."""
+    _mod, shop, fake_auto, _clicks, elem_clicks, _scrolls = _load_in_shop(monkeypatch)
+    assert shop.use_starlight is False
+    fake_auto.screenshot = _make_shelf_img(draw_arrow=False, fill=200)
+    fake_auto.find_map["mirror/shop/fuse_label.png"] = [[(400, 200)]]
+    fake_auto.find_map["mirror/shop/fuse_90%_assets.png"] = [(600, 600)]
+    fake_auto.find_map["mirror/shop/fusion_level_IV_gift_assets.png"] = [(600, 500)]
+    fake_auto.find_map["mirror/road_in_mir/ego_gift_get_confirm_assets.png"] = [None, (700, 700)]
+    fake_auto.click_map["mirror/shop/fuse_use_starlight_assets.png"] = [True]
+    fake_auto.click_map["mirror/shop/enhance_and_fuse_and_sell_confirm_assets.png"] = [True]
+    fake_auto.click_map["mirror/road_in_mir/ego_gift_get_confirm_assets.png"] = [True]
+
+    shop.fuse_useless_gifts_aggressive()
+    assert "mirror/shop/fuse_use_starlight_assets.png" not in elem_clicks
+    assert "mirror/shop/enhance_and_fuse_and_sell_confirm_assets.png" in elem_clicks
+
+
+def test_after_fuse_IV_and_enter_fuse_accept_int_second_system_action(monkeypatch) -> None:
+    """second_system_action=[1,1,1,1] (ints) enables second-system IV synthesis instead of falling back to sell mode."""
+    _mod, shop, fake_auto, _clicks, elem_clicks, _scrolls = _load_in_shop(monkeypatch)
+    assert shop.second_system is True
+    assert shop.second_system_select == "bleed"
+    assert shop.second_system_action == [1, 1, 1, 1]
+    assert shop.after_level_IV is True
+    assert shop.after_level_IV_select == 2
+
+    shop.after_fuse_IV()
+    assert shop.fuse_IV is True
+    assert shop.fuse_switch is True
+    assert shop.fuse_aggressive_switch is True
+
+    fake_auto.click_map["mirror/shop/keyword/keyword_bleed.png"] = [True]
+    fake_auto.click_map["mirror/shop/fuse_gift_confirm_assets.png"] = [True]
+    shop.enter_fuse()
+    assert "mirror/shop/keyword/keyword_bleed.png" in elem_clicks
+
+
+def test_get_cost_rejects_pure_letter_labels_and_uses_heal_wide_fallback(monkeypatch) -> None:
+    """_get_cost rejects pure-letter OCR like 'OST'/'SINICOST' and uses wide top-right pill fallback in heal."""
+    mod, shop, fake_auto, *_ = _load_in_shop(monkeypatch)
+    real_get_cost = mod.Shop._get_cost.__get__(shop, mod.Shop)
+    monkeypatch.setattr(
+        mod,
+        "ImageUtils",
+        SimpleNamespace(load_image=lambda _p: object(), get_bbox=lambda _img: (100, 100, 200, 140)),
+    )
+    fake_auto.screenshot = Image.new("RGB", (2560, 1440), (20, 20, 20))
+
+    # 1) Pure-letter UI labels must never translate into fake numbers via O->0/S->5/I->1
+    fake_auto.ocr_texts = ["OST"]
+    assert real_get_cost(in_heal=True, report_health=False) == -1
+    fake_auto.ocr_texts = ["SINICOST"]
+    assert real_get_cost(in_heal=True, report_health=False) == -1
+
+    # 2) Valid numeric / minimal-noise Cost remains supported
+    fake_auto.ocr_texts = ["*5,980"]
+    assert real_get_cost(in_heal=False, report_health=False) == 5980
+    fake_auto.ocr_texts = ["598O"]
+    assert real_get_cost(in_heal=False, report_health=False) == 5980
+
+    # 3) Clipped single digit on tight heal bbox is rescued by wide top-right pill fallback
+    def fake_get_text(bbox, **_kw):
+        # Wide fallback spans x1 >= 0.80*2560 = 2048 -> return full "409"; tight mock bbox returns "9"
+        if bbox[0] >= 2000:
+            return ["409"]
+        return ["9"]
+
+    monkeypatch.setattr(fake_auto, "get_text_from_screenshot", fake_get_text)
+    assert real_get_cost(in_heal=True, report_health=False) == 409
+
+
+def test_heal_sinner_seeds_main_shop_cost_and_ignores_unseeded_single_digit_misread(monkeypatch) -> None:
+    """heal_sinner seeds Cost from Main Shop and rejects single-digit '9' misreads without red price text."""
+    mod, shop, fake_auto, _clicks, elem_clicks, _ = _load_in_shop(monkeypatch)
+    shop.expert_advisor = SimpleNamespace(
+        watchdog=SimpleNamespace(memory={"needs_shop_revive": True}),
+        memory_path=None,
+    )
+    fake_auto.screenshot = Image.new("RGB", (2560, 1440), (20, 20, 20))
+
+    # stage 0: Main Shop (cost=800 -> seeded) -> click heal_sinner -> stage 1
+    # stage 1: Screen 1 -> 复活一名罪人 + 确认 -> stage 2 (last_known_cost=700)
+    # stage 2: Screen 3 (额外恢复, cost OCR misreads '9') -> ignored -> click 额外恢复 -> stage 3
+    # stage 3: Screen 1 -> 复活一名罪人 + 确认 -> stage 4 (last_known_cost=600)
+    # stage 4: Screen 3 -> click 额外恢复 -> stage 5
+    # stage 5: Screen 1 -> 复活一名罪人 returns False (no_dead_left) -> heal_all -> stage 6 -> return -> Main Shop
+    stage = {"n": 0}
+    revive_calls = {"n": 0}
+
+    def fake_find(path: str, **kwargs):
+        if kwargs.get("take_screenshot"):
+            fake_auto.take_screenshot()
+        s = stage["n"]
+        if path == "mirror/shop/shop_coins_assets.png":
+            return (200, 100) if s in (0, 6) else None
+        if path == "mirror/shop/heal_sinner/heal_sinner_return_assets.png":
+            return (100, 100) if s in (1, 3, 5) else None
+        if path == "额外恢复":
+            return (1600, 700) if s in (2, 4) else None
+        if path == "mirror/shop/heal_sinner/heal_all_sinner_assets.png":
+            return (1500, 300) if s == 5 else None
+        return None
+
+    def fake_click(path: str, **kwargs) -> bool:
+        if kwargs.get("take_screenshot"):
+            fake_auto.take_screenshot()
+        elem_clicks.append(path)
+        s = stage["n"]
+        if path == "mirror/shop/heal_sinner/heal_sinner_assets.png" and s == 0:
+            stage["n"] = 1
+            return True
+        if path == "复活一名罪人" and s in (1, 3):
+            if revive_calls["n"] >= 2:
+                return False
+            return True
+        if path == "确认" and s in (1, 3):
+            revive_calls["n"] += 1
+            stage["n"] = 2 if revive_calls["n"] == 1 else 4
+            return True
+        if path == "额外恢复" and s in (2, 4):
+            stage["n"] = 3 if s == 2 else 5
+            return True
+        if path == "mirror/shop/heal_sinner/heal_all_sinner_assets.png" and s == 5:
+            return True
+        if path == "mirror/shop/heal_sinner/heal_sinner_return_assets.png" and s == 5:
+            stage["n"] = 6
+            return True
+        return False
+
+    fake_auto.find_element = fake_find
+    fake_auto.click_element = fake_click
+    monkeypatch.setattr(
+        mod.ocr,
+        "run",
+        lambda *_a, **_kw: SimpleNamespace(
+            txts=("选择要复活的罪人。", "选择") if stage["n"] in (1, 3) else ("结果",),
+            boxes=(
+                np.array(
+                    [
+                        [[100, 200], [300, 200], [300, 240], [100, 240]],
+                        [[2200, 1270], [2340, 1270], [2340, 1320], [2200, 1320]],
+                    ]
+                )
+                if stage["n"] in (1, 3)
+                else np.zeros((1, 4, 2))
+            ),
+        ),
+    )
+    monkeypatch.setattr(shop, "_get_cost", lambda in_heal=False, report_health=True: 800 if not in_heal else 9)
+
+    import module.expert.self_audit as _sa
+
+    monkeypatch.setattr(_sa, "save_learned_memory", lambda *_a, **_kw: None)
+    shop.heal_sinner()
+
+    assert revive_calls["n"] == 2
+    assert elem_clicks.count("额外恢复") == 2
+    assert stage["n"] == 6
+
+
+def test_hard_floor6_shop_forces_heal_and_detects_bar_revive(monkeypatch, tmp_path) -> None:
+    from types import SimpleNamespace
+
+    import numpy as np
+    from PIL import Image
+
+    import module.expert.self_audit as _sa
+
+    mod, shop, _fake_auto, _clicks, _elem_clicks, _ = _load_in_shop(monkeypatch)
+    shop.do_not_heal = True
+    shop.do_not_sell = True
+    shop.do_not_buy = True
+    shop.do_not_fuse = True
+    shop.do_not_enhance = True
+    shop.skill_replacement = False
+    shop.expert_advisor = SimpleNamespace(
+        hard_mode=True,
+        watchdog=SimpleNamespace(memory={"needs_shop_revive": False}),
+        memory_path=tmp_path / "learned_memory.json",
+    )
+
+    heal_calls: list[bool] = []
+    monkeypatch.setattr(shop, "heal_sinner", lambda always_check_revive=False: heal_calls.append(bool(always_check_revive)))
+    shop.in_shop(8)
+    assert heal_calls == [True]
+
+    mod2, shop2, fake_auto, _clicks2, clicked, _ = _load_in_shop(monkeypatch)
+    shop2.do_not_heal = True
+    shop2.expert_advisor = SimpleNamespace(
+        hard_mode=True,
+        watchdog=SimpleNamespace(memory={"needs_shop_revive": False}),
+        memory_path=tmp_path / "learned_memory.json",
+    )
+    fake_auto.screenshot = Image.new("RGB", (2560, 1440), (15, 15, 15))
+    fake_auto.take_screenshot = lambda: fake_auto.screenshot
+    monkeypatch.setattr(_sa, "save_learned_memory", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        mod2.ScreenShot,
+        "take_screenshot",
+        staticmethod(lambda gray=False: Image.new("RGB", (2560, 1440), (15, 15, 15))),
+    )
+
+    stage = {"n": 0}
+    dead_state = {"revived": False}
+
+    def fake_find(target, **kwargs):
+        if kwargs.get("take_screenshot"):
+            fake_auto.take_screenshot()
+        s = stage["n"]
+        if target == "mirror/shop/shop_coins_assets.png":
+            return (100, 100) if s in (0, 5) else None
+        if target == "mirror/shop/heal_sinner/heal_sinner_return_assets.png":
+            return (200, 200) if s in (1, 4) else None
+        if target == "选择要复活":
+            return (300, 300) if s == 2 else None
+        if target in {"额外恢复", "选择恢复类型"}:
+            return (400, 400) if s == 3 else None
+        return None
+
+    def fake_click(target, **_kw):
+        clicked.append(target)
+        s = stage["n"]
+        if target == "mirror/shop/heal_sinner/heal_sinner_assets.png" and s == 0:
+            stage["n"] = 1
+            return True
+        if target == "复活一名罪人" and s == 1 and not dead_state["revived"]:
+            stage["n"] = 2
+            return True
+        if target == "额外恢复" and s == 3:
+            stage["n"] = 4
+            return True
+        if target == "mirror/shop/heal_sinner/heal_all_sinner_assets.png" and s == 4:
+            return True
+        if target == "mirror/shop/heal_sinner/heal_sinner_return_assets.png" and s == 4:
+            stage["n"] = 5
+            return True
+        return False
+
+    fake_auto.find_element = fake_find
+    fake_auto.click_element = fake_click
+    monkeypatch.setattr(
+        mod2,
+        "detect_revivable_sinner_slots",
+        lambda _bgr: [] if dead_state["revived"] else [(2, 494, 1315)],
+    )
+    monkeypatch.setattr(shop2, "_get_cost", lambda in_heal=False, report_health=True: 900 if not in_heal else 800)
+    monkeypatch.setattr(
+        mod2.ocr,
+        "run",
+        lambda *_a, **_kw: SimpleNamespace(
+            txts=("选择要复活", "选择") if stage["n"] == 2 else ("结果",),
+            boxes=(
+                np.array(
+                    [
+                        [[100, 200], [300, 200], [300, 240], [100, 240]],
+                        [[2200, 1270], [2340, 1270], [2340, 1320], [2200, 1320]],
+                    ]
+                )
+                if stage["n"] == 2
+                else np.zeros((1, 4, 2))
+            ),
+        ),
+    )
+
+    orig_click_select = fake_auto.mouse_click
+
+    def track_select_click(x, y):
+        orig_click_select(x, y)
+        if stage["n"] == 2 and x >= 2000:
+            dead_state["revived"] = True
+            stage["n"] = 3
+
+    fake_auto.mouse_click = track_select_click
+    shop2.heal_sinner(always_check_revive=True)
+
+    assert "复活一名罪人" in clicked
+    assert "mirror/shop/heal_sinner/heal_all_sinner_assets.png" in clicked
+    assert stage["n"] == 5
+
+
+def test_heal_sinner_option3_probe_falls_back_when_disabled(monkeypatch, tmp_path) -> None:
+    """When Screen-1 Option-3 click does not open Screen-2, no false dead sinners are queued."""
+    from types import SimpleNamespace
+
+    from PIL import Image
+
+    import module.expert.self_audit as _sa
+
+    mod, shop, fake_auto, _clicks, clicked, _ = _load_in_shop(monkeypatch)
+    shop.do_not_heal = True
+    shop.expert_advisor = SimpleNamespace(
+        hard_mode=True,
+        watchdog=SimpleNamespace(memory={"needs_shop_revive": False}),
+        memory_path=tmp_path / "learned_memory.json",
+    )
+    fake_auto.screenshot = Image.new("RGB", (2560, 1440), (15, 15, 15))
+    fake_auto.take_screenshot = lambda: fake_auto.screenshot
+    monkeypatch.setattr(_sa, "save_learned_memory", lambda *_a, **_kw: None)
+    monkeypatch.setattr(shop, "_get_cost", lambda in_heal=False, report_health=True: 900 if not in_heal else 800)
+
+    stage = {"n": 0}
+
+    def fake_find(target, **kwargs):
+        if kwargs.get("take_screenshot"):
+            fake_auto.take_screenshot()
+        s = stage["n"]
+        if target == "mirror/shop/shop_coins_assets.png":
+            return (100, 100) if s in (0, 2) else None
+        if target == "mirror/shop/heal_sinner/heal_sinner_return_assets.png":
+            return (200, 200) if s == 1 else None
+        return None  # 选择要复活 never opens
+
+    def fake_click(target, **_kw):
+        clicked.append(target)
+        s = stage["n"]
+        if target == "mirror/shop/heal_sinner/heal_sinner_assets.png" and s == 0:
+            stage["n"] = 1
+            return True
+        if target == "复活一名罪人" and s == 1:
+            return True  # click happens once, Screen 2 never opens
+        if target == "mirror/shop/heal_sinner/heal_all_sinner_assets.png" and s == 1:
+            return True
+        if target == "mirror/shop/heal_sinner/heal_sinner_return_assets.png" and s == 1:
+            stage["n"] = 2
+            return True
+        return False
+
+    fake_auto.find_element = fake_find
+    fake_auto.click_element = fake_click
+    detect_calls = {"n": 0}
+    monkeypatch.setattr(
+        mod,
+        "detect_revivable_sinner_slots",
+        lambda _bgr: detect_calls.__setitem__("n", detect_calls["n"] + 1) or [(0, 100, 1315)],
+    )
+
+    shop.heal_sinner(always_check_revive=True)
+    assert clicked.count("复活一名罪人") == 1
+    assert detect_calls["n"] == 0
+    assert "mirror/shop/heal_sinner/heal_all_sinner_assets.png" in clicked
+    assert stage["n"] == 2
+
+
+def test_get_cost_quiet_suppresses_error_and_health_gate(monkeypatch) -> None:
+    """quiet=True / report_health=False sub-screen cost reads emit zero log.error or health failures."""
+    from types import SimpleNamespace
+
+    from PIL import Image
+
+    mod, shop, fake_auto, *_ = _load_in_shop(monkeypatch)
+    monkeypatch.setattr(shop, "_get_cost", mod.Shop._get_cost.__get__(shop, mod.Shop))
+    monkeypatch.setattr(
+        mod,
+        "ImageUtils",
+        SimpleNamespace(load_image=lambda _p: None, get_bbox=lambda _img: (0, 0, 10, 10)),
+    )
+    fake_auto.ocr_texts = []
+    fake_auto.screenshot = Image.new("RGB", (2560, 1440), (10, 10, 10))
+    errors: list[str] = []
+    debugs: list[str] = []
+    monkeypatch.setattr(mod.log, "error", lambda msg, *_a, **_kw: errors.append(str(msg)))
+    monkeypatch.setattr(mod.log, "debug", lambda msg, *_a, **_kw: debugs.append(str(msg)))
+    health_calls: list[object] = []
+    shop.expert_advisor = SimpleNamespace(
+        health_gate=SimpleNamespace(record_shop_cost_read=lambda val: health_calls.append(val))
+    )
+
+    assert shop._read_cost_quiet(report_health=False) == -1
+    assert errors == []
+    assert any("子界面跳过剩余金钱识别" in d for d in debugs)
+    assert health_calls == []
+
+
+def test_after_fuse_IV_dual_tier_IV_completion(monkeypatch) -> None:
+    """after_level_IV_select==2 switches to second-system fuse before, and non-aggressive after."""
+    mod, shop, *_ = _load_in_shop(monkeypatch)
+    infos: list[str] = []
+    monkeypatch.setattr(mod.log, "info", lambda msg, *_a, **_kw: infos.append(str(msg)))
+    shop.after_level_IV = True
+    shop.after_level_IV_select = 2
+    shop.second_system = True
+    shop.second_system_action = [1, 1, 1, 1]
+    shop.fuse_second_IV = False
+    shop.fuse_aggressive_switch = False
+
+    shop.after_fuse_IV()
+    assert shop.fuse_aggressive_switch is True
+    assert not any("设置出错" in m for m in infos)
+
+    shop.fuse_second_IV = True
+    shop.after_fuse_IV()
+    assert shop.fuse_aggressive_switch is False
+    assert any("双体系四级饰品均已合成" in m for m in infos)
+    assert not any("设置出错" in m for m in infos)

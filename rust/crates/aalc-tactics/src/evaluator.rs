@@ -319,6 +319,10 @@ pub fn score_ego_vs_enemy(
 }
 
 pub fn score_sin_resonance(sins: &[Sin]) -> f64 {
+    score_sin_resonance_weighted(sins, &[])
+}
+
+pub fn score_sin_resonance_weighted(sins: &[Sin], preferred_sins: &[Sin]) -> f64 {
     if sins.is_empty() {
         return 0.0;
     }
@@ -335,7 +339,8 @@ pub fn score_sin_resonance(sins: &[Sin]) -> f64 {
     for sin in all_sins {
         let count = sins.iter().filter(|s| **s == sin).count();
         if count >= 3 {
-            bonus += (count as f64) * 5.0;
+            let weight = if preferred_sins.contains(&sin) { 1.5 } else { 1.0 };
+            bonus += (count as f64) * 5.0 * weight;
         }
     }
 
@@ -343,10 +348,11 @@ pub fn score_sin_resonance(sins: &[Sin]) -> f64 {
     for i in 1..sins.len() {
         if sins[i] == sins[i - 1] {
             run += 1;
+            let weight = if preferred_sins.contains(&sins[i]) { 1.5 } else { 1.0 };
             if run == 3 {
-                bonus += 18.0;
+                bonus += 18.0 * weight;
             } else if run > 3 {
-                bonus += 7.0;
+                bonus += 7.0 * weight;
             }
         } else {
             run = 1;
