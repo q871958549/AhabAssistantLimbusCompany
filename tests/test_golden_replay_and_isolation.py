@@ -1784,6 +1784,40 @@ def test_extreme_battle_detects_mirror_settlement_as_victory(monkeypatch) -> Non
     assert summary.turns == 0
 
 
+def test_hp_ocr_rejects_alpha_garbage_and_falls_back_to_tight(monkeypatch) -> None:
+    """HP OCR 保留宽框优先以防左裁三位数，同时拒绝字母幻觉（'MLS'/'2L6L'）并自动回退紧缩框。"""
+    frame = np.full((1440, 2560, 3), 20, dtype=np.uint8)
+
+    for noise in ("MLS", "2L6L"):
+        monkeypatch.setattr(extreme_battle, "_default_ocr_text", lambda _img, ocr_fn=None, n=noise: n)
+        hp, sp = extreme_battle._read_vitals_at_centers_bgr(frame, 1491.2, 1565.0, 26, 999, scale=1.0)
+        assert (hp, sp) == (None, None)
+
+    def _fake_wide_noise_tight_ok(proc: np.ndarray, ocr_fn=None) -> str:
+        # 1440p: tight HP=(120, 164), wide HP=(132, 200), SP=(132, 152)
+        if proc.shape[0] <= 124 and proc.shape[1] <= 170:
+            return "197"
+        if proc.shape[1] >= 180:
+            return "2L6L"
+        return "45"
+
+    monkeypatch.setattr(extreme_battle, "_default_ocr_text", _fake_wide_noise_tight_ok)
+    hp, sp = extreme_battle._read_vitals_at_centers_bgr(frame, 680.6, 755.0, 26, 999, scale=1.0)
+    assert (hp, sp) == (197, 45)
+
+    def _fake_wide_ok_tight_clipped(proc: np.ndarray, ocr_fn=None) -> str:
+        if proc.shape[0] <= 124 and proc.shape[1] <= 170:
+            return "3"
+        if proc.shape[1] >= 180:
+            return "143"
+        return "45"
+
+    monkeypatch.setattr(extreme_battle, "_default_ocr_text", _fake_wide_ok_tight_clipped)
+    hp, sp = extreme_battle._read_vitals_at_centers_bgr(frame, 842.8, 916.0, 26, 999, scale=1.0)
+    assert (hp, sp) == (143, 45)
+    assert extreme_battle.ExtremeBattleConfig().turn_poll_timeout_sec >= 165.0
+
+
 
 
 

@@ -39,7 +39,7 @@ class ExtremeBattleConfig:
     morositas_min_hopeless: int = 5
     long_press_sec: float = 0.95
     turn_poll_interval_sec: float = 1.5
-    turn_poll_timeout_sec: float = 120.0
+    turn_poll_timeout_sec: float = 165.0
     debug_dir: str | None = None
     proactive_heal_hp: int = 55
     proactive_sp_threshold: int = -5
@@ -645,6 +645,8 @@ def _read_vitals_at_centers_bgr(
             if float(blue_mask.mean()) > 0.25:
                 return None
 
+        _trans = str.maketrans({"O": "0", "o": "0", "I": "1", "l": "1", "G": "6", "S": "5", "B": "8"})
+
         def _run_int_ocr(roi_crop: np.ndarray) -> int | None:
             if roi_crop.size == 0:
                 return None
@@ -652,14 +654,23 @@ def _read_vitals_at_centers_bgr(
             if ocr_fn is None:
                 proc = cv2.resize(proc, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
                 proc = cv2.copyMakeBorder(proc, 16, 16, 24, 24, cv2.BORDER_CONSTANT, value=(0, 0, 0))
-            raw = (
-                _default_ocr_text(proc, ocr_fn=ocr_fn)
-                .replace(",", "")
-                .strip()
-                .translate(str.maketrans({"O": "0", "o": "0", "I": "1", "l": "1", "G": "6", "S": "5", "B": "8"}))
-            )
-            for tok in re.findall(r"-?\d+", raw):
-                val = int(tok)
+            raw_orig = _default_ocr_text(proc, ocr_fn=ocr_fn).replace(",", "").strip()
+            if not raw_orig:
+                return None
+            for part in re.split(r"[^0-9A-Za-z-]+", raw_orig):
+                if not part:
+                    continue
+                letters = re.findall(r"[A-Za-z]", part)
+                digits = re.findall(r"\d", part)
+                # 过滤宽框边框/斜线导致的字母幻觉（如 "MLS"、"2L6L"）
+                if len(letters) >= 2:
+                    continue
+                if len(letters) == 1 and not digits and part not in {"O", "o", "I", "l"}:
+                    continue
+                cleaned = part.translate(_trans)
+                if not re.fullmatch(r"-?\d+", cleaned):
+                    continue
+                val = int(cleaned)
                 if lo <= val <= hi:
                     return val
             return None
