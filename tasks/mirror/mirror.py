@@ -1198,13 +1198,21 @@ class Mirror:
 
                         Path(shot_dest).parent.mkdir(parents=True, exist_ok=True)
                         star_shot.save(shot_dest)
-                    s_arr = np.asarray(star_shot)
-                    sh, sw = s_arr.shape[:2]
-                    rx1 = max(0, min(sw - 1, int(round(coins[0] + 20 * scale))))
-                    ry1 = max(0, min(sh - 1, int(round(coins[1] - 45 * scale))))
-                    rx2 = max(rx1 + 1, min(sw, int(round(coins[0] + 260 * scale))))
-                    ry2 = max(ry1 + 1, min(sh, int(round(coins[1] + 45 * scale))))
-                    s_res = ocr.run(s_arr[ry1:ry2, rx1:rx2])
+                    from PIL import Image as _PILImage
+
+                    if isinstance(star_shot, _PILImage.Image):
+                        pil_star = star_shot.convert("RGB")
+                    else:
+                        pil_star = _PILImage.fromarray(np.asarray(star_shot)).convert("RGB")
+                    sw, sh = pil_star.size
+                    box_scale = sh / 1440.0
+                    rx1 = max(0, min(sw - 1, int(round(1560 * box_scale))))
+                    ry1 = max(0, min(sh - 1, int(round(60 * box_scale))))
+                    rx2 = max(rx1 + 1, min(sw, int(round(1775 * box_scale))))
+                    ry2 = max(ry1 + 1, min(sh, int(round(125 * box_scale))))
+                    crop_star = pil_star.crop((rx1, ry1, rx2, ry2))
+                    up_star = crop_star.resize((crop_star.width * 2, crop_star.height * 2))
+                    s_res = ocr.run(np.asarray(up_star))
                     s_txts = getattr(s_res, "txts", None)
                     s_raw = (
                         " ".join(str(t).strip() for t in s_txts if str(t).strip())
@@ -1212,6 +1220,10 @@ class Mirror:
                         else ""
                     )
                     entry_val = self._parse_hud_int(s_raw)
+                    if entry_val is None and s_raw:
+                        digs = re.findall(r"\d{1,5}", s_raw)
+                        if digs:
+                            entry_val = int(max(digs, key=len))
                     if entry_val is not None:
                         self.entry_starlight = entry_val
                         log.info(f"[Starlight] 开局加护页读取星芒余额={self.entry_starlight}")
