@@ -1031,8 +1031,7 @@ class Shop:
                 return
 
         log.debug("开始执行激进合成模块")
-        max_fuse_rounds = 20
-        for _fuse_round in range(max_fuse_rounds):
+        while True:
             auto.mouse_to_blank()
             if auto.take_screenshot() is None:
                 continue
@@ -1112,8 +1111,7 @@ class Shop:
 
             loop_times = 15
             fuse_use_starlight_chance = 5 if getattr(self, "shop_fuse_use_starlight", False) else 0
-            max_fuse_rounds = 20
-        for _fuse_round in range(max_fuse_rounds):
+            while True:
                 auto.mouse_to_blank()
                 if auto.take_screenshot() is None:
                     continue
@@ -1202,8 +1200,7 @@ class Shop:
 
         log.debug("开始执行普通合成模块")
         block = True
-        max_fuse_rounds = 20
-        for _fuse_round in range(max_fuse_rounds):
+        while True:
             auto.mouse_to_blank()
             if auto.take_screenshot() is None:
                 continue
@@ -1261,8 +1258,7 @@ class Shop:
             if select_gifts:
                 loop_times = 15
                 fuse_IV = False
-                max_fuse_rounds = 20
-        for _fuse_round in range(max_fuse_rounds):
+                while True:
                     auto.mouse_to_blank()
                     if auto.take_screenshot() is None:
                         continue
@@ -1460,8 +1456,7 @@ class Shop:
         sell_chance = 20
         second = None
         log.debug("开始执行饰品出售模块")
-        max_fuse_rounds = 20
-        for _fuse_round in range(max_fuse_rounds):
+        while True:
             # 自动截图
             if auto.take_screenshot() is None:
                 continue
@@ -1540,8 +1535,7 @@ class Shop:
         auto.model = "clam"
         auto.mouse_to_blank()
         log.debug("开始执行饰品合成前置模块")
-        max_fuse_rounds = 20
-        for _fuse_round in range(max_fuse_rounds):
+        while True:
             if auto.take_screenshot() is None:
                 continue
 
@@ -1858,8 +1852,7 @@ class Shop:
             auto.sleep(0.3)
             return False
 
-        max_fuse_rounds = 20
-        for _fuse_round in range(max_fuse_rounds):
+        while True:
             if auto.take_screenshot() is None:
                 continue
 
@@ -2098,8 +2091,7 @@ class Shop:
 
         my_scale = cfg.set_win_size / 1440
         loop_try_count = 10
-        max_fuse_rounds = 20
-        for _fuse_round in range(max_fuse_rounds):
+        while True:
             if auto.take_screenshot() is None:
                 continue
             if button := auto.find_element("mirror/shop/sort_button_assets.png"):
@@ -2447,8 +2439,7 @@ class Shop:
         skill = False
         self._skill_search_checked = False
         try:
-            max_fuse_rounds = 20
-        for _fuse_round in range(max_fuse_rounds):
+            while True:
                 # 忽略楼层商店的情况
                 if 1 <= layer <= 5 and self.ignore_shop[layer - 1]:
                     msg = f"第{layer}楼层商店被忽略"
@@ -2537,8 +2528,7 @@ class Shop:
 
             loop_count = 30
             auto.model = "clam"
-            max_fuse_rounds = 20
-        for _fuse_round in range(max_fuse_rounds):
+            while True:
                 # 自动截图
                 if auto.take_screenshot() is None:
                     continue

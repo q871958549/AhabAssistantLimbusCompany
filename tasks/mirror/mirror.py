@@ -832,6 +832,19 @@ class Mirror:
             if auto.find_element("battle/win_rate_card.png") and auto.find_element("battle/gear_right.png"):
                 self._fight()
                 continue
+            if auto.screenshot is not None and hasattr(auto.screenshot, "convert"):
+                try:
+                    import cv2
+                    import numpy as np
+
+                    from module.expert.extreme_battle import _detect_screen_phase
+
+                    bgr_chk = cv2.cvtColor(np.asarray(auto.screenshot.convert("RGB")), cv2.COLOR_RGB2BGR)
+                    if _detect_screen_phase(bgr_chk, cfg.set_win_size / 1440.0) == "select":
+                        self._fight()
+                        continue
+                except Exception:
+                    pass
 
             # 镜牢星光
             if auto.find_element("mirror/road_to_mir/dreaming_star/coins_assets.png",model="normal"):

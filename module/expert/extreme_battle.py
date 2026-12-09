@@ -1296,6 +1296,19 @@ def _detect_screen_phase(frame: np.ndarray | None, scale: float) -> str:
     ):
         return "select"
 
+    card_crop = frame[
+        min(h - 1, int(round(1100 * scale))) : min(h, int(round(1390 * scale))),
+        min(w - 1, int(round(1950 * scale))) : min(w, int(round(2450 * scale))),
+    ]
+    if card_crop.size > 0 and float(card_crop.std()) >= 12.0:
+        txt_card = _default_ocr_text(card_crop)
+        if (
+            any(k in txt_card.upper() for k in ("START", "WIN RATE", "WINRATE"))
+            or "胜率" in txt_card
+            or "伤害" in txt_card
+        ):
+            return "select"
+
     mid_crop = frame[
         min(h - 1, int(round(250 * scale))) : min(h, int(round(1050 * scale))),
         min(w - 1, int(round(600 * scale))) : min(w, int(round(1950 * scale))),
@@ -1396,24 +1409,57 @@ def _give_up_hopeless_battle(scale: float) -> bool:
     return triggered
 
 
+def _detect_orange_gear_center(frame: np.ndarray | None, scale: float) -> tuple[int, int] | None:
+    if frame is None or getattr(frame, "size", 0) == 0 or frame.ndim < 3:
+        return None
+    h, w = frame.shape[:2]
+    x1 = max(0, min(w - 1, int(round(1750 * scale))))
+    x2 = max(x1 + 1, min(w, int(round(2080 * scale))))
+    y1 = max(0, min(h - 1, int(round(1050 * scale))))
+    y2 = max(y1 + 1, min(h, int(round(1400 * scale))))
+    patch = frame[y1:y2, x1:x2]
+    if patch.size == 0:
+        return None
+    bc = patch[:, :, 0].astype(np.int16)
+    gc = patch[:, :, 1].astype(np.int16)
+    rc = patch[:, :, 2].astype(np.int16)
+    orange = (rc > 180) & (gc > 85) & (gc < 175) & (bc < 80) & ((rc - bc) > 100)
+    ys, xs = np.where(orange)
+    if len(xs) < max(50, int(round(600 * scale * scale))):
+        return None
+    return (int(round(x1 + float(xs.mean()))), int(round(y1 + float(ys.mean()))))
+
+
 def _click_winrate_and_start(scale: float, *, use_damage: bool = False, press_start: bool = True) -> None:
     """鼠标直点『胜率/伤害』并可选点『START 齿轮』，绕过 Focused Encounter 或 X11 失焦下的 P+Enter 死锁。"""
+    # 先轻点上方空白处收起可能挡住界面或吞掉按键的事件/状态浮窗
+    auto.mouse_click(int(round(1280 * scale)), int(round(120 * scale)))
+    time.sleep(0.15)
+    cur_frame = _safe_color_screenshot(retries=1)
+    gear_center = _detect_orange_gear_center(cur_frame, scale)
+    focused_lower = gear_center is not None and gear_center[1] > int(round(1190 * scale))
+
     if use_damage:
-        auto.mouse_click(int(round(2040 * scale)), int(round(1170 * scale)))
+        dmg_y = 1385 if focused_lower else 1170
+        auto.mouse_click(int(round(2040 * scale)), int(round(dmg_y * scale)))
     else:
         pos = auto.find_element("battle/win_rate_card.png", threshold=0.75)
         if pos:
             auto.mouse_click(int(round(pos[0] + 50 * scale)), int(round(pos[1] - 50 * scale)))
         else:
-            auto.mouse_click(int(round(2040 * scale)), int(round(1085 * scale)))
+            wr_y = 1333 if focused_lower else 1085
+            auto.mouse_click(int(round(2048 * scale)), int(round(wr_y * scale)))
     time.sleep(0.55)
     if not press_start:
         return
     gear_pos = auto.find_element("battle/gear_right.png", threshold=0.75)
     if gear_pos:
         auto.mouse_click(int(round(gear_pos[0])), int(round(gear_pos[1])))
+    elif gear_center is not None:
+        auto.mouse_click(gear_center[0], gear_center[1])
     else:
-        auto.mouse_click(int(round(1855 * scale)), int(round(1110 * scale)))
+        gear_y = 1254 if focused_lower else 1110
+        auto.mouse_click(int(round(1879 * scale)), int(round(gear_y * scale)))
     time.sleep(0.35)
     try:
         auto.input_handler.key_press("return")

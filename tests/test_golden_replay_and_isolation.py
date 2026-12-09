@@ -2146,6 +2146,21 @@ def test_extreme_battle_tries_alt_row_before_ego_and_protects_extra_slot_portrai
     assert not any(abs(x - 720) <= 5 and abs(y - extreme_battle._SLOT_PORTRAIT_Y_1440) <= 5 for x, y in clicks)
 
 
+def test_detect_screen_phase_tight_card_fallback_when_wide_ocr_empty(monkeypatch) -> None:
+    """Focused 战斗中右下角『胜率』下移且宽框 OCR 为空时，紧缩右下动作区兜底应正确判为 select。"""
+    frame = np.full((1440, 2560, 3), 24, dtype=np.uint8)
+    frame[1150:1360, 2000:2400] = (40, 120, 210)  # non-uniform std >= 12 inside tight card_crop
+
+    def _fake_ocr(crop: np.ndarray, ocr_fn=None) -> str:
+        # Wide ui_crop (w=1360) returns empty; tight card_crop (w=500, h=290) reads 胜率
+        if crop.shape[1] <= 600 and crop.shape[0] <= 320:
+            return "胜率"
+        return ""
+
+    monkeypatch.setattr(extreme_battle, "_default_ocr_text", _fake_ocr)
+    assert extreme_battle._detect_screen_phase(frame, 1.0) == "select"
+
+
 
 
 
