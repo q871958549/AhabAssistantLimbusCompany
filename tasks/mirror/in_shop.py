@@ -1433,7 +1433,7 @@ class Shop:
 
             if fusion:
                 msg = f"成功合成{self.system}体系的公式饰品{fusion_gift if fusion_gift else ''}"
-                log.debug(msg)
+                log.info(msg)
         else:
             log.warning(f"体系饰品合成达到最大轮次上限({max_fuse_rounds})，主动退出防止死循环")
             auto.mouse_click_blank(times=1)

@@ -1290,11 +1290,31 @@ class Mirror:
             if level_count == bonus_num:
                 auto.click_element("mirror/road_to_mir/select_all_stars_assets.png")
             elif level_plus_count == bonus_num:
-                auto.click_element("mirror/road_to_mir/select_all_stars_assets.png")
-                auto.click_element("mirror/road_to_mir/dreaming_star/level_one_bonus_assets.png")
+                all_pos = auto.click_element("mirror/road_to_mir/select_all_stars_assets.png")
+                auto.sleep(0.4)
+                if not auto.click_element(
+                    "mirror/road_to_mir/dreaming_star/level_one_bonus_assets.png",
+                    take_screenshot=True,
+                    model="normal",
+                ):
+                    if isinstance(all_pos, (tuple, list)) and len(all_pos) >= 2:
+                        auto.mouse_click(int(round(all_pos[0])), int(round(all_pos[1] + 105 * scale)))
+                    else:
+                        auto.mouse_click(int(round(2392 * scale)), int(round(1123 * scale)))
+                auto.sleep(0.35)
             elif level_plusplus_count == bonus_num:
-                auto.click_element("mirror/road_to_mir/select_all_stars_assets.png")
-                auto.click_element("mirror/road_to_mir/dreaming_star/level_two_bonus_assets.png")
+                all_pos = auto.click_element("mirror/road_to_mir/select_all_stars_assets.png")
+                auto.sleep(0.4)
+                if not auto.click_element(
+                    "mirror/road_to_mir/dreaming_star/level_two_bonus_assets.png",
+                    take_screenshot=True,
+                    model="normal",
+                ):
+                    if isinstance(all_pos, (tuple, list)) and len(all_pos) >= 2:
+                        auto.mouse_click(int(round(all_pos[0])), int(round(all_pos[1] + 165 * scale)))
+                    else:
+                        auto.mouse_click(int(round(2392 * scale)), int(round(1183 * scale)))
+                auto.sleep(0.35)
             else:
                 for i in range(bonus_num):
                     if self.opening_bonus[i] >= 1:
