@@ -1839,6 +1839,46 @@ def test_pack_danger_fuzzy_matches_cjk_ocr_typos(tmp_path: Path) -> None:
     assert wd.extra_pack_danger("当斩") == 0.0
 
 
+def test_extreme_battle_stuck_game_turn_uses_mouse_fallback_and_breaks_stalled(monkeypatch) -> None:
+    """当 game_turn 连续停滞且 Enter 无法离开选牌页时，应自动鼠标点胜率/START 并于第 5 轮停在 stalled。"""
+    fake_frame = np.full((1440, 2560, 3), 40, dtype=np.uint8)
+    clicks: list[tuple[int, int]] = []
+    keys: list[str] = []
+
+    monkeypatch.setattr(extreme_battle, "_safe_color_screenshot", lambda retries=1: fake_frame)
+    monkeypatch.setattr(extreme_battle, "_detect_screen_phase", lambda _f, _s: "select")
+    monkeypatch.setattr(extreme_battle, "_read_wave_turn", lambda _f, _s: ("1/1", "2"))
+    monkeypatch.setattr(extreme_battle, "detect_battle_columns_bgr", lambda *_a, **_kw: [])
+    monkeypatch.setattr(extreme_battle, "classify_column_sins_bgr", lambda *_a, **_kw: ("lust", "pride", False))
+    monkeypatch.setattr(extreme_battle, "slot_has_s3_glow", lambda *_a, **_kw: False)
+    monkeypatch.setattr(extreme_battle.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(
+        extreme_battle,
+        "auto",
+        SimpleNamespace(
+            input_handler=SimpleNamespace(key_press=lambda k: keys.append(k)),
+            find_element=lambda asset, *_a, **_kw: (
+                (1990, 1135)
+                if asset == "battle/win_rate_card.png"
+                else ((1855, 1110) if asset == "battle/gear_right.png" else False)
+            ),
+            mouse_click=lambda x, y: clicks.append((int(x), int(y))),
+        ),
+    )
+
+    cfg_test = extreme_battle.ExtremeBattleConfig(
+        max_turns=25,
+        turn_poll_interval_sec=0.0,
+        enable_post_p_tactics=False,
+        enable_focused_redirect=False,
+    )
+    summary = extreme_battle.run_extreme_battle(4, advisor=None, config=cfg_test)
+    assert summary.outcome == "stalled"
+    assert summary.turns <= 5
+    assert len(clicks) > 0
+
+
+
 
 
 

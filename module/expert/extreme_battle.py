@@ -1386,6 +1386,48 @@ def _give_up_hopeless_battle(scale: float) -> bool:
     return triggered
 
 
+def _click_winrate_and_start(scale: float, *, use_damage: bool = False, press_start: bool = True) -> None:
+    """鼠标直点『胜率/伤害』并可选点『START 齿轮』，绕过 Focused Encounter 或 X11 失焦下的 P+Enter 死锁。"""
+    if use_damage:
+        auto.mouse_click(int(round(2040 * scale)), int(round(1170 * scale)))
+    else:
+        pos = auto.find_element("battle/win_rate_card.png", threshold=0.75)
+        if pos:
+            auto.mouse_click(int(round(pos[0] + 50 * scale)), int(round(pos[1] - 50 * scale)))
+        else:
+            auto.mouse_click(int(round(2040 * scale)), int(round(1085 * scale)))
+    time.sleep(0.55)
+    if not press_start:
+        return
+    gear_pos = auto.find_element("battle/gear_right.png", threshold=0.75)
+    if gear_pos:
+        auto.mouse_click(int(round(gear_pos[0])), int(round(gear_pos[1])))
+    else:
+        auto.mouse_click(int(round(1855 * scale)), int(round(1110 * scale)))
+    time.sleep(0.35)
+    try:
+        auto.input_handler.key_press("return")
+    except Exception:
+        pass
+
+
+def _submit_battle_turn(scale: float, *, same_turn_streak: int = 0) -> None:
+    """提交本回合动作；若 Enter 未离开选牌界面，自动回退鼠标点选胜率/伤害 + START 齿轮。"""
+    auto.input_handler.key_press("return")
+    time.sleep(1.5)
+    check_frame = _safe_color_screenshot(retries=1)
+    if _detect_screen_phase(check_frame, scale) == "select":
+        if same_turn_streak >= 1:
+            _click_winrate_and_start(scale, use_damage=(same_turn_streak >= 2))
+        else:
+            auto.input_handler.key_press("return")
+            time.sleep(1.0)
+            check_frame2 = _safe_color_screenshot(retries=1)
+            if _detect_screen_phase(check_frame2, scale) == "select":
+                _click_winrate_and_start(scale, use_damage=False)
+    time.sleep(5.5)
+
+
 def run_extreme_battle(
     floor: int,
     *,
@@ -1399,6 +1441,9 @@ def run_extreme_battle(
     morositas_attempted = False
     consec_hopeless_turns = 0
     prev_turn_all_unmitigated = False
+    last_game_turn_sig: tuple[str, str] | None = None
+    same_game_turn_streak = 0
+    ended_cleanly = False
     last_frame: np.ndarray | None = None
 
     engine = None
@@ -1480,6 +1525,7 @@ def run_extreme_battle(
 
         if phase == "victory":
             summary.outcome = "victory"
+            ended_cleanly = True
             break
         if phase == "defeat":
             summary.outcome = "defeat"
@@ -1487,21 +1533,40 @@ def run_extreme_battle(
 
             _battle_mod.fail_times = int(getattr(_battle_mod, "fail_times", 0)) + 1
             log.warning(f"第 {summary.floor} 层极难战斗检测到 DEFEAT（不放弃镜牢，交由外层重试判定）")
+            ended_cleanly = True
             break
         if phase != "select":
             summary.outcome = "timeout"
+            ended_cleanly = True
             break
 
         summary.turns = turn
-        auto.input_handler.key_press("p")
-        time.sleep(0.8)
+        if same_game_turn_streak == 0:
+            auto.input_handler.key_press("p")
+            time.sleep(0.8)
+        else:
+            _click_winrate_and_start(scale, use_damage=(same_game_turn_streak >= 2), press_start=False)
         frame = _safe_color_screenshot(retries=3)
         if frame is None:
-            auto.input_handler.key_press("return")
-            time.sleep(6.0)
+            _submit_battle_turn(scale, same_turn_streak=same_game_turn_streak)
             continue
 
         wave_str, game_turn_str = _read_wave_turn(frame, scale)
+        if game_turn_str:
+            turn_sig = (wave_str, game_turn_str)
+            if turn_sig == last_game_turn_sig:
+                same_game_turn_streak += 1
+            else:
+                same_game_turn_streak = 0
+                last_game_turn_sig = turn_sig
+            if same_game_turn_streak >= 4:
+                log.warning(
+                    f"[ExtremeBattle F{summary.floor} T{turn}] 连续 {same_game_turn_streak} 轮停滞在 "
+                    f"wave={wave_str or '?'} game_turn={game_turn_str}，判定回合卡死并交回外层常规破局"
+                )
+                summary.outcome = "stalled"
+                ended_cleanly = True
+                break
         if tier == "extreme" and (not rose_gimmick_active) and turn <= 2 and getattr(frame, "size", 0) > 0:
             fh_r, fw_r = frame.shape[:2]
             rose_crop = frame[int(0.08 * fh_r) : int(0.55 * fh_r), int(0.08 * fw_r) : int(0.92 * fw_r)]
@@ -1644,12 +1709,7 @@ def run_extreme_battle(
                 f"bad=0 ego=0 def=0 dt={turn_elapsed:.1f}s tier={tier} "
                 f"(wave={wave_str or '?'} game_turn={game_turn_str or '?'})"
             )
-            auto.input_handler.key_press("return")
-            time.sleep(1.5)
-            check_frame = _safe_color_screenshot(retries=1)
-            if _detect_screen_phase(check_frame, scale) == "select":
-                auto.input_handler.key_press("return")
-            time.sleep(5.5)
+            _submit_battle_turn(scale, same_turn_streak=same_game_turn_streak)
             prev_turn_all_unmitigated = False
             continue
 
@@ -1688,6 +1748,7 @@ def run_extreme_battle(
                 "禁止使用E.G.O垂死挣扎，直接放弃并结算"
             )
             summary.outcome = "hopeless_abort"
+            ended_cleanly = True
             summary.turn_logs.append(
                 {
                     "turn": turn,
@@ -1992,6 +2053,7 @@ def run_extreme_battle(
                 break
 
         if aborted_hopeless_midturn:
+            ended_cleanly = True
             break
 
         if debug_path is not None and (ego_equipped or toggled_slots or defense_fallbacks):
@@ -2022,12 +2084,10 @@ def run_extreme_battle(
         )
 
         prev_turn_all_unmitigated = bool(cols and len(unmitigated_bad_clashes) >= max(3, len(cols) - 1))
-        auto.input_handler.key_press("return")
-        time.sleep(1.5)
-        check_frame = _safe_color_screenshot(retries=1)
-        if _detect_screen_phase(check_frame, scale) == "select":
-            auto.input_handler.key_press("return")
-        time.sleep(5.5)
+        _submit_battle_turn(scale, same_turn_streak=same_game_turn_streak)
+
+    if not ended_cleanly and summary.outcome == "victory":
+        summary.outcome = "max_turns"
 
     if advisor is not None and hasattr(advisor, "on_extreme_battle_finished"):
         advisor.on_extreme_battle_finished(

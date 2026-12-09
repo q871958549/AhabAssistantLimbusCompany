@@ -365,6 +365,18 @@ class Mirror:
                 if outcome_now in {"hopeless_abort", "defeat"} and getattr(self, "settle_on_hopeless", False):
                     self._request_forfeit_settle = True
                     log.warning(f"[HopelessSettle] 极难战斗 outcome={outcome_now}，触发直接结算")
+                elif outcome_now == "stalled":
+                    log.warning(
+                        f"[ExtremeBattle] 第 {self.floor} 层回合卡死(stalled)，退回常规 battle.fight() 破局一次"
+                    )
+                    _, fb_elapsed = self._time_call(
+                        battle.fight,
+                        avoid_skill_3=self.avoid_skill_3,
+                        prioritize_skill_3=self.prioritize_skill_3,
+                        defense_first_round=self.defense_first_round,
+                        defense_for_solo_state=self.defense_for_solo_state,
+                    )
+                    elapsed += fb_elapsed
         else:
             _, elapsed = self._time_call(
                 battle.fight,
