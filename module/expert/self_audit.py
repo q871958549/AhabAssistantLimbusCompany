@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
@@ -248,15 +250,23 @@ class SelfAuditWatchdog:
         return extra
 
     def extra_pack_danger(self, pack_name: str) -> float:
-        """读取战损后自动加权的主题卡包危险惩罚。"""
+        """读取战损后自动加权的主题卡包危险惩罚（含 CJK 单字 OCR 误差容错）。"""
         overrides = self.memory.get("pack_danger_overrides") or {}
         if not overrides or not pack_name:
             return 0.0
         lower = pack_name.strip().lower()
+        cjk_name = "".join(re.findall(r"[\u4e00-\u9fff]", lower))
         max_extra = 0.0
         for kw, val in overrides.items():
             kw_clean = str(kw).strip().lower()
-            if kw_clean and (kw_clean in lower or lower in kw_clean):
+            if not kw_clean:
+                continue
+            matched = kw_clean in lower or lower in kw_clean
+            if not matched and len(cjk_name) >= 3:
+                cjk_kw = "".join(re.findall(r"[\u4e00-\u9fff]", kw_clean))
+                if len(cjk_kw) >= 3 and SequenceMatcher(None, cjk_name, cjk_kw).ratio() >= 0.72:
+                    matched = True
+            if matched:
                 try:
                     max_extra = max(max_extra, min(60.0, float(val)))
                 except (TypeError, ValueError):

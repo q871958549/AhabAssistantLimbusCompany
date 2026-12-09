@@ -1818,6 +1818,28 @@ def test_hp_ocr_rejects_alpha_garbage_and_falls_back_to_tight(monkeypatch) -> No
     assert extreme_battle.ExtremeBattleConfig().turn_poll_timeout_sec >= 165.0
 
 
+def test_pack_danger_fuzzy_matches_cjk_ocr_typos(tmp_path: Path) -> None:
+    """高危卡包单字 OCR 误识（如 '历与作品'/'时间杀人日时间复刻'）应仍命中持久化危险惩罚。"""
+    from module.expert.self_audit import save_learned_memory
+
+    mem_path = tmp_path / "learned_memory.json"
+    save_learned_memory(
+        {
+            "pack_danger_overrides": {
+                "刀与作品": 40.0,
+                "时间杀人时间复刻": 24.0,
+            }
+        },
+        mem_path,
+    )
+    wd = SelfAuditWatchdog(hard_mode=True, memory_path=mem_path, anomalies_dir=tmp_path / "anomalies")
+    assert wd.extra_pack_danger("O !WARNING! 历与作品") == 40.0
+    assert wd.extra_pack_danger("时间杀人日时间复刻") == 24.0
+    assert wd.extra_pack_danger("电闪雷鸣") == 0.0
+    assert wd.extra_pack_danger("当斩") == 0.0
+
+
+
 
 
 
