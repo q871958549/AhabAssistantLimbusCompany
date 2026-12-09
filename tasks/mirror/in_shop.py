@@ -1004,26 +1004,35 @@ class Shop:
         if auto.find_element(
             f"mirror/shop/level_IV_gifts/{self.system}_level_IV.png",
             take_screenshot=True,
-            threshold=0.75,
+            threshold=0.88,
         ):
             self.after_fuse_IV()
             if self.fuse_aggressive_switch is False:
                 log.info("已有本体系四级饰品，切换到非激进模式")
                 return
 
-        if auto.find_element(
-            f"mirror/shop/level_IV_gifts/{self.second_system_select}_level_IV.png",
-            take_screenshot=True,
+        if (
+            bool(self.second_system)
+            and bool(self.second_system_action[0])
+            and auto.find_element(
+                f"mirror/shop/level_IV_gifts/{self.second_system_select}_level_IV.png",
+                take_screenshot=True,
+                threshold=0.85,
+            )
         ):
             if self.fuse_IV is True:
-                self.fuse_switch = False
-                self.fuse_aggressive_switch = False
                 self.fuse_second_IV = True
-                log.info("已有本体系、第二体系的四级饰品，切换到出售模式")
+                self.fuse_aggressive_switch = False
+                if self.after_level_IV and self.after_level_IV_select == 0:
+                    self.fuse_switch = False
+                    log.info("已有本体系、第二体系的四级饰品，切换到出售模式")
+                else:
+                    log.info("已有本体系、第二体系的四级饰品，停止激进合成并保留配方/普通合成")
                 return
 
         log.debug("开始执行激进合成模块")
-        while True:
+        max_fuse_rounds = 20
+        for _fuse_round in range(max_fuse_rounds):
             auto.mouse_to_blank()
             if auto.take_screenshot() is None:
                 continue
@@ -1103,7 +1112,8 @@ class Shop:
 
             loop_times = 15
             fuse_use_starlight_chance = 5 if getattr(self, "shop_fuse_use_starlight", False) else 0
-            while True:
+            max_fuse_rounds = 20
+        for _fuse_round in range(max_fuse_rounds):
                 auto.mouse_to_blank()
                 if auto.take_screenshot() is None:
                     continue
@@ -1192,7 +1202,8 @@ class Shop:
 
         log.debug("开始执行普通合成模块")
         block = True
-        while True:
+        max_fuse_rounds = 20
+        for _fuse_round in range(max_fuse_rounds):
             auto.mouse_to_blank()
             if auto.take_screenshot() is None:
                 continue
@@ -1250,7 +1261,8 @@ class Shop:
             if select_gifts:
                 loop_times = 15
                 fuse_IV = False
-                while True:
+                max_fuse_rounds = 20
+        for _fuse_round in range(max_fuse_rounds):
                     auto.mouse_to_blank()
                     if auto.take_screenshot() is None:
                         continue
@@ -1340,7 +1352,8 @@ class Shop:
 
         self.enter_fuse()
 
-        while True:
+        max_fuse_rounds = 20
+        for _fuse_round in range(max_fuse_rounds):
             if list_block := auto.find_element("mirror/shop/gifts_list_block.png", take_screenshot=True):
                 auto.mouse_drag(list_block[0], list_block[1], drag_time=1, dy=-500)
             points = auto.find_element(
@@ -1379,9 +1392,9 @@ class Shop:
                     )
                     if all_system_gift and len(all_system_gift) > 0:
                         for g in all_system_gift:
-                            if g[1] < dividing_line:
+                            if g[1] > dividing_line:
                                 fusion_pos.append(g)
-                if len(fusion_pos) == 0:
+                if len(fusion_pos) < 2:
                     auto.mouse_click_blank(times=1)
                     return
                 else:
@@ -1425,6 +1438,9 @@ class Shop:
             if fusion:
                 msg = f"成功合成{self.system}体系的公式饰品{fusion_gift if fusion_gift else ''}"
                 log.debug(msg)
+        else:
+            log.warning(f"体系饰品合成达到最大轮次上限({max_fuse_rounds})，主动退出防止死循环")
+            auto.mouse_click_blank(times=1)
 
     def sell_gifts(self):
         scale = cfg.set_win_size / 1440
@@ -1444,7 +1460,8 @@ class Shop:
         sell_chance = 20
         second = None
         log.debug("开始执行饰品出售模块")
-        while True:
+        max_fuse_rounds = 20
+        for _fuse_round in range(max_fuse_rounds):
             # 自动截图
             if auto.take_screenshot() is None:
                 continue
@@ -1523,7 +1540,8 @@ class Shop:
         auto.model = "clam"
         auto.mouse_to_blank()
         log.debug("开始执行饰品合成前置模块")
-        while True:
+        max_fuse_rounds = 20
+        for _fuse_round in range(max_fuse_rounds):
             if auto.take_screenshot() is None:
                 continue
 
@@ -1840,7 +1858,8 @@ class Shop:
             auto.sleep(0.3)
             return False
 
-        while True:
+        max_fuse_rounds = 20
+        for _fuse_round in range(max_fuse_rounds):
             if auto.take_screenshot() is None:
                 continue
 
@@ -2079,7 +2098,8 @@ class Shop:
 
         my_scale = cfg.set_win_size / 1440
         loop_try_count = 10
-        while True:
+        max_fuse_rounds = 20
+        for _fuse_round in range(max_fuse_rounds):
             if auto.take_screenshot() is None:
                 continue
             if button := auto.find_element("mirror/shop/sort_button_assets.png"):
@@ -2427,7 +2447,8 @@ class Shop:
         skill = False
         self._skill_search_checked = False
         try:
-            while True:
+            max_fuse_rounds = 20
+        for _fuse_round in range(max_fuse_rounds):
                 # 忽略楼层商店的情况
                 if 1 <= layer <= 5 and self.ignore_shop[layer - 1]:
                     msg = f"第{layer}楼层商店被忽略"
@@ -2516,7 +2537,8 @@ class Shop:
 
             loop_count = 30
             auto.model = "clam"
-            while True:
+            max_fuse_rounds = 20
+        for _fuse_round in range(max_fuse_rounds):
                 # 自动截图
                 if auto.take_screenshot() is None:
                     continue

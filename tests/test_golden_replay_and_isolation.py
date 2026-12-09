@@ -1878,6 +1878,274 @@ def test_extreme_battle_stuck_game_turn_uses_mouse_fallback_and_breaks_stalled(m
     assert len(clicks) > 0
 
 
+def test_shop_after_level_iv_keeps_fuse_switch_and_system_inventory_y(monkeypatch) -> None:
+    """达到主/副四级饰品且 after_level_IV_select=2 时仅关闭激进合成、保留体系合成，且体系合成应选分界线下方库存。"""
+    import tasks.mirror.in_shop as in_shop
+
+    team = SimpleNamespace(
+        team_system=1,
+        sinner_order=[1, 2, 3, 4, 5, 6, 7],
+        use_starlight=False,
+        shop_fuse_use_starlight=False,
+        shop_strategy=2,
+        do_not_heal=False,
+        do_not_buy=False,
+        do_not_fuse=False,
+        do_not_sell=False,
+        do_not_enhance=False,
+        aggressive_save_systems=True,
+        only_aggressive_fuse=False,
+        do_not_system_fuse=False,
+        only_system_fuse=False,
+        after_level_IV=True,
+        after_level_IV_select=2,
+        shopping_strategy=False,
+        shopping_strategy_select=1,
+        second_system=True,
+        second_system_select=7,
+        second_system_setting=0,
+        second_system_action=[1, 1, 1, 1],
+        skill_replacement=False,
+        skill_replacement_select=0,
+        skill_replacement_mode=0,
+        max_keyword_refresh=1,
+        max_normal_refresh=1,
+        ignore_shop=False,
+        aggressive_also_enhance=False,
+        **{f"system_{s}": False for s in in_shop.all_systems.values()},
+    )
+    shop = in_shop.Shop(team)
+    assert shop.fuse_switch is True
+
+    fake_auto = SimpleNamespace(
+        model="clam",
+        screenshot=np.zeros((1440, 2560, 3), dtype=np.uint8),
+        find_element=lambda asset, **_kw: (1200, 600) if "_level_IV.png" in asset else False,
+        take_screenshot=lambda: fake_auto.screenshot,
+        mouse_to_blank=lambda: None,
+        mouse_click_blank=lambda **_kw: None,
+    )
+    monkeypatch.setattr(in_shop, "auto", fake_auto)
+
+    shop.fuse_useless_gifts_aggressive()
+    assert shop.fuse_IV is True
+    assert shop.fuse_second_IV is True
+    assert shop.fuse_aggressive_switch is False
+    assert shop.fuse_switch is True  # Must stay True so fuse_system_gifts can craft 血雾/明镜止水
+
+    # Verify fuse_system_gifts clicks inventory items BELOW dividing_line (y > 500), never above (y < 500)
+    clicks: list[tuple[int, int]] = []
+    sys_calls = {"n": 0}
+    monkeypatch.setattr(in_shop, "retry", lambda: True)
+    monkeypatch.setattr(shop, "enter_fuse", lambda: None)
+
+    def _sys_find(asset, **_kw):
+        if asset == "mirror/shop/fuse_label.png":
+            return [(500, 250), (500, 500)]
+        if asset.startswith("mirror/shop/enhance_gifts/"):
+            sys_calls["n"] += 1
+            if sys_calls["n"] == 1:
+                return [(800, 320), (800, 720), (1000, 720)]  # y=320 above recipe line; y=720 inventory below
+            return []
+        return False
+
+    fake_auto2 = SimpleNamespace(
+        model="clam",
+        screenshot=np.zeros((1440, 2560, 3), dtype=np.uint8),
+        find_element=_sys_find,
+        click_element=lambda asset, **_kw: asset == "mirror/road_in_mir/ego_gift_get_confirm_assets.png",
+        take_screenshot=lambda: fake_auto2.screenshot,
+        mouse_drag=lambda *_a, **_kw: None,
+        mouse_to_blank=lambda: None,
+        mouse_click=lambda x, y: clicks.append((int(x), int(y))),
+        mouse_click_blank=lambda **_kw: None,
+    )
+    monkeypatch.setattr(in_shop, "auto", fake_auto2)
+    shop.fuse_system_gifts()
+    assert clicks
+    assert len(clicks) <= 4
+    assert all(y > 500 for _, y in clicks)
+
+
+def test_fuse_system_gifts_terminates_when_mock_sticks(monkeypatch) -> None:
+    """即使 UI 查找永久命中饰品，fuse_system_gifts 也必须在有限轮次上限内安全退出。"""
+    import tasks.mirror.in_shop as in_shop
+
+    team = SimpleNamespace(
+        team_system=1,
+        sinner_order=[1, 2, 3, 4, 5, 6, 7],
+        use_starlight=False,
+        shop_fuse_use_starlight=False,
+        shop_strategy=2,
+        do_not_heal=False,
+        do_not_buy=False,
+        do_not_fuse=False,
+        do_not_sell=False,
+        do_not_enhance=False,
+        aggressive_save_systems=True,
+        only_aggressive_fuse=False,
+        do_not_system_fuse=False,
+        only_system_fuse=False,
+        after_level_IV=False,
+        after_level_IV_select=0,
+        shopping_strategy=False,
+        shopping_strategy_select=1,
+        second_system=False,
+        second_system_select=0,
+        second_system_setting=0,
+        second_system_action=[1, 1, 1, 1],
+        skill_replacement=False,
+        skill_replacement_select=0,
+        skill_replacement_mode=0,
+        max_keyword_refresh=1,
+        max_normal_refresh=1,
+        ignore_shop=False,
+        aggressive_also_enhance=False,
+        **{f"system_{s}": False for s in in_shop.all_systems.values()},
+    )
+    shop = in_shop.Shop(team)
+    fuse_rounds = {"n": 0}
+    monkeypatch.setattr(in_shop, "retry", lambda: True)
+    monkeypatch.setattr(shop, "enter_fuse", lambda: None)
+
+    def _sticky_find(asset, **_kw):
+        if asset == "mirror/shop/fuse_label.png":
+            fuse_rounds["n"] += 1
+            return [(500, 250), (500, 500)]
+        if asset.startswith("mirror/shop/enhance_gifts/"):
+            return [(800, 720), (1000, 720)]
+        return False
+
+    fake_auto = SimpleNamespace(
+        model="clam",
+        screenshot=np.zeros((1440, 2560, 3), dtype=np.uint8),
+        find_element=_sticky_find,
+        click_element=lambda asset, **_kw: asset == "mirror/road_in_mir/ego_gift_get_confirm_assets.png",
+        take_screenshot=lambda: fake_auto.screenshot,
+        mouse_drag=lambda *_a, **_kw: None,
+        mouse_to_blank=lambda: None,
+        mouse_click=lambda *_a, **_kw: None,
+        mouse_click_blank=lambda **_kw: None,
+    )
+    monkeypatch.setattr(in_shop, "auto", fake_auto)
+    shop.fuse_system_gifts()
+    assert 1 <= fuse_rounds["n"] <= 20
+
+
+def test_hp_ocr_rejects_standalone_il_and_prefers_tight_over_sub15(monkeypatch) -> None:
+    """HP OCR 应拒绝单字母 'I'/'l' 误读为 1，并在宽框残缺读数 < 15 时优先采用紧缩框完整数字。"""
+    frame = np.full((1440, 2560, 3), 20, dtype=np.uint8)
+    for bad_ch in ("I", "l"):
+        monkeypatch.setattr(extreme_battle, "_default_ocr_text", lambda _img, ocr_fn=None, c=bad_ch: c)
+        hp, _sp = extreme_battle._read_vitals_at_centers_bgr(frame, 680.6, 755.0, 26, 999, scale=1.0)
+        assert hp is None
+
+    def _wide_sub15_tight_ok(proc: np.ndarray, ocr_fn=None) -> str:
+        if proc.shape[0] <= 124 and proc.shape[1] <= 170:
+            return "214"
+        if proc.shape[1] >= 180:
+            return "1"
+        return "45"
+
+    monkeypatch.setattr(extreme_battle, "_default_ocr_text", _wide_sub15_tight_ok)
+    hp, sp = extreme_battle._read_vitals_at_centers_bgr(frame, 680.6, 755.0, 26, 999, scale=1.0)
+    assert (hp, sp) == (214, 45)
+
+
+def test_extreme_battle_tries_alt_row_before_ego_and_protects_extra_slot_portrait(monkeypatch) -> None:
+    """第一行劣势时应先试切另一行技能（转优即跳过 EGO）；额外行动槽仍劣时不得覆写主头像位置。"""
+    frame = np.full((1440, 2560, 3), 35, dtype=np.uint8)
+    clicks: list[tuple[int, int]] = []
+    equip_calls: list[float] = []
+    state = {"flipped": False, "mode": "flip_wins", "turn": 0}
+
+    def _fake_cols(_f, _s):
+        if state["mode"] == "flip_wins":
+            return [
+                {
+                    "col_idx": 0,
+                    "cx": 720.1,
+                    "ribbon_x": 776.2,
+                    "hp_cx": 680.6,
+                    "sp_cx": 762.1,
+                    "is_portrait": True,
+                    "owner_portrait_cx": 720.1,
+                }
+            ]
+        return [
+            {
+                "col_idx": 0,
+                "cx": 720.1,
+                "ribbon_x": 776.2,
+                "hp_cx": 680.6,
+                "sp_cx": 762.1,
+                "is_portrait": True,
+                "owner_portrait_cx": 720.1,
+            },
+            {
+                "col_idx": 1,
+                "cx": 882.2,
+                "ribbon_x": 938.3,
+                "hp_cx": 680.6,
+                "sp_cx": 762.1,
+                "is_portrait": False,
+                "owner_portrait_cx": 720.1,
+            },
+        ]
+
+    def _fake_ribbon(_f, ribbon_cx_1440=0.0, col_x_1440=0.0, scale=1.0):
+        if state["mode"] == "flip_wins":
+            return "favorable" if state["flipped"] else "绝对劣势"
+        return "favorable" if abs(col_x_1440 - 720.1) < 10.0 else "绝对劣势"
+
+    def _fake_click(x, y):
+        clicks.append((int(x), int(y)))
+        if abs(int(y) - 1025) <= 5:
+            state["flipped"] = True
+
+    monkeypatch.setattr(extreme_battle, "_safe_color_screenshot", lambda retries=1: frame)
+    monkeypatch.setattr(extreme_battle, "_detect_screen_phase", lambda _f, _s: "select")
+    monkeypatch.setattr(extreme_battle, "_read_wave_turn", lambda _f, _s: ("1/1", str(max(1, state["turn"]))))
+    monkeypatch.setattr(extreme_battle, "detect_battle_columns_bgr", _fake_cols)
+    monkeypatch.setattr(extreme_battle, "_classify_ribbon_at_cx_bgr", _fake_ribbon)
+    monkeypatch.setattr(extreme_battle, "read_column_vitals_bgr", lambda *_a, **_kw: (240, 45))
+    monkeypatch.setattr(extreme_battle, "classify_column_sins_bgr", lambda *_a, **_kw: ("lust", "pride", False))
+    monkeypatch.setattr(extreme_battle, "slot_has_s3_glow", lambda *_a, **_kw: False)
+    monkeypatch.setattr(extreme_battle, "_equip_ego_on_slot", lambda sx, *_a, **_kw: equip_calls.append(float(sx)) or True)
+    monkeypatch.setattr(extreme_battle.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(
+        extreme_battle,
+        "auto",
+        SimpleNamespace(
+            input_handler=SimpleNamespace(key_press=lambda _k: None),
+            find_element=lambda *_a, **_kw: False,
+            mouse_click=_fake_click,
+        ),
+    )
+
+    cfg_test = extreme_battle.ExtremeBattleConfig(
+        max_turns=1,
+        turn_poll_interval_sec=0.0,
+        enable_post_p_tactics=False,
+        enable_focused_redirect=False,
+        morositas_min_floor=99,
+    )
+    sum_flip = extreme_battle.run_extreme_battle(5, advisor=None, config=cfg_test)
+    assert sum_flip.ego_overrides == 0
+    assert equip_calls == []
+    assert sum_flip.resonance_toggles == 1
+    assert any(abs(x - 720) <= 2 and abs(y - 1025) <= 2 for x, y in clicks)
+
+    clicks.clear()
+    equip_calls.clear()
+    state["flipped"] = False
+    state["mode"] = "extra_slot"
+    sum_extra = extreme_battle.run_extreme_battle(5, advisor=None, config=cfg_test)
+    assert equip_calls == []
+    assert sum_extra.ego_overrides == 0
+    assert not any(abs(x - 720) <= 5 and abs(y - extreme_battle._SLOT_PORTRAIT_Y_1440) <= 5 for x, y in clicks)
+
+
 
 
 

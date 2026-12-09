@@ -320,9 +320,16 @@ def _classify_ribbon_at_cx_bgr(
         cg = core[:, :, 1].astype(np.int16)
         cr = core[:, :, 2].astype(np.int16)
         crimson = int(((cr > 130) & (cg < 85) & ((cr - cg) > 65)).sum())
+        core_mid = core[:, max(0, core.shape[1] // 6) : max(1, core.shape[1] - core.shape[1] // 6)]
+        if core_mid.size == 0:
+            core_mid = core
+        cmb = core_mid[:, :, 0].astype(np.int16)
+        cmg = core_mid[:, :, 1].astype(np.int16)
+        cmr = core_mid[:, :, 2].astype(np.int16)
+        crimson_mid = int(((cmr > 130) & (cmg < 85) & ((cmr - cmg) > 65) & (cmr > cmb + 40)).sum())
         gold = int(((cr > 165) & (cg >= 110) & (cb < 85) & ((cr - cb) > 95)).sum())
         indigo = int(((cb > 145) & ((cb - cg) > 55) & ((cb - cr) > 55)).sum())
-        return strip, crimson, gold, indigo, int(core.shape[0] * core.shape[1])
+        return strip, crimson, gold, indigo, crimson_mid, int(core.shape[0] * core.shape[1])
 
     def _pad_for_ocr(img_bgr: np.ndarray) -> np.ndarray:
         up = cv2.resize(img_bgr, None, fx=3.0, fy=3.0, interpolation=cv2.INTER_CUBIC)
@@ -333,7 +340,7 @@ def _classify_ribbon_at_cx_bgr(
         ext = _extract_strip(primary_cy)
         if ext is None:
             return "favorable"
-        strip, crimson, _, _, _ = ext
+        strip, crimson, _, _, _, _ = ext
         r_bgr = cv2.cvtColor(strip[:, :, 2], cv2.COLOR_GRAY2BGR)
         txt = _default_ocr_text(_pad_for_ocr(r_bgr), ocr_fn=ocr_fn)
         return _parse_ribbon_text(txt, crimson_px=crimson, scale2=scale2) or "favorable"
@@ -343,7 +350,7 @@ def _classify_ribbon_at_cx_bgr(
         ext = _extract_strip(cy_cand)
         if ext is None:
             continue
-        strip, crimson, gold, indigo, core_pixels = ext
+        strip, crimson, gold, indigo, crimson_mid, core_pixels = ext
         if max(crimson, gold, indigo) < int(round(20 * scale2)):
             # 白色/灰字「单方面攻击」同样需要跑一次彩图 OCR
             txt_light = _default_ocr_text(_pad_for_ocr(strip), ocr_fn=None)
@@ -387,6 +394,7 @@ def _classify_ribbon_at_cx_bgr(
             return "favorable"
         if (
             crimson >= int(round(260 * scale2))
+            and crimson_mid >= int(round(170 * scale2))
             and gold < crimson * 0.35
             and (crimson / max(1, core_pixels)) < 0.75
         ):
@@ -662,10 +670,10 @@ def _read_vitals_at_centers_bgr(
                     continue
                 letters = re.findall(r"[A-Za-z]", part)
                 digits = re.findall(r"\d", part)
-                # 过滤宽框边框/斜线导致的字母幻觉（如 "MLS"、"2L6L"）
+                # 过滤宽框边框/斜线导致的字母幻觉（如 "MLS"、"2L6L"）以及 HP 区单字母 'I'/'l'->1 误读
                 if len(letters) >= 2:
                     continue
-                if len(letters) == 1 and not digits and part not in {"O", "o", "I", "l"}:
+                if len(letters) == 1 and not digits and (check_sp_orb or part not in {"O", "o", "I", "l"}):
                     continue
                 cleaned = part.translate(_trans)
                 if not re.fullmatch(r"-?\d+", cleaned):
@@ -676,12 +684,14 @@ def _read_vitals_at_centers_bgr(
             return None
 
         val = _run_int_ocr(crop)
-        if val is None and check_sp_orb and ocr_fn is None:
+        if check_sp_orb and ocr_fn is None and (val is None or val < 15):
             ty1 = max(0, min(h - 1, int(round(1362 * scale))))
             ty2 = max(ty1 + 1, min(h, int(round(1406 * scale))))
             tx1 = max(0, min(w - 1, int(round((center_x - 26) * scale))))
             tx2 = max(tx1 + 1, min(w, int(round((center_x + 32) * scale))))
-            return _run_int_ocr(frame_bgr[ty1:ty2, tx1:tx2])
+            tight_val = _run_int_ocr(frame_bgr[ty1:ty2, tx1:tx2])
+            if tight_val is not None and (val is None or tight_val >= 15):
+                return tight_val
         return val
 
     hp = _ocr_int(hp_cx, 38, 1, max_hp_val, check_sp_orb=True)
@@ -1869,13 +1879,14 @@ def run_extreme_battle(
 
         if tier == "extreme" and rose_gimmick_active and cols:
             eff_proactive_cooldown = 1
-            if (not proactive_used) and (turn == 1 or turn_min_hp is None or turn_min_hp <= 175):
+            rose_needs_heal = (turn == 1) or (turn_min_hp is not None and turn_min_hp <= eff_heal_hp)
+            if (not proactive_used) and rose_needs_heal:
                 _try_proactive_ego(
                     float(cols[0].get("owner_portrait_cx", cols[0]["cx"])),
                     _HEAL_EGO_KEYWORDS,
                     "proactive_heals",
                 )
-            if len(ego_equipped) < 3:
+            if len(ego_equipped) < 3 and (turn == 1 or bool(bad_cols)):
                 aoe_candidates: list[float] = []
 
                 def _push_aoe(val: float, min_dist: float) -> None:
@@ -1961,11 +1972,49 @@ def run_extreme_battle(
                     defense_fallbacks.append(portrait_x)
                     log.info(f"[ExtremeBattle F{summary.floor} T{turn}] 残血(HP={s['hp']})切守备保命 cx={portrait_x}")
 
+        state_by_idx = {int(s["slot_idx"]): s for s in slot_states}
         ego_failed_streak = 0
         aborted_hopeless_midturn = False
         for bad_col in bad_cols:
             col_x = float(bad_col["cx"])
             portrait_x = float(bad_col["owner_portrait_cx"])
+            if any(abs(col_x - tx) < 45.0 for tx in toggled_slots):
+                continue
+
+            # 开 E.G.O 前先试切该列另一行技能（0 消耗避开第一行劣势），转优则直接跳过 E.G.O
+            c_idx = int(bad_col["col_idx"])
+            active_row = int(state_by_idx.get(c_idx, {}).get("active_row", 0))
+            alt_y_1440 = 1145 if active_row == 1 else 1025
+            orig_y_1440 = 1025 if active_row == 1 else 1145
+            auto.mouse_click(int(round(col_x * scale)), int(round(alt_y_1440 * scale)))
+            time.sleep(0.35)
+            chk_toggle = _safe_color_screenshot(retries=1)
+            if chk_toggle is not None:
+                toggle_verdict = _classify_ribbon_at_cx_bgr(
+                    chk_toggle,
+                    ribbon_cx_1440=float(bad_col["ribbon_x"]),
+                    col_x_1440=col_x,
+                    scale=scale,
+                )
+                if toggle_verdict not in {"绝对劣势", "劣势"}:
+                    summary.resonance_toggles += 1
+                    toggled_slots.append(col_x)
+                    log.info(
+                        f"[ExtremeBattle F{summary.floor} T{turn}] 列 cx={col_x} "
+                        f"试切第{'下' if active_row == 1 else '上'}排技能转为 {toggle_verdict}，跳过 E.G.O"
+                    )
+                    continue
+            auto.mouse_click(int(round(col_x * scale)), int(round(orig_y_1440 * scale)))
+            time.sleep(0.25)
+
+            # 多槽位回合：非头像额外行动槽不再强行长按主头像，避免覆写处于优势的主槽技能
+            if (not bad_col.get("is_portrait", True)) and abs(col_x - portrait_x) > 45.0:
+                log.info(
+                    f"[ExtremeBattle F{summary.floor} T{turn}] 列 cx={col_x} 为额外行动槽，"
+                    f"切行后保留主头像 cx={portrait_x} 不覆写"
+                )
+                continue
+
             if portrait_x in ego_equipped or portrait_x in defense_fallbacks:
                 continue
             equipped = _equip_ego_on_slot(
