@@ -2423,6 +2423,79 @@ def test_extreme_battle_handles_mid_battle_abnormality_choice_event(monkeypatch)
     assert extreme_battle._handle_mid_battle_event_if_present() is False
 
 
+def test_extreme_battle_red_faction_ego_keywords_and_team_heal_priority(monkeypatch) -> None:
+    """移除低泣出治疗池、群奶液囊优先于单奶提灯，且拼点兜底优先障眼把戏/冰结之爪/液囊。"""
+    assert "低泣" not in extreme_battle._HEAL_EGO_KEYWORDS
+    assert "液囊" in extreme_battle._TEAM_HEAL_EGO_KEYWORDS
+    assert "液囊" in extreme_battle._SP_EGO_KEYWORDS
+    assert "提灯" not in extreme_battle._TEAM_HEAL_EGO_KEYWORDS
+    assert "提灯" in extreme_battle._SELF_HEAL_EGO_KEYWORDS
+    for kw in ("障眼把戏", "冰结之爪"):
+        assert kw in extreme_battle._AOE_BURST_EGO_KEYWORDS
+        assert kw in extreme_battle._CLASH_BREAK_EGO_KEYWORDS
+
+    fake_frame = np.full((1440, 2560, 3), 40, dtype=np.uint8)
+    phases = iter(["select", "select", "victory"])
+    cols = [
+        {
+            "col_idx": 0,
+            "cx": 720.1,
+            "owner_portrait_cx": 720.1,
+            "ribbon_x": 776.0,
+            "hp_cx": 683.0,
+            "sp_cx": 757.0,
+            "is_portrait": True,
+            "has_s3_glow": False,
+        },
+        {
+            "col_idx": 1,
+            "cx": 882.2,
+            "owner_portrait_cx": 882.2,
+            "ribbon_x": 938.0,
+            "hp_cx": 845.0,
+            "sp_cx": 919.0,
+            "is_portrait": True,
+            "has_s3_glow": False,
+        },
+    ]
+    equipped_calls: list[tuple[float, tuple[str, ...]]] = []
+
+    def _fake_equip(slot_x_1440, _scale, _cfg, preferred_keywords=(), require_preferred_match=False):
+        equipped_calls.append((float(slot_x_1440), tuple(preferred_keywords)))
+        if abs(float(slot_x_1440) - 882.2) < 5.0 and "液囊" in preferred_keywords:
+            return True
+        if abs(float(slot_x_1440) - 720.1) < 5.0 and "提灯" in preferred_keywords:
+            return True
+        return False
+
+    monkeypatch.setattr(extreme_battle, "_safe_color_screenshot", lambda retries=1: fake_frame)
+    monkeypatch.setattr(extreme_battle, "_detect_screen_phase", lambda *_a, **_kw: next(phases, "victory"))
+    monkeypatch.setattr(extreme_battle, "_read_wave_turn", lambda *_a, **_kw: ("1/1", "1"))
+    monkeypatch.setattr(extreme_battle, "detect_battle_columns_bgr", lambda *_a, **_kw: list(cols))
+    monkeypatch.setattr(extreme_battle, "_classify_ribbon_at_cx_bgr", lambda *_a, **_kw: "favorable")
+    monkeypatch.setattr(
+        extreme_battle,
+        "read_column_vitals_bgr",
+        lambda _f, col, _s: (45, 25) if col["col_idx"] == 0 else (180, 30),
+    )
+    monkeypatch.setattr(extreme_battle, "_equip_ego_on_slot", _fake_equip)
+    monkeypatch.setattr(extreme_battle.auto, "input_handler", SimpleNamespace(key_press=lambda *_a, **_kw: None))
+    monkeypatch.setattr(extreme_battle.auto, "mouse_click", lambda *_a, **_kw: None)
+    monkeypatch.setattr(extreme_battle.time, "sleep", lambda _s: None)
+
+    summary = run_extreme_battle(
+        floor=5,
+        advisor=None,
+        config=ExtremeBattleConfig(max_turns=1, morositas_min_floor=99, enable_focused_redirect=False),
+    )
+    assert summary.proactive_heals == 1
+    assert any(
+        abs(sx - 882.2) < 5.0 and "液囊" in kws and "提灯" not in kws
+        for sx, kws in equipped_calls
+    )
+
+
+
 
 
 

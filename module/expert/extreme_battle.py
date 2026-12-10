@@ -70,11 +70,28 @@ class ExtremeBattleSummary:
         return asdict(self)
 
 
-_HEAL_EGO_KEYWORDS: tuple[str, ...] = ("液囊", "水袋", "执行", "荆棘花园", "提灯", "低泣", "我出剪刀")
-_SP_EGO_KEYWORDS: tuple[str, ...] = ("液囊", "表象放射器", "太虚幻境", "空即是色", "盲目")
+_TEAM_HEAL_EGO_KEYWORDS: tuple[str, ...] = ("液囊", "水袋", "执行", "荆棘花园", "我出剪刀")
+_SELF_HEAL_EGO_KEYWORDS: tuple[str, ...] = ("提灯",)
+_HEAL_EGO_KEYWORDS: tuple[str, ...] = _TEAM_HEAL_EGO_KEYWORDS + _SELF_HEAL_EGO_KEYWORDS
+_SP_EGO_KEYWORDS: tuple[str, ...] = ("液囊", "水袋", "表象放射器", "太虚幻境", "空即是色", "盲目")
+_CLASH_BREAK_EGO_KEYWORDS: tuple[str, ...] = (
+    "障眼把戏",
+    "液囊",
+    "水袋",
+    "第四根火柴",
+    "火柴之焰",
+    "冰结之爪",
+    "黑檀",
+    "黑枝",
+    "盲目",
+    "执行",
+)
 _AOE_BURST_EGO_KEYWORDS: tuple[str, ...] = (
     "水袋",
     "液囊",
+    "障眼把戏",
+    "冰结之爪",
+    "黑檀枝干",
     "第四根火柴",
     "火柴之焰",
     "三千大世界",
@@ -1907,22 +1924,33 @@ def run_extreme_battle(
             proactive_used = True
             # 高层极难全队轮询（最多 9 位避免额外槽位挤掉治疗位）；常规守备层保持最多 2 次探测
             max_probes = min(len(cand_portraits), 9) if tier == "extreme" else 2
+            if counter_attr == "proactive_heals" and keywords == _HEAL_EGO_KEYWORDS and tier == "extreme":
+                probe_passes = (
+                    (_TEAM_HEAL_EGO_KEYWORDS, cand_portraits[:max_probes]),
+                    (_SELF_HEAL_EGO_KEYWORDS, [float(start_portrait_x)]),
+                )
+            else:
+                probe_passes = ((keywords, cand_portraits[:max_probes]),)
+
             found_ego = False
-            for px_try in cand_portraits[:max_probes]:
-                if any(abs(px_try - ex) < 45.0 for ex in ego_equipped):
-                    continue
-                if _equip_ego_on_slot(
-                    px_try,
-                    scale,
-                    cfg_obj,
-                    preferred_keywords=keywords,
-                    require_preferred_match=True,
-                ):
-                    setattr(summary, counter_attr, getattr(summary, counter_attr) + 1)
-                    ego_equipped.append(px_try)
-                    found_ego = True
-                    if counter_attr == "proactive_heals":
-                        last_heal_portrait_x = px_try
+            for pass_kw, pass_cands in probe_passes:
+                for px_try in pass_cands:
+                    if any(abs(px_try - ex) < 45.0 for ex in ego_equipped):
+                        continue
+                    if _equip_ego_on_slot(
+                        px_try,
+                        scale,
+                        cfg_obj,
+                        preferred_keywords=pass_kw,
+                        require_preferred_match=True,
+                    ):
+                        setattr(summary, counter_attr, getattr(summary, counter_attr) + 1)
+                        ego_equipped.append(px_try)
+                        found_ego = True
+                        if counter_attr == "proactive_heals":
+                            last_heal_portrait_x = px_try
+                        break
+                if found_ego:
                     break
             if found_ego:
                 last_proactive_turn = turn
@@ -2121,6 +2149,7 @@ def run_extreme_battle(
                 portrait_x,
                 scale,
                 cfg_obj,
+                preferred_keywords=_CLASH_BREAK_EGO_KEYWORDS,
                 require_preferred_match=False,
             )
             if equipped:
