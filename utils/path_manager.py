@@ -25,6 +25,8 @@ class PathManager(metaclass=SingletonMeta):
 
     @property
     def pic_path(self) -> List[str]:
+        if not self.active_paths:
+            self.initialize_paths(reset_eliminations=False)
         return self.active_paths
 
     def initialize_paths(self, reset_eliminations: bool = True) -> None:

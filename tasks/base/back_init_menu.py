@@ -123,6 +123,52 @@ def _handle_patch_or_download_overlay_ocr(
     return "none"
 
 
+def _dismiss_settings_menu_ocr(shot) -> bool:
+    """检测大厅中央「设置」弹窗并优先点击「返回」，防止返回大厅误把设置弹窗当正常大厅或用 ESC 反复开关。"""
+    if shot is None:
+        return False
+    rgb_img = shot.convert("RGB") if hasattr(shot, "convert") else shot
+    arr = np.asarray(rgb_img)
+    if arr.ndim < 2 or arr.size == 0:
+        return False
+    h, w = arr.shape[:2]
+    x1, y1, x2, y2 = int(w * 0.28), int(h * 0.22), int(w * 0.72), int(h * 0.78)
+    if x2 <= x1 or y2 <= y1:
+        return False
+    res = ocr.run(arr[y1:y2, x1:x2])
+    txts_raw = getattr(res, "txts", None)
+    boxes_raw = getattr(res, "boxes", None)
+    txts = [str(t).strip() for t in txts_raw] if txts_raw is not None else []
+    boxes = list(boxes_raw) if boxes_raw is not None else []
+    joined = " ".join(txts)
+    low = joined.lower()
+    is_settings = (
+        "退出游戏" in joined and any(k in joined for k in ("PC快捷键", "输入兑换码", "返回", "设置"))
+    ) or (
+        "exit game" in low and any(k in low for k in ("shortcut", "redeem", "return", "settings"))
+    )
+    if not is_settings:
+        return False
+
+    clicked = False
+    for t_item, b_item in zip(txts, boxes):
+        t_clean = t_item.strip()
+        if t_clean in ("返回", "Return", "Back") or t_clean.lower() in ("return", "back"):
+            try:
+                cx_b = int(round(sum(float(p[0]) for p in b_item) / len(b_item)))
+                cy_b = int(round(sum(float(p[1]) for p in b_item) / len(b_item)))
+            except Exception:
+                continue
+            auto.mouse_click(x1 + cx_b, y1 + cy_b)
+            clicked = True
+            break
+    if not clicked:
+        auto.key_press("esc")
+    auto.sleep(0.6)
+    log.info("检测到主界面设置弹窗，已关闭返回大厅")
+    return True
+
+
 @begin_and_finish_time_log(task_name="返回主界面")
 def back_init_menu(*, allow_restart: bool = True):
     loop_count = LOOP_COUNT
@@ -154,8 +200,11 @@ def back_init_menu(*, allow_restart: bool = True):
         if retry() is False:
             return False
 
-        if auto.click_element("home/window_assets.png") and auto.find_element("home/mail_assets.png", model="normal"):
-            return True
+        if auto.find_element("home/window_assets.png"):
+            if _dismiss_settings_menu_ocr(getattr(auto, "screenshot", None)):
+                continue
+            if auto.click_element("home/window_assets.png") and auto.find_element("home/mail_assets.png", model="normal"):
+                return True
 
         if auto.find_element("base/notification_close_assets.png"):
             if not allow_restart or get_isolated_x11_display():
@@ -284,6 +333,12 @@ def back_init_menu(*, allow_restart: bool = True):
             continue
 
         if auto.click_element("base/only_option_assets.png", model="clam"):
+            continue
+
+        if auto.find_element("home/drive_assets.png", model="normal"):
+            if _dismiss_settings_menu_ocr(getattr(auto, "screenshot", None)):
+                continue
+            auto.mouse_click_blank()
             continue
 
         auto.mouse_click_blank()

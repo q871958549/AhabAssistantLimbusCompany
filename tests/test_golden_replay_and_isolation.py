@@ -2298,6 +2298,84 @@ def test_back_init_menu_handles_outdated_client_and_active_download_ocr(monkeypa
     assert clicks == []
 
 
+def test_path_manager_pic_path_auto_initializes_when_empty() -> None:
+    """PathManager 未显式 initialize_paths 时访问 pic_path 应自动惰性初始化而非返回空列表。"""
+    from utils.path_manager import PathManager
+
+    pm = PathManager()
+    saved = (
+        list(pm.active_paths),
+        pm.is_dark_eliminated,
+        pm.is_zh_cn_eliminated,
+        pm.current_theme,
+        pm.current_language,
+    )
+    try:
+        pm.active_paths = []
+        pm.is_dark_eliminated = False
+        pm.is_zh_cn_eliminated = False
+        paths = pm.pic_path
+        assert paths == PathManager.DEFAULT_ACTIVE_PATHS
+        assert len(paths) == 6
+    finally:
+        (
+            pm.active_paths,
+            pm.is_dark_eliminated,
+            pm.is_zh_cn_eliminated,
+            pm.current_theme,
+            pm.current_language,
+        ) = saved
+
+
+def test_back_init_menu_dismisses_settings_modal_before_returning_lobby(monkeypatch) -> None:
+    """主界面弹出「设置」遮罩时 _dismiss_settings_menu_ocr 应点击「返回」关弹窗，正常大厅则放行。"""
+    from types import SimpleNamespace
+
+    from tasks.base import back_init_menu as back_mod
+
+    frame = np.zeros((1440, 2560, 3), dtype=np.uint8)
+    clicks = []
+    esc_calls = []
+    monkeypatch.setattr(back_mod.auto, "mouse_click", lambda x, y: clicks.append((x, y)))
+    monkeypatch.setattr(back_mod.auto, "key_press", lambda k: esc_calls.append(k))
+    monkeypatch.setattr(back_mod.auto, "sleep", lambda _s: None)
+
+    monkeypatch.setattr(
+        back_mod.ocr,
+        "run",
+        lambda _crop: SimpleNamespace(
+            txts=["设置", "PC快捷键", "输入兑换码", "返回", "退出游戏"],
+            boxes=[
+                [[400, 30], [600, 30], [600, 70], [400, 70]],
+                [[400, 120], [600, 120], [600, 160], [400, 160]],
+                [[400, 260], [600, 260], [600, 300], [400, 300]],
+                [[400, 380], [600, 380], [600, 420], [400, 420]],
+                [[400, 500], [600, 500], [600, 540], [400, 540]],
+            ],
+        ),
+    )
+    assert back_mod._dismiss_settings_menu_ocr(frame) is True
+    # Crop origin is x1=int(2560*0.28)=716, y1=int(1440*0.22)=316; box center in crop=(500, 400)
+    assert clicks == [(716 + 500, 316 + 400)]
+    assert esc_calls == []
+
+    clicks.clear()
+    monkeypatch.setattr(
+        back_mod.ocr,
+        "run",
+        lambda _crop: SimpleNamespace(
+            txts=["玻璃窗", "驾驶席"],
+            boxes=[
+                [[100, 100], [200, 100], [200, 140], [100, 140]],
+                [[300, 100], [400, 100], [400, 140], [300, 140]],
+            ],
+        ),
+    )
+    assert back_mod._dismiss_settings_menu_ocr(frame) is False
+    assert clicks == []
+
+
+
 
 
 
