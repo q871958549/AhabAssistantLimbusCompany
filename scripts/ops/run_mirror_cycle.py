@@ -1,0 +1,705 @@
+"""Iterative Marathon Mirror Dungeon cycle runner with Lobby module gate & telemetry."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import re
+import signal
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+_STARLIGHT_BONUS_COSTS = (10, 10, 20, 20, 30, 30, 40, 40, 50, 60)
+_STARLIGHT_PRESETS: dict[str, list[int]] = {
+    "none": [0] * 10,
+    "value": [1, 0, 1, 0, 0, 0, 0, 0, 0, 0],  # 30: 起始之星 + 星际旅行
+    "balanced": [1, 0, 1, 1, 0, 0, 0, 0, 0, 0],  # 50: 起始之星 + 星际旅行 + 倾落的流星雨
+    "full_1": [1] * 10,  # 310
+    "full_2": [2] * 10,  # 620
+    "full_3": [3] * 10,  # 930
+}
+
+_RUNTIME: dict[str, Any] = {}
+
+
+def _emit(msg: str) -> None:
+    sys.stdout.write(msg + "\n")
+    sys.stdout.flush()
+
+
+def _load_runtime() -> dict[str, Any]:
+    """Lazily import AALC runtime modules after AALC_ISOLATED_DISPLAY is configured."""
+    if _RUNTIME:
+        return _RUNTIME
+
+    import numpy as np
+
+    from module.automation import auto
+    from module.automation.screenshot import ScreenShot
+    from module.config import cfg
+    from module.game_and_screen import screen
+    from module.logger import log as aalc_log
+    from module.ocr import ocr
+    from tasks.base.back_init_menu import back_init_menu
+    from tasks.base.make_enkephalin_module import make_enkephalin_module
+    from tasks.mirror import mirror as mirror_module
+    from tasks.mirror.mirror import Mirror
+    from utils.path_manager import path_manager
+
+    _RUNTIME.update(
+        {
+            "np": np,
+            "auto": auto,
+            "ScreenShot": ScreenShot,
+            "cfg": cfg,
+            "screen": screen,
+            "aalc_log": aalc_log,
+            "ocr": ocr,
+            "back_init_menu": back_init_menu,
+            "make_enkephalin_module": make_enkephalin_module,
+            "mirror_module": mirror_module,
+            "Mirror": Mirror,
+            "path_manager": path_manager,
+        }
+    )
+    return _RUNTIME
+
+
+def _kill_other_runners() -> None:
+    my_pid = os.getpid()
+    for pid_str in os.listdir("/proc"):
+        if not pid_str.isdigit():
+            continue
+        pid = int(pid_str)
+        if pid == my_pid:
+            continue
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                cmd = f.read().replace(b"\x00", b" ").decode("utf-8", errors="replace")
+        except OSError:
+            continue
+        if any(name in cmd for name in ("run_mirror_cycle.py", "run_15f_bleed.py", "run_15f_chunk.py")):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+
+def _attach_stdout_logger() -> None:
+    rt = _load_runtime()
+    aalc_log = rt["aalc_log"]
+    aalc_log.setLevel(logging.INFO)
+    if not any(isinstance(h, logging.StreamHandler) and getattr(h, "stream", None) is sys.stdout for h in aalc_log.handlers):
+        handler = logging.StreamHandler(sys.stdout)
+        handler.setLevel(logging.INFO)
+        handler.setFormatter(logging.Formatter("[%(asctime)s][%(levelname)s] %(message)s", "%H:%M:%S"))
+        aalc_log.addHandler(handler)
+    aalc_log.propagate = False
+
+
+def _ensure_in_lobby() -> bool:
+    rt = _load_runtime()
+    auto = rt["auto"]
+    back_init_menu = rt["back_init_menu"]
+
+    def _has_overlay() -> bool:
+        return bool(
+            auto.find_element("补充脑啡肽", find_type="text", model="clam")
+            or auto.find_element("要制作脑啡肽模块吗", find_type="text", model="clam")
+            or auto.find_element("取消", find_type="text", model="clam")
+            or auto.find_element("退出游戏", find_type="text", model="clam")
+            or auto.find_element("PC快捷键", find_type="text", model="clam")
+        )
+
+    auto.take_screenshot()
+    if _has_overlay():
+        auto.input_handler.key_press("escape")
+        time.sleep(0.5)
+        auto.take_screenshot()
+    if bool(
+        auto.find_element("home/drive_assets.png")
+        or auto.find_element("home/enkephalin_box_assets.png")
+        or auto.find_element("home/window_assets.png")
+    ):
+        return True
+    back_init_menu(allow_restart=False)
+    time.sleep(0.8)
+    auto.take_screenshot()
+    if _has_overlay():
+        auto.input_handler.key_press("escape")
+        time.sleep(0.5)
+        auto.take_screenshot()
+    return bool(
+        auto.find_element("home/drive_assets.png")
+        or auto.find_element("home/enkephalin_box_assets.png")
+        or auto.find_element("home/window_assets.png")
+    )
+
+
+def read_lobby_resources(shot_override: Any = None) -> tuple[int | None, int | None, int | None, Any]:
+    """Read (modules, stamina_cur, stamina_max, last_shot) from Lobby bottom bar."""
+    from PIL import ImageOps
+
+    rt = _load_runtime()
+    auto = rt["auto"]
+    ScreenShot = rt["ScreenShot"]
+    ocr = rt["ocr"]
+    np = rt["np"]
+
+    modules_vals: list[int] = []
+    stamina_cur: int | None = None
+    stamina_max: int | None = None
+    last_shot = None
+    digit_trans = str.maketrans({"G": "6", "O": "0", "o": "0", "I": "1", "l": "1", "S": "5", "B": "8"})
+
+    def _run_ocr_items(shot_img: Any, crop_coords_1440: tuple[int, int, int, int], *, upscale: bool = False):
+        w, h = shot_img.size
+        scale = h / 1440.0
+        bx0 = max(0, int(round(crop_coords_1440[0] * scale)))
+        by0 = max(0, int(round(crop_coords_1440[1] * scale)))
+        bx1 = min(w, int(round(crop_coords_1440[2] * scale)))
+        by1 = min(h, int(round(crop_coords_1440[3] * scale)))
+        patch = shot_img.crop((bx0, by0, bx1, by1)).convert("RGB")
+        factor = 2.0 if upscale else 1.0
+        pad = 16.0 if upscale else 0.0
+        if upscale:
+            patch = ImageOps.expand(patch.resize((patch.width * 2, patch.height * 2)), border=16, fill=(0, 0, 0))
+        res = ocr.run(np.array(patch))
+        txts_raw = getattr(res, "txts", None)
+        boxes_raw = getattr(res, "boxes", None)
+        txts = [str(t).strip() for t in txts_raw] if txts_raw is not None else []
+        boxes = list(boxes_raw) if boxes_raw is not None else []
+        items: list[tuple[float, float, str]] = []
+        for idx, txt in enumerate(txts):
+            if not txt:
+                continue
+            if idx < len(boxes) and boxes[idx] is not None and len(boxes[idx]) > 0:
+                pts = boxes[idx]
+                mx = sum(float(p[0]) for p in pts) / len(pts)
+                my = sum(float(p[1]) for p in pts) / len(pts)
+                cx_1440 = (bx0 + (mx - pad) / factor) / scale
+                cy_1440 = (by0 + (my - pad) / factor) / scale
+            else:
+                cx_1440 = (crop_coords_1440[0] + crop_coords_1440[2]) / 2.0
+                cy_1440 = (crop_coords_1440[1] + crop_coords_1440[3]) / 2.0
+            items.append((cx_1440, cy_1440, txt))
+        return items
+
+    def _parse_mod_token(raw_txt: str) -> int | None:
+        for part in re.split(r"[^0-9A-Za-z]+", raw_txt.strip()):
+            if not part:
+                continue
+            if re.fullmatch(r"[0-9GOoIlSB]{1,4}", part):
+                cleaned = part.translate(digit_trans)
+                if cleaned.isdigit():
+                    val = int(cleaned)
+                    if 0 <= val <= 9999:
+                        return val
+        return None
+
+    attempts = 1 if shot_override is not None else 3
+    for attempt in range(attempts):
+        if attempt > 0:
+            time.sleep(0.4)
+        if attempt == 2:
+            auto.mouse_to_blank()
+            time.sleep(0.4)
+        shot = shot_override if shot_override is not None else ScreenShot.take_screenshot(gray=False)
+        if shot is None:
+            continue
+        last_shot = shot
+        w, h = shot.size
+        if not w or not h:
+            continue
+
+        found_mod_this_attempt = False
+        for up in (False, True):
+            try:
+                items = _run_ocr_items(shot, (650, 1235, 1020, 1390), upscale=up)
+            except Exception:
+                items = []
+
+            if not found_mod_this_attempt:
+                for cx, cy, txt in items:
+                    if cx >= 835.0 and cy <= 1320.0:
+                        val = _parse_mod_token(txt)
+                        if val is not None:
+                            modules_vals.append(val)
+                            found_mod_this_attempt = True
+                            break
+
+            if stamina_cur is None:
+                stam_parts = [txt for cx, cy, txt in sorted(items, key=lambda it: it[0]) if cy >= 1300.0]
+                if stam_parts:
+                    sm = re.search(r"(\d+)\s*/\s*(\d+)", " ".join(stam_parts))
+                    if sm:
+                        stamina_cur = int(sm.group(1))
+                        stamina_max = int(sm.group(2))
+
+            if found_mod_this_attempt and stamina_cur is not None:
+                break
+
+        if not found_mod_this_attempt:
+            for up in (False, True):
+                try:
+                    w_items = _run_ocr_items(shot, (840, 1240, 1020, 1325), upscale=up)
+                except Exception:
+                    w_items = []
+                for _, _, txt in w_items:
+                    val = _parse_mod_token(txt)
+                    if val is not None:
+                        modules_vals.append(val)
+                        found_mod_this_attempt = True
+                        break
+                if found_mod_this_attempt:
+                    break
+
+        if attempt >= 1 and modules_vals:
+            break
+
+    resolved_modules = modules_vals[-1] if modules_vals else None
+    return resolved_modules, stamina_cur, stamina_max, last_shot
+
+
+def _summarize_telemetry_slice(telemetry_path: Path, start_offset: int) -> dict[str, Any]:
+    metrics: dict[str, Any] = {
+        "battles_count": 0,
+        "extreme_battles_count": 0,
+        "ego_overrides": 0,
+        "proactive_heals": 0,
+        "proactive_sp_egos": 0,
+        "casualties": 0,
+        "hopeless_aborts": 0,
+        "avg_battle_sec": 0.0,
+        "max_battle_sec": 0.0,
+    }
+    if not telemetry_path.is_file():
+        return metrics
+    try:
+        with open(telemetry_path, "rb") as f:
+            size = f.seek(0, os.SEEK_END)
+            seek_pos = start_offset if start_offset <= size else 0
+            f.seek(seek_pos)
+            chunk = f.read().decode("utf-8", errors="replace")
+    except OSError:
+        return metrics
+
+    durations: list[float] = []
+    for line in chunk.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        src = str(rec.get("source") or "")
+        if src == "extreme_battle":
+            metrics["extreme_battles_count"] += 1
+            metrics["ego_overrides"] += int(rec.get("ego_overrides", 0) or 0)
+            metrics["proactive_heals"] += int(rec.get("proactive_heals", 0) or 0)
+            metrics["proactive_sp_egos"] += int(rec.get("proactive_sp_egos", 0) or 0)
+            if str(rec.get("outcome") or "").lower() == "hopeless_abort":
+                metrics["hopeless_aborts"] += 1
+        else:
+            metrics["battles_count"] += 1
+            metrics["casualties"] += int(rec.get("casualties", 0) or 0)
+            if rec.get("elapsed_sec") is not None:
+                durations.append(float(rec["elapsed_sec"]))
+
+    if durations:
+        metrics["avg_battle_sec"] = round(sum(durations) / len(durations), 2)
+        metrics["max_battle_sec"] = round(max(durations), 2)
+    return metrics
+
+
+def _ocr_header_floor() -> int:
+    rt = _load_runtime()
+    auto = rt["auto"]
+    try:
+        lines = auto.find_text_element("", my_crop=(850, 140, 1710, 310), only_text=True)
+        if isinstance(lines, list):
+            joined = "".join(str(x) for x in lines)
+            m = re.search(r"(\d+)\s*层", joined)
+            if m:
+                val = int(m.group(1))
+                if 1 <= val <= 15:
+                    return val
+    except Exception:
+        pass
+    return 0
+
+
+def _display_socket_path(display: str) -> Path:
+    num = display.lstrip(":") or "2"
+    return Path(f"/tmp/.X11-unix/X{num}")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Run one Mirror Dungeon cycle with module gate & telemetry.")
+    parser.add_argument("--mode", choices=["farm_normal", "farm_hard", "endless_15f"], default="farm_hard")
+    parser.add_argument("--team", type=int, choices=[1, 2], default=1)
+    parser.add_argument(
+        "--starlight-preset",
+        choices=["none", "value", "balanced", "full_1", "full_2", "full_3"],
+        default="value",
+    )
+    parser.add_argument("--observe-gift", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument("--start-floor", type=int, default=0)
+    parser.add_argument("--resume-in-place", action="store_true")
+    parser.add_argument("--min-modules", type=int, default=10)
+    parser.add_argument("--max-minutes", type=float, default=55.0)
+    parser.add_argument("--display", default=":2", help="Isolated X11 display (default: :2)")
+    parser.add_argument(
+        "--out-dir",
+        default=None,
+        help="Output telemetry/screenshot directory (default: logs/ops/run_<timestamp>)",
+    )
+    args = parser.parse_args()
+
+    os.environ["AALC_ISOLATED_DISPLAY"] = args.display
+    socket_path = _display_socket_path(args.display)
+
+    out_dir = Path(args.out_dir) if args.out_dir else ROOT / "logs" / "ops" / f"run_{time.strftime('%Y%m%d_%H%M%S')}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    rt = _load_runtime()
+    auto = rt["auto"]
+    ScreenShot = rt["ScreenShot"]
+    cfg = rt["cfg"]
+    screen = rt["screen"]
+    ocr = rt["ocr"]
+    np = rt["np"]
+    make_enkephalin_module = rt["make_enkephalin_module"]
+    mirror_module = rt["mirror_module"]
+    Mirror = rt["Mirror"]
+    path_manager = rt["path_manager"]
+
+    _attach_stdout_logger()
+    _kill_other_runners()
+
+    # Guarantee in-memory overrides never flush back to config.yaml on disk.
+    cfg._save_config = lambda *a, **kw: None
+    cfg.save_config = lambda *a, **kw: None
+    cfg._schedule_save = lambda *a, **kw: None
+    cfg._save_now = lambda *a, **kw: None
+    cfg.save = lambda *a, **kw: None
+    cfg.flush = lambda *a, **kw: None
+
+    path_manager.initialize_paths(reset_eliminations=False)
+    screen.init_handle()
+    auto.input_handler.prepare()
+
+    run_t0 = time.monotonic()
+    modules_before: int | None = None
+    stam_cur: int | None = None
+    stam_max: int | None = None
+    shot_before = None
+
+    if args.resume_in_place:
+        shot_resume = ScreenShot.take_screenshot(gray=False)
+        if shot_resume is not None:
+            shot_resume.save(out_dir / "resume_before.png")
+            rw, rh = shot_resume.size
+            del rw
+            r_scale = rh / 1440.0
+            r_res = ocr.run(np.asarray(shot_resume.convert("RGB")))
+            r_txts_raw = getattr(r_res, "txts", None)
+            r_boxes_raw = getattr(r_res, "boxes", None)
+            r_txts = [str(t).strip() for t in r_txts_raw] if r_txts_raw is not None else []
+            r_boxes = list(r_boxes_raw) if r_boxes_raw is not None else []
+            if any(k in " ".join(r_txts) for k in ("迷宫进度", "Dungeon Progress")):
+                cont_pos = None
+                for t_it, b_it in zip(r_txts, r_boxes):
+                    if t_it in {"继续", "Continue"}:
+                        cont_pos = (
+                            int(round(sum(float(p[0]) for p in b_it) / len(b_it))),
+                            int(round(sum(float(p[1]) for p in b_it) / len(b_it))),
+                        )
+                        break
+                if cont_pos is None:
+                    cont_pos = (int(round(1280 * r_scale)), int(round(928 * r_scale)))
+                auto.mouse_click(cont_pos[0], cont_pos[1])
+                _emit(f"[RESUME_IN_PLACE] Dismissed pause dialog via 继续 pos={cont_pos}")
+                time.sleep(0.8)
+    else:
+        _ensure_in_lobby()
+        modules_before, stam_cur, stam_max, shot_before = read_lobby_resources()
+        if shot_before is not None:
+            shot_before.save(out_dir / "lobby_before.png")
+
+        if stam_cur is not None and stam_cur >= 20:
+            cfg.unsaved_set_value("skip_enkephalin", False)
+            try:
+                make_enkephalin_module(cancel=True, skip=False)
+            finally:
+                cfg.unsaved_set_value("skip_enkephalin", True)
+            time.sleep(0.6)
+            _ensure_in_lobby()
+            modules_before, stam_cur, stam_max, shot_after_conv = read_lobby_resources()
+            if shot_after_conv is not None:
+                shot_after_conv.save(out_dir / "lobby_before.png")
+
+        _emit(f"[PRE_CHECK] modules={modules_before} stamina={stam_cur}/{stam_max} min_modules={args.min_modules}")
+
+        if modules_before is None:
+            if shot_before is not None:
+                shot_before.save(out_dir / "lobby_ocr_failed.png")
+            summary = {
+                "mode": args.mode,
+                "team": int(args.team),
+                "starlight_preset": args.starlight_preset,
+                "opening_bonus": list(_STARLIGHT_PRESETS[args.starlight_preset]),
+                "opening_cost": sum(
+                    _STARLIGHT_BONUS_COSTS[i] * int(_STARLIGHT_PRESETS[args.starlight_preset][i]) for i in range(10)
+                ),
+                "observe_gift": bool(args.observe_gift),
+                "modules_before": None,
+                "stamina_before": None,
+                "outcome": "lobby_ocr_failed",
+                "elapsed_sec": round(time.monotonic() - run_t0, 2),
+            }
+            (out_dir / "cycle_summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            _emit(f"[CYCLE_SUMMARY] {json.dumps(summary, ensure_ascii=False)}")
+            return 21
+
+        if modules_before < int(args.min_modules):
+            if shot_before is not None:
+                shot_before.save(out_dir / "lobby_stop.png")
+            summary = {
+                "mode": args.mode,
+                "team": int(args.team),
+                "starlight_preset": args.starlight_preset,
+                "opening_bonus": list(_STARLIGHT_PRESETS[args.starlight_preset]),
+                "opening_cost": sum(
+                    _STARLIGHT_BONUS_COSTS[i] * int(_STARLIGHT_PRESETS[args.starlight_preset][i]) for i in range(10)
+                ),
+                "observe_gift": bool(args.observe_gift),
+                "modules_before": modules_before,
+                "stamina_before": f"{stam_cur}/{stam_max}" if stam_cur is not None else None,
+                "modules_after": modules_before,
+                "stamina_after": f"{stam_cur}/{stam_max}" if stam_cur is not None else None,
+                "outcome": "stopped_low_modules",
+                "elapsed_sec": round(time.monotonic() - run_t0, 2),
+            }
+            (out_dir / "cycle_summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            _emit(f"[CYCLE_SUMMARY] {json.dumps(summary, ensure_ascii=False)}")
+            return 20
+
+    # In-memory Mirror configuration (never modify config.yaml)
+    cfg.unsaved_set_value("hard_mirror", args.mode != "farm_normal")
+    cfg.endless_15f_mode = args.mode == "endless_15f"
+    cfg.unsaved_set_value("floor_3_exit", False)
+    cfg.unsaved_set_value("save_rewards", False)
+    cfg.unsaved_set_value("skip_enkephalin", True)
+    cfg.unsaved_set_value("experimental_rust_expert", True)
+    cfg.unsaved_set_value("experimental_record_keyframes", True)
+    cfg.unsaved_set_value("fight_to_last_man", args.mode == "endless_15f")
+
+    team_num = int(args.team)
+    base_team = cfg.teams.get(str(team_num)) or cfg.teams.get("1") or next(iter(cfg.teams.values()))
+    team_setting = base_team.model_copy(deep=True)
+    team_setting.team_number = team_num
+    if team_num == 2:
+        team_setting.team_system = 1  # bleed
+        team_setting.opening_items_system = 1
+        team_setting.second_system = True
+        team_setting.second_system_select = 7  # slash
+        team_setting.sinners_be_select = 12
+        team_setting.chosen_sinners = [1] * 12
+        # #1 良秀, #2 红派辛克莱(双槽暖机), #3 红派希斯, #4 红派格里高尔(障眼把戏), #5 红派以实玛利, #6 浮士德(液囊), #7 鸿璐
+        team_setting.sinner_order = [11, 6, 8, 1, 10, 7, 3, 5, 12, 2, 9, 4]
+        team_setting.defense_for_solo = False
+
+    opening_bonus = list(_STARLIGHT_PRESETS[args.starlight_preset])
+    opening_cost = sum(_STARLIGHT_BONUS_COSTS[i] * int(opening_bonus[i]) for i in range(10))
+    team_setting.opening_bonus = opening_bonus
+    team_setting.use_starlight = False
+    team_setting.shop_fuse_use_starlight = False
+    team_setting.observe_ego_gift = bool(args.observe_gift)
+    team_setting.reward_cards = True
+    team_setting.reward_cards_select = 0
+    team_setting.shopping_strategy = False
+    team_setting.aggressive_save_systems = True
+    team_setting.after_level_IV = True
+    team_setting.after_level_IV_select = 2
+    team_setting.second_system_action = [1, 1, 1, 1]
+    team_setting.do_not_heal = False
+    team_setting.skill_replacement = True
+    team_setting.max_keyword_refresh = 1
+    team_setting.max_normal_refresh = 2
+
+    m = Mirror(team_setting, team_num=team_num)
+    m.hard_mode = args.mode != "farm_normal"
+    m.endless_mode = args.mode == "endless_15f"
+    m.hard_reward_eligible = m.hard_mode
+    m.mirror_map.hard_mode = m.hard_mode
+    m.expert_advisor.hard_mode = m.hard_mode
+    m.expert_advisor.health_gate.use_starlight = False
+    m.shop.expert_advisor = m.expert_advisor
+    m.settle_on_hopeless = True
+    m._entry_starlight_shot_path = str(out_dir / "starlight_entry.png")
+    if int(args.start_floor) > 0:
+        m.floor = int(args.start_floor)
+        m.mirror_map.refresh_floor(m.floor)
+
+    telemetry_path = m.expert_advisor.memory_path.parent / "telemetry" / "battle_telemetry.jsonl"
+    telemetry_start_offset = telemetry_path.stat().st_size if telemetry_path.is_file() else 0
+
+    deadline = time.monotonic() + float(args.max_minutes) * 60.0
+    orig_take = auto.take_screenshot
+    orig_get_floor = mirror_module.get_floor
+    orig_back_menu = mirror_module.back_init_menu
+
+    class _CycleTimeout(Exception):
+        pass
+
+    class _DisplayLostError(Exception):
+        pass
+
+    missing_display_since: float | None = None
+    missing_shots = 0
+
+    def guarded_take(*a, **kw):
+        nonlocal missing_display_since, missing_shots
+        if time.monotonic() >= deadline:
+            raise _CycleTimeout(f"max_minutes={args.max_minutes} reached")
+        if not socket_path.exists():
+            missing_shots += 1
+            if missing_display_since is None:
+                missing_display_since = time.monotonic()
+            if missing_shots >= 3 or (time.monotonic() - missing_display_since) >= 30.0:
+                raise _DisplayLostError(f"isolated display {args.display} vanished")
+        shot = orig_take(*a, **kw)
+        if not socket_path.exists():
+            missing_shots += 1
+            if missing_display_since is None:
+                missing_display_since = time.monotonic()
+            if missing_shots >= 3 or (time.monotonic() - missing_display_since) >= 30.0:
+                raise _DisplayLostError(f"isolated display {args.display} vanished")
+        else:
+            missing_display_since = None
+            missing_shots = 0
+        return shot
+
+    def guarded_get_floor(previous_floor: int = 0, setting_assets: str = "mirror/road_in_mir/setting_assets.png") -> int:
+        hf = _ocr_header_floor()
+        if hf > 0:
+            return hf
+        rf = orig_get_floor(previous_floor, setting_assets)
+        return rf if rf > 0 else max(1, (previous_floor or 0) + 1)
+
+    def guarded_back_menu(*a, **kw):
+        kw["allow_restart"] = False
+        return orig_back_menu(*a, **kw)
+
+    auto.take_screenshot = guarded_take
+    mirror_module.get_floor = guarded_get_floor
+    mirror_module.back_init_menu = guarded_back_menu
+
+    max_floor_seen = max(0, int(args.start_floor))
+    orig_refresh = m.mirror_map.refresh_floor
+
+    def tracked_refresh(fl, *a, **kw):
+        nonlocal max_floor_seen
+        if fl and int(fl) > max_floor_seen:
+            max_floor_seen = int(fl)
+        return orig_refresh(fl, *a, **kw)
+
+    m.mirror_map.refresh_floor = tracked_refresh
+
+    outcome = "completed"
+    error_detail = ""
+    _emit(
+        f"[CYCLE_START] mode={args.mode} team={team_num} preset={args.starlight_preset} "
+        f"opening_cost={opening_cost} observe_gift={bool(args.observe_gift)} "
+        f"modules_before={modules_before} max_minutes={args.max_minutes}"
+    )
+    try:
+        res_ok = bool(m.run())
+        max_floor_seen = max(max_floor_seen, int(getattr(m, "floor", 0) or 0))
+        if getattr(m, "_request_forfeit_settle", False):
+            outcome = "hopeless_settled" if res_ok else "hopeless_forfeit_failed"
+        elif not res_ok:
+            outcome = "forfeited"
+    except _CycleTimeout as exc:
+        outcome = "timeout"
+        error_detail = str(exc)
+    except _DisplayLostError as exc:
+        outcome = "display_lost"
+        error_detail = str(exc)
+    except Exception as exc:
+        outcome = f"exception:{type(exc).__name__}"
+        error_detail = str(exc)
+    finally:
+        auto.take_screenshot = orig_take
+        mirror_module.get_floor = orig_get_floor
+        mirror_module.back_init_menu = orig_back_menu
+
+    max_floor_seen = max(max_floor_seen, int(getattr(m, "floor", 0) or 0))
+    if outcome != "display_lost" and socket_path.exists():
+        time.sleep(1.0)
+        _ensure_in_lobby()
+        modules_after, stam_after_cur, stam_after_max, shot_after = read_lobby_resources()
+        if shot_after is not None:
+            shot_after.save(out_dir / "lobby_after.png")
+    else:
+        modules_after, stam_after_cur, stam_after_max, shot_after = None, None, None, None
+
+    t_metrics = _summarize_telemetry_slice(telemetry_path, telemetry_start_offset)
+    entry_sl = getattr(m, "entry_starlight", None)
+    f1_sl = getattr(m, "floor1_starlight", None)
+    last_sl = getattr(m, "last_map_starlight", None)
+    net_sl = (last_sl - entry_sl) if (last_sl is not None and entry_sl is not None) else None
+
+    health_report = None
+    try:
+        health_report = m.expert_advisor.evaluate_floor_health(max(1, max_floor_seen))
+    except Exception:
+        pass
+
+    summary = {
+        "mode": args.mode,
+        "team": team_num,
+        "starlight_preset": args.starlight_preset,
+        "opening_bonus": opening_bonus,
+        "opening_cost": opening_cost,
+        "observe_gift": bool(args.observe_gift),
+        "modules_before": modules_before,
+        "modules_after": modules_after,
+        "stamina_before": f"{stam_cur}/{stam_max}" if stam_cur is not None else None,
+        "stamina_after": f"{stam_after_cur}/{stam_after_max}" if stam_after_cur is not None else None,
+        "entry_starlight": entry_sl,
+        "floor1_starlight": f1_sl,
+        "last_map_starlight": last_sl,
+        "net_starlight_est": net_sl,
+        "max_floor": max_floor_seen,
+        "pass_coins": getattr(m, "pass_coins", None),
+        "outcome": outcome,
+        "error_detail": error_detail,
+        "elapsed_sec": round(time.monotonic() - run_t0, 2),
+        "battle_total_time": round(float(getattr(m, "battle_total_time", 0.0) or 0.0), 2),
+        "shop_total_time": round(float(getattr(m, "shop_total_time", 0.0) or 0.0), 2),
+        "event_total_time": round(float(getattr(m, "event_total_time", 0.0) or 0.0), 2),
+        "find_road_total_time": round(float(getattr(m, "find_road_total_time", 0.0) or 0.0), 2),
+        "owned_gifts": list(getattr(m.expert_advisor, "owned_gifts", []) or []),
+        "trial_ledger": dict(getattr(m.expert_advisor, "trial_ledger", {}) or {}),
+        "health_gate": health_report,
+        "telemetry": t_metrics,
+        "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    (out_dir / "cycle_summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    _emit(f"[CYCLE_SUMMARY] {json.dumps(summary, ensure_ascii=False)}")
+    return 0 if outcome in {"completed", "hopeless_settled"} else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,281 @@
+"""Relaunch updated Limbus Company in isolated gamescope and reach clean Lobby."""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+EXIT_LOBBY_READY = 0
+EXIT_LAUNCH_DETECT_TIMEOUT = 1
+EXIT_MAINTENANCE_OR_OLD_CLIENT = 2
+EXIT_BROKEN_CUSTOM_LANG = 3
+EXIT_LOGIN_TIMEOUT = 4
+
+
+def _emit(msg: str) -> None:
+    sys.stdout.write(msg + "\n")
+    sys.stdout.flush()
+
+
+def launch_and_detect(out_dir: Path, display: str) -> bool:
+    """Ensure isolated gamescope display is running and reachable."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    relaunch_log = out_dir / "relaunch_updated.log"
+    env = {**os.environ, "AALC_ISOLATED_DISPLAY": display}
+    probe = subprocess.run(
+        [str(ROOT / ".venv/bin/python"), str(ROOT / "scripts/launch_isolated_limbus.py"), "--detect"],
+        cwd=str(ROOT),
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if probe.returncode == 0:
+        _emit(f"Reusing active isolated display: {probe.stdout.strip()}")
+        return True
+    with relaunch_log.open("w", encoding="utf-8") as log_f:
+        subprocess.Popen(
+            [str(ROOT / ".venv/bin/python"), str(ROOT / "scripts/launch_isolated_limbus.py"), "--launch"],
+            cwd=str(ROOT),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=log_f,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    for i in range(30):
+        r = subprocess.run(
+            [str(ROOT / ".venv/bin/python"), str(ROOT / "scripts/launch_isolated_limbus.py"), "--detect"],
+            cwd=str(ROOT),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if r.returncode == 0:
+            _emit(f"Detected isolated display after {(i + 1) * 3}s: {r.stdout.strip()}")
+            return True
+        time.sleep(3)
+    _emit("STATUS=LAUNCH_DETECT_TIMEOUT")
+    return False
+
+
+def ocr_pairs(ocr_obj: Any, img: Any) -> list[tuple[str, int, int]]:
+    """Extract (text, center_x, center_y) tuples safely from RapidOCR output."""
+    res = ocr_obj.run(img)
+    out: list[tuple[str, int, int]] = []
+    if res is None:
+        return out
+    txts = getattr(res, "txts", None)
+    boxes = getattr(res, "boxes", None)
+    if txts is None or boxes is None or len(txts) == 0 or len(boxes) == 0:
+        return out
+    for txt, box in zip(txts, boxes):
+        if box is None or len(box) < 3:
+            continue
+        cx = int((box[0][0] + box[2][0]) / 2)
+        cy = int((box[0][1] + box[2][1]) / 2)
+        out.append((str(txt).strip(), cx, cy))
+    return out
+
+
+def find_btn(
+    pairs: list[tuple[str, int, int]],
+    exact_labels: list[str],
+    w: int,
+    h: int,
+    max_y_frac: float = 0.92,
+) -> tuple[str, int, int] | None:
+    """Locate safe action button while excluding destructive labels."""
+    del w
+    for label in exact_labels:
+        for txt, cx, cy in pairs:
+            if cy > int(h * max_y_frac):
+                continue
+            if "清除" in txt or "语言" in txt or "放弃" in txt or "abandon" in txt.lower():
+                continue
+            if txt.strip().lower() == label.lower():
+                return (txt, cx, cy)
+    for label in exact_labels:
+        for txt, cx, cy in pairs:
+            if cy > int(h * max_y_frac):
+                continue
+            if "清除" in txt or "语言" in txt or "放弃" in txt or "abandon" in txt.lower():
+                continue
+            if label.lower() in txt.lower() and len(txt.strip()) <= max(8, len(label) + 4):
+                return (txt, cx, cy)
+    return None
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Relaunch Limbus Company in isolated display and reach clean Lobby.")
+    parser.add_argument("--display", default=":2", help="Isolated X11 display (default: :2)")
+    parser.add_argument(
+        "--out-dir",
+        default=str(ROOT / "logs" / "ops"),
+        help="Directory for relaunch logs and diagnostics (default: logs/ops)",
+    )
+    parser.add_argument("--timeout", type=float, default=300.0, help="Login timeout in seconds (default: 300)")
+    args = parser.parse_args()
+
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    diag_lobby = out_dir / "diag_updated_lobby.png"
+
+    if not launch_and_detect(out_dir=out_dir, display=args.display):
+        return EXIT_LAUNCH_DETECT_TIMEOUT
+
+    time.sleep(5)
+    os.environ["AALC_ISOLATED_DISPLAY"] = args.display
+
+    logging.getLogger("RapidOCR").setLevel(logging.WARNING)
+    from module.automation import auto
+    from module.logger import log
+    from module.ocr import ocr
+
+    log.setLevel(logging.WARNING)
+
+    t0 = time.monotonic()
+    last_action = ""
+    last_click_ts = 0.0
+    input_ready = False
+
+    while time.monotonic() - t0 < float(args.timeout):
+        elapsed = time.monotonic() - t0
+        img = auto.take_screenshot(gray=False)
+        if img is None:
+            time.sleep(5)
+            continue
+
+        if not input_ready:
+            try:
+                auto.prepare_input()
+                input_ready = True
+                _emit(f"t={elapsed:.0f}s Input prepared, frame size={img.size}")
+            except Exception as e:
+                _emit(f"t={elapsed:.0f}s prepare_input retry: {e}")
+                time.sleep(5)
+                continue
+
+        w, h = img.size
+        pairs = ocr_pairs(ocr, img)
+        txts = [t for t, _, _ in pairs]
+        joined = " | ".join(txts)
+        low = joined.lower()
+        nospc = low.replace(" ", "")
+
+        has_lobby_cn = "玻璃窗" in joined and "驾驶席" in joined
+        has_abandon = "放弃" in joined or "abandon" in low
+
+        if (
+            "当前游戏客户端不是最新版本" in joined
+            or "请更新客户端" in joined
+            or ((not has_lobby_cn) and ("维护" in joined or "maintenance" in low) and "今日不再显示" not in joined)
+        ):
+            img.save(diag_lobby)
+            _emit(f"STATUS=MAINTENANCE_OR_OLD_CLIENT sample={joined[:240]}")
+            return EXIT_MAINTENANCE_OR_OLD_CLIENT
+
+        # Broken custom language detection (English/Korean lobby)
+        if ("sinners" in low and ("drive" in low or "window" in low)) or ("수감자" in joined and "운전석" in joined):
+            img.save(diag_lobby)
+            _emit(f"STATUS=BROKEN_CUSTOM_LANG sample={joined[:240]}")
+            return EXIT_BROKEN_CUSTOM_LANG
+
+        # Clean Lobby check BEFORE download/notice checks unless a modal overlay exists
+        has_modal_words = any(k in joined for k in ("确认", "关闭", "今日不再显示", "领取", "下载", "更新", "资源")) or any(
+            k in low for k in ("download", "confirm")
+        )
+        has_loading = "nowloading" in nospc or "小贴士" in joined or "loading" in nospc or "connecting" in nospc
+
+        if has_lobby_cn and (not has_loading) and (not has_modal_words):
+            time.sleep(2.0)
+            img2 = auto.take_screenshot(gray=False) or img
+            img2.save(diag_lobby)
+            pairs2 = ocr_pairs(ocr, img2)
+            _emit(f"STATUS=LOBBY_READY elapsed={elapsed:.1f}s size={img2.size}")
+            _emit("OCR_SAMPLE: " + " | ".join(t for t, _, _ in pairs2[:28])[:320])
+            return EXIT_LOBBY_READY
+
+        # Throttle clicks to avoid double-triggering animations/downloads
+        can_click = (time.monotonic() - last_click_ts) >= 8.0
+
+        # 1. In-game download / update confirmation modal
+        if (any(k in joined for k in ("下载", "更新", "资源")) or "download" in low) and (not has_abandon):
+            btn = find_btn(pairs, ["确认", "确定", "Confirm", "OK"], w, h)
+            if btn and can_click:
+                _emit(f"t={elapsed:.0f}s Clicking download modal btn={btn}")
+                auto.mouse_click(btn[1], btn[2])
+                last_click_ts = time.monotonic()
+                last_action = f"dl_btn:{btn[0]}"
+            elif last_action != "dl_wait":
+                _emit(f"t={elapsed:.0f}s In-game download/progress: {joined[:180]}")
+                last_action = "dl_wait"
+            time.sleep(5)
+            continue
+
+        # 2. Notice / event / login popup (with Lobby possibly visible underneath)
+        if (
+            any(k in joined for k in ("公告", "今日不再显示", "领取", "通知", "签到", "补偿", "奖励"))
+            or (has_lobby_cn and ("关闭" in joined or "确认" in joined or "确定" in joined))
+        ) and (not has_abandon):
+            btn = find_btn(pairs, ["关闭", "领取", "确认", "确定", "OK", "Close"], w, h)
+            if btn and can_click:
+                _emit(f"t={elapsed:.0f}s Dismissing popup btn={btn}")
+                auto.mouse_click(btn[1], btn[2])
+                last_click_ts = time.monotonic()
+                last_action = f"popup:{btn[0]}"
+            elif can_click and not btn:
+                sx, sy = max(40, int(w * 0.04)), max(120, int(h * 0.22))
+                _emit(f"t={elapsed:.0f}s Dismissing popup via safe edge ({sx},{sy}) texts={joined[:160]}")
+                auto.mouse_click(sx, sy)
+                last_click_ts = time.monotonic()
+                last_action = "popup_edge"
+            time.sleep(5)
+            continue
+
+        # 3. Title screen
+        if (
+            ("touchtostart" in nospc or "点击屏幕" in joined or "点击开始" in joined or "steam" in low)
+            and (not has_lobby_cn)
+            and (not has_loading)
+        ):
+            if can_click:
+                cx, cy = w // 2, h // 2
+                _emit(f"t={elapsed:.0f}s Title screen -> click center ({cx},{cy})")
+                auto.mouse_click(cx, cy)
+                last_click_ts = time.monotonic()
+                last_action = "title_click"
+            time.sleep(5)
+            continue
+
+        # Loading / intermediate frame
+        state_tag = f"wait:{joined[:80]}"
+        if state_tag != last_action:
+            _emit(f"t={elapsed:.0f}s Waiting screen: {joined[:160]}")
+            last_action = state_tag
+        time.sleep(5)
+
+    img = auto.take_screenshot(gray=False)
+    if img is not None:
+        img.save(diag_lobby)
+        pairs = ocr_pairs(ocr, img)
+        _emit("LAST_OCR: " + " | ".join(t for t, _, _ in pairs[:28])[:300])
+    _emit("STATUS=LOGIN_TIMEOUT")
+    return EXIT_LOGIN_TIMEOUT
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
