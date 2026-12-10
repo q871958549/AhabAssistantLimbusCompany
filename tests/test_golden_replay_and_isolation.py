@@ -2161,6 +2161,144 @@ def test_detect_screen_phase_tight_card_fallback_when_wide_ocr_empty(monkeypatch
     assert extreme_battle._detect_screen_phase(frame, 1.0) == "select"
 
 
+def test_isolated_display_missing_socket_raises_without_game_win_error(tmp_path: Path, monkeypatch) -> None:
+    """隔离显示套接字消失后截图应在阈限内抛出 withOutGameWinError，恢复正常帧时计数清零。"""
+    import threading
+
+    from PIL import Image
+
+    from module.automation import automation as auto_mod
+    from module.automation import isolated_display as iso_mod
+    from module.my_error.my_error import withOutGameWinError
+
+    sock_dir = tmp_path / "x11"
+    sock_dir.mkdir()
+    assert iso_mod.is_isolated_display_socket_alive(":2", socket_dir=sock_dir) is False
+    (sock_dir / "X2").touch()
+    assert iso_mod.is_isolated_display_socket_alive(":2", socket_dir=sock_dir) is True
+
+    inst = auto_mod.Automation.__new__(auto_mod.Automation)
+    inst._screenshot_lock = threading.RLock()
+    inst._latest_screenshot = None
+    inst._latest_screenshot_monotonic = 0.0
+    inst._stop_event = threading.Event()
+    inst.screenshot = None
+    inst.last_screenshot_time = 0.0
+    inst._iso_missing_since = None
+    inst._iso_missing_count = 0
+
+    clock = [100.0]
+    alive = [True]
+    frame_ok = Image.new("L", (64, 64), 10)
+
+    monkeypatch.setattr(auto_mod, "get_isolated_x11_display", lambda: ":2")
+    monkeypatch.setattr(auto_mod, "is_isolated_display_socket_alive", lambda iso: alive[0])
+    monkeypatch.setattr(auto_mod.ScreenShot, "take_screenshot", staticmethod(lambda gray=True: frame_ok if alive[0] else None))
+    monkeypatch.setattr(auto_mod.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(auto_mod.time, "time", lambda: clock[0])
+    monkeypatch.setattr(inst, "sleep", lambda s: clock.__setitem__(0, clock[0] + s))
+
+    assert inst.take_screenshot() is frame_ok
+    alive[0] = False
+    for _ in range(4):
+        clock[0] += 4.0
+        assert inst.take_screenshot() is None
+    clock[0] += 4.0  # 5th miss & >=15s elapsed -> fail-fast
+    try:
+        inst.take_screenshot()
+        raise AssertionError("expected withOutGameWinError")
+    except withOutGameWinError:
+        pass
+
+    # Recovery frame resets counters
+    alive[0] = True
+    clock[0] += 2.0
+    assert inst.take_screenshot() is frame_ok
+    assert inst._iso_missing_count == 0
+    assert inst._iso_missing_since is None
+
+
+def test_launch_isolated_limbus_appmanifest_update_detection_and_clear(tmp_path: Path) -> None:
+    """appmanifest 待更新判定与延迟更新时间清零门控应准确识别周四补丁队列。"""
+    from scripts import launch_isolated_limbus as launch_mod
+
+    acf = tmp_path / "appmanifest_1973530.acf"
+    acf.write_text(
+        '"AppState"\n{\n\t"appid"\t\t"1973530"\n\t"StateFlags"\t\t"6"\n\t"buildid"\t\t"27030324"\n'
+        '\t"TargetBuildID"\t\t"27252913"\n\t"AutoUpdateBehavior"\t\t"0"\n\t"ScheduledAutoUpdate"\t\t"1796893459"\n}\n',
+        encoding="utf-8",
+    )
+    manifest = launch_mod.parse_appmanifest(acf)
+    assert launch_mod.is_appmanifest_update_pending(manifest) is True
+    assert launch_mod.clear_scheduled_auto_update(acf) is True
+    assert acf.with_suffix(".acf.bak").is_file()
+    updated = launch_mod.parse_appmanifest(acf)
+    assert updated["ScheduledAutoUpdate"] == "0"
+    assert updated["AutoUpdateBehavior"] == "2"
+    assert launch_mod.clear_scheduled_auto_update(acf) is False
+
+    acf_ready = tmp_path / "ready.acf"
+    acf_ready.write_text(
+        '"AppState"\n{\n\t"StateFlags"\t\t"4"\n\t"buildid"\t\t"27252913"\n\t"TargetBuildID"\t\t"27252913"\n}\n',
+        encoding="utf-8",
+    )
+    assert launch_mod.is_appmanifest_update_pending(launch_mod.parse_appmanifest(acf_ready)) is False
+
+
+def test_back_init_menu_handles_outdated_client_and_active_download_ocr(monkeypatch) -> None:
+    """back_init_menu OCR 补丁守卫应识别旧版本、正在下载及安全确认下载，并避开放弃文字。"""
+    from tasks.base import back_init_menu as back_mod
+
+    clicks = []
+    monkeypatch.setattr(back_mod.auto, "mouse_click", lambda x, y: clicks.append((x, y)))
+    monkeypatch.setattr(back_mod.auto, "sleep", lambda _s: None)
+
+    assert (
+        back_mod._handle_patch_or_download_overlay_ocr(
+            ["当前游戏客户端不是最新版本。", "请更新客户端。", "关闭"],
+            [[[100, 100], [300, 100], [300, 140], [100, 140]]] * 3,
+            2560,
+            1440,
+        )
+        == "outdated_client"
+    )
+    assert (
+        back_mod._handle_patch_or_download_overlay_ocr(
+            ["11.57 MB/S", "DOWNLOADING UPDATE 89.45% 0/1", "NOW LOADING..."],
+            [[[100, 100], [300, 100], [300, 140], [100, 140]]] * 3,
+            2560,
+            1440,
+        )
+        == "downloading"
+    )
+    res_dl = back_mod._handle_patch_or_download_overlay_ocr(
+        ["需要下载2.56GB的数据。", "确认", "清除所有缓存"],
+        [
+            [[800, 600], [1400, 600], [1400, 660], [800, 660]],
+            [[1450, 900], [1530, 900], [1530, 940], [1450, 940]],
+            [[2100, 1360], [2300, 1360], [2300, 1400], [2100, 1400]],
+        ],
+        2560,
+        1440,
+    )
+    assert res_dl == "confirm_download"
+    assert clicks == [(1490, 920)]
+
+    clicks.clear()
+    res_abandon = back_mod._handle_patch_or_download_overlay_ocr(
+        ["是否放弃需要下载的数据", "确认"],
+        [
+            [[800, 600], [1400, 600], [1400, 660], [800, 660]],
+            [[1450, 900], [1530, 900], [1530, 940], [1450, 940]],
+        ],
+        2560,
+        1440,
+    )
+    assert res_abandon == "none"
+    assert clicks == []
+
+
+
 
 
 

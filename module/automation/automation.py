@@ -19,10 +19,11 @@ from utils.singletonmeta import SingletonMeta
 
 from ..config import cfg
 from ..logger import log
-from ..my_error.my_error import ScriptStopInterrupt
+from ..my_error.my_error import ScriptStopInterrupt, withOutGameWinError
 from ..ocr import ocr
-from ..platform_compat import IS_WINDOWS
+from ..platform_compat import IS_WINDOWS, get_isolated_x11_display
 from .input_handlers import AbstractInput
+from .isolated_display import is_isolated_display_socket_alive
 from .screenshot import ScreenShot
 
 # ponytail: 交互门最长关闭时间。监控线程卡在持久弹窗上时,超时放行业务输入,
@@ -61,6 +62,26 @@ class Automation(metaclass=SingletonMeta):
         self.last_screenshot_time = 0
         self.last_click_time = 0
         self.model = "clam"
+        self._iso_missing_since: float | None = None
+        self._iso_missing_count: int = 0
+
+    def _check_isolated_display_lost(self) -> None:
+        """在隔离模式下连续检测到显示套接字消失时快速失败，防止空转。"""
+        iso = get_isolated_x11_display()
+        if not iso or is_isolated_display_socket_alive(iso):
+            self._iso_missing_since = None
+            self._iso_missing_count = 0
+            return
+        now = time.monotonic()
+        missing_count = int(getattr(self, "_iso_missing_count", 0)) + 1
+        missing_since = getattr(self, "_iso_missing_since", None)
+        if missing_since is None:
+            missing_since = now
+            self._iso_missing_since = missing_since
+        self._iso_missing_count = missing_count
+        if (missing_count >= 5 and (now - missing_since) >= 15.0) or missing_count >= 15:
+            log.error(f"隔离显示 {iso} 套接字已消失（游戏窗口已退出），立即中止当前任务避免空转")
+            raise withOutGameWinError(f"隔离显示 {iso} 已关闭（游戏窗口已退出）")
 
     def init_input(self):
         """初始化输入处理器，将输入操作如点击、拖动等绑定至实例变量"""
@@ -441,15 +462,24 @@ class Automation(metaclass=SingletonMeta):
                     result = ScreenShot.take_screenshot(gray)
                     self._remember_screenshot(result)
                 if result:
+                    self._iso_missing_since = None
+                    self._iso_missing_count = 0
                     self.screenshot = result
                     self.last_screenshot_time = time.time()
                     return result
                 else:
+                    self._check_isolated_display_lost()
                     return None
+            except withOutGameWinError:
+                raise
             except Exception as e:
                 log.error(f"截图失败:{e}")
+                self._check_isolated_display_lost()
             self.sleep(1)
             if time.time() - start_time > 60:
+                if iso := get_isolated_x11_display():
+                    log.error(f"隔离显示 {iso} 截图超时 60s，停止任务避免空转")
+                    raise withOutGameWinError(f"隔离显示 {iso} 截图超时 60s")
                 log.error("截图超时，尝试重启游戏")
                 from module.game_and_screen import screen
                 from module.platform_compat import IS_WINDOWS, kill_pid

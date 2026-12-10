@@ -120,10 +120,25 @@ def format_steam_launch_options(
     return " ".join(args) + " -- %command%"
 
 
+def is_isolated_display_socket_alive(
+    display_name: str | None = None,
+    socket_dir: Path = Path("/tmp/.X11-unix"),
+) -> bool:
+    """检查隔离 X11/XWayland 显示套接字是否仍存活，避免 gamescope 退出后截图无限空转。"""
+    target = (display_name if display_name is not None else (resolve_isolated_display() or "")).strip()
+    if not target or not target.startswith(":"):
+        return True
+    disp_num = target[1:].split(".", 1)[0]
+    if not disp_num.isdigit():
+        return True
+    return (socket_dir / f"X{disp_num}").exists()
+
+
 __all__ = [
     "build_gamescope_launch_args",
     "detect_limbus_isolated_display",
     "format_steam_launch_options",
+    "is_isolated_display_socket_alive",
     "parse_proc_environ",
     "resolve_isolated_display",
 ]

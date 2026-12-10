@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -131,11 +132,123 @@ def _ensure_steam_running(timeout: float = 45.0) -> bool:
     return False
 
 
+def parse_appmanifest(acf_path: Path) -> dict[str, str]:
+    """解析 Steam appmanifest_*.acf 中的键值对。"""
+    try:
+        txt = acf_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return {}
+    return dict(re.findall(r'"([^"]+)"\s+"([^"]*)"', txt))
+
+
+def is_appmanifest_update_pending(manifest: dict[str, str]) -> bool:
+    """判断 Steam manifest 是否显示存在待安装/未完成的客户端更新。"""
+    flags = str(manifest.get("StateFlags", "")).strip()
+    if flags and flags != "4":
+        return True
+    target_build = str(manifest.get("TargetBuildID", "")).strip()
+    cur_build = str(manifest.get("buildid", "")).strip()
+    return bool(target_build and cur_build and target_build != cur_build)
+
+
+def clear_scheduled_auto_update(acf_path: Path) -> bool:
+    """清除延迟更新时间戳并设为高优先级立即更新，必要时备份原 manifest。"""
+    orig = acf_path.read_text(encoding="utf-8")
+    new_txt, _ = re.subn(r'("ScheduledAutoUpdate"\s+")[0-9]+(")', r'"ScheduledAutoUpdate"\t\t"0"', orig)
+    new_txt, _ = re.subn(r'("AutoUpdateBehavior"\s+")[0-9]+(")', r'"AutoUpdateBehavior"\t\t"2"', new_txt)
+    if new_txt == orig:
+        return False
+    shutil.copy2(acf_path, acf_path.with_suffix(".acf.bak"))
+    acf_path.write_text(new_txt, encoding="utf-8")
+    return True
+
+
+def _shutdown_steam_gracefully(timeout: float = 30.0) -> bool:
+    """发送 `steam -shutdown` 优雅关闭宿主 Steam（严禁使用 SIGKILL）。"""
+    steam_bin = shutil.which("steam")
+    if steam_bin is None:
+        return False
+    try:
+        subprocess.run(
+            [steam_bin, "-shutdown"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    deadline = time.monotonic() + max(5.0, float(timeout))
+    while time.monotonic() < deadline:
+        pg = subprocess.run(["pgrep", "-f", "steamrt64/steam"], capture_output=True, text=True, check=False)
+        if not _is_steam_running() and pg.returncode != 0:
+            return True
+        time.sleep(1.0)
+    return False
+
+
+def ensure_steam_app_updated(
+    steamapps_dir: Path,
+    app_id: str = LIMBUS_APP_ID,
+    timeout: float = 300.0,
+) -> bool:
+    """在启动隔离游戏前门控：若检测到待更新，清除调度延迟、重启 Steam 并等待更新完成。"""
+    acf_path = steamapps_dir / f"appmanifest_{app_id}.acf"
+    if not acf_path.is_file():
+        return True
+    manifest = parse_appmanifest(acf_path)
+    if not is_appmanifest_update_pending(manifest):
+        return True
+
+    limbus_running = subprocess.run(
+        ["pgrep", "-f", "LimbusCompany.exe"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if limbus_running.returncode == 0:
+        sys.stderr.write("警告：检测到 LimbusCompany.exe 仍在运行且存在待更新，拒绝在锁定状态下更新。\n")
+        return False
+
+    if manifest.get("ScheduledAutoUpdate", "0") != "0" or manifest.get("AutoUpdateBehavior", "0") != "2":
+        sys.stdout.write("检测到 Steam 延迟自动更新，正在优雅重启 Steam 以强制立即更新...\n")
+        if not _shutdown_steam_gracefully(timeout=30.0):
+            sys.stderr.write("错误：宿主 Steam 在 30s 内未优雅退出。\n")
+            return False
+        clear_scheduled_auto_update(acf_path)
+        if not _ensure_steam_running():
+            sys.stderr.write("错误：重启宿主 Steam 超时。\n")
+            return False
+        time.sleep(5.0)
+
+    t0 = time.monotonic()
+    zero_start = t0
+    deadline = t0 + max(10.0, float(timeout))
+    while time.monotonic() < deadline:
+        cur = parse_appmanifest(acf_path)
+        if not is_appmanifest_update_pending(cur):
+            time.sleep(2.0)
+            if not is_appmanifest_update_pending(parse_appmanifest(acf_path)):
+                return True
+        if cur.get("BytesDownloaded", "") not in ("", "0") or cur.get("StateFlags", "") != "6":
+            zero_start = time.monotonic()
+        if cur.get("StateFlags", "") == "6" and cur.get("BytesDownloaded", "") in ("", "0"):
+            if time.monotonic() - zero_start >= 60.0:
+                sys.stderr.write(f"错误：Steam 更新 {app_id} 在 StateFlags=6 且未开始下载状态停滞超过 60s。\n")
+                return False
+        time.sleep(4.0)
+    sys.stderr.write(f"错误：等待 Steam 更新 {app_id} 超时 ({timeout:.0f}s)。\n")
+    return False
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="零抢鼠标：在独立 Gamescope XWayland 内运行 Limbus Company")
     parser.add_argument("--print-steam-options", action="store_true", help="输出 Steam 启动选项（推荐永久写入 Steam 属性）")
     parser.add_argument("--detect", action="store_true", help="探测当前是否已有隔离显示器中的 Limbus 实例")
     parser.add_argument("--launch", action="store_true", help="通过 gamescope + SteamLinuxRuntime 拉起 Limbus Company")
+    parser.add_argument("--skip-update-check", action="store_true", help="跳过启动前 Steam manifest 更新门控")
+    parser.add_argument("--update-only", action="store_true", help="仅检查并等待 Steam 更新完成，不启动游戏")
     parser.add_argument("--game-width", type=int, default=2560)
     parser.add_argument("--game-height", type=int, default=1440)
     parser.add_argument("--output-width", type=int, default=1920)
@@ -150,6 +263,13 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         sys.stdout.write("未检测到运行在独立 DISPLAY 上的 Limbus 实例。\n")
         return 1
+
+    if args.update_only:
+        paths = _find_steam_paths()
+        if paths is None:
+            sys.stderr.write("错误：未找到 Proton - Experimental / LimbusCompany.exe / compatdata/1973530。\n")
+            return 2
+        return 0 if ensure_steam_app_updated(paths["steamapps_dir"]) else 3
 
     if args.print_steam_options or not args.launch:
         sys.stdout.write(
@@ -177,6 +297,10 @@ def main(argv: list[str] | None = None) -> int:
     if paths is None:
         sys.stderr.write("错误：未找到 Proton - Experimental / LimbusCompany.exe / compatdata/1973530。\n")
         return 2
+
+    if not args.skip_update_check and not ensure_steam_app_updated(paths["steamapps_dir"]):
+        sys.stderr.write("错误：Steam 客户端更新未完成或已停滞，拒绝启动旧版本游戏。\n")
+        return 3
 
     proton_bin = paths["proton_bin"]
     exe_path = paths["exe_path"]

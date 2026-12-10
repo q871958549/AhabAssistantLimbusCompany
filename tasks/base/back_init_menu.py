@@ -83,6 +83,46 @@ def dismiss_battle_defeat_modal() -> bool:
     log.info("[DefeatModal] OCR识别全灭弹窗，点击「重试关卡」+「确认」重试本关")
     return True
 
+def _handle_patch_or_download_overlay_ocr(
+    p_txts: list[str],
+    p_boxes: list,
+    width: int,
+    height: int,
+) -> str:
+    """识别返回主界面过程中的客户端版本过旧、资源确认弹窗与包体下载中状态。"""
+    joined = " ".join(p_txts)
+    low = joined.lower()
+    if (
+        "当前游戏客户端不是最新版本" in joined
+        or "请更新客户端" in joined
+        or ("client" in low and "latest version" in low)
+    ):
+        log.warning("检测到客户端版本过旧弹窗，需先完成 Steam 更新，中止返回主界面")
+        return "outdated_client"
+    if "downloading update" in low or "正在下载" in joined or ("mb/s" in low and "%" in joined):
+        return "downloading"
+    if (
+        "需要下载" in joined
+        or "下载追加" in joined
+        or ("下载" in joined and "数据" in joined)
+        or ("download" in low and "gb" in low)
+    ) and ("放弃" not in joined and "abandon" not in low):
+        for t_item, b_item in zip(p_txts, p_boxes):
+            if str(t_item).strip() not in ("确认", "确定", "Confirm", "OK"):
+                continue
+            try:
+                cx_b = int(round(sum(float(p[0]) for p in b_item) / len(b_item)))
+                cy_b = int(round(sum(float(p[1]) for p in b_item) / len(b_item)))
+            except Exception:
+                continue
+            if cy_b < 0.90 * height:
+                auto.mouse_click(cx_b, cy_b)
+                auto.sleep(1.5)
+                log.info(f"检测到热更新资源下载确认弹窗，已点击「{t_item}」({cx_b},{cy_b})")
+                return "confirm_download"
+    return "none"
+
+
 @begin_and_finish_time_log(task_name="返回主界面")
 def back_init_menu(*, allow_restart: bool = True):
     loop_count = LOOP_COUNT
@@ -166,6 +206,23 @@ def back_init_menu(*, allow_restart: bool = True):
                 p_txts = [str(t).strip() for t in p_txts_raw] if p_txts_raw is not None else []
                 p_boxes = list(p_boxes_raw) if p_boxes_raw is not None else []
                 p_joined = " ".join(p_txts)
+                patch_state = _handle_patch_or_download_overlay_ocr(
+                    p_txts,
+                    p_boxes,
+                    int(pause_arr.shape[1]),
+                    int(pause_arr.shape[0]),
+                )
+                if patch_state == "outdated_client":
+                    return False
+                if patch_state == "downloading":
+                    recovery_started_at = monotonic()
+                    loop_count = LOOP_COUNT
+                    auto.sleep(2.0)
+                    continue
+                if patch_state == "confirm_download":
+                    recovery_started_at = monotonic()
+                    loop_count = LOOP_COUNT
+                    continue
                 if "迷宫进度" in p_joined or "Dungeon Progress" in p_joined:
                     clicked_win = False
                     for t_item, b_item in zip(p_txts, p_boxes):
