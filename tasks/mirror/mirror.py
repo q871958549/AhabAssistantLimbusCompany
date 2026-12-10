@@ -879,6 +879,13 @@ class Mirror:
             if auto.click_element("event/skip_assets.png", times=6):
                 self.event_handling()
                 continue
+            if (
+                auto.find_element("event/choices_assets.png")
+                or auto.find_element("event/select_first_option_assets.png")
+                or auto.find_element("event/perform_the_check_feature_assets.png")
+            ):
+                self.event_handling()
+                continue
 
             # 商店事件（兼容已在治疗/单人复活/结果子界面断线续跑）
             if (

@@ -2375,6 +2375,55 @@ def test_back_init_menu_dismisses_settings_modal_before_returning_lobby(monkeypa
     assert clicks == []
 
 
+def test_extreme_battle_handles_mid_battle_abnormality_choice_event(monkeypatch) -> None:
+    """极难战斗中途触发异想体检定或选项事件时，_handle_mid_battle_event_if_present 应正确推进。"""
+    from tasks.event import event_handling
+
+    present = set()
+    clicked = []
+    calls = []
+
+    monkeypatch.setattr(extreme_battle.auto, "find_element", lambda target, **_kw: target in present)
+    monkeypatch.setattr(
+        extreme_battle.auto,
+        "click_element",
+        lambda target, **_kw: (clicked.append(target) or True) if target in present else False,
+    )
+    monkeypatch.setattr(extreme_battle.auto, "sleep", lambda _s: None)
+    monkeypatch.setattr(event_handling, "click_option_avoiding_unknown", lambda: calls.append("avoid_unknown") or True)
+    monkeypatch.setattr(event_handling, "decision_event_handling", lambda: calls.append("decision") or True)
+
+    # 1. Choice event
+    present.clear()
+    present.add("event/choices_assets.png")
+    assert extreme_battle._handle_mid_battle_event_if_present() is True
+    assert calls == ["avoid_unknown"]
+
+    # 2. Abnormality check event + commence button
+    present.clear()
+    calls.clear()
+    clicked.clear()
+    present.update({"event/perform_the_check_feature_assets.png", "event/commence_assets.png"})
+    assert extreme_battle._handle_mid_battle_event_if_present() is True
+    assert calls == ["decision"]
+    assert clicked == ["event/commence_assets.png"]
+
+    # 3. Continue button only
+    present.clear()
+    calls.clear()
+    clicked.clear()
+    present.add("event/continue_assets.png")
+    assert extreme_battle._handle_mid_battle_event_if_present() is True
+    assert clicked == ["event/continue_assets.png"]
+
+    # 4. Normal battle screen (no event templates)
+    present.clear()
+    calls.clear()
+    clicked.clear()
+    assert extreme_battle._handle_mid_battle_event_if_present() is False
+
+
+
 
 
 

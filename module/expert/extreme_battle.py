@@ -1484,6 +1484,48 @@ def _submit_battle_turn(scale: float, *, same_turn_streak: int = 0) -> None:
     time.sleep(5.5)
 
 
+def _handle_mid_battle_event_if_present() -> bool:
+    """处理集中极难战斗中途弹出的异想体事件/检定与选择选项，防止 165s 卡死超时。"""
+    find_fn = getattr(auto, "find_element", None)
+    click_fn = getattr(auto, "click_element", None)
+    if not callable(find_fn) or not callable(click_fn):
+        return False
+    sleep_fn = getattr(auto, "sleep", time.sleep)
+    from tasks.event import event_handling
+
+    if find_fn("event/perform_the_check_feature_assets.png"):
+        event_handling.decision_event_handling()
+        for btn in ("event/commence_assets.png", "event/proceed_assets.png", "event/continue_assets.png"):
+            if click_fn(btn):
+                break
+        sleep_fn(0.5)
+        return True
+    if find_fn("event/choices_assets.png") or find_fn("event/select_first_option_assets.png"):
+        if not event_handling.click_option_avoiding_unknown():
+            (
+                click_fn("event/select_first_option_assets.png")
+                or click_fn("event/continue_assets.png")
+                or click_fn("event/proceed_assets.png")
+                or click_fn("event/commence_assets.png")
+            )
+        sleep_fn(0.6)
+        return True
+    for btn in (
+        "event/commence_battle_assets.png",
+        "event/commence_assets.png",
+        "event/proceed_assets.png",
+        "event/continue_assets.png",
+    ):
+        if click_fn(btn):
+            sleep_fn(0.5)
+            return True
+    if find_fn("event/skip_assets.png") and find_fn("battle/in_mirror_assets.png"):
+        click_fn("event/skip_assets.png", times=3)
+        sleep_fn(0.4)
+        return True
+    return False
+
+
 def run_extreme_battle(
     floor: int,
     *,
@@ -1557,20 +1599,32 @@ def run_extreme_battle(
             phase = _detect_screen_phase(frame, scale)
             if phase in {"select", "victory", "defeat"}:
                 break
-            if miss_count % 2 == 0 and (
-                auto.find_element("mirror/road_in_mir/legend_assets.png", take_screenshot=True)
-                or auto.find_element("mirror/road_in_mir/select_encounter_reward_card_assets.png")
-                or auto.find_element("battle/battle_finish_confirm_assets.png")
-                or auto.find_element("mirror/shop/shop_coins_assets.png")
-                or auto.find_element("event/skip_assets.png")
-                or auto.find_element("mirror/theme_pack/feature_theme_pack_assets.png")
-                or auto.find_element("mirror/infinity_mirror_assets.png")
-                or auto.find_element("mirror/claim_reward/battle_statistics_assets.png")
-                or auto.find_element("mirror/claim_reward/claim_rewards_assets.png")
-                or auto.find_element("mirror/claim_reward/complete_mirror_100%_assets.png")
-            ):
-                phase = "victory"
-                break
+            if miss_count % 2 == 0:
+                take_fn = getattr(auto, "take_screenshot", None)
+                if callable(take_fn):
+                    take_fn()
+                if _handle_mid_battle_event_if_present():
+                    log.info(f"[ExtremeBattle F{summary.floor}] 检测到战中异想体事件/选项，已推进并重置回合等待计时")
+                    deadline = time.monotonic() + cfg_obj.turn_poll_timeout_sec
+                    miss_count = 0
+                    continue
+                if (
+                    auto.find_element("mirror/road_in_mir/legend_assets.png")
+                    or auto.find_element("mirror/road_in_mir/select_encounter_reward_card_assets.png")
+                    or auto.find_element("battle/battle_finish_confirm_assets.png")
+                    or auto.find_element("mirror/shop/shop_coins_assets.png")
+                    or (
+                        auto.find_element("event/skip_assets.png")
+                        and not auto.find_element("battle/in_mirror_assets.png")
+                    )
+                    or auto.find_element("mirror/theme_pack/feature_theme_pack_assets.png")
+                    or auto.find_element("mirror/infinity_mirror_assets.png")
+                    or auto.find_element("mirror/claim_reward/battle_statistics_assets.png")
+                    or auto.find_element("mirror/claim_reward/claim_rewards_assets.png")
+                    or auto.find_element("mirror/claim_reward/complete_mirror_100%_assets.png")
+                ):
+                    phase = "victory"
+                    break
             miss_count += 1
             if turn > 1 and miss_count >= 8 and miss_count % 2 == 0 and auto.find_element("battle/in_mirror_assets.png") is False:
                 # 若战斗 UI 已完全退出到结算或大地图
