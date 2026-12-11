@@ -221,6 +221,82 @@ def _safe_ocr(crop_bgr: np.ndarray, ocr_fn: Callable[[np.ndarray], Any] | None =
     return tokens, centers
 
 
+# 敌方/角色详情检查抽屉（Enemy/Unit Detail Inspection Drawer）标记：
+# 误点异想体 Boss 本体后从左侧弹出的观察面板会遮挡全部战斗控件。
+_BATTLE_DETAIL_EXCLUSIVE_MARKERS: tuple[str, ...] = ("浏览图鉴", "观察等级", "observation level", "story log")
+_BATTLE_DETAIL_SECONDARY_MARKERS: tuple[str, ...] = ("被动技能", "抗性信息", "passives", "resistances")
+_BATTLE_DETAIL_COMPANION_MARKERS: tuple[str, ...] = (
+    "总览",
+    "技能",
+    "能力值",
+    "体力",
+    "overview",
+    "skills",
+    "defense",
+    "lv",
+)
+
+
+def has_battle_detail_drawer_markers(texts: Sequence[str]) -> bool:
+    """判断 OCR 文本是否命中敌方/角色详情检查抽屉的确定性标记。
+
+    规则：
+    1. 独占单命中：``浏览图鉴`` / ``观察等级`` / ``observation level`` / ``story log``。
+    2. 共现规则（捕获无 ``浏览图鉴`` 的罪人/人形敌人详情抽屉）：
+       至少一个次级独占标记（``被动技能`` / ``抗性信息`` / ``passives`` / ``resistances``）
+       且至少一个伴随页签/属性标记（``总览`` / ``技能`` / ``能力值`` / ``体力`` 等）。
+
+    普通选牌、暂停弹窗（``迷宫进度``）、商店、事件、主题卡包、E.G.O 赠礼、
+    奖励卡、结算页均不会同时命中上述规则，返回 ``False``。
+    """
+    cleaned = [str(t).strip() for t in (texts or []) if t and str(t).strip()]
+    if not cleaned:
+        return False
+
+    joined = " ".join(cleaned)
+    low = joined.lower()
+
+    if any(marker in joined for marker in _BATTLE_DETAIL_EXCLUSIVE_MARKERS[:2]):
+        return True
+    if any(marker in low for marker in _BATTLE_DETAIL_EXCLUSIVE_MARKERS[2:]):
+        return True
+
+    has_secondary = any(marker in joined or marker in low for marker in _BATTLE_DETAIL_SECONDARY_MARKERS)
+    if not has_secondary:
+        return False
+    has_companion = any(marker in joined or marker in low for marker in _BATTLE_DETAIL_COMPANION_MARKERS)
+    return has_companion
+
+
+def detect_battle_detail_drawer_bgr(
+    frame_bgr: np.ndarray | None,
+    ocr_fn: Callable[[np.ndarray], Any] | None = None,
+) -> tuple[bool, list[str]]:
+    """检测左侧详情检查抽屉：裁剪抽屉头部 ROI 后 OCR 并套用确定性标记规则。
+
+    ROI 基于 2560x1440 ``stuck_watchdog.png`` 实测：
+    ``y: 8%..48%``、``x: 1%..46%`` 可稳定产出
+    ``['观察等级V', 'TETH', '绅士精灵', '-03', '浏览图鉴', ..., '被动技能']``。
+
+    Returns:
+        ``(matched, texts)``：是否命中抽屉标记，以及裁剪区 OCR 文本。
+    """
+    if frame_bgr is None or getattr(frame_bgr, "size", 0) == 0:
+        return False, []
+
+    h, w = frame_bgr.shape[:2]
+    y1 = max(0, min(h - 1, int(h * 0.08)))
+    y2 = max(y1 + 1, min(h, int(h * 0.48)))
+    x1 = max(0, min(w - 1, int(w * 0.01)))
+    x2 = max(x1 + 1, min(w, int(w * 0.46)))
+    crop = frame_bgr[y1:y2, x1:x2]
+    if crop.size == 0:
+        return False, []
+
+    texts, _centers = _safe_ocr(crop, ocr_fn=ocr_fn)
+    return has_battle_detail_drawer_markers(texts), texts
+
+
 def _match_template_presence(
     frame: np.ndarray,
     rel_path: str,
@@ -479,6 +555,17 @@ def classify_mirror_screen(
             confidence=0.85,
             reason="exploration_indicator",
             ocr_tokens=tl_tokens,
+        )
+
+    # 敌方/角色详情检查抽屉遮挡（误点 Boss 本体弹出）：仅在其余全部场景排除后兜底识别，
+    # 绝不劫持 battle_select / ego_gift / reward_card / shop / settlement / event / map_road。
+    drawer_matched, drawer_texts = detect_battle_detail_drawer_bgr(frame_bgr, ocr_fn=ocr_fn)
+    if drawer_matched:
+        return ScreenState(
+            scene="battle_detail_drawer",
+            confidence=0.92,
+            reason="battle_detail_drawer_ocr",
+            ocr_tokens=drawer_texts,
         )
 
     return ScreenState(scene="unknown", confidence=0.0, reason="unrecognized_screen")

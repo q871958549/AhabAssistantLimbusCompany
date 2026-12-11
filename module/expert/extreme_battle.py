@@ -1197,6 +1197,42 @@ def _ensure_ego_slot_chained(
     return False
 
 
+def _send_escape_key() -> None:
+    """安全发送 ESC：优先 input_handler，失败回退 auto.key_press（与现有放弃流程一致）。"""
+    try:
+        auto.input_handler.key_press("escape")
+    except Exception:
+        try:
+            auto.key_press("esc")
+        except Exception:
+            pass
+
+
+def _dismiss_battle_detail_drawer_if_present(frame: Any, scale: float) -> bool:
+    """检测并关闭误点敌方/角色本体弹出的详情检查抽屉（ESC 关闭，绝不点击 放弃）。
+
+    F10 Boss 实测：EGO 点击/关闭误中异想体本体后，左侧详情抽屉（观察等级/浏览图鉴/
+    总览/技能/被动技能）会遮挡全部战斗控件，导致 stuck_stale_heartbeat 死锁。
+    """
+    from module.expert.screen_state import detect_battle_detail_drawer_bgr
+
+    matched, tokens = detect_battle_detail_drawer_bgr(frame)
+    if not matched:
+        return False
+
+    log.warning(
+        f"[ExtremeBattle] 检测到敌方/角色详情面板遮挡，发送 ESC 关闭详情抽屉 (tokens={tokens[:12]})"
+    )
+    _send_escape_key()
+    time.sleep(0.35)
+    chk = _safe_color_screenshot(retries=1)
+    still_open, _ = detect_battle_detail_drawer_bgr(chk)
+    if still_open:
+        _send_escape_key()
+        time.sleep(0.3)
+    return True
+
+
 def _equip_ego_on_slot(
     slot_x_1440: float,
     scale: float,
@@ -1228,9 +1264,9 @@ def _equip_ego_on_slot(
         f"req_pref={require_preferred_match} kw={list(preferred_keywords[:3])}{hdr_diag}{wheel_diag}"
     )
     if target is None:
-        # 仅当轮盘确实已展开时才点击空白收起；未展开时不再白点与白睡
+        # 仅当轮盘确实已展开时才收起；用 ESC/顶部边缘代替 (1280,200) 点击，避免误中异想体本体弹出详情抽屉
         if wheel_open:
-            auto.mouse_click(int(round(1280 * scale)), int(round(200 * scale)))
+            _send_escape_key()
             time.sleep(0.2)
         return False
 
@@ -1246,9 +1282,13 @@ def _equip_ego_on_slot(
         frame3 = _safe_color_screenshot(retries=1)
         still_open2, _ = _is_ego_wheel_open(frame3)
         if still_open2:
-            auto.mouse_click(int(round(1280 * scale)), int(round(200 * scale)))
+            _send_escape_key()
             time.sleep(0.2)
             return False
+
+    # 误点 Boss 本体可能弹出左侧详情抽屉：就地用 frame2 检测并 ESC 关闭，避免回合等待死锁
+    if frame2 is not None:
+        _dismiss_battle_detail_drawer_if_present(frame2, scale)
     return True
 
 
@@ -1903,6 +1943,13 @@ def run_extreme_battle(
                 phase = _detect_screen_phase(frame, scale)
             if phase in {"select", "victory", "defeat"}:
                 break
+            # 误点敌方/角色本体弹出详情抽屉时 ESC 关闭并立即恢复回合等待
+            # （miss_count % 3 == 1 节流，常规回合轮询零额外开销）
+            if miss_count % 3 == 1 and frame is not None:
+                if _dismiss_battle_detail_drawer_if_present(frame, scale):
+                    log.info(f"[ExtremeBattle F{summary.floor}] 详情抽屉已关闭，回合等待计时重置")
+                    miss_count = 0
+                    continue
             if miss_count % 2 == 0:
                 take_fn = getattr(auto, "take_screenshot", None)
                 if callable(take_fn):

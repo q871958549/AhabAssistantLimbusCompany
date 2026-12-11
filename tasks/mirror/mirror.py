@@ -517,13 +517,16 @@ class Mirror:
                 run_extreme_battle, self.floor or escalation_floor, advisor=advisor
             )
             if extreme_summary is not None:
+                outcome_now = str(getattr(extreme_summary, "outcome", "") or "").lower()
+                if outcome_now not in {"victory", "defeat", "hopeless_abort"}:
+                    # timeout/stalled 后画面可能仍被详情抽屉遮挡，先 ESC 清理再决定破局方式
+                    self._dismiss_battle_detail_drawer_if_present()
                 if hasattr(extreme_summary, "turn_logs"):
                     extreme_unmitigated = sum(
                         len(t.get("unmitigated_bad_clashes") or [])
                         for t in (extreme_summary.turn_logs or [])
                         if isinstance(t, dict)
                     )
-                outcome_now = str(getattr(extreme_summary, "outcome", "") or "").lower()
                 if outcome_now in {"hopeless_abort", "defeat"} and getattr(self, "settle_on_hopeless", False):
                     self._request_forfeit_settle = True
                     log.warning(f"[HopelessSettle] 极难战斗 outcome={outcome_now}，触发直接结算")
@@ -571,6 +574,30 @@ class Mirror:
     def _dismiss_battle_defeat_modal(self) -> bool:
         """清理极难战斗全灭(DEFEAT)退回外层后的结算弹窗，避免主循环空识死循环。"""
         return dismiss_battle_defeat_modal()
+
+    def _dismiss_battle_detail_drawer_if_present(self) -> bool:
+        """检测并关闭误点敌方/角色本体弹出的详情检查抽屉（ESC 关闭），避免主循环空识死锁。"""
+        import cv2
+
+        from module.expert.screen_state import detect_battle_detail_drawer_bgr
+
+        shot = getattr(auto, "screenshot", None)
+        if shot is None or not hasattr(shot, "convert"):
+            return False
+        try:
+            frame = cv2.cvtColor(np.asarray(shot.convert("RGB")), cv2.COLOR_RGB2BGR)
+        except Exception:
+            return False
+        matched, tokens = detect_battle_detail_drawer_bgr(frame)
+        if not matched:
+            return False
+        log.info(f"[Mirror] 检测到敌方/角色详情面板遮挡，发送 ESC 关闭详情抽屉 (tokens={tokens[:12]})")
+        try:
+            auto.input_handler.key_press("escape")
+        except Exception:
+            auto.key_press("esc")
+        auto.sleep(0.4)
+        return True
 
     def _try_escape_hidden_encounter(self) -> bool:
         """进入高层节点前识别『次元反转区域 / 脱离』隐藏 Boss 警告并自动脱离。"""
@@ -1143,7 +1170,9 @@ class Mirror:
                     auto.mouse_click(back_button[0], back_button[1])
                 continue
 
-            # 防卡死
+            # 防卡死：先排除详情抽屉遮挡（误点 Boss 本体弹出时 ESC 清理），再走常规兜底
+            if self._dismiss_battle_detail_drawer_if_present():
+                continue
             auto.mouse_click_blank()
             retry()
             main_loop_count -= 1

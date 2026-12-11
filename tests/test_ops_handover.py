@@ -138,3 +138,40 @@ def test_ops_scripts_have_no_brain_hardcodes_and_help_succeeds() -> None:
             check=False,
         )
         assert proc.returncode == 0, f"{script.name} --help failed: {proc.stderr}"
+
+
+def test_classify_screen_battle_detail_drawer_and_exclusions() -> None:
+    """F10 误点 Boss 本体弹出的详情抽屉必须识别为 battle_detail_drawer，且不得劫持暂停/大厅场景。"""
+    drawer_texts = [
+        "观察等级V",
+        "TETH",
+        "绅士精灵",
+        "-03",
+        "浏览图鉴",
+        "F-01-11-12",
+        "95",
+        "LV",
+        "体力",
+        "8000/13865",
+        "总览",
+        "技能",
+        "被动技能",
+    ]
+    data = probe.classify_screen(_items(*drawer_texts))
+    assert data["scene"] == "battle_detail_drawer"
+
+    # 罪人详情抽屉（无 浏览图鉴，被动技能+总览 共现）同样识别
+    sinner_data = probe.classify_screen(_items("总览", "技能", "被动技能", "体力"))
+    assert sinner_data["scene"] == "battle_detail_drawer"
+
+    # 暂停弹窗优先：迷宫进度出现时绝不判为抽屉
+    pause_data = probe.classify_screen(_items("迷宫进度", "继续", "放弃", "浏览图鉴", "观察等级V"))
+    assert pause_data["scene"] == "pause_dialog"
+
+    # 大厅优先：玻璃窗+驾驶席出现时绝不判为抽屉
+    lobby_data = probe.classify_screen(_items("玻璃窗", "驾驶席", "浏览图鉴"))
+    assert lobby_data["scene"] == "lobby"
+
+    # 普通战斗 HUD 不受影响
+    battle_data = probe.classify_screen(_items("胜率", "优势", "WAVE 1/2"))
+    assert battle_data["scene"] == "battle"

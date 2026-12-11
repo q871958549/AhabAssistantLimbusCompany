@@ -555,3 +555,218 @@ def test_extreme_battle_rose_aoe_overdrive_and_col_fallback_probe(monkeypatch) -
     assert summary.ego_overrides == 2
     assert any(abs(sx - 972.0) < 1e-6 for sx, _ in calls)
     assert len(summary.turn_logs[0]["ego_equipped"]) == 3
+
+
+# ============================================================================
+# 敌方/角色详情检查抽屉（battle_detail_drawer）检测与 ESC 自动关闭
+# ============================================================================
+
+from module.expert import extreme_battle as eb  # noqa: E402
+from module.expert import screen_state as screen_state_mod  # noqa: E402
+
+_F10_BOSS_DRAWER_TOKENS = [
+    "观察等级V",
+    "TETH",
+    "绅士精灵",
+    "-03",
+    "浏览图鉴",
+    "F-01-11-12",
+    "95",
+    "LV",
+    "体力",
+    "8000/13865",
+    "总览",
+    "技能",
+    "被动技能",
+]
+
+
+def test_has_battle_detail_drawer_markers_positive_and_negative() -> None:
+    """确定性标记规则：异想体/罪人/英文抽屉命中；普通战斗、暂停、商店、事件、奖励、结算、赠礼、卡包不命中。"""
+    # 正例：F10 异想体 Boss 抽屉（实测 OCR tokens）
+    assert screen_state_mod.has_battle_detail_drawer_markers(_F10_BOSS_DRAWER_TOKENS) is True
+    # 正例：罪人/人形敌人抽屉（无 浏览图鉴，靠 被动技能+总览 共现）
+    assert screen_state_mod.has_battle_detail_drawer_markers(["总览", "技能", "被动技能"]) is True
+    # 正例：英文客户端
+    assert screen_state_mod.has_battle_detail_drawer_markers(["Observation Level V", "Overview", "Passives"]) is True
+    # 负例：普通选牌战斗 HUD
+    assert screen_state_mod.has_battle_detail_drawer_markers(["胜率", "优势", "WAVE 1/2", "放弃", "回合"]) is False
+    # 负例：暂停弹窗（迷宫进度）
+    assert screen_state_mod.has_battle_detail_drawer_markers(["迷宫进度", "继续", "放弃"]) is False
+    # 负例：商店
+    assert screen_state_mod.has_battle_detail_drawer_markers(["商店", "强化", "合成", "刷新"]) is False
+    # 负例：事件判定
+    assert screen_state_mod.has_battle_detail_drawer_markers(["异想体事件", "进行判定", "通过"]) is False
+    # 负例：奖励卡 / 结算 / E.G.O 赠礼 / 主题卡包
+    assert screen_state_mod.has_battle_detail_drawer_markers(["获得奖励", "确认"]) is False
+    assert screen_state_mod.has_battle_detail_drawer_markers(["战斗胜利", "参加战斗的全体罪人", "接受结果"]) is False
+    assert screen_state_mod.has_battle_detail_drawer_markers(["选择 E.G.O", "确认选择"]) is False
+    assert screen_state_mod.has_battle_detail_drawer_markers(["主题卡包", "选择", "经费"]) is False
+    # 负例：空输入
+    assert screen_state_mod.has_battle_detail_drawer_markers([]) is False
+    assert screen_state_mod.has_battle_detail_drawer_markers(["", "  "]) is False
+
+
+def test_detect_battle_detail_drawer_bgr_roi_and_empty_frames() -> None:
+    """抽屉检测：None/空帧直接 False；2560x1440 帧按 8%..48% x 1%..46% ROI 裁剪后 OCR 命中。"""
+    assert screen_state_mod.detect_battle_detail_drawer_bgr(None) == (False, [])
+    assert screen_state_mod.detect_battle_detail_drawer_bgr(np.zeros((0, 0, 3), dtype=np.uint8)) == (False, [])
+
+    captured: list[tuple[int, ...]] = []
+
+    def fake_ocr(crop: np.ndarray) -> list[str]:
+        captured.append(tuple(crop.shape))
+        return list(_F10_BOSS_DRAWER_TOKENS)
+
+    frame = np.zeros((1440, 2560, 3), dtype=np.uint8)
+    matched, texts = screen_state_mod.detect_battle_detail_drawer_bgr(frame, ocr_fn=fake_ocr)
+    assert matched is True
+    assert texts == _F10_BOSS_DRAWER_TOKENS
+    # ROI: y 115..691 (576px), x 25..1177 (1152px)
+    assert captured == [(576, 1152, 3)]
+
+    # OCR 无命中文本 -> False
+    empty_frame = np.zeros((1440, 2560, 3), dtype=np.uint8)
+    matched2, texts2 = screen_state_mod.detect_battle_detail_drawer_bgr(empty_frame, ocr_fn=lambda _c: [])
+    assert matched2 is False
+    assert texts2 == []
+
+
+def test_classify_mirror_screen_returns_battle_detail_drawer(monkeypatch) -> None:
+    """classify_mirror_screen 在其余场景全部排除后兜底识别 battle_detail_drawer，且绝不劫持其它场景。"""
+    drawer_crop_shape = (576, 1152, 3)
+
+    def shape_dispatch_ocr(crop: np.ndarray) -> list[str]:
+        if tuple(crop.shape) == drawer_crop_shape:
+            return list(_F10_BOSS_DRAWER_TOKENS)
+        return []
+
+    frame = np.zeros((1440, 2560, 3), dtype=np.uint8)
+    state = screen_state_mod.classify_mirror_screen(frame, ocr_fn=shape_dispatch_ocr)
+    assert state.scene == "battle_detail_drawer"
+    assert state.confidence == 0.92
+    assert state.reason == "battle_detail_drawer_ocr"
+    assert "浏览图鉴" in state.ocr_tokens
+
+    # 无抽屉标记时仍回落到 unknown（不劫持）
+    state2 = screen_state_mod.classify_mirror_screen(frame, ocr_fn=lambda _c: [])
+    assert state2.scene == "unknown"
+
+
+def test_extreme_battle_wait_loop_recovers_from_detail_drawer(monkeypatch) -> None:
+    """极难战斗等待循环：详情抽屉遮挡导致 phase 一直 loading 时，节流 ESC 关闭后恢复 select，不再超时。"""
+    frame = np.zeros((1440, 2560, 3), dtype=np.uint8)
+    keys: list[str] = []
+    drawer_calls = {"n": 0}
+
+    def fake_detect(_frame: np.ndarray | None, ocr_fn=None):
+        drawer_calls["n"] += 1
+        if drawer_calls["n"] == 1:
+            return True, list(_F10_BOSS_DRAWER_TOKENS)
+        return False, []
+
+    phases = iter(["loading", "loading", "select"])
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda retries=1: frame)
+    monkeypatch.setattr(eb, "_detect_screen_phase", lambda *_a, **_kw: next(phases, "loading"))
+    monkeypatch.setattr(screen_state_mod, "detect_battle_detail_drawer_bgr", fake_detect)
+    monkeypatch.setattr(eb.auto, "input_handler", SimpleNamespace(key_press=lambda k, **_kw: keys.append(str(k))))
+    monkeypatch.setattr(eb.time, "sleep", lambda _s: None)
+
+    summary = eb.run_extreme_battle(
+        floor=10,
+        advisor=None,
+        config=eb.ExtremeBattleConfig(max_turns=1, enable_focused_redirect=False, morositas_min_floor=99),
+    )
+    # 第一次抽屉检测命中 -> 发送 ESC；恢复后 phase=select 正常推进回合
+    assert drawer_calls["n"] >= 1
+    assert "escape" in keys
+    assert summary.turns == 1
+    assert summary.outcome != "timeout"
+
+
+def test_equip_ego_on_slot_dismisses_detail_drawer_after_click(monkeypatch) -> None:
+    """EGO 点击后若误中 Boss 本体弹出详情抽屉，_equip_ego_on_slot 必须就地 ESC 关闭并返回 True。"""
+    frame = np.zeros((1440, 2560, 3), dtype=np.uint8)
+    keys: list[str] = []
+    drawer_calls = {"n": 0}
+
+    def fake_detect(_frame: np.ndarray | None, ocr_fn=None):
+        drawer_calls["n"] += 1
+        if drawer_calls["n"] == 1:
+            return True, list(_F10_BOSS_DRAWER_TOKENS)
+        return False, []
+
+    monkeypatch.setattr(eb, "_long_press_portrait", lambda *_a, **_kw: None)
+    monkeypatch.setattr(eb.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda retries=1: frame)
+    monkeypatch.setattr(eb, "_inspect_ego_wheel_once", lambda _fr, **_kw: ((1500, 900), True, "", []))
+    monkeypatch.setattr(eb, "_is_ego_wheel_open", lambda _fr: (False, ""))
+    monkeypatch.setattr(eb.auto, "mouse_click", lambda x, y, **_kw: True)
+    monkeypatch.setattr(eb.auto, "input_handler", SimpleNamespace(key_press=lambda k, **_kw: keys.append(str(k))))
+    monkeypatch.setattr(screen_state_mod, "detect_battle_detail_drawer_bgr", fake_detect)
+
+    res = eb._equip_ego_on_slot(
+        900.0,
+        1.0,
+        eb.ExtremeBattleConfig(),
+        preferred_keywords=("测试关键词",),
+        require_preferred_match=False,
+    )
+    assert res is True
+    assert drawer_calls["n"] >= 1
+    assert "escape" in keys
+
+
+def test_battle_fight_dismisses_detail_drawer_and_recovers(monkeypatch) -> None:
+    """Battle.fight()：轮询命中详情抽屉时 ESC 关闭并重置 chance，随后正常退出，不死锁。"""
+    import importlib
+
+    battle_mod = importlib.import_module("tasks.battle.battle")
+    Battle = battle_mod.Battle
+
+    keys: list[str] = []
+    drawer_calls = {"n": 0}
+
+    def fake_detect(_frame: np.ndarray | None, ocr_fn=None):
+        drawer_calls["n"] += 1
+        return drawer_calls["n"] == 1, (list(_F10_BOSS_DRAWER_TOKENS) if drawer_calls["n"] == 1 else [])
+
+    fake_auto = SimpleNamespace(
+        screenshot=SimpleNamespace(convert=lambda _mode: np.zeros((1440, 2560, 3), dtype=np.uint8)),
+        model="normal",
+        input_handler=SimpleNamespace(key_press=lambda k, **_kw: keys.append(str(k))),
+        take_screenshot=lambda: np.zeros((1440, 2560, 3), dtype=np.uint8),
+        get_restore_time=lambda: None,
+        find_element=lambda _path, *a, **kw: (1000.0, 1000.0)
+        if _path == "mirror/road_in_mir/legend_assets.png" and fake_auto._legend_visible
+        else None,
+        click_element=lambda *_a, **_kw: False,
+        mouse_click=lambda x, y, *a, **kw: None,
+        mouse_click_blank=lambda *a, **kw: None,
+        mouse_to_blank=lambda *a, **kw: None,
+        find_language_text=lambda *_a, **_kw: False,
+        key_press=lambda k: keys.append(str(k)),
+    )
+    fake_auto._legend_visible = False
+
+    # 前 3 次轮询不出现 legend；抽屉关闭后第 4 次轮询 legend 出现 -> fight() 干净退出
+    original_find = fake_auto.find_element
+
+    def legend_after_recovery(_path, *a, **kw):
+        if _path == "mirror/road_in_mir/legend_assets.png" and drawer_calls["n"] >= 1:
+            return (1000.0, 1000.0)
+        return original_find(_path, *a, **kw)
+
+    fake_auto.find_element = legend_after_recovery
+
+    monkeypatch.setattr(battle_mod, "auto", fake_auto)
+    monkeypatch.setattr(battle_mod, "sleep", lambda _s: None)
+    monkeypatch.setattr(battle_mod, "retry", lambda: True)
+    monkeypatch.setattr(screen_state_mod, "detect_battle_detail_drawer_bgr", fake_detect)
+
+    b = Battle(is_tool=True)
+    b.INIT_CHANCE = 6
+    res = b.fight(choice_event_handling=False)
+    assert res is False
+    assert "escape" in keys
+    assert drawer_calls["n"] >= 1

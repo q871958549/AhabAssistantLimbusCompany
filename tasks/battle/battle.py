@@ -198,6 +198,34 @@ class Battle:
             return True
         return False
 
+    def _dismiss_battle_detail_drawer_if_present(self) -> bool:
+        """检测并关闭误点敌方/角色本体弹出的详情检查抽屉（ESC 关闭，绝不点击 放弃）。
+
+        抽屉遮挡全部战斗控件时 fight() 会在 HUD 存活分支里无限重置 chance 死锁，
+        这里复用 screen_state 的确定性 OCR 标记规则做节流检测。
+        """
+        from module.expert.screen_state import detect_battle_detail_drawer_bgr
+
+        shot = getattr(auto, "screenshot", None)
+        if shot is None or not hasattr(shot, "convert"):
+            return False
+        try:
+            frame = cv2.cvtColor(np.asarray(shot.convert("RGB")), cv2.COLOR_RGB2BGR)
+        except Exception:
+            return False
+        matched, tokens = detect_battle_detail_drawer_bgr(frame)
+        if not matched:
+            return False
+        log.info(
+            f"[Battle] 检测到敌方/角色详情面板遮挡，发送 ESC 关闭详情抽屉 (tokens={tokens[:12]})"
+        )
+        try:
+            auto.input_handler.key_press("escape")
+        except Exception:
+            auto.key_press("esc")
+        sleep(0.4)
+        return True
+
     @classmethod
     def _detect_settlement_screen(cls, *, allow_text_only: bool = False) -> tuple[bool, tuple[int, int] | None]:
         """判断当前是否处于战斗结算页，兼容 12-10 更新后确认按钮模板失配场景。"""
@@ -609,8 +637,13 @@ class Battle:
                 continue
 
             # 10) 非选牌且非已知终态：
+            #     - 先排除敌方/角色详情抽屉遮挡（F10 误点 Boss 本体 828s 死锁根因，每 3 次轮询节流检测）；
             #     - 若战斗 HUD 仍在（pause/in_mirror），说明确在交战播片期：保持 chance、短间隔静待（零全屏 OCR）；
             #     - 若战斗 HUD 已消失，说明处于未匹配结算/过场画面：轻点中心加速并正常递减 chance，绝不死锁 1200s。
+            if total_count % 3 == 0 and self._dismiss_battle_detail_drawer_if_present():
+                chance = self.INIT_CHANCE
+                sleep(0.5)
+                continue
             if in_combat_hud:
                 first_turn = False
                 defense_for_solo_used_this_turn = False

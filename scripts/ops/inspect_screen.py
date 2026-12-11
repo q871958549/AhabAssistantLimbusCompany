@@ -74,6 +74,15 @@ def _extract_wave_hint(joined: str) -> str | None:
     return None
 
 
+def _has_battle_detail_drawer_markers(texts: list[str]) -> bool:
+    """复用 screen_state 的确定性抽屉标记规则（懒导入避免 ops 脚本顶层重依赖）。"""
+    try:
+        from module.expert.screen_state import has_battle_detail_drawer_markers
+    except Exception:
+        return False
+    return has_battle_detail_drawer_markers(texts)
+
+
 def classify_screen(items: list[dict[str, Any]]) -> dict[str, Any]:
     """Classify current Limbus Company screen scene and extract hints & safety flags."""
     joined = " | ".join(str(item.get("text") or "").strip() for item in items if str(item.get("text") or "").strip())
@@ -111,6 +120,12 @@ def classify_screen(items: list[dict[str, Any]]) -> dict[str, Any]:
     )
     is_mirror_map = floor_hint is not None or "星芒" in joined or "主题卡包" in joined or "经费" in joined
     is_title_screen = "touchtostart" in nospc or "点击屏幕" in joined or "点击开始" in joined
+    # 敌方/角色详情检查抽屉遮挡（误点 Boss 本体弹出，全部战斗控件被挡）
+    is_battle_detail_drawer = (
+        not is_pause_dialog
+        and not is_lobby_base
+        and _has_battle_detail_drawer_markers([str(item.get("text") or "") for item in items])
+    )
 
     if is_broken_lang:
         scene = "broken_lang"
@@ -120,6 +135,8 @@ def classify_screen(items: list[dict[str, Any]]) -> dict[str, Any]:
         scene = "settings_overlay"
     elif is_pause_dialog:
         scene = "pause_dialog"
+    elif is_battle_detail_drawer:
+        scene = "battle_detail_drawer"
     elif is_loading:
         scene = "loading"
     elif is_lobby_base:
