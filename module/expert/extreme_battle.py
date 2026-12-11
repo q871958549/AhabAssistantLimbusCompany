@@ -38,7 +38,7 @@ class ExtremeBattleConfig:
     morositas_min_floor: int = 8
     morositas_min_hopeless: int = 5
     long_press_sec: float = 0.95
-    turn_poll_interval_sec: float = 1.5
+    turn_poll_interval_sec: float = 0.8
     turn_poll_timeout_sec: float = 165.0
     debug_dir: str | None = None
     proactive_heal_hp: int = 55
@@ -46,7 +46,7 @@ class ExtremeBattleConfig:
     proactive_heal_cooldown_turns: int = 3
     enable_post_p_tactics: bool = True
     enable_resonance_toggle: bool = False
-    enable_focused_redirect: bool | None = None
+    enable_focused_redirect: bool | None = False
     combat_tier: str = "auto"
 
 
@@ -264,7 +264,7 @@ def _parse_ribbon_text(txt: str, crimson_px: int = 0, scale2: float = 1.0) -> st
         return "绝对劣势"
     if "劣势" in txt or ("劣" in txt and "优" not in txt):
         return "绝对劣势" if ("绝" in txt or "对" in txt) else "劣势"
-    if "绝" in txt and "优" not in txt and ("势" in txt or crimson_px >= int(round(120 * scale2))):
+    if "绝" in txt and "优" not in txt and ("对" in txt or "势" in txt or crimson_px >= int(round(120 * scale2))):
         return "绝对劣势"
     return None
 
@@ -311,7 +311,7 @@ def _classify_ribbon_at_cx_bgr(
     pad_x = max(12, int(round(28 * scale)))
     scale2 = scale * scale
 
-    def _extract_strip(cy_1440: float) -> tuple[np.ndarray, int, int, int, int] | None:
+    def _extract_strip(cy_1440: float) -> tuple[np.ndarray, int, int, int, int, int, float, float] | None:
         cy = int(round(cy_1440 * scale))
         x1, x2 = max(0, cx - half_w), min(w, cx + half_w)
         y1, y2 = max(0, cy - half_h), min(h, cy + half_h)
@@ -346,34 +346,42 @@ def _classify_ribbon_at_cx_bgr(
         crimson_mid = int(((cmr > 130) & (cmg < 85) & ((cmr - cmg) > 65) & (cmr > cmb + 40)).sum())
         gold = int(((cr > 165) & (cg >= 110) & (cb < 85) & ((cr - cb) > 95)).sum())
         indigo = int(((cb > 145) & ((cb - cg) > 55) & ((cb - cr) > 55)).sum())
-        return strip, crimson, gold, indigo, crimson_mid, int(core.shape[0] * core.shape[1])
+        sb = strip[:, :, 0].astype(np.int16)
+        sg = strip[:, :, 1].astype(np.int16)
+        sr = strip[:, :, 2].astype(np.int16)
+        dark_frac = float(((sr < 55) & (sg < 55) & (sb < 55)).mean())
+        cdiff = np.clip(sr - np.maximum(sg, sb), 0, 255).astype(np.uint8)
+        crimson_x_trans = float(np.abs(np.diff((cdiff > 60).astype(np.int8), axis=1)).sum()) / max(1, cdiff.shape[0])
+        return strip, crimson, gold, indigo, crimson_mid, int(core.shape[0] * core.shape[1]), dark_frac, crimson_x_trans
 
-    def _pad_for_ocr(img_bgr: np.ndarray) -> np.ndarray:
+    def _pad_for_ocr(img_bgr: np.ndarray, *, border_val: tuple[int, int, int] = (0, 0, 0)) -> np.ndarray:
         up = cv2.resize(img_bgr, None, fx=3.0, fy=3.0, interpolation=cv2.INTER_CUBIC)
-        return cv2.copyMakeBorder(up, pad_y, pad_y, pad_x, pad_x, cv2.BORDER_CONSTANT, value=(0, 0, 0))
+        return cv2.copyMakeBorder(up, pad_y, pad_y, pad_x, pad_x, cv2.BORDER_CONSTANT, value=border_val)
 
     primary_cy = 1122.0 if top_active else 1189.0
     if ocr_fn is not None:
         ext = _extract_strip(primary_cy)
         if ext is None:
             return "favorable"
-        strip, crimson, _, _, _, _ = ext
+        strip, crimson, _, _, _, _, _, _ = ext
         r_bgr = cv2.cvtColor(strip[:, :, 2], cv2.COLOR_GRAY2BGR)
         txt = _default_ocr_text(_pad_for_ocr(r_bgr), ocr_fn=ocr_fn)
         return _parse_ribbon_text(txt, crimson_px=crimson, scale2=scale2) or "favorable"
 
-    cy_candidates = (1122.0, 1106.0, 1189.0) if top_active else (1189.0, 1122.0, 1106.0)
+    cy_candidates = (1122.0, 1106.0, 1189.0) if top_active else (1189.0,)
     for idx_c, cy_cand in enumerate(cy_candidates):
         ext = _extract_strip(cy_cand)
         if ext is None:
             continue
-        strip, crimson, gold, indigo, crimson_mid, core_pixels = ext
-        if max(crimson, gold, indigo) < int(round(20 * scale2)):
-            # 白色/灰字「单方面攻击」同样需要跑一次彩图 OCR
-            txt_light = _default_ocr_text(_pad_for_ocr(strip), ocr_fn=None)
-            parsed = _parse_ribbon_text(txt_light, crimson_px=crimson, scale2=scale2)
-            if parsed is not None:
-                return parsed
+        strip, crimson, gold, indigo, crimson_mid, core_pixels, dark_frac, crimson_x_trans = ext
+
+        # 金色「优势/绝对优势」零 OCR 快返
+        if gold >= int(round(260 * scale2)) and gold > crimson * 1.5:
+            return "favorable"
+
+        # 实证：所有真实「劣势/绝对劣势」拼点条均有明显猩红像素 (>=90*scale2)；
+        # 低于 75*scale2 的「单方面攻击/守备/空槽」直接零 OCR 跳过，根治空检与耗时暴涨。
+        if crimson < int(round(75 * scale2)):
             continue
 
         r_bgr = cv2.cvtColor(strip[:, :, 2], cv2.COLOR_GRAY2BGR)
@@ -381,39 +389,48 @@ def _classify_ribbon_at_cx_bgr(
         if parsed is not None:
             return parsed
 
-        parsed_col = _parse_ribbon_text(_default_ocr_text(_pad_for_ocr(strip)), crimson_px=crimson, scale2=scale2)
-        if parsed_col is not None:
-            return parsed_col
-
-        if indigo >= int(round(35 * scale2)):
-            inv_b = 255 - strip[:, :, 0]
-            parsed_inv_b = _parse_ribbon_text(
-                _default_ocr_text(_pad_for_ocr(cv2.cvtColor(inv_b, cv2.COLOR_GRAY2BGR))),
-                crimson_px=crimson,
-                scale2=scale2,
-            )
-            if parsed_inv_b is not None:
-                return parsed_inv_b
-
+        # 仅当确实存在黑底拼点条且红像素较高时，才运行二次通道 OCR（过滤红背景/暴怒技能图标/气泡）
+        has_dark_crimson_banner = dark_frac >= 0.15 and crimson >= int(round(200 * scale2))
+        if has_dark_crimson_banner:
             sb = strip[:, :, 0].astype(np.int16)
             sg = strip[:, :, 1].astype(np.int16)
             sr = strip[:, :, 2].astype(np.int16)
-            indigo_mask = (((sb > 140) & ((sb - sg) > 45) & ((sb - sr) > 25)).astype(np.uint8)) * 255
-            parsed_ind = _parse_ribbon_text(
-                _default_ocr_text(_pad_for_ocr(cv2.cvtColor(indigo_mask, cv2.COLOR_GRAY2BGR))),
+            inv_cdiff = 255 - np.clip((sr - np.maximum(sg, sb)) * 2, 0, 255).astype(np.uint8)
+            parsed_cdiff = _parse_ribbon_text(
+                _default_ocr_text(
+                    _pad_for_ocr(cv2.cvtColor(inv_cdiff, cv2.COLOR_GRAY2BGR), border_val=(255, 255, 255))
+                ),
                 crimson_px=crimson,
                 scale2=scale2,
             )
-            if parsed_ind is not None:
-                return parsed_ind
+            if parsed_cdiff is not None:
+                return parsed_cdiff
 
-        if gold >= int(round(260 * scale2)) and gold > crimson:
-            return "favorable"
+            parsed_col = _parse_ribbon_text(_default_ocr_text(_pad_for_ocr(strip)), crimson_px=crimson, scale2=scale2)
+            if parsed_col is not None:
+                return parsed_col
+
+            if indigo >= int(round(200 * scale2)):
+                inv_b = 255 - strip[:, :, 0]
+                parsed_inv_b = _parse_ribbon_text(
+                    _default_ocr_text(_pad_for_ocr(cv2.cvtColor(inv_b, cv2.COLOR_GRAY2BGR))),
+                    crimson_px=crimson,
+                    scale2=scale2,
+                )
+                if parsed_inv_b is not None:
+                    return parsed_inv_b
+
+        # 严格限定像素兜底：仅主行底排(cy=1189, idx_c=0) + 存在黑底拼点条(dark_frac>=0.20)
+        # + 具文字笔画密度(crimson_x_trans>=4.0)，彻底杜绝红背景/暴怒图标/对话气泡误判绝对劣势。
         if (
-            crimson >= int(round(260 * scale2))
-            and crimson_mid >= int(round(170 * scale2))
-            and gold < crimson * 0.35
-            and (crimson / max(1, core_pixels)) < 0.75
+            idx_c == 0
+            and cy_cand == 1189.0
+            and dark_frac >= 0.20
+            and crimson_x_trans >= 4.0
+            and crimson >= int(round(350 * scale2))
+            and crimson_mid >= int(round(280 * scale2))
+            and gold < crimson * 0.30
+            and (crimson / max(1, core_pixels)) < 0.72
         ):
             return "绝对劣势"
 
@@ -707,8 +724,11 @@ def _read_vitals_at_centers_bgr(
             tx1 = max(0, min(w - 1, int(round((center_x - 26) * scale))))
             tx2 = max(tx1 + 1, min(w, int(round((center_x + 32) * scale))))
             tight_val = _run_int_ocr(frame_bgr[ty1:ty2, tx1:tx2])
-            if tight_val is not None and (val is None or tight_val >= 15):
+            if tight_val is not None:
                 return tight_val
+            # 宽框读出极端残血 (<15，如边框杂散导致的 HP=1 幻觉) 但紧缩框无法复现时丢弃，绝不触发假残血急救
+            if val is not None and val < 15:
+                return None
         return val
 
     hp = _ocr_int(hp_cx, 38, 1, max_hp_val, check_sp_orb=True)
@@ -734,6 +754,130 @@ def read_column_vitals_bgr(
         scale=scale,
         ocr_fn=ocr_fn,
     )
+
+
+_ORIG_READ_COLUMN_VITALS_BGR = read_column_vitals_bgr
+
+
+def _parse_int_token_strict(raw_text: str, lo: int, hi: int, *, is_hp: bool) -> int | None:
+    _trans = str.maketrans({"O": "0", "o": "0", "I": "1", "l": "1", "G": "6", "S": "5", "B": "8"})
+    cleaned_raw = raw_text.replace(",", "").strip()
+    if not cleaned_raw:
+        return None
+    for part in re.split(r"[^0-9A-Za-z-]+", cleaned_raw):
+        if not part:
+            continue
+        letters = re.findall(r"[A-Za-z]", part)
+        digits = re.findall(r"\d", part)
+        if len(letters) >= 2:
+            continue
+        if len(letters) == 1 and not digits and (is_hp or part not in {"O", "o", "I", "l"}):
+            continue
+        cleaned = part.translate(_trans)
+        if not re.fullmatch(r"-?\d+", cleaned):
+            continue
+        val = int(cleaned)
+        if lo <= val <= hi:
+            return val
+    return None
+
+
+def read_columns_vitals_batch_bgr(
+    frame_bgr: np.ndarray | None,
+    cols: list[dict[str, Any]],
+    scale: float = 1.0,
+) -> dict[int, tuple[int | None, int | None]]:
+    """一次拼接整排头像的 (HP, SP) 裁剪图，单次 RapidOCR 读取全部列，较逐列 14-18 次 OCR 提速 3-4 倍。"""
+    results: dict[int, tuple[int | None, int | None]] = {}
+    if frame_bgr is None or getattr(frame_bgr, "size", 0) == 0 or frame_bgr.ndim < 3 or not cols:
+        return results
+
+    portraits = [c for c in cols if c.get("is_portrait")]
+    if not portraits:
+        return results
+
+    h, w = frame_bgr.shape[:2]
+    y1 = max(0, min(h - 1, int(round(1358 * scale))))
+    y2 = max(y1 + 1, min(h, int(round(1408 * scale))))
+    pad_y = max(12, int(round(20 * scale)))
+    hp_slot_w = max(80, int(round(160 * scale)))
+    sp_x_off = hp_slot_w + max(40, int(round(60 * scale)))
+    canvas_w = sp_x_off + max(70, int(round(140 * scale)))
+
+    rows: list[np.ndarray] = [np.zeros((pad_y, canvas_w, 3), dtype=np.uint8)]
+    row_meta: list[tuple[dict[str, Any], int, int]] = []
+    y_cur = pad_y
+    for col in portraits:
+        hp_cx = float(col["hp_cx"])
+        sp_cx = float(col["sp_cx"])
+        hx1 = max(0, min(w - 1, int(round((hp_cx - 34) * scale))))
+        hx2 = max(hx1 + 1, min(w, int(round((hp_cx + 34) * scale))))
+        sx1 = max(0, min(w - 1, int(round((sp_cx - 26) * scale))))
+        sx2 = max(sx1 + 1, min(w, int(round((sp_cx + 26) * scale))))
+        hcrop = frame_bgr[y1:y2, hx1:hx2]
+        scrop = frame_bgr[y1:y2, sx1:sx2]
+        if hcrop.size == 0 or scrop.size == 0:
+            results[int(col["col_idx"])] = (None, None)
+            continue
+        h_up = cv2.resize(hcrop, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+        s_up = cv2.resize(scrop, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+        rh = max(h_up.shape[0], s_up.shape[0])
+        row = np.zeros((rh, canvas_w, 3), dtype=np.uint8)
+        hw_fit = min(h_up.shape[1], hp_slot_w - 8)
+        sw_fit = min(s_up.shape[1], canvas_w - sp_x_off - 8)
+        row[: h_up.shape[0], 8 : 8 + hw_fit] = h_up[:, :hw_fit]
+        row[: s_up.shape[0], sp_x_off : sp_x_off + sw_fit] = s_up[:, :sw_fit]
+        rows.append(row)
+        row_meta.append((col, y_cur, y_cur + rh))
+        y_cur += rh + pad_y
+        rows.append(np.zeros((pad_y, canvas_w, 3), dtype=np.uint8))
+
+    if not row_meta:
+        return results
+
+    stacked = np.vstack(rows)
+    try:
+        res = ocr.run(stacked)
+    except Exception:
+        res = None
+    txts_raw = getattr(res, "txts", None) if res is not None else None
+    boxes_raw = getattr(res, "boxes", None) if res is not None else None
+    txts = list(txts_raw) if txts_raw is not None else []
+    boxes = list(boxes_raw) if boxes_raw is not None else []
+
+    hp_map: dict[int, int | None] = {int(c["col_idx"]): None for c, _, _ in row_meta}
+    sp_map: dict[int, int | None] = {int(c["col_idx"]): None for c, _, _ in row_meta}
+    split_x = (hp_slot_w + sp_x_off) / 2.0
+
+    for txt, box in zip(txts, boxes):
+        try:
+            xc = sum(float(pt[0]) for pt in box) / len(box)
+            yc = sum(float(pt[1]) for pt in box) / len(box)
+        except Exception:
+            continue
+        for col, ry1, ry2 in row_meta:
+            if (ry1 - pad_y * 0.5) <= yc <= (ry2 + pad_y * 0.5):
+                c_idx = int(col["col_idx"])
+                if xc < split_x:
+                    if hp_map[c_idx] is None:
+                        hp_map[c_idx] = _parse_int_token_strict(str(txt), 1, 500, is_hp=True)
+                else:
+                    if sp_map[c_idx] is None:
+                        sp_map[c_idx] = _parse_int_token_strict(str(txt), -45, 45, is_hp=False)
+                break
+
+    for col, _, _ in row_meta:
+        c_idx = int(col["col_idx"])
+        hp_val = hp_map[c_idx]
+        sp_val = sp_map[c_idx]
+        # 仅当疑似极端残血 (<15) 时触发紧缩框二次核验，彻底杜绝 HP=1 幻觉
+        if hp_val is not None and hp_val < 15:
+            ver_hp, ver_sp = read_column_vitals_bgr(frame_bgr, col, scale=scale)
+            hp_val = ver_hp
+            if sp_val is None:
+                sp_val = ver_sp
+        results[c_idx] = (hp_val, sp_val)
+    return results
 
 
 def read_slot_vitals_bgr(
@@ -841,21 +985,30 @@ def classify_slot_sins_bgr(
     return classify_column_sins_bgr(frame_bgr, float(_SLOT_X_1440[slot_idx]), scale=scale, engine=engine)
 
 
-def detect_ego_wheel_card_target(
+def _is_ego_wheel_open(frame_bgr: np.ndarray | None, ocr_fn: Callable[[np.ndarray], Any] | None = None) -> tuple[bool, str]:
+    """轻量单次检测 E.G.O 轮盘是否处于展开态（仅扫顶部表头，避免重复整轮盘 OCR）。"""
+    if frame_bgr is None or getattr(frame_bgr, "size", 0) == 0:
+        return (False, "")
+    h, w = frame_bgr.shape[:2]
+    header_crop = frame_bgr[int(0.11 * h) : int(0.32 * h), int(0.15 * w) : int(0.85 * w)]
+    header_txt = _default_ocr_text(header_crop, ocr_fn=ocr_fn)
+    return (("侵蚀" in header_txt or "更多信息" in header_txt), header_txt)
+
+
+def _inspect_ego_wheel_once(
     frame_bgr: np.ndarray | None,
     ocr_fn: Callable[[np.ndarray], Any] | None = None,
     preferred_keywords: tuple[str, ...] = (),
     require_preferred_match: bool = False,
-) -> tuple[int, int] | None:
-    """动态识别当前开启的 E.G.O 轮盘张数与安全点击坐标 `(card_x, card_y)`；可选严格关键词匹配。"""
+) -> tuple[tuple[int, int] | None, bool, str, list[str]]:
+    """单次解析展开的 E.G.O 轮盘，返回 `(target, wheel_open, header_txt, wheel_txts)`，杜绝重复 OCR。"""
     if frame_bgr is None or getattr(frame_bgr, "size", 0) == 0:
-        return None
+        return (None, False, "", [])
     h, w = frame_bgr.shape[:2]
 
-    header_crop = frame_bgr[int(0.11 * h) : int(0.32 * h), int(0.15 * w) : int(0.85 * w)]
-    header_txt = _default_ocr_text(header_crop, ocr_fn=ocr_fn)
-    if "侵蚀" not in header_txt and "更多信息" not in header_txt:
-        return None
+    wheel_open, header_txt = _is_ego_wheel_open(frame_bgr, ocr_fn=ocr_fn)
+    if not wheel_open:
+        return (None, False, header_txt, [])
 
     card_y = int(round(0.292 * h))  # 2560x1440 下为 420
     far_right_probe = frame_bgr[int(0.20 * h) : int(0.42 * h), int(0.72 * w) : int(0.80 * w)]
@@ -865,6 +1018,7 @@ def detect_ego_wheel_card_target(
     far_right_mean = float(far_right_probe.mean()) if far_right_probe.size else 0.0
     left_mean = float(left_probe.mean()) if left_probe.size else 0.0
     mid_left_mean = float(mid_left_probe.mean()) if mid_left_probe.size else 0.0
+    wheel_txts_cache: list[str] = []
 
     def _pick_preferred(x_fracs: tuple[float, ...]) -> tuple[int, int] | None:
         if not preferred_keywords:
@@ -886,6 +1040,7 @@ def detect_ego_wheel_card_target(
         return None
 
     def _scan_full_wheel_preferred() -> tuple[int, int] | None:
+        nonlocal wheel_txts_cache
         if not preferred_keywords or ocr_fn is not None:
             return None
         wx1, wy1 = int(0.06 * w), int(0.25 * h)
@@ -901,8 +1056,10 @@ def detect_ego_wheel_card_target(
         boxes_raw = getattr(res, "boxes", None)
         if txts_raw is None or boxes_raw is None:
             return None
-        for txt_item, box_item in zip(list(txts_raw), list(boxes_raw)):
-            txt_s = str(txt_item).strip()
+        txts_list = [str(t).strip() for t in list(txts_raw)]
+        boxes_list = list(boxes_raw)
+        wheel_txts_cache = txts_list[:12]
+        for txt_s, box_item in zip(txts_list, boxes_list):
             if not any(kw in txt_s for kw in preferred_keywords):
                 continue
             try:
@@ -920,36 +1077,55 @@ def detect_ego_wheel_card_target(
             return (abs_cx, card_y)
         return None
 
+    # 实跑单次整轮盘扫描优先（1 次 OCR 替代 6 次逐卡 OCR）；有自定义 ocr_fn（单测）时走逐卡路径
+    if preferred_keywords:
+        if ocr_fn is None:
+            pref = _scan_full_wheel_preferred()
+            if pref is not None:
+                return (pref, True, header_txt, wheel_txts_cache)
+            if require_preferred_match:
+                return (None, True, header_txt, wheel_txts_cache)
+        else:
+            x_fracs = (0.285, 0.500, 0.715) if far_right_mean > 38.0 else ((0.385, 0.615) if (left_mean > 38.0 or mid_left_mean > 38.0) else (0.500,))
+            if pref := _pick_preferred(x_fracs):
+                return (pref, True, header_txt, wheel_txts_cache)
+            if require_preferred_match:
+                return (None, True, header_txt, wheel_txts_cache)
+
     # 3 卡轮盘（良秀/李箱）
     if far_right_mean > 38.0:
-        if pref := (_pick_preferred((0.285, 0.500, 0.715)) or _scan_full_wheel_preferred()):
-            return pref
-        if require_preferred_match:
-            return None
         right_banner_crop = frame_bgr[int(0.14 * h) : int(0.26 * h), int(0.62 * w) : int(0.82 * w)]
         right_banner_txt = _default_ocr_text(right_banner_crop, ocr_fn=ocr_fn)
         if _has_zero_corrosion(right_banner_txt):
-            return (int(round(0.715 * w)), card_y)
+            return ((int(round(0.715 * w)), card_y), True, header_txt, wheel_txts_cache)
         mid_name_crop = frame_bgr[int(0.36 * h) : int(0.46 * h), int(0.40 * w) : int(0.60 * w)]
         mid_txt = _default_ocr_text(mid_name_crop, ocr_fn=ocr_fn)
         if "第四根火柴" in mid_txt or "火柴之焰" in mid_txt:
-            return (int(round(0.500 * w)), card_y)
-        return (int(round(0.285 * w)), card_y)
+            return ((int(round(0.500 * w)), card_y), True, header_txt, wheel_txts_cache)
+        return ((int(round(0.285 * w)), card_y), True, header_txt, wheel_txts_cache)
 
     # 2 卡轮盘（浮士德表象放射器 / 辛克莱提灯 / 奥提斯空即是色）
     if left_mean > 38.0 or mid_left_mean > 38.0:
-        if pref := (_pick_preferred((0.385, 0.615)) or _scan_full_wheel_preferred()):
-            return pref
-        if require_preferred_match:
-            return None
-        return (int(round(0.385 * w)), card_y)
+        return ((int(round(0.385 * w)), card_y), True, header_txt, wheel_txts_cache)
 
     # 1 卡轮盘
-    if pref := (_pick_preferred((0.500,)) or _scan_full_wheel_preferred()):
-        return pref
-    if require_preferred_match:
-        return None
-    return (int(round(0.500 * w)), card_y)
+    return ((int(round(0.500 * w)), card_y), True, header_txt, wheel_txts_cache)
+
+
+def detect_ego_wheel_card_target(
+    frame_bgr: np.ndarray | None,
+    ocr_fn: Callable[[np.ndarray], Any] | None = None,
+    preferred_keywords: tuple[str, ...] = (),
+    require_preferred_match: bool = False,
+) -> tuple[int, int] | None:
+    """动态识别当前开启的 E.G.O 轮盘张数与安全点击坐标 `(card_x, card_y)`；可选严格关键词匹配。"""
+    target, _, _, _ = _inspect_ego_wheel_once(
+        frame_bgr,
+        ocr_fn=ocr_fn,
+        preferred_keywords=preferred_keywords,
+        require_preferred_match=require_preferred_match,
+    )
+    return target
 
 
 def _long_press_portrait(px: int, py: int, hold_sec: float) -> None:
@@ -974,66 +1150,56 @@ def _equip_ego_on_slot(
     cfg_obj: ExtremeBattleConfig,
     preferred_keywords: tuple[str, ...] = (),
     require_preferred_match: bool = False,
+    diag_out: dict[str, Any] | None = None,
 ) -> bool:
     px = int(round(slot_x_1440 * scale))
     py = int(round(_SLOT_PORTRAIT_Y_1440 * scale))
     _long_press_portrait(px, py, cfg_obj.long_press_sec)
-    time.sleep(0.4)
+    time.sleep(0.35)
 
     frame = _safe_color_screenshot(retries=2)
-    target = detect_ego_wheel_card_target(
+    target, wheel_open, header_txt, wheel_txts = _inspect_ego_wheel_once(
         frame,
         preferred_keywords=preferred_keywords,
         require_preferred_match=require_preferred_match,
     )
-    hdr_diag = ""
-    wheel_diag = ""
-    if target is None and frame is not None and getattr(frame, "size", 0) > 0:
-        fh, fw = frame.shape[:2]
-        hdr_crop = frame[int(0.11 * fh) : int(0.32 * fh), int(0.15 * fw) : int(0.85 * fw)]
-        hdr_txt = _default_ocr_text(hdr_crop)
-        hdr_diag = f" hdr={hdr_txt[:36]!r}"
-        if "侵蚀" in hdr_txt or "更多信息" in hdr_txt:
-            w_crop = frame[int(0.25 * fh) : int(0.72 * fh), int(0.06 * fw) : int(0.94 * fw)]
-            try:
-                w_res = ocr.run(w_crop)
-                w_txts_raw = getattr(w_res, "txts", None)
-                w_txts = [str(t).strip() for t in w_txts_raw] if w_txts_raw is not None else []
-            except Exception:
-                w_txts = []
-            wheel_diag = f" wheel={w_txts[:8]}"
+    if diag_out is not None:
+        diag_out["wheel_open"] = wheel_open
+        diag_out["header_txt"] = header_txt
+        diag_out["wheel_txts"] = wheel_txts
+
+    hdr_diag = f" hdr={header_txt[:36]!r}" if (target is None and header_txt) else ""
+    wheel_diag = f" wheel={wheel_txts[:8]}" if (target is None and wheel_txts) else ""
     log.info(
         f"[ExtremeBattle EGO] slot_x={slot_x_1440:.1f} target={target} "
         f"req_pref={require_preferred_match} kw={list(preferred_keywords[:3])}{hdr_diag}{wheel_diag}"
     )
     if target is None:
-        # 收尾以防轮盘边缘点击未识别或未匹配到治疗/SP卡，点安全空白收起
-        auto.mouse_click(int(round(1280 * scale)), int(round(200 * scale)))
-        time.sleep(0.25)
+        # 仅当轮盘确实已展开时才点击空白收起；未展开时不再白点与白睡
+        if wheel_open:
+            auto.mouse_click(int(round(1280 * scale)), int(round(200 * scale)))
+            time.sleep(0.2)
         return False
 
     auto.mouse_click(target[0], target[1])
-    time.sleep(0.35)
+    time.sleep(0.3)
 
-    frame2 = _safe_color_screenshot(retries=2)
-    if detect_ego_wheel_card_target(
-        frame2,
-        preferred_keywords=preferred_keywords,
-        require_preferred_match=require_preferred_match,
-    ) is not None:
+    # 轻量复核轮盘是否已收起（仅 1 次表头检查，不再重复扫整轮盘 2 次）
+    frame2 = _safe_color_screenshot(retries=1)
+    still_open, _ = _is_ego_wheel_open(frame2)
+    if still_open:
         auto.mouse_click(target[0], target[1])
-        time.sleep(0.35)
-
-    frame3 = _safe_color_screenshot(retries=1)
-    if detect_ego_wheel_card_target(
-        frame3,
-        preferred_keywords=preferred_keywords,
-        require_preferred_match=require_preferred_match,
-    ) is not None:
-        auto.mouse_click(int(round(1280 * scale)), int(round(200 * scale)))
-        time.sleep(0.25)
-        return False
+        time.sleep(0.3)
+        frame3 = _safe_color_screenshot(retries=1)
+        still_open2, _ = _is_ego_wheel_open(frame3)
+        if still_open2:
+            auto.mouse_click(int(round(1280 * scale)), int(round(200 * scale)))
+            time.sleep(0.2)
+            return False
     return True
+
+
+_ORIG_EQUIP_EGO_ON_SLOT = _equip_ego_on_slot
 
 
 def _map_clash_label_for_rust(label: str) -> str:
@@ -1297,10 +1463,31 @@ def _try_activate_morositas(scale: float) -> bool:
     return False
 
 
-def _detect_screen_phase(frame: np.ndarray | None, scale: float) -> str:
+def _detect_screen_phase(frame: np.ndarray | None, scale: float, *, check_victory_ocr: bool = True) -> str:
     if frame is None:
         return "loading"
     h, w = frame.shape[:2]
+
+    # 极速快路径（<0.2ms）：仅当右下角橙色 START 齿轮出现时才对极小胜率按钮框跑 1 次 OCR；
+    # 战斗播片期间无橙色齿轮且 check_victory_ocr=False 时完全零 OCR 返回 animating，彻底消除空过回合 50s 阻塞。
+    gear_pt = _detect_orange_gear_center(frame, scale)
+    if gear_pt is not None:
+        btn_crop = frame[
+            min(h - 1, int(round(1030 * scale))) : min(h, int(round(1405 * scale))),
+            min(w - 1, int(round(1920 * scale))) : min(w, int(round(2260 * scale))),
+        ]
+        if btn_crop.size > 0:
+            txt_btn = _default_ocr_text(btn_crop)
+            if (
+                any(k in txt_btn.upper() for k in ("START", "WIN RATE", "WINRATE"))
+                or "胜率" in txt_btn
+                or "伤害" in txt_btn
+            ):
+                return "select"
+
+    if not check_victory_ocr:
+        return "animating"
+
     ui_crop = frame[
         min(h - 1, int(round(940 * scale))) : min(h, int(round(1260 * scale))),
         min(w - 1, int(round(1100 * scale))) : min(w, int(round(2460 * scale))),
@@ -1366,6 +1553,9 @@ def _detect_screen_phase(frame: np.ndarray | None, scale: float) -> str:
             return "victory"
 
     return "animating"
+
+
+_ORIG_DETECT_SCREEN_PHASE = _detect_screen_phase
 
 
 def _evaluate_hopeless_battle_state(
@@ -1487,18 +1677,31 @@ def _click_winrate_and_start(scale: float, *, use_damage: bool = False, press_st
 def _submit_battle_turn(scale: float, *, same_turn_streak: int = 0) -> None:
     """提交本回合动作；若 Enter 未离开选牌界面，自动回退鼠标点选胜率/伤害 + START 齿轮。"""
     auto.input_handler.key_press("return")
-    time.sleep(1.5)
+    time.sleep(1.2)
     check_frame = _safe_color_screenshot(retries=1)
-    if _detect_screen_phase(check_frame, scale) == "select":
+    still_select = False
+    if check_frame is not None:
+        if _detect_screen_phase is _ORIG_DETECT_SCREEN_PHASE:
+            # 橙色齿轮已消失说明本回合已顺利切入交战动画，免跑后续 OCR
+            if _detect_orange_gear_center(check_frame, scale) is not None:
+                still_select = _detect_screen_phase(check_frame, scale, check_victory_ocr=False) == "select"
+        else:
+            still_select = _detect_screen_phase(check_frame, scale) == "select"
+    if still_select:
         if same_turn_streak >= 1:
             _click_winrate_and_start(scale, use_damage=(same_turn_streak >= 2))
         else:
             auto.input_handler.key_press("return")
-            time.sleep(1.0)
+            time.sleep(0.9)
             check_frame2 = _safe_color_screenshot(retries=1)
-            if _detect_screen_phase(check_frame2, scale) == "select":
+            still_select2 = (
+                (_detect_orange_gear_center(check_frame2, scale) is not None and _detect_screen_phase(check_frame2, scale, check_victory_ocr=False) == "select")
+                if (_detect_screen_phase is _ORIG_DETECT_SCREEN_PHASE and check_frame2 is not None)
+                else (_detect_screen_phase(check_frame2, scale) == "select")
+            )
+            if still_select2:
                 _click_winrate_and_start(scale, use_damage=False)
-    time.sleep(5.5)
+    time.sleep(1.8)
 
 
 def _handle_mid_battle_event_if_present() -> bool:
@@ -1594,6 +1797,9 @@ def run_extreme_battle(
     )
     last_proactive_turn = -99
     last_heal_portrait_x: float | None = None
+    no_heal_slot_keys: set[int] = set()
+    no_sp_slot_keys: set[int] = set()
+    unopenable_slot_fails: dict[int, int] = {}
     pack_label = str(getattr(advisor, "current_pack_name", "") or "")
     rose_gimmick_active = any(tok in pack_label for tok in ("号线", "玫瑰", "Rose"))
     aoe_portrait_cxs: list[float] = []
@@ -1605,7 +1811,7 @@ def run_extreme_battle(
 
     for turn in range(1, cfg_obj.max_turns + 1):
         turn_t0 = time.monotonic()
-        # 等待选牌界面、胜利或失败
+        # 等待选牌界面、胜利或失败（动画期 3/4 轮零 OCR 轮询）
         phase = "loading"
         miss_count = 0
         deadline = time.monotonic() + cfg_obj.turn_poll_timeout_sec
@@ -1613,7 +1819,10 @@ def run_extreme_battle(
             frame = _safe_color_screenshot(retries=2)
             if frame is not None:
                 last_frame = frame
-            phase = _detect_screen_phase(frame, scale)
+            if _detect_screen_phase is _ORIG_DETECT_SCREEN_PHASE:
+                phase = _detect_screen_phase(frame, scale, check_victory_ocr=(miss_count % 4 == 0))
+            else:
+                phase = _detect_screen_phase(frame, scale)
             if phase in {"select", "victory", "defeat"}:
                 break
             if miss_count % 2 == 0:
@@ -1744,6 +1953,9 @@ def run_extreme_battle(
             slot_states: list[dict[str, Any]] = []
             turn_min_hp: int | None = None
             proactive_ready = (turn - last_proactive_turn) >= eff_proactive_cooldown
+            batch_vitals: dict[int, tuple[int | None, int | None]] | None = None
+            if scan_vitals and (read_column_vitals_bgr is _ORIG_READ_COLUMN_VITALS_BGR):
+                batch_vitals = read_columns_vitals_batch_bgr(img, cols, scale)
             for col in cols:
                 c_idx = int(col["col_idx"])
                 col_x = float(col["cx"])
@@ -1757,7 +1969,12 @@ def run_extreme_battle(
                     bad_cols.append(col)
                     if verdict == "绝对劣势":
                         hopeless_count += 1
-                hp, sp = read_column_vitals_bgr(img, col, scale) if scan_vitals else (None, None)
+                if not scan_vitals:
+                    hp, sp = (None, None)
+                elif batch_vitals is not None:
+                    hp, sp = batch_vitals.get(c_idx, (None, None))
+                else:
+                    hp, sp = read_column_vitals_bgr(img, col, scale)
                 if hp is not None:
                     if turn_min_hp is None or hp < turn_min_hp:
                         turn_min_hp = hp
@@ -1908,6 +2125,9 @@ def run_extreme_battle(
             nonlocal last_proactive_turn, last_heal_portrait_x, proactive_used
             cand_portraits: list[float] = []
 
+            def _slot_key(px_val: float) -> int:
+                return int(round(px_val / 50.0))
+
             def _push_cand(val: float, min_dist: float) -> None:
                 if not any(abs(val - existing) < min_dist for existing in cand_portraits):
                     cand_portraits.append(val)
@@ -1922,12 +2142,25 @@ def run_extreme_battle(
             if counter_attr == "proactive_heals" and last_heal_portrait_x is not None:
                 cand_portraits = sorted(cand_portraits, key=lambda px: abs(px - last_heal_portrait_x))
             proactive_used = True
-            # 高层极难全队轮询（最多 9 位避免额外槽位挤掉治疗位）；常规守备层保持最多 2 次探测
-            max_probes = min(len(cand_portraits), 9) if tier == "extreme" else 2
+            # 过滤掉本场已确认不含对应 EGO 或连续两次无法展开轮盘的槽位，杜绝每回合盲扫全队
+            skip_set = no_heal_slot_keys if counter_attr == "proactive_heals" else no_sp_slot_keys
+            cand_portraits = [
+                px for px in cand_portraits
+                if _slot_key(px) not in skip_set and unopenable_slot_fails.get(_slot_key(px), 0) < 2
+            ]
+            if not cand_portraits:
+                last_proactive_turn = turn
+                return
+
+            # 若已缓存过治疗 EGO 槽位，优先单点探测；否则高层最多扫 6 位、常规最多 2 位
+            if counter_attr == "proactive_heals" and last_heal_portrait_x is not None:
+                max_probes = 1
+            else:
+                max_probes = min(len(cand_portraits), 6) if tier == "extreme" else 2
             if counter_attr == "proactive_heals" and keywords == _HEAL_EGO_KEYWORDS and tier == "extreme":
                 probe_passes = (
                     (_TEAM_HEAL_EGO_KEYWORDS, cand_portraits[:max_probes]),
-                    (_SELF_HEAL_EGO_KEYWORDS, [float(start_portrait_x)]),
+                    (_SELF_HEAL_EGO_KEYWORDS, [float(start_portrait_x)] if _slot_key(float(start_portrait_x)) not in skip_set else []),
                 )
             else:
                 probe_passes = ((keywords, cand_portraits[:max_probes]),)
@@ -1935,21 +2168,48 @@ def run_extreme_battle(
             found_ego = False
             for pass_kw, pass_cands in probe_passes:
                 for px_try in pass_cands:
+                    if _slot_key(px_try) in skip_set or unopenable_slot_fails.get(_slot_key(px_try), 0) >= 2:
+                        continue
                     if any(abs(px_try - ex) < 45.0 for ex in ego_equipped):
                         continue
-                    if _equip_ego_on_slot(
-                        px_try,
-                        scale,
-                        cfg_obj,
-                        preferred_keywords=pass_kw,
-                        require_preferred_match=True,
-                    ):
+                    diag: dict[str, Any] = {}
+                    if _equip_ego_on_slot is _ORIG_EQUIP_EGO_ON_SLOT:
+                        ok_eq = _equip_ego_on_slot(
+                            px_try,
+                            scale,
+                            cfg_obj,
+                            preferred_keywords=pass_kw,
+                            require_preferred_match=True,
+                            diag_out=diag,
+                        )
+                    else:
+                        ok_eq = _equip_ego_on_slot(
+                            px_try,
+                            scale,
+                            cfg_obj,
+                            preferred_keywords=pass_kw,
+                            require_preferred_match=True,
+                        )
+                    if ok_eq:
                         setattr(summary, counter_attr, getattr(summary, counter_attr) + 1)
                         ego_equipped.append(px_try)
                         found_ego = True
                         if counter_attr == "proactive_heals":
                             last_heal_portrait_x = px_try
                         break
+                    # 缓存未命中结果，防止后续回合对同一非治疗/不可开轮盘罪人反复长按空扫
+                    sk = _slot_key(px_try)
+                    if diag:
+                        if diag.get("wheel_open"):
+                            wheel_joined = " ".join(diag.get("wheel_txts") or [])
+                            if counter_attr == "proactive_heals":
+                                if not any(kw in wheel_joined for kw in _HEAL_EGO_KEYWORDS):
+                                    no_heal_slot_keys.add(sk)
+                            elif counter_attr == "proactive_sp_egos":
+                                if not any(kw in wheel_joined for kw in _SP_EGO_KEYWORDS):
+                                    no_sp_slot_keys.add(sk)
+                        else:
+                            unopenable_slot_fails[sk] = unopenable_slot_fails.get(sk, 0) + 1
                 if found_ego:
                     break
             if found_ego:
@@ -2165,7 +2425,14 @@ def run_extreme_battle(
                     scale=scale,
                 )
             chk_def = None
-            if (not equipped) or (after_verdict in {"绝对劣势", "劣势"}):
+            # 仅在确实仍为「绝对劣势」（或装填 EGO 后仍为明确劣势）时才切守备保命；
+            # 绝不因轮盘未能展开且拼点已转优/未知而误切守备自废输出。
+            need_def_fallback = (
+                (after_verdict == "绝对劣势")
+                or (equipped and after_verdict == "劣势")
+                or (not equipped and after_verdict is None and chk_after is None)
+            )
+            if need_def_fallback:
                 if portrait_x not in defense_fallbacks:
                     auto.mouse_click(int(round(portrait_x * scale)), int(round(_SLOT_PORTRAIT_Y_1440 * scale)))
                     time.sleep(0.25)

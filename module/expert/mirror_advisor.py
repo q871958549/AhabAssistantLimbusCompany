@@ -550,10 +550,12 @@ class MirrorExpertAdvisor:
         return None
 
     def get_combat_escalation_floor(self) -> int:
-        """返回专家局内战斗接管触发楼层（困难模式最迟第 4 层，普通最迟第 8 层）。"""
-        cap = 4 if self.hard_mode else 8
+        """返回专家局内战斗接管触发楼层（默认第 11 层，自动下探保底不低于第 8 层，1–7 层始终高速无脑 P）。"""
+        from module.expert.self_audit import MIN_AUTO_ESCALATION_FLOOR
+
+        cap = 11
         raw = int(self.watchdog.memory.get("combat_escalation_floor", cap) or cap)
-        return max(1, min(cap, raw))
+        return max(MIN_AUTO_ESCALATION_FLOOR, min(cap, raw))
 
     def get_tactical_params(self) -> dict[str, Any]:
         """返回闭环持久化的战术阈值参数。"""

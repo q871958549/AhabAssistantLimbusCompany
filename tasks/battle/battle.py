@@ -54,6 +54,12 @@ class Battle:
         while True:
             # 自动截图
             if auto.take_screenshot() is None:
+                sleep(0.25)
+                loop_count -= 1
+                if loop_count < 0:
+                    msg = "超出最大尝试次数,未能进入战斗"
+                    log.error(msg)
+                    return False
                 continue
             if click and (
                 auto.find_element("battle/normal_to_battle_assets.png")
@@ -107,6 +113,124 @@ class Battle:
 
         return new_time
 
+    @staticmethod
+    def _screenshot_size() -> tuple[int, int]:
+        shot = getattr(auto, "screenshot", None)
+        if shot is not None:
+            size = getattr(shot, "size", None)
+            if isinstance(size, tuple) and len(size) == 2 and size[0] > 0 and size[1] > 0:
+                return int(size[0]), int(size[1])
+            shape = getattr(shot, "shape", None)
+            if isinstance(shape, tuple) and len(shape) >= 2 and shape[0] > 0 and shape[1] > 0:
+                return int(shape[1]), int(shape[0])
+        h = max(int(getattr(cfg, "set_win_size", 1440) or 1440), 720)
+        return int(round(h * 16 / 9)), h
+
+    @classmethod
+    def _winrate_roi(cls) -> tuple[int, int, int, int]:
+        """右下角『胜率 / 伤害 / START 齿轮』小区域（约占全屏 11%，兼容普通与集中战下移布局）。"""
+        w, h = cls._screenshot_size()
+        return (int(w * 0.66), int(h * 0.64), w, h)
+
+    @classmethod
+    def _confirm_roi(cls) -> tuple[int, int, int, int]:
+        """右下角结算『确认 / Confirm』小区域。"""
+        w, h = cls._screenshot_size()
+        return (int(w * 0.60), int(h * 0.72), w, h)
+
+    @classmethod
+    def _detect_orange_gear_center(cls) -> tuple[int, int] | None:
+        """零 OCR 像素检测右下角橙色 START 齿轮中心（仅彩色截图生效，耗时 <0.5ms）。"""
+        shot = getattr(auto, "screenshot", None)
+        if shot is None:
+            return None
+        try:
+            arr = np.asarray(shot)
+        except Exception:
+            return None
+        if arr.ndim != 3 or arr.shape[2] < 3 or arr.size == 0:
+            return None
+        h, w = arr.shape[:2]
+        scale = h / 1440.0
+        x1 = max(0, min(w - 1, int(round(1750 * scale))))
+        x2 = max(x1 + 1, min(w, int(round(2080 * scale))))
+        y1 = max(0, min(h - 1, int(round(1050 * scale))))
+        y2 = max(y1 + 1, min(h, int(round(1400 * scale))))
+        patch = arr[y1:y2, x1:x2]
+        if patch.size == 0:
+            return None
+        # PIL Screenshot 为 RGB，兼容 RGBA
+        rc = patch[:, :, 0].astype(np.int16)
+        gc = patch[:, :, 1].astype(np.int16)
+        bc = patch[:, :, 2].astype(np.int16)
+        orange = (rc > 180) & (gc > 85) & (gc < 175) & (bc < 80) & ((rc - bc) > 100)
+        ys, xs = np.where(orange)
+        if len(xs) < max(50, int(round(600 * scale * scale))):
+            return None
+        return (int(round(x1 + float(xs.mean()))), int(round(y1 + float(ys.mean()))))
+
+    @classmethod
+    def _find_cropped_text_abs(
+        cls, zh_text: str, en_text: str, roi: tuple[int, int, int, int]
+    ) -> tuple[float, float] | None:
+        """在指定 ROI 内执行局部 OCR，并将局部坐标还原为全屏绝对坐标。"""
+        pos = auto.find_language_text(zh_text, en_text, my_crop=roi)
+        if not pos:
+            return None
+        try:
+            return (float(pos[0]) + roi[0], float(pos[1]) + roi[1])
+        except Exception:
+            return None
+
+    @classmethod
+    def _is_select_phase_active(cls, *, allow_ocr: bool = True) -> bool:
+        """判断当前是否处于可操作选牌回合：优先零 OCR 模板/齿轮检测，未命中再查右下角小框 OCR。"""
+        if (
+            auto.find_element("battle/win_rate_card.png", threshold=0.75)
+            or auto.find_element("battle/gear_right.png", threshold=0.75)
+            or auto.find_element("battle/win_rate_assets.png")
+            or auto.find_element("battle/more_information_assets.png")
+        ):
+            return True
+        if cls._detect_orange_gear_center() is not None:
+            return True
+        if allow_ocr and cls._find_cropped_text_abs("胜率", "rate", cls._winrate_roi()) is not None:
+            return True
+        return False
+
+    @classmethod
+    def _detect_settlement_screen(cls, *, allow_text_only: bool = False) -> tuple[bool, tuple[int, int] | None]:
+        """判断当前是否处于战斗结算页，兼容 12-10 更新后确认按钮模板失配场景。"""
+        if auto.click_element("battle/battle_finish_confirm_assets.png", click=False):
+            return (True, None)
+        has_stats_or_levelup = bool(
+            auto.find_element("mirror/claim_reward/battle_statistics_assets.png")
+            or auto.find_element("base/leave_up_assets.png")
+        )
+        if has_stats_or_levelup or allow_text_only:
+            confirm_pos = cls._find_cropped_text_abs("确认", "confirm", cls._confirm_roi())
+            if confirm_pos is not None:
+                return (True, (int(confirm_pos[0]), int(confirm_pos[1])))
+        return (False, None)
+
+    def _click_winrate_and_start_fallback(self) -> None:
+        """P+Enter 未离开选牌界面时的鼠标兜底：点击胜率按钮 + 右侧 START 齿轮。"""
+        my_scale = cfg.set_win_size / 1440
+        if pos := auto.find_element("battle/win_rate_card.png", threshold=0.75):
+            auto.mouse_click(pos[0] + 50 * my_scale, pos[1] - 50 * my_scale)
+            sleep(0.25)
+        elif abs_pos := self._find_cropped_text_abs("胜率", "rate", self._winrate_roi()):
+            auto.mouse_click(int(abs_pos[0]), int(abs_pos[1]))
+            sleep(0.25)
+        if not auto.click_element("battle/gear_right.png"):
+            gear_center = self._detect_orange_gear_center()
+            if gear_center is not None:
+                auto.mouse_click(gear_center[0], gear_center[1])
+            elif abs_pos := self._find_cropped_text_abs("胜率", "rate", self._winrate_roi()):
+                auto.mouse_click(int(abs_pos[0] - 195 * my_scale), int(abs_pos[1] + 50 * my_scale))
+        sleep(0.2)
+        auto.key_press("enter")
+
     def _battle_operation(
         self,
         first_turn: bool,
@@ -139,7 +263,7 @@ class Battle:
                 else:
                     msg = "第一回合全员防御失败，本场战斗改为P+Enter"
                 auto.key_press("p")
-                sleep(0.5)
+                sleep(0.35)
                 auto.key_press("enter")
             elif use_limited_defense:
                 defense_for_solo_state.consume_turn()
@@ -147,10 +271,10 @@ class Battle:
                 log.info(f"小指良单通连续防御已执行，剩余 {defense_for_solo_state.remaining_turns} 回合")
                 if defense_for_solo_state.remaining_turns == 0:
                     log.info("本次镜牢的连续防御已完成，后续回合恢复普通战斗操作")
-            sleep(2)
-            if not auto.find_element("battle/pause_assets.png", take_screenshot=True):
+            sleep(1.2)
+            if auto.take_screenshot() is not None and self._is_select_phase_active(allow_ocr=False):
                 auto.key_press("p")
-                sleep(0.5)
+                sleep(0.35)
                 auto.key_press("enter")
         elif self.defense_all_time:
             if auto.find_element("battle/gear_left.png", threshold=0.9):
@@ -165,33 +289,29 @@ class Battle:
             if self._chain_battle(prioritize_skill_3=use_prioritize_skill_3) is False:
                 msg = f"使用{mode_name}三技能的链接战失败，本场战斗改为P+Enter"
                 auto.key_press("p")
-                sleep(0.5)
+                sleep(0.35)
                 auto.key_press("enter")
-            sleep(2)
-            if not auto.find_element("battle/pause_assets.png", take_screenshot=True):
+            sleep(1.2)
+            if auto.take_screenshot() is not None and self._is_select_phase_active(allow_ocr=False):
                 auto.key_press("p")
-                sleep(0.5)
+                sleep(0.35)
                 auto.key_press("enter")
         else:
             auto.key_press("p")
-            sleep(0.5)
+            sleep(0.35)
             auto.key_press("enter")
             msg = "使用P+Enter开始战斗"
             if self.mouse_click_rate:
-                my_scale = cfg.set_win_size / 1440
-                if pos := auto.find_element("battle/win_rate_card.png", threshold=0.75):
-                    pos = [pos[0] + 50 * my_scale, pos[1] - 50 * my_scale]
-                    auto.mouse_click(pos[0], pos[1])
-                    auto.click_element("battle/gear_right.png")
-                elif pos := auto.find_language_text("胜率", "rate"):
-                    auto.mouse_click(pos[0], pos[1])
-                    sleep(0.25)
-                    if not auto.click_element("battle/gear_right.png"):
-                        auto.mouse_click(int(pos[0] - 195 * my_scale), int(pos[1] + 50 * my_scale))
+                self._click_winrate_and_start_fallback()
+                sleep(0.6)
+                if auto.take_screenshot() is not None and not self._is_select_phase_active(allow_ocr=False):
+                    self.mouse_click_rate = False
             else:
-                sleep(1)
-                if not auto.find_element("battle/pause_assets.png", threshold=0.75):
+                sleep(0.8)
+                if auto.take_screenshot() is not None and self._is_select_phase_active(allow_ocr=False):
+                    # P+Enter 未离开选牌界面，同回合直接回退鼠标点选，避免白等一整轮
                     self.mouse_click_rate = True
+                    self._click_winrate_and_start_fallback()
                 else:
                     self.mouse_click_rate = False
         log.debug(msg)
@@ -245,9 +365,6 @@ class Battle:
         while self.running:
             from tasks.base.retry import check_times
 
-            # 自动截图
-            if auto.take_screenshot() is None:
-                continue
             if auto.get_restore_time() is not None:
                 start_time = max(start_time, auto.get_restore_time())
             if infinite_battle is False and check_times(start_time, timeout=900 + 300 * combat_count, logs=False):
@@ -256,8 +373,14 @@ class Battle:
                 back_init_menu()
                 return False
 
+            # 自动截图（失败时短暂休眠，避免 CPU 空转且不绕过超时检查）
+            if auto.take_screenshot() is None:
+                sleep(0.25)
+                continue
+
             total_count += 1
 
+            # 1) 优先检测已退出战斗的终态/地图/奖励/结算/团灭/事件，严禁被「动画等待」短路截胡
             if auto.find_element("mirror/road_in_mir/legend_assets.png"):
                 if infinite_battle:
                     # Avoid tight PrintWindow polling spin while waiting in infinite_battle mode
@@ -279,15 +402,7 @@ class Battle:
                 auto.mouse_click(view_status[0] + 100 * my_scale, view_status[1] - 500 * my_scale)
                 continue
 
-            # 如果正在交战过程
-            if auto.find_element("battle/pause_assets.png"):
-                sleep(2 * waiting)  # 战斗播片中增大间隔
-                chance = self.INIT_CHANCE
-                first_turn = False
-                defense_for_solo_used_this_turn = False
-                continue
-
-            # 战斗失败重启
+            # 2) 战斗失败重启（排在动画等待之前，避免团灭页死锁）
             if auto.find_element("battle/dead_all.png"):
                 dead_select = auto.find_element("battle/dead_all.png", find_type="image_with_multiple_targets")
                 if len(dead_select) == 3:
@@ -301,7 +416,7 @@ class Battle:
                             confirm_button[0] + 200 * my_scale,
                             confirm_button[1] - 350 * my_scale,
                         )
-                    except:
+                    except Exception:
                         continue
 
                 auto.click_element("battle/dead_all_confirm_assets.png")
@@ -313,119 +428,55 @@ class Battle:
                     return False
                 continue
 
-            if in_mirror and not cfg.fight_to_last_man and not infinite_battle:
-                if dead_position := auto.find_element("battle/dead.png"):
-                    my_scale = cfg.set_win_size / 1440
-                    dead_bbox = (
-                        dead_position[0] - 100 * my_scale,
-                        dead_position[1] - 30 * my_scale,
-                        dead_position[0] + 100 * my_scale,
-                        dead_position[1] + 30 * my_scale,
-                    )
-                    ocr_result = auto.find_language_text("阵亡", "dead", dead_bbox)
-                    if ocr_result is not False:
-                        while True:
-                            auto.mouse_to_blank()
-                            if auto.take_screenshot() is None:
-                                continue
-                            if auto.find_element("mirror/road_in_mir/legend_assets.png"):
-                                return False
-                            if auto.click_element("battle/give_up_assets.png"):
-                                sleep(2)
-                                return False
-                            if auto.click_element("battle/setting_assets.png"):
-                                continue
+            # 3) 镜牢奖励卡 / 饰品页 / 退出战斗终态（排在动画等待之前，根治 1200s 假死）
+            if auto.find_element("mirror/road_in_mir/select_encounter_reward_card_assets.png"):
+                if infinite_battle:
+                    sleep(0.5)
+                    continue
+                break
 
-            # 如果正在战斗待机界面
-            # 更新回合数
-            if infinite_battle and defense_on_turn1:
-                try:
-                    sc = ImageUtils.crop(np.array(auto.screenshot), turn_ocr_bbox)
-                    result = ocr.run(sc)
-                    ocr_result = [result.txts[i] for i in range(len(result.txts))]
-                    ocr_result = "".join(ocr_result)
-                    # 用正则匹配字符串里的数字
-                    m = re.search(r"\d+", ocr_result)
-                    if m:
-                        self.cur_turn = int(m.group())
-                    else:
-                        self.cur_turn = -1
-                    if self.cur_turn == 1:
-                        first_turn = True
-                except:
-                    self.cur_turn = -1  # 表示识别失败
+            if (
+                auto.find_element("mirror/road_in_mir/acquire_ego_gift_card.png")
+                or (chance <= (self.INIT_CHANCE // 2 + 1) and auto.find_element("teams/identify_assets.png"))
+            ):
+                if infinite_battle:
+                    sleep(0.5)
+                    continue
+                break
 
-            if fail_count >= 10 or self.identify_keyword_turn is False:
-                # 如果多次识别不到战斗界面
-                try:
-                    turn_bbox = ImageUtils.get_bbox(ImageUtils.load_image("battle/turn_assets.png"))
-                    sc = ImageUtils.crop(np.array(auto.screenshot), turn_bbox)
-                    sc = cv2.inRange(sc, 50, 255)
-                    result = ocr.run(sc)
-                    ocr_result = [result.txts[i] for i in range(len(result.txts))]
-                    ocr_result = "".join(ocr_result).lower()
-                except:
-                    ocr_result = ""
-                if "turn" in ocr_result:
-                    perform_battle_operation()
-                    chance = self.INIT_CHANCE
-                    waiting = self._update_wait_time(waiting, False, total_count)
-                    self.identify_keyword_turn = False
+            # 4) 战斗结算页（兼容 12-10 更新后确认按钮模板失配：battle_statistics + 局部「确认」OCR）
+            in_combat_hud = bool(
+                auto.find_element("battle/in_mirror_assets.png")
+                or auto.find_element("battle/pause_assets.png")
+            )
+            in_settlement, settlement_confirm_pos = self._detect_settlement_screen(
+                allow_text_only=(not in_combat_hud and chance <= (self.INIT_CHANCE // 2))
+            )
+            if in_settlement:
+                sleep(0.8)
+                if auto.click_element("base/leave_up_assets.png"):
+                    auto.click_element("base/leave_up_confirm_assets.png")
                     continue
-            elif fail_count >= 5:
-                if auto.click_element("battle/turn_assets.png") or auto.find_element("battle/win_rate_assets.png"):
-                    perform_battle_operation()
-                    chance = self.INIT_CHANCE
-                    waiting = self._update_wait_time(waiting, False, total_count)
+                # 为某些人在副本战斗过程中启动脚本任务进行收尾
+                if self.first_battle:
+                    if (
+                        auto.find_element("battle/clear_rewards_EXP_1_assets.png")
+                        or auto.find_element("battle/clear_rewards_EXP_2_assets.png")
+                        or auto.find_element("battle/clear_rewards_EXP_3_assets.png")
+                    ):
+                        first_battle_reward = "EXP"
+                    if auto.find_element("battle/clear_rewards_thread_assets.png"):
+                        first_battle_reward = "thread"
+                if not auto.click_element("battle/battle_finish_confirm_assets.png"):
+                    if settlement_confirm_pos is not None:
+                        auto.mouse_click(settlement_confirm_pos[0], settlement_confirm_pos[1])
+                    elif confirm_pos := self._find_cropped_text_abs("确认", "confirm", self._confirm_roi()):
+                        auto.mouse_click(int(confirm_pos[0]), int(confirm_pos[1]))
+                if infinite_battle:
                     continue
-            else:
-                if auto.find_element("battle/more_information_assets.png") or auto.find_element(
-                    "battle/win_rate_assets.png"
-                ):
-                    perform_battle_operation()
-                    chance = self.INIT_CHANCE
-                    waiting = self._update_wait_time(waiting, False, total_count)
-                    continue
-            if chance < 5:
-                if not infinite_battle:
-                    auto.mouse_to_blank()
-                try:
-                    turn_bbox = ImageUtils.get_bbox(ImageUtils.load_image("battle/turn_assets.png"))
-                    sc = ImageUtils.crop(np.array(auto.screenshot), turn_bbox)
-                    sc = cv2.inRange(sc, 50, 255)
-                    result = ocr.run(sc)
-                    ocr_result = [result.txts[i] for i in range(len(result.txts))]
-                    ocr_result = "".join(ocr_result).lower()
-                except:
-                    ocr_result = ""
-                if (
-                    "turn" in ocr_result
-                    or auto.click_element("battle/turn_assets.png")
-                    or auto.find_element("battle/win_rate_assets.png")
-                    or auto.find_element("battle/win_rate_card.png", threshold=0.75)
-                ):
-                    perform_battle_operation()
-                    chance = self.INIT_CHANCE
-                    waiting = self._update_wait_time(waiting, False, total_count)
-                    continue
-            if chance == 1:
-                if not infinite_battle:
-                    auto.mouse_to_blank()
-                if auto.find_language_text("胜率", "rate"):
-                    perform_battle_operation()
-                    chance = self.INIT_CHANCE
-                    waiting = self._update_wait_time(waiting, False, total_count)
-                    sleep(1)
-                    if not auto.find_element("battle/pause_assets.png"):
-                        self.mouse_click_rate = True
-                    continue
-            if self.mouse_click_rate:
-                if auto.find_element("battle/win_rate_card.png", threshold=0.75):
-                    perform_battle_operation()
-                    chance = self.INIT_CHANCE
-                    waiting = self._update_wait_time(waiting, False, total_count)
+                break
 
-            # 如果战斗中途出现事件
+            # 5) 战中异想体事件/选项（排在动画等待之前，避免战中事件卡死）
             if (
                 choice_event_handling
                 and auto.find_element("event/choices_assets.png")
@@ -468,9 +519,11 @@ class Battle:
                         break
                     else:
                         event_chance = -1
+                continue
 
             if choice_event_handling and auto.find_element("event/perform_the_check_feature_assets.png"):
                 event_handling.decision_event_handling()
+                continue
             if choice_event_handling:
                 if auto.click_element("event/continue_assets.png"):
                     continue
@@ -480,11 +533,91 @@ class Battle:
                     continue
                 if auto.click_element("event/skip_assets.png", times=6):
                     continue
-            if auto.find_element("mirror/road_in_mir/select_encounter_reward_card_assets.png"):
-                if infinite_battle:
-                    sleep(0.5)
-                    continue
-                break
+
+            # 6) 误触暂停恢复 & 网络重试
+            if auto.click_element("battle/continue_assets.png"):
+                continue
+            if retry() is False:
+                return False
+
+            # 7) 镜牢减员放弃判定（仅在未开启 fight_to_last_man 时）
+            if in_mirror and not cfg.fight_to_last_man and not infinite_battle:
+                if dead_position := auto.find_element("battle/dead.png"):
+                    my_scale = cfg.set_win_size / 1440
+                    dead_bbox = (
+                        dead_position[0] - 100 * my_scale,
+                        dead_position[1] - 30 * my_scale,
+                        dead_position[0] + 100 * my_scale,
+                        dead_position[1] + 30 * my_scale,
+                    )
+                    ocr_result = auto.find_language_text("阵亡", "dead", dead_bbox)
+                    if ocr_result is not False:
+                        while True:
+                            auto.mouse_to_blank()
+                            if auto.take_screenshot() is None:
+                                sleep(0.25)
+                                continue
+                            if auto.find_element("mirror/road_in_mir/legend_assets.png"):
+                                return False
+                            if auto.click_element("battle/give_up_assets.png"):
+                                sleep(2)
+                                return False
+                            if auto.click_element("battle/setting_assets.png"):
+                                continue
+
+            # 8) 更新小工具 Turn-1 计数（仅 infinite_battle + defense_on_turn1 需要）
+            if infinite_battle and defense_on_turn1:
+                try:
+                    sc = ImageUtils.crop(np.array(auto.screenshot), turn_ocr_bbox)
+                    result = ocr.run(sc)
+                    ocr_result = "".join(result.txts[i] for i in range(len(result.txts)))
+                    m = re.search(r"\d+", ocr_result)
+                    self.cur_turn = int(m.group()) if m else -1
+                    if self.cur_turn == 1:
+                        first_turn = True
+                except Exception:
+                    self.cur_turn = -1
+
+            # 9) 选牌待机识别：零 OCR 快路径（齿轮/按钮模板）优先，再局部右下角 OCR，立即可用立按 P+Enter
+            select_ready = self._is_select_phase_active(allow_ocr=True)
+            if not select_ready and (fail_count >= 5 or chance < 5 or self.identify_keyword_turn is False):
+                if not infinite_battle and chance < 5:
+                    auto.mouse_to_blank()
+                if auto.click_element("battle/turn_assets.png"):
+                    select_ready = True
+                else:
+                    try:
+                        turn_bbox = ImageUtils.get_bbox(ImageUtils.load_image("battle/turn_assets.png"))
+                        sc = ImageUtils.crop(np.array(auto.screenshot), turn_bbox)
+                        sc = cv2.inRange(sc, 50, 255)
+                        result = ocr.run(sc)
+                        ocr_result = "".join(result.txts[i] for i in range(len(result.txts))).lower()
+                    except Exception:
+                        ocr_result = ""
+                    if "turn" in ocr_result:
+                        select_ready = True
+                        self.identify_keyword_turn = False
+
+            if select_ready:
+                perform_battle_operation()
+                chance = self.INIT_CHANCE
+                fail_count = 0
+                first_turn = False
+                defense_for_solo_used_this_turn = False
+                waiting = self._update_wait_time(waiting, False, total_count)
+                sleep(0.6)
+                continue
+
+            # 10) 非选牌且非已知终态：
+            #     - 若战斗 HUD 仍在（pause/in_mirror），说明确在交战播片期：保持 chance、短间隔静待（零全屏 OCR）；
+            #     - 若战斗 HUD 已消失，说明处于未匹配结算/过场画面：轻点中心加速并正常递减 chance，绝不死锁 1200s。
+            if in_combat_hud:
+                first_turn = False
+                defense_for_solo_used_this_turn = False
+                chance = self.INIT_CHANCE
+                sleep(min(1.5, waiting))
+                continue
+
             if not self.is_tool:
                 # 点击中心以跳过播报员播报加速结算动画
                 random_number = random.randint(-10, 10)
@@ -495,51 +628,9 @@ class Battle:
                 auto.mouse_click(center_x - random_number, center_y + random_number, times=1)
                 sleep(0.15)
 
-            # 战斗结束，进入结算页面
-            if auto.click_element("battle/battle_finish_confirm_assets.png", click=False) or auto.find_element(
-                "mirror/claim_reward/battle_statistics_assets.png"
-            ):
-                sleep(1)
-                if auto.click_element("base/leave_up_assets.png"):
-                    auto.click_element("base/leave_up_confirm_assets.png")
-                    continue
-                # 为某些人在副本战斗过程中启动脚本任务进行收尾
-                if self.first_battle:
-                    if (
-                        auto.find_element("battle/clear_rewards_EXP_1_assets.png")
-                        or auto.find_element("battle/clear_rewards_EXP_2_assets.png")
-                        or auto.find_element("battle/clear_rewards_EXP_3_assets.png")
-                    ):
-                        first_battle_reward = "EXP"
-                    if auto.find_element("battle/clear_rewards_thread_assets.png"):
-                        first_battle_reward = "thread"
-                auto.click_element("battle/battle_finish_confirm_assets.png")
-                if infinite_battle:
-                    continue
-                break
-
-            if (
-                auto.find_element("mirror/road_in_mir/legend_assets.png")
-                or auto.find_element("mirror/road_in_mir/acquire_ego_gift_card.png")
-                or (chance <= (self.INIT_CHANCE // 2 + 1) and auto.find_element("teams/identify_assets.png"))
-            ):
-                if infinite_battle:
-                    sleep(0.5)
-                    continue
-                break
-
-            # 如果交战过程误触，导致战斗暂停
-            if auto.click_element("battle/continue_assets.png"):
-                continue
-                # 如果网络波动，需要点击重试
-            if retry() is False:
-                return False
-
             chance -= 1
             sleep(waiting)
-            # 更新等待时间
             waiting = self._update_wait_time(waiting, True, total_count)
-            # 统计失败次数
             fail_count += 1
             if chance < 0:
                 if infinite_battle:

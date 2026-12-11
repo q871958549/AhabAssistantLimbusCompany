@@ -73,6 +73,40 @@ def test_golden_battle_vitals_classic_and_season8() -> None:
     assert classic_vitals[4][0] == 246
 
 
+def test_golden_red_bg_unopposed_zero_false_positive_and_no_hp1_hallucination() -> None:
+    """红背景单方面攻击/守备/对话气泡帧零误报绝对劣势，且遮挡血条绝不幻觉为 HP=1。"""
+    from module.expert.extreme_battle import read_columns_vitals_batch_bgr
+
+    red_img = cv2.imread(str(GOLDEN_DIR / "f4_t9_red_bg_unopposed.jpg"))
+    assert red_img is not None
+    red_scale = red_img.shape[0] / 1440.0
+    red_cols = detect_battle_columns_bgr(red_img, scale=red_scale)
+    assert len(red_cols) == 7
+    red_verdicts = [
+        _classify_ribbon_at_cx_bgr(
+            red_img,
+            ribbon_cx_1440=float(col["ribbon_x"]),
+            col_x_1440=float(col["cx"]),
+            scale=red_scale,
+        )
+        for col in red_cols
+    ]
+    assert {idx for idx, v in enumerate(red_verdicts) if v in _BAD_LABELS} == set(), (
+        f"Red-bg unopposed frame triggered false bad clash: {red_verdicts}"
+    )
+
+    occ_img = cv2.imread(str(GOLDEN_DIR / "f4_t6_hp_occlusion.jpg"))
+    assert occ_img is not None
+    occ_scale = occ_img.shape[0] / 1440.0
+    occ_cols = detect_battle_columns_bgr(occ_img, scale=occ_scale)
+    assert len(occ_cols) == 7
+    batch_vitals = read_columns_vitals_batch_bgr(occ_img, occ_cols, scale=occ_scale)
+    hps = [batch_vitals[int(c["col_idx"])][0] for c in occ_cols]
+    # 遮挡槽允许返回 None，但绝不能幻觉为 HP=1（<15）
+    assert all(hp is None or hp >= 50 for hp in hps), f"Unexpected low-HP hallucination: {hps}"
+    assert hps[0] == 113 and hps[1] == 283 and hps[2] == 255
+
+
 def test_golden_shop_revive_screen2_slots() -> None:
     """Screen-2 '选择要复活' true-RGB screenshot identifies all 6 dead slots even without blue SP."""
     shop_img = cv2.imread(str(GOLDEN_DIR / "shop_revive_screen2.png"))

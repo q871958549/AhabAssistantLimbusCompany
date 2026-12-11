@@ -388,7 +388,7 @@ def test_extreme_battle_detectors_and_watchdog_persistence(tmp_path: Path) -> No
     ) == ("1/3", "7")
     assert eb.ExtremeBattleConfig(debug_dir=str(tmp_path)).debug_dir == str(tmp_path)
     assert eb.ExtremeBattleConfig().morositas_min_floor == 8
-    assert eb.ExtremeBattleConfig().turn_poll_timeout_sec == 120.0
+    assert eb.ExtremeBattleConfig().turn_poll_timeout_sec == 165.0
 
     # 2. classify_clash_badge_bgr & slot_has_s3_glow
     red_badge = np.zeros((60, 90, 3), dtype=np.uint8)

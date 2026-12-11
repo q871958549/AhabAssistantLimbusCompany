@@ -479,7 +479,7 @@ def test_local_self_reflection_shields_safe_packs_and_triggers_health_halt(tmp_p
 
     mem_path = tmp_path / "learned_memory.json"
     advisor = MirrorExpertAdvisor(archetype="bleed", hard_mode=True, memory_path=mem_path)
-    assert advisor.get_combat_escalation_floor() <= 4
+    assert advisor.get_combat_escalation_floor() == 11
 
     advisor.health_gate.reset_floor(3)
     advisor.current_pack_name = "电闪雷鸣"
@@ -494,7 +494,8 @@ def test_local_self_reflection_shields_safe_packs_and_triggers_health_halt(tmp_p
     assert ev1 is not None and ev1["kind"] == "battle_casualty"
     mem1 = load_learned_memory(mem_path)
     assert "电闪雷鸣" not in mem1["pack_danger_overrides"]
-    assert mem1["combat_escalation_floor"] == 3
+    # 自动下探受 MIN_AUTO_ESCALATION_FLOOR=8 保护，绝不把 1–7 层拖入 ExtremeBattle
+    assert mem1["combat_escalation_floor"] == 8
     assert mem1["needs_shop_revive"] is True
     assert mem1["tactical_params"]["proactive_heal_hp_threshold"] == 55
     assert mem1["reflections"][-1]["root_cause"] == "legacy_combat_not_escalated"

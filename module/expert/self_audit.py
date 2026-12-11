@@ -32,6 +32,10 @@ _LETHAL_TRIAL_PENALTIES: tuple[tuple[str, float], ...] = (
 _TRIAL_HEADERS: tuple[str, ...] = ("追加的苦难", "additional trial", "mounting trial")
 
 
+DEFAULT_ESCALATION_FLOOR = 11
+MIN_AUTO_ESCALATION_FLOOR = 8
+
+
 def _default_memory() -> dict[str, Any]:
     return {
         "pack_danger_overrides": {},
@@ -557,7 +561,6 @@ class SelfAuditWatchdog:
         casualties = max(0, int(record.get("casualties", 0) or 0))
         outcome = str(record.get("outcome", "unknown")).lower()
         proactive_heals = max(0, int(record.get("proactive_heals", 0) or 0))
-        ego_overrides = max(0, int(record.get("ego_overrides", 0) or 0))
         min_hp_seen = record.get("min_hp_seen")
 
         params = self.get_tactical_params()
@@ -573,10 +576,11 @@ class SelfAuditWatchdog:
                 changed = True
                 notes.append(f"proactive_heal_hp_threshold:{cur_hp_thr}->{new_hp_thr}")
 
-        # 若在当前预设接管楼层之前出现减员或频繁 E.G.O 救场，则将接管楼层下限平滑下移（最低可降至第 1 层）
-        cur_floor = int(self.memory.get("combat_escalation_floor", 11) or 11)
-        if floor < cur_floor and (casualties > 0 or outcome == "defeat" or ego_overrides >= 3):
-            new_floor = max(1, min(cur_floor, floor))
+        # 仅在高层（>= MIN_AUTO_ESCALATION_FLOOR）发生真实减员/战败时适度下移接管楼层；
+        # 绝不因 1–7 层偶发事件或正常 EGO 覆写把低层秒杀局拖入 ExtremeBattle。
+        cur_floor = int(self.memory.get("combat_escalation_floor", DEFAULT_ESCALATION_FLOOR) or DEFAULT_ESCALATION_FLOOR)
+        if floor < cur_floor and (casualties > 0 or outcome == "defeat"):
+            new_floor = max(MIN_AUTO_ESCALATION_FLOOR, min(cur_floor, floor))
             if new_floor < cur_floor:
                 self.memory["combat_escalation_floor"] = new_floor
                 changed = True
@@ -658,8 +662,8 @@ class SelfAuditWatchdog:
         actions_taken: list[str] = []
         if casualties > 0 and not used_extreme_battle:
             root_cause = "legacy_combat_not_escalated"
-            cur_floor = int(self.memory.get("combat_escalation_floor", 11) or 11)
-            target_floor = max(1, min(cur_floor, floor))
+            cur_floor = int(self.memory.get("combat_escalation_floor", DEFAULT_ESCALATION_FLOOR) or DEFAULT_ESCALATION_FLOOR)
+            target_floor = max(MIN_AUTO_ESCALATION_FLOOR, min(cur_floor, floor))
             if target_floor < cur_floor:
                 self.memory["combat_escalation_floor"] = target_floor
                 actions_taken.append(f"combat_escalation_floor:{cur_floor}->{target_floor}")
@@ -669,11 +673,7 @@ class SelfAuditWatchdog:
                 actions_taken.append("skip_safe_pack_penalty")
         elif bad_clashes > 0:
             root_cause = "unmitigated_clash_under_extreme"
-            cur_floor = int(self.memory.get("combat_escalation_floor", 11) or 11)
-            if floor < cur_floor:
-                target_floor = max(1, min(cur_floor, floor))
-                self.memory["combat_escalation_floor"] = target_floor
-                actions_taken.append(f"combat_escalation_floor:{cur_floor}->{target_floor}")
+            # 已在 ExtremeBattle 内运行的拼点告警不再反向拉低更低楼层的接管门槛，避免越卡越降级死循环
             if pack_name and (pack_base_danger is None or pack_base_danger > 12.0):
                 overrides = self.memory.setdefault("pack_danger_overrides", {})
                 cur_ov = float(overrides.get(pack_name, 0.0))
