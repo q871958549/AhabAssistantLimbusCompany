@@ -1,0 +1,463 @@
+"""Clean, standalone anti-deadlock watchdog and automated-handoff core module.
+
+Designed for high-floor Mirror Dungeon operations (Floor 8-15) and automated
+handoff between Execution (执行官 / Qwen4) and Analysis (分析官 / Antigravity).
+
+Constraints:
+- Python 3.11+ clean typing.
+- Zero GUI/cv2/OCR dependencies at import time for microsecond imports and unit testing.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import time
+from collections import deque
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Literal
+
+logger = logging.getLogger("aalc.progress_watchdog")
+
+# ============================================================================
+# Shared Single-Source-of-Truth Screen Marker Tuples
+# ============================================================================
+
+NON_COMBAT_REJECT_MARKERS: tuple[str, ...] = (
+    "拒绝饰品",
+    "追加的苦难",
+    "苦难",
+    "E.G.O饰品",
+    "获得E.G.O",
+    "选择 0/",
+    "选择 1/",
+    "选择 2/",
+    "确认选择",
+    "正在探索",
+)
+
+VICTORY_SETTLEMENT_MARKERS_EN: tuple[str, ...] = (
+    "VICTORY",
+    "BATTLE STATISTICS",
+    "CLAIM REWARDS",
+    "EXPLORATION COMPLETE",
+)
+
+VICTORY_SETTLEMENT_MARKERS_ZH: tuple[str, ...] = (
+    "战斗胜利",
+    "优秀员工",
+    "遭遇战奖励",
+    "奖励卡",
+    "获得E.G.O",
+    "拒绝饰品",
+    "追加的苦难",
+    "平行叠加",
+    "战斗统计",
+    "领取奖励",
+    "探索完成",
+    "探索成功",
+)
+
+SELECT_STRONG_MARKERS_EN: tuple[str, ...] = (
+    "START",
+    "WIN RATE",
+    "WINRATE",
+)
+
+SELECT_STRONG_MARKERS_ZH: tuple[str, ...] = ("胜率",)
+
+
+# ============================================================================
+# Atomic Persistence Helper
+# ============================================================================
+
+
+def _atomic_write_json(target_path: Path, data: dict[str, Any]) -> None:
+    """Atomically write JSON data to target_path using a temporary sibling file."""
+    try:
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = target_path.with_name(f".{target_path.name}.tmp.{os.getpid()}.{time.time_ns()}")
+        content = json.dumps(data, ensure_ascii=False, indent=2)
+        tmp_path.write_text(content, encoding="utf-8")
+        tmp_path.replace(target_path)
+    except OSError as exc:
+        logger.debug("Failed atomic write to %s: %s", target_path, exc)
+
+
+# ============================================================================
+# Progress Heartbeat
+# ============================================================================
+
+
+class ProgressHeartbeat:
+    """Tracks running mirror dungeon progress, scene transitions, and heartbeats.
+
+    Provides atomic JSON persistence so external processes (systemd timer,
+    watchdog monitor, or analyzer agent) can inspect live status safely.
+    """
+
+    def __init__(
+        self,
+        path: Path | str | None = None,
+        *,
+        mirror_latest_path: Path | str | None = None,
+        max_history: int = 20,
+        now: float | None = None,
+    ) -> None:
+        self.path: Path | None = Path(path) if path else None
+        self.mirror_latest_path: Path | None = Path(mirror_latest_path) if mirror_latest_path else None
+        self.max_history: int = max(1, int(max_history))
+
+        self.progress_seq: int = 0
+        self.floor: int = 0
+        self.scene: str = "init"
+        self.detail: str = ""
+        cur_now = time.time() if now is None else float(now)
+        self.started_at: float = cur_now
+        self.last_progress_at: float = cur_now
+        self.last_touch_at: float = cur_now
+        self.transitions: deque[dict[str, Any]] = deque(maxlen=self.max_history)
+
+    def mark_progress(
+        self,
+        scene: str,
+        *,
+        floor: int | None = None,
+        detail: str = "",
+        duration_sec: float | None = None,
+        now: float | None = None,
+    ) -> int:
+        """Record a forward progress event (e.g. node cleared, floor entered).
+
+        Increments `progress_seq`, updates timestamps, records transition, and
+        persists status atomically.
+        """
+        t = time.time() if now is None else float(now)
+        self.progress_seq += 1
+        if floor is not None:
+            self.floor = int(floor)
+        self.scene = str(scene)
+        self.detail = str(detail)
+        self.last_progress_at = t
+        self.last_touch_at = t
+
+        entry = {
+            "seq": self.progress_seq,
+            "scene": self.scene,
+            "floor": self.floor,
+            "detail": self.detail,
+            "duration_sec": None if duration_sec is None else round(float(duration_sec), 3),
+            "timestamp": t,
+        }
+        self.transitions.append(entry)
+        self._persist(t)
+        return self.progress_seq
+
+    def touch(
+        self,
+        scene: str,
+        *,
+        floor: int | None = None,
+        detail: str = "",
+        now: float | None = None,
+    ) -> None:
+        """Update heartbeat timestamp and current scene without advancing progress sequence."""
+        t = time.time() if now is None else float(now)
+        if floor is not None:
+            self.floor = int(floor)
+        self.scene = str(scene)
+        if detail:
+            self.detail = str(detail)
+        self.last_touch_at = t
+        self._persist(t)
+
+    def snapshot(self, now: float | None = None) -> dict[str, Any]:
+        """Produce an in-memory snapshot of current progress status."""
+        t = time.time() if now is None else float(now)
+        return {
+            "progress_seq": self.progress_seq,
+            "floor": self.floor,
+            "scene": self.scene,
+            "detail": self.detail,
+            "started_at": self.started_at,
+            "last_progress_at": self.last_progress_at,
+            "last_touch_at": self.last_touch_at,
+            "elapsed_sec": round(t - self.started_at, 2),
+            "time_since_progress_sec": round(t - self.last_progress_at, 2),
+            "time_since_touch_sec": round(t - self.last_touch_at, 2),
+            "history_len": len(self.transitions),
+            "recent_transitions": list(self.transitions),
+        }
+
+    def _persist(self, now: float) -> None:
+        snap = self.snapshot(now=now)
+        if self.path is not None:
+            _atomic_write_json(self.path, snap)
+        if self.mirror_latest_path is not None:
+            _atomic_write_json(self.mirror_latest_path, snap)
+
+
+# ============================================================================
+# Oscillation Verdict & Breaker
+# ============================================================================
+
+
+@dataclass
+class OscillationVerdict:
+    """Verdict returned by OscillationBreaker for every dispatched scene."""
+
+    action: Literal["ok", "recover", "abort"]
+    reason: str = ""
+    pattern: str = ""
+    window_events: list[dict[str, Any]] = field(default_factory=list)
+
+
+class OscillationBreaker:
+    """Detects rapid same-scene spinning and multi-scene ping-pong deadlocks.
+
+    Supports two-stage escalation:
+    1st trip: action="recover" (clears window to give recovery action a clean slate)
+    Subsequent trip: action="abort" (prevents endless loop)
+    """
+
+    def __init__(
+        self,
+        *,
+        same_scene_max_hits: int = 5,
+        same_scene_window_sec: float = 45.0,
+        short_dispatch_sec: float = 5.0,
+        pingpong_max_hits: int = 6,
+        pingpong_window_sec: float = 60.0,
+        max_recoveries: int = 1,
+    ) -> None:
+        self.same_scene_max_hits = int(same_scene_max_hits)
+        self.same_scene_window_sec = float(same_scene_window_sec)
+        self.short_dispatch_sec = float(short_dispatch_sec)
+        self.pingpong_max_hits = int(pingpong_max_hits)
+        self.pingpong_window_sec = float(pingpong_window_sec)
+        self.max_recoveries = int(max_recoveries)
+
+        self.recovery_count: int = 0
+        self.dispatches: list[dict[str, Any]] = []
+
+    def reset(self) -> None:
+        """Clear all dispatches and reset recovery count."""
+        self.recovery_count = 0
+        self.dispatches.clear()
+
+    def record_dispatch(
+        self,
+        scene: str,
+        duration_sec: float,
+        *,
+        floor: int = 0,
+        progress_advanced: bool = False,
+        now: float | None = None,
+    ) -> OscillationVerdict:
+        """Record a dispatch execution and evaluate oscillation risk.
+
+        Args:
+            scene: Scene name of the completed dispatch.
+            duration_sec: How long the dispatch action ran in seconds.
+            floor: Dungeon floor number.
+            progress_advanced: True if actual milestone progress was achieved.
+            now: Optional timestamp override for deterministic testing.
+        """
+        now_ts = time.time() if now is None else float(now)
+
+        if progress_advanced:
+            # Clear recovery count and dispatches to mark a progress barrier
+            self.recovery_count = 0
+            self.dispatches.clear()
+
+        event = {
+            "scene": str(scene),
+            "duration_sec": float(duration_sec),
+            "floor": int(floor),
+            "timestamp": now_ts,
+        }
+        self.dispatches.append(event)
+
+        # Check 1: Rapid same-scene spin
+        # >= same_scene_max_hits consecutive short dispatches of identical scene
+        spin_events: list[dict[str, Any]] = []
+        for ev in reversed(self.dispatches):
+            if now_ts - ev["timestamp"] > self.same_scene_window_sec:
+                break
+            if ev["scene"] == scene and ev["duration_sec"] <= self.short_dispatch_sec:
+                spin_events.append(ev)
+            else:
+                break
+
+        if len(spin_events) >= self.same_scene_max_hits:
+            ordered_spin = list(reversed(spin_events))
+            reason = (
+                f"Rapid same-scene spin detected: {len(spin_events)} consecutive "
+                f"dispatches of '{scene}' (<= {self.short_dispatch_sec}s) within "
+                f"{self.same_scene_window_sec}s"
+            )
+            return self._handle_trip(
+                reason=reason,
+                pattern="rapid_same_scene",
+                events=ordered_spin,
+            )
+
+        # Check 2: 2-scene ping-pong
+        # >= pingpong_max_hits alternating short dispatches between exactly 2 distinct scenes
+        pp_events: list[dict[str, Any]] = []
+        for ev in reversed(self.dispatches):
+            if now_ts - ev["timestamp"] > self.pingpong_window_sec:
+                break
+            if ev["duration_sec"] <= (self.short_dispatch_sec * 2.0):
+                if not pp_events:
+                    pp_events.append(ev)
+                elif ev["scene"] != pp_events[-1]["scene"]:
+                    pp_events.append(ev)
+                else:
+                    break
+            else:
+                break
+
+        if len(pp_events) >= self.pingpong_max_hits:
+            distinct_scenes = {e["scene"] for e in pp_events}
+            if len(distinct_scenes) == 2:
+                ordered_pp = list(reversed(pp_events))
+                scenes_str = ", ".join(sorted(distinct_scenes))
+                reason = (
+                    f"2-scene ping-pong detected: {len(pp_events)} alternating "
+                    f"dispatches between [{scenes_str}] within {self.pingpong_window_sec}s"
+                )
+                return self._handle_trip(
+                    reason=reason,
+                    pattern="pingpong",
+                    events=ordered_pp,
+                )
+
+        return OscillationVerdict(action="ok")
+
+    def _handle_trip(
+        self,
+        *,
+        reason: str,
+        pattern: str,
+        events: list[dict[str, Any]],
+    ) -> OscillationVerdict:
+        if self.recovery_count < self.max_recoveries:
+            self.recovery_count += 1
+            # Clear dispatches window so recovery action gets a clean slate
+            self.dispatches.clear()
+            return OscillationVerdict(
+                action="recover",
+                reason=reason,
+                pattern=pattern,
+                window_events=events,
+            )
+        return OscillationVerdict(
+            action="abort",
+            reason=reason,
+            pattern=pattern,
+            window_events=events,
+        )
+
+
+# ============================================================================
+# Staleness Check
+# ============================================================================
+
+
+def check_heartbeat_staleness(
+    heartbeat_path: Path | str,
+    *,
+    now: float | None = None,
+    default_stale_sec: float = 480.0,
+    extreme_battle_stale_sec: float = 720.0,
+) -> tuple[bool, dict[str, Any]]:
+    """Check whether a heartbeat file indicates stale or deadlocked progress.
+
+    Returns:
+        (is_stale, info_dict)
+    """
+    path = Path(heartbeat_path)
+    if not path.is_file():
+        return False, {"status": "missing", "path": str(path)}
+
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return False, {"status": "corrupt", "path": str(path), "error": str(exc)}
+
+    t = time.time() if now is None else float(now)
+    last_progress_at = float(data.get("last_progress_at") or data.get("timestamp") or data.get("last_touch_at") or t)
+    last_touch_at = float(data.get("last_touch_at", last_progress_at))
+    scene = str(data.get("scene", "unknown"))
+    floor = int(data.get("floor", 0))
+    progress_seq = int(data.get("progress_seq", 0))
+
+    threshold_sec = float(
+        extreme_battle_stale_sec if (scene in {"battle", "extreme_battle"} and floor >= 8) else default_stale_sec
+    )
+    stale_sec = max(0.0, t - last_progress_at)
+    is_stale = stale_sec >= threshold_sec
+
+    info: dict[str, Any] = {
+        "status": "ok",
+        "is_stale": is_stale,
+        "stale_sec": round(stale_sec, 2),
+        "threshold_sec": threshold_sec,
+        "floor": floor,
+        "scene": scene,
+        "progress_seq": progress_seq,
+        "last_progress_at": last_progress_at,
+        "last_touch_at": last_touch_at,
+    }
+    return is_stale, info
+
+
+# ============================================================================
+# Handoff Packet Generation & Persistence
+# ============================================================================
+
+
+def build_handoff_packet(
+    *,
+    mode: str = "endless_15f",
+    outcome: str = "unknown",
+    reason: str = "",
+    max_floor: int = 0,
+    elapsed_sec: float = 0.0,
+    battle_total_time: float = 0.0,
+    telemetry: dict[str, Any] | None = None,
+    health_gate: dict[str, Any] | None = None,
+    last_progress: dict[str, Any] | None = None,
+    transitions: list[dict[str, Any]] | None = None,
+    forensic_image_path: str | Path | None = None,
+    timestamp: float | None = None,
+) -> dict[str, Any]:
+    """Produce a compact structured JSON packet for Execution ↔ Analysis handoff."""
+    ts = time.time() if timestamp is None else float(timestamp)
+    recent = list(transitions[-12:]) if transitions else []
+
+    return {
+        "schema_version": 1,
+        "timestamp": ts,
+        "mode": mode,
+        "outcome": outcome,
+        "reason": reason,
+        "max_floor": int(max_floor),
+        "elapsed_sec": round(float(elapsed_sec), 2),
+        "battle_total_time": round(float(battle_total_time), 2),
+        "telemetry": dict(telemetry) if telemetry else {},
+        "health_gate": dict(health_gate) if health_gate else {},
+        "last_progress": dict(last_progress) if last_progress else {},
+        "recent_transitions": recent,
+        "forensic_image_path": str(forensic_image_path) if forensic_image_path else "",
+    }
+
+
+def write_handoff_packet(path: Path | str, packet: dict[str, Any]) -> Path:
+    """Atomically write handoff packet to path and return resolved Path."""
+    target = Path(path)
+    _atomic_write_json(target, packet)
+    return target

@@ -17,6 +17,12 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from module.expert.progress_watchdog import (  # noqa: E402
+    ProgressHeartbeat,
+    build_handoff_packet,
+    write_handoff_packet,
+)
+
 _STARLIGHT_BONUS_COSTS = (10, 10, 20, 20, 30, 30, 40, 40, 50, 60)
 _STARLIGHT_PRESETS: dict[str, list[int]] = {
     "none": [0] * 10,
@@ -557,6 +563,12 @@ def main() -> int:
         m.floor = int(args.start_floor)
         m.mirror_map.refresh_floor(m.floor)
 
+    m.progress_heartbeat = ProgressHeartbeat(
+        out_dir / "last_progress.json",
+        mirror_latest_path=ROOT / "logs" / "ops" / "latest_progress.json",
+    )
+    m.progress_heartbeat.mark_progress("start", floor=m.floor, detail="Cycle started")
+
     telemetry_path = m.expert_advisor.memory_path.parent / "telemetry" / "battle_telemetry.jsonl"
     telemetry_start_offset = telemetry_path.stat().st_size if telemetry_path.is_file() else 0
 
@@ -632,7 +644,9 @@ def main() -> int:
     try:
         res_ok = bool(m.run())
         max_floor_seen = max(max_floor_seen, int(getattr(m, "floor", 0) or 0))
-        if getattr(m, "_request_forfeit_settle", False):
+        if getattr(m, "oscillation_abort_reason", None):
+            outcome = f"stuck_oscillation:{m.oscillation_abort_reason}"
+        elif getattr(m, "_request_forfeit_settle", False):
             outcome = "hopeless_settled" if res_ok else "hopeless_forfeit_failed"
         elif not res_ok:
             outcome = "forfeited"
@@ -704,6 +718,27 @@ def main() -> int:
     }
     (out_dir / "cycle_summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     _emit(f"[CYCLE_SUMMARY] {json.dumps(summary, ensure_ascii=False)}")
+
+    handoff_pkt = build_handoff_packet(
+        mode=args.mode,
+        outcome=outcome,
+        reason=error_detail or getattr(m, "oscillation_abort_reason", "") or "",
+        max_floor=max_floor_seen,
+        elapsed_sec=summary["elapsed_sec"],
+        battle_total_time=summary["battle_total_time"],
+        telemetry=t_metrics,
+        health_gate=(
+            health_report
+            if isinstance(health_report, dict)
+            else (health_report.to_dict() if hasattr(health_report, "to_dict") else {})
+        ),
+        last_progress=m.progress_heartbeat.snapshot() if m.progress_heartbeat else {},
+        transitions=list(m.progress_heartbeat.transitions) if m.progress_heartbeat else [],
+        forensic_image_path=getattr(m, "last_forensic_image_path", None),
+    )
+    write_handoff_packet(out_dir / "handoff_packet.json", handoff_pkt)
+    write_handoff_packet(ROOT / "logs" / "ops" / "latest_handoff_packet.json", handoff_pkt)
+
     return 0 if outcome in {"completed", "hopeless_settled"} else 1
 
 

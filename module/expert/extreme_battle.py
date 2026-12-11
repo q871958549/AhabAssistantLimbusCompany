@@ -19,6 +19,13 @@ import numpy as np
 from module.automation import auto
 from module.automation.screenshot import ScreenShot
 from module.config import cfg
+from module.expert.progress_watchdog import (
+    NON_COMBAT_REJECT_MARKERS,
+    SELECT_STRONG_MARKERS_EN,
+    SELECT_STRONG_MARKERS_ZH,
+    VICTORY_SETTLEMENT_MARKERS_EN,
+    VICTORY_SETTLEMENT_MARKERS_ZH,
+)
 from module.logger import log
 from module.ocr import ocr
 
@@ -1499,23 +1506,12 @@ def _detect_screen_phase(frame: np.ndarray | None, scale: float, *, check_victor
     if any(k in txt_ui for k in ("获得E.G.O", "追加的苦难", "拒绝饰品")):
         return "victory"
 
-    reject_markers = (
-        "拒绝饰品",
-        "追加的苦难",
-        "苦难",
-        "选择 0/",
-        "选择 1/",
-        "选择 2/",
-        "正在探索",
-        "E.G.O饰品",
-        "获得E.G.O",
-    )
-    is_ui_rejected = any(m in txt_ui for m in reject_markers)
+    is_ui_rejected = any(m in txt_ui for m in NON_COMBAT_REJECT_MARKERS)
 
     # 仅当未被饰品/试炼词条阻断，且明确检测到胜率/START时判为 select（无橙色齿轮时严禁将独立“伤害”无“胜率”误判为 select）
     if not is_ui_rejected and (
-        any(k in txt_ui.upper() for k in ("START", "WIN RATE", "WINRATE"))
-        or "胜率" in txt_ui
+        any(k in txt_ui.upper() for k in SELECT_STRONG_MARKERS_EN)
+        or any(k in txt_ui for k in SELECT_STRONG_MARKERS_ZH)
     ):
         return "select"
 
@@ -1526,9 +1522,9 @@ def _detect_screen_phase(frame: np.ndarray | None, scale: float, *, check_victor
     ]
     if not is_ui_rejected and card_crop.size > 0 and float(card_crop.std()) >= 12.0:
         txt_card = _default_ocr_text(card_crop)
-        if not any(m in txt_card for m in reject_markers) and (
-            any(k in txt_card.upper() for k in ("START", "WIN RATE", "WINRATE"))
-            or "胜率" in txt_card
+        if not any(m in txt_card for m in NON_COMBAT_REJECT_MARKERS) and (
+            any(k in txt_card.upper() for k in SELECT_STRONG_MARKERS_EN)
+            or any(k in txt_card for k in SELECT_STRONG_MARKERS_ZH)
         ):
             return "select"
 
@@ -1539,25 +1535,8 @@ def _detect_screen_phase(frame: np.ndarray | None, scale: float, *, check_victor
     ]
     txt_mid = _default_ocr_text(mid_crop)
     upper_mid = txt_mid.upper()
-    if any(
-        k in upper_mid
-        for k in ("VICTORY", "BATTLE STATISTICS", "CLAIM REWARDS", "EXPLORATION COMPLETE")
-    ) or any(
-        k in txt_mid
-        for k in (
-            "战斗胜利",
-            "优秀员工",
-            "遭遇战奖励",
-            "奖励卡",
-            "获得E.G.O",
-            "平行叠加",
-            "战斗统计",
-            "领取奖励",
-            "探索完成",
-            "探索成功",
-            "追加的苦难",
-            "拒绝饰品",
-        )
+    if any(k in upper_mid for k in VICTORY_SETTLEMENT_MARKERS_EN) or any(
+        k in txt_mid for k in VICTORY_SETTLEMENT_MARKERS_ZH
     ):
         return "victory"
     if "DEFEAT" in upper_mid or any(

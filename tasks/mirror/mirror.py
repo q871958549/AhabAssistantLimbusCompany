@@ -1,5 +1,6 @@
 import re
 import time
+from pathlib import Path
 
 import numpy as np
 
@@ -8,6 +9,7 @@ from module.automation.screenshot import ScreenShot
 from module.config import TeamSetting, cfg
 from module.decorator.decorator import begin_and_finish_time_log
 from module.expert.mirror_advisor import MirrorExpertAdvisor
+from module.expert.progress_watchdog import OscillationBreaker, ProgressHeartbeat
 from module.logger import log
 from module.my_error.my_error import (
     InputAttributeError,
@@ -120,11 +122,122 @@ class Mirror:
         self._request_forfeit_settle: bool = False
         self._entry_starlight_shot_path: str | None = None
 
+        self.progress_heartbeat: ProgressHeartbeat | None = None
+        self.oscillation_breaker = OscillationBreaker()
+        self.oscillation_abort_reason: str | None = None
+        self.last_forensic_image_path: str | None = None
+
     def _time_call(self, fn, *args, **kwargs):
         """调用 fn 并返回 (result, elapsed_time)，用于显式计时替代装饰器返回值。"""
         start = time.time()
         result = fn(*args, **kwargs)
         return result, time.time() - start
+
+    def _save_forensic_screenshot(self) -> str | None:
+        try:
+            shot = getattr(auto, "screenshot", None)
+            if shot is None and hasattr(auto, "take_screenshot"):
+                shot = auto.take_screenshot()
+            if shot is None:
+                return None
+            out_dir = (
+                Path(self.progress_heartbeat.path).parent
+                if (self.progress_heartbeat is not None and self.progress_heartbeat.path is not None)
+                else Path("recordings/anomalies")
+            )
+            out_dir.mkdir(parents=True, exist_ok=True)
+            img_path = out_dir / f"stuck_oscillation_f{self.floor}_{int(time.time())}.jpg"
+            rgb_shot = shot.convert("RGB") if hasattr(shot, "convert") else shot
+            rgb_shot.save(img_path, format="JPEG", quality=85)
+            self.last_forensic_image_path = str(img_path)
+            return str(img_path)
+        except Exception as exc:
+            log.warning(f"[Watchdog] Failed to save forensic screenshot: {exc}")
+            return None
+
+    def _record_scene_dispatch(
+        self,
+        scene: str,
+        duration_sec: float,
+        *,
+        advanced: bool,
+        detail: str = "",
+    ) -> bool:
+        """Record a scene dispatch with the heartbeat and oscillation circuit breaker.
+
+        Returns True ONLY when OscillationBreaker triggers 'abort'.
+        """
+        if self.progress_heartbeat is not None:
+            if advanced:
+                self.progress_heartbeat.mark_progress(
+                    scene,
+                    floor=self.floor,
+                    detail=detail,
+                    duration_sec=duration_sec,
+                )
+            else:
+                self.progress_heartbeat.touch(
+                    scene,
+                    floor=self.floor,
+                    detail=detail,
+                )
+
+        verdict = self.oscillation_breaker.record_dispatch(
+            scene,
+            duration_sec,
+            floor=self.floor or 0,
+            progress_advanced=advanced,
+        )
+
+        if verdict.action == "recover":
+            log.warning(f"[Watchdog] Oscillation detected -> executing recovery: {verdict.reason}")
+            self._save_forensic_screenshot()
+            scale = cfg.set_win_size / 1440.0
+            auto.mouse_click(int(1280 * scale), int(120 * scale))
+            auto.sleep(1.0)
+            auto.take_screenshot()
+            if auto.find_element("mirror/road_in_mir/acquire_ego_gift_card.png", threshold=0.65):
+                self.acquire_ego_gift()
+            elif auto.find_element(
+                "mirror/road_in_mir/select_encounter_reward_card_assets.png", threshold=0.65
+            ):
+                self.get_reward_card()
+            return False
+
+        if verdict.action == "abort":
+            log.error(f"[Watchdog] Oscillation breaker tripped -> ABORT: {verdict.reason}")
+            self._save_forensic_screenshot()
+            self.oscillation_abort_reason = verdict.reason
+            return True
+
+        return False
+
+    def _dispatch_fight(self) -> bool:
+        """Execute _fight with heartbeat touch and oscillation tracking. Returns True if aborted."""
+        scene_name = "extreme_battle" if (self.hard_mode and (self.floor or 0) >= 8) else "battle"
+        if self.progress_heartbeat is not None:
+            self.progress_heartbeat.touch(scene_name, floor=self.floor)
+        t0 = time.time()
+        self._fight()
+        dt = time.time() - t0
+        return self._record_scene_dispatch(
+            scene_name, dt, advanced=(dt >= 8.0), detail=f"floor {self.floor}"
+        )
+
+    def _dispatch_acquire_ego_gift(self, type: int = 1) -> bool:
+        t0 = time.time()
+        self.acquire_ego_gift(type=type)
+        dt = time.time() - t0
+        return self._record_scene_dispatch(
+            "ego_gift", dt, advanced=(dt >= 2.5), detail=f"floor {self.floor}"
+        )
+
+    def get_reward_card(self) -> None:
+        """Wrapper for get_reward_card using instance card settings."""
+        if self.reward_cards:
+            get_reward_card(self.reward_cards_select)
+        else:
+            get_reward_card()
 
     def _log_floor_time(self, end_time, floor):
         """输出当前楼层的耗时"""
@@ -673,6 +786,7 @@ class Mirror:
                         ):
                             self.expert_advisor.health_gate.reset_floor(self.floor)
                             self.expert_advisor.last_health_halt = None
+                t0 = time.time()
                 select_theme_pack(
                     self.hard_mode,
                     self.floor,
@@ -680,6 +794,9 @@ class Mirror:
                     self.use_custom_theme_pack_weight,
                     expert_advisor=self.expert_advisor,
                 )
+                tp_dt = time.time() - t0
+                if self._record_scene_dispatch("theme_pack", tp_dt, advanced=True, detail=f"floor {self.floor}"):
+                    break
                 if self.re_formation_each_floor:
                     self.first_battle = True
                 if new_floor:
@@ -747,6 +864,8 @@ class Mirror:
                 if auto.find_element("mirror/road_in_mir/legend_assets.png"):
                     _, elapsed = self._time_call(self.search_road)
                     self.find_road_total_time += elapsed
+                    if self._record_scene_dispatch("search_road", elapsed, advanced=(elapsed >= 2.5), detail=f"floor {self.floor}"):
+                        break
                 continue
 
             # 隐藏 Boss『! HIDDEN ! / 次元反转区域』优先尝试脱离，禁止无脑进战
@@ -780,8 +899,12 @@ class Mirror:
             if auto.find_element("teams/identify_assets.png"):
                 # 如果第一次启动脚本，还没进行编队，就先编队
                 if self.first_battle:
+                    t0 = time.time()
                     team_formation(self.sinner_team)
+                    tf_dt = time.time() - t0
                     self.first_battle = False
+                    if self._record_scene_dispatch("team_formation", tf_dt, advanced=(tf_dt >= 2.5), detail=f"floor {self.floor}"):
+                        break
                     continue
                 # 战斗配队失败的情况
                 if auto.click_element("teams/none_sinner_assets.png", model="clam"):
@@ -822,24 +945,29 @@ class Mirror:
             if auto.find_element("battle/more_information_assets.png") or auto.find_element(
                 "battle/in_mirror_assets.png"
             ):
-                self._fight()
+                if self._dispatch_fight():
+                    break
                 continue
             elif battle.identify_keyword_turn and self.LOOP_COUNT - main_loop_count < 5:
                 if auto.find_element("battle/turn_assets.png") or auto.find_element("battle/in_mirror_assets.png"):
-                    self._fight()
+                    if self._dispatch_fight():
+                        break
                     continue
             else:
                 turn_bbox = ImageUtils.get_bbox(ImageUtils.load_image("battle/turn_assets.png"))
                 turn_ocr_result = auto.find_text_element("turn", turn_bbox)
                 if turn_ocr_result is not False:
-                    self._fight()
+                    if self._dispatch_fight():
+                        break
                     continue
             if auto.find_element("battle/win_rate_card.png") and auto.find_element("battle/gear_right.png"):
-                self._fight()
+                if self._dispatch_fight():
+                    break
                 continue
             # 如果遇到选择ego饰品的情况（置于战斗接管前，避免战后选词条/饰品被误判为战斗阶段）
             if auto.find_element("mirror/road_in_mir/acquire_ego_gift_card.png"):
-                self.acquire_ego_gift()
+                if self._dispatch_acquire_ego_gift(type=1):
+                    break
                 continue
             if (
                 main_loop_count < 50
@@ -849,10 +977,12 @@ class Mirror:
                     model="clam",
                 )
             ):
-                self.acquire_ego_gift(type=2)
+                if self._dispatch_acquire_ego_gift(type=2):
+                    break
                 continue
             if main_loop_count < 30 and auto.find_language_text("拒绝饰品", "refuse"):
-                self.acquire_ego_gift(type=2)
+                if self._dispatch_acquire_ego_gift(type=2):
+                    break
                 continue
 
             # 如果遇到获取ego饰品的情况
@@ -861,10 +991,11 @@ class Mirror:
 
             # 选择奖励卡
             if auto.find_element("mirror/road_in_mir/select_encounter_reward_card_assets.png"):
-                if self.reward_cards:
-                    get_reward_card(self.reward_cards_select)
-                else:
-                    get_reward_card()
+                t0 = time.time()
+                self.get_reward_card()
+                rc_dt = time.time() - t0
+                if self._record_scene_dispatch("reward_card", rc_dt, advanced=(rc_dt >= 2.5), detail=f"floor {self.floor}"):
+                    break
                 continue
 
             # 镜牢星光
@@ -889,21 +1020,30 @@ class Mirror:
 
                     bgr_chk = cv2.cvtColor(np.asarray(auto.screenshot.convert("RGB")), cv2.COLOR_RGB2BGR)
                     if _detect_screen_phase(bgr_chk, cfg.set_win_size / 1440.0) == "select":
-                        self._fight()
+                        if self._dispatch_fight():
+                            break
                         continue
                 except Exception:
                     pass
 
             # 遇到事件
             if auto.click_element("event/skip_assets.png", times=6):
+                t0 = time.time()
                 self.event_handling()
+                ev_dt = time.time() - t0
+                if self._record_scene_dispatch("event", ev_dt, advanced=(ev_dt >= 2.5), detail=f"floor {self.floor}"):
+                    break
                 continue
             if (
                 auto.find_element("event/choices_assets.png")
                 or auto.find_element("event/select_first_option_assets.png")
                 or auto.find_element("event/perform_the_check_feature_assets.png")
             ):
+                t0 = time.time()
                 self.event_handling()
+                ev_dt = time.time() - t0
+                if self._record_scene_dispatch("event", ev_dt, advanced=(ev_dt >= 2.5), detail=f"floor {self.floor}"):
+                    break
                 continue
 
             # 商店事件（兼容已在治疗/单人复活/结果子界面断线续跑）
@@ -915,6 +1055,8 @@ class Mirror:
             ):
                 _, elapsed = self._time_call(self.in_shop)
                 self.shop_total_time += elapsed
+                if self._record_scene_dispatch("shop", elapsed, advanced=(elapsed >= 2.5), detail=f"floor {self.floor}"):
+                    break
                 continue
 
             # 在主界面时，开始进入镜牢
