@@ -1,0 +1,65 @@
+# AALC Orca & Local Qwen4 Ops Guide
+
+Local-first runbook for OpenCode / Qwen4 inside Orca IDE. Keep context lean (`64K` gaming window) and escalate to Cloud only on strict triggers.
+
+## 1. Model Discipline (Qwen4 via `cadence-local`)
+- **Status / logs / probe**: `qwen4-35b-a3b-fast`
+- **Ops runs / single-file edits / tests**: `qwen4-35b-a3b`
+- **Battle stall / OCR root-cause**: `qwen4-35b-a3b-think`
+- **No vision loaded (`--mmproj` off)**: NEVER guess what is on screen. Run `inspect_screen.py` first.
+- **Short sessions**: One task/bug per session. Launch Mirror runs detached in background and return immediately — NEVER babysit a 45–210 min loop in chat turns.
+
+## 2. Hard Guardrails
+- **NEVER** modify or commit `config.yaml` or `pyproject.toml`.
+- **Autonomous Delivery (`agent-delivery-kit`)**: After any code or ops fix passes local verification (`ruff`, `pytest`, `cargo test`, `replay_harness`), **automatically stage, commit (conventional commits), and `git push origin linux-support`** without asking the user to manually commit or push.
+- **Push Redlines**: **NEVER** force-push; **NEVER** push to `upstream` (`KIYI671`), only to fork `origin` (`q871958549`); **NEVER** modify or commit `config.yaml`, `pyproject.toml`, `scratch/`, `logs/`, or `recordings/`.
+- **NEVER** spend Lunacy on stamina (`buy_enkephalin = False`).
+- **NEVER** click `放弃` / `Abandon` manually or blindly accept unknown modals (automated abort is restricted to `ExtremeBattle`'s `hopeless_settle` path).
+- **NEVER** run `pkill -9 steam`, `steam://run/1973530`, or `steam://validate/1973530`; always use `scripts/launch_isolated_limbus.py`.
+- **Module stop floor**: Stop Mirror Dungeon farming immediately when Lobby modules `< 10` (`--min-modules 10`).
+- **VRAM coexistence**: RTX 5070 Ti (16 GiB) shares `LimbusCompany.exe + gamescope` (~2.4–3.2 GiB) with Qwen4 `gaming` preset (`64K` ctx). Stop ops runners cleanly before heavy GPU benchmarks.
+
+## 3. Standard Ops Commands (`DISPLAY=:2`)
+- **Passive Screen + Process + VRAM Probe** (safe anytime, sends zero input):
+  `.venv/bin/python scripts/ops/inspect_screen.py` (or `--json` / `--image <png>`)
+- **Relaunch / Auto-Login to Clean Lobby**:
+  `.venv/bin/python scripts/ops/relaunch_and_login.py`
+  Exit codes: `0=LOBBY_READY`, `1=LAUNCH_DETECT_TIMEOUT`, `2=MAINTENANCE_OR_OLD_CLIENT`, `3=BROKEN_CUSTOM_LANG`, `4=LOGIN_TIMEOUT`.
+  If exit code is `2`, run `.venv/bin/python scripts/launch_isolated_limbus.py --ensure-updated` then retry.
+- **Zero-Lunacy Daily Tasks** (free module conv, 1x EXP, 3x Thread, missions+mail):
+  `.venv/bin/python scripts/ops/run_daily_once.py`
+- **Mirror Dungeon Cycle** (launch detached; read `logs/ops/<run>/cycle_summary.json` after exit & append summary to `.agents/mirror_marathon_log.md`):
+  - Starlight farm (`< 1100` Starlight, Hard 5F, `value=30`, alternate `--team 1` / `2`):
+    `nohup .venv/bin/python scripts/ops/run_mirror_cycle.py --mode farm_hard --team 1 --starlight-preset value --min-modules 10 --max-minutes 120 --out-dir logs/ops/run_next > logs/ops/run_next.log 2>&1 &`
+  - Full-boost 15F push (`>= 1100` Starlight, `full_3=930`, Team 2 Bleed/Slash):
+    `nohup .venv/bin/python scripts/ops/run_mirror_cycle.py --mode endless_15f --team 2 --starlight-preset full_3 --min-modules 10 --max-minutes 210 --out-dir logs/ops/run_15f > logs/ops/run_15f.log 2>&1 &`
+  - Resume paused dungeon in place (only if `inspect_screen.py` confirms an active/paused Mirror run):
+    `nohup .venv/bin/python scripts/ops/run_mirror_cycle.py --mode endless_15f --team 2 --starlight-preset full_3 --start-floor 10 --resume-in-place --max-minutes 210 --out-dir logs/ops/run_resume > logs/ops/run_resume.log 2>&1 &`
+
+## 4. Dev, Audit & Test Commands
+- Lint changed files: `.venv/bin/ruff check scripts/ops module tasks tests`
+- Core regression tests: `.venv/bin/pytest tests/test_ops_handover.py tests/test_golden_replay_and_isolation.py tests/test_golden_battle_perception.py tests/test_expert_battle_evolution.py`
+- Rust unit tests: `cd rust && cargo test --workspace --exclude aalc-py`
+- Rebuild PyO3 extension (`module/expert/aalc_core.so`): `.venv/bin/python scripts/build_rust_core.py`
+- Offline 13-scenario replay: `.venv/bin/python -m module.expert.replay_harness`
+- Dry-run frame overlay calibration: `.venv/bin/python -m module.expert.calibration --dryrun`
+- Digest large logs before reading: `aalc-triage <log_or_dir>`
+
+## 5. Escalation to Cloud (Gemini Ultra Quota Guard)
+Stay 100% local unless ANY trigger fires:
+1. **2 consecutive local fix/test attempts fail** on the same issue.
+2. `inspect_screen.py` reports `scene: unknown` or a new UI / missing template needs visual inspection.
+3. A multi-module architecture or state-machine refactor across Rust/battle/routing is required.
+
+Before escalating, write a `<= 10`-line problem brief (symptom, exact failing test/log line, suspect symbol) and attach `logs/ops/latest_inspect.png`.
+
+## 6. Memory Anchors
+- Marathon history & current run state: `.agents/mirror_marathon_log.md`
+- Architecture & regression fixes: `.agents/ADR.md`
+- Cross-session KB: `timmy-kb` MCP (`kb_search`, `kb_record_note`)
+
+## 7. Closed Loop: Ops (执行官) ↔ Analyst (分析官)
+- **Execution to Triage**: After each 15F mirror dungeon cycle completes, `执行官` (OpenCode Qwen4) gathers run summaries, metrics, and anomaly logs and hands them over to `分析官` (Antigravity).
+- **Optimization to Deployment**: `分析官` investigates root causes, applies fixes, verifies regression gates (`ruff`, `pytest`, Rust/replay tests), and automatically stages, commits, and pushes to `origin linux-support`.
+- **Immediate Re-use**: `执行官` pulls or immediately consumes the latest verified code on `linux-support` for the subsequent 15F run, closing the continuous marathon loop without user intervention.
+

@@ -7,7 +7,6 @@
 .idea
 .claude
 
-AGENTS.md
 CLAUDE.md
 GEMINI.md
 
@@ -40,6 +39,7 @@ image_resource_state.json
 
 # 其他
 .worktrees
+scratch/
 
 # Rust core & generated expert artifacts
 rust/target/
