@@ -624,7 +624,12 @@ class Mirror:
                 continue
 
             # 镜牢结束领取奖励
-            if auto.find_element("mirror/claim_reward/battle_statistics_assets.png"):
+            # 注意：battle_statistics 图标在单场战斗胜利页也会出现，不能单靠它判整轮结束；
+            # 只有同时满足「领取奖励」或「100% 完成」标记，才视为镜牢通关结算。
+            if auto.find_element("mirror/claim_reward/battle_statistics_assets.png") and (
+                auto.find_element("mirror/claim_reward/claim_rewards_assets.png")
+                or auto.find_element("mirror/claim_reward/complete_mirror_100%_assets.png")
+            ):
                 if auto.click_element("mirror/claim_reward/claim_rewards_assets.png") is False:
                     claim_rewards_bbox = ImageUtils.get_bbox(
                         ImageUtils.load_image("mirror/claim_reward/claim_rewards_assets.png")

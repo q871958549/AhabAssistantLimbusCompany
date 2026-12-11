@@ -236,6 +236,13 @@ class ImageUtils:
                 height, width, _ = shape
             else:
                 return None
+            # Linux 隔离链路下截图为 RGB 而模板为灰度，cv2.matchTemplate 要求
+            # 两者通道一致；统一按模板通道数归一截图，避免断言失败。
+            template_ch = 1 if template.ndim == 2 else template.shape[2]
+            if screenshot.ndim == 3 and template_ch == 1:
+                screenshot = cv2.cvtColor(screenshot, cv2.COLOR_RGB2GRAY)
+            elif screenshot.ndim == 2 and template_ch == 3:
+                screenshot = cv2.cvtColor(screenshot, cv2.COLOR_GRAY2RGB)
             if model == "normal":
                 if bbox:
                     bbox = (

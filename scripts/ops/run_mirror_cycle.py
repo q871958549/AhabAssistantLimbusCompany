@@ -405,32 +405,38 @@ def main() -> int:
     shot_before = None
 
     if args.resume_in_place:
-        shot_resume = ScreenShot.take_screenshot(gray=False)
-        if shot_resume is not None:
-            shot_resume.save(out_dir / "resume_before.png")
-            rw, rh = shot_resume.size
-            del rw
-            r_scale = rh / 1440.0
-            r_res = ocr.run(np.asarray(shot_resume.convert("RGB")))
-            r_txts_raw = getattr(r_res, "txts", None)
-            r_boxes_raw = getattr(r_res, "boxes", None)
-            r_txts = [str(t).strip() for t in r_txts_raw] if r_txts_raw is not None else []
-            r_boxes = list(r_boxes_raw) if r_boxes_raw is not None else []
-            if any(k in " ".join(r_txts) for k in ("迷宫进度", "Dungeon Progress")):
-                cont_pos = None
-                for t_it, b_it in zip(r_txts, r_boxes):
-                    if t_it in {"继续", "Continue"}:
-                        cont_pos = (
-                            int(round(sum(float(p[0]) for p in b_it) / len(b_it))),
-                            int(round(sum(float(p[1]) for p in b_it) / len(b_it))),
-                        )
-                        break
-                if cont_pos is None:
-                    cont_pos = (int(round(1280 * r_scale)), int(round(928 * r_scale)))
-                auto.mouse_click(cont_pos[0], cont_pos[1])
-                _emit(f"[RESUME_IN_PLACE] Dismissed pause dialog via 继续 pos={cont_pos}")
-                time.sleep(0.8)
-    else:
+        auto.take_screenshot()
+        # 主题卡包页（选择N层主题卡包）：游戏停在选包界面，直接交由 Mirror.run() 主循环接管，
+        # 不走 _ensure_in_lobby()，避免把副本进度踢回大厅。
+        if auto.find_element("mirror/theme_pack/feature_theme_pack_assets.png"):
+            _emit("[RESUME_IN_PLACE] Detected theme-pack page; handing over to Mirror.run() without lobby reset")
+        else:
+            shot_resume = ScreenShot.take_screenshot(gray=False)
+            if shot_resume is not None:
+                shot_resume.save(out_dir / "resume_before.png")
+                rw, rh = shot_resume.size
+                del rw
+                r_scale = rh / 1440.0
+                r_res = ocr.run(np.asarray(shot_resume.convert("RGB")))
+                r_txts_raw = getattr(r_res, "txts", None)
+                r_boxes_raw = getattr(r_res, "boxes", None)
+                r_txts = [str(t).strip() for t in r_txts_raw] if r_txts_raw is not None else []
+                r_boxes = list(r_boxes_raw) if r_boxes_raw is not None else []
+                if any(k in " ".join(r_txts) for k in ("迷宫进度", "Dungeon Progress")):
+                    cont_pos = None
+                    for t_it, b_it in zip(r_txts, r_boxes):
+                        if t_it in {"继续", "Continue"}:
+                            cont_pos = (
+                                int(round(sum(float(p[0]) for p in b_it) / len(b_it))),
+                                int(round(sum(float(p[1]) for p in b_it) / len(b_it))),
+                            )
+                            break
+                    if cont_pos is None:
+                        cont_pos = (int(round(1280 * r_scale)), int(round(928 * r_scale)))
+                    auto.mouse_click(cont_pos[0], cont_pos[1])
+                    _emit(f"[RESUME_IN_PLACE] Dismissed pause dialog via 继续 pos={cont_pos}")
+                    time.sleep(0.8)
+    if not args.resume_in_place:
         _ensure_in_lobby()
         modules_before, stam_cur, stam_max, shot_before = read_lobby_resources()
         if shot_before is not None:

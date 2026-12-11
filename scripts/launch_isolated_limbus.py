@@ -146,9 +146,13 @@ def is_appmanifest_update_pending(manifest: dict[str, str]) -> bool:
     flags = str(manifest.get("StateFlags", "")).strip()
     if flags and flags != "4":
         return True
+    # Steam 在更新完成后会把 TargetBuildID 回写为 "0" 占位值；此时下载字节
+    # 已对齐且 buildid 非 0，说明更新已完成，不应误判为待更新。
     target_build = str(manifest.get("TargetBuildID", "")).strip()
     cur_build = str(manifest.get("buildid", "")).strip()
-    return bool(target_build and cur_build and target_build != cur_build)
+    if not target_build or target_build == "0":
+        return False
+    return bool(cur_build and target_build != cur_build)
 
 
 def clear_scheduled_auto_update(acf_path: Path) -> bool:
