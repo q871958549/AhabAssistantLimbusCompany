@@ -262,8 +262,8 @@ def test_closed_loop_telemetry_and_auto_tuner(tmp_path: Path) -> None:
     telemetry_path = tmp_path / "telemetry" / "battle_telemetry.jsonl"
     watchdog = SelfAuditWatchdog(hard_mode=True, memory_path=mem_path, anomalies_dir=tmp_path / "anomalies")
 
-    # Initial threshold 55 -> casualty on floor 9 without proactive heal should raise threshold (+15) & lower floor to 9
-    # Floor 7 or lower casualties clamp at MIN_AUTO_ESCALATION_FLOOR (8) so F1-F7 stay on fast brainless P
+    # Initial threshold 55 -> casualty on floor 9 without proactive heal should raise threshold (+15)
+    # Floor 10 or lower casualties clamp at MIN_AUTO_ESCALATION_FLOOR (11) so F1-F10 stay on fast brainless P
     rec1 = {
         "floor": 9,
         "pack": "极度凶险测试",
@@ -278,7 +278,7 @@ def test_closed_loop_telemetry_and_auto_tuner(tmp_path: Path) -> None:
     watchdog.record_battle_telemetry(rec1, telemetry_path=telemetry_path)
     notes = watchdog.learn_from_battle_telemetry(rec1)
     assert "proactive_heal_hp_threshold:55->70" in notes
-    assert "combat_escalation_floor:11->9" in notes
+    assert not any("combat_escalation_floor" in n for n in notes)
 
     # Analyze JSONL log
     rec2 = {
@@ -299,11 +299,11 @@ def test_closed_loop_telemetry_and_auto_tuner(tmp_path: Path) -> None:
     assert summary["total_focused_redirects"] == 1
     assert summary["worst_floor"] == 9
 
-    # Advisor reads escalation cap (11 default, clamped to >=8, honors lowered floor=9) & persists telemetry cleanly
+    # Advisor reads escalation cap (11 default, clamped to >=11) & persists telemetry cleanly
     advisor = MirrorExpertAdvisor(archetype="bleed", hard_mode=True, memory_path=mem_path)
-    assert advisor.get_combat_escalation_floor() == 9
+    assert advisor.get_combat_escalation_floor() == 11
     advisor_normal = MirrorExpertAdvisor(archetype="bleed", hard_mode=False, memory_path=mem_path)
-    assert advisor_normal.get_combat_escalation_floor() == 9
+    assert advisor_normal.get_combat_escalation_floor() == 11
     assert advisor.get_tactical_params()["proactive_heal_hp_threshold"] == 70
 
     advisor.on_battle_finished(floor=8, pre_alive=6, post_alive=6, elapsed_sec=22.0, async_coach=False)

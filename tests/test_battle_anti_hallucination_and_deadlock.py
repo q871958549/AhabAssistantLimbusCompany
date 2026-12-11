@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import importlib
+import json
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
 
@@ -276,11 +278,184 @@ def test_escalation_floor_clamped_and_no_self_sabotage_under_extreme(tmp_path: P
     assert refl["root_cause"] == "unmitigated_clash_under_extreme"
     assert wd.memory["combat_escalation_floor"] == 11
 
-    # 3) 即使磁盘存在旧遗留 combat_escalation_floor=4，advisor 也必须钳制在 >= MIN_AUTO_ESCALATION_FLOOR (8)
+    # 3) 即使磁盘存在旧遗留 combat_escalation_floor=4，advisor 也必须钳制在 >= MIN_AUTO_ESCALATION_FLOOR (11)
     wd.memory["combat_escalation_floor"] = 4
     advisor = MirrorExpertAdvisor(archetype="bleed", hard_mode=True, memory_path=mem_path)
     advisor.watchdog.memory["combat_escalation_floor"] = 4
     assert advisor.get_combat_escalation_floor() == MIN_AUTO_ESCALATION_FLOOR
+
+
+def test_ensure_ego_slot_chained_switches_chain_to_bottom_slot(monkeypatch) -> None:
+    """当 pre_active_row == 1 或画面识别到上排激活时，_ensure_ego_slot_chained 必须点击下排 (x, 1145) 完成切链。"""
+    clicks: list[tuple[int, int]] = []
+    monkeypatch.setattr(eb.auto, "mouse_click", lambda x, y: clicks.append((int(x), int(y))))
+    monkeypatch.setattr(eb.time, "sleep", lambda _s: None)
+
+    # 1. 模拟 pre_active_row == 1 (上排激活，例如先前按过 P 键)
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda retries=1: None)
+    res1 = eb._ensure_ego_slot_chained(720.0, 1.0, pre_active_row=1)
+    assert res1 is True
+    assert (720, 1145) in clicks
+
+    # 2. 模拟 pre_active_row == 0 但画面中上排 top_active == True
+    clicks.clear()
+    dummy_frame = np.zeros((1440, 2560, 3), dtype=np.uint8)
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda retries=1: dummy_frame)
+    monkeypatch.setattr(eb, "classify_column_sins_bgr", lambda *_a, **_kw: ("gloom", "gluttony", True))
+    res2 = eb._ensure_ego_slot_chained(882.0, 1.0, pre_active_row=0)
+    assert res2 is True
+    assert (882, 1145) in clicks
+
+    # 3. 模拟 pre_active_row == 0 且画面中 top_active == False -> 无需点击切链
+    clicks.clear()
+    monkeypatch.setattr(eb, "classify_column_sins_bgr", lambda *_a, **_kw: ("gloom", "gluttony", False))
+    res3 = eb._ensure_ego_slot_chained(882.0, 1.0, pre_active_row=0)
+    assert res3 is False
+    assert len(clicks) == 0
+
+
+def test_submit_battle_turn_preserve_manual_chain_blocks_winrate_overwrite(monkeypatch) -> None:
+    """preserve_manual_chain=True 且 same_turn_streak < 2 时，提交回合回退严禁点击『胜率/伤害』覆写 E.G.O 连线。"""
+    clicks: list[tuple[int, int]] = []
+    keys: list[str] = []
+    monkeypatch.setattr(eb.auto, "mouse_click", lambda x, y: clicks.append((int(x), int(y))))
+    monkeypatch.setattr(eb.auto.input_handler, "key_press", lambda k: keys.append(str(k)))
+    monkeypatch.setattr(eb.time, "sleep", lambda _s: None)
+
+    # 模拟停留在 select 界面
+    dummy_frame = np.zeros((1440, 2560, 3), dtype=np.uint8)
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda retries=1: dummy_frame)
+    monkeypatch.setattr(eb, "_detect_orange_gear_center", lambda _f, _s: (1880, 1110))
+    monkeypatch.setattr(eb, "_detect_screen_phase", lambda *_a, **_kw: "select")
+    monkeypatch.setattr(eb.auto, "find_element", lambda target, **_kw: (1880, 1110) if "gear" in target else None)
+
+    # preserve_manual_chain=True -> 绝不点击胜率坐标 (x~2048)，只点 START 齿轮 (1880, 1110)
+    eb._submit_battle_turn(1.0, same_turn_streak=0, preserve_manual_chain=True)
+    assert not any(abs(x - 2048) <= 20 for x, y in clicks)
+    assert any(x == 1880 and y == 1110 for x, y in clicks)
+    assert "return" in keys
+
+
+def test_bad_col_floor_11_skips_ego_on_struggling_clash_and_requires_preferred_on_hopeless(monkeypatch) -> None:
+    """第 11 层在普通『劣势』下仅试切另一行技能并跳过 E.G.O，在『绝对劣势』下才调配 E.G.O 且必须 require_preferred_match=True。"""
+    equip_calls: list[dict[str, Any]] = []
+    dummy_frame = np.zeros((1440, 2560, 3), dtype=np.uint8)
+
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda retries=1: dummy_frame)
+    monkeypatch.setattr(eb, "_read_wave_turn", lambda _f, _s: ("1/1", "1"))
+    monkeypatch.setattr(eb, "_submit_battle_turn", lambda _s, **_kw: None)
+    monkeypatch.setattr(eb.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(
+        eb.auto,
+        "input_handler",
+        SimpleNamespace(key_press=lambda _k: None),
+    )
+    monkeypatch.setattr(eb.auto, "mouse_click", lambda *_a, **_kw: None)
+
+    turn_count = 0
+
+    def _fake_phase(_f, _s, **_kw):
+        nonlocal turn_count
+        turn_count += 1
+        return "select" if turn_count <= 1 else "victory"
+
+    monkeypatch.setattr(eb, "_detect_screen_phase", _fake_phase)
+    monkeypatch.setattr(
+        eb,
+        "detect_battle_columns_bgr",
+        lambda _f, _s: [
+            {"col_idx": 0, "cx": 720.0, "ribbon_x": 760.0, "hp_cx": 680.0, "sp_cx": 760.0, "is_portrait": True, "owner_portrait_cx": 720.0},
+        ],
+    )
+    monkeypatch.setattr(eb, "read_column_vitals_bgr", lambda _f, col, scale=1.0: (120, 45))
+    monkeypatch.setattr(eb, "classify_column_sins_bgr", lambda *_a, **_kw: ("lust", "lust", False))
+    monkeypatch.setattr(eb, "slot_has_s3_glow", lambda *_a, **_kw: False)
+
+    def _fake_equip(portrait_x, scale, cfg, preferred_keywords=(), require_preferred_match=False, **_kw):
+        equip_calls.append({"px": portrait_x, "req_pref": require_preferred_match, "kws": preferred_keywords})
+        return True
+
+    monkeypatch.setattr(eb, "_equip_ego_on_slot", _fake_equip)
+
+    # 1. 模拟普通『劣势』在 11 层：切行未转优后直接跳过 E.G.O (0 消耗交由 45 SP 拼点)
+    monkeypatch.setattr(eb, "_classify_ribbon_at_cx_bgr", lambda *_a, **_kw: "劣势")
+    cfg = eb.ExtremeBattleConfig(max_turns=2, morositas_min_floor=99, enable_focused_redirect=False)
+    sum_struggling = eb.run_extreme_battle(floor=11, advisor=None, config=cfg)
+    assert sum_struggling.ego_overrides == 0
+    assert len(equip_calls) == 0
+
+    # 2. 模拟『绝对劣势』在 11 层：必须调用 _equip_ego_on_slot 且 require_preferred_match=True
+    turn_count = 0
+    equip_calls.clear()
+    monkeypatch.setattr(eb, "_classify_ribbon_at_cx_bgr", lambda *_a, **_kw: "绝对劣势")
+    sum_hopeless = eb.run_extreme_battle(floor=11, advisor=None, config=cfg)
+    assert sum_hopeless.ego_overrides == 1
+    assert len(equip_calls) == 1
+    assert equip_calls[0]["req_pref"] is True
+    assert "液囊" in equip_calls[0]["kws"]
+
+
+def test_multi_slot_single_turn_false_low_hp_spike_debounced(monkeypatch) -> None:
+    """多槽位拉伸画面 (cols=11) 下单回合 HP=13 假读数被防抖过滤，第 1 回合 0 主动治疗，仅在第 2 回合持续低血时触发。"""
+    probed_kws: list[tuple[int, tuple[str, ...]]] = []
+    current_game_turn = [0]
+    dummy_frame = np.zeros((1440, 2560, 3), dtype=np.uint8)
+
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda retries=1: dummy_frame)
+
+    def _fake_wave_turn(_f, _s):
+        current_game_turn[0] += 1
+        return ("1/1", str(current_game_turn[0]))
+
+    monkeypatch.setattr(eb, "_read_wave_turn", _fake_wave_turn)
+    monkeypatch.setattr(eb, "_submit_battle_turn", lambda _s, **_kw: None)
+    monkeypatch.setattr(eb.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(eb.auto, "input_handler", SimpleNamespace(key_press=lambda _k: None))
+    monkeypatch.setattr(eb.auto, "mouse_click", lambda *_a, **_kw: None)
+
+    phase_calls = [0]
+
+    def _fake_phase(_f, _s, **_kw):
+        phase_calls[0] += 1
+        return "select" if phase_calls[0] <= 3 else "victory"
+
+    monkeypatch.setattr(eb, "_detect_screen_phase", _fake_phase)
+
+    # 构造 11 个槽位 (多槽位拉伸布局)，其中槽位 0 为罪人头像
+    fake_cols = [
+        {"col_idx": i, "cx": 500.0 + i * 110.0, "ribbon_x": 520.0 + i * 110.0, "hp_cx": 480.0 + i * 110.0, "sp_cx": 520.0 + i * 110.0, "is_portrait": (i == 0), "owner_portrait_cx": 500.0}
+        for i in range(11)
+    ]
+    monkeypatch.setattr(eb, "detect_battle_columns_bgr", lambda _f, _s: list(fake_cols))
+    monkeypatch.setattr(eb, "_classify_ribbon_at_cx_bgr", lambda *_a, **_kw: "优势")
+    # 单帧低血离群值 HP=13, SP=45
+    monkeypatch.setattr(eb, "read_column_vitals_bgr", lambda _f, col, scale=1.0: (13, 45) if col.get("is_portrait") else (None, None))
+    monkeypatch.setattr(eb, "classify_column_sins_bgr", lambda *_a, **_kw: ("lust", "lust", False))
+    monkeypatch.setattr(eb, "slot_has_s3_glow", lambda *_a, **_kw: False)
+
+    def _fake_equip(_px, _scale, _cfg, preferred_keywords=(), **_kw):
+        probed_kws.append((current_game_turn[0], preferred_keywords))
+        return True
+
+    monkeypatch.setattr(eb, "_equip_ego_on_slot", _fake_equip)
+
+    cfg = eb.ExtremeBattleConfig(max_turns=3, morositas_min_floor=99, enable_focused_redirect=False, proactive_heal_hp=55, proactive_heal_cooldown_turns=1)
+    summary = eb.run_extreme_battle(floor=10, advisor=None, config=cfg)
+
+    # 第 1 回合单帧离群值被防抖拦截，第 2 回合持续确认后才触发主动治疗
+    assert not any(t == 1 for t, _ in probed_kws)
+    assert any(t == 2 for t, _ in probed_kws)
+    assert summary.proactive_heals >= 1
+
+
+def test_combat_escalation_floor_strictly_enforces_floor_11(tmp_path: Path) -> None:
+    """即使旧 memory 存在 combat_escalation_floor=4 或 9，get_combat_escalation_floor 始终钳制为 11。"""
+    mem_path = tmp_path / "learned_memory.json"
+    for stale_floor in (4, 7, 9):
+        mem_path.write_text(json.dumps({"combat_escalation_floor": stale_floor}), encoding="utf-8")
+        advisor = MirrorExpertAdvisor(archetype="bleed", hard_mode=True, memory_path=mem_path)
+        assert advisor.get_combat_escalation_floor() == 11
+        assert MIN_AUTO_ESCALATION_FLOOR == 11
 
 
 def test_detect_screen_phase_bare_damage_text_without_winrate_never_select(monkeypatch) -> None:

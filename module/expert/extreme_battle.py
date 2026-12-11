@@ -92,6 +92,17 @@ _CLASH_BREAK_EGO_KEYWORDS: tuple[str, ...] = (
     "黑枝",
     "盲目",
     "执行",
+    "表象放射器",
+    "太虚幻境",
+    "空即是色",
+    "覆水难收",
+    "狐雨",
+    "拘束",
+    "迫近之日",
+    "森罗炎象",
+    "三千大世界",
+    "提灯",
+    "渴血",
 )
 _AOE_BURST_EGO_KEYWORDS: tuple[str, ...] = (
     "水袋",
@@ -1098,6 +1109,8 @@ def _inspect_ego_wheel_once(
                 return (pref, True, header_txt, wheel_txts_cache)
             if require_preferred_match:
                 return (None, True, header_txt, wheel_txts_cache)
+    elif require_preferred_match:
+        return (None, True, header_txt, wheel_txts_cache)
 
     # 3 卡轮盘（良秀/李箱）
     if far_right_mean > 38.0:
@@ -1149,6 +1162,39 @@ def _long_press_portrait(px: int, py: int, hold_sec: float) -> None:
         backend.mouseUp()
         return
     auto.mouse_click(px, py)
+
+
+def _ensure_ego_slot_chained(
+    slot_x_1440: float,
+    scale: float,
+    *,
+    pre_active_row: int | None = None,
+) -> bool:
+    """闭环校验并纠正 E.G.O 连线：
+    在边狱公司中，长按头像选中的 E.G.O 会装备在【下排技能槽 (y=1145)】。
+    若该槽位此前因 P 键或上一轮选排激活的是上排技能 (active_row == 1 或 top_active 为 True)，
+    连线会卡在上排一技能/二技能上而不会打出下排的 E.G.O。
+    此时必须主动点击下排 (x, 1145) 将连线切换至下排 E.G.O 槽。
+    """
+    chk = _safe_color_screenshot(retries=1)
+    top_active = False
+    if chk is not None:
+        try:
+            _, _, top_active = classify_column_sins_bgr(chk, slot_x_1440, scale)
+        except Exception:
+            top_active = False
+
+    if pre_active_row == 1 or top_active:
+        cx_px = int(round(slot_x_1440 * scale))
+        cy_px = int(round(1145 * scale))
+        auto.mouse_click(cx_px, cy_px)
+        time.sleep(0.25)
+        log.info(
+            f"[ExtremeBattle EGO] 检测到连线仍在上排 (pre_row={pre_active_row}, top_active={top_active})，"
+            f"已点击下排 E.G.O 槽 cx={cx_px} 完成切链"
+        )
+        return True
+    return False
 
 
 def _equip_ego_on_slot(
@@ -1638,8 +1684,16 @@ def _detect_orange_gear_center(frame: np.ndarray | None, scale: float) -> tuple[
     return (int(round(x1 + float(xs.mean()))), int(round(y1 + float(ys.mean()))))
 
 
-def _click_winrate_and_start(scale: float, *, use_damage: bool = False, press_start: bool = True) -> None:
-    """鼠标直点『胜率/伤害』并可选点『START 齿轮』，绕过 Focused Encounter 或 X11 失焦下的 P+Enter 死锁。"""
+def _click_winrate_and_start(
+    scale: float,
+    *,
+    use_damage: bool = False,
+    press_start: bool = True,
+    click_winrate: bool = True,
+) -> None:
+    """鼠标直点『胜率/伤害』并可选点『START 齿轮』，绕过 Focused Encounter 或 X11 失焦下的 P+Enter 死锁。
+    当 click_winrate=False 时，跳过胜率/伤害点击，直接点击 START 齿轮并回车，保护人工切链与 E.G.O 槽位。
+    """
     # 先轻点上方空白处收起可能挡住界面或吞掉按键的事件/状态浮窗
     auto.mouse_click(int(round(1280 * scale)), int(round(120 * scale)))
     time.sleep(0.15)
@@ -1647,17 +1701,19 @@ def _click_winrate_and_start(scale: float, *, use_damage: bool = False, press_st
     gear_center = _detect_orange_gear_center(cur_frame, scale)
     focused_lower = gear_center is not None and gear_center[1] > int(round(1190 * scale))
 
-    if use_damage:
-        dmg_y = 1385 if focused_lower else 1170
-        auto.mouse_click(int(round(2040 * scale)), int(round(dmg_y * scale)))
-    else:
-        pos = auto.find_element("battle/win_rate_card.png", threshold=0.75)
-        if pos:
-            auto.mouse_click(int(round(pos[0] + 50 * scale)), int(round(pos[1] - 50 * scale)))
+    if click_winrate:
+        if use_damage:
+            dmg_y = 1385 if focused_lower else 1170
+            auto.mouse_click(int(round(2040 * scale)), int(round(dmg_y * scale)))
         else:
-            wr_y = 1333 if focused_lower else 1085
-            auto.mouse_click(int(round(2048 * scale)), int(round(wr_y * scale)))
-    time.sleep(0.55)
+            pos = auto.find_element("battle/win_rate_card.png", threshold=0.75)
+            if pos:
+                auto.mouse_click(int(round(pos[0] + 50 * scale)), int(round(pos[1] - 50 * scale)))
+            else:
+                wr_y = 1333 if focused_lower else 1085
+                auto.mouse_click(int(round(2048 * scale)), int(round(wr_y * scale)))
+        time.sleep(0.55)
+
     if not press_start:
         return
     gear_pos = auto.find_element("battle/gear_right.png", threshold=0.75)
@@ -1675,8 +1731,15 @@ def _click_winrate_and_start(scale: float, *, use_damage: bool = False, press_st
         pass
 
 
-def _submit_battle_turn(scale: float, *, same_turn_streak: int = 0) -> None:
-    """提交本回合动作；若 Enter 未离开选牌界面，自动回退鼠标点选胜率/伤害 + START 齿轮。"""
+def _submit_battle_turn(
+    scale: float,
+    *,
+    same_turn_streak: int = 0,
+    preserve_manual_chain: bool = False,
+) -> None:
+    """提交本回合动作；若 Enter 未离开选牌界面，自动回退鼠标点选胜率/伤害 + START 齿轮。
+    若 preserve_manual_chain 为 True 且 same_turn_streak < 2，严禁点击『胜率/伤害』以保护已装填的 E.G.O 连线。
+    """
     auto.input_handler.key_press("return")
     time.sleep(1.2)
     check_frame = _safe_color_screenshot(retries=1)
@@ -1689,8 +1752,13 @@ def _submit_battle_turn(scale: float, *, same_turn_streak: int = 0) -> None:
         else:
             still_select = _detect_screen_phase(check_frame, scale) == "select"
     if still_select:
+        allow_winrate = not (preserve_manual_chain and same_turn_streak < 2)
         if same_turn_streak >= 1:
-            _click_winrate_and_start(scale, use_damage=(same_turn_streak >= 2))
+            _click_winrate_and_start(
+                scale,
+                use_damage=(same_turn_streak >= 2),
+                click_winrate=allow_winrate,
+            )
         else:
             auto.input_handler.key_press("return")
             time.sleep(0.9)
@@ -1701,8 +1769,15 @@ def _submit_battle_turn(scale: float, *, same_turn_streak: int = 0) -> None:
                 else (_detect_screen_phase(check_frame2, scale) == "select")
             )
             if still_select2:
-                _click_winrate_and_start(scale, use_damage=False)
+                _click_winrate_and_start(
+                    scale,
+                    use_damage=False,
+                    click_winrate=allow_winrate,
+                )
     time.sleep(1.8)
+
+
+_ORIG_SUBMIT_BATTLE_TURN = _submit_battle_turn
 
 
 def _handle_mid_battle_event_if_present() -> bool:
@@ -1789,8 +1864,7 @@ def run_extreme_battle(
         tier = req_tier
     else:
         tier = "guard" if summary.floor <= 4 else "extreme"
-    if tier == "extreme" and summary.floor >= 5:
-        eff_heal_hp = max(eff_heal_hp, 75)
+    eff_heal_hp = min(eff_heal_hp, 70)
     use_focused_redirect = (
         bool(cfg_obj.enable_focused_redirect)
         if cfg_obj.enable_focused_redirect is not None
@@ -1801,6 +1875,9 @@ def run_extreme_battle(
     no_heal_slot_keys: set[int] = set()
     no_sp_slot_keys: set[int] = set()
     unopenable_slot_fails: dict[int, int] = {}
+    last_valid_col_hp: dict[int, int] = {}
+    low_hp_confirm_streak: dict[int, int] = {}
+    last_streak_turn: dict[int, int] = {}
     pack_label = str(getattr(advisor, "current_pack_name", "") or "")
     rose_gimmick_active = any(tok in pack_label for tok in ("号线", "玫瑰", "Rose"))
     aoe_portrait_cxs: list[float] = []
@@ -1922,6 +1999,37 @@ def run_extreme_battle(
             debug_path.mkdir(parents=True, exist_ok=True)
             _save_debug_jpeg(frame, debug_path / f"turn_{turn:02d}_p.jpg")
 
+        def _col_hp_key(col_dict: dict[str, Any]) -> int:
+            if "owner_portrait_cx" in col_dict:
+                return int(round(float(col_dict["owner_portrait_cx"]) / 50.0))
+            if "cx" in col_dict:
+                return int(round(float(col_dict["cx"]) / 50.0))
+            return int(col_dict.get("col_idx", 0))
+
+        def _filter_col_hp(col_dict: dict[str, Any], raw_hp: int | None, num_cols: int, num_bad: int) -> int | None:
+            if raw_hp is None:
+                return None
+            k = _col_hp_key(col_dict)
+            prev_hp = last_valid_col_hp.get(k)
+            is_suspicious = (raw_hp <= 25) and (num_cols >= 9 or (prev_hp is not None and prev_hp >= 100 and num_bad == 0))
+            if is_suspicious:
+                if last_streak_turn.get(k) != turn:
+                    last_streak_turn[k] = turn
+                    low_hp_confirm_streak[k] = low_hp_confirm_streak.get(k, 0) + 1
+                streak = low_hp_confirm_streak[k]
+                if streak < 2:
+                    log.info(
+                        f"[ExtremeBattle F{summary.floor} T{turn}] 疑似多槽/单帧低血离群值"
+                        f"(cx={col_dict.get('cx')}, hp={raw_hp}, prev={prev_hp}, cols={num_cols})，"
+                        f"暂跳过主动治疗等待下回合复核"
+                    )
+                    return None
+                last_valid_col_hp[k] = raw_hp
+                return raw_hp
+            low_hp_confirm_streak[k] = 0
+            last_valid_col_hp[k] = raw_hp
+            return raw_hp
+
         def _active_columns_info(
             img: np.ndarray, *, scan_vitals: bool = True
         ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], int | None, int]:
@@ -1966,6 +2074,7 @@ def run_extreme_battle(
                     col_x_1440=col_x,
                     scale=scale,
                 )
+                col["verdict"] = verdict
                 if verdict in {"绝对劣势", "劣势"}:
                     bad_cols.append(col)
                     if verdict == "绝对劣势":
@@ -1976,6 +2085,7 @@ def run_extreme_battle(
                     hp, sp = batch_vitals.get(c_idx, (None, None))
                 else:
                     hp, sp = read_column_vitals_bgr(img, col, scale)
+                hp = _filter_col_hp(col, hp, len(cols), len(bad_cols))
                 if hp is not None:
                     if turn_min_hp is None or hp < turn_min_hp:
                         turn_min_hp = hp
@@ -2010,6 +2120,7 @@ def run_extreme_battle(
             want_vitals = (
                 (turn == 1)
                 or (turn % 2 == 1)
+                or bool(low_hp_confirm_streak and any(v == 1 for v in low_hp_confirm_streak.values()))
                 or (summary.min_hp_seen is not None and summary.min_hp_seen <= eff_heal_hp + 45)
             )
         cols, bad_cols, slot_states, turn_min_hp, hopeless_count = _active_columns_info(
@@ -2021,6 +2132,7 @@ def run_extreme_battle(
             for col in cols:
                 if col.get("is_portrait") and float(col["owner_portrait_cx"]) in bad_owners:
                     hp, sp = read_column_vitals_bgr(frame, col, scale)
+                    hp = _filter_col_hp(col, hp, len(cols), len(bad_cols))
                     c_idx = int(col["col_idx"])
                     if c_idx in state_by_idx:
                         state_by_idx[c_idx]["hp"] = hp
@@ -2192,6 +2304,13 @@ def run_extreme_battle(
                             require_preferred_match=True,
                         )
                     if ok_eq:
+                        matching_row = None
+                        for s in slot_states:
+                            c = col_lookup.get(int(s["slot_idx"]))
+                            if c is not None and abs(float(c.get("owner_portrait_cx", c["cx"])) - px_try) < 45.0:
+                                matching_row = s.get("active_row")
+                                break
+                        _ensure_ego_slot_chained(px_try, scale, pre_active_row=matching_row)
                         setattr(summary, counter_attr, getattr(summary, counter_attr) + 1)
                         ego_equipped.append(px_try)
                         found_ego = True
@@ -2307,6 +2426,13 @@ def run_extreme_battle(
                         preferred_keywords=_AOE_BURST_EGO_KEYWORDS,
                         require_preferred_match=True,
                     ):
+                        matching_row = None
+                        for s in slot_states:
+                            c = col_lookup.get(int(s["slot_idx"]))
+                            if c is not None and abs(float(c.get("owner_portrait_cx", c["cx"])) - px_try) < 45.0:
+                                matching_row = s.get("active_row")
+                                break
+                        _ensure_ego_slot_chained(px_try, scale, pre_active_row=matching_row)
                         ego_equipped.append(px_try)
                         if not any(abs(px_try - ax) < 45.0 for ax in aoe_portrait_cxs):
                             aoe_portrait_cxs.append(px_try)
@@ -2404,6 +2530,16 @@ def run_extreme_battle(
                 )
                 continue
 
+            # 严格拼点门禁：<= 12 层仅在「绝对劣势」时动用 E.G.O（普通「劣势」由 P 键+45 SP 稳赢，严禁滥开 E.G.O）；
+            # >= 13 层才允许在「劣势」与「绝对劣势」下动用 E.G.O
+            col_verdict = bad_col.get("verdict")
+            if summary.floor <= 12 and col_verdict != "绝对劣势":
+                log.info(
+                    f"[ExtremeBattle F{summary.floor} T{turn}] 列 cx={col_x} 为普通劣势 (verdict={col_verdict})，"
+                    f"floor <= 12 跳过 E.G.O，交由 45 SP 拼点"
+                )
+                continue
+
             if portrait_x in ego_equipped or portrait_x in defense_fallbacks:
                 continue
             equipped = _equip_ego_on_slot(
@@ -2411,9 +2547,10 @@ def run_extreme_battle(
                 scale,
                 cfg_obj,
                 preferred_keywords=_CLASH_BREAK_EGO_KEYWORDS,
-                require_preferred_match=False,
+                require_preferred_match=True,
             )
             if equipped:
+                _ensure_ego_slot_chained(col_x, scale, pre_active_row=active_row)
                 summary.ego_overrides += 1
                 ego_equipped.append(portrait_x)
             chk_after = _safe_color_screenshot(retries=1)
@@ -2530,7 +2667,14 @@ def run_extreme_battle(
         )
 
         prev_turn_all_unmitigated = bool(cols and len(unmitigated_bad_clashes) >= max(3, len(cols) - 1))
-        _submit_battle_turn(scale, same_turn_streak=same_game_turn_streak)
+        preserve_chain = bool(ego_equipped or defense_fallbacks or toggled_slots)
+        if _submit_battle_turn is _ORIG_SUBMIT_BATTLE_TURN:
+            _submit_battle_turn(scale, same_turn_streak=same_game_turn_streak, preserve_manual_chain=preserve_chain)
+        else:
+            try:
+                _submit_battle_turn(scale, same_turn_streak=same_game_turn_streak, preserve_manual_chain=preserve_chain)
+            except TypeError:
+                _submit_battle_turn(scale, same_turn_streak=same_game_turn_streak)
 
     if not ended_cleanly and summary.outcome == "victory":
         summary.outcome = "max_turns"
@@ -2547,6 +2691,7 @@ def run_extreme_battle(
 __all__ = [
     "ExtremeBattleConfig",
     "ExtremeBattleSummary",
+    "_ensure_ego_slot_chained",
     "_evaluate_hopeless_battle_state",
     "_give_up_hopeless_battle",
     "classify_clash_badge_bgr",

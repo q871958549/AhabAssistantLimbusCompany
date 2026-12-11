@@ -33,7 +33,7 @@ _TRIAL_HEADERS: tuple[str, ...] = ("追加的苦难", "additional trial", "mount
 
 
 DEFAULT_ESCALATION_FLOOR = 11
-MIN_AUTO_ESCALATION_FLOOR = 8
+MIN_AUTO_ESCALATION_FLOOR = 11
 
 
 def _default_memory() -> dict[str, Any]:
@@ -566,18 +566,18 @@ class SelfAuditWatchdog:
         params = self.get_tactical_params()
         changed = False
 
-        # 若非遗留盲打战斗发生减员或战败且未触发主动奶 E.G.O，则温和抬高主动回血阈值（上限 85）
+        # 若非遗留盲打战斗发生减员或战败且未触发主动奶 E.G.O，则温和抬高主动回血阈值（上限 70）
         if source != "legacy_battle" and (casualties > 0 or outcome == "defeat"):
-            cur_hp_thr = int(params.get("proactive_heal_hp_threshold", 85))
+            cur_hp_thr = int(params.get("proactive_heal_hp_threshold", 70))
             low_hp_hint = min_hp_seen is None or int(min_hp_seen) <= cur_hp_thr + 25
-            if proactive_heals == 0 and low_hp_hint and cur_hp_thr < 85:
-                new_hp_thr = min(85, cur_hp_thr + 15)
+            if proactive_heals == 0 and low_hp_hint and cur_hp_thr < 70:
+                new_hp_thr = min(70, cur_hp_thr + 15)
                 params["proactive_heal_hp_threshold"] = new_hp_thr
                 changed = True
                 notes.append(f"proactive_heal_hp_threshold:{cur_hp_thr}->{new_hp_thr}")
 
         # 仅在高层（>= MIN_AUTO_ESCALATION_FLOOR）发生真实减员/战败时适度下移接管楼层；
-        # 绝不因 1–7 层偶发事件或正常 EGO 覆写把低层秒杀局拖入 ExtremeBattle。
+        # 绝不因 1–10 层偶发事件或正常 EGO 覆写把低层秒杀局拖入 ExtremeBattle。
         cur_floor = int(self.memory.get("combat_escalation_floor", DEFAULT_ESCALATION_FLOOR) or DEFAULT_ESCALATION_FLOOR)
         if floor < cur_floor and (casualties > 0 or outcome == "defeat"):
             new_floor = max(MIN_AUTO_ESCALATION_FLOOR, min(cur_floor, floor))
@@ -691,8 +691,8 @@ class SelfAuditWatchdog:
             actions_taken.append("needs_shop_revive=True")
             params = self.get_tactical_params()
             cur_hp_thr = int(params.get("proactive_heal_hp_threshold", 55))
-            if cur_hp_thr < 85:
-                new_hp_thr = min(85, cur_hp_thr + 10)
+            if cur_hp_thr < 70:
+                new_hp_thr = min(70, cur_hp_thr + 10)
                 params["proactive_heal_hp_threshold"] = new_hp_thr
                 self.memory["tactical_params"] = params
                 actions_taken.append(f"proactive_heal_hp_threshold:{cur_hp_thr}->{new_hp_thr}")

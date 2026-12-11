@@ -550,7 +550,7 @@ class MirrorExpertAdvisor:
         return None
 
     def get_combat_escalation_floor(self) -> int:
-        """返回专家局内战斗接管触发楼层（默认第 11 层，自动下探保底不低于第 8 层，1–7 层始终高速无脑 P）。"""
+        """返回专家局内战斗接管触发楼层（默认第 11 层，自动下探保底不低于第 11 层，1–10 层始终高速无脑 P）。"""
         from module.expert.self_audit import MIN_AUTO_ESCALATION_FLOOR
 
         cap = 11
