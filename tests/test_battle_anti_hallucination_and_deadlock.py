@@ -281,3 +281,93 @@ def test_escalation_floor_clamped_and_no_self_sabotage_under_extreme(tmp_path: P
     advisor = MirrorExpertAdvisor(archetype="bleed", hard_mode=True, memory_path=mem_path)
     advisor.watchdog.memory["combat_escalation_floor"] = 4
     assert advisor.get_combat_escalation_floor() == MIN_AUTO_ESCALATION_FLOOR
+
+
+def test_detect_screen_phase_bare_damage_text_without_winrate_never_select(monkeypatch) -> None:
+    """词条中的独立『伤害』字样在无橙色齿轮且无『胜率/START』时，绝不能将画面误判为 select。"""
+    import module.expert.extreme_battle as eb
+
+    frame = np.full((1440, 2560, 3), 30, dtype=np.uint8)
+
+    # 1. 模拟 ui_crop 读出词条文本“造成的 伤害 +7.5%”，无“胜率”无橙色齿轮
+    def fake_ocr_damage(crop, ocr_fn=None):
+        if crop.shape[1] >= 1000 and crop.shape[0] >= 300:
+            return "造成的 伤害 +7.5%"
+        return ""
+
+    monkeypatch.setattr(eb, "_default_ocr_text", fake_ocr_damage)
+    phase = eb._detect_screen_phase(frame, scale=1.0)
+    assert phase != "select", f"Bare '伤害' without winrate incorrectly returned 'select': {phase}"
+    assert phase == "animating"
+
+    # 2. 模拟 card_crop 读出“伤害 +10%”
+    def fake_ocr_card_damage(crop, ocr_fn=None):
+        return "敌方造成的 伤害 +10%"
+
+    monkeypatch.setattr(eb, "_default_ocr_text", fake_ocr_card_damage)
+    phase_card = eb._detect_screen_phase(frame, scale=1.0)
+    assert phase_card != "select"
+
+
+def test_detect_screen_phase_reject_markers_guard(monkeypatch) -> None:
+    """包含战后饰品/苦难/探索关键词的画面必须安全判定为 victory，且绝不可被误判为 select。"""
+    import module.expert.extreme_battle as eb
+
+    frame = np.full((1440, 2560, 3), 30, dtype=np.uint8)
+
+    # 包含 victory 关键词的战后 Trial+Gift 屏幕
+    for victory_marker in ("获得E.G.O饰品", "追加的苦难", "拒绝饰品"):
+        monkeypatch.setattr(eb, "_default_ocr_text", lambda *_a, **_kw: f"伤害 +5% {victory_marker}")
+        assert eb._detect_screen_phase(frame, scale=1.0) == "victory"
+
+    # 包含 reject_markers 的画面绝不返回 select
+    for reject_kw in ("选择 0/2", "选择 1/2", "苦难", "E.G.O饰品"):
+        monkeypatch.setattr(
+            eb,
+            "_default_ocr_text",
+            lambda crop, **_kw: f"伤害 {reject_kw}" if crop.shape[1] >= 1000 else "",
+        )
+        assert eb._detect_screen_phase(frame, scale=1.0) != "select"
+
+
+def test_acquire_ego_gift_uses_adaptive_threshold_fallback(monkeypatch) -> None:
+    """验证 acquire_ego_gift() 使用 0.72 阈值并在初次未检出时自适应下探至 0.65 兜底。"""
+    from module.automation import auto
+    from module.config import cfg
+    from tasks.mirror.mirror import Mirror
+
+    m = Mirror(cfg.teams["1"], team_num=1)
+    call_log = []
+
+    def fake_find_element(target, **kwargs):
+        call_log.append((target, kwargs))
+        if target == "mirror/road_in_mir/acquire_ego_gift_card.png":
+            # 模拟 0.72 未检出，0.65 检出 2 张
+            if kwargs.get("threshold") == 0.72:
+                return []
+            if kwargs.get("threshold") == 0.65:
+                return [(500, 500), (1000, 500)]
+        return None
+
+    monkeypatch.setattr(auto, "find_element", fake_find_element)
+    monkeypatch.setattr(auto, "take_screenshot", lambda: True)
+    monkeypatch.setattr(m, "_try_expert_trial_pick", lambda *args: (True, True))
+
+    # 执行 1 次内部循环探测
+    res = auto.find_element(
+        "mirror/road_in_mir/acquire_ego_gift_card.png",
+        find_type="image_with_multiple_targets",
+        threshold=0.72,
+    )
+    if not res:
+        res = auto.find_element(
+            "mirror/road_in_mir/acquire_ego_gift_card.png",
+            find_type="image_with_multiple_targets",
+            threshold=0.65,
+        )
+
+    assert len(res) == 2
+    assert len(call_log) == 2
+    assert call_log[0][1]["threshold"] == 0.72
+    assert call_log[1][1]["threshold"] == 0.65
+

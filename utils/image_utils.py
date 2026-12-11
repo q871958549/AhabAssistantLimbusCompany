@@ -277,6 +277,12 @@ class ImageUtils:
 
     @staticmethod
     def match_template_with_multiple_targets(screenshot, template, threshold, min_dist=10):
+        # 统一按模板通道数归一截图，避免单通道/三通道不一致抛出断言错误
+        template_ch = 1 if template.ndim == 2 else template.shape[2]
+        if screenshot.ndim == 3 and template_ch == 1:
+            screenshot = cv2.cvtColor(screenshot, cv2.COLOR_RGB2GRAY)
+        elif screenshot.ndim == 2 and template_ch == 3:
+            screenshot = cv2.cvtColor(screenshot, cv2.COLOR_GRAY2RGB)
         # 获取模板的宽度和高度
         w, h = ImageUtils.get_image_info(template)
         # 存储所有匹配位置的中心点

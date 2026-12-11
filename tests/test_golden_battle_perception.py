@@ -126,3 +126,37 @@ def test_golden_shop_revive_screen2_slots() -> None:
     red = roi[:, :, 2].astype(int)
     roi[(blue > 95) & ((blue - red) > 30)] = (40, 40, 40)
     assert [idx for idx, _, _ in detect_revivable_sinner_slots(no_blue_sp_img)] == [1, 2, 5, 6, 9, 11]
+
+
+def test_golden_f8_boss_trial_gift_select_real_frame() -> None:
+    """真实 F8 Boss 战后 Trial+EGO 饰品四选二界面不误判为战斗 select，并精确识别全部 4 张卡牌。"""
+    from PIL import Image
+
+    from module.automation import auto
+    from module.expert.extreme_battle import _detect_screen_phase
+
+    fixture_path = GOLDEN_DIR / "f8_boss_trial_gift_select.jpg"
+    assert fixture_path.is_file(), f"Missing fixture: {fixture_path}"
+
+    bgr = cv2.imread(str(fixture_path))
+    assert bgr is not None
+    assert bgr.shape == (1440, 2560, 3), f"Unexpected shape: {bgr.shape}"
+
+    # 1. 战后 Trial+EGO 饰品界面绝不返回 select，必须安全判定为 victory
+    phase = _detect_screen_phase(bgr, scale=1.0)
+    assert phase != "select", f"_detect_screen_phase hallucinated 'select' on trial/gift screen: {phase}"
+    assert phase == "victory", f"Expected victory on boss post-combat screen, got: {phase}"
+
+    # 2. 多目标模板匹配必须可靠检出全部 4 张 E.G.O 饰品卡牌
+    pil_img = Image.open(str(fixture_path))
+    auto.screenshot = pil_img.convert("RGB")
+    cards = auto.find_element(
+        "mirror/road_in_mir/acquire_ego_gift_card.png",
+        find_type="image_with_multiple_targets",
+    )
+    assert cards is not None
+    assert len(cards) == 4, f"Expected 4 gift cards, found {len(cards)}: {cards}"
+    xs = sorted(pt[0] for pt in cards)
+    # 4 张卡应分别位于四列 (x ~= 286, 815, 1344, 1873)
+    assert xs[0] < 500 and 600 < xs[1] < 1000 and 1100 < xs[2] < 1550 and xs[3] > 1700
+

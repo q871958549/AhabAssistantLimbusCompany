@@ -1488,31 +1488,51 @@ def _detect_screen_phase(frame: np.ndarray | None, scale: float, *, check_victor
     if not check_victory_ocr:
         return "animating"
 
+    # Call 1: ui_crop (1100..2460, 940..1260)
     ui_crop = frame[
         min(h - 1, int(round(940 * scale))) : min(h, int(round(1260 * scale))),
         min(w - 1, int(round(1100 * scale))) : min(w, int(round(2460 * scale))),
     ]
     txt_ui = _default_ocr_text(ui_crop)
-    if (
+
+    # 战后饰品/苦难/结算特征：若 ui_crop 包含直接胜利标识，提前返回 victory
+    if any(k in txt_ui for k in ("获得E.G.O", "追加的苦难", "拒绝饰品")):
+        return "victory"
+
+    reject_markers = (
+        "拒绝饰品",
+        "追加的苦难",
+        "苦难",
+        "选择 0/",
+        "选择 1/",
+        "选择 2/",
+        "正在探索",
+        "E.G.O饰品",
+        "获得E.G.O",
+    )
+    is_ui_rejected = any(m in txt_ui for m in reject_markers)
+
+    # 仅当未被饰品/试炼词条阻断，且明确检测到胜率/START时判为 select（无橙色齿轮时严禁将独立“伤害”无“胜率”误判为 select）
+    if not is_ui_rejected and (
         any(k in txt_ui.upper() for k in ("START", "WIN RATE", "WINRATE"))
         or "胜率" in txt_ui
-        or ("伤害" in txt_ui.split() and "正在探索" not in txt_ui)
     ):
         return "select"
 
+    # Call 2 (optional): card_crop 紧缩右下动作区
     card_crop = frame[
         min(h - 1, int(round(1100 * scale))) : min(h, int(round(1390 * scale))),
         min(w - 1, int(round(1950 * scale))) : min(w, int(round(2450 * scale))),
     ]
-    if card_crop.size > 0 and float(card_crop.std()) >= 12.0:
+    if not is_ui_rejected and card_crop.size > 0 and float(card_crop.std()) >= 12.0:
         txt_card = _default_ocr_text(card_crop)
-        if (
+        if not any(m in txt_card for m in reject_markers) and (
             any(k in txt_card.upper() for k in ("START", "WIN RATE", "WINRATE"))
             or "胜率" in txt_card
-            or "伤害" in txt_card
         ):
             return "select"
 
+    # Call 3: mid_crop 判定胜利/战后结算/失败
     mid_crop = frame[
         min(h - 1, int(round(250 * scale))) : min(h, int(round(1050 * scale))),
         min(w - 1, int(round(600 * scale))) : min(w, int(round(1950 * scale))),
@@ -1535,10 +1555,12 @@ def _detect_screen_phase(frame: np.ndarray | None, scale: float, *, check_victor
             "领取奖励",
             "探索完成",
             "探索成功",
+            "追加的苦难",
+            "拒绝饰品",
         )
     ):
         return "victory"
-    if "DEFEAT" in txt_mid.upper() or any(
+    if "DEFEAT" in upper_mid or any(
         k in txt_mid for k in ("全体罪人", "已经死亡", "前往关卡入场界面", "接受结果")
     ):
         return "defeat"

@@ -593,31 +593,66 @@ class Automation(metaclass=SingletonMeta):
         在当前截图中查找多个目标图像的位置
         """
         try:
-            template = ImageUtils.load_image(target)
-            if target.endswith("assets.png"):
-                bbox = ImageUtils.get_bbox(template)
-                template = ImageUtils.crop(template, bbox)
-            if template is None:
-                raise ValueError("读取图片失败")
+            if self.screenshot is None:
+                return []
             screenshot = np.array(self.screenshot)
             crop_offset = (0, 0)
             if my_crop:
                 crop_offset = (int(round(my_crop[0])), int(round(my_crop[1])))
                 screenshot = ImageUtils.crop(screenshot, my_crop)
-            matches = ImageUtils.match_template_with_multiple_targets(
-                screenshot, template, threshold, min_dist=min_dist
-            )
-            if crop_offset != (0, 0):
-                matches = [(x + crop_offset[0], y + crop_offset[1]) for x, y in matches]
-            if len(matches) == 0:
+
+            existing_paths = ImageUtils.existing_image_paths(target)
+            if not existing_paths:
+                existing_paths = [None]
+
+            effective_thresholds = [threshold]
+            if target.endswith("acquire_ego_gift_card.png"):
+                if threshold > 0.72:
+                    effective_thresholds.append(0.72)
+                if threshold > 0.65:
+                    effective_thresholds.append(0.65)
+
+            best_matches = []
+            best_path = None
+            for cur_th in effective_thresholds:
+                for loaded_path in existing_paths:
+                    if loaded_path:
+                        template, _ = self._load_template_for_path(target, loaded_path, cacheable=True)
+                    else:
+                        template = ImageUtils.load_image(target)
+                        if target.endswith("assets.png"):
+                            bbox = ImageUtils.get_bbox(template)
+                            template = ImageUtils.crop(template, bbox)
+                    if template is None:
+                        continue
+                    matches = ImageUtils.match_template_with_multiple_targets(
+                        screenshot, template, cur_th, min_dist=min_dist
+                    )
+                    if len(matches) > len(best_matches):
+                        best_matches = matches
+                        best_path = loaded_path
+                if best_matches:
+                    break
+
+            if best_path and best_matches:
+                if path_manager.is_path_dark(best_path):
+                    path_manager.set_theme("dark", log_stacklevel=additional_stack + 3)
+                elif path_manager.is_path_default(best_path):
+                    path_manager.set_theme("default", log_stacklevel=additional_stack + 3)
+                    if path_manager.eliminate_dark_paths():
+                        self.clear_img_cache()
+
+            if crop_offset != (0, 0) and best_matches:
+                best_matches = [(x + crop_offset[0], y + crop_offset[1]) for x, y in best_matches]
+            if len(best_matches) == 0:
                 log.debug(f"未找到任何目标图像{target}", stacklevel=additional_stack + 3)
                 return []
             else:
                 log.debug(
-                    f"找到{len(matches)}个目标：{matches}",
+                    f"找到{len(best_matches)}个目标：{best_matches}",
                     stacklevel=additional_stack + 3,
                 )
-                return matches
+                return best_matches
         except Exception as e:
             log.error(f"寻找图片出错:{e}")
             return []

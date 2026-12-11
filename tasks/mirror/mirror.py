@@ -837,28 +837,7 @@ class Mirror:
             if auto.find_element("battle/win_rate_card.png") and auto.find_element("battle/gear_right.png"):
                 self._fight()
                 continue
-            if auto.screenshot is not None and hasattr(auto.screenshot, "convert"):
-                try:
-                    import cv2
-                    import numpy as np
-
-                    from module.expert.extreme_battle import _detect_screen_phase
-
-                    bgr_chk = cv2.cvtColor(np.asarray(auto.screenshot.convert("RGB")), cv2.COLOR_RGB2BGR)
-                    if _detect_screen_phase(bgr_chk, cfg.set_win_size / 1440.0) == "select":
-                        self._fight()
-                        continue
-                except Exception:
-                    pass
-
-            # 镜牢星光
-            if auto.find_element("mirror/road_to_mir/dreaming_star/coins_assets.png",model="normal"):
-                preparing = True
-                self.current_floor_start_time = None
-                self.enter_mir_with_star()
-                continue
-
-            # 如果遇到选择ego饰品的情况
+            # 如果遇到选择ego饰品的情况（置于战斗接管前，避免战后选词条/饰品被误判为战斗阶段）
             if auto.find_element("mirror/road_in_mir/acquire_ego_gift_card.png"):
                 self.acquire_ego_gift()
                 continue
@@ -879,6 +858,41 @@ class Mirror:
             # 如果遇到获取ego饰品的情况
             if auto.click_element("mirror/road_in_mir/ego_gift_get_confirm_assets.png"):
                 continue
+
+            # 选择奖励卡
+            if auto.find_element("mirror/road_in_mir/select_encounter_reward_card_assets.png"):
+                if self.reward_cards:
+                    get_reward_card(self.reward_cards_select)
+                else:
+                    get_reward_card()
+                continue
+
+            # 镜牢星光
+            if auto.find_element("mirror/road_to_mir/dreaming_star/coins_assets.png", model="normal"):
+                preparing = True
+                self.current_floor_start_time = None
+                self.enter_mir_with_star()
+                continue
+
+            # 战斗兜底：仅当未处于饰品/奖励卡选择界面时才执行 _detect_screen_phase
+            if (
+                auto.screenshot is not None
+                and hasattr(auto.screenshot, "convert")
+                and not auto.find_element("mirror/road_in_mir/acquire_ego_gift_card.png", threshold=0.68)
+                and not auto.find_element("mirror/road_in_mir/select_encounter_reward_card_assets.png", threshold=0.68)
+            ):
+                try:
+                    import cv2
+                    import numpy as np
+
+                    from module.expert.extreme_battle import _detect_screen_phase
+
+                    bgr_chk = cv2.cvtColor(np.asarray(auto.screenshot.convert("RGB")), cv2.COLOR_RGB2BGR)
+                    if _detect_screen_phase(bgr_chk, cfg.set_win_size / 1440.0) == "select":
+                        self._fight()
+                        continue
+                except Exception:
+                    pass
 
             # 遇到事件
             if auto.click_element("event/skip_assets.png", times=6):
@@ -901,14 +915,6 @@ class Mirror:
             ):
                 _, elapsed = self._time_call(self.in_shop)
                 self.shop_total_time += elapsed
-                continue
-
-            # 选择奖励卡
-            if auto.find_element("mirror/road_in_mir/select_encounter_reward_card_assets.png"):
-                if self.reward_cards:
-                    get_reward_card(self.reward_cards_select)
-                else:
-                    get_reward_card()
                 continue
 
             # 在主界面时，开始进入镜牢
@@ -2081,7 +2087,14 @@ class Mirror:
                 acquire_card = auto.find_element(
                     "mirror/road_in_mir/acquire_ego_gift_card.png",
                     find_type="image_with_multiple_targets",
+                    threshold=0.72,
                 )
+                if not acquire_card:
+                    acquire_card = auto.find_element(
+                        "mirror/road_in_mir/acquire_ego_gift_card.png",
+                        find_type="image_with_multiple_targets",
+                        threshold=0.65,
+                    )
                 if acquire_card and len(acquire_card) >= 2:
                     handled, retry_ok = self._try_expert_trial_pick(acquire_card, my_scale)
                     if handled:
