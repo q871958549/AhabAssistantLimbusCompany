@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
+
+import pytest
 
 from module.expert.progress_watchdog import (
     NON_COMBAT_REJECT_MARKERS,
@@ -16,6 +19,8 @@ from module.expert.progress_watchdog import (
     ProgressHeartbeat,
     build_handoff_packet,
     check_heartbeat_staleness,
+    compute_frame_signature,
+    frame_signature_distance,
     write_handoff_packet,
 )
 
@@ -121,6 +126,7 @@ def test_oscillation_breaker_f8_rapid_same_scene_spin() -> None:
         same_scene_max_hits=5,
         same_scene_window_sec=45.0,
         short_dispatch_sec=5.0,
+        same_scene_repeat_max=0,
         max_recoveries=1,
     )
 
@@ -182,7 +188,7 @@ def test_oscillation_breaker_2_scene_ping_pong() -> None:
 
 def test_oscillation_breaker_progress_reset() -> None:
     """Verify progress_advanced clears recovery count and dispatches window."""
-    breaker = OscillationBreaker(same_scene_max_hits=5, max_recoveries=1)
+    breaker = OscillationBreaker(same_scene_max_hits=5, same_scene_repeat_max=0, max_recoveries=1)
 
     t = 3000.0
     for _ in range(4):
@@ -210,7 +216,7 @@ def test_oscillation_breaker_no_false_positive_for_slow_or_diverse_scenes() -> N
     t = 4000.0
     # 5 dispatches of battle, but duration > short_dispatch_sec (e.g. 15s each)
     for _ in range(10):
-        v = breaker.record_dispatch("battle", duration_sec=15.0, floor=3, now=t)
+        v = breaker.record_dispatch("battle", duration_sec=15.0, floor=3, progress_advanced=True, now=t)
         assert v.action == "ok"
         t += 15.0
 
@@ -349,6 +355,7 @@ def test_mirror_record_scene_dispatch_f8_spin(tmp_path: Path, monkeypatch) -> No
     m = Mirror(TeamSetting(), team_num=1)
     m.floor = 8
     m.progress_heartbeat = ProgressHeartbeat(hb_file, now=1000.0)
+    m.oscillation_breaker = OscillationBreaker(same_scene_max_hits=5, same_scene_repeat_max=0)
 
     # 4 short dispatches -> OK (returns False)
     t = 1000.0
@@ -439,4 +446,178 @@ def test_mirror_loop_stale_heartbeat_detection(tmp_path: Path, monkeypatch) -> N
     pkt = json.loads((run_dir / "handoff_packet.json").read_text(encoding="utf-8"))
     assert pkt["outcome"] == "stuck_stale_heartbeat"
     assert (run_dir / "cycle_summary.json").is_file()
+
+
+def test_frame_signature_and_distance() -> None:
+    """(a) Test compute_frame_signature and frame_signature_distance."""
+    import numpy as np
+    from PIL import Image
+
+    assert compute_frame_signature(None) == ""
+    assert compute_frame_signature("invalid") == ""
+    assert compute_frame_signature(np.zeros((0, 0), dtype=np.uint8)) == ""
+
+    # Valid PIL Image
+    pil_img = Image.new("RGB", (100, 100), (255, 0, 0))
+    sig1 = compute_frame_signature(pil_img)
+    assert len(sig1) == 32
+    assert int(sig1, 16) >= 0
+
+    # Valid NumPy Array
+    arr = np.zeros((100, 100, 3), dtype=np.uint8)
+    arr[50:, :] = 255
+    sig2 = compute_frame_signature(arr)
+    assert len(sig2) == 32
+
+    # Distances
+    assert frame_signature_distance(sig1, sig1) == 0
+    assert frame_signature_distance(sig1, sig2) > 0
+    assert frame_signature_distance("", sig1) == 128
+    assert frame_signature_distance(sig1, "xyz") == 128
+
+
+def test_slow_14s_ego_gift_repeat_loop_recover_and_abort() -> None:
+    """(b) Test slow 14s ego_gift repeat loop tripping recover at #4 and abort at #6."""
+    breaker = OscillationBreaker(
+        same_scene_repeat_max=4,
+        same_scene_repeat_window_sec=180.0,
+        max_recoveries=1,
+    )
+
+    t = 1000.0
+    # Dispatches 1, 2, 3: ok
+    for _ in range(3):
+        v = breaker.record_dispatch("ego_gift", duration_sec=14.0, floor=9, now=t)
+        assert v.action == "ok"
+        t += 14.0
+
+    # Dispatch 4: trips recover
+    v4 = breaker.record_dispatch("ego_gift", duration_sec=14.0, floor=9, now=t)
+    assert v4.action == "recover"
+    assert v4.pattern == "same_scene_repeat"
+    assert breaker.recovery_count == 1
+    t += 14.0
+
+    # Dispatch 5: first post-recovery dispatch -> ok
+    v5 = breaker.record_dispatch("ego_gift", duration_sec=14.0, floor=9, now=t)
+    assert v5.action == "ok"
+    t += 14.0
+
+    # Dispatch 6: second post-recovery dispatch -> abort!
+    v6 = breaker.record_dispatch("ego_gift", duration_sec=14.0, floor=9, now=t)
+    assert v6.action == "abort"
+    assert v6.pattern == "same_scene_repeat"
+
+
+def test_try_expert_trial_pick_closed_loop_recording(monkeypatch: pytest.MonkeyPatch) -> None:
+    """(c) Test _try_expert_trial_pick does NOT record picked trial if exit fails, and records once on exit."""
+    from unittest.mock import MagicMock
+
+    from tasks.mirror.mirror import Mirror
+
+    # Create dummy Mirror instance without full constructor
+    mirror = object.__new__(Mirror)
+    mirror.floor = 8
+    mirror._last_gift_pick_exited = False
+
+    advisor = MagicMock()
+    advisor.is_enabled = True
+    advisor.choose_trial_gift_order.return_value = [0, 1]
+    recorded_calls = []
+    advisor.record_picked_trial.side_effect = lambda *a, **kw: recorded_calls.append((a, kw))
+    mirror.expert_advisor = advisor
+
+    from module.automation import auto
+
+    # Mock OCR and element finding
+    monkeypatch.setattr(auto, "find_language_text", lambda *a, **kw: None)
+    monkeypatch.setattr(auto, "find_text_element", lambda *a, **kw: ["选择 0/2"])
+    monkeypatch.setattr(auto, "mouse_click", lambda *a, **kw: None)
+    monkeypatch.setattr(auto, "sleep", lambda *a, **kw: None)
+    monkeypatch.setattr(auto, "take_screenshot", lambda *a, **kw: None)
+    monkeypatch.setattr(mirror, "_extract_trial_card_fields", lambda texts: ("TestGift", "TestTrial", True))
+
+    acquire_card = [(286, 591), (815, 591), (1344, 591), (1873, 591)]
+
+    # Case 1: Page fails to exit (acquire_ego_gift_card remains visible)
+    monkeypatch.setattr(auto, "click_element", lambda *a, **kw: False)
+    monkeypatch.setattr(auto, "find_element", lambda target, **kw: [(100, 100)] if "acquire_ego_gift_card" in target else None)
+
+    handled, page_exited = mirror._try_expert_trial_pick(acquire_card, my_scale=1.0)
+    assert handled is True
+    assert page_exited is False
+    assert mirror._last_gift_pick_exited is False
+    assert len(recorded_calls) == 0, f"Expected 0 recorded trials on failed exit, got {len(recorded_calls)}"
+
+    # Case 2: Page exits cleanly (card disappears)
+    monkeypatch.setattr(auto, "click_element", lambda *a, **kw: True)
+    monkeypatch.setattr(auto, "find_element", lambda target, **kw: None)
+
+    handled, page_exited = mirror._try_expert_trial_pick(acquire_card, my_scale=1.0)
+    assert handled is True
+    assert page_exited is True
+    assert mirror._last_gift_pick_exited is True
+    assert len(recorded_calls) == 2, f"Expected 2 recorded trials on successful exit, got {len(recorded_calls)}"
+
+
+def test_mirror_loop_code_drift_hot_reload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """(d) Test mirror_loop safe-boundary code-drift hot-reload (triggers on theme_pack, skips on battle)."""
+    from scripts.ops import mirror_loop
+
+    state_file = tmp_path / "loop_state.json"
+    run_dir = tmp_path / "run_test"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    hb_file = run_dir / "last_progress.json"
+
+    state = {
+        "phase": "RUNNING",
+        "runner_git_head": "oldhead1",
+        "run_dir": str(run_dir),
+    }
+    state_file.write_text(json.dumps(state), encoding="utf-8")
+
+    monkeypatch.setattr(mirror_loop, "STATE_PATH", state_file)
+    monkeypatch.setattr(mirror_loop, "load_state", lambda: json.loads(state_file.read_text(encoding="utf-8")))
+    monkeypatch.setattr(mirror_loop, "save_state", lambda s: state_file.write_text(json.dumps(s), encoding="utf-8"))
+    monkeypatch.setattr(mirror_loop.wd, "scan_procs", lambda: ([1234], [5678]))
+    monkeypatch.setattr(mirror_loop.wd, "kill_runner", lambda pids: None)
+    monkeypatch.setattr(mirror_loop, "_current_git_head", lambda: "newhead2")
+
+    relaunched: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        mirror_loop,
+        "_launch_runner",
+        lambda s, resume_floor=None: (relaunched.append({"resume_floor": resume_floor}), True)[1],
+    )
+
+    # 1. Scene is 'battle' -> unsafe boundary, hot-reload must SKIP!
+    hb_data_battle = {
+        "scene": "battle",
+        "floor": 8,
+        "last_progress_at": 1000.0,
+        "last_touch_at": 1000.0,
+    }
+    hb_file.write_text(json.dumps(hb_data_battle), encoding="utf-8")
+    monkeypatch.setattr(mirror_loop.time, "time", lambda: 1010.0)
+
+    mirror_loop.tick()
+    assert len(relaunched) == 0, "Hot-reload should NOT trigger during battle!"
+    s = json.loads(state_file.read_text(encoding="utf-8"))
+    assert s["runner_git_head"] == "oldhead1"
+
+    # 2. Scene is 'theme_pack' -> safe boundary, hot-reload MUST trigger!
+    hb_data_tp = {
+        "scene": "theme_pack",
+        "floor": 9,
+        "last_progress_at": 1000.0,
+        "last_touch_at": 1000.0,
+    }
+    hb_file.write_text(json.dumps(hb_data_tp), encoding="utf-8")
+
+    mirror_loop.tick()
+    assert len(relaunched) == 1, "Hot-reload MUST trigger on theme_pack!"
+    assert relaunched[0]["resume_floor"] == 9
+    s = json.loads(state_file.read_text(encoding="utf-8"))
+    assert s["runner_git_head"] == "newhead2"
+
 

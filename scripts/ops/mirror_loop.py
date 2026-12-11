@@ -257,6 +257,15 @@ def git_head_short() -> str:
     return proc.stdout.strip() if proc.returncode == 0 else "(unknown)"
 
 
+def _current_git_head() -> str:
+    """Return short commit SHA for current HEAD or '' on error."""
+    try:
+        proc = _run([*GIT, "rev-parse", "--short", "HEAD"])
+        return proc.stdout.strip() if proc.returncode == 0 else ""
+    except Exception:
+        return ""
+
+
 def package_handoff(state: dict) -> Path | None:
     """打包证据 bundle（summary + 过滤日志 + 异常行 + 截图清单 + git 上下文）。"""
     summary = latest_summary(state)
@@ -341,14 +350,17 @@ def ensure_game_and_start(state: dict) -> bool:
     return False
 
 
-def _launch_runner(state: dict) -> bool:
+def _launch_runner(state: dict, *, resume_floor: int | None = None) -> bool:
     subprocess.run(["systemctl", "--user", "stop", RUNNER_UNIT], capture_output=True, check=False)
     subprocess.run(["systemctl", "--user", "reset-failed", RUNNER_UNIT], capture_output=True, check=False)
     stamp = time.strftime("%Y%m%d_%H%M%S")
     out_dir = LOOP_DIR / f"run_{stamp}"
     log_path = LOOP_DIR / f"run_{stamp}.log"
+    args = list(wd.RUNNER_ARGS)
+    if resume_floor is not None:
+        args.extend(["--start-floor", str(resume_floor), "--resume-in-place"])
     inner = (
-        f"exec {wd.PY} {wd.RUNNER_SCRIPT} {' '.join(wd.RUNNER_ARGS)} "
+        f"exec {wd.PY} {wd.RUNNER_SCRIPT} {' '.join(args)} "
         f"--out-dir {out_dir} >> {log_path} 2>&1"
     )
     cmd = [
@@ -368,8 +380,9 @@ def _launch_runner(state: dict) -> bool:
     state["run_dir"] = str(out_dir)
     state["run_started_at"] = time.time()
     state["commit_at_launch"] = commit
+    state["runner_git_head"] = _current_git_head()
     save_state(state)
-    log(f"STARTING：runner 已启动 active={active} out_dir={out_dir} commit={commit[:8]}")
+    log(f"STARTING：runner 已启动 active={active} out_dir={out_dir} commit={commit[:8]} head={state['runner_git_head']}")
     return active == "active"
 
 
@@ -555,6 +568,26 @@ def tick() -> int:
                             state["phase"] = "STALLED"
                         save_state(state)
                         return 0
+
+                    runner_head = str(state.get("runner_git_head") or "").strip()
+                    cur_head = _current_git_head()
+                    if runner_head and cur_head and cur_head != runner_head:
+                        scene = str(hb_info.get("scene", ""))
+                        safe_scenes = {"theme_pack", "shop", "search_road"}
+                        if scene in safe_scenes:
+                            resume_floor = int(hb_info.get("floor", 1) or 1)
+                            log(
+                                f"[CODE_DRIFT] 检测到代码更新 {runner_head} -> {cur_head}，"
+                                f"当前处于安全非战斗边界 (scene={scene}, floor={resume_floor})，"
+                                f"平滑重启 runner (resume-in-place)"
+                            )
+                            if runners:
+                                wd.kill_runner(runners)
+                            if _launch_runner(state, resume_floor=resume_floor):
+                                state["runner_git_head"] = cur_head
+                                save_state(state)
+                                log(f"[CODE_DRIFT] runner 已平滑重载到 commit {cur_head}")
+                                return 0
 
             save_state(state)
             return 0

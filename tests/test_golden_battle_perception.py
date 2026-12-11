@@ -160,3 +160,25 @@ def test_golden_f8_boss_trial_gift_select_real_frame() -> None:
     # 4 张卡应分别位于四列 (x ~= 286, 815, 1344, 1873)
     assert xs[0] < 500 and 600 < xs[1] < 1000 and 1100 < xs[2] < 1550 and xs[3] > 1700
 
+
+@pytest.mark.parametrize("filename", ["f8_boss_trial_gift_select.jpg", "f9_boss_trial_gift_12pts_trap.jpg"])
+@pytest.mark.parametrize("threshold", [0.72, 0.65])
+def test_golden_gift_card_nms_suppression_exactly_4_cards(filename: str, threshold: float) -> None:
+    """2D box-aware NMS 必须在阈值 0.72 与 0.65 下均严格检出恰好 4 张卡牌（绝非 12/15 张重叠幽灵点）。"""
+    from utils.image_utils import ImageUtils
+
+    fixture_path = GOLDEN_DIR / filename
+    assert fixture_path.is_file(), f"Missing fixture: {fixture_path}"
+
+    img = cv2.imread(str(fixture_path))
+    assert img is not None
+
+    tpl = ImageUtils.load_from_specific_path("mirror/road_in_mir/acquire_ego_gift_card.png", "default/share")
+    assert tpl is not None
+
+    cards = ImageUtils.match_template_with_multiple_targets(img, tpl, threshold=threshold, min_dist=10)
+    assert len(cards) == 4, f"{filename} at th={threshold} returned {len(cards)} cards (expected 4): {cards}"
+    xs = sorted(pt[0] for pt in cards)
+    assert xs[0] < 500 and 600 < xs[1] < 1000 and 1100 < xs[2] < 1550 and xs[3] > 1700
+
+

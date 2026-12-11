@@ -296,9 +296,14 @@ class ImageUtils:
         sorted_points = sorted(points, key=lambda x: res[x[1], x[0]], reverse=True)
         # 遍历排序后的匹配位置
         if sorted_points:
+            min_dx = max(float(min_dist), w * 0.55)
+            min_dy = max(float(min_dist), h * 0.55)
             for pt in sorted_points:
-                # 检查当前匹配点是否与已保留的匹配点太近
-                if all(np.linalg.norm(np.array(pt) - np.array(kept_pt)) > min_dist for kept_pt in center_points):
+                # 检查当前匹配点是否与已保留的匹配点在 2D 盒范围内重叠 (2D box-aware NMS)
+                if not any(
+                    abs(pt[0] - kept_pt[0]) < min_dx and abs(pt[1] - kept_pt[1]) < min_dy
+                    for kept_pt in center_points
+                ):
                     # 如果没有太近的匹配点，保留当前匹配点
                     center_points.append(pt)
             # 计算每个匹配点的中心坐标

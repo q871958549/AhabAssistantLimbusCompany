@@ -9,7 +9,12 @@ from module.automation.screenshot import ScreenShot
 from module.config import TeamSetting, cfg
 from module.decorator.decorator import begin_and_finish_time_log
 from module.expert.mirror_advisor import MirrorExpertAdvisor
-from module.expert.progress_watchdog import OscillationBreaker, ProgressHeartbeat
+from module.expert.progress_watchdog import (
+    OscillationBreaker,
+    ProgressHeartbeat,
+    compute_frame_signature,
+    frame_signature_distance,
+)
 from module.logger import log
 from module.my_error.my_error import (
     InputAttributeError,
@@ -126,6 +131,10 @@ class Mirror:
         self.oscillation_breaker = OscillationBreaker()
         self.oscillation_abort_reason: str | None = None
         self.last_forensic_image_path: str | None = None
+        self._last_scene_name: str | None = None
+        self._last_floor_seen: int = 0
+        self._last_frame_sig: str = ""
+        self._last_gift_pick_exited: bool = False
 
     def _time_call(self, fn, *args, **kwargs):
         """调用 fn 并返回 (result, elapsed_time)，用于显式计时替代装饰器返回值。"""
@@ -155,38 +164,78 @@ class Mirror:
             log.warning(f"[Watchdog] Failed to save forensic screenshot: {exc}")
             return None
 
+    @staticmethod
+    def _dedup_gift_cards(buttons, scale: float = 1.0) -> list:
+        """Sort left-to-right by X and deduplicate anchors within min_dx = 180.0 * scale."""
+        if not buttons:
+            return []
+        sorted_btns = sorted(buttons, key=lambda pt: pt[0])
+        min_dx = 180.0 * float(scale)
+        deduped = []
+        for pt in sorted_btns:
+            if not any(abs(pt[0] - kept[0]) < min_dx for kept in deduped):
+                deduped.append(pt)
+        return deduped
+
     def _record_scene_dispatch(
         self,
         scene: str,
         duration_sec: float,
         *,
-        advanced: bool,
+        advanced: bool | None = None,
         detail: str = "",
     ) -> bool:
         """Record a scene dispatch with the heartbeat and oscillation circuit breaker.
 
         Returns True ONLY when OscillationBreaker triggers 'abort'.
         """
+        frame_sig = compute_frame_signature(getattr(auto, "screenshot", None))
+        cur_floor = self.floor or 0
+        floor_advanced = cur_floor > (self._last_floor_seen or 0)
+        scene_changed = (self._last_scene_name is not None and scene != self._last_scene_name)
+        frame_changed = bool(
+            frame_sig and self._last_frame_sig and frame_signature_distance(frame_sig, self._last_frame_sig) >= 8
+        )
+
+        if scene == "ego_gift":
+            true_advanced = bool(getattr(self, "_last_gift_pick_exited", False)) or floor_advanced or frame_changed
+        elif scene in {"battle", "extreme_battle"}:
+            true_advanced = (duration_sec >= 8.0) or floor_advanced or scene_changed
+        elif scene == "theme_pack":
+            true_advanced = floor_advanced or scene_changed or frame_changed
+        else:
+            true_advanced = floor_advanced or scene_changed or frame_changed
+            if advanced is not None:
+                true_advanced = true_advanced or advanced
+
+        self._last_scene_name = scene
+        self._last_floor_seen = cur_floor
+        if frame_sig:
+            self._last_frame_sig = frame_sig
+
         if self.progress_heartbeat is not None:
-            if advanced:
+            if true_advanced:
                 self.progress_heartbeat.mark_progress(
                     scene,
                     floor=self.floor,
                     detail=detail,
                     duration_sec=duration_sec,
+                    frame_sig=frame_sig,
                 )
             else:
                 self.progress_heartbeat.touch(
                     scene,
                     floor=self.floor,
                     detail=detail,
+                    frame_sig=frame_sig,
                 )
 
         verdict = self.oscillation_breaker.record_dispatch(
             scene,
             duration_sec,
             floor=self.floor or 0,
-            progress_advanced=advanced,
+            progress_advanced=true_advanced,
+            frame_sig=frame_sig,
         )
 
         if verdict.action == "recover":
@@ -221,7 +270,7 @@ class Mirror:
         self._fight()
         dt = time.time() - t0
         return self._record_scene_dispatch(
-            scene_name, dt, advanced=(dt >= 8.0), detail=f"floor {self.floor}"
+            scene_name, dt, detail=f"floor {self.floor}"
         )
 
     def _dispatch_acquire_ego_gift(self, type: int = 1) -> bool:
@@ -229,7 +278,7 @@ class Mirror:
         self.acquire_ego_gift(type=type)
         dt = time.time() - t0
         return self._record_scene_dispatch(
-            "ego_gift", dt, advanced=(dt >= 2.5), detail=f"floor {self.floor}"
+            "ego_gift", dt, detail=f"floor {self.floor}"
         )
 
     def get_reward_card(self) -> None:
@@ -795,7 +844,7 @@ class Mirror:
                     expert_advisor=self.expert_advisor,
                 )
                 tp_dt = time.time() - t0
-                if self._record_scene_dispatch("theme_pack", tp_dt, advanced=True, detail=f"floor {self.floor}"):
+                if self._record_scene_dispatch("theme_pack", tp_dt, detail=f"floor {self.floor}"):
                     break
                 if self.re_formation_each_floor:
                     self.first_battle = True
@@ -864,7 +913,7 @@ class Mirror:
                 if auto.find_element("mirror/road_in_mir/legend_assets.png"):
                     _, elapsed = self._time_call(self.search_road)
                     self.find_road_total_time += elapsed
-                    if self._record_scene_dispatch("search_road", elapsed, advanced=(elapsed >= 2.5), detail=f"floor {self.floor}"):
+                    if self._record_scene_dispatch("search_road", elapsed, detail=f"floor {self.floor}"):
                         break
                 continue
 
@@ -903,7 +952,7 @@ class Mirror:
                     team_formation(self.sinner_team)
                     tf_dt = time.time() - t0
                     self.first_battle = False
-                    if self._record_scene_dispatch("team_formation", tf_dt, advanced=(tf_dt >= 2.5), detail=f"floor {self.floor}"):
+                    if self._record_scene_dispatch("team_formation", tf_dt, detail=f"floor {self.floor}"):
                         break
                     continue
                 # 战斗配队失败的情况
@@ -994,7 +1043,7 @@ class Mirror:
                 t0 = time.time()
                 self.get_reward_card()
                 rc_dt = time.time() - t0
-                if self._record_scene_dispatch("reward_card", rc_dt, advanced=(rc_dt >= 2.5), detail=f"floor {self.floor}"):
+                if self._record_scene_dispatch("reward_card", rc_dt, detail=f"floor {self.floor}"):
                     break
                 continue
 
@@ -1031,7 +1080,7 @@ class Mirror:
                 t0 = time.time()
                 self.event_handling()
                 ev_dt = time.time() - t0
-                if self._record_scene_dispatch("event", ev_dt, advanced=(ev_dt >= 2.5), detail=f"floor {self.floor}"):
+                if self._record_scene_dispatch("event", ev_dt, detail=f"floor {self.floor}"):
                     break
                 continue
             if (
@@ -1042,7 +1091,7 @@ class Mirror:
                 t0 = time.time()
                 self.event_handling()
                 ev_dt = time.time() - t0
-                if self._record_scene_dispatch("event", ev_dt, advanced=(ev_dt >= 2.5), detail=f"floor {self.floor}"):
+                if self._record_scene_dispatch("event", ev_dt, detail=f"floor {self.floor}"):
                     break
                 continue
 
@@ -1055,7 +1104,7 @@ class Mirror:
             ):
                 _, elapsed = self._time_call(self.in_shop)
                 self.shop_total_time += elapsed
-                if self._record_scene_dispatch("shop", elapsed, advanced=(elapsed >= 2.5), detail=f"floor {self.floor}"):
+                if self._record_scene_dispatch("shop", elapsed, detail=f"floor {self.floor}"):
                     break
                 continue
 
@@ -2087,11 +2136,12 @@ class Mirror:
         return gift_name, "", False
 
     def _try_expert_trial_pick(self, acquire_card, my_scale: float) -> tuple[bool, bool]:
-        """当启用 Rust 专家决策引擎时，评估各饰品与苦难词条的净收益并择优选择。"""
+        """当启用 Rust 专家决策引擎时，评估各饰品与苦难词条的净收益并闭环择优选择。"""
         advisor = getattr(self, "expert_advisor", None)
         if advisor is None or not advisor.is_enabled:
             return False, True
 
+        acquire_card = self._dedup_gift_cards(acquire_card, my_scale)
         cards = []
         for button in acquire_card:
             bbox = (
@@ -2119,44 +2169,79 @@ class Mirror:
         if not cards:
             return False, True
 
-        pick_count = 1
-        if len(cards) > 2:
-            img = ImageUtils.load_image("mirror/road_in_mir/ego_gift_get_bbox.png")
-            select_bbox = ImageUtils.get_bbox(img) if img is not None else None
-            if select_bbox:
-                select_bbox = (
-                    max(select_bbox[0] - 100, 0),
-                    max(select_bbox[1] - 100, 0),
-                    min(select_bbox[2] + 100, cfg.set_win_size * 16 / 9),
-                    min(select_bbox[3] + 100, cfg.set_win_size),
-                )
-            if auto.find_text_element(["0/3", "1/3", "2/3", "3/3", "/3"], my_crop=select_bbox):
-                pick_count = min(3, len(cards))
-            elif len(cards) > 2 and auto.find_text_element(["0/2", "02", "2/2", "22", "/2"], my_crop=select_bbox):
-                pick_count = min(2, len(cards))
+        img = ImageUtils.load_image("mirror/road_in_mir/ego_gift_get_bbox.png")
+        select_bbox = ImageUtils.get_bbox(img) if img is not None else None
+        if select_bbox:
+            select_bbox = (
+                max(select_bbox[0] - 100, 0),
+                max(select_bbox[1] - 100, 0),
+                min(select_bbox[2] + 100, cfg.set_win_size * 16 / 9),
+                min(select_bbox[3] + 100, cfg.set_win_size),
+            )
 
+        cur_selected, req_count = 0, 1
+        if select_bbox:
+            raw_ratio_lines = auto.find_text_element("", my_crop=select_bbox, only_text=True)
+            ratio_text = (
+                " ".join(str(t).strip() for t in raw_ratio_lines if str(t).strip())
+                if isinstance(raw_ratio_lines, list)
+                else ""
+            )
+            m_full = re.search(r"(\d+)\s*/\s*(\d+)", ratio_text)
+            if m_full:
+                cur_selected, req_count = int(m_full.group(1)), int(m_full.group(2))
+            else:
+                m_slash = re.search(r"/\s*(\d+)", ratio_text)
+                if m_slash:
+                    cur_selected, req_count = 0, int(m_slash.group(1))
+                elif auto.find_text_element(["/3", "0/3", "1/3", "2/3"], my_crop=select_bbox):
+                    cur_selected, req_count = 0, 3
+                elif auto.find_text_element(["/2", "0/2", "1/2", "02"], my_crop=select_bbox):
+                    cur_selected, req_count = 0, 2
+
+        req_count = min(req_count, len(cards))
         ordered = advisor.choose_trial_gift_order(
             floor=self.floor or 1,
             cards=cards,
-            pick_count=pick_count,
+            pick_count=req_count,
             screenshot=auto.screenshot,
         )
         if not ordered:
             return False, True
 
-        for idx in ordered:
-            card = cards[idx]
-            auto.mouse_click(card["button"][0], card["button"][1])
-            auto.sleep(cfg.mouse_action_interval)
-            advisor.record_picked_trial(
-                card["gift_name"],
-                card["trial_text"],
-                floor=self.floor or 1,
-                has_trial=bool(card.get("has_trial", False)),
-            )
-        auto.click_element("mirror/road_in_mir/acquire_ego_gift_select_assets.png", model="normal")
-        auto.sleep(2)
-        return True, (retry() is not False)
+        needed = max(0, req_count - cur_selected)
+        if cur_selected < req_count and needed > 0:
+            for idx in ordered[:needed]:
+                card = cards[idx]
+                auto.mouse_click(card["button"][0], card["button"][1])
+                auto.sleep(cfg.mouse_action_interval)
+
+        clicked_confirm = auto.click_element("mirror/road_in_mir/acquire_ego_gift_select_assets.png", model="normal")
+        if not clicked_confirm and select_bbox:
+            clicked_confirm = bool(auto.click_element(["选择", "Select"], find_type="text", my_crop=select_bbox))
+
+        auto.sleep(1.5)
+        auto.take_screenshot()
+        page_exited = False
+        if auto.click_element("mirror/road_in_mir/ego_gift_get_confirm_assets.png"):
+            page_exited = True
+        elif not auto.find_element("mirror/road_in_mir/acquire_ego_gift_card.png", threshold=0.68):
+            page_exited = True
+
+        self._last_gift_pick_exited = page_exited
+
+        if page_exited:
+            pick_record_count = max(1, needed) if cur_selected < req_count else req_count
+            for idx in ordered[:pick_record_count]:
+                card = cards[idx]
+                advisor.record_picked_trial(
+                    card["gift_name"],
+                    card["trial_text"],
+                    floor=self.floor or 1,
+                    has_trial=bool(card.get("has_trial", False)),
+                )
+
+        return True, page_exited
 
     def _try_expert_event_choice(self, option_positions, my_scale: float | None = None) -> bool:
         """当启用 Rust 专家决策引擎时，结合楼层与单通状态评估事件选项。"""
@@ -2237,6 +2322,8 @@ class Mirror:
                         find_type="image_with_multiple_targets",
                         threshold=0.65,
                     )
+                if acquire_card:
+                    acquire_card = self._dedup_gift_cards(acquire_card, my_scale)
                 if acquire_card and len(acquire_card) >= 2:
                     handled, retry_ok = self._try_expert_trial_pick(acquire_card, my_scale)
                     if handled:

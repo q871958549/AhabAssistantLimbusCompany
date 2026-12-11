@@ -22,6 +22,58 @@ from typing import Any, Literal
 logger = logging.getLogger("aalc.progress_watchdog")
 
 # ============================================================================
+# Pure NumPy/PIL Frame Signature & Distance
+# ============================================================================
+
+
+def compute_frame_signature(frame: Any) -> str:
+    """Compute a 32-character hexadecimal perceptual dHash signature of a frame.
+
+    Pure-NumPy/PIL implementation (zero cv2 dependencies).
+    Resizes grayscale frame to 16x9 and computes vertical gradient dHash (128 bits = 32 hex chars).
+    Returns "" if frame is None or cannot be processed.
+    """
+    if frame is None:
+        return ""
+    try:
+        import numpy as np
+        from PIL import Image
+
+        if isinstance(frame, Image.Image):
+            img = frame
+        elif isinstance(frame, np.ndarray):
+            if frame.size == 0:
+                return ""
+            img = Image.fromarray(frame)
+        else:
+            return ""
+
+        gray = img.convert("L").resize((16, 9), Image.Resampling.BILINEAR)
+        arr = np.asarray(gray)
+        # Vertical gradient: 8 rows x 16 cols = 128 bits
+        diff = arr[1:, :] > arr[:-1, :]
+        packed = np.packbits(diff.flatten())
+        return packed.tobytes().hex()
+    except Exception:
+        return ""
+
+
+def frame_signature_distance(sig_a: str, sig_b: str) -> int:
+    """Compute the Hamming bit distance between two 32-character hex frame signatures.
+
+    Returns 128 (maximum distance) if either signature is missing, invalid, or lengths mismatch.
+    """
+    if not sig_a or not sig_b or len(sig_a) != len(sig_b):
+        return 128
+    try:
+        val_a = int(sig_a, 16)
+        val_b = int(sig_b, 16)
+        return (val_a ^ val_b).bit_count()
+    except ValueError:
+        return 128
+
+
+# ============================================================================
 # Shared Single-Source-of-Truth Screen Marker Tuples
 # ============================================================================
 
@@ -114,6 +166,7 @@ class ProgressHeartbeat:
         self.floor: int = 0
         self.scene: str = "init"
         self.detail: str = ""
+        self.last_frame_sig: str = ""
         cur_now = time.time() if now is None else float(now)
         self.started_at: float = cur_now
         self.last_progress_at: float = cur_now
@@ -127,6 +180,7 @@ class ProgressHeartbeat:
         floor: int | None = None,
         detail: str = "",
         duration_sec: float | None = None,
+        frame_sig: str = "",
         now: float | None = None,
     ) -> int:
         """Record a forward progress event (e.g. node cleared, floor entered).
@@ -140,6 +194,8 @@ class ProgressHeartbeat:
             self.floor = int(floor)
         self.scene = str(scene)
         self.detail = str(detail)
+        if frame_sig:
+            self.last_frame_sig = str(frame_sig)
         self.last_progress_at = t
         self.last_touch_at = t
 
@@ -149,6 +205,7 @@ class ProgressHeartbeat:
             "floor": self.floor,
             "detail": self.detail,
             "duration_sec": None if duration_sec is None else round(float(duration_sec), 3),
+            "frame_sig": self.last_frame_sig,
             "timestamp": t,
         }
         self.transitions.append(entry)
@@ -161,6 +218,7 @@ class ProgressHeartbeat:
         *,
         floor: int | None = None,
         detail: str = "",
+        frame_sig: str = "",
         now: float | None = None,
     ) -> None:
         """Update heartbeat timestamp and current scene without advancing progress sequence."""
@@ -170,6 +228,8 @@ class ProgressHeartbeat:
         self.scene = str(scene)
         if detail:
             self.detail = str(detail)
+        if frame_sig:
+            self.last_frame_sig = str(frame_sig)
         self.last_touch_at = t
         self._persist(t)
 
@@ -181,6 +241,7 @@ class ProgressHeartbeat:
             "floor": self.floor,
             "scene": self.scene,
             "detail": self.detail,
+            "last_frame_sig": self.last_frame_sig,
             "started_at": self.started_at,
             "last_progress_at": self.last_progress_at,
             "last_touch_at": self.last_touch_at,
@@ -228,6 +289,9 @@ class OscillationBreaker:
         same_scene_max_hits: int = 5,
         same_scene_window_sec: float = 45.0,
         short_dispatch_sec: float = 5.0,
+        same_scene_repeat_max: int = 4,
+        same_scene_repeat_window_sec: float = 180.0,
+        post_recover_repeat_max: int = 2,
         pingpong_max_hits: int = 6,
         pingpong_window_sec: float = 60.0,
         max_recoveries: int = 1,
@@ -235,6 +299,9 @@ class OscillationBreaker:
         self.same_scene_max_hits = int(same_scene_max_hits)
         self.same_scene_window_sec = float(same_scene_window_sec)
         self.short_dispatch_sec = float(short_dispatch_sec)
+        self.same_scene_repeat_max = int(same_scene_repeat_max)
+        self.same_scene_repeat_window_sec = float(same_scene_repeat_window_sec)
+        self.post_recover_repeat_max = int(post_recover_repeat_max)
         self.pingpong_max_hits = int(pingpong_max_hits)
         self.pingpong_window_sec = float(pingpong_window_sec)
         self.max_recoveries = int(max_recoveries)
@@ -254,6 +321,7 @@ class OscillationBreaker:
         *,
         floor: int = 0,
         progress_advanced: bool = False,
+        frame_sig: str = "",
         now: float | None = None,
     ) -> OscillationVerdict:
         """Record a dispatch execution and evaluate oscillation risk.
@@ -263,6 +331,7 @@ class OscillationBreaker:
             duration_sec: How long the dispatch action ran in seconds.
             floor: Dungeon floor number.
             progress_advanced: True if actual milestone progress was achieved.
+            frame_sig: Optional 32-character hex frame signature.
             now: Optional timestamp override for deterministic testing.
         """
         now_ts = time.time() if now is None else float(now)
@@ -276,6 +345,7 @@ class OscillationBreaker:
             "scene": str(scene),
             "duration_sec": float(duration_sec),
             "floor": int(floor),
+            "frame_sig": str(frame_sig),
             "timestamp": now_ts,
         }
         self.dispatches.append(event)
@@ -334,6 +404,35 @@ class OscillationBreaker:
                     pattern="pingpong",
                     events=ordered_pp,
                 )
+
+        # Check 3: Duration-agnostic same-scene no-progress repeat
+        # Catches slow (e.g. 14-20s) loops like F9 ego_gift spinning indefinitely
+        repeat_events: list[dict[str, Any]] = []
+        for ev in reversed(self.dispatches):
+            if now_ts - ev["timestamp"] > self.same_scene_repeat_window_sec:
+                break
+            if ev["scene"] == scene:
+                repeat_events.append(ev)
+            else:
+                break
+
+        repeat_limit = (
+            self.post_recover_repeat_max
+            if self.recovery_count > 0
+            else self.same_scene_repeat_max
+        )
+        if self.same_scene_repeat_max > 0 and len(repeat_events) >= repeat_limit:
+            ordered_repeats = list(reversed(repeat_events))
+            reason = (
+                f"Same-scene no-progress repeat detected: {len(repeat_events)} "
+                f"consecutive dispatches of '{scene}' within "
+                f"{self.same_scene_repeat_window_sec}s"
+            )
+            return self._handle_trip(
+                reason=reason,
+                pattern="same_scene_repeat",
+                events=ordered_repeats,
+            )
 
         return OscillationVerdict(action="ok")
 
