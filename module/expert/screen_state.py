@@ -1,0 +1,484 @@
+"""Decoupled, deterministic visual ScreenState classifier for Mirror Dungeon.
+
+Provides pure dataclasses, physical-scale deduplication helpers, and strict
+mutual-exclusion screen classification for high-floor Mirror Dungeon operations.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+import cv2
+import numpy as np
+
+from module.expert.extreme_battle import _detect_orange_gear_center
+from module.expert.progress_watchdog import (
+    NON_COMBAT_REJECT_MARKERS,
+    SELECT_STRONG_MARKERS_EN,
+    SELECT_STRONG_MARKERS_ZH,
+    VICTORY_SETTLEMENT_MARKERS_EN,
+    VICTORY_SETTLEMENT_MARKERS_ZH,
+)
+
+logger = logging.getLogger("aalc.screen_state")
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+GIFT_CARD_TEMPLATE_REL = "assets/images/default/share/mirror/road_in_mir/acquire_ego_gift_card.png"
+
+_TEMPLATE_CACHE: dict[str, np.ndarray | None] = {}
+
+
+def _get_template(rel_path: str) -> np.ndarray | None:
+    """Retrieve and cache template image in BGR format."""
+    if rel_path in _TEMPLATE_CACHE:
+        return _TEMPLATE_CACHE[rel_path]
+    target_path = REPO_ROOT / rel_path
+    if not target_path.is_file():
+        target_path = Path(rel_path)
+    if target_path.is_file():
+        img = cv2.imread(str(target_path))
+        _TEMPLATE_CACHE[rel_path] = img
+        return img
+    _TEMPLATE_CACHE[rel_path] = None
+    return None
+
+
+@dataclass
+class ScreenState:
+    """Structured representation of a recognized mirror dungeon screen."""
+
+    scene: str
+    floor: int | None = None
+    cards: list[tuple[int, int]] = field(default_factory=list)
+    selected_count: int | None = None
+    required_count: int | None = None
+    confirm_pos: tuple[int, int] | None = None
+    confidence: float = 0.0
+    reason: str = ""
+    ocr_tokens: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Convert screen state to JSON-serializable dictionary."""
+        return {
+            "scene": self.scene,
+            "floor": self.floor,
+            "cards": [list(c) for c in self.cards],
+            "selected_count": self.selected_count,
+            "required_count": self.required_count,
+            "confirm_pos": list(self.confirm_pos) if self.confirm_pos else None,
+            "confidence": round(self.confidence, 3),
+            "reason": self.reason,
+            "ocr_tokens": list(self.ocr_tokens),
+        }
+
+
+def dedup_card_anchors(
+    points: Sequence[tuple[float, float]],
+    *,
+    min_dx: float = 180.0,
+) -> list[tuple[int, int]]:
+    """Sort and suppress horizontal duplicate card anchors within min_dx.
+
+    Preserves the first (or highest priority when pre-sorted) anchor in each
+    column and returns coordinates sorted strictly from left to right.
+    """
+    if not points:
+        return []
+
+    kept: list[tuple[float, float]] = []
+    for pt in points:
+        if not any(abs(pt[0] - k[0]) < min_dx for k in kept):
+            kept.append(pt)
+
+    kept.sort(key=lambda p: p[0])
+    return [(int(round(p[0])), int(round(p[1]))) for p in kept]
+
+
+def parse_selection_ratio(texts: Sequence[str]) -> tuple[int, int] | None:
+    """Cleanly parse selection ratios like '0/2', '1/2', '2/2', '0/3', '择/2', '/2', '/3' into (selected, required)."""
+    if not texts:
+        return None
+
+    for text in texts:
+        if not text:
+            continue
+        cleaned = str(text).strip()
+        # 1. Standard pattern: digits / digits (e.g. "0/2", "1 / 3", "已选0/2", "选择 2/2")
+        m_full = re.search(r"(\d+)\s*/\s*(\d+)", cleaned)
+        if m_full:
+            return int(m_full.group(1)), int(m_full.group(2))
+
+        # 2. Leading digit missing (e.g. "/2", "择/2", "选择/3") -> assumes selected=0
+        m_partial = re.search(r"(?:^|[^\d])/\s*(\d+)", cleaned)
+        if m_partial:
+            return 0, int(m_partial.group(1))
+
+    return None
+
+
+def detect_gift_cards_bgr(
+    frame_bgr: np.ndarray | None,
+    *,
+    threshold: float = 0.72,
+) -> list[tuple[int, int]]:
+    """Detect E.G.O gift card anchors using OpenCV matchTemplate + 2D box NMS + horizontal dedup.
+
+    Guarantees clean left-to-right card centers (exactly 4 cards on 4-card Boss reward screens).
+    """
+    if frame_bgr is None or getattr(frame_bgr, "size", 0) == 0:
+        return []
+
+    tmpl = _get_template(GIFT_CARD_TEMPLATE_REL)
+    if tmpl is None or tmpl.size == 0:
+        logger.warning("E.G.O gift card template not found at %s", GIFT_CARD_TEMPLATE_REL)
+        return []
+
+    h_frame, _ = frame_bgr.shape[:2]
+    scale = h_frame / 1440.0
+
+    cur_tmpl = tmpl
+    if abs(scale - 1.0) > 1e-3:
+        new_w = max(1, int(round(tmpl.shape[1] * scale)))
+        new_h = max(1, int(round(tmpl.shape[0] * scale)))
+        interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR
+        cur_tmpl = cv2.resize(tmpl, (new_w, new_h), interpolation=interp)
+
+    th, tw = cur_tmpl.shape[:2]
+    res = cv2.matchTemplate(frame_bgr, cur_tmpl, cv2.TM_CCOEFF_NORMED)
+    loc = np.where(res >= threshold)
+    pts = list(zip(*loc[::-1], strict=False))
+    if not pts:
+        return []
+
+    sorted_pts = sorted(pts, key=lambda p: float(res[p[1], p[0]]), reverse=True)
+    box_pts: list[tuple[int, int]] = []
+    min_dist = max(10.0, 10.0 * scale)
+
+    for pt in sorted_pts:
+        suppressed = False
+        for kept in box_pts:
+            if abs(pt[0] - kept[0]) < max(min_dist, tw * 0.55) and abs(pt[1] - kept[1]) < max(min_dist, th * 0.55):
+                suppressed = True
+                break
+        if not suppressed:
+            box_pts.append(pt)
+
+    centers = [(pt[0] + tw / 2.0, pt[1] + th / 2.0) for pt in box_pts]
+    return dedup_card_anchors(centers, min_dx=180.0 * scale)
+
+
+def _safe_ocr(crop_bgr: np.ndarray, ocr_fn: Callable[[np.ndarray], Any] | None = None) -> tuple[list[str], list[tuple[int, int]]]:
+    """Run OCR safely and return clean tokens and local center points."""
+    if crop_bgr is None or crop_bgr.size == 0:
+        return [], []
+
+    try:
+        if ocr_fn is not None:
+            res = ocr_fn(crop_bgr)
+        else:
+            from module.ocr import ocr
+            res = ocr.run(crop_bgr)
+    except Exception as exc:
+        logger.debug("OCR failed in screen classification: %s", exc)
+        return [], []
+
+    if res is None:
+        return [], []
+
+    tokens: list[str] = []
+    centers: list[tuple[int, int]] = []
+
+    if isinstance(res, str):
+        return [res.strip()], []
+
+    boxes = getattr(res, "boxes", None)
+    txts = getattr(res, "txts", None)
+    if txts is None and isinstance(res, dict):
+        txts = res.get("txts")
+        boxes = res.get("boxes")
+    if txts is None and isinstance(res, (list, tuple)) and all(isinstance(x, str) for x in res):
+        txts = res
+
+    if txts is not None:
+        for i, t in enumerate(txts):
+            tok = str(t).strip()
+            if tok:
+                tokens.append(tok)
+                if boxes is not None and i < len(boxes):
+                    try:
+                        b = np.array(boxes[i])
+                        cx = int(round(float(b[:, 0].mean())))
+                        cy = int(round(float(b[:, 1].mean())))
+                        centers.append((cx, cy))
+                    except Exception:
+                        pass
+
+    return tokens, centers
+
+
+def _match_template_presence(
+    frame: np.ndarray,
+    rel_path: str,
+    *,
+    threshold: float = 0.75,
+    roi: tuple[int, int, int, int] | None = None,
+) -> tuple[bool, float, tuple[int, int] | None]:
+    """Check if template matches inside frame (or ROI) above threshold."""
+    tmpl = _get_template(rel_path)
+    if tmpl is None or tmpl.size == 0:
+        return False, 0.0, None
+
+    h_frame = frame.shape[0]
+    scale = h_frame / 1440.0
+    cur_tmpl = tmpl
+    if abs(scale - 1.0) > 1e-3:
+        new_w = max(1, int(round(tmpl.shape[1] * scale)))
+        new_h = max(1, int(round(tmpl.shape[0] * scale)))
+        interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR
+        cur_tmpl = cv2.resize(tmpl, (new_w, new_h), interpolation=interp)
+
+    target_crop = frame
+    x_offset, y_offset = 0, 0
+    if roi is not None:
+        x1, y1, x2, y2 = roi
+        target_crop = frame[max(0, y1) : min(frame.shape[0], y2), max(0, x1) : min(frame.shape[1], x2)]
+        x_offset, y_offset = max(0, x1), max(0, y1)
+
+    if (
+        target_crop.size == 0
+        or target_crop.shape[0] < cur_tmpl.shape[0]
+        or target_crop.shape[1] < cur_tmpl.shape[1]
+    ):
+        return False, 0.0, None
+
+    res = cv2.matchTemplate(target_crop, cur_tmpl, cv2.TM_CCOEFF_NORMED)
+    _, max_val, _, max_loc = cv2.minMaxLoc(res)
+    if max_val >= threshold:
+        cx = int(round(max_loc[0] + cur_tmpl.shape[1] / 2.0)) + x_offset
+        cy = int(round(max_loc[1] + cur_tmpl.shape[0] / 2.0)) + y_offset
+        return True, float(max_val), (cx, cy)
+    return False, float(max_val), None
+
+
+def classify_mirror_screen(
+    frame_bgr: np.ndarray | None,
+    *,
+    ocr_fn: Callable[[np.ndarray], Any] | None = None,
+) -> ScreenState:
+    """Classify mirror dungeon screen with strict mutual-exclusion priority.
+
+    Priority order:
+    1. ego_gift: Gift cards detected via template >= 1 -> parse selection ratio + confirm button.
+    2. battle_select: Orange START gear present + winrate/start marker (excluding reject markers).
+    3. reward_card: Encounter reward cards template/OCR.
+    4. theme_pack: Theme pack selection screen.
+    5. shop: Mirror shop screen.
+    6. event: Mirror choice event.
+    7. settlement: Combat victory/defeat settlement.
+    8. map_road: Node map / exploration.
+    9. unknown: Fallthrough.
+    """
+    if frame_bgr is None or getattr(frame_bgr, "size", 0) == 0 or frame_bgr.ndim < 3:
+        return ScreenState(scene="unknown", confidence=0.0, reason="empty_frame")
+
+    h, w = frame_bgr.shape[:2]
+    scale = h / 1440.0
+
+    # -------------------------------------------------------------------------
+    # 1. ego_gift (Highest Certainty)
+    # -------------------------------------------------------------------------
+    cards = detect_gift_cards_bgr(frame_bgr, threshold=0.72)
+    if cards:
+        # Bottom-right ROI (x=0.80..0.98, y=0.72..0.88)
+        rx1, rx2 = int(w * 0.80), int(w * 0.98)
+        ry1, ry2 = int(h * 0.72), int(h * 0.88)
+        select_roi = frame_bgr[ry1:ry2, rx1:rx2]
+
+        tokens, centers = _safe_ocr(select_roi, ocr_fn=ocr_fn)
+        ratio = parse_selection_ratio(tokens)
+        selected_count, required_count = ratio if ratio else (0, 2)
+
+        confirm_pos: tuple[int, int] | None = None
+        for i, tok in enumerate(tokens):
+            if "选择" in tok or "SELECT" in tok.upper():
+                if i < len(centers):
+                    confirm_pos = (centers[i][0] + rx1, centers[i][1] + ry1)
+                break
+
+        if confirm_pos is None:
+            # Fallback to confirm button template
+            matched, _, pos = _match_template_presence(
+                frame_bgr,
+                "assets/images/default/zh_cn/mirror/road_in_mir/acquire_ego_gift_select_assets.png",
+                threshold=0.70,
+                roi=(rx1, ry1, rx2, int(h * 0.95)),
+            )
+            if matched:
+                confirm_pos = pos
+            else:
+                confirm_pos = (int(round(2264 * scale)), int(round(1158 * scale)))
+
+        return ScreenState(
+            scene="ego_gift",
+            cards=cards,
+            selected_count=selected_count,
+            required_count=required_count,
+            confirm_pos=confirm_pos,
+            confidence=0.95,
+            reason="gift_card_template",
+            ocr_tokens=tokens,
+        )
+
+    # -------------------------------------------------------------------------
+    # 2. battle_select (Orange Gear + Winrate/Start Marker)
+    # -------------------------------------------------------------------------
+    gear_center = _detect_orange_gear_center(frame_bgr, scale)
+    if gear_center is not None:
+        btn_crop = frame_bgr[
+            min(h - 1, int(round(1030 * scale))) : min(h, int(round(1405 * scale))),
+            min(w - 1, int(round(1920 * scale))) : min(w, int(round(2260 * scale))),
+        ]
+        btn_tokens, _ = _safe_ocr(btn_crop, ocr_fn=ocr_fn)
+        btn_text = " ".join(btn_tokens)
+
+        is_rejected = any(m in btn_text for m in NON_COMBAT_REJECT_MARKERS)
+        has_select_marker = (
+            any(k in btn_text.upper() for k in SELECT_STRONG_MARKERS_EN)
+            or any(k in btn_text for k in SELECT_STRONG_MARKERS_ZH)
+            or "伤害" in btn_text
+        )
+
+        if not is_rejected and (has_select_marker or len(btn_tokens) == 0):
+            return ScreenState(
+                scene="battle_select",
+                confirm_pos=gear_center,
+                confidence=0.95,
+                reason="orange_gear_and_select_marker",
+                ocr_tokens=btn_tokens,
+            )
+
+    # -------------------------------------------------------------------------
+    # 3. reward_card (Encounter Reward Card Selection)
+    # -------------------------------------------------------------------------
+    reward_matched, score, pos = _match_template_presence(
+        frame_bgr,
+        "assets/images/default/share/mirror/road_in_mir/select_encounter_reward_card_assets.png",
+        threshold=0.68,
+    )
+    if not reward_matched:
+        reward_matched, score, pos = _match_template_presence(
+            frame_bgr,
+            "assets/images/default/share/mirror/get_reward_card/get_reward_card_confirm_assets.png",
+            threshold=0.68,
+        )
+
+    if reward_matched:
+        return ScreenState(
+            scene="reward_card",
+            confirm_pos=pos,
+            confidence=round(score, 3),
+            reason="reward_card_template",
+        )
+
+    # -------------------------------------------------------------------------
+    # 4. theme_pack (Theme Pack Selection)
+    # -------------------------------------------------------------------------
+    tp_matched, tp_score, tp_pos = _match_template_presence(
+        frame_bgr,
+        "assets/images/default/share/mirror/theme_pack/feature_theme_pack_assets.png",
+        threshold=0.70,
+    )
+    if not tp_matched:
+        tp_matched, tp_score, tp_pos = _match_template_presence(
+            frame_bgr,
+            "assets/images/default/share/mirror/theme_pack/theme_pack_setting_assets.png",
+            threshold=0.70,
+        )
+
+    if tp_matched:
+        return ScreenState(
+            scene="theme_pack",
+            confirm_pos=tp_pos,
+            confidence=round(tp_score, 3),
+            reason="theme_pack_template",
+        )
+
+    # -------------------------------------------------------------------------
+    # 5. shop (Mirror Shop)
+    # -------------------------------------------------------------------------
+    shop_matched, s_score, s_pos = _match_template_presence(
+        frame_bgr,
+        "assets/images/default/share/mirror/shop/shop_coins_assets.png",
+        threshold=0.70,
+    )
+    if not shop_matched:
+        shop_matched, s_score, s_pos = _match_template_presence(
+            frame_bgr,
+            "assets/images/default/share/mirror/shop/super_shop_assets.png",
+            threshold=0.70,
+        )
+
+    if shop_matched:
+        return ScreenState(
+            scene="shop",
+            confirm_pos=s_pos,
+            confidence=round(s_score, 3),
+            reason="shop_template",
+        )
+
+    # -------------------------------------------------------------------------
+    # 6. event / settlement / map_road via targeted OCR
+    # -------------------------------------------------------------------------
+    # Sample mid-screen for victory/settlement/event markers
+    mid_crop = frame_bgr[
+        min(h - 1, int(round(250 * scale))) : min(h, int(round(1050 * scale))),
+        min(w - 1, int(round(600 * scale))) : min(w, int(round(1950 * scale))),
+    ]
+    mid_tokens, _ = _safe_ocr(mid_crop, ocr_fn=ocr_fn)
+    mid_text = " ".join(mid_tokens)
+    upper_mid = mid_text.upper()
+
+    if any(k in upper_mid for k in VICTORY_SETTLEMENT_MARKERS_EN) or any(
+        k in mid_text for k in VICTORY_SETTLEMENT_MARKERS_ZH
+    ):
+        return ScreenState(
+            scene="settlement",
+            confidence=0.88,
+            reason="settlement_markers",
+            ocr_tokens=mid_tokens,
+        )
+
+    if any(k in mid_text for k in ("前往关卡入场界面", "接受结果", "全体罪人", "已经死亡", "DEFEAT")):
+        return ScreenState(
+            scene="settlement",
+            confidence=0.88,
+            reason="defeat_settlement",
+            ocr_tokens=mid_tokens,
+        )
+
+    if any(k in mid_text for k in ("判定", "检定", "事件", "通过", "失败")):
+        return ScreenState(
+            scene="event",
+            confidence=0.82,
+            reason="event_choice_markers",
+            ocr_tokens=mid_tokens,
+        )
+
+    # Top-left exploration / floor indicator
+    top_left_crop = frame_bgr[0 : min(h, int(round(180 * scale))), 0 : min(w, int(round(600 * scale)))]
+    tl_tokens, _ = _safe_ocr(top_left_crop, ocr_fn=ocr_fn)
+    tl_text = " ".join(tl_tokens)
+    if any(k in tl_text for k in ("正在探索", "EXPLORATION", "EXPLORING")):
+        return ScreenState(
+            scene="map_road",
+            confidence=0.85,
+            reason="exploration_indicator",
+            ocr_tokens=tl_tokens,
+        )
+
+    return ScreenState(scene="unknown", confidence=0.0, reason="unrecognized_screen")
