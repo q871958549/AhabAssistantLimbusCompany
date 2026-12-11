@@ -261,6 +261,18 @@ class Mirror:
 
         return False
 
+    def _on_battle_turn_progress(self, turn: int, action: str = "turn_submit", frame_sig: str = "") -> None:
+        """Callback from Battle.fight() or run_extreme_battle() on genuine combat forward progress."""
+        if self.progress_heartbeat is not None:
+            scene_name = "extreme_battle" if (self.hard_mode and (self.floor or 0) >= 8) else "battle"
+            self.progress_heartbeat.record_turn_progress(
+                scene=scene_name,
+                floor=self.floor,
+                turn=turn,
+                action=action,
+                frame_sig=frame_sig,
+            )
+
     def _dispatch_fight(self) -> bool:
         """Execute _fight with heartbeat touch and oscillation tracking. Returns True if aborted."""
         scene_name = "extreme_battle" if (self.hard_mode and (self.floor or 0) >= 8) else "battle"
@@ -514,7 +526,10 @@ class Mirror:
 
             used_extreme = True
             extreme_summary, elapsed = self._time_call(
-                run_extreme_battle, self.floor or escalation_floor, advisor=advisor
+                run_extreme_battle,
+                self.floor or escalation_floor,
+                advisor=advisor,
+                on_turn_progress=self._on_battle_turn_progress,
             )
             if extreme_summary is not None:
                 outcome_now = str(getattr(extreme_summary, "outcome", "") or "").lower()
@@ -540,6 +555,7 @@ class Mirror:
                         prioritize_skill_3=self.prioritize_skill_3,
                         defense_first_round=self.defense_first_round,
                         defense_for_solo_state=self.defense_for_solo_state,
+                        on_turn_progress=self._on_battle_turn_progress,
                     )
                     elapsed += fb_elapsed
         else:
@@ -549,6 +565,7 @@ class Mirror:
                 prioritize_skill_3=self.prioritize_skill_3,
                 defense_first_round=self.defense_first_round,
                 defense_for_solo_state=self.defense_for_solo_state,
+                on_turn_progress=self._on_battle_turn_progress,
             )
         self.battle_total_time += elapsed
         if advisor is not None and advisor.is_enabled:

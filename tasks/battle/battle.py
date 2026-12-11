@@ -44,6 +44,7 @@ class Battle:
         self.fail_times = 0
         self.cur_turn = 1
         self.is_tool = is_tool
+        self.on_turn_progress: Optional[Callable[[int, str, str], None]] = None
         """是否由小工具初始化"""
 
     @staticmethod
@@ -357,7 +358,11 @@ class Battle:
         combat_count=1,
         defense_for_solo_state: DefenseForSoloState | None = None,
         prioritize_skill_3=False,
+        on_turn_progress: Optional[Callable[[int, str, str], None]] = None,
     ):
+        turn_cb = on_turn_progress or getattr(self, "on_turn_progress", None)
+        battle_turn = 0
+        saw_animation_since_turn = False
         chance = self.INIT_CHANCE
         waiting = self._update_wait_time()
         total_count = 0
@@ -627,14 +632,32 @@ class Battle:
                         self.identify_keyword_turn = False
 
             if select_ready:
+                is_new_turn = (battle_turn == 0) or saw_animation_since_turn
+                if is_new_turn:
+                    battle_turn += 1
+                    saw_animation_since_turn = False
+
                 perform_battle_operation()
                 chance = self.INIT_CHANCE
                 fail_count = 0
                 first_turn = False
                 defense_for_solo_used_this_turn = False
                 waiting = self._update_wait_time(waiting, False, total_count)
+
+                if is_new_turn and turn_cb is not None:
+                    try:
+                        from module.expert.progress_watchdog import compute_frame_signature
+
+                        sig = compute_frame_signature(getattr(auto, "screenshot", None))
+                        turn_cb(battle_turn, "turn_submit", sig)
+                    except Exception as exc:
+                        log.debug(f"[Battle] on_turn_progress error: {exc}")
+
                 sleep(0.6)
                 continue
+
+            if battle_turn > 0:
+                saw_animation_since_turn = True
 
             # 10) 非选牌且非已知终态：
             #     - 先排除敌方/角色详情抽屉遮挡（F10 误点 Boss 本体 828s 死锁根因，每 3 次轮询节流检测）；

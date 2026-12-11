@@ -157,6 +157,7 @@ class ProgressHeartbeat:
         mirror_latest_path: Path | str | None = None,
         max_history: int = 20,
         now: float | None = None,
+        modules_before: int | None = None,
     ) -> None:
         self.path: Path | None = Path(path) if path else None
         self.mirror_latest_path: Path | None = Path(mirror_latest_path) if mirror_latest_path else None
@@ -172,6 +173,13 @@ class ProgressHeartbeat:
         self.last_progress_at: float = cur_now
         self.last_touch_at: float = cur_now
         self.transitions: deque[dict[str, Any]] = deque(maxlen=self.max_history)
+        self.modules_before: int | None = modules_before
+
+        self._current_battle_start_at: float | None = None
+        self._current_battle_floor: int | None = None
+        self._last_battle_turn: int = 0
+        self._last_battle_sig: str = ""
+        self._same_sig_streak: int = 0
 
     def mark_progress(
         self,
@@ -198,6 +206,13 @@ class ProgressHeartbeat:
             self.last_frame_sig = str(frame_sig)
         self.last_progress_at = t
         self.last_touch_at = t
+
+        if self.scene not in {"battle", "extreme_battle"}:
+            self._current_battle_start_at = None
+            self._current_battle_floor = None
+            self._last_battle_turn = 0
+            self._last_battle_sig = ""
+            self._same_sig_streak = 0
 
         entry = {
             "seq": self.progress_seq,
@@ -236,7 +251,7 @@ class ProgressHeartbeat:
     def snapshot(self, now: float | None = None) -> dict[str, Any]:
         """Produce an in-memory snapshot of current progress status."""
         t = time.time() if now is None else float(now)
-        return {
+        snap: dict[str, Any] = {
             "progress_seq": self.progress_seq,
             "floor": self.floor,
             "scene": self.scene,
@@ -251,6 +266,84 @@ class ProgressHeartbeat:
             "history_len": len(self.transitions),
             "recent_transitions": list(self.transitions),
         }
+        if self.modules_before is not None:
+            snap["modules_before"] = self.modules_before
+        return snap
+
+    def record_turn_progress(
+        self,
+        scene: str = "battle",
+        *,
+        floor: int | None = None,
+        turn: int,
+        action: str = "turn_submit",
+        frame_sig: str = "",
+        now: float | None = None,
+        max_single_battle_sec: float = 1800.0,
+    ) -> bool:
+        """Record verified in-combat turn progress.
+
+        Advances progress sequence and refreshes `last_progress_at` ONLY when:
+        1. Single-battle elapsed duration has not exceeded `max_single_battle_sec` (anti-infinite cap);
+        2. Turn counter is positive and strictly greater than previously recorded turn for this battle;
+        3. Frame signature does not oscillate/freeze indefinitely (consecutive identical sigs < 4).
+
+        Returns True if turn progress was recorded and persisted, False if suppressed.
+        """
+        t = time.time() if now is None else float(now)
+        cur_floor = self.floor if floor is None else int(floor)
+
+        if (
+            self._current_battle_start_at is None
+            or cur_floor != self._current_battle_floor
+            or (turn <= 1 and self._last_battle_turn == 0)
+        ):
+            self._current_battle_start_at = t
+            self._current_battle_floor = cur_floor
+            self._last_battle_turn = 0
+            self._last_battle_sig = ""
+            self._same_sig_streak = 0
+
+        battle_duration = t - self._current_battle_start_at
+        if battle_duration > max_single_battle_sec:
+            logger.warning(
+                f"[ProgressHeartbeat] Single battle duration {battle_duration:.1f}s exceeded "
+                f"max cap {max_single_battle_sec}s (floor={cur_floor}, turn={turn}) -> suppressing turn progress"
+            )
+            return False
+
+        if turn <= self._last_battle_turn:
+            logger.debug(
+                f"[ProgressHeartbeat] Turn {turn} <= last recorded turn {self._last_battle_turn} -> ignoring duplicate"
+            )
+            return False
+
+        if frame_sig and self._last_battle_sig:
+            dist = frame_signature_distance(frame_sig, self._last_battle_sig)
+            if dist < 4:
+                self._same_sig_streak += 1
+                if self._same_sig_streak >= 4:
+                    logger.warning(
+                        f"[ProgressHeartbeat] Frame signature unchanged for {self._same_sig_streak} turns "
+                        f"(dist={dist}) -> potential stuck loop, suppressing turn progress"
+                    )
+                    return False
+            else:
+                self._same_sig_streak = 0
+
+        self._last_battle_turn = turn
+        if frame_sig:
+            self._last_battle_sig = frame_sig
+
+        detail = f"floor {cur_floor} turn {turn} ({action})"
+        self.mark_progress(
+            scene=scene,
+            floor=cur_floor,
+            detail=detail,
+            frame_sig=frame_sig,
+            now=t,
+        )
+        return True
 
     def _persist(self, now: float) -> None:
         snap = self.snapshot(now=now)
@@ -511,6 +604,8 @@ def check_heartbeat_staleness(
         "last_progress_at": last_progress_at,
         "last_touch_at": last_touch_at,
     }
+    if "modules_before" in data:
+        info["modules_before"] = data["modules_before"]
     return is_stale, info
 
 

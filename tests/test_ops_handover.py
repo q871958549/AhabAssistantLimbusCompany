@@ -175,3 +175,67 @@ def test_classify_screen_battle_detail_drawer_and_exclusions() -> None:
     # 普通战斗 HUD 不受影响
     battle_data = probe.classify_screen(_items("胜率", "优势", "WAVE 1/2"))
     assert battle_data["scene"] == "battle"
+
+
+def test_watchdog_stuck_summary_preserves_modules_before(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Watchdog generating stuck_stale_heartbeat must preserve modules_before in cycle_summary."""
+    from scripts.ops import mirror_loop
+
+    run_dir = tmp_path / "run_20261212_070454"
+    run_dir.mkdir(parents=True)
+    state_file = tmp_path / "loop_state.json"
+    loop_log = tmp_path / "loop.log"
+    run_log = tmp_path / "run_20261212_070454.log"
+
+    run_log.write_text("[PRE_CHECK] modules=72 stamina=12/133 min_modules=10\n", encoding="utf-8")
+
+    provisional_summary = {
+        "mode": "endless_15f",
+        "team": 2,
+        "start_floor": 7,
+        "max_floor": 7,
+        "outcome": "running",
+        "modules_before": 72,
+    }
+    (run_dir / "cycle_summary.json").write_text(json.dumps(provisional_summary), encoding="utf-8")
+
+    hb_data = {
+        "scene": "battle",
+        "floor": 7,
+        "progress_seq": 3,
+        "last_progress_at": 1000.0,
+        "last_touch_at": 1000.0,
+        "modules_before": 72,
+    }
+    (run_dir / "last_progress.json").write_text(json.dumps(hb_data), encoding="utf-8")
+
+    state = {
+        "phase": "RUNNING",
+        "run_dir": str(run_dir),
+        "mode": "endless_15f",
+        "target_floor": 15,
+        "team": 2,
+        "starlight_preset": "full_3",
+    }
+    state_file.write_text(json.dumps(state), encoding="utf-8")
+
+    monkeypatch.setattr(mirror_loop, "LOOP_DIR", tmp_path)
+    monkeypatch.setattr(mirror_loop, "STATE_PATH", state_file)
+    monkeypatch.setattr(mirror_loop, "LOG_PATH", loop_log)
+    monkeypatch.setattr(mirror_loop.wd, "scan_procs", lambda: ([12345], [54321]))
+    monkeypatch.setattr(mirror_loop.wd, "kill_runner", lambda _pids: None)
+    monkeypatch.setattr(mirror_loop.subprocess, "run", lambda *_a, **_kw: SimpleNamespace(returncode=0))
+    monkeypatch.setattr(mirror_loop, "package_handoff", lambda _s: None)
+    monkeypatch.setattr(mirror_loop, "time", SimpleNamespace(
+        time=lambda: 1600.0,
+        sleep=lambda _s: None,
+        strftime=lambda fmt: "2026-12-12 07:15:24",
+    ))
+
+    mirror_loop.tick()
+
+    summary_after = json.loads((run_dir / "cycle_summary.json").read_text(encoding="utf-8"))
+    assert summary_after["outcome"] == "stuck_stale_heartbeat"
+    assert summary_after["modules_before"] == 72
+    assert summary_after["max_floor"] == 7
+

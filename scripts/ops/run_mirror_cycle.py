@@ -566,8 +566,29 @@ def main() -> int:
     m.progress_heartbeat = ProgressHeartbeat(
         out_dir / "last_progress.json",
         mirror_latest_path=ROOT / "logs" / "ops" / "latest_progress.json",
+        modules_before=modules_before,
     )
     m.progress_heartbeat.mark_progress("start", floor=m.floor, detail="Cycle started")
+
+    provisional_summary = {
+        "mode": args.mode,
+        "team": team_num,
+        "start_floor": int(args.start_floor),
+        "max_floor": int(args.start_floor),
+        "outcome": "running",
+        "elapsed_sec": 0.0,
+        "battle_total_time": 0.0,
+        "starlight_preset": args.starlight_preset,
+        "modules_before": modules_before,
+        "modules_after": None,
+        "modules_consumed": None,
+        "error_detail": None,
+        "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    (out_dir / "cycle_summary.json").write_text(
+        json.dumps(provisional_summary, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
 
     telemetry_path = m.expert_advisor.memory_path.parent / "telemetry" / "battle_telemetry.jsonl"
     telemetry_start_offset = telemetry_path.stat().st_size if telemetry_path.is_file() else 0

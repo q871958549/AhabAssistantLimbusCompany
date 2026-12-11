@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pytest
 
 from module.expert.progress_watchdog import (
@@ -619,5 +620,149 @@ def test_mirror_loop_code_drift_hot_reload(tmp_path: Path, monkeypatch: pytest.M
     assert relaunched[0]["resume_floor"] == 9
     s = json.loads(state_file.read_text(encoding="utf-8"))
     assert s["runner_git_head"] == "newhead2"
+
+
+def test_record_turn_progress_advances_staleness_and_prevents_false_kill(tmp_path: Path) -> None:
+    """Active multi-turn battle refreshes ProgressHeartbeat so >480s battles are NOT falsely killed."""
+    hb_file = tmp_path / "last_progress.json"
+    hb = ProgressHeartbeat(hb_file, now=1000.0, modules_before=72)
+    hb.mark_progress("battle", floor=7, detail="Entered F7 Boss", now=1000.0)
+
+    # After 450s: not stale yet (< 480.0s threshold)
+    is_stale, info = check_heartbeat_staleness(hb_file, now=1450.0)
+    assert not is_stale
+    assert info["modules_before"] == 72
+    assert info["stale_sec"] == 450.0
+
+    # Turn 1 progresses at 1460.0
+    sig1 = "a" * 32
+    assert hb.record_turn_progress("battle", floor=7, turn=1, action="turn_submit", frame_sig=sig1, now=1460.0)
+    assert hb.last_progress_at == 1460.0
+
+    # At 1545.59s (545.59s since battle entered - where old watchdog killed run_20261212_070454)
+    # With turn-level heartbeat: stale_sec is only 1545.59 - 1460.0 = 85.59s << 480.0s -> NOT STALE!
+    is_stale, info = check_heartbeat_staleness(hb_file, now=1545.59)
+    assert not is_stale
+    assert info["stale_sec"] == 85.59
+
+    # Turn 2 progresses at 1550.0
+    sig2 = "b" * 32
+    assert hb.record_turn_progress("battle", floor=7, turn=2, action="turn_submit", frame_sig=sig2, now=1550.0)
+    assert hb.last_progress_at == 1550.0
+
+    # If game freezes at 1550.0 and no more turns are submitted:
+    # At 2031.0s (481.0s since last turn progress): watchdog catches the REAL deadlock!
+    is_stale, info = check_heartbeat_staleness(hb_file, now=2031.0)
+    assert is_stale
+    assert info["stale_sec"] == 481.0
+
+
+def test_record_turn_progress_guards_and_anti_oscillation(tmp_path: Path) -> None:
+    """Turn progress suppresses duplicate turns, static frame freezes, and >30min infinite loops."""
+    hb_file = tmp_path / "last_progress.json"
+    hb = ProgressHeartbeat(hb_file, now=1000.0)
+    hb.mark_progress("battle", floor=7, now=1000.0)
+
+    sig1 = "0123456789abcdef0123456789abcdef"
+    # Turn 1 succeeds
+    assert hb.record_turn_progress("battle", floor=7, turn=1, frame_sig=sig1, now=1010.0)
+
+    # Duplicate turn 1 is suppressed
+    assert not hb.record_turn_progress("battle", floor=7, turn=1, frame_sig=sig1, now=1015.0)
+
+    # Identical frame signature repeated 4 times triggers anti-oscillation suppression
+    assert hb.record_turn_progress("battle", floor=7, turn=2, frame_sig=sig1, now=1020.0)
+    assert hb.record_turn_progress("battle", floor=7, turn=3, frame_sig=sig1, now=1030.0)
+    assert hb.record_turn_progress("battle", floor=7, turn=4, frame_sig=sig1, now=1040.0)
+    assert not hb.record_turn_progress("battle", floor=7, turn=5, frame_sig=sig1, now=1050.0)
+
+    # Frame signature changes -> allowed again
+    sig2 = "fedcba9876543210fedcba9876543210"
+    assert hb.record_turn_progress("battle", floor=7, turn=6, frame_sig=sig2, now=1060.0)
+
+    # Single battle exceeding 1800s (30 min) is suppressed
+    assert not hb.record_turn_progress("battle", floor=7, turn=7, frame_sig=sig2, now=2850.0)
+
+
+def test_battle_fight_turn_progress_callback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Battle.fight() dispatches on_turn_progress on verified turns after animation."""
+    import importlib
+    from types import SimpleNamespace
+
+    battle_mod = importlib.import_module("tasks.battle.battle")
+    Battle = battle_mod.Battle
+
+    b = Battle(is_tool=True)
+    b.INIT_CHANCE = 3
+
+    select_states = [True, False, True, False]
+    state_idx = 0
+
+    def mock_is_select(allow_ocr=True):
+        nonlocal state_idx
+        if state_idx < len(select_states):
+            val = select_states[state_idx]
+            state_idx += 1
+            return val
+        b.running = False
+        return False
+
+    dispatched_turns: list[tuple[int, str]] = []
+
+    def on_progress(turn: int, action: str, sig: str) -> None:
+        dispatched_turns.append((turn, action))
+        if len(dispatched_turns) >= 2:
+            b.running = False
+
+    fake_frame = np.zeros((100, 100, 3), dtype=np.uint8)
+    fake_auto = SimpleNamespace(
+        screenshot=fake_frame,
+        take_screenshot=lambda: fake_frame,
+        get_restore_time=lambda: None,
+        find_element=lambda *_a, **_kw: None,
+        click_element=lambda *_a, **_kw: False,
+        mouse_click=lambda *_a, **_kw: None,
+        mouse_to_blank=lambda *_a, **_kw: None,
+        key_press=lambda *_a, **_kw: None,
+    )
+
+    monkeypatch.setattr(battle_mod, "auto", fake_auto)
+    monkeypatch.setattr(battle_mod, "sleep", lambda *_a: None)
+    monkeypatch.setattr(battle_mod, "retry", lambda: True)
+    monkeypatch.setattr(b, "_is_select_phase_active", mock_is_select)
+    monkeypatch.setattr(b, "_battle_operation", lambda **_kw: True)
+    monkeypatch.setattr(b, "_dismiss_battle_detail_drawer_if_present", lambda: False)
+
+    b.fight(on_turn_progress=on_progress)
+
+    # Exactly 2 verified turns dispatched: turn 1 then turn 2 (after animation)
+    assert dispatched_turns == [(1, "turn_submit"), (2, "turn_submit")]
+
+
+def test_extreme_battle_turn_progress_callback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """run_extreme_battle() dispatches on_turn_progress on turn submit."""
+    import module.expert.extreme_battle as eb
+
+    dispatched: list[tuple[int, str]] = []
+
+    def on_progress(turn: int, action: str, sig: str) -> None:
+        dispatched.append((turn, action))
+
+    fake_img = np.zeros((720, 1280, 3), dtype=np.uint8)
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **_kw: fake_img)
+    monkeypatch.setattr(eb, "_detect_screen_phase", lambda *_a, **_kw: "select")
+    monkeypatch.setattr(eb, "detect_battle_columns_bgr", lambda *_a, **_kw: [])
+    monkeypatch.setattr(eb, "_submit_battle_turn", lambda *_a, **_kw: None)
+    monkeypatch.setattr(eb, "_read_wave_turn", lambda *_a, **_kw: ("1/1", "1"))
+    monkeypatch.setattr(eb.auto.input_handler, "key_press", lambda *_a, **_kw: None)
+
+    cfg = eb.ExtremeBattleConfig(max_turns=2, turn_poll_timeout_sec=1.0)
+    summary = eb.run_extreme_battle(floor=8, config=cfg, on_turn_progress=on_progress)
+
+    assert summary.turns >= 1
+    assert len(dispatched) >= 1
+    assert dispatched[0][0] == 1
+    assert dispatched[0][1] == "turn_submit"
+
 
 

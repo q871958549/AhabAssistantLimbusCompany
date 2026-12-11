@@ -29,11 +29,13 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
 LOOP_DIR = ROOT / "logs" / "ops" / "mirror_loop"
@@ -513,14 +515,36 @@ def tick() -> int:
                             f"stale_heartbeat: scene={hb_info['scene']} "
                             f"stale_sec={hb_info['stale_sec']} >= threshold={hb_info['threshold_sec']}"
                         )
+                        existing_summary: dict[str, Any] = {}
+                        summary_file = run_path / "cycle_summary.json"
+                        if summary_file.is_file():
+                            try:
+                                existing_summary = json.loads(summary_file.read_text(encoding="utf-8"))
+                            except Exception:
+                                existing_summary = {}
+
+                        modules_before_val = existing_summary.get("modules_before") or hb_info.get("modules_before")
+                        if modules_before_val is None:
+                            log_file = LOOP_DIR / f"{run_path.name}.log"
+                            if log_file.is_file():
+                                try:
+                                    m_match = re.search(
+                                        r"\[PRE_CHECK\] modules=(\d+)",
+                                        log_file.read_text(encoding="utf-8", errors="ignore"),
+                                    )
+                                    if m_match:
+                                        modules_before_val = int(m_match.group(1))
+                                except Exception:
+                                    pass
+
                         handoff_pkt = build_handoff_packet(
                             mode=state.get("mode", "endless_15f"),
                             outcome="stuck_stale_heartbeat",
                             reason=stuck_reason,
                             max_floor=hb_info.get("floor", 0),
                             elapsed_sec=hb_info.get("stale_sec", 0.0),
-                            battle_total_time=0.0,
-                            telemetry={},
+                            battle_total_time=existing_summary.get("battle_total_time", 0.0),
+                            telemetry={"modules_before": modules_before_val},
                             health_gate={},
                             last_progress=hb_info,
                             transitions=[],
@@ -533,20 +557,27 @@ def tick() -> int:
                             handoff_pkt,
                         )
 
-                        if not (run_path / "cycle_summary.json").is_file():
-                            stuck_summary = {
-                                "mode": state.get("mode", "endless_15f"),
-                                "max_floor": hb_info.get("floor", 0),
-                                "outcome": "stuck_stale_heartbeat",
-                                "error_detail": stuck_reason,
-                                "elapsed_sec": hb_info.get("stale_sec", 0.0),
-                                "battle_total_time": 0.0,
-                                "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
-                            }
-                            (run_path / "cycle_summary.json").write_text(
-                                json.dumps(stuck_summary, ensure_ascii=False, indent=2) + "\n",
-                                encoding="utf-8",
-                            )
+                        stuck_summary = {
+                            "mode": existing_summary.get("mode") or state.get("mode", "endless_15f"),
+                            "team": existing_summary.get("team"),
+                            "start_floor": existing_summary.get("start_floor", 0),
+                            "max_floor": hb_info.get("floor", 0),
+                            "outcome": "stuck_stale_heartbeat",
+                            "error_detail": stuck_reason,
+                            "elapsed_sec": hb_info.get("stale_sec", 0.0),
+                            "battle_total_time": existing_summary.get("battle_total_time", 0.0),
+                            "starlight_before": existing_summary.get("starlight_before"),
+                            "starlight_after": existing_summary.get("starlight_after"),
+                            "starlight_delta": existing_summary.get("starlight_delta"),
+                            "modules_before": modules_before_val,
+                            "modules_after": existing_summary.get("modules_after"),
+                            "modules_consumed": existing_summary.get("modules_consumed"),
+                            "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+                        }
+                        summary_file.write_text(
+                            json.dumps(stuck_summary, ensure_ascii=False, indent=2) + "\n",
+                            encoding="utf-8",
+                        )
 
                         subprocess.run(
                             ["systemctl", "--user", "stop", RUNNER_UNIT],

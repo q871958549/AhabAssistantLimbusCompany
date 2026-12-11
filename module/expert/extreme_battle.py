@@ -1867,6 +1867,7 @@ def run_extreme_battle(
     *,
     advisor: Any = None,
     config: ExtremeBattleConfig | None = None,
+    on_turn_progress: Callable[[int, str, str], None] | None = None,
 ) -> ExtremeBattleSummary:
     """接管 11–15 层极难战斗：P 键基线 -> S3 保护 -> 劣势 E.G.O 覆写 -> 回合推进。"""
     cfg_obj = config or ExtremeBattleConfig()
@@ -2722,6 +2723,16 @@ def run_extreme_battle(
                 _submit_battle_turn(scale, same_turn_streak=same_game_turn_streak, preserve_manual_chain=preserve_chain)
             except TypeError:
                 _submit_battle_turn(scale, same_turn_streak=same_game_turn_streak)
+
+        turn_cb = on_turn_progress or getattr(advisor, "on_turn_progress", None)
+        if turn_cb is not None and same_game_turn_streak <= 1:
+            try:
+                from module.expert.progress_watchdog import compute_frame_signature
+
+                sig = compute_frame_signature(frame) if frame is not None else ""
+                turn_cb(turn, "turn_submit", sig)
+            except Exception as exc:
+                log.debug(f"[ExtremeBattle] on_turn_progress error: {exc}")
 
     if not ended_cleanly and summary.outcome == "victory":
         summary.outcome = "max_turns"
