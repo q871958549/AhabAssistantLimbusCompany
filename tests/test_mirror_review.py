@@ -734,7 +734,16 @@ def test_f11_time_budget_requires_real_turn_advances_and_has_hard_limit():
 
 
 @pytest.mark.parametrize(("confirmed", "expected"), [(True, (1, 4, 2)), (False, (3, 4, 33))])
-def test_f13_retry_needs_defeat_confirmation_and_two_distinct_markers(monkeypatch, confirmed, expected):
+@pytest.mark.parametrize(("asset", "scene", "lost_again"), [
+    (None, None, False),
+    ("legend_assets.png", "mirror_map", False),
+    ("select_encounter_reward_card_assets.png", "reward_card", False),
+    ("acquire_ego_gift_card.png", "gift_card", False),
+    ("legend_assets.png", None, True),
+])
+def test_f13_retry_needs_defeat_confirmation_and_two_distinct_markers(
+    monkeypatch, confirmed, expected, asset, scene, lost_again,
+):
     import importlib
     import time
 
@@ -745,7 +754,7 @@ def test_f13_retry_needs_defeat_confirmation_and_two_distinct_markers(monkeypatc
     mod = importlib.import_module("tasks.battle.battle")
     battle = mod.Battle(is_tool=True)
     frame = np.zeros((90, 160, 3), dtype=np.uint8)
-    pages = iter(["defeat", "select", "animation", "select"])
+    pages = iter(["defeat", "select", "animation", "select"] + (["defeat"] if lost_again else []) + ["exit"])
     turns = iter(["1", "2"])
     budget = cycle.BattleTimeBudget(time.time() - 1650)
     for n in range(31, 34):
@@ -758,11 +767,14 @@ def test_f13_retry_needs_defeat_confirmation_and_two_distinct_markers(monkeypatc
     def find(asset, **kwargs):
         if auto.page == "defeat" and asset == "battle/dead_all.png":
             return [(5, 9), (5, 3), (5, 6)]
+        if auto.page == "exit" and asset == exit_asset:
+            return (7, 9)
         return None
 
     auto = SimpleNamespace(screenshot=frame, get_restore_time=lambda: None, take_screenshot=take,
                            mouse_click=lambda *_: None, mouse_to_blank=lambda: None, find_element=find,
                            click_element=lambda asset, **kw: confirmed and asset == "battle/dead_all_confirm_assets.png")
+    exit_asset = f"mirror/road_in_mir/{asset}"
     monkeypatch.setattr(mod, "auto", auto)
     monkeypatch.setattr(mod, "sleep", lambda *_: None)
     monkeypatch.setattr(mod, "retry", lambda: True)
@@ -774,7 +786,8 @@ def test_f13_retry_needs_defeat_confirmation_and_two_distinct_markers(monkeypatc
 
     def record(*args):
         seen.append(budget.last_marker)
-        if len(seen) == 2:
+        assert battle.fail_times == 1 and budget.exit_scene is None
+        if len(seen) == 2 and asset is None:
             battle.running = False
 
     battle.fight(turn_budget=budget, on_turn_progress=record)
@@ -782,6 +795,10 @@ def test_f13_retry_needs_defeat_confirmation_and_two_distinct_markers(monkeypatc
     assert budget.restarts == int(confirmed) and budget.advances == 2 + int(confirmed)
     assert budget.last_restart_from == ((3, 4, 33) if confirmed else None)
     assert budget.evidence(time.time())["attempt_advances"] == (1 if confirmed else 2)
+    # A resolved loss must not reach Mirror's one-failure settlement branch.
+    # A later loss still needs its own confirmed restart and terminal scene.
+    assert budget.exit_scene == (scene if confirmed else None)
+    assert battle.fail_times == (0 if confirmed and scene else 1 + int(lost_again))
     with pytest.raises(cycle.BattleDeadlineReached):
         budget.check(time.time(), 1200, budget.started + 1800)
     assert budget.deadline_kind == "hard_limit"

@@ -380,6 +380,20 @@ class Battle:
         first_turn = True
         defense_for_solo_used_this_turn = False
         start_time = time.time()
+        restarts_at_loss: int | None = None
+
+        def record_mirror_exit(scene: str) -> None:
+            if turn_budget is None:
+                return
+            if self.fail_times:
+                # Mirror treats a pending defeat as a request to settle. Resolve
+                # it only on a real exit after the most recent confirmed retry.
+                # Keep the in-battle attempt cap and the original time budget.
+                if restarts_at_loss is None or turn_budget.restarts <= restarts_at_loss:
+                    return
+                log.info(f"[Battle] 重试后已确认离开战斗 ({scene})，保留重试记录，清除战败标记")
+                self.fail_times = 0
+            turn_budget.exit_scene = scene
 
         def perform_battle_operation() -> None:
             nonlocal defense_for_solo_used_this_turn
@@ -424,8 +438,7 @@ class Battle:
                     # Avoid tight PrintWindow polling spin while waiting in infinite_battle mode
                     sleep(0.5)
                     continue
-                if turn_budget is not None and not self.fail_times:
-                    turn_budget.exit_scene = "mirror_map"
+                record_mirror_exit("mirror_map")
                 return False
 
             # 战斗开始前的加载
@@ -460,9 +473,11 @@ class Battle:
                         continue
 
                 confirmed = auto.click_element("battle/dead_all_confirm_assets.png")
+                restarts_at_loss = None
                 if turn_budget is not None and confirmed:
                     # A click alone is not a retry. Require fresh first-wave
                     # evidence before accepting a lower game turn.
+                    restarts_at_loss = turn_budget.restarts
                     turn_budget.expect_retry()
                     saw_animation_since_turn = True
                 sleep(1)
@@ -478,8 +493,7 @@ class Battle:
                 if infinite_battle:
                     sleep(0.5)
                     continue
-                if turn_budget is not None and not self.fail_times:
-                    turn_budget.exit_scene = "reward_card"
+                record_mirror_exit("reward_card")
                 break
 
             gift_card = auto.find_element("mirror/road_in_mir/acquire_ego_gift_card.png")
@@ -487,8 +501,8 @@ class Battle:
                 if infinite_battle:
                     sleep(0.5)
                     continue
-                if gift_card and turn_budget is not None and not self.fail_times:
-                    turn_budget.exit_scene = "gift_card"
+                if gift_card:
+                    record_mirror_exit("gift_card")
                 break
 
             # 4) 战斗结算页（兼容 12-10 更新后确认按钮模板失配：battle_statistics + 局部「确认」OCR）
