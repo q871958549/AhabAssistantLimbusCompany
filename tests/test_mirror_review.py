@@ -1075,6 +1075,44 @@ def test_padded_turn_read_requires_agreement(second, expected):
     assert eb._read_wave_turn(frame, ocr_fn=lambda crop: labels[crop.shape[:2]]) == expected
 
 
+@pytest.mark.parametrize(("darkest", "expected"), [
+    ("1/4 WAVE TURN 4 建", "4"),
+    ("1/4 WAVE TURN 5 建", ""),
+    ("2/4 WAVE TURN 4 建", ""),
+    ("1/4 WAVE TURN 建 4", ""),
+    ("1/4 WAVE TURN 4 TURN 4", ""),
+    ("1/4 WAVE TURN 0", ""),
+    ("1/4 WAVE TURN 4000", ""),
+    ("TURN 4", ""),
+])
+def test_glare_requires_matching_wave_and_turn_on_both_dimmed_crops(darkest, expected):
+    import numpy as np
+
+    import module.expert.extreme_battle as eb
+
+    frame = np.full((720, 1280, 3), 200, dtype=np.uint8)
+    labels = {200: "巢 1/4 WAVE TURN 建", 100: "巢 1/4 WAVE TURN 4 建", 52: darkest}
+    assert eb._read_wave_turn(frame, scale=0.5, ocr_fn=lambda crop: labels[crop[0, 0, 0]]) == ("1/4", expected)
+    assert frame.min() == 200
+
+
+@pytest.mark.parametrize(("labels", "expected"), [
+    (["1/4 WAVE TURN 4"], ("1/4", "4")),
+    (["1/4 WAVE TURN", "1/4 WAVE TURN 4"], ("1/4", "4")),
+    (["1/4 WAVE TURN", "2/4 WAVE TURN"], ("1/4", "")),
+    (["1/4 WAVE", "1/4 WAVE TURN"], ("1/4", "")),
+    (["5/4 WAVE TURN", "5/4 WAVE TURN"], ("5/4", "")),
+])
+def test_no_extra_glare_reads_for_complete_or_ambiguous_labels(labels, expected):
+    import numpy as np
+
+    import module.expert.extreme_battle as eb
+
+    frame = np.zeros((1440, 2560, 3), dtype=np.uint8)
+    reads = iter(labels)
+    assert eb._read_wave_turn(frame, ocr_fn=lambda _: next(reads)) == expected
+
+
 @pytest.mark.parametrize(("assigned", "ready"), [(True, True), (False, True), (True, False)])
 def test_same_rejected_turn_never_repeats_low_hp_toggle(tracked_extreme, monkeypatch, assigned, ready):
     eb = tracked_extreme.eb

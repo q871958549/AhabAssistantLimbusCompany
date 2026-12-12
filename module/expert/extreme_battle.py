@@ -270,6 +270,23 @@ def _has_zero_corrosion(text: str) -> bool:
     return bool(re.search(r"(?<!\d)0%", text or ""))
 
 
+def _read_dimmed_turn(crop: np.ndarray, wave: str, ocr_fn: Callable[[np.ndarray], Any] | None) -> str:
+    """亮色战斗背景会吞掉回合数字。仅接受同一帧两档亮度都能读到的相同标记。"""
+    current, total = map(int, wave.split("/"))
+    if not 1 <= current <= total:
+        return ""
+    agreed = ""
+    for alpha in (0.5, 0.26):
+        label = _default_ocr_text(cv2.convertScaleAbs(crop, alpha=alpha), ocr_fn=ocr_fn)
+        if re.findall(r"\b(\d+/\d+)\b", label) != [wave]:
+            return ""
+        turns = re.findall(r"\bTURN\s*([1-9][0-9]{0,2})\b", label, re.IGNORECASE)
+        if len(turns) != 1 or (agreed and agreed != turns[0]):
+            return ""
+        agreed = turns[0]
+    return agreed
+
+
 def _read_wave_turn(
     frame_bgr: np.ndarray | None,
     scale: float = 1.0,
@@ -295,6 +312,10 @@ def _read_wave_turn(
         if (wave and turn and (not wave_m or wave_m.group(1) == wave.group(1))
                 and (not turn_m or turn_m.group(1) == turn.group(1))):
             return wave.group(1), turn.group(1)
+        if (wave_m and wave and wave_m.group(1) == wave.group(1) and not turn_m and not turn
+                and re.search(r"\bTURN\b", txt, re.IGNORECASE)
+                and re.search(r"\bTURN\b", padded, re.IGNORECASE)):
+            return wave_m.group(1), _read_dimmed_turn(crop, wave_m.group(1), ocr_fn)
     return (wave_m.group(1) if wave_m else "", turn_m.group(1) if turn_m else "")
 
 
