@@ -1,0 +1,81 @@
+"""Local post-run analysis for both five-floor farming and longer pushes."""
+
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+
+from scripts.ops.mirror_decisions import compact_decisions
+from scripts.ops.mirror_state import read_json, write_json
+
+
+def analyze(summary: dict, decisions: list[dict]) -> dict:
+    elapsed = summary.get("elapsed_sec") or 0
+    fighting = summary.get("battle_total_time") or 0
+    events = summary.get("battle_events") or []
+    slow = max(events, key=lambda e: e.get("elapsed_sec") or 0, default={})
+    stalled = sum(bool(e.get("stalled") or e.get("deadline_reached")) for e in events)
+    restarts = sum(e.get("battle_restarts") or 0 for e in events)
+    shops = [s for row in decisions for s in row["shops"]]
+    fallback = sum(row["fallbacks"] for row in decisions)
+    unverified = sum(s["unconfirmed"] for s in shops)
+    failed_packs = [r["floor"] for r in decisions if (r.get("pack_exit") or {}).get("left_screen") is False]
+    notes = []
+    if stalled or restarts or str(summary.get("outcome")).startswith("stuck_"):
+        notes.append(
+            f"核查战斗停滞和重试，先检查第 {slow.get('floor') or summary.get('max_floor')} 层的末次回合及选牌。"
+        )
+    if failed_packs:
+        floors = "、".join(map(str, failed_packs))
+        notes.append(f"第 {floors} 层选包后未确认离开，复核落点，避免重复刷新。")
+    if fallback:
+        notes.append(f"有 {fallback} 次未读清路线，复核连线和键盘方向。")
+    if unverified:
+        notes.append(f"有 {unverified} 次商店操作未确认扣款，复核价格和离店余额。")
+    if elapsed and fighting:
+        if fighting > elapsed / 2:
+            notes.append("战斗占时过半，优先比较最慢战斗的回合数和相同楼层的选包。")
+        else:
+            other = {"寻路": "find_road_total_time", "商店": "shop_total_time", "事件": "event_total_time"}
+            largest = max(other, key=lambda k: summary.get(other[k]) or 0)
+            if summary.get(other[largest]):
+                notes.append(f"已计时的非战斗环节中{largest}最慢，先排查重复识别和等待。")
+    if not events:
+        notes.append("缺少逐战记录，不能据此判定未发生重试。")
+    return {
+        "outcome": summary.get("outcome"),
+        "mode": summary.get("mode"),
+        "team": summary.get("team"),
+        "max_floor": summary.get("max_floor"),
+        "elapsed_sec": elapsed,
+        "battle_percent": round(100 * fighting / elapsed, 1) if elapsed and 0 <= fighting <= elapsed else None,
+        "timings": {k: summary.get(k + "_total_time") for k in ("battle", "find_road", "shop", "event")},
+        "slowest_battle": {k: slow.get(k) for k in ("floor", "elapsed_sec", "last_wave_turn", "turn_advances")},
+        "battle_samples": len(events),
+        "stalls": stalled if events else None,
+        "restarts": restarts if events and all("battle_restarts" in e for e in events) else None,
+        "resources": {
+            k: summary.get(k)
+            for k in ("modules_before", "modules_after", "entry_starlight", "last_map_starlight", "starlight_after")
+        },
+        "route_fallbacks": fallback if decisions else None,
+        "unconfirmed_debits": unverified if shops else None,
+        "decisions": decisions,
+        "review": notes,
+    }
+
+
+def review_cycle(run_dir: Path, summary: dict) -> dict:
+    """A re-read only replaces the report if the evidence has changed."""
+    if summary.get("outcome") in (None, "running", "stopped_low_modules", "lobby_ocr_failed"):
+        return {}
+    try:
+        data = analyze(summary, compact_decisions(run_dir, all_floors=True))
+        report = {"run": run_dir.name, **data}
+        dest = run_dir / "cycle_review.json"
+        if read_json(dest) != report:
+            write_json(dest, report)
+        return report
+    except (TypeError, ValueError, OSError, AttributeError, KeyError) as exc:
+        logging.warning("无法生成本局复盘，保留原始战报 %s: %s", run_dir.name, exc)
+        return {}

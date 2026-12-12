@@ -13,7 +13,7 @@ Local-first runbook for OpenCode / Qwen4 inside Orca IDE. Keep context lean (`64
 - **NEVER** modify or commit `config.yaml` or `pyproject.toml`.
 - **Autonomous Delivery (`agent-delivery-kit`)**: After any code or ops fix passes local verification (`ruff`, `pytest`, `cargo test`, `replay_harness`), **automatically stage, commit (conventional commits), and `git push origin linux-support`** without asking the user to manually commit or push.
 - **Push Redlines**: **NEVER** force-push; **NEVER** push to `upstream` (`KIYI671`), only to fork `origin` (`q871958549`); **NEVER** modify or commit `config.yaml`, `pyproject.toml`, `scratch/`, `logs/`, or `recordings/`.
-- **NEVER** spend Lunacy on stamina (`buy_enkephalin = False`).
+- **Daily stamina**: use at most three Lunacy refills total per game day (26, 52, 78). Count any prior purchases. Verify the quoted price and balance, then convert stamina to modules. Never purchase a fourth refill or use boxes.
 - **NEVER** click `放弃` / `Abandon` manually or blindly accept unknown modals (automated abort is restricted to `ExtremeBattle`'s `hopeless_settle` path).
 - **NEVER** run `pkill -9 steam`, `steam://run/1973530`, or `steam://validate/1973530`; always use `scripts/launch_isolated_limbus.py`.
 - **Module stop floor**: Stop Mirror Dungeon farming immediately when Lobby modules `< 10` (`--min-modules 10`).
@@ -26,8 +26,8 @@ Local-first runbook for OpenCode / Qwen4 inside Orca IDE. Keep context lean (`64
   `.venv/bin/python scripts/ops/relaunch_and_login.py`
   Exit codes: `0=LOBBY_READY`, `1=LAUNCH_DETECT_TIMEOUT`, `2=MAINTENANCE_OR_OLD_CLIENT`, `3=BROKEN_CUSTOM_LANG`, `4=LOGIN_TIMEOUT`.
   If exit code is `2`, run `.venv/bin/python scripts/launch_isolated_limbus.py --ensure-updated` then retry.
-- **Zero-Lunacy Daily Tasks** (free module conv, 1x EXP, 3x Thread, missions+mail):
-  `.venv/bin/python scripts/ops/run_daily_once.py`
+- **Daily Tasks** (top up to 3 refills, auto-convert modules, 1x EXP, 3x Thread, missions+mail):
+  `.venv/bin/python scripts/ops/run_daily_once.py` (idle lobby only, `--refill-only` after completed dailies, `--no-refill` for free stamina only)
 - **Mirror Dungeon Cycle** (launch detached; read `logs/ops/<run>/cycle_summary.json` after exit & append summary to `.agents/mirror_marathon_log.md`):
   - Starlight farm (`< 1100` Starlight, Hard 5F, `value=30`, alternate `--team 1` / `2`):
     `nohup .venv/bin/python scripts/ops/run_mirror_cycle.py --mode farm_hard --team 1 --starlight-preset value --min-modules 10 --max-minutes 120 --out-dir logs/ops/run_next > logs/ops/run_next.log 2>&1 &`
@@ -59,6 +59,7 @@ Before escalating, write a `<= 10`-line problem brief (symptom, exact failing te
 - Cross-session KB: `timmy-kb` MCP (`kb_search`, `kb_record_note`)
 
 ## 7. Closed Loop: Ops (执行官) ↔ Analyst (分析官)
+- **Every Mirror run**: Review `cycle_review.json` for the slowest battles, retries, pack choices, routes, and confirmed shop charges before continuing. Remove redundant work without treating an attempted input as a confirmed outcome.
 - **Execution to Triage**: After each 15F mirror dungeon cycle completes, `执行官` (OpenCode Qwen4) gathers run summaries, metrics, and anomaly logs and hands them over to `分析官` (Antigravity).
 - **Optimization to Deployment**: `分析官` investigates root causes, applies fixes, verifies regression gates (`ruff`, `pytest`, Rust/replay tests), and automatically stages, commits, and pushes to `origin linux-support`.
 - **Immediate Re-use**: `执行官` pulls or immediately consumes the latest verified code on `linux-support` for the subsequent 15F run, closing the continuous marathon loop without user intervention.

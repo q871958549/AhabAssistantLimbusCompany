@@ -65,17 +65,17 @@ class DecisionLedger:
         self._save()
 
 
-def compact_decisions(run_dir: Path) -> list[dict]:
+def compact_decisions(run_dir: Path, *, all_floors: bool = False) -> list[dict]:
     """Only the current directory can supply evidence. Missing balances remain unknown."""
     raw = read_json(run_dir / FILE)
     if raw.get("run") != run_dir.name or raw.get("version") != 1 or not isinstance(raw.get("floors"), list):
         return []
-    return _compact(raw["floors"])
+    return _compact(raw["floors"], all_floors=all_floors)
 
 
-def _compact(floors: list[dict]) -> list[dict]:
+def _compact(floors: list[dict], *, all_floors: bool = False) -> list[dict]:
     result = []
-    for row in floors[-3:]:
+    for row in (floors if all_floors else floors[-3:]):
         try:
             floor = row["floor"]
             if type(floor) is not int or not 1 <= floor <= 15:

@@ -1,8 +1,9 @@
-"""Run daily tasks (free natural stamina -> modules, 1x EXP, 3x Thread, missions+mail) with ZERO Lunacy spent."""
+"""Run the daily plan, or just finish the game day's outstanding refills in a free lobby."""
 
 from __future__ import annotations
 
 import argparse
+import fcntl
 import logging
 import os
 import sys
@@ -32,14 +33,34 @@ def _save_lobby_shot(auto_obj: Any, out_png: Path) -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Run zero-Lunacy daily tasks on isolated display.")
+    parser = argparse.ArgumentParser(description="Run daily tasks on an isolated display.")
     parser.add_argument("--display", default=":2", help="Isolated X11 display (default: :2)")
     parser.add_argument(
         "--out-dir",
         default=str(ROOT / "logs" / "ops"),
         help="Directory for daily post-run screenshot (default: logs/ops)",
     )
+    parser.add_argument("--refill-only", action="store_true", help="Only top up today's refills and convert modules")
+    parser.add_argument("--no-refill", action="store_true", help="Convert natural stamina only")
     args = parser.parse_args()
+    from scripts.ops.inspect_screen import collect_processes
+
+    lock_path = ROOT / "logs" / "ops" / "mirror-runner.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return os.EX_TEMPFAIL
+        if collect_processes()["ops_runners"]:
+            return os.EX_TEMPFAIL
+        return run_daily(args)
+
+
+def run_daily(args) -> int:
+    from scripts.ops.daily_refill import refill
+    from scripts.ops.inspect_screen import inspect_screen
+    from scripts.ops.run_mirror_cycle import read_lobby_resources
 
     os.environ["AALC_ISOLATED_DISPLAY"] = args.display
     out_dir = Path(args.out_dir)
@@ -49,7 +70,6 @@ def main() -> int:
     from module.automation import auto
     from module.config import cfg
     from module.game_and_screen import screen
-    from module.logger import log
     from tasks.base.back_init_menu import back_init_menu
     from tasks.base.make_enkephalin_module import make_enkephalin_module
     from tasks.base.script_task_scheme import Daily_task_wrapper, to_get_reward
@@ -66,6 +86,8 @@ def main() -> int:
     if hasattr(cfg, "_save_now"):
         cfg._save_now = lambda *a, **kw: None
 
+    target = 0 if args.no_refill or not cfg.buy_enkephalin else min(3, max(0, cfg.set_lunacy_to_enkephalin))
+    # Only the price-checked daily step can spend. Disable the general task planner's purchase.
     cfg.config.buy_enkephalin = False
     cfg.config.skip_enkephalin = True
     cfg.config.daily_task = True
@@ -86,36 +108,45 @@ def main() -> int:
             return 2
         path_manager.initialize_paths()
         auto.prepare_input()
-        _emit("Step 1/6: back_init_menu")
-        if not back_init_menu(allow_restart=False):
-            _emit("STATUS=BACK_INIT_FAILED")
-            _save_lobby_shot(auto, out_png)
+        live, rc = inspect_screen(display=args.display, no_save=True)
+        if rc or live["scene"] != "lobby" or live["danger_flags"] or not live["processes"]["limbus"]:
+            _emit("STATUS=LOBBY_REQUIRED")
             return 3
 
-        _emit("Step 2/6: make_enkephalin_module (free natural stamina)")
-        mk_ok = make_enkephalin_module(skip=False)
-        _emit(f"  make_enkephalin_module={mk_ok}")
-        back_init_menu(allow_restart=False)
+        receipt = refill(auto, target)
+        _emit(f"REFILL={receipt}")
 
-        _emit("Step 3/6: Daily_task_wrapper (1x EXP, 3x Thread + post-luxcavation module conversion)")
-        Daily_task_wrapper()()
-        _emit("  Daily_task_wrapper done")
+        def needs_conversion():
+            shot = auto.take_screenshot(gray=False)
+            if shot is None:
+                raise RuntimeError("无法确认大厅体力")
+            modules, stamina, _, _ = read_lobby_resources(shot)
+            _emit(f"LOBBY modules={modules} stamina={stamina}")
+            return stamina is None or stamina >= 20
 
-        _emit("Step 4/6: to_get_reward (missions + mail, no battle pass rewards)")
-        to_get_reward()
-        _emit("  to_get_reward done")
+        if needs_conversion() and not (make_enkephalin_module(skip=False) and back_init_menu(allow_restart=False)):
+            return 4
+        if not args.refill_only:
+            _emit("Daily_task_wrapper: EXP x1, Thread x3")
+            Daily_task_wrapper(convert_after=False)()
+            to_get_reward()
+            if not back_init_menu(allow_restart=False):
+                return 4
+            if needs_conversion():
+                if not make_enkephalin_module(cancel=True, skip=False, task_name="日常后补压饼"):
+                    return 4
+                if not back_init_menu(allow_restart=False):
+                    return 4
 
-        _emit("Step 5/6: post-daily make_enkephalin_module (zero-Lunacy level-up refill conversion)")
-        back_init_menu(allow_restart=False)
-        post_mk_ok = make_enkephalin_module(cancel=True, skip=False, task_name="日常后补压饼")
-        _emit(f"  post_daily_make_enkephalin_module={post_mk_ok}")
-
-        _emit("Step 6/6: final back_init_menu + capture")
-        ok_end = back_init_menu(allow_restart=False)
-        time.sleep(1.5)
+        end, rc = inspect_screen(display=args.display, no_save=True)
+        ok_end = not rc and end["scene"] == "lobby" and not end["danger_flags"]
+        if ok_end:
+            modules, stamina, _, _ = read_lobby_resources(auto.take_screenshot(gray=False))
+            _emit(f"FINAL modules={modules} stamina={stamina}")
+            ok_end = stamina is not None and stamina < 20
         _save_lobby_shot(auto, out_png)
-        log.info("日常任务全流程执行完成")
-        _emit(f"STATUS=DAILY_DONE ok_end={ok_end} elapsed={time.monotonic() - t0:.1f}s")
+        status = "REFILL_DONE" if args.refill_only else "DAILY_DONE"
+        _emit(f"STATUS={status} ok_end={ok_end} elapsed={time.monotonic() - t0:.1f}s")
         return 0 if ok_end else 4
     except Exception as exc:
         _emit(f"STATUS=DAILY_ERROR exc={type(exc).__name__}: {exc}")

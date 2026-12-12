@@ -331,7 +331,7 @@ def _convert_post_daily_stamina() -> None:
         make_enkephalin_module()
 
 
-def Daily_task_wrapper(get_reward=None):
+def Daily_task_wrapper(get_reward=None, *, convert_after=True):
     def wrapper():
         back_init_menu()
         make_enkephalin_module()
@@ -354,7 +354,7 @@ def Daily_task_wrapper(get_reward=None):
             _batch_combat(onetime_thread_process, thread_times, max_times)
         else:
             _single_combat_run(exp_times, thread_times)
-        if exp_times > 0 or thread_times > 0:
+        if convert_after and (exp_times > 0 or thread_times > 0):
             _convert_post_daily_stamina()
 
     return wrapper

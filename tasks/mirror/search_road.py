@@ -762,6 +762,14 @@ def plan_keyboard_step(advisor, floor, *, map_alive=None):
     nodes, moves = _keyboard_options(bus, columns, links)
     if not moves:
         return None
+    # A single confirmed edge leaves no route decision. Skip shop OCR and path scoring.
+    ledger = getattr(advisor, "decision_ledger", None)
+    if len(moves) == 1:
+        node_id, direction = next(iter(moves.items()))
+        if ledger is not None:
+            kind = next(n["kind"] for n in nodes if n["id"] == node_id)
+            ledger.record(floor, "route", direction=direction, available={direction: kind}, path=[kind])
+        return direction
     # Cost is the rightmost field. Never use the adjacent starlight or a previous shop balance.
     cost = None
     confirmed_alive = None
@@ -784,7 +792,6 @@ def plan_keyboard_step(advisor, floor, *, map_alive=None):
     if not isinstance(choice, dict):
         return None
     direction = moves.get(choice.get("recommended_node_id"))
-    ledger = getattr(advisor, "decision_ledger", None)
     if direction and ledger is not None:
         labels = {n["id"]: n["kind"] for n in nodes}
         ledger.record(

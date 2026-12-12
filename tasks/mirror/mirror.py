@@ -1972,7 +1972,8 @@ class Mirror:
     @begin_and_finish_time_log(task_name="镜牢寻路")
     def search_road(self, *, map_alive=None):
         if cfg.mirror_keyboard_simple_pathfinding:
-            if getattr(self, "endless_mode", False):
+            ledger = getattr(getattr(self, "expert_advisor", None), "decision_ledger", None)
+            if getattr(self, "endless_mode", False) or ledger is not None:
                 from tasks.mirror.search_road import plan_keyboard_step
 
                 try:
@@ -1983,11 +1984,9 @@ class Mirror:
                 if step:
                     log.info(f"第 {self.floor} 层按已确认连线选择方向 {step}")
                     clicked = self.mirror_map.enter_next_node(step)
-                    ledger = getattr(self.expert_advisor, "decision_ledger", None)
                     if ledger is not None:
                         ledger.record(self.floor, "route_click", clicked=bool(clicked))
                     return clicked
-                ledger = getattr(self.expert_advisor, "decision_ledger", None)
                 if ledger is not None:
                     ledger.record(self.floor, "route", direction=None)
             if search_road_simple_keyboard():

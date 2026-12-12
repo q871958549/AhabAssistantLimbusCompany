@@ -8,6 +8,7 @@ import re
 import subprocess
 from pathlib import Path
 
+from scripts.ops.mirror_report import review_cycle
 from scripts.ops.mirror_state import read_json, write_json
 from scripts.ops.run_mirror_cycle import repeated_stall
 
@@ -109,6 +110,7 @@ def save_case(run_dir: Path, summary: dict, commit: str | None, previous_issue: 
         "expected": recovery_action(summary, previous_issue, prior_strikes),
     }
     write_json(run_dir / "review-case.json", case)
+    review_cycle(run_dir, summary)
 
 
 def _valid_marker(value: object) -> bool:

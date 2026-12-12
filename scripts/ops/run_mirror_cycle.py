@@ -25,6 +25,7 @@ from module.expert.progress_watchdog import (  # noqa: E402
     write_handoff_packet,
 )
 from scripts.ops.mirror_decisions import DecisionLedger, compact_decisions  # noqa: E402
+from scripts.ops.mirror_report import review_cycle  # noqa: E402
 
 _STARLIGHT_BONUS_COSTS = (10, 10, 20, 20, 30, 30, 40, 40, 50, 60)
 _STARLIGHT_PRESETS: dict[str, list[int]] = {
@@ -725,9 +726,8 @@ def _run_cycle(args: argparse.Namespace) -> int:
     )
     m.progress_heartbeat.mark_progress("start", floor=m.floor, detail="Cycle started")
     battle_events: list[dict[str, Any]] = []
-    if m.endless_mode:
-        m.expert_advisor.decision_ledger = DecisionLedger(out_dir)
-        watch_battles(m, battle_events)
+    m.expert_advisor.decision_ledger = DecisionLedger(out_dir)
+    watch_battles(m, battle_events)
 
     provisional_summary = {
         "mode": args.mode,
@@ -906,12 +906,13 @@ def _run_cycle(args: argparse.Namespace) -> int:
         "health_gate": health_report,
         "telemetry": t_metrics,
         "battle_events": battle_events,
-        "floor_decisions": compact_decisions(out_dir) if m.endless_mode else [],
+        "floor_decisions": compact_decisions(out_dir),
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
     (out_dir / "cycle_summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     _emit(f"[CYCLE_SUMMARY] {json.dumps(summary, ensure_ascii=False)}")
 
+    review_cycle(out_dir, summary)
     handoff_pkt = build_handoff_packet(
         mode=args.mode,
         outcome=outcome,
