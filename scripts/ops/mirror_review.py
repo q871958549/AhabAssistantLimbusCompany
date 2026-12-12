@@ -10,6 +10,8 @@ from pathlib import Path
 
 from scripts.ops.run_mirror_cycle import repeated_stall
 
+MAX_CONSECUTIVE = 3
+
 
 def write_json(path: Path, payload: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -75,7 +77,7 @@ def issue_key(summary: dict) -> str:
     return f"{name}:F{summary.get('max_floor') or 0}"
 
 
-def recovery_action(summary: dict, previous_issue: str | None) -> str:
+def recovery_action(summary: dict, previous_issue: str | None, prior_strikes: int = 0) -> str:
     outcome = str(summary.get("outcome") or "missing_summary")
     if outcome == "stopped_low_modules":
         return "COOLDOWN"
@@ -83,21 +85,25 @@ def recovery_action(summary: dict, previous_issue: str | None) -> str:
         return "HANDOFF"
     if outcome.startswith("stuck_") or issue_key(summary) == previous_issue:
         return "HANDOFF"
+    if prior_strikes + 1 >= MAX_CONSECUTIVE:
+        return "STALLED"
     return "STARTING"
 
 
-def save_case(run_dir: Path, summary: dict, commit: str | None, previous_issue: str | None = None) -> None:
+def save_case(run_dir: Path, summary: dict, commit: str | None, previous_issue: str | None = None,
+              prior_strikes: int = 0) -> None:
     """Keep inputs and the expected decision together so later code can replay them."""
     case = {
         "run": run_dir.name,
         "commit": commit,
         "issue": issue_key(summary),
         "previous_issue": previous_issue,
+        "prior_strikes": prior_strikes,
         "outcome": summary.get("outcome"),
         "max_floor": summary.get("max_floor"),
         "battles": summary.get("battle_events") or [],
         "detail": str(summary.get("error_detail") or "")[:500],
-        "expected": recovery_action(summary, previous_issue),
+        "expected": recovery_action(summary, previous_issue, prior_strikes),
     }
     write_json(run_dir / "review-case.json", case)
 
@@ -107,7 +113,8 @@ def replay_case(case: dict) -> bool:
     repeated = any(repeated_stall(events[i - 1:i + 1]) for i in range(1, len(events)))
     return (
         repeated == (case["outcome"] == "stuck_repeated_battle")
-        and recovery_action(case, case.get("previous_issue")) == case["expected"]
+        and case["issue"] == issue_key(case)
+        and recovery_action(case, case.get("previous_issue"), case.get("prior_strikes", 0)) == case["expected"]
     )
 
 

@@ -64,7 +64,6 @@ GAME_SCOPE_UNIT = wd.GAME_SCOPE_UNIT
 
 COOLDOWN_SECONDS = 90 * 60        # 模块不足后的重试冷却
 ANALYZING_TIMEOUT = 150 * 60      # 分析官超时（秒），超时停摆上报
-MAX_CONSECUTIVE = 3               # 崩溃/基建连击上限
 RELAUNCH_BACKOFF = wd.BACKOFF_RELAUNCH_FAIL  # 重启游戏连续失败退避（15 分钟）
 FAST_FAIL_SECONDS = 300           # runner 启动后 N 秒内无 summary 死亡 => 记一次崩溃
 
@@ -120,9 +119,20 @@ def _run(cmd: list[str], timeout: int = 120) -> subprocess.CompletedProcess[str]
 def _orca_json(args: list[str], timeout: int = 60):
     try:
         proc = _run([str(ORCA), *args, "--json"], timeout=timeout)
-        if proc.returncode != 0:
+        data = json.loads(proc.stdout)
+        if not isinstance(data, dict) or not isinstance(data.get("result"), dict):
             return None
-        return json.loads(proc.stdout)
+        if args[:2] == ["agent", "wait"]:
+            # Orca returns 1 for refused/fenced/unproven and 2 for timed_out.
+            # Trust only a structured receipt for the request we actually sent.
+            receipt = data["result"]
+            valid = {0: ("done",), 1: ("refused", "fenced", "unproven", "shared"), 2: ("timed_out",)}
+            if (data.get("ok") is not True or receipt.get("requestId") != args[2]
+                    or receipt.get("status") not in valid.get(proc.returncode, ())):
+                return None
+        elif proc.returncode != 0:
+            return None
+        return data
     except (subprocess.TimeoutExpired, json.JSONDecodeError, OSError):
         return None
 
@@ -149,26 +159,23 @@ def resolve_analyst_session() -> str | None:
         return None
     items = (data.get("result") or {}).get("agents") or []
 
-    # Level 1: 如果配置了 analyst_session_id 且在 Orca 会话列表中有效存在，立即命中
-    if cfg_sid:
-        for item in items:
-            sid = str(item.get("orcaSessionId") or "").strip()
-            if sid == cfg_sid:
-                return sid
-
-    # Level 2: 匹配 agent=="antigravity" and kind=="chat" 且标题含「分析官」
+    # A replaced conversation can retain the configured ID. Revalidate the
+    # recipient and repository even on a delivery retry after a fenced receipt.
     candidates = []
     for item in items:
-        if item.get("agent") == "antigravity" and item.get("kind") == "chat":
-            title = str(item.get("title") or "")
-            if "分析官" in title:
-                is_aalc_repo = item.get("repo") == "AALC" or "/Projects/AALC" in str(item.get("worktreeId") or "")
-                updated_at = float(item.get("updatedAt") or 0.0)
-                candidates.append((1 if is_aalc_repo else 0, updated_at, str(item.get("orcaSessionId") or "")))
+        if item.get("agent") != "antigravity" or item.get("kind") != "chat":
+            continue
+        sid = str(item.get("orcaSessionId") or "").strip()
+        if not sid or "分析官" not in str(item.get("title") or ""):
+            continue
+        if item.get("repo") != "AALC" and not re.search(r"/Projects/AALC(?:/|$)", str(item.get("worktreeId") or "")):
+            continue
+        if sid == cfg_sid:
+            return sid
+        candidates.append((float(item.get("updatedAt") or 0), sid))
 
     if candidates:
-        candidates.sort(key=lambda c: (c[0], c[1]), reverse=True)
-        return candidates[0][2]
+        return max(candidates)[1]
 
     # Level 3: 未找到匹配项，记录警告并返回 None，严禁盲目回退到其他角色
     log("未找到标题含「分析官」或已绑定 analyst_session_id 的 Antigravity 会话，拒绝误投至其他角色会话")
@@ -228,26 +235,11 @@ def kill_game_chain() -> None:
 
 
 def latest_summary(state: dict) -> dict | None:
-    """取最近一把的 cycle_summary：优先 state.run_dir，否则扫 run_* 目录按 mtime。"""
+    """Never substitute a prior run when the coordinator lacks a current summary."""
     run_dir = state.get("run_dir")
-    if run_dir:
-        candidate = Path(run_dir) / "cycle_summary.json"
-        if candidate.is_file():
-            try:
-                return json.loads(candidate.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                pass
-        return None  # An incomplete new run must never inherit another run’s result.
-    best: tuple[float, dict] | None = None
-    for candidate in LOOP_DIR.glob("run_*/cycle_summary.json"):
-        try:
-            mtime = candidate.stat().st_mtime
-            summary = json.loads(candidate.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if best is None or mtime > best[0]:
-            best = (mtime, summary)
-    return best[1] if best else None
+    if not run_dir:
+        return None
+    return review.read_json(Path(run_dir) / "cycle_summary.json") or None
 
 
 def _filter_log_lines(path: Path, tail: int = 300) -> str:
@@ -282,6 +274,18 @@ def _current_git_head() -> str:
         return proc.stdout.strip() if proc.returncode == 0 else ""
     except Exception:
         return ""
+
+
+def _coordinator_only_change(before: str, after: str) -> bool:
+    """Timer code reloads on every tick. Do not interrupt a game for those updates."""
+    if not all(re.fullmatch(r"[0-9a-f]{7,40}", rev) for rev in (before, after)):
+        return False
+    proc = _run([*GIT, "diff", "--name-only", "--no-renames", before, after, "--"], timeout=10)
+    paths = proc.stdout.splitlines()
+    return proc.returncode == 0 and bool(paths) and all(
+        path in {"scripts/ops/mirror_loop.py", "scripts/ops/mirror_review.py"}
+        or path.startswith("tests/") for path in paths
+    )
 
 
 def package_handoff(state: dict) -> Path | None:
@@ -518,34 +522,42 @@ def _launch_runner(state: dict, *, resume_floor: int | None = None) -> bool:
     return True
 
 
-def _handle_runner_dead(state: dict, now: float) -> str:
-    """RUNNING 期 runner 死亡：按结局分类转移。返回新 phase。"""
+def _handle_runner_dead(state: dict, now: float, *, game_lost: bool = False) -> str:
+    """Distinguish finished runs from interruptions and bound same-floor retries."""
     summary = latest_summary(state)
     run_dir = Path(state["run_dir"]) if state.get("run_dir") else None
-    if not summary or summary.get("outcome") == "running":
+    if not summary or summary.get("outcome") in {None, "running"}:
         summary = dict(summary or {})
-        summary.update(outcome="runner_lost", error_detail="runner 已退出，未写入最终结果")
+        if game_lost:
+            summary.update(outcome="game_lost", error_detail="游戏退出，协调器停止残余 runner")
+        else:
+            summary.update(outcome="runner_lost", error_detail="runner 已退出，未写入最终结果")
         if run_dir and run_dir.is_dir():
+            hb = review.read_json(run_dir / "last_progress.json")
+            floor = hb.get("floor")
+            if isinstance(floor, int) and floor > 0:
+                summary["max_floor"] = max(floor, summary.get("max_floor") or 0)
+            if hb.get("elapsed_sec") is not None:
+                summary["elapsed_sec"] = hb["elapsed_sec"]
             review.write_json(run_dir / "cycle_summary.json", summary)
     previous = state.pop("previous_issue", None)
-    action = review.recovery_action(summary, previous)
+    prior = int(state.get("infra_strikes", 0))
+    action = review.recovery_action(summary, previous, prior)
     key = review.issue_key(summary)
     log(f"RUNNING：{key} → {action}")
     if run_dir and run_dir.is_dir():
-        review.save_case(run_dir, summary, state.get("commit_at_launch"), previous)
+        review.save_case(run_dir, summary, state.get("commit_at_launch"), previous, prior)
     if action == "COOLDOWN":
         state["cooldown_until"] = now + COOLDOWN_SECONDS
-    if action != "STARTING":
+    if action in {"HANDOFF", "COOLDOWN"}:
         state.pop("crash_strikes", None)
         state.pop("infra_strikes", None)
-        return action
-    state["previous_issue"] = key
-    strikes = int(state.get("infra_strikes", 0)) + 1
-    state["infra_strikes"] = strikes
-    if strikes >= MAX_CONSECUTIVE:
-        notify_executor(f"[AALC 镜牢] 基建类失败连击 {strikes} 次（{key}），已暂停")
-        return "STALLED"
-    return "STARTING"
+    else:
+        state["previous_issue"] = key
+        state["infra_strikes"] = prior + 1
+        if action == "STALLED":
+            notify_executor(f"[AALC 镜牢] 基建类失败连击 {prior + 1} 次（{key}），已暂停")
+    return action
 
 
 def _handle_analyzing(state: dict, now: float) -> str:
@@ -657,7 +669,8 @@ def tick() -> int:
                         if int(hb_data.get("progress_seq", 0) or 0) >= 2:
                             state.pop("crash_strikes", None)
                             state.pop("infra_strikes", None)
-                            state.pop("previous_issue", None)
+                            # A turn advance is not proof that a same-floor crash is resolved.
+                            # The previous key includes the floor and is consumed on runner exit.
                     except Exception:
                         pass
                     is_stale, hb_info = check_heartbeat_staleness(hb_file, now=now)
@@ -770,7 +783,7 @@ def tick() -> int:
                     if runner_head and cur_head and cur_head != runner_head:
                         scene = str(hb_info.get("scene", ""))
                         safe_scenes = {"theme_pack", "shop", "search_road"}
-                        if scene in safe_scenes:
+                        if scene in safe_scenes and not _coordinator_only_change(runner_head, cur_head):
                             resume_floor = int(hb_info.get("floor", 1) or 1)
                             log(
                                 f"[CODE_DRIFT] 检测到代码更新 {runner_head} -> {cur_head}，"
@@ -790,10 +803,7 @@ def tick() -> int:
         if runners and not games:
             log("RUNNING：游戏死亡但 runner 存活，收掉 runner 后整体恢复")
             wd.kill_runner(runners)
-            state["phase"] = "STARTING"
-            save_state(state)
-            return 0
-        new_phase = _handle_runner_dead(state, now)
+        new_phase = _handle_runner_dead(state, now, game_lost=not games)
         state["phase"] = new_phase
         save_state(state)
         if new_phase == "HANDOFF":

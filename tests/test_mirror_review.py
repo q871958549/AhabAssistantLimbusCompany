@@ -1,5 +1,6 @@
 """Offline replay for a stalled floor, unavailable capacity and review receipts."""
 
+import json
 from subprocess import CompletedProcess, TimeoutExpired
 from types import SimpleNamespace
 
@@ -25,7 +26,6 @@ def pending(tmp_path, monkeypatch):
     monkeypatch.setattr(loop.wd, "scan_procs", lambda: ([], [12]))
     monkeypatch.setattr(loop, "resolve_analyst_session", lambda: "analyst")
     monkeypatch.setattr(loop, "notify_executor", lambda msg: None)
-    monkeypatch.setattr(loop, "_orca_json", lambda *a, **kw: None)
     monkeypatch.setattr(loop, "ensure_game_and_start", lambda state: pytest.fail("unreviewed launch"))
     calls = []
     resources = {"local": {"ready": True}, "gemini_min_pct": 0, "claude_min_pct": 90}
@@ -90,6 +90,7 @@ def test_same_infra_failure_escalates_on_second_and_is_replayable(pending):
 
 def test_missing_summary_never_uses_old_result(pending):
     assert loop.latest_summary({"run_dir": str(pending.run.parent / "run_new")}) is None
+    assert loop.latest_summary({}) is None
 
 
 def test_wait_persist_resume_cache_and_exact_receipt(pending, monkeypatch):
@@ -194,3 +195,91 @@ def test_foreign_commit_does_not_release_run(pending):
     assert loop.report(state["ticket"], "fixed", "verified", "f" * 40) == 0
     loop.tick()
     assert loop.load_state()["phase"] == "STALLED"
+
+
+@pytest.mark.parametrize(("status", "rc", "request_id", "retry"), [
+    ("refused", 1, "id1", True),
+    ("fenced", 1, "id1", True),
+    ("timed_out", 2, "id1", False),
+    ("unproven", 1, "id1", False),
+    ("shared", 1, "id1", False),
+    ("refused", 1, "foreign", False),
+    ("refused", 2, "id1", False),
+])
+def test_orca_wait_preserves_nonzero_receipts_without_duplicate_delivery(
+    pending, monkeypatch, status, rc, request_id, retry,
+):
+    pending.resources["gemini_min_pct"] = 55
+    original = loop._run
+
+    def cli(cmd, **kw):
+        if "wait" in cmd:
+            payload = {"ok": True, "result": {"requestId": request_id, "status": status}}
+            return CompletedProcess(cmd, rc, json.dumps(payload), "")
+        return original(cmd, **kw)
+
+    monkeypatch.setattr(loop, "_run", cli)
+    loop.tick()
+    ticket = loop.load_state()["ticket"]
+    loop.tick()
+    assert loop.load_state()["phase"] == ("WAIT_RESOURCES" if retry else "ANALYZING")
+    loop.tick()
+    assert loop.load_state()["ticket"] == ticket
+    assert pending.calls.count("send") == (2 if retry else 1)
+
+
+def test_replaced_analyst_must_match_role_and_project(tmp_path, monkeypatch):
+    config = tmp_path / "config.json"
+    review.write_json(config, {"analyst_session_id": "old"})
+    monkeypatch.setattr(loop, "CONFIG_PATH", config)
+    analyst = {"title": "分析官", "agent": "antigravity", "kind": "chat", "repo": "AALC"}
+    agents = [
+        dict(analyst, orcaSessionId="old", title="财务专员"),
+        dict(analyst, orcaSessionId="other", repo="other", worktreeId="/home/me/Projects/AALC-other"),
+    ]
+    monkeypatch.setattr(loop, "_orca_json", lambda *a: {"result": {"agents": agents}})
+    monkeypatch.setattr(loop, "log", lambda *a: None)
+    assert loop.resolve_analyst_session() is None
+    agents.append(dict(analyst, orcaSessionId="current"))
+    assert loop.resolve_analyst_session() == "current"
+
+
+@pytest.mark.parametrize("next_floor,expected", [(11, "WAIT_RESOURCES"), (12, "STARTING")])
+def test_game_exit_after_new_turns_preserves_same_floor_limit(pending, monkeypatch, next_floor, expected):
+    state = loop.load_state()
+    monkeypatch.setattr(loop.wd, "kill_runner", lambda pids: None)
+    monkeypatch.setattr(loop, "check_heartbeat_staleness", lambda *a, **kw: (False, {}))
+    for i, floor in enumerate((11, next_floor), 1):
+        directory = pending.run.parent / f"run_{i}"
+        directory.mkdir(exist_ok=True)
+        review.write_json(directory / "cycle_summary.json", {"outcome": "running", "max_floor": 0})
+        review.write_json(directory / "last_progress.json", {"floor": floor, "progress_seq": 5, "elapsed_sec": 125})
+        state.update(phase="RUNNING", run_dir=str(directory))
+        loop.save_state(state)
+        monkeypatch.setattr(loop.wd, "scan_procs", lambda: ([111], [222]))
+        loop.tick()
+        monkeypatch.setattr(loop.wd, "scan_procs", lambda: ([111], []))
+        loop.tick()
+        state = loop.load_state()
+        assert state["phase"] == ("STARTING" if i == 1 else expected)
+        case = review.read_json(directory / "review-case.json")
+        assert case["issue"] == f"game_lost:F{floor}" and review.replay_case(case)
+        assert loop.latest_summary(state)["elapsed_sec"] == 125
+    assert "send" not in pending.calls
+
+
+def test_mixed_failure_replay_checks_the_actual_stop_decision(pending):
+    state = dict(loop.load_state(), infra_strikes=2, previous_issue="display_lost:F7")
+    review.write_json(pending.run / "cycle_summary.json", {"outcome": "runner_lost", "max_floor": 7})
+    assert loop._handle_runner_dead(state, 1) == "STALLED"
+    case = review.read_json(pending.run / "review-case.json")
+    assert case["expected"] == "STALLED" and review.replay_case(case)
+    assert not review.replay_case(dict(case, prior_strikes=0))
+
+
+def test_coordinator_only_change_does_not_restart_game(monkeypatch):
+    files = ["scripts/ops/mirror_loop.py", "scripts/ops/mirror_review.py", "tests/test_mirror_review.py"]
+    monkeypatch.setattr(loop, "_run", lambda cmd, **kw: CompletedProcess(cmd, 0, "\n".join(files), ""))
+    assert loop._coordinator_only_change(BASE, FIX)
+    files.append("tasks/mirror/mirror.py")
+    assert not loop._coordinator_only_change(BASE, FIX)
