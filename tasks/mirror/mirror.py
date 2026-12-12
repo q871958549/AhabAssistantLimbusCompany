@@ -156,7 +156,12 @@ class Mirror:
             )
             out_dir.mkdir(parents=True, exist_ok=True)
             img_path = out_dir / f"stuck_oscillation_f{self.floor}_{int(time.time())}.jpg"
-            rgb_shot = shot.convert("RGB") if hasattr(shot, "convert") else shot
+            if hasattr(shot, "convert"):
+                rgb_shot = shot.convert("RGB")
+            else:
+                from PIL import Image
+
+                rgb_shot = Image.fromarray(shot).convert("RGB")
             rgb_shot.save(img_path, format="JPEG", quality=85)
             self.last_forensic_image_path = str(img_path)
             return str(img_path)
@@ -540,6 +545,8 @@ class Mirror:
                 if outcome_now not in {"victory", "defeat", "hopeless_abort"}:
                     if turns_now == 0 or outcome_now in {"timeout", "stalled", "stall"}:
                         self._last_battle_stalled = True
+                    if getattr(self, "_battle_budget", None) is not None:
+                        self._save_forensic_screenshot()
                     # timeout/stalled 后画面可能仍被残留 E.G.O 轮盘或详情抽屉遮挡，先闭环清理再决定破局方式
                     try:
                         _chk_frame = _safe_color_screenshot(retries=1)
@@ -568,6 +575,7 @@ class Mirror:
                         defense_first_round=self.defense_first_round,
                         defense_for_solo_state=self.defense_for_solo_state,
                         on_turn_progress=self._on_battle_turn_progress,
+                        turn_budget=getattr(self, "_battle_budget", None),
                     )
                     elapsed += fb_elapsed
         else:
@@ -578,6 +586,7 @@ class Mirror:
                 defense_first_round=self.defense_first_round,
                 defense_for_solo_state=self.defense_for_solo_state,
                 on_turn_progress=self._on_battle_turn_progress,
+                turn_budget=getattr(self, "_battle_budget", None),
             )
         self.battle_total_time += elapsed
         if advisor is not None and advisor.is_enabled:

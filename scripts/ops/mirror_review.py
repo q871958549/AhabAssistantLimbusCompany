@@ -44,7 +44,7 @@ def _local_command(name: str, args: list[str], timeout: int) -> dict:
 
 
 def capacity() -> dict:
-    return _local_command("agy-quota", ["--dispatch-json"], 20)
+    return _local_command("agy-quota", ["--dispatch-json", "--refresh"], 20)
 
 
 def local_review(run_dir: Path, bundle: Path, resources: dict) -> dict:
@@ -117,8 +117,10 @@ def save_case(run_dir: Path, summary: dict, commit: str | None, previous_issue: 
 def replay_case(case: dict) -> bool:
     events = case["battles"]
     repeated = any(repeated_stall(events[i - 1:i + 1]) for i in range(1, len(events)))
+    deadline = any(event.get("deadline_reached") for event in events)
     return (
         repeated == (case["outcome"] == "stuck_repeated_battle")
+        and (deadline and not repeated) == (case["outcome"] == "stuck_battle_timeout")
         and case["issue"] == issue_key(case)
         and recovery_action(case, case.get("previous_issue"), case.get("prior_strikes", 0)) == case["expected"]
     )

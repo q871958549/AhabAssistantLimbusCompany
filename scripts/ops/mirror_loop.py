@@ -300,7 +300,7 @@ def package_handoff(state: dict) -> Path | None:
     bundle_dir = LOOP_DIR / f"handoff_{stamp}_{os.getpid()}"
     bundle_dir.mkdir(parents=True, exist_ok=True)
 
-    shots = sorted(p.name for p in run_dir.glob("*.png")) if run_dir.is_dir() else []
+    shots = sorted(p.name for p in run_dir.iterdir() if p.suffix.lower() in {".png", ".jpg", ".jpeg"}) if run_dir.is_dir() else []
     git_log = _run([*GIT, "log", "-5", "--format=%h %s"]).stdout.strip()
     launch_commit = state.get("commit_at_launch")
     if not launch_commit and run_dir.is_dir():
@@ -331,18 +331,47 @@ def package_handoff(state: dict) -> Path | None:
     return bundle_path
 
 
+def _send_receipt(response: dict, analyst: str) -> str | None:
+    """Accept Orca's nested chat receipt and older flat request IDs, never the envelope ID."""
+    if not isinstance(response, dict) or response.get("ok") is False:
+        return None
+    result = response.get("result") or {}
+    if not isinstance(result, dict) or result.get("status") not in (None, "accepted"):
+        return None
+    if "receipt" in result:
+        receipt = result["receipt"]
+        if not isinstance(receipt, dict) or result.get("status") != "accepted":
+            return None
+        recipient = str(receipt.get("orcaSessionId") or "").removeprefix("orca_session_id:")
+        if recipient != analyst:
+            return None
+        request_id = receipt.get("requestId")
+    else:
+        request_id = result.get("requestId") or response.get("requestId")
+    return request_id.strip() if isinstance(request_id, str) and request_id.strip() else None
+
+
 def dispatch_analyst(state: dict, bundle: Path) -> bool:
     """Queue exactly one review per bundle. Only retry known non-deliveries."""
     summary = latest_summary(state) or {}
+    checked_at = time.time()
     resources = review.capacity()
     run_dir = Path(state["run_dir"])
     local = review.local_review(run_dir, bundle, resources)
     state["triage_mode"] = local["mode"]
     pool = load_config().get("analyst_pool", "gemini")
     remaining = resources.get(f"{pool}_min_pct")
-    if not isinstance(remaining, (int, float)) or remaining <= 0:
-        state["wait_reason"] = f"{pool} 额度用尽或暂时无法读取"
+    if type(remaining) not in (int, float) or not 0 <= remaining <= 100:
+        state["wait_reason"] = f"{pool} 额度暂时无法读取"
         return False
+    if remaining == 0:
+        state["quota_empty_at"] = checked_at
+        state["quota_empty_pool"] = pool
+        state.pop("quota_ready_at", None)
+        state["wait_reason"] = f"{pool} 额度用尽"
+        return False
+    if state.get("quota_empty_pool") == pool:
+        state.setdefault("quota_ready_at", checked_at)
     analyst = resolve_analyst_session()
     if not analyst:
         state["wait_reason"] = "分析官会话暂不可用"
@@ -380,17 +409,19 @@ def dispatch_analyst(state: dict, bundle: Path) -> bool:
         response = json.loads(proc.stdout)
     except ValueError:
         response = {}
-    result = response.get("result") or {}
-    request_id = result.get("requestId") or response.get("requestId")
+    request_id = _send_receipt(response, analyst)
     if request_id:
         state["request_id"] = request_id
-    if proc.returncode:
-        if not request_id and (response.get("error") or {}).get("code") in {"runtime_unavailable", "agent_not_found"}:
+    if proc.returncode or not request_id:
+        error = response.get("error") if isinstance(response, dict) else None
+        if not request_id and isinstance(error, dict) and error.get("code") in {"runtime_unavailable", "agent_not_found"}:
             state["phase"] = "WAIT_RESOURCES"
             state["wait_reason"] = "Orca 暂未接收请求"
             return False
         state["wait_reason"] = "交接结果待核实，禁止重复投递"
         return False
+    state["accepted_at"] = time.time()
+    state["accepted_pool"] = pool
     log(f"HANDOFF：{ticket} 已投递，等待分析官回执")
     return True
 
@@ -410,7 +441,8 @@ def handoff(state: dict, now: float) -> None:
             save_state(state)
             notify_executor("[AALC 镜牢] 缺少本轮记录，无法交接")
             return
-        for key in ("request_id", "delivery_retry", "ticket", "wait_reason", "analyst_dispatched_at", "base_commit"):
+        for key in ("request_id", "delivery_retry", "ticket", "wait_reason", "analyst_dispatched_at", "base_commit",
+                    "accepted_at", "accepted_pool", "quota_empty_at", "quota_empty_pool", "quota_ready_at"):
             state.pop(key, None)
         state.update(last_bundle=str(bundle), queued_at=now, phase="WAIT_RESOURCES")
         save_state(state)
@@ -609,6 +641,8 @@ def _handle_analyzing(state: dict, now: float) -> str:
                 return "STALLED"
             state["delivery_retry"] = True
             state.pop("request_id", None)
+            state.pop("accepted_at", None)
+            state.pop("accepted_pool", None)
             state["wait_reason"] = "分析任务已确认失败，等待资源恢复"
             return "WAIT_RESOURCES"
 

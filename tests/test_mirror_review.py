@@ -41,7 +41,10 @@ def pending(tmp_path, monkeypatch):
     def run(cmd, **kwargs):
         calls.append("send" if "send" in cmd else cmd[0])
         if "send" in cmd:
-            return CompletedProcess(cmd, 0, '{"result":{"requestId":"id1"}}', "")
+            receipt = {"orcaSessionId": "analyst", "requestId": "id1", "delivery": "admitted_queued"}
+            return CompletedProcess(cmd, 0, json.dumps({
+                "ok": True, "id": "envelope", "result": {"status": "accepted", "receipt": receipt},
+            }), "")
         return CompletedProcess(cmd, 0, FIX if cmd[-1] == "origin/linux-support" else BASE, "")
 
     monkeypatch.setattr(loop, "_run", run)
@@ -107,6 +110,8 @@ def test_wait_persist_resume_cache_and_exact_receipt(pending, monkeypatch):
     loop.tick()
     active = loop.load_state()
     assert active["phase"] == "ANALYZING" and active["request_id"] == "id1"
+    assert active["quota_empty_pool"] == active["accepted_pool"] == "gemini"
+    assert active["quota_empty_at"] <= active["quota_ready_at"] <= active["accepted_at"]
     assert pending.calls.count("aalc-triage") == 1
     assert pending.calls.count("send") == 1
     ticket = active["ticket"]
@@ -312,3 +317,96 @@ def test_coordinator_only_change_does_not_restart_game(monkeypatch):
     assert loop._coordinator_only_change(BASE, FIX)
     files.append("tasks/mirror/mirror.py")
     assert not loop._coordinator_only_change(BASE, FIX)
+
+
+def test_missing_or_foreign_receipts_never_confirm_delivery(pending, monkeypatch):
+    foreign = {"requestId": "x", "orcaSessionId": "not-analyst"}
+    assert loop._send_receipt({"result": {"status": "accepted", "receipt": foreign}}, "analyst") is None
+    assert loop._send_receipt({"ok": False, "requestId": "x"}, "analyst") is None
+    assert loop._send_receipt({"result": {"requestId": "older-id"}}, "analyst") == "older-id"
+    pending.resources["gemini_min_pct"] = None
+    loop.tick()
+    assert "quota_empty_at" not in loop.load_state()
+    pending.resources["gemini_min_pct"] = 20
+    original = loop._run
+
+    def send_without_id(cmd, **kw):
+        if "send" in cmd:
+            pending.calls.append("send")
+            return CompletedProcess(cmd, 0, '{"id":"envelope","result":{"status":"accepted"}}', "")
+        return original(cmd, **kw)
+
+    monkeypatch.setattr(loop, "_run", send_without_id)
+    loop.tick()
+    loop.tick()
+    state = loop.load_state()
+    assert state["phase"] == "ANALYZING" and "accepted_at" not in state
+    assert pending.calls.count("send") == 1
+
+
+def test_f11_time_budget_requires_real_turn_advances_and_has_hard_limit():
+    budget = cycle.BattleTimeBudget(0)
+    # Actual extreme phase got six submissions for two game turns.
+    for marker in ("1", "1", "2", "2", "2", "2", "", "1", "95"):
+        budget.observe("1/3", marker, 1199)
+    assert budget.advances == 1
+    with pytest.raises(cycle.BattleDeadlineReached):
+        budget.check(0, 1200, 1201)
+
+    active = cycle.BattleTimeBudget(0)
+    for ts, wave, turn in [(1030, "1/3", "18"), (1090, "1/3", "19"), (1180, "2/3", "1")]:
+        active.observe(wave, turn, ts)
+    assert active.advances == 2
+    active.check(0, 1200, 1300)
+    with pytest.raises(cycle.BattleDeadlineReached):
+        active.check(0, 1200, 1360)
+    capped = cycle.BattleTimeBudget(0)
+    for i in range(1, 4):
+        capped.observe("2/3", str(i), 1760 + i)
+    with pytest.raises(cycle.BattleDeadlineReached):
+        capped.check(400, 1200, 1800)
+
+
+def test_stalled_extreme_fallback_preserves_game_and_writes_evidence(tmp_path, monkeypatch):
+    import importlib
+
+    import numpy as np
+
+    import module.expert.extreme_battle as eb
+    import tasks.mirror.mirror as mir
+
+    battle_mod = importlib.import_module("tasks.battle.battle")
+    frame = np.zeros((48, 64, 3), dtype=np.uint8)
+    mirror = object.__new__(mir.Mirror)
+    mirror.hard_mode = mirror.endless_mode = mirror.settle_on_hopeless = True
+    mirror.floor = 11
+    mirror._request_forfeit_settle = False
+    mirror._pre_battle_map_alive = 12
+    mirror.battle_total_time = 0.0
+    mirror.avoid_skill_3 = mirror.prioritize_skill_3 = mirror.defense_first_round = False
+    mirror.defense_for_solo_state = None
+    mirror.expert_advisor = SimpleNamespace(is_enabled=True, get_combat_escalation_floor=lambda: 8)
+    mirror.progress_heartbeat = cycle.ProgressHeartbeat(tmp_path / "last_progress.json")
+    mirror._dismiss_battle_detail_drawer_if_present = lambda: False
+    monkeypatch.setattr(eb, "run_extreme_battle", lambda *a, **kw: eb.ExtremeBattleSummary(floor=11, outcome="stalled"))
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **kw: None)
+    fake_auto = SimpleNamespace(screenshot=frame, get_restore_time=lambda: None)
+    monkeypatch.setattr(mir, "auto", fake_auto)
+    monkeypatch.setattr(battle_mod, "auto", fake_auto)
+    monkeypatch.setattr("tasks.base.retry.check_times", lambda *a, **kw: pytest.fail("unguarded fallback"))
+    monkeypatch.setattr("tasks.base.back_init_menu.back_init_menu", lambda: pytest.fail("must not leave the game"))
+    monkeypatch.setattr(mir, "battle", battle_mod.Battle(is_tool=True))
+    # Force the real fallback deadline path before any UI action.
+    self_check = cycle.BattleTimeBudget.check
+    monkeypatch.setattr(cycle.BattleTimeBudget, "check", lambda self, *a: self_check(self, 0, 1200, 1201))
+    events = []
+    cycle.watch_battles(mirror, events)
+    with pytest.raises(cycle.BattleDeadlineReached):
+        mirror._fight()
+    assert mirror._request_forfeit_settle is False and mirror._battle_budget is None
+    assert len(events) == 1 and events[0]["deadline_reached"] and events[0]["stalled"]
+    assert events[0]["verified_advances"] == 0 and list(tmp_path.glob("*.jpg"))
+    summary = {"outcome": "stuck_battle_timeout", "max_floor": 11, "battle_events": events}
+    review.save_case(tmp_path, summary, BASE)
+    case = review.read_json(tmp_path / "review-case.json")
+    assert case["expected"] == "HANDOFF" and review.replay_case(case)

@@ -143,6 +143,53 @@ def _atomic_write_json(target_path: Path, data: dict[str, Any]) -> None:
 # ============================================================================
 
 
+class BattleDeadlineReached(RuntimeError):
+    """Stop an isolated run at the battle boundary without changing the game screen."""
+
+
+@dataclass
+class BattleTimeBudget:
+    """Only advances of the on-screen wave/turn can extend a long 15F battle."""
+
+    started: float
+    last_marker: tuple[int, int, int] | None = None
+    advances: int = 0
+    last_advance: float = 0.0
+    expired: bool = False
+
+    def observe(self, wave: str, turn: str, now: float) -> None:
+        try:
+            index, total = map(int, wave.split("/"))
+            number = int(turn)
+        except (ValueError, TypeError, AttributeError):
+            return
+        if not (1 <= index <= total <= 10 and 1 <= number <= 999):
+            return
+        marker = (index, total, number)
+        if self.last_marker is None:
+            self.last_marker = marker
+            return
+        prior, count, previous = self.last_marker
+        if total != count or not (
+            (index == prior and previous < number <= previous + 3)
+            or (index == prior + 1 and number <= 3)
+        ):
+            return
+        self.last_marker = marker
+        self.advances += 1
+        self.last_advance = now
+
+    def check(self, start_time: float, timeout: float, now: float) -> None:
+        deadline = start_time + timeout
+        if self.advances >= 2:
+            deadline = max(deadline, self.last_advance + 180)
+        if now >= min(deadline, self.started + 1800):
+            self.expired = True
+            raise BattleDeadlineReached(
+                f"elapsed={now - self.started:.1f}s marker={self.last_marker} advances={self.advances}"
+            )
+
+
 class ProgressHeartbeat:
     """Tracks running mirror dungeon progress, scene transitions, and heartbeats.
 

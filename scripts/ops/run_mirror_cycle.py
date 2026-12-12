@@ -18,6 +18,8 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from module.expert.progress_watchdog import (  # noqa: E402
+    BattleDeadlineReached,
+    BattleTimeBudget,
     ProgressHeartbeat,
     build_handoff_packet,
     write_handoff_packet,
@@ -59,20 +61,35 @@ def watch_battles(mirror: Any, events: list[dict[str, Any]]) -> None:
     def watched_fight():
         before = mirror.battle_total_time
         before_seq = mirror.progress_heartbeat.progress_seq
-        result = fight()
+        budget = BattleTimeBudget(time.time())
+        mirror._battle_budget = budget
+        try:
+            result = fight()
+        except BattleDeadlineReached:
+            budget.expired = True
+            mirror.battle_total_time += time.time() - budget.started
+            mirror._save_forensic_screenshot()
+            result = None
+        finally:
+            mirror._battle_budget = None
         elapsed = mirror.battle_total_time - before
         # Older standard battles lack a timeout flag. A full timeout window with
         # zero verified turn advances is also evidence of a stalled dispatch.
         turns = mirror.progress_heartbeat.progress_seq - before_seq
-        stalled = bool(getattr(mirror, "_last_battle_stalled", False)) or (elapsed >= 1200 and turns == 0)
+        stalled = budget.expired or bool(getattr(mirror, "_last_battle_stalled", False)) or (elapsed >= 1200 and turns == 0)
         events.append({
             "floor": int(mirror.floor or 0),
             "elapsed_sec": round(elapsed, 2),
             "turn_advances": turns,
+            "verified_advances": budget.advances,
+            "last_wave_turn": budget.last_marker,
+            "deadline_reached": budget.expired,
             "stalled": stalled,
         })
         if repeated_stall(events):
             raise RepeatedBattleStall(f"floor={mirror.floor} consecutive_stalls=2")
+        if budget.expired:
+            raise BattleDeadlineReached(f"floor={mirror.floor} marker={budget.last_marker} advances={budget.advances}")
         return result
 
     mirror._fight = watched_fight
@@ -733,6 +750,8 @@ def main() -> int:
         # Perception fallback handlers can catch a dispatch exception.
         if repeated_stall(battle_events):
             raise RepeatedBattleStall(f"floor={m.floor} consecutive_stalls=2")
+        if battle_events and battle_events[-1].get("deadline_reached"):
+            raise BattleDeadlineReached(f"floor={m.floor} deadline reached")
         if time.monotonic() >= deadline:
             raise _CycleTimeout(f"max_minutes={args.max_minutes} reached")
         if not socket_path.exists():
@@ -798,6 +817,9 @@ def main() -> int:
     except RepeatedBattleStall as exc:
         outcome = "stuck_repeated_battle"
         error_detail = str(exc)
+    except BattleDeadlineReached as exc:
+        outcome = "stuck_battle_timeout"
+        error_detail = str(exc)
     except _CycleTimeout as exc:
         outcome = "timeout"
         error_detail = str(exc)
@@ -813,7 +835,7 @@ def main() -> int:
         mirror_module.back_init_menu = orig_back_menu
 
     max_floor_seen = max(max_floor_seen, int(getattr(m, "floor", 0) or 0))
-    if outcome not in {"display_lost", "stuck_repeated_battle"} and socket_path.exists():
+    if outcome not in {"display_lost", "stuck_repeated_battle", "stuck_battle_timeout"} and socket_path.exists():
         time.sleep(1.0)
         _ensure_in_lobby()
         modules_after, stam_after_cur, stam_after_max, shot_after = read_lobby_resources()

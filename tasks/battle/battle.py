@@ -359,6 +359,7 @@ class Battle:
         defense_for_solo_state: DefenseForSoloState | None = None,
         prioritize_skill_3=False,
         on_turn_progress: Optional[Callable[[int, str, str], None]] = None,
+        turn_budget=None,
     ):
         turn_cb = on_turn_progress or getattr(self, "on_turn_progress", None)
         battle_turn = 0
@@ -400,7 +401,11 @@ class Battle:
 
             if auto.get_restore_time() is not None:
                 start_time = max(start_time, auto.get_restore_time())
-            if infinite_battle is False and check_times(start_time, timeout=900 + 300 * combat_count, logs=False):
+            if not infinite_battle and turn_budget is not None:
+                # The 15F runner owns recovery. Returning to the lobby here would
+                # make Mirror try to settle a battle that is no longer on screen.
+                turn_budget.check(start_time, 900 + 300 * combat_count, time.time())
+            elif infinite_battle is False and check_times(start_time, timeout=900 + 300 * combat_count, logs=False):
                 from tasks.base.back_init_menu import back_init_menu
 
                 back_init_menu()
@@ -636,6 +641,15 @@ class Battle:
                 if is_new_turn:
                     battle_turn += 1
                     saw_animation_since_turn = False
+                    if turn_budget is not None:
+                        try:
+                            from module.expert.extreme_battle import _read_wave_turn
+
+                            frame = np.asarray(auto.screenshot)
+                            wave, number = _read_wave_turn(frame, frame.shape[1] / 2560.0)
+                            turn_budget.observe(wave, number, time.time())
+                        except Exception as exc:
+                            log.debug(f"[Battle] Missing turn evidence: {exc}")
 
                 perform_battle_operation()
                 chance = self.INIT_CHANCE
