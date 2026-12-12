@@ -25,6 +25,7 @@ from module.expert.progress_watchdog import (
     SELECT_STRONG_MARKERS_ZH,
     VICTORY_SETTLEMENT_MARKERS_EN,
     VICTORY_SETTLEMENT_MARKERS_ZH,
+    BattleTimeBudget,
 )
 from module.logger import log
 from module.ocr import ocr
@@ -1941,19 +1942,31 @@ def _click_winrate_and_start(
     """鼠标直点『胜率/伤害』并可选点『START 齿轮』，绕过 Focused Encounter 或 X11 失焦下的 P+Enter 死锁。
     当 click_winrate=False 时，跳过胜率/伤害点击，直接点击 START 齿轮并回车，保护人工切链与 E.G.O 槽位。
     """
+    from module.expert.screen_state import _match_template_presence
+
+    # The extreme loop captures BGR frames directly. auto.find_element would
+    # instead search auto.screenshot, which can still be from a prior turn.
+    def button(frame: np.ndarray, name: str) -> tuple[int, int] | None:
+        roi = (round(1700 * scale), round(990 * scale), round(2270 * scale), round(1440 * scale))
+        return _match_template_presence(
+            frame, f"assets/images/default/share/battle/{name}.png", roi=roi,
+        )[2]
+
     # 先轻点左上角远离敌方/Boss 本体的安全空白区（避开场中 1280,120 防止反复弹出异想体详情抽屉）
     auto.mouse_click(int(round(340 * scale)), int(round(110 * scale)))
     time.sleep(0.15)
     cur_frame = _safe_color_screenshot(retries=1)
     gear_center = _detect_orange_gear_center(cur_frame, scale)
-    focused_lower = gear_center is not None and gear_center[1] > int(round(1190 * scale))
+    if cur_frame is None or gear_center is None:
+        return
+    focused_lower = gear_center[1] > int(round(1190 * scale))
 
     if click_winrate:
         if use_damage:
             dmg_y = 1385 if focused_lower else 1170
             auto.mouse_click(int(round(2040 * scale)), int(round(dmg_y * scale)))
         else:
-            pos = auto.find_element("battle/win_rate_card.png", threshold=0.75)
+            pos = button(cur_frame, "win_rate_card")
             if pos:
                 auto.mouse_click(int(round(pos[0] + 50 * scale)), int(round(pos[1] - 50 * scale)))
             else:
@@ -1963,15 +1976,17 @@ def _click_winrate_and_start(
 
     if not press_start:
         return
-    gear_pos = auto.find_element("battle/gear_right.png", threshold=0.75)
-    if gear_pos:
-        auto.mouse_click(int(round(gear_pos[0])), int(round(gear_pos[1])))
-    elif gear_center is not None:
-        auto.mouse_click(gear_center[0], gear_center[1])
-    else:
-        gear_y = 1254 if focused_lower else 1110
-        auto.mouse_click(int(round(1879 * scale)), int(round(gear_y * scale)))
+    if click_winrate:
+        cur_frame = _safe_color_screenshot(retries=1)
+        gear_center = _detect_orange_gear_center(cur_frame, scale)
+        if cur_frame is None or gear_center is None:
+            return
+    gear_pos = button(cur_frame, "gear_right") or gear_center
+    auto.mouse_click(*gear_pos)
     time.sleep(0.35)
+    # The click can already have started playback. Do not submit again then.
+    if _detect_orange_gear_center(_safe_color_screenshot(retries=1), scale) is None:
+        return
     try:
         auto.input_handler.key_press("return")
     except Exception:
@@ -2002,6 +2017,8 @@ def _submit_battle_turn(
     auto.input_handler.key_press("return")
     time.sleep(1.2)
     check_frame = _safe_color_screenshot(retries=1)
+    if check_frame is None:
+        return False
     still_select = _is_still_select(check_frame)
     if not still_select:
         time.sleep(1.8)
@@ -2026,11 +2043,16 @@ def _submit_battle_turn(
             )
     time.sleep(1.8)
     final_frame = _safe_color_screenshot(retries=1)
-    if final_frame is not None and _detect_orange_gear_center(final_frame, scale) is not None:
-        if _detect_screen_phase is _ORIG_DETECT_SCREEN_PHASE:
-            return _detect_screen_phase(final_frame, scale, check_victory_ocr=False) != "select"
+    if final_frame is None:
         return False
-    return True
+    if _detect_orange_gear_center(final_frame, scale) is None or not _is_still_select(final_frame):
+        return True
+    if same_turn_streak >= 3:
+        # Confirm the final strike on a second frame without another input.
+        time.sleep(0.6)
+        confirm = _safe_color_screenshot(retries=2)
+        return confirm is not None and not _is_still_select(confirm)
+    return False
 
 
 _ORIG_SUBMIT_BATTLE_TURN = _submit_battle_turn
@@ -2093,6 +2115,7 @@ def run_extreme_battle(
     consec_hopeless_turns = 0
     prev_turn_all_unmitigated = False
     last_game_turn_sig: tuple[str, str] | None = None
+    observed_turns = BattleTimeBudget(time.monotonic())
     same_game_turn_streak = 0
     submit_failed_streak = 0
     ended_cleanly = False
@@ -2249,6 +2272,10 @@ def run_extreme_battle(
 
         wave_str, game_turn_str = _read_wave_turn(frame, scale)
         if game_turn_str:
+            before = observed_turns.advances
+            observed_turns.observe(wave_str, game_turn_str, time.monotonic())
+            if observed_turns.advances > before:
+                submit_failed_streak = 0
             turn_sig = (wave_str, game_turn_str)
             if turn_sig == last_game_turn_sig:
                 same_game_turn_streak += 1

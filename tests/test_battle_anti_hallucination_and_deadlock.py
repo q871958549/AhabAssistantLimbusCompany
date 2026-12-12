@@ -314,6 +314,56 @@ def test_ensure_ego_slot_chained_switches_chain_to_bottom_slot(monkeypatch) -> N
     assert len(clicks) == 0
 
 
+def test_f11_fallback_uses_current_button_and_rechecks_after_winrate(monkeypatch) -> None:
+    from module.expert import screen_state
+
+    clicks, keys = [], []
+    monkeypatch.setattr(eb.time, "sleep", lambda *_a: None)
+    monkeypatch.setattr(eb.auto, "mouse_click", lambda x, y: clicks.append((x, y)))
+    monkeypatch.setattr(eb.auto.input_handler, "key_press", keys.append)
+    monkeypatch.setattr(eb.auto, "find_element", lambda *a, **kw: (10, 20))
+    # A black cached animation, a current focused layout, and a shifted gear
+    # after auto-assignment. Only the current frame may supply coordinates.
+    first = np.zeros((1440, 2560, 3), dtype=np.uint8)
+    first[1230:1270, 1840:1880] = (10, 135, 240)
+    template = screen_state._get_template("assets/images/default/share/battle/win_rate_card.png")
+    h, w = template.shape[:2]
+    first[1260:1260+h, 2010:2010+w] = template
+    second = np.zeros_like(first)
+    second[1100:1141, 1880:1921] = (10, 135, 240)
+    playing = np.zeros_like(first)
+    frames = iter([first, second, playing])
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **kw: next(frames))
+    eb._click_winrate_and_start(1.0)
+    assert clicks == [(340, 110), (round(2010+w/2)+50, round(1260+h/2)-50), (1900, 1120)]
+    assert not keys
+
+    clicks.clear()
+    frames = iter([first, playing])
+    eb._click_winrate_and_start(1.0)
+    assert len(clicks) == 2 and not keys
+    clicks.clear()
+    frames = iter([None])
+    eb._click_winrate_and_start(1.0)
+    assert clicks == [(340, 110)] and not keys
+
+
+def test_fourth_submit_waits_for_delayed_playback_without_more_input(monkeypatch) -> None:
+    select = np.ones((8, 8, 3), dtype=np.uint8)
+    playing = np.zeros_like(select)
+    keys = []
+    monkeypatch.setattr(eb.time, "sleep", lambda *_a: None)
+    monkeypatch.setattr(eb.auto.input_handler, "key_press", keys.append)
+    monkeypatch.setattr(eb, "_click_winrate_and_start", lambda *a, **kw: None)
+    monkeypatch.setattr(eb, "_detect_orange_gear_center", lambda f, s: (2, 2) if f is select else None)
+    monkeypatch.setattr(eb, "_detect_screen_phase", lambda f, s: "select" if f is select else "animating")
+    for last, expected in [(playing, True), (select, False), (None, False)]:
+        frames = iter([select, select, last])
+        monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **kw: next(frames))
+        assert eb._submit_battle_turn(1.0, same_turn_streak=3) is expected
+    assert keys == ["return"] * 3
+
+
 def test_submit_battle_turn_preserve_manual_chain_blocks_winrate_overwrite(monkeypatch) -> None:
     """preserve_manual_chain=True 且 same_turn_streak < 2 时，提交回合回退严禁点击『胜率/伤害』覆写 E.G.O 连线。"""
     clicks: list[tuple[int, int]] = []

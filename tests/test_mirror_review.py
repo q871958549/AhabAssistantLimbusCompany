@@ -454,7 +454,7 @@ def test_stalled_extreme_fallback_preserves_game_and_writes_evidence(tmp_path, m
     mirror._dismiss_battle_detail_drawer_if_present = lambda: False
     monkeypatch.setattr(eb, "run_extreme_battle", lambda *a, **kw: eb.ExtremeBattleSummary(floor=11, outcome="stalled"))
     monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **kw: None)
-    fake_auto = SimpleNamespace(screenshot=frame, get_restore_time=lambda: None)
+    fake_auto = SimpleNamespace(screenshot=frame, take_monitor_screenshot=lambda **kw: frame, get_restore_time=lambda: None)
     monkeypatch.setattr(mir, "auto", fake_auto)
     monkeypatch.setattr(battle_mod, "auto", fake_auto)
     monkeypatch.setattr("tasks.base.retry.check_times", lambda *a, **kw: pytest.fail("unguarded fallback"))

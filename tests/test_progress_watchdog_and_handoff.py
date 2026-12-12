@@ -346,7 +346,8 @@ def test_mirror_record_scene_dispatch_f8_spin(tmp_path: Path, monkeypatch) -> No
     from tasks.mirror.mirror import Mirror
 
     fake_img = Image.new("RGB", (200, 200), color=(10, 20, 30))
-    monkeypatch.setattr(auto, "screenshot", fake_img)
+    monkeypatch.setattr(auto, "screenshot", Image.new("RGB", (200, 200), "black"))
+    monkeypatch.setattr(auto, "take_monitor_screenshot", lambda *, gray, max_age: fake_img if not gray and not max_age else None)
     monkeypatch.setattr(auto, "take_screenshot", lambda: fake_img)
     monkeypatch.setattr(auto, "mouse_click", lambda *a, **kw: None)
     monkeypatch.setattr(auto, "sleep", lambda *a, **kw: None)
@@ -373,6 +374,11 @@ def test_mirror_record_scene_dispatch_f8_spin(tmp_path: Path, monkeypatch) -> No
     assert m.oscillation_abort_reason is None
     assert m.last_forensic_image_path is not None
     assert Path(m.last_forensic_image_path).is_file()
+    with Image.open(m.last_forensic_image_path) as fresh:
+        assert fresh.getpixel((0, 0))[2] > 20
+    monkeypatch.setattr(auto, "take_monitor_screenshot", lambda **kw: None)
+    assert m._save_forensic_screenshot() is None
+    assert m.last_forensic_image_path is None
     assert m.oscillation_breaker.recovery_count == 1
 
     # Simulate continued spinning after recovery action

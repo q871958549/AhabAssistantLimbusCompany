@@ -143,10 +143,12 @@ class Mirror:
         return result, time.time() - start
 
     def _save_forensic_screenshot(self) -> str | None:
+        self.last_forensic_image_path = None
         try:
-            shot = getattr(auto, "screenshot", None)
-            if shot is None and hasattr(auto, "take_screenshot"):
-                shot = auto.take_screenshot()
+            # Extreme battles capture independently of auto.screenshot. That
+            # cache can show a much earlier animation, even during a stall.
+            capture = getattr(auto, "take_monitor_screenshot", None)
+            shot = capture(gray=False, max_age=0.0) if callable(capture) else auto.take_screenshot()
             if shot is None:
                 return None
             out_dir = (
