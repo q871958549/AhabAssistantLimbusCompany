@@ -11,6 +11,7 @@ from pathlib import Path
 from scripts.ops.run_mirror_cycle import repeated_stall
 
 MAX_CONSECUTIVE = 3
+LOCAL_REVIEW_MODES = {"local", "direct", "cadence-managed (warm)", "cadence-managed (woken)"}
 
 
 def write_json(path: Path, payload: dict) -> None:
@@ -54,7 +55,9 @@ def local_review(run_dir: Path, bundle: Path, resources: dict) -> dict:
     if previous.get("run") != run_dir.name:
         previous = {}
     attempts = int(previous.get("model_attempts", 0))
-    if previous.get("analysis") or attempts >= 2:
+    completed = (previous.get("mode") in LOCAL_REVIEW_MODES
+                 and bool(str(previous.get("analysis") or "").strip()))
+    if completed or attempts >= 2:
         return previous
     # Only this bounded diagnostic can use the lower-memory short-text route.
     capacity_info = resources.get("local_short_text") or resources.get("local") or {}
@@ -65,12 +68,23 @@ def local_review(run_dir: Path, bundle: Path, resources: dict) -> dict:
     if not ready:
         args.append("--no-llm")
     result = _local_command("aalc-triage", args, 85 if ready else 10)
-    triage = result.get("triage") or {}
+    triage = result.get("triage")
+    if not isinstance(triage, dict):
+        triage = {}
+    # Capacity can disappear after the preflight. Only an explicit admission
+    # refusal is free. Timeouts and malformed replies still count as attempts.
+    deferred = (ready and triage.get("mode") == "deterministic-fallback"
+                and triage.get("capacity_wait") is True and not triage.get("analysis"))
+    mode = triage.get("mode") or "summary-only"
+    analysis = str(triage.get("analysis") or "").strip()[:1800]
+    if not analysis and previous.get("mode") == "deterministic-fallback" and previous.get("analysis"):
+        mode, analysis = previous["mode"], previous["analysis"]
     review = {
         "run": run_dir.name,
-        "model_attempts": attempts + int(ready),
-        "mode": triage.get("mode") or "summary-only",
-        "analysis": str(triage.get("analysis") or "").strip()[:1800],
+        "model_attempts": attempts + int(ready and not deferred),
+        "capacity_deferrals": int(previous.get("capacity_deferrals", 0)) + int(deferred),
+        "mode": mode,
+        "analysis": analysis,
         "digest": str(result.get("digest_markdown") or previous.get("digest") or "")[:3500],
     }
     write_json(path, review)

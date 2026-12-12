@@ -66,6 +66,7 @@ COOLDOWN_SECONDS = 90 * 60        # 模块不足后的重试冷却
 ANALYZING_TIMEOUT = 150 * 60      # 分析官超时（秒），超时停摆上报
 RELAUNCH_BACKOFF = wd.BACKOFF_RELAUNCH_FAIL  # 重启游戏连续失败退避（15 分钟）
 FAST_FAIL_SECONDS = 300           # runner 启动后 N 秒内无 summary 死亡 => 记一次崩溃
+QUOTA_MAX_AGE_SEC = 60            # Re-probe after a slow local review, matching the quota cache TTL.
 
 # 杀游戏链的 cmdline 特征（脚本自身与 runner 均不含这些串，无误杀风险）
 _GAME_CHAIN_TOKENS = (
@@ -371,14 +372,24 @@ def _send_receipt(response: dict, analyst: str) -> str | None:
     return request_id.strip() if isinstance(request_id, str) and request_id.strip() else None
 
 
+def _pool_observation(state: dict, pool: str) -> tuple[dict, float | None]:
+    checked_at = time.time()
+    resources = review.capacity()
+    remaining = resources.get(f"{pool}_min_pct")
+    if type(remaining) not in (int, float) or not 0 <= remaining <= 100:
+        return resources, None
+    if remaining == 0:
+        state["quota_empty_at"] = checked_at
+        state["quota_empty_pool"] = pool
+        state.pop("quota_ready_at", None)
+    elif state.get("quota_empty_pool") == pool:
+        state.setdefault("quota_ready_at", checked_at)
+    return resources, remaining
+
+
 def dispatch_analyst(state: dict, bundle: Path) -> bool:
     """Queue exactly one review per bundle. Only retry known non-deliveries."""
     summary = latest_summary(state) or {}
-    checked_at = time.time()
-    resources = review.capacity()
-    run_dir = Path(state["run_dir"])
-    local = review.local_review(run_dir, bundle, resources)
-    state["triage_mode"] = local["mode"]
     # An independent review can use the original ticket during a resource wait.
     # Bind its base before waiting, never after the reviewer has pushed a fix.
     ticket = bundle.parent.name
@@ -388,19 +399,21 @@ def dispatch_analyst(state: dict, bundle: Path) -> bool:
             state["wait_reason"] = "无法读取当前版本"
             return False
         state.update(ticket=ticket, base_commit=base.stdout.strip())
+        save_state(state)
+    state.pop("analyst_route", None)
     pool = load_config().get("analyst_pool", "gemini")
-    remaining = resources.get(f"{pool}_min_pct")
-    if type(remaining) not in (int, float) or not 0 <= remaining <= 100:
+    started = time.monotonic()
+    resources, remaining = _pool_observation(state, pool)
+    local = review.local_review(Path(state["run_dir"]), bundle, resources)
+    state["triage_mode"] = local["mode"]
+    if time.monotonic() - started >= QUOTA_MAX_AGE_SEC:
+        _, remaining = _pool_observation(state, pool)
+    if remaining is None:
         state["wait_reason"] = f"{pool} 额度暂时无法读取"
         return False
     if remaining == 0:
-        state["quota_empty_at"] = checked_at
-        state["quota_empty_pool"] = pool
-        state.pop("quota_ready_at", None)
         state["wait_reason"] = f"{pool} 额度用尽"
         return False
-    if state.get("quota_empty_pool") == pool:
-        state.setdefault("quota_ready_at", checked_at)
     analyst = resolve_analyst_session()
     if not analyst:
         state["wait_reason"] = "分析官会话暂不可用"

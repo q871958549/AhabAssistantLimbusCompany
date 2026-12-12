@@ -203,6 +203,73 @@ def test_busy_local_retries_when_ready_without_charging_cloud(pending):
     assert "send" not in pending.calls
 
 
+def test_slot_race_does_not_exhaust_review_or_duplicate_dispatch(pending, monkeypatch):
+    original = review._local_command
+    attempts = []
+
+    def competing_worker(name, args, timeout):
+        if name == "aalc-triage" and len(attempts) < 3:
+            attempts.append(name)
+            return {"digest_markdown": "F12", "triage": {
+                "mode": "deterministic-fallback", "capacity_wait": True, "analysis": "",
+            }}
+        return original(name, args, timeout)
+
+    monkeypatch.setattr(review, "_local_command", competing_worker)
+    for i in range(3):
+        loop.tick()
+        state = loop.load_state()
+        saved = review.read_json(pending.run.parent / state["ticket"] / "local-review.json")
+        assert saved["model_attempts"] == 0 and saved["capacity_deferrals"] == i + 1
+        assert saved["digest"] == "F12"
+    pending.resources["gemini_min_pct"] = 20
+    loop.tick()
+    active = loop.load_state()
+    assert active["ticket"] == state["ticket"] and active["phase"] == "ANALYZING"
+    saved = review.read_json(pending.run.parent / active["ticket"] / "local-review.json")
+    assert saved["model_attempts"] == 1 and saved["mode"] == "local"
+    assert pending.calls.count("send") == 1
+
+
+@pytest.mark.parametrize("success", [False, True])
+def test_fallback_text_allows_one_retry_and_keeps_evidence(pending, monkeypatch, success):
+    replies = iter([
+        {"digest_markdown": "F12", "triage": {"mode": "deterministic-fallback", "analysis": "evidence"}},
+        {"triage": {"mode": "direct", "analysis": "ranked"}} if success else {},
+    ])
+    monkeypatch.setattr(review, "_local_command", lambda *args: next(replies))
+    bundle = pending.run.parent / "bundle.md"
+    for _ in range(3):
+        result = review.local_review(pending.run, bundle, pending.resources)
+    assert result["model_attempts"] == 2 and result["digest"] == "F12"
+    assert result["analysis"] == ("ranked" if success else "evidence")
+    assert result["mode"] == ("direct" if success else "deterministic-fallback")
+
+
+@pytest.mark.parametrize(("before", "after", "sent"), [(80, 0, False), (80, None, False), (0, 40, True)])
+def test_slow_local_review_rechecks_capacity_on_same_ticket(pending, monkeypatch, before, after, sent):
+    times = iter([100.0, 171.0])
+    monkeypatch.setattr(loop.time, "monotonic", lambda: next(times))
+    estimates = iter([before, after])
+    monkeypatch.setattr(review, "capacity", lambda: dict(pending.resources, gemini_min_pct=next(estimates)))
+    original = review.local_review
+
+    def inspect_bound_ticket(run_dir, bundle, resources):
+        staged = loop.load_state()
+        assert staged["base_commit"] == BASE and staged["ticket"] == bundle.parent.name
+        return original(run_dir, bundle, resources)
+
+    monkeypatch.setattr(review, "local_review", inspect_bound_ticket)
+    loop.tick()
+    state = loop.load_state()
+    assert pending.calls.count("send") == int(sent)
+    assert pending.calls.count("aalc-triage") == 1
+    if sent:
+        assert state["quota_empty_at"] <= state["quota_ready_at"] <= state["accepted_at"]
+    else:
+        assert state["phase"] == "WAIT_RESOURCES" and "analyst_route" not in state
+
+
 def test_short_review_once_while_regular_workers_are_deferred(pending):
     pending.resources["local"]["ready"] = False
     pending.resources["local_short_text"] = {"ready": True}
