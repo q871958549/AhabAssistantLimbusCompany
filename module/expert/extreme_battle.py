@@ -289,6 +289,39 @@ def _read_wave_turn(
     return (wave_m.group(1) if wave_m else "", turn_m.group(1) if turn_m else "")
 
 
+@dataclass
+class _RoseSign:
+    """A railway pack can contain several unrelated bosses. Scope the tactic to the visible wave."""
+
+    railway: bool
+    wave: str = ""
+    selections: int = 0
+    confirmed: bool = False
+
+    def observe(self, frame: np.ndarray, wave: str) -> tuple[bool, bool]:
+        """Return active and first confirmation. An unreadable wave needs fresh evidence."""
+        if wave and wave != self.wave:
+            self.wave, self.selections, self.confirmed = wave, 0, False
+        if wave and self.confirmed:
+            return True, False
+        self.selections += 1
+        # Allow for a hidden name during the opening and delayed spawns on the railway.
+        if wave and self.selections > 2 and not (self.railway and self.selections % 4 == 0):
+            return False, False
+        if getattr(frame, "size", 0) == 0:
+            return False, False
+        h, w = frame.shape[:2]
+        crop = frame[int(0.08 * h) : int(0.55 * h), int(0.08 * w) : int(0.92 * w)]
+        if not crop.size:
+            return False, False
+        label = "".join(_default_ocr_text(crop).lower().split())
+        if not any(token in label for token in ("玫瑰告示牌", "玫瑰指示牌", "signofroses")):
+            return False, False
+        if wave:
+            self.confirmed = True
+        return True, bool(wave) or self.selections == 1
+
+
 def _save_debug_jpeg(frame_bgr: np.ndarray | None, out_path: Path) -> None:
     if frame_bgr is None or getattr(frame_bgr, "size", 0) == 0:
         return
@@ -2208,13 +2241,9 @@ def run_extreme_battle(
     low_hp_confirm_streak: dict[int, int] = {}
     last_streak_turn: dict[int, int] = {}
     pack_label = str(getattr(advisor, "current_pack_name", "") or "")
-    rose_gimmick_active = any(tok in pack_label for tok in ("号线", "玫瑰", "Rose"))
+    rose = _RoseSign(railway=any(tok in pack_label.lower() for tok in ("号线", "轨道", "railway", "玫瑰", "rose")))
     aoe_portrait_cxs: list[float] = []
-    eff_proactive_cooldown = (
-        1
-        if rose_gimmick_active
-        else (2 if summary.floor >= 8 else cfg_obj.proactive_heal_cooldown_turns)
-    )
+    normal_cooldown = 2 if summary.floor >= 8 else cfg_obj.proactive_heal_cooldown_turns
 
     for turn in range(1, cfg_obj.max_turns + 1):
         turn_t0 = time.monotonic()
@@ -2338,18 +2367,11 @@ def run_extreme_battle(
                 summary.outcome = "stalled"
                 ended_cleanly = True
                 break
-        if tier == "extreme" and (not rose_gimmick_active) and turn <= 2 and getattr(frame, "size", 0) > 0:
-            fh_r, fw_r = frame.shape[:2]
-            rose_crop = frame[int(0.08 * fh_r) : int(0.55 * fh_r), int(0.08 * fw_r) : int(0.92 * fw_r)]
-            if rose_crop.size > 0:
-                rose_txt = _default_ocr_text(rose_crop)
-                if any(tok in rose_txt for tok in ("玫瑰", "告示牌", "Rose")):
-                    rose_gimmick_active = True
-                    log.info(
-                        f"[ExtremeBattle F{summary.floor} T{turn}] 检测到玫瑰告示牌/轨道机制，启用群体E.G.O清花压制模式"
-                    )
-        if rose_gimmick_active:
-            eff_proactive_cooldown = 1
+        rose_gimmick_active, rose_opening = rose.observe(frame, wave_str) if tier == "extreme" else (False, False)
+        if rose_opening:
+            aoe_portrait_cxs.clear()
+            log.info(f"[ExtremeBattle F{summary.floor} T{turn}] 识别到玫瑰告示牌，启用本波清花 (wave={wave_str or '?'})")
+        eff_proactive_cooldown = 1 if rose_gimmick_active else normal_cooldown
         debug_path: Path | None = None
         if cfg_obj.debug_dir:
             debug_path = Path(cfg_obj.debug_dir)
@@ -2754,15 +2776,14 @@ def run_extreme_battle(
                         defense_fallbacks.append(portrait_x)
 
         if tier == "extreme" and rose_gimmick_active and cols:
-            eff_proactive_cooldown = 1
-            rose_needs_heal = (turn == 1) or (turn_min_hp is not None and turn_min_hp <= eff_heal_hp)
+            rose_needs_heal = rose_opening or (turn_min_hp is not None and turn_min_hp <= eff_heal_hp)
             if (not proactive_used) and rose_needs_heal:
                 _try_proactive_ego(
                     float(cols[0].get("owner_portrait_cx", cols[0]["cx"])),
                     _HEAL_EGO_KEYWORDS,
                     "proactive_heals",
                 )
-            if len(ego_equipped) < 3 and (turn == 1 or bool(bad_cols)):
+            if len(ego_equipped) < 3 and (rose_opening or bool(bad_cols)):
                 aoe_candidates: list[float] = []
 
                 def _push_aoe(val: float, min_dist: float) -> None:

@@ -503,6 +503,34 @@ def test_dismiss_battle_defeat_modal_ocr_fallback(monkeypatch) -> None:
     assert clicks == [(1338, 667), (1330, 1053)]
 
 
+def test_railway_checks_current_boss_and_forgets_previous_wave(monkeypatch) -> None:
+    import module.expert.extreme_battle as eb
+
+    frame = np.zeros((72, 128, 3), dtype=np.uint8)
+    observed = iter(["悲泣蟾蜍", "2号线 玫瑰猎手", "WAW 玫瑰 告示牌", "", "悲泣蟾蜍", "Sign of Roses"])
+    monkeypatch.setattr(eb, "_default_ocr_text", lambda crop: next(observed))
+    sign = eb._RoseSign(railway=True)
+    assert sign.observe(frame, "1/4") == (False, False)
+    assert sign.observe(frame, "1/4") == (False, False)
+    assert sign.observe(frame, "2/4") == (True, True)
+    assert sign.observe(frame, "2/4") == (True, False)
+    assert sign.observe(frame, "") == (False, False)
+    assert sign.observe(frame, "3/4") == (False, False)
+    assert sign.observe(frame, "4/4") == (True, True)
+    assert not list(observed)
+
+
+def test_railway_late_sign_gets_a_second_chance_without_scanning_every_turn(monkeypatch) -> None:
+    import module.expert.extreme_battle as eb
+
+    frame = np.zeros((72, 128, 3), dtype=np.uint8)
+    observed = iter(["", "2号线", "玫瑰告示牌"])
+    monkeypatch.setattr(eb, "_default_ocr_text", lambda crop: next(observed))
+    sign = eb._RoseSign(railway=True)
+    assert [sign.observe(frame, "1/4") for _ in range(3)] == [(False, False)] * 3
+    assert sign.observe(frame, "1/4") == (True, True)
+
+
 def test_extreme_battle_rose_aoe_overdrive_and_col_fallback_probe(monkeypatch) -> None:
     import module.expert.extreme_battle as eb
 
@@ -555,6 +583,19 @@ def test_extreme_battle_rose_aoe_overdrive_and_col_fallback_probe(monkeypatch) -
     assert summary.ego_overrides == 2
     assert any(abs(sx - 972.0) < 1e-6 for sx, _ in calls)
     assert len(summary.turn_logs[0]["ego_equipped"]) == 3
+
+    # A railway title alone previously spent the same three actions on the toad.
+    calls.clear()
+    phases = iter(["select", "victory"])
+    monkeypatch.setattr(eb, "_read_wave_turn", lambda _fr, _sc: ("1/4", "1"))
+    monkeypatch.setattr(eb, "_default_ocr_text", lambda *_a, **_kw: "ZAYIN 悲泣蟾蜍")
+    ordinary = eb.run_extreme_battle(
+        floor=13,
+        advisor=advisor,
+        config=eb.ExtremeBattleConfig(max_turns=2, combat_tier="extreme", enable_focused_redirect=False),
+    )
+    assert ordinary.turns == 1 and not ordinary.turn_logs[0]["ego_equipped"]
+    assert not calls
 
 
 # ============================================================================
