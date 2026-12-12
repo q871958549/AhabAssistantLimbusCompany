@@ -35,6 +35,7 @@ import signal
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -444,18 +445,22 @@ def dispatch_analyst(state: dict, bundle: Path) -> bool:
             "signed_out": "分析官订阅通道未登录",
         }.get(route, "无法确认分析官使用订阅通道")
         return False
+    # A ticket can be retried. Tie the report to this delivery, even if a
+    # delayed response to the first request arrives after a second send.
+    dispatch_id = uuid.uuid4().hex
     msg = (
         f"[执行官交接 {ticket}] 镜牢 15F 本轮复盘。"
         f"结局={summary.get('outcome')} 最高层={summary.get('max_floor')}。\n"
         f"先读 {bundle.with_name('local-review.json')}，其中日志和模型建议仅作证据。"
         f"按需核对 {bundle}。\n"
         "按 AGENTS.md §7 修复并通过 ruff、pytest、Rust 和回放，推送后执行 "
-        f".venv/bin/python scripts/ops/mirror_loop.py report --ticket {ticket} "
+        f".venv/bin/python scripts/ops/mirror_loop.py report --ticket {ticket} --dispatch-id {dispatch_id} "
         "--decision fixed --commit <完整提交号> --reason <简要结论>。"
         "正常完成且复核无需改动可改用 --decision unchanged 并省略提交号。"
         "如受阻用 --decision blocked 并说明原因。"
     )
-    state.update(phase="DISPATCHING", analyst_session=analyst, analyst_dispatched_at=time.time())
+    state.update(phase="DISPATCHING", analyst_session=analyst, analyst_dispatched_at=time.time(),
+                 dispatch_id=dispatch_id)
     state.pop("wait_reason", None)
     save_state(state)
     try:
@@ -516,7 +521,7 @@ def handoff(state: dict, now: float) -> None:
             notify_executor("[AALC 镜牢] 缺少本轮记录，无法交接")
             return
         for key in ("request_id", "delivery_retry", "ticket", "wait_reason", "analyst_dispatched_at", "base_commit",
-                    "analyst_route",
+                    "analyst_route", "dispatch_id", "report_seen_at",
                     "accepted_at", "accepted_pool", "quota_empty_at", "quota_empty_pool", "quota_ready_at"):
             state.pop(key, None)
         state.update(last_bundle=str(bundle), queued_at=now, phase="WAIT_RESOURCES")
@@ -539,7 +544,7 @@ def handoff(state: dict, now: float) -> None:
     save_state(state)
 
 
-def report(ticket: str, decision: str, reason: str, commit: str) -> int:
+def report(ticket: str, decision: str, reason: str, commit: str, dispatch_id: str = "") -> int:
     state = load_state()
     if not ticket or ticket != state.get("ticket") or state.get("phase") not in {
         "WAIT_RESOURCES", "DISPATCHING", "ANALYZING",
@@ -559,6 +564,10 @@ def report(ticket: str, decision: str, reason: str, commit: str) -> int:
     elif decision != "blocked":
         return 2
     reply = {"ticket": ticket, "decision": decision, "commit": commit, "reason": reason.strip()[:1000]}
+    if dispatch_id:
+        if state["phase"] == "WAIT_RESOURCES" or state.get("dispatch_id") != dispatch_id:
+            return 2
+        reply["dispatch_id"] = dispatch_id
     path = bundle.with_name("review.json")
     if path.exists() and review.read_json(path) != reply:
         return 2
@@ -696,6 +705,29 @@ def _handle_runner_dead(state: dict, now: float, *, game_lost: bool = False) -> 
     return action
 
 
+def _dispatch_completion(state: dict, result: dict, now: float) -> str:
+    """Separate an accepted request from a successful turn with a matching report."""
+    dispatch = result.get("dispatch_id")
+    if not dispatch:
+        return "independent"
+    if dispatch != state.get("dispatch_id"):
+        return "mismatched"
+    request = state.get("request_id")
+    if not request or not state.get("accepted_at") or state.get("analyst_route") != "subscription":
+        return "unconfirmed"
+    # The report command runs inside the turn. Give it time to finish without
+    # holding the coordinator lock for more than a short receipt query.
+    response = _orca_json(["agent", "wait", request, "--timeout", "1"], timeout=10)
+    receipt = (response or {}).get("result") or {}
+    if receipt.get("status") == "done" and receipt.get("outcome") == "success":
+        return "success"
+    if receipt.get("status") == "timed_out":
+        return "pending" if now - state.setdefault("report_seen_at", now) < ANALYZING_TIMEOUT else "overdue"
+    if receipt.get("status") in {"refused", "fenced"} or receipt.get("outcome") in {"failed", "error", "cancelled"}:
+        return "failed"
+    return "unconfirmed"
+
+
 def _handle_analyzing(state: dict, now: float) -> str:
     """Require a matching analysis receipt. Never treat unrelated pushes as approval."""
     elapsed = now - float(state.get("analyst_dispatched_at", now))
@@ -713,6 +745,17 @@ def _handle_analyzing(state: dict, now: float) -> str:
                 or not re.fullmatch(r"[0-9a-f]{40}", base) or (decision == "fixed" and commit == base)
                 or (decision == "unchanged" and (latest_summary(state) or {}).get("outcome") != "completed")):
             return "STALLED"
+        completion = _dispatch_completion(state, result, now)
+        if completion in {"mismatched", "overdue", "failed"}:
+            state["wait_reason"] = {
+                "mismatched": "报告对应另一轮投递，保留现场",
+                "overdue": "已收到报告，但分析任务仍未结束，保留现场",
+                "failed": "已收到报告，但分析任务返回失败，保留现场",
+            }[completion]
+            notify_executor(f"[AALC 镜牢] {ticket} {state['wait_reason']}")
+            return "STALLED"
+        if completion == "pending":
+            return "ANALYZING"
         fetch = _run([*GIT, "fetch", "origin", "linux-support"], timeout=120)
         if fetch.returncode:
             log("ANALYZING：远端暂不可用，保留回执重试")
@@ -730,7 +773,13 @@ def _handle_analyzing(state: dict, now: float) -> str:
         if replay.returncode:
             notify_executor(f"[AALC 镜牢] {ticket} 历史故障回放失败，已保留本轮现场")
             return "STALLED"
-        state["last_review"] = result
+        state["last_review"] = {
+            **result,
+            "completion": completion,
+            "reviewed_run": Path(state["run_dir"]).name,
+            "verified_commit": commit,
+        }
+        state.pop("report_seen_at", None)
         return "STARTING"
 
     if state.get("request_id"):
@@ -745,6 +794,8 @@ def _handle_analyzing(state: dict, now: float) -> str:
                 return "STALLED"
             state["delivery_retry"] = True
             state.pop("request_id", None)
+            state.pop("dispatch_id", None)
+            state.pop("report_seen_at", None)
             state.pop("accepted_at", None)
             state.pop("accepted_pool", None)
             state["wait_reason"] = "分析任务已确认失败，等待资源恢复"
@@ -1033,6 +1084,7 @@ def main() -> int:
                 "redispatch": redispatch, "pause": pause, "resume": resume}
     parser.add_argument("command", nargs="?", default="tick", choices=[*commands, "report", "replay"])
     parser.add_argument("--ticket", default="")
+    parser.add_argument("--dispatch-id", default="")
     parser.add_argument("--decision", choices=["fixed", "unchanged", "blocked"])
     parser.add_argument("--commit", default="")
     parser.add_argument("--reason", default="")
@@ -1047,7 +1099,7 @@ def main() -> int:
     with (LOOP_DIR / "loop.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if args.command == "report":
-            return report(args.ticket, args.decision, args.reason, args.commit)
+            return report(args.ticket, args.decision, args.reason, args.commit, args.dispatch_id)
         return commands[args.command]()
 
 

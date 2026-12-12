@@ -326,6 +326,78 @@ def test_confirmed_delivery_failure_gets_one_retry(pending, monkeypatch):
     assert pending.calls.count("aalc-triage") == 1
 
 
+def test_review_follows_the_specific_successful_dispatch_and_replay(pending, monkeypatch):
+    pending.resources["gemini_min_pct"] = 50
+    calls = []
+    original = loop._run
+    replies = iter([("timed_out", "", 2), ("done", "success", 0)])
+
+    def cli(cmd, **kw):
+        if "send" in cmd:
+            calls.append(cmd[-2])
+        if "wait" in cmd:
+            status, outcome, rc = next(replies)
+            payload = {"ok": True, "result": {"requestId": "id1", "status": status, "outcome": outcome}}
+            return CompletedProcess(cmd, rc, json.dumps(payload), "")
+        return original(cmd, **kw)
+
+    monkeypatch.setattr(loop, "_run", cli)
+    loop.tick()
+    active = loop.load_state()
+    dispatch = active["dispatch_id"]
+    assert f"--dispatch-id {dispatch}" in calls[0]
+    assert loop.report(active["ticket"], "fixed", "reviewed", FIX, dispatch) == 0
+    loop.tick()
+    waiting = loop.load_state()
+    assert waiting["phase"] == "ANALYZING" and "last_review" not in waiting
+    monkeypatch.setattr(loop, "ensure_game_and_start", lambda state: True)
+    loop.tick()
+    result = loop.load_state()["last_review"]
+    assert result["completion"] == "success" and result["reviewed_run"] == "run_1"
+    assert result["dispatch_id"] == dispatch and result["verified_commit"] == FIX
+    assert len(calls) == 1
+
+
+def test_previous_attempt_cannot_file_report_after_retry(pending, monkeypatch):
+    pending.resources["gemini_min_pct"] = 50
+    loop.tick()
+    first = loop.load_state()
+    monkeypatch.setattr(loop, "_orca_json", lambda *a, **kw: {"result": {"status": "refused"}})
+    loop.tick()
+    assert loop.report(first["ticket"], "fixed", "late", FIX, first["dispatch_id"]) == 2
+    loop.tick()
+    second = loop.load_state()
+    assert first["ticket"] == second["ticket"] and first["dispatch_id"] != second["dispatch_id"]
+    assert loop.report(second["ticket"], "fixed", "late", FIX, first["dispatch_id"]) == 2
+    assert loop.report(second["ticket"], "fixed", "reviewed", FIX, second["dispatch_id"]) == 0
+    loop.tick()
+    assert loop.load_state()["phase"] == "STALLED"
+    assert "last_review" not in loop.load_state()
+
+
+@pytest.mark.parametrize("outcome", ["unproven", "independent", "wrong_request"])
+def test_verified_patch_does_not_imply_automatic_review(pending, monkeypatch, outcome):
+    pending.resources["gemini_min_pct"] = 50
+    loop.tick()
+    active = loop.load_state()
+    dispatch = "" if outcome == "independent" else active["dispatch_id"]
+    assert loop.report(active["ticket"], "fixed", "verified", FIX, dispatch) == 0
+    original = loop._run
+
+    def cli(cmd, **kw):
+        if "wait" in cmd:
+            wrong = outcome == "wrong_request"
+            result = {"requestId": "other" if wrong else "id1", "status": "done" if wrong else "unproven",
+                      "outcome": "success"}
+            return CompletedProcess(cmd, 0 if wrong else 1, json.dumps({"ok": True, "result": result}), "")
+        return original(cmd, **kw)
+
+    monkeypatch.setattr(loop, "_run", cli)
+    monkeypatch.setattr(loop, "ensure_game_and_start", lambda state: True)
+    loop.tick()
+    assert loop.load_state()["last_review"]["completion"] == ("unconfirmed" if dispatch else "independent")
+
+
 def test_old_timeout_log_replays_only_paired_postmortems(tmp_path):
     folder = tmp_path / "run_old"
     review.write_json(folder / "cycle_summary.json", {"outcome": "timeout"})
