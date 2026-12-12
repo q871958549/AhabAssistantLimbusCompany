@@ -2255,8 +2255,11 @@ def run_extreme_battle(
     aoe_portrait_cxs: list[float] = []
     normal_cooldown = 2 if summary.floor >= 8 else cfg_obj.proactive_heal_cooldown_turns
 
+    from module.expert.screen_state import detect_battle_detail_drawer_bgr, guided_winrate_target
+
     for turn in range(1, cfg_obj.max_turns + 1):
         turn_t0 = time.monotonic()
+        guide_clicked = False
         # 等待选牌界面、胜利或失败（动画期 3/4 轮零 OCR 轮询）
         phase = "loading"
         miss_count = 0
@@ -2265,6 +2268,24 @@ def run_extreme_battle(
             frame = _safe_color_screenshot(retries=2)
             if frame is not None:
                 last_frame = frame
+            # A mandatory pointer obscures 胜率 on a dimmed board. Handle it
+            # before ordinary selection. Never send P/Enter through the prompt.
+            target = guided_winrate_target(frame)
+            if target is not None:
+                check_deadline()
+                if not guide_clicked:
+                    time.sleep(0.2)
+                    fresh = _safe_color_screenshot(retries=1)
+                    confirmed = guided_winrate_target(fresh)
+                    if (confirmed is not None
+                            and max(abs(a - b) for a, b in zip(target, confirmed)) <= 16 * scale
+                            and not detect_battle_detail_drawer_bgr(fresh)[0]):
+                        check_deadline()
+                        auto.mouse_click(*confirmed)
+                        guide_clicked = True
+                        log.info(f"[ExtremeBattle F{summary.floor}] 已确认两帧胜率引导，点击后重新识别")
+                time.sleep(cfg_obj.turn_poll_interval_sec)
+                continue
             if _detect_screen_phase is _ORIG_DETECT_SCREEN_PHASE:
                 phase = _detect_screen_phase(frame, scale, check_victory_ocr=(miss_count % 4 == 0))
             else:

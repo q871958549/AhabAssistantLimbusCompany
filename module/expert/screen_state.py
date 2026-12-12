@@ -341,6 +341,42 @@ def _match_template_presence(
     return False, float(max_val), None
 
 
+def guided_winrate_target(
+    frame: np.ndarray | None,
+    ocr_fn: Callable[[np.ndarray], Any] | None = None,
+) -> tuple[int, int] | None:
+    """Locate the highlighted lower win-rate button, never an ordinary orange gear alone."""
+    if frame is None or frame.ndim != 3 or frame.shape[2] != 3 or not frame.size:
+        return None
+    h, w = frame.shape[:2]
+    scale = h / 1440.0
+    if h < 540 or abs(w / h - 16 / 9) > 0.02:
+        return None
+    # The yellow pointer covers the first character of 胜率. Its position and
+    # the adjacent dimmed 伤害 button distinguish it from normal manual play.
+    arrow = frame[round(1300 * scale):round(1370 * scale), round(1950 * scale):round(2010 * scale)]
+    hsv = cv2.cvtColor(arrow, cv2.COLOR_BGR2HSV)
+    if cv2.countNonZero(cv2.inRange(hsv, (18, 180, 235), (40, 255, 255))) < 220 * scale * scale:
+        return None
+    gear = _detect_orange_gear_center(frame, scale)
+    if not gear or not (1790 <= gear[0] / scale <= 1950 and 1190 <= gear[1] / scale <= 1310):
+        return None
+    x, y = round(1900 * scale), round(1235 * scale)
+    tokens, centers = _safe_ocr(frame[y:, x:round(2220 * scale)], ocr_fn=ocr_fn)
+    if len(tokens) != len(centers) or any(m in " ".join(tokens) for m in NON_COMBAT_REJECT_MARKERS):
+        return None
+    rates, damage = [], []
+    for token, (cx, cy) in zip(tokens, centers):
+        px, py = (x + cx) / scale, (y + cy) / scale
+        if token in {"胜率", "酷率"} and 2015 <= px <= 2095 and 1300 <= py <= 1365:
+            rates.append((x + cx, y + cy))
+        if token == "伤害" and 1970 <= px <= 2050 and 1370 <= py <= 1430:
+            damage.append((x + cx, y + cy))
+    if len(rates) != 1 or len(damage) != 1 or damage[0][1] - rates[0][1] < 36 * scale:
+        return None
+    return rates[0]
+
+
 def classify_mirror_screen(
     frame_bgr: np.ndarray | None,
     *,
@@ -415,6 +451,12 @@ def classify_mirror_screen(
     # -------------------------------------------------------------------------
     gear_center = _detect_orange_gear_center(frame_bgr, scale)
     if gear_center is not None:
+        guided = guided_winrate_target(frame_bgr, ocr_fn=ocr_fn)
+        if guided is not None:
+            return ScreenState(
+                scene="battle_select", confirm_pos=guided, confidence=0.95,
+                reason="guided_winrate", ocr_tokens=["伤害"],
+            )
         btn_crop = frame_bgr[
             min(h - 1, int(round(1030 * scale))) : min(h, int(round(1405 * scale))),
             min(w - 1, int(round(1920 * scale))) : min(w, int(round(2260 * scale))),

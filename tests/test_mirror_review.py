@@ -758,6 +758,75 @@ def test_replay_rejects_contradictory_recovery_even_across_floors(tmp_path, chan
     assert not review.replay_case(review.read_json(tmp_path / "review-case.json"))
 
 
+@pytest.mark.parametrize("scale", [0.5, 1.0])
+def test_lower_winrate_guide_requires_matching_control_positions_and_arrow(scale):
+    import numpy as np
+
+    from module.expert import screen_state as ss
+
+    def px(n):
+        return round(n * scale)
+
+    def box(x, y):
+        return [[px(x - 10), px(y - 4)], [px(x + 10), px(y - 4)],
+                [px(x + 10), px(y + 4)], [px(x - 10), px(y + 4)]]
+
+    frame = np.zeros((px(1440), px(2560), 3), dtype=np.uint8)
+    gear = frame[px(1230):px(1290), px(1820):px(1910)]
+    arrow = frame[px(1310):px(1350), px(1965):px(1990)]
+    gear[:] = [0, 122, 245]
+    reply = {"txts": ["酷率", "伤害"], "boxes": [box(152, 98), box(110, 166)]}
+
+    def locate():
+        return ss.guided_winrate_target(frame, ocr_fn=lambda _: reply)
+
+    assert locate() is None
+    arrow[:] = [0, 235, 255]
+    assert locate() == (px(1900) + px(152), px(1235) + px(98))
+    reply["txts"][0] = "胜率"
+    assert locate() is not None
+    reply["txts"][1] = "取消"
+    assert locate() is None
+    reply["txts"][1] = "伤害"
+    reply["boxes"].reverse()
+    assert locate() is None
+    reply["boxes"].reverse()
+    gear[:] = 0
+    assert locate() is None
+    gear[:] = [0, 122, 245]
+    reply.pop("boxes")
+    assert locate() is None
+
+
+@pytest.mark.parametrize("second, drawer, expected", [
+    ((2054, 1335), False, [(2054, 1335)]),
+    ((2054, 1335), True, []),
+    ((2090, 1355), False, []),
+    (None, False, []),
+])
+def test_guided_winrate_only_clicks_a_confirmed_pair_once(monkeypatch, second, drawer, expected):
+    from module.expert import extreme_battle as eb
+    from module.expert import screen_state as ss
+
+    actions = []
+    frames = iter(["guide", "check", "guide", "check", "finished", "finished"])
+    monkeypatch.setattr(eb, "auto", SimpleNamespace(
+        input_handler=SimpleNamespace(key_press=actions.append),
+        mouse_click=lambda *xy: actions.append(xy),
+    ))
+    monkeypatch.setattr(eb, "_scale", lambda: 1.0)
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **kw: next(frames))
+    monkeypatch.setattr(eb, "_detect_screen_phase", lambda frame, _: "victory" if frame == "finished" else "select")
+    monkeypatch.setattr(eb.time, "sleep", lambda _: None)
+    monkeypatch.setattr(ss, "guided_winrate_target", lambda f: {
+        "guide": (2052, 1333), "check": second, "finished": None,
+    }[f])
+    monkeypatch.setattr(ss, "detect_battle_detail_drawer_bgr", lambda f: (drawer, []))
+    result = eb.run_extreme_battle(13)
+    assert result.outcome == "victory"
+    assert actions == expected
+
+
 @pytest.fixture
 def tracked_extreme(tmp_path, monkeypatch):
     import time

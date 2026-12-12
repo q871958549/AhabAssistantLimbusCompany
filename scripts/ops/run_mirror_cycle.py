@@ -185,6 +185,7 @@ def _detect_in_dungeon_resume_scene() -> str | None:
                     "shop",
                     "event",
                     "battle_select",
+                    "battle_detail_drawer",
                     "map_road",
                     "challenge_constraints",
                 }
