@@ -161,6 +161,24 @@ def test_golden_f8_boss_trial_gift_select_real_frame() -> None:
     assert xs[0] < 500 and 600 < xs[1] < 1000 and 1100 < xs[2] < 1550 and xs[3] > 1700
 
 
+def test_golden_f7_partial_1of2_gift_select_real_frame() -> None:
+    """真实 F7 Boss 战后 Trial+EGO 饰品 1/2 部分选中界面精确分类与解析。"""
+    from module.expert.screen_state import classify_mirror_screen
+
+    fixture_path = GOLDEN_DIR / "f7_partial_1of2_gift_select.jpg"
+    assert fixture_path.is_file(), f"Missing fixture: {fixture_path}"
+
+    bgr = cv2.imread(str(fixture_path))
+    assert bgr is not None
+    assert bgr.shape == (1440, 2560, 3), f"Unexpected shape: {bgr.shape}"
+
+    state = classify_mirror_screen(bgr)
+    assert state.scene == "ego_gift"
+    assert len(state.cards) == 4
+    assert state.selected_count == 1
+    assert state.required_count == 2
+
+
 @pytest.mark.parametrize("filename", ["f8_boss_trial_gift_select.jpg", "f9_boss_trial_gift_12pts_trap.jpg"])
 @pytest.mark.parametrize("threshold", [0.72, 0.65])
 def test_golden_gift_card_nms_suppression_exactly_4_cards(filename: str, threshold: float) -> None:

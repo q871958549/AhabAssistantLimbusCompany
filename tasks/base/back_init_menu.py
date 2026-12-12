@@ -174,9 +174,21 @@ def back_init_menu(*, allow_restart: bool = True):
     loop_count = LOOP_COUNT
     recovery_started_at = monotonic()
     recovery_timeout = get_task_stall_timeout()
+    ego_gift_consecutive_count = 0
     auto.model = "clam"
     while True:
         auto.check_stop()
+        find_fn = getattr(auto, "find_element", None)
+        if (not allow_restart or get_isolated_x11_display()) and callable(find_fn) and find_fn(
+            "mirror/road_in_mir/acquire_ego_gift_card.png", threshold=0.68
+        ):
+            ego_gift_consecutive_count += 1
+            if ego_gift_consecutive_count >= 3:
+                log.warning("[BackInitMenu] 检测到镜牢饰品/苦难页锁死ESC，提前返回False交由上层原地续跑")
+                return False
+        else:
+            ego_gift_consecutive_count = 0
+
         # 次数只用于升级识别模式，重启由实际等待时间决定。
         loop_count = max(0, loop_count - 1)
         update_model_for_retry(loop_count, normal_at=20, aggressive_at=10)

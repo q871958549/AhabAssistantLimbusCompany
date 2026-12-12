@@ -2225,25 +2225,34 @@ class Mirror:
                 min(select_bbox[3] + 100, cfg.set_win_size),
             )
 
-        cur_selected, req_count = 0, 1
-        if select_bbox:
-            raw_ratio_lines = auto.find_text_element("", my_crop=select_bbox, only_text=True)
-            ratio_text = (
-                " ".join(str(t).strip() for t in raw_ratio_lines if str(t).strip())
-                if isinstance(raw_ratio_lines, list)
-                else ""
-            )
-            m_full = re.search(r"(\d+)\s*/\s*(\d+)", ratio_text)
-            if m_full:
-                cur_selected, req_count = int(m_full.group(1)), int(m_full.group(2))
-            else:
+        def _read_gift_ratio() -> tuple[int, int] | None:
+            if not select_bbox:
+                return None
+            try:
+                raw_lines = auto.find_text_element("", my_crop=select_bbox, only_text=True)
+                lines = [str(t).strip() for t in raw_lines if str(t).strip()] if isinstance(raw_lines, list) else []
+                from module.expert.screen_state import parse_selection_ratio
+
+                parsed = parse_selection_ratio(lines)
+                if parsed is not None:
+                    return parsed
+                ratio_text = " ".join(lines)
+                m_full = re.search(r"(\d+)\s*/\s*(\d+)", ratio_text)
+                if m_full:
+                    return int(m_full.group(1)), int(m_full.group(2))
                 m_slash = re.search(r"/\s*(\d+)", ratio_text)
                 if m_slash:
-                    cur_selected, req_count = 0, int(m_slash.group(1))
-                elif auto.find_text_element(["/3", "0/3", "1/3", "2/3"], my_crop=select_bbox):
-                    cur_selected, req_count = 0, 3
-                elif auto.find_text_element(["/2", "0/2", "1/2", "02"], my_crop=select_bbox):
-                    cur_selected, req_count = 0, 2
+                    return 0, int(m_slash.group(1))
+                if auto.find_text_element(["/3", "0/3", "1/3", "2/3"], my_crop=select_bbox):
+                    return 0, 3
+                if auto.find_text_element(["/2", "0/2", "1/2", "02"], my_crop=select_bbox):
+                    return 0, 2
+            except Exception:
+                pass
+            return None
+
+        ratio_init = _read_gift_ratio()
+        cur_selected, req_count = ratio_init if ratio_init is not None else (0, 1)
 
         req_count = min(req_count, len(cards))
         ordered = advisor.choose_trial_gift_order(
@@ -2255,12 +2264,28 @@ class Mirror:
         if not ordered:
             return False, True
 
-        needed = max(0, req_count - cur_selected)
-        if cur_selected < req_count and needed > 0:
-            for idx in ordered[:needed]:
-                card = cards[idx]
-                auto.mouse_click(card["button"][0], card["button"][1])
-                auto.sleep(cfg.mouse_action_interval)
+        picked_indices: list[int] = []
+        for idx in ordered:
+            if cur_selected >= req_count:
+                break
+            card = cards[idx]
+            auto.mouse_click(card["button"][0], card["button"][1])
+            auto.sleep(cfg.mouse_action_interval)
+            auto.take_screenshot()
+            new_ratio = _read_gift_ratio()
+            if new_ratio is not None:
+                new_cur, _ = new_ratio
+                if new_cur < cur_selected:
+                    # 该卡片先前已被选中，点击导致反选 (1/2 -> 0/2)！立即补点恢复
+                    auto.mouse_click(card["button"][0], card["button"][1])
+                    auto.sleep(cfg.mouse_action_interval)
+                    auto.take_screenshot()
+                    # 恢复后 cur_selected 保持不变，继续考察下一张卡
+                    continue
+                cur_selected = new_cur
+            else:
+                cur_selected += 1
+            picked_indices.append(idx)
 
         clicked_confirm = auto.click_element("mirror/road_in_mir/acquire_ego_gift_select_assets.png", model="normal")
         if not clicked_confirm and select_bbox:
@@ -2277,8 +2302,8 @@ class Mirror:
         self._last_gift_pick_exited = page_exited
 
         if page_exited:
-            pick_record_count = max(1, needed) if cur_selected < req_count else req_count
-            for idx in ordered[:pick_record_count]:
+            record_targets = picked_indices if picked_indices else ordered[:req_count]
+            for idx in record_targets:
                 card = cards[idx]
                 advisor.record_picked_trial(
                     card["gift_name"],

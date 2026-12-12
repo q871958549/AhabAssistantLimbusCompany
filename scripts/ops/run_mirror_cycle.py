@@ -79,6 +79,46 @@ def _load_runtime() -> dict[str, Any]:
     return _RUNTIME
 
 
+def _detect_in_dungeon_resume_scene() -> str | None:
+    """检测当前游戏是否停在镜牢内可恢复界面。若匹配则返回 scene 名字，否则返回 None。"""
+    rt = _load_runtime()
+    shot_fn = rt.get("ScreenShot")
+    shot = shot_fn.take_screenshot(gray=False) if shot_fn else None
+    if shot is not None:
+        try:
+            rgb = shot.convert("RGB") if hasattr(shot, "convert") else shot
+            arr = rt["np"].asarray(rgb)
+            if arr.ndim >= 2 and arr.size > 0:
+                bgr = arr[:, :, ::-1].copy()
+                from module.expert.screen_state import classify_mirror_screen
+
+                state = classify_mirror_screen(bgr)
+                valid_scenes = {
+                    "ego_gift",
+                    "reward_card",
+                    "theme_pack",
+                    "shop",
+                    "event",
+                    "battle_select",
+                    "map_road",
+                }
+                if state.scene in valid_scenes:
+                    return state.scene
+        except Exception as exc:
+            _emit(f"[AUTO_RESUME] classify_mirror_screen detection error: {exc}")
+
+    try:
+        auto_mod = rt.get("auto")
+        if auto_mod and auto_mod.find_element("mirror/theme_pack/feature_theme_pack_assets.png"):
+            return "theme_pack"
+        if auto_mod and auto_mod.find_element("mirror/road_in_mir/acquire_ego_gift_card.png", threshold=0.68):
+            return "ego_gift"
+    except Exception as exc:
+        _emit(f"[AUTO_RESUME] template detection error: {exc}")
+
+    return None
+
+
 def _kill_other_runners() -> None:
     my_pid = os.getpid()
     for pid_str in os.listdir("/proc"):
@@ -409,6 +449,24 @@ def main() -> int:
     stam_cur: int | None = None
     stam_max: int | None = None
     shot_before = None
+
+    if not args.resume_in_place:
+        auto_scene = _detect_in_dungeon_resume_scene()
+        if auto_scene is not None:
+            _emit(f"[AUTO_RESUME] 检测到游戏当前停在镜牢内页面 (scene={auto_scene})，自动切换为原地续跑，跳过返回大厅")
+            args.resume_in_place = True
+            if int(args.start_floor) <= 0:
+                prog_file = ROOT / "logs" / "ops" / "latest_progress.json"
+                if prog_file.is_file():
+                    try:
+                        prog_data = json.loads(prog_file.read_text(encoding="utf-8"))
+                        prog_floor = int(prog_data.get("floor", 0) or 0)
+                        prog_ts = float(prog_data.get("last_progress_at") or prog_data.get("started_at") or 0.0)
+                        if prog_floor > 0 and (time.time() - prog_ts) < 12 * 3600:
+                            args.start_floor = prog_floor
+                            _emit(f"[AUTO_RESUME] 从 latest_progress.json 继承楼层提示: floor={prog_floor}")
+                    except Exception as e:
+                        _emit(f"[AUTO_RESUME] 读取 floor 提示异常 (将由 Mirror.run 自检): {e}")
 
     if args.resume_in_place:
         auto.take_screenshot()

@@ -149,14 +149,36 @@ def notify_executor(text: str) -> None:
 
 
 def resolve_analyst_session() -> str | None:
-    """在 Orca agent 列表里找分析官（antigravity chat 会话）。"""
+    """在 Orca agent 列表里严格解析分析官会话（三级路由保障，杜绝误投搬运工/财务专员）。"""
+    cfg_sid = str(load_config().get("analyst_session_id") or "").strip()
     data = _orca_json(["agent", "list"])
     if not data:
         return None
     items = (data.get("result") or {}).get("agents") or []
+
+    # Level 1: 如果配置了 analyst_session_id 且在 Orca 会话列表中有效存在，立即命中
+    if cfg_sid:
+        for item in items:
+            sid = str(item.get("orcaSessionId") or "").strip()
+            if sid == cfg_sid:
+                return sid
+
+    # Level 2: 匹配 agent=="antigravity" and kind=="chat" 且标题含「分析官」
+    candidates = []
     for item in items:
         if item.get("agent") == "antigravity" and item.get("kind") == "chat":
-            return str(item.get("orcaSessionId") or "") or None
+            title = str(item.get("title") or "")
+            if "分析官" in title:
+                is_aalc_repo = item.get("repo") == "AALC" or "/Projects/AALC" in str(item.get("worktreeId") or "")
+                updated_at = float(item.get("updatedAt") or 0.0)
+                candidates.append((1 if is_aalc_repo else 0, updated_at, str(item.get("orcaSessionId") or "")))
+
+    if candidates:
+        candidates.sort(key=lambda c: (c[0], c[1]), reverse=True)
+        return candidates[0][2]
+
+    # Level 3: 未找到匹配项，记录警告并返回 None，严禁盲目回退到其他角色
+    log("未找到标题含「分析官」或已绑定 analyst_session_id 的 Antigravity 会话，拒绝误投至其他角色会话")
     return None
 
 
@@ -394,6 +416,9 @@ def _handle_runner_dead(state: dict, now: float) -> str:
     if summary:
         outcome = str(summary.get("outcome") or "")
         log(f"RUNNING：runner 已结束 outcome={outcome}")
+        if outcome in ANALYTICAL_OUTCOMES or outcome == LOW_MODULES_OUTCOME:
+            state.pop("crash_strikes", None)
+            state.pop("infra_strikes", None)
         if outcome in ANALYTICAL_OUTCOMES or outcome.startswith("stuck_"):
             return "HANDOFF"
         if outcome == LOW_MODULES_OUTCOME:
@@ -473,8 +498,6 @@ def tick() -> int:
     if phase in ("BOOTSTRAP", "STARTING"):
         if ensure_game_and_start(state):
             state["phase"] = "RUNNING"
-            state.pop("crash_strikes", None)
-            state.pop("infra_strikes", None)
         else:
             state["phase"] = "STARTING"
         save_state(state)
@@ -482,10 +505,23 @@ def tick() -> int:
 
     if phase == "RUNNING":
         if runners and games:
+            # 当 runner 持续运行且达成有效推进里程碑 (progress_seq >= 2) 或运行超过 FAST_FAIL_SECONDS 时，清空旧连击计数
+            run_started_at = float(state.get("run_started_at", 0) or 0)
+            if run_started_at and (now - run_started_at) >= FAST_FAIL_SECONDS:
+                state.pop("crash_strikes", None)
+                state.pop("infra_strikes", None)
+
             run_dir_str = state.get("run_dir")
             if run_dir_str:
                 hb_file = Path(run_dir_str) / "last_progress.json"
                 if hb_file.is_file():
+                    try:
+                        hb_data = json.loads(hb_file.read_text(encoding="utf-8"))
+                        if int(hb_data.get("progress_seq", 0) or 0) >= 2:
+                            state.pop("crash_strikes", None)
+                            state.pop("infra_strikes", None)
+                    except Exception:
+                        pass
                     is_stale, hb_info = check_heartbeat_staleness(hb_file, now=now)
                     if is_stale:
                         log(

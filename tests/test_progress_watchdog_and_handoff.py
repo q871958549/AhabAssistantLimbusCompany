@@ -408,6 +408,10 @@ def test_mirror_loop_stale_heartbeat_detection(tmp_path: Path, monkeypatch) -> N
     state_file.write_text(json.dumps(state), encoding="utf-8")
 
     monkeypatch.setattr(mirror_loop, "STATE_PATH", state_file)
+    monkeypatch.setattr(mirror_loop, "LOG_PATH", tmp_path / "mirror_loop.log")
+    monkeypatch.setattr(mirror_loop, "LOOP_DIR", tmp_path / "loop_dir")
+    monkeypatch.setattr(mirror_loop, "ROOT", tmp_path)
+    (tmp_path / "logs" / "ops").mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(mirror_loop, "load_state", lambda: json.loads(state_file.read_text(encoding="utf-8")))
     monkeypatch.setattr(mirror_loop, "save_state", lambda s: state_file.write_text(json.dumps(s), encoding="utf-8"))
     monkeypatch.setattr(mirror_loop.wd, "scan_procs", lambda: ([1234], [5678]))
@@ -578,6 +582,10 @@ def test_mirror_loop_code_drift_hot_reload(tmp_path: Path, monkeypatch: pytest.M
     state_file.write_text(json.dumps(state), encoding="utf-8")
 
     monkeypatch.setattr(mirror_loop, "STATE_PATH", state_file)
+    monkeypatch.setattr(mirror_loop, "LOG_PATH", tmp_path / "mirror_loop.log")
+    monkeypatch.setattr(mirror_loop, "LOOP_DIR", tmp_path / "loop_dir")
+    monkeypatch.setattr(mirror_loop, "ROOT", tmp_path)
+    (tmp_path / "logs" / "ops").mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(mirror_loop, "load_state", lambda: json.loads(state_file.read_text(encoding="utf-8")))
     monkeypatch.setattr(mirror_loop, "save_state", lambda s: state_file.write_text(json.dumps(s), encoding="utf-8"))
     monkeypatch.setattr(mirror_loop.wd, "scan_procs", lambda: ([1234], [5678]))
@@ -763,6 +771,222 @@ def test_extreme_battle_turn_progress_callback(monkeypatch: pytest.MonkeyPatch) 
     assert len(dispatched) >= 1
     assert dispatched[0][0] == 1
     assert dispatched[0][1] == "turn_submit"
+
+
+def test_mirror_loop_infra_strikes_persistence_and_progress_reset(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test mirror_loop infra_strikes persist across STARTING/RUNNING cycles to STALLED, and reset on progress."""
+    from scripts.ops import mirror_loop
+
+    state_file = tmp_path / "loop_state.json"
+    run_dir = tmp_path / "run_test"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    summary_file = run_dir / "cycle_summary.json"
+
+    state = {
+        "phase": "STARTING",
+        "run_dir": str(run_dir),
+    }
+    state_file.write_text(json.dumps(state), encoding="utf-8")
+
+    monkeypatch.setattr(mirror_loop, "STATE_PATH", state_file)
+    monkeypatch.setattr(mirror_loop, "LOG_PATH", tmp_path / "mirror_loop.log")
+    monkeypatch.setattr(mirror_loop, "LOOP_DIR", tmp_path / "loop_dir")
+    monkeypatch.setattr(mirror_loop, "ROOT", tmp_path)
+    monkeypatch.setattr(mirror_loop, "load_state", lambda: json.loads(state_file.read_text(encoding="utf-8")))
+    monkeypatch.setattr(mirror_loop, "save_state", lambda s: state_file.write_text(json.dumps(s), encoding="utf-8"))
+    monkeypatch.setattr(mirror_loop, "ensure_game_and_start", lambda s: True)
+
+    notifications = []
+    monkeypatch.setattr(mirror_loop, "notify_executor", lambda msg: notifications.append(msg))
+
+    now = 1000.0
+    monkeypatch.setattr(mirror_loop.time, "time", lambda: now)
+
+    # Cycle 1: STARTING -> RUNNING -> dead with lobby_ocr_failed
+    monkeypatch.setattr(mirror_loop.wd, "scan_procs", lambda: ([], [5678]))
+    mirror_loop.tick()
+    s = json.loads(state_file.read_text(encoding="utf-8"))
+    assert s["phase"] == "RUNNING"
+
+    summary_file.write_text(json.dumps({"outcome": "lobby_ocr_failed"}), encoding="utf-8")
+    monkeypatch.setattr(mirror_loop.wd, "scan_procs", lambda: ([], [5678]))  # runner dead
+    mirror_loop.tick()
+    s = json.loads(state_file.read_text(encoding="utf-8"))
+    assert s["phase"] == "STARTING"
+    assert s.get("infra_strikes") == 1
+
+    # Cycle 2: STARTING -> RUNNING -> dead with lobby_ocr_failed
+    mirror_loop.tick()
+    s = json.loads(state_file.read_text(encoding="utf-8"))
+    assert s["phase"] == "RUNNING"
+    assert s.get("infra_strikes") == 1  # Crucial: NOT wiped on launch!
+
+    mirror_loop.tick()
+    s = json.loads(state_file.read_text(encoding="utf-8"))
+    assert s["phase"] == "STARTING"
+    assert s.get("infra_strikes") == 2
+
+    # Cycle 3: STARTING -> RUNNING -> dead with lobby_ocr_failed (strikes=3 -> STALLED)
+    mirror_loop.tick()
+    mirror_loop.tick()
+    s = json.loads(state_file.read_text(encoding="utf-8"))
+    assert s["phase"] == "STALLED"
+    assert s.get("infra_strikes") == 3
+    assert len(notifications) == 1
+    assert "基建类失败连击 3 次" in notifications[0]
+
+    # Verify progress_seq >= 2 clears strikes
+    s["phase"] = "RUNNING"
+    s["infra_strikes"] = 2
+    state_file.write_text(json.dumps(s), encoding="utf-8")
+    monkeypatch.setattr(mirror_loop.wd, "scan_procs", lambda: ([1234], [5678]))
+    hb_file = run_dir / "last_progress.json"
+    hb_file.write_text(json.dumps({"progress_seq": 2}), encoding="utf-8")
+    mirror_loop.tick()
+    s = json.loads(state_file.read_text(encoding="utf-8"))
+    assert "infra_strikes" not in s
+
+
+def test_try_expert_trial_pick_toggle_recovery(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test _try_expert_trial_pick starting at 1/2 restores card if clicking it toggles to 0/2."""
+    from unittest.mock import MagicMock
+
+    from module.automation import auto
+    from tasks.mirror.mirror import Mirror
+
+    mirror = object.__new__(Mirror)
+    mirror.floor = 7
+    mirror._last_gift_pick_exited = False
+
+    advisor = MagicMock()
+    advisor.is_enabled = True
+    advisor.choose_trial_gift_order.return_value = [0, 1, 2, 3]
+    recorded_calls = []
+    advisor.record_picked_trial.side_effect = lambda *a, **kw: recorded_calls.append((a, kw))
+    mirror.expert_advisor = advisor
+
+    monkeypatch.setattr(auto, "find_language_text", lambda *a, **kw: None)
+    monkeypatch.setattr(mirror, "_extract_trial_card_fields", lambda texts: ("TestGift", "TestTrial", True))
+    monkeypatch.setattr(auto, "sleep", lambda *a: None)
+    monkeypatch.setattr(auto, "take_screenshot", lambda *a, **kw: None)
+
+    acquire_card = [(286, 591), (815, 591), (1344, 591), (1873, 591)]
+
+    clicked_coords: list[tuple[int, int]] = []
+    monkeypatch.setattr(auto, "mouse_click", lambda x, y: clicked_coords.append((x, y)))
+
+    # Ratio simulation for select_bbox:
+    # 0: initial ratio -> 1/2
+    # 1: after clicking card 0 -> toggles OFF to 0/2!
+    # 2: after clicking card 1 -> reaches 2/2!
+    ratio_sequence = [
+        ["选择 1/2"],
+        ["选择 0/2"],
+        ["选择 2/2"],
+    ]
+    seq_idx = 0
+
+    def mock_find_text(targets, **kw):
+        nonlocal seq_idx
+        crop = kw.get("my_crop")
+        # Only answer ratio queries for select_bbox (x > 2000)
+        if crop and crop[0] > 2000:
+            if kw.get("only_text"):
+                if seq_idx < len(ratio_sequence):
+                    res = ratio_sequence[seq_idx]
+                    seq_idx += 1
+                    return res
+                return ["选择 2/2"]
+            return []
+        # Normal card text queries
+        if kw.get("only_text"):
+            return ["TestGift", "TestTrial"]
+        return []
+
+    monkeypatch.setattr(auto, "find_text_element", mock_find_text)
+    monkeypatch.setattr(auto, "click_element", lambda *a, **kw: True)
+    monkeypatch.setattr(auto, "find_element", lambda target, **kw: None)
+
+    handled, page_exited = mirror._try_expert_trial_pick(acquire_card, my_scale=1.0)
+    assert handled is True
+    assert page_exited is True
+    assert mirror._last_gift_pick_exited is True
+
+    # Card 0 clicked twice (toggle off + restore), card 1 clicked once (1/2 -> 2/2)
+    assert clicked_coords == [acquire_card[0], acquire_card[0], acquire_card[1]]
+    assert len(recorded_calls) == 1
+    assert recorded_calls[0][0][0] == "TestGift"
+
+
+def test_run_mirror_cycle_detect_in_dungeon_resume_scene(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test _detect_in_dungeon_resume_scene detects in-dungeon scene and auto-resume triggers."""
+    from types import SimpleNamespace
+
+    from scripts.ops import run_mirror_cycle
+
+    rt = run_mirror_cycle._load_runtime()
+    monkeypatch.setattr(
+        rt["ScreenShot"],
+        "take_screenshot",
+        lambda gray=False: SimpleNamespace(convert=lambda mode: np.zeros((100, 100, 3), dtype=np.uint8)),
+    )
+
+    import module.expert.screen_state as ss
+    monkeypatch.setattr(ss, "classify_mirror_screen", lambda bgr: SimpleNamespace(scene="ego_gift"))
+
+    scene = run_mirror_cycle._detect_in_dungeon_resume_scene()
+    assert scene == "ego_gift"
+
+
+def test_resolve_analyst_session_strict_pin_and_routing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test resolve_analyst_session prioritizes pinned ID, then title='分析官', and rejects mis-routing."""
+    from scripts.ops import mirror_loop
+
+    mock_agents = [
+        {
+            "orcaSessionId": "financial-111",
+            "agent": "antigravity",
+            "kind": "chat",
+            "title": "财务专员",
+            "repo": "AALC",
+            "updatedAt": 1000,
+        },
+        {
+            "orcaSessionId": "porter-222",
+            "agent": "antigravity",
+            "kind": "chat",
+            "title": "搬运工",
+            "repo": "AALC",
+            "updatedAt": 2000,
+        },
+        {
+            "orcaSessionId": "analyst-333",
+            "agent": "antigravity",
+            "kind": "chat",
+            "title": "分析官",
+            "repo": "AALC",
+            "updatedAt": 1500,
+        },
+    ]
+
+    monkeypatch.setattr(mirror_loop, "_orca_json", lambda cmd: {"result": {"agents": mock_agents}})
+
+    # Case 1: Pinned analyst_session_id exists -> returns pinned ID
+    monkeypatch.setattr(mirror_loop, "load_config", lambda: {"analyst_session_id": "analyst-333"})
+    assert mirror_loop.resolve_analyst_session() == "analyst-333"
+
+    # Case 2: No pinned config -> resolves by title '分析官' (never porter/financial even if newer!)
+    monkeypatch.setattr(mirror_loop, "load_config", lambda: {})
+    assert mirror_loop.resolve_analyst_session() == "analyst-333"
+
+    # Case 3: Only financial & porter exist, no analyst -> returns None (refuses mis-routing!)
+    monkeypatch.setattr(
+        mirror_loop,
+        "_orca_json",
+        lambda cmd: {"result": {"agents": [mock_agents[0], mock_agents[1]]}},
+    )
+    assert mirror_loop.resolve_analyst_session() is None
+
 
 
 
