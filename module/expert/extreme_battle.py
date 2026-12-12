@@ -81,29 +81,59 @@ _TEAM_HEAL_EGO_KEYWORDS: tuple[str, ...] = ("液囊", "水袋", "执行", "荆�
 _SELF_HEAL_EGO_KEYWORDS: tuple[str, ...] = ("提灯",)
 _HEAL_EGO_KEYWORDS: tuple[str, ...] = _TEAM_HEAL_EGO_KEYWORDS + _SELF_HEAL_EGO_KEYWORDS
 _SP_EGO_KEYWORDS: tuple[str, ...] = ("液囊", "水袋", "表象放射器", "太虚幻境", "空即是色", "盲目")
+# 拼点破局池与群奶池分家：移除低拼点纯奶（液囊/水袋/提灯），按 WAW/高点数 HE -> TETH 顺序排列
 _CLASH_BREAK_EGO_KEYWORDS: tuple[str, ...] = (
-    "障眼把戏",
-    "液囊",
-    "水袋",
-    "第四根火柴",
-    "火柴之焰",
-    "冰结之爪",
+    "永劫",
+    "蔑视与敬畏",
+    "盲目",
+    "血肉之茧",
+    "血雾",
     "黑檀",
     "黑枝",
-    "盲目",
+    "狐雨",
+    "魔弹",
+    "拘束",
+    "赤瞳",
+    "第四根火柴",
+    "火柴之焰",
+    "三千大世界",
+    "障眼把戏",
+    "冰结之爪",
+    "森罗炎象",
     "执行",
-    "表象放射器",
+    "覆水难收",
+    "迫近之日",
+    "渴血",
     "太虚幻境",
     "空即是色",
-    "覆水难收",
-    "狐雨",
-    "拘束",
-    "迫近之日",
-    "森罗炎象",
-    "三千大世界",
-    "提灯",
-    "渴血",
+    "表象放射器",
 )
+_EGO_CLASH_TIER_BONUS: dict[str, float] = {
+    "永劫": 40.0,
+    "蔑视与敬畏": 40.0,
+    "盲目": 40.0,
+    "血肉之茧": 40.0,
+    "血雾": 40.0,
+    "狐雨": 40.0,
+    "拘束": 40.0,
+    "魔弹": 32.0,
+    "黑檀": 30.0,
+    "黑枝": 30.0,
+    "赤瞳": 28.0,
+    "第四根火柴": 26.0,
+    "火柴之焰": 26.0,
+    "三千大世界": 26.0,
+    "障眼把戏": 24.0,
+    "冰结之爪": 24.0,
+    "执行": 22.0,
+    "覆水难收": 22.0,
+    "森罗炎象": 22.0,
+    "渴血": 20.0,
+    "迫近之日": 14.0,
+    "太虚幻境": 14.0,
+    "空即是色": 12.0,
+    "表象放射器": 6.0,
+}
 _AOE_BURST_EGO_KEYWORDS: tuple[str, ...] = (
     "水袋",
     "液囊",
@@ -1018,8 +1048,11 @@ def _inspect_ego_wheel_once(
     ocr_fn: Callable[[np.ndarray], Any] | None = None,
     preferred_keywords: tuple[str, ...] = (),
     require_preferred_match: bool = False,
+    exclude_x_centers: tuple[int, ...] = (),
 ) -> tuple[tuple[int, int] | None, bool, str, list[str]]:
-    """单次解析展开的 E.G.O 轮盘，返回 `(target, wheel_open, header_txt, wheel_txts)`，杜绝重复 OCR。"""
+    """单次解析展开的 E.G.O 轮盘，返回 `(target, wheel_open, header_txt, wheel_txts)`，杜绝重复 OCR。
+    当命中多张卡片时按「阶位(WAW>HE>TETH) + 关键词顺位 + 卡面点数」综合择优，并跳过 exclude_x_centers 已试卡。
+    """
     if frame_bgr is None or getattr(frame_bgr, "size", 0) == 0:
         return (None, False, "", [])
     h, w = frame_bgr.shape[:2]
@@ -1037,25 +1070,61 @@ def _inspect_ego_wheel_once(
     left_mean = float(left_probe.mean()) if left_probe.size else 0.0
     mid_left_mean = float(mid_left_probe.mean()) if mid_left_probe.size else 0.0
     wheel_txts_cache: list[str] = []
+    use_clash_tier_rank = preferred_keywords == _CLASH_BREAK_EGO_KEYWORDS
+    exclude_radius = max(70, int(round(0.06 * w)))
+
+    def _is_excluded(cx_val: int) -> bool:
+        return any(abs(cx_val - ex) <= exclude_radius for ex in exclude_x_centers)
+
+    def _candidate_score(matched_kw: str, kw_idx: int, local_power: int = 0) -> float:
+        kw_priority = float(max(0, len(preferred_keywords) - kw_idx)) * 2.0
+        tier_bonus = _EGO_CLASH_TIER_BONUS.get(matched_kw, 0.0) if use_clash_tier_rank else 0.0
+        power_bonus = float(min(max(local_power, 0), 50)) * (0.6 if use_clash_tier_rank else 0.1)
+        return tier_bonus + kw_priority + power_bonus
+
+    def _parse_local_power(texts_with_x: list[tuple[str, int]], target_cx: int) -> int:
+        best_base = 0
+        best_coin = 0
+        x_tol = max(110, int(round(0.075 * w)))
+        for t_val, tx in texts_with_x:
+            if abs(tx - target_cx) > x_tol:
+                continue
+            for m_plus in re.finditer(r"\+\s*(\d{1,2})\b", t_val):
+                v = int(m_plus.group(1))
+                if 2 <= v <= 25:
+                    best_coin = max(best_coin, v)
+            for m_num in re.finditer(r"\b(\d{2})\b", t_val):
+                v = int(m_num.group(1))
+                if 16 <= v <= 42:
+                    best_base = max(best_base, v)
+        return best_base + best_coin
 
     def _pick_preferred(x_fracs: tuple[float, ...]) -> tuple[int, int] | None:
         if not preferred_keywords:
             return None
+        best_choice: tuple[float, tuple[int, int]] | None = None
         for frac in x_fracs:
             cx = int(round(frac * w))
+            if _is_excluded(cx):
+                continue
             x1 = max(0, int(round((frac - 0.09) * w)))
             x2 = min(w, int(round((frac + 0.09) * w)))
             banner = frame_bgr[int(0.14 * h) : int(0.26 * h), x1:x2]
             name_crop = frame_bgr[int(0.35 * h) : int(0.47 * h), x1:x2]
             banner_txt = _default_ocr_text(banner, ocr_fn=ocr_fn)
             name_txt = _default_ocr_text(name_crop, ocr_fn=ocr_fn)
-            if any(kw in name_txt for kw in preferred_keywords):
+            matched_pair = next(((idx, kw) for idx, kw in enumerate(preferred_keywords) if kw in name_txt), None)
+            if matched_pair is not None:
                 # 避免高侵蚀度过载风险卡（除非是 ZAYIN / 0% 侵蚀）
                 pct_m = re.search(r"(\d+)\s*%", banner_txt)
                 if pct_m and int(pct_m.group(1)) >= 40:
                     continue
-                return (cx, card_y)
-        return None
+                kw_idx, kw = matched_pair
+                local_pwr = _parse_local_power([(name_txt, cx), (banner_txt, cx)], cx)
+                score = _candidate_score(kw, kw_idx, local_pwr)
+                if best_choice is None or score > best_choice[0]:
+                    best_choice = (score, (cx, card_y))
+        return best_choice[1] if best_choice is not None else None
 
     def _scan_full_wheel_preferred() -> tuple[int, int] | None:
         nonlocal wheel_txts_cache
@@ -1077,13 +1146,21 @@ def _inspect_ego_wheel_once(
         txts_list = [str(t).strip() for t in list(txts_raw)]
         boxes_list = list(boxes_raw)
         wheel_txts_cache = txts_list[:12]
+
+        texts_with_x: list[tuple[str, int]] = []
         for txt_s, box_item in zip(txts_list, boxes_list):
-            if not any(kw in txt_s for kw in preferred_keywords):
-                continue
             try:
                 xs = [float(p[0]) for p in box_item]
-                abs_cx = wx1 + int(round(sum(xs) / len(xs)))
+                texts_with_x.append((txt_s, wx1 + int(round(sum(xs) / len(xs)))))
             except Exception:
+                continue
+
+        best_choice: tuple[float, tuple[int, int]] | None = None
+        for txt_s, abs_cx in texts_with_x:
+            if _is_excluded(abs_cx):
+                continue
+            matched_pair = next(((idx, kw) for idx, kw in enumerate(preferred_keywords) if kw in txt_s), None)
+            if matched_pair is None:
                 continue
             bx1 = max(0, abs_cx - int(round(0.08 * w)))
             bx2 = min(w, abs_cx + int(round(0.08 * w)))
@@ -1092,8 +1169,12 @@ def _inspect_ego_wheel_once(
             pct_m = re.search(r"(\d+)\s*%", banner_txt)
             if pct_m and int(pct_m.group(1)) >= 40:
                 continue
-            return (abs_cx, card_y)
-        return None
+            kw_idx, kw = matched_pair
+            local_pwr = _parse_local_power(texts_with_x, abs_cx)
+            score = _candidate_score(kw, kw_idx, local_pwr)
+            if best_choice is None or score > best_choice[0]:
+                best_choice = (score, (abs_cx, card_y))
+        return best_choice[1] if best_choice is not None else None
 
     # 实跑单次整轮盘扫描优先（1 次 OCR 替代 6 次逐卡 OCR）；有自定义 ocr_fn（单测）时走逐卡路径
     if preferred_keywords:
@@ -1137,13 +1218,15 @@ def detect_ego_wheel_card_target(
     ocr_fn: Callable[[np.ndarray], Any] | None = None,
     preferred_keywords: tuple[str, ...] = (),
     require_preferred_match: bool = False,
+    exclude_x_centers: tuple[int, ...] = (),
 ) -> tuple[int, int] | None:
-    """动态识别当前开启的 E.G.O 轮盘张数与安全点击坐标 `(card_x, card_y)`；可选严格关键词匹配。"""
+    """动态识别当前开启的 E.G.O 轮盘张数与安全点击坐标 `(card_x, card_y)`；可选严格关键词匹配与排除已试卡。"""
     target, _, _, _ = _inspect_ego_wheel_once(
         frame_bgr,
         ocr_fn=ocr_fn,
         preferred_keywords=preferred_keywords,
         require_preferred_match=require_preferred_match,
+        exclude_x_centers=exclude_x_centers,
     )
     return target
 
@@ -1278,6 +1361,7 @@ def _equip_ego_on_slot(
     preferred_keywords: tuple[str, ...] = (),
     require_preferred_match: bool = False,
     diag_out: dict[str, Any] | None = None,
+    exclude_x_centers: tuple[int, ...] = (),
 ) -> bool:
     px = int(round(slot_x_1440 * scale))
     py = int(round(_SLOT_PORTRAIT_Y_1440 * scale))
@@ -1289,11 +1373,14 @@ def _equip_ego_on_slot(
         frame,
         preferred_keywords=preferred_keywords,
         require_preferred_match=require_preferred_match,
+        exclude_x_centers=exclude_x_centers,
     )
     if diag_out is not None:
         diag_out["wheel_open"] = wheel_open
         diag_out["header_txt"] = header_txt
         diag_out["wheel_txts"] = wheel_txts
+        if target is not None:
+            diag_out["target_x"] = int(target[0])
 
     hdr_diag = f" hdr={header_txt[:36]!r}" if (target is None and header_txt) else ""
     wheel_diag = f" wheel={wheel_txts[:8]}" if (target is None and wheel_txts) else ""
@@ -1770,8 +1857,8 @@ def _click_winrate_and_start(
     """鼠标直点『胜率/伤害』并可选点『START 齿轮』，绕过 Focused Encounter 或 X11 失焦下的 P+Enter 死锁。
     当 click_winrate=False 时，跳过胜率/伤害点击，直接点击 START 齿轮并回车，保护人工切链与 E.G.O 槽位。
     """
-    # 先轻点上方空白处收起可能挡住界面或吞掉按键的事件/状态浮窗
-    auto.mouse_click(int(round(1280 * scale)), int(round(120 * scale)))
+    # 先轻点左上角远离敌方/Boss 本体的安全空白区（避开场中 1280,120 防止反复弹出异想体详情抽屉）
+    auto.mouse_click(int(round(340 * scale)), int(round(110 * scale)))
     time.sleep(0.15)
     cur_frame = _safe_color_screenshot(retries=1)
     gear_center = _detect_orange_gear_center(cur_frame, scale)
@@ -2582,6 +2669,11 @@ def run_extreme_battle(
         for bad_col in bad_cols:
             col_x = float(bad_col["cx"])
             portrait_x = float(bad_col["owner_portrait_cx"])
+            # 保护已装填主动群奶/回理智/群体 E.G.O 或已切守备的槽位，严禁被后续“试切上排普攻”顶掉！
+            if any(abs(portrait_x - ex) < 45.0 for ex in ego_equipped) or any(
+                abs(portrait_x - dx) < 45.0 for dx in defense_fallbacks
+            ):
+                continue
             if any(abs(col_x - tx) < 45.0 for tx in toggled_slots):
                 continue
 
@@ -2680,8 +2772,43 @@ def run_extreme_battle(
                     col_x_1440=col_x,
                     scale=scale,
                 )
+
+            # 二级止损 Step 1：首次装填 E.G.O 后依然劣势/绝对劣势时，排除已试卡尝试换本角色另一张高阶 E.G.O（限 1 次）
+            first_target_x = clash_diag.get("target_x") if (equipped and sk_clash not in no_clash_ego_slot_keys) else None
+            if (
+                equipped
+                and after_verdict in {"绝对劣势", "劣势"}
+                and isinstance(first_target_x, int)
+                and _equip_ego_on_slot is _ORIG_EQUIP_EGO_ON_SLOT
+            ):
+                retry_diag: dict[str, Any] = {}
+                alt_equipped = _equip_ego_on_slot(
+                    portrait_x,
+                    scale,
+                    cfg_obj,
+                    preferred_keywords=_CLASH_BREAK_EGO_KEYWORDS,
+                    require_preferred_match=True,
+                    diag_out=retry_diag,
+                    exclude_x_centers=(first_target_x,),
+                )
+                if alt_equipped:
+                    _ensure_ego_slot_chained(col_x, scale, pre_active_row=active_row)
+                    chk_retry = _safe_color_screenshot(retries=1)
+                    if chk_retry is not None:
+                        retry_verdict = _classify_ribbon_at_cx_bgr(
+                            chk_retry,
+                            ribbon_cx_1440=float(bad_col["ribbon_x"]),
+                            col_x_1440=col_x,
+                            scale=scale,
+                        )
+                        log.info(
+                            f"[ExtremeBattle F{summary.floor} T{turn}] 首次 E.G.O 仍为 {after_verdict}，"
+                            f"改换次优高阶 E.G.O 复测 verdict={retry_verdict}"
+                        )
+                        after_verdict = retry_verdict
+
             chk_def = None
-            # 仅在确实仍为「绝对劣势」（或装填 EGO 后仍为明确劣势）时才切守备保命；
+            # 二级止损 Step 2：连次优高阶 E.G.O 都仍为「绝对劣势 / 劣势」时立刻切守备退掉 E.G.O，止损省资源；
             # 绝不因轮盘未能展开且拼点已转优/未知而误切守备自废输出。
             need_def_fallback = (
                 (after_verdict == "绝对劣势")

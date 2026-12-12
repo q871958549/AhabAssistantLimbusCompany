@@ -1203,6 +1203,78 @@ def test_stalled_battle_does_not_emit_fake_progress_heartbeat(tmp_path: Path, mo
     assert hb.progress_seq == seq_before
 
 
+def test_clash_ego_pool_separation_tier_ranking_and_exclude_retry() -> None:
+    """拼点池必须剥离低拼点纯奶(液囊/水袋/提灯)，轮盘优先选 WAW 高点数卡，且支持 exclude_x_centers 二次换卡。"""
+    import numpy as np
+
+    from module.expert import extreme_battle as eb
+
+    for heal_kw in ("液囊", "水袋", "提灯"):
+        assert heal_kw not in eb._CLASH_BREAK_EGO_KEYWORDS
+    for team_heal_kw in ("液囊", "水袋"):
+        assert team_heal_kw in eb._TEAM_HEAL_EGO_KEYWORDS
+
+    # Build a synthetic 3-card wheel where left=表象放射器(TETH/ZAYIN, 19 +4), right=盲目(WAW, 29 +10)
+    frame = np.full((1440, 2560, 3), 60, dtype=np.uint8)
+    left_cx = int(round(0.285 * 2560))
+    right_cx = int(round(0.715 * 2560))
+
+    # Track crop positions via distinct sentinel intensity values (full card width ±0.09w = ±230px)
+    frame[int(0.35 * 1440) : int(0.47 * 1440), left_cx - 220 : left_cx + 220] = 111
+    frame[int(0.35 * 1440) : int(0.47 * 1440), right_cx - 220 : right_cx + 220] = 222
+
+    def fake_ocr(crop: np.ndarray) -> str:
+        if crop.shape[1] > 1000:
+            return "更多信息 侵蚀概率 0%"
+        mx = int(crop.max())
+        if mx == 111:
+            return "表象放射器 19 +4"
+        if mx == 222:
+            return "盲目 29 +10"
+        return "0%"
+
+    # 1. Must pick rightmost WAW 盲目 over leftmost 表象放射器!
+    best = eb.detect_ego_wheel_card_target(
+        frame,
+        ocr_fn=fake_ocr,
+        preferred_keywords=eb._CLASH_BREAK_EGO_KEYWORDS,
+        require_preferred_match=True,
+    )
+    assert best is not None
+    assert abs(best[0] - right_cx) < 10
+
+    # 2. Excluding first tried card (right_cx) cleanly selects the second distinct candidate (left_cx)
+    alt = eb.detect_ego_wheel_card_target(
+        frame,
+        ocr_fn=fake_ocr,
+        preferred_keywords=eb._CLASH_BREAK_EGO_KEYWORDS,
+        require_preferred_match=True,
+        exclude_x_centers=(best[0],),
+    )
+    assert alt is not None
+    assert abs(alt[0] - left_cx) < 10
+
+
+def test_click_winrate_and_start_uses_safe_top_left_margin(monkeypatch: pytest.MonkeyPatch) -> None:
+    """_click_winrate_and_start 必须点击左上角安全空白 (340, 110)，不再点击场中 (1280, 120) 触发 Boss 详情抽屉。"""
+    import numpy as np
+
+    from module.expert import extreme_battle as eb
+
+    clicks: list[tuple[int, int]] = []
+    monkeypatch.setattr(eb.auto, "mouse_click", lambda x, y: clicks.append((int(x), int(y))))
+    monkeypatch.setattr(eb.auto, "find_element", lambda *_a, **_kw: None)
+    monkeypatch.setattr(eb.auto.input_handler, "key_press", lambda *_a, **_kw: None)
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **_kw: np.zeros((1440, 2560, 3), dtype=np.uint8))
+    monkeypatch.setattr(eb, "_detect_orange_gear_center", lambda *_a, **_kw: (2300, 1100))
+    monkeypatch.setattr(eb.time, "sleep", lambda _s: None)
+
+    eb._click_winrate_and_start(1.0, click_winrate=False, press_start=True)
+    assert (340, 110) in clicks
+    assert (1280, 120) not in clicks
+
+
+
 
 
 

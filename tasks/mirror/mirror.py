@@ -245,7 +245,7 @@ class Mirror:
             log.warning(f"[Watchdog] Oscillation detected -> executing recovery: {verdict.reason}")
             self._save_forensic_screenshot()
             scale = cfg.set_win_size / 1440.0
-            auto.mouse_click(int(1280 * scale), int(120 * scale))
+            auto.mouse_click(int(340 * scale), int(110 * scale))
             auto.sleep(1.0)
             auto.take_screenshot()
             if auto.find_element("mirror/road_in_mir/acquire_ego_gift_card.png", threshold=0.65):
