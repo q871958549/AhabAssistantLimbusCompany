@@ -16,7 +16,7 @@ from typing import Any, Callable
 import cv2
 import numpy as np
 
-from module.expert.extreme_battle import _detect_orange_gear_center
+from module.expert.extreme_battle import _battle_button_crop, _detect_orange_gear_center
 from module.expert.progress_watchdog import (
     NON_COMBAT_REJECT_MARKERS,
     SELECT_STRONG_MARKERS_EN,
@@ -461,10 +461,7 @@ def classify_mirror_screen(
                 scene="battle_select", confirm_pos=guided, confidence=0.95,
                 reason="guided_winrate", ocr_tokens=["伤害"],
             )
-        btn_crop = frame_bgr[
-            min(h - 1, int(round(1030 * scale))) : min(h, int(round(1405 * scale))),
-            min(w - 1, int(round(1920 * scale))) : min(w, int(round(2260 * scale))),
-        ]
+        btn_crop = _battle_button_crop(frame_bgr, scale, gear_center)
         btn_tokens, _ = _safe_ocr(btn_crop, ocr_fn=ocr_fn)
         btn_text = " ".join(btn_tokens)
 

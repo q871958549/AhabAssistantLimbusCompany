@@ -1861,14 +1861,10 @@ def _detect_screen_phase(frame: np.ndarray | None, scale: float, *, check_victor
         return "loading"
     h, w = frame.shape[:2]
 
-    # 极速快路径（<0.2ms）：仅当右下角橙色 START 齿轮出现时才对极小胜率按钮框跑 1 次 OCR；
-    # 战斗播片期间无橙色齿轮且 check_victory_ocr=False 时完全零 OCR 返回 animating，彻底消除空过回合 50s 阻塞。
+    # 仅当右下角有齿轮线索时才识读按钮。动画轮询未命中时跳过 OCR。
     gear_pt = _detect_orange_gear_center(frame, scale)
     if gear_pt is not None:
-        btn_crop = frame[
-            min(h - 1, int(round(1030 * scale))) : min(h, int(round(1405 * scale))),
-            min(w - 1, int(round(1920 * scale))) : min(w, int(round(2260 * scale))),
-        ]
+        btn_crop = _battle_button_crop(frame, scale, gear_pt)
         if btn_crop.size > 0:
             txt_btn = _default_ocr_text(btn_crop)
             if (
@@ -2003,6 +1999,46 @@ def _give_up_hopeless_battle(scale: float) -> bool:
     return triggered
 
 
+def _battle_button_crop(frame: np.ndarray, scale: float, gear: tuple[int, int]) -> np.ndarray:
+    # A fixed left edge at 1920 clips the first glyph on a six-slot board.
+    h, w = frame.shape[:2]
+    left = min(w - 1, round(1920 * scale), gear[0] + round(100 * scale))
+    top = min(h - 1, round(1030 * scale))
+    return frame[top:round(1405 * scale), left:round(2260 * scale)]
+
+
+def _unlit_battle_gear(frame: np.ndarray, scale: float) -> tuple[int, int] | None:
+    """Require the gear and both adjacent labels on a dim, stationary board."""
+    from module.expert.screen_state import _match_template_presence
+
+    # F13 TURN 25: the right gear moved to (1754, 1096). Orange alone
+    # missed it both before Enter and when checking for departure afterwards.
+    if frame.shape[0] < max(540, 1240 * scale) or frame.shape[1] < 2200 * scale or frame.shape[2] != 3:
+        return None
+    # Skip template matching on playback frames without the two gold labels.
+    left, top = round(1820 * scale), round(1020 * scale)
+    panel = frame[top:round(1240 * scale), left:round(2200 * scale)]
+    gold = cv2.inRange(panel, (50, 135, 207), (181, 232, 255))
+    min_ink = 320 * scale**2
+    if cv2.countNonZero(gold) < 2 * min_ink:
+        return None
+    roi = (round(1670 * scale), round(1000 * scale), round(1990 * scale), round(1200 * scale))
+    _, _, gear = _match_template_presence(
+        frame, "assets/images/default/share/battle/gear_right.png", threshold=0.90, roi=roi,
+    )
+    if gear is None:
+        return None
+    x, y = gear[0] - left, gear[1] - top
+    for dy in (-5, 74):
+        label = gold[
+            y + round((dy - 26) * scale) : y + round((dy + 26) * scale),
+            x + round(130 * scale) : x + round(234 * scale),
+        ]
+        if not label.size or not min_ink <= cv2.countNonZero(label) <= 2400 * scale**2:
+            return None
+    return gear
+
+
 def _detect_orange_gear_center(frame: np.ndarray | None, scale: float) -> tuple[int, int] | None:
     if frame is None or getattr(frame, "size", 0) == 0 or frame.ndim < 3:
         return None
@@ -2020,7 +2056,7 @@ def _detect_orange_gear_center(frame: np.ndarray | None, scale: float) -> tuple[
     orange = (rc > 180) & (gc > 85) & (gc < 175) & (bc < 80) & ((rc - bc) > 100)
     ys, xs = np.where(orange)
     if len(xs) < max(50, int(round(600 * scale * scale))):
-        return None
+        return _unlit_battle_gear(frame, scale)
     return (int(round(x1 + float(xs.mean()))), int(round(y1 + float(ys.mean()))))
 
 
@@ -2032,8 +2068,11 @@ def _assignment_target(
     if card:
         # The card template straddles the left edge of both controls.
         return round(card[0] + 50 * scale), round(card[1] + (42 if use_damage else -50) * scale)
-    if gear and 1750 <= gear[0] / scale <= 1960 and 1040 <= gear[1] / scale <= 1160:
-        return (round(2040 * scale), round(1170 * scale)) if use_damage else (round(2048 * scale), round(1085 * scale))
+    if gear and 1700 <= gear[0] / scale <= 1960 and 1040 <= gear[1] / scale <= 1160:
+        # Both controls move with the matched gear. Fixed X=2048 is outside
+        # the six-slot button, which ends at X=2030.
+        dx, dy = (212, 74) if use_damage else (220, -11)
+        return gear[0] + round(dx * scale), gear[1] + round(dy * scale)
 
     # Special layouts may lack both templates. Only accept a unique visible label.
     from module.expert.screen_state import _safe_ocr
@@ -2065,7 +2104,7 @@ def _click_winrate_and_start(
     # The extreme loop captures BGR frames directly. auto.find_element would
     # instead search auto.screenshot, which can still be from a prior turn.
     def button(frame: np.ndarray, name: str) -> tuple[int, int] | None:
-        roi = (round(1700 * scale), round(990 * scale), round(2270 * scale), round(1440 * scale))
+        roi = (round(1670 * scale), round(990 * scale), round(2270 * scale), round(1440 * scale))
         return _match_template_presence(
             frame, f"assets/images/default/share/battle/{name}.png", roi=roi,
         )[2]

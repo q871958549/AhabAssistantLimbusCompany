@@ -1156,6 +1156,52 @@ def test_no_extra_glare_reads_for_complete_or_ambiguous_labels(labels, expected)
     assert eb._read_wave_turn(frame, ocr_fn=lambda _: next(reads)) == expected
 
 
+@pytest.mark.parametrize("scale", [0.5, 0.75, 1.0])
+def test_six_slot_board_requires_both_labels_when_orange_is_missing(monkeypatch, scale):
+    import cv2
+    import numpy as np
+
+    import module.expert.extreme_battle as eb
+    from module.expert import screen_state as ss
+
+    # F13 wave 2 TURN 25. One portrait, six actions. The entire button
+    # stack shifted left and the unlit gear fell below the orange threshold.
+    template = ss._get_template("assets/images/default/share/battle/gear_right.png")
+    h, w = template.shape[:2]
+    base = np.zeros((1440, 2560, 3), dtype=np.uint8)
+    base[1096-h//2:1096-h//2+h, 1754-w//2:1754-w//2+w] = template
+
+    def resized():
+        return cv2.resize(base, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+
+    monkeypatch.setattr(eb, "_dismiss_battle_detail_drawer_if_present", lambda *_: False)
+    monkeypatch.setattr(eb.time, "sleep", lambda *_: None)
+    monkeypatch.setattr(eb, "_default_ocr_text", lambda _: "胜率 伤害")
+    clicks = []
+    monkeypatch.setattr(eb, "auto", SimpleNamespace(mouse_click=lambda *xy: clicks.append(xy)))
+    assert eb._detect_orange_gear_center(resized(), scale) is None
+    base[1081:1101, 1900:1976] = (100, 193, 254)
+    assert eb._detect_orange_gear_center(resized(), scale) is None
+    base[1160:1180, 1900:1976] = (100, 193, 254)
+    board = resized()
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **kw: board)
+    assert eb._manual_chain_ready(scale)
+    assert eb._submission_state(board, scale) == "select"
+    assert eb._submission_state(board, scale, verify_only=True) == "pending"
+    for damage, y in [(False, 1091), (True, 1170)]:
+        assert eb._click_winrate_and_start(scale, use_damage=damage, press_start=False)
+        x_hit, y_hit = clicks[-1]
+        assert 1890 < x_hit / scale < 1990 and abs(y_hit / scale - y) < 13
+
+    # Labels alone never authorize the fallback, nor does an old gear after playback.
+    base[:, :1880] = 0
+    assert eb._detect_orange_gear_center(resized(), scale) is None
+    frames = iter([board, board, np.zeros_like(board)])
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **kw: next(frames))
+    assert eb._click_winrate_and_start(scale)
+    assert abs(clicks[-1][0] / scale - 1754) <= 2
+
+
 @pytest.mark.parametrize(("assigned", "ready"), [(True, True), (False, True), (True, False)])
 def test_same_rejected_turn_never_repeats_low_hp_toggle(tracked_extreme, monkeypatch, assigned, ready):
     eb = tracked_extreme.eb
