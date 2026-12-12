@@ -163,6 +163,17 @@ class BattleTimeBudget:
     resyncs: int = 0
     _pending: tuple[int, int, int] | None = None
     exit_scene: str | None = None
+    deadline_kind: str | None = None
+
+    def evidence(self, now: float) -> dict[str, Any]:
+        """Expose only accepted HUD readings. Never advance a clock from a submission."""
+        return {
+            "last_wave_turn": self.last_marker,
+            "verified_advances": self.advances,
+            "last_advance_age_sec": round(max(0.0, now - self.last_advance), 2) if self.advances else None,
+            "hard_limit_remaining_sec": round(max(0.0, self.started + BATTLE_HARD_LIMIT_SEC - now), 2),
+            "deadline_kind": self.deadline_kind,
+        }
 
     @staticmethod
     def _next(old: tuple[int, int, int], new: tuple[int, int, int]) -> bool:
@@ -211,8 +222,15 @@ class BattleTimeBudget:
         deadline = start_time + timeout
         if self.advances >= 2:
             deadline = max(deadline, self.last_advance + 180)
-        if now >= min(deadline, self.started + BATTLE_HARD_LIMIT_SEC):
+        hard_limit = self.started + BATTLE_HARD_LIMIT_SEC
+        if now >= min(deadline, hard_limit):
             self.expired = True
+            if hard_limit <= deadline:
+                self.deadline_kind = "hard_limit"
+            elif deadline > start_time + timeout:
+                self.deadline_kind = "progress_window"
+            else:
+                self.deadline_kind = "stage_timeout"
             raise BattleDeadlineReached(
                 f"elapsed={now - self.started:.1f}s marker={self.last_marker} advances={self.advances}"
             )
@@ -255,6 +273,7 @@ class ProgressHeartbeat:
         self._last_battle_turn: int = 0
         self._last_battle_sig: str = ""
         self._same_sig_streak: int = 0
+        self.battle_budget: BattleTimeBudget | None = None
 
     def mark_progress(
         self,
@@ -343,6 +362,8 @@ class ProgressHeartbeat:
         }
         if self.modules_before is not None:
             snap["modules_before"] = self.modules_before
+        if self.battle_budget is not None and self.scene in {"battle", "extreme_battle"}:
+            snap["battle"] = self.battle_budget.evidence(t)
         return snap
 
     def record_turn_progress(

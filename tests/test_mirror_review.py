@@ -670,6 +670,7 @@ def test_f11_time_budget_requires_real_turn_advances_and_has_hard_limit():
     assert budget.advances == 1
     with pytest.raises(cycle.BattleDeadlineReached):
         budget.check(0, 1200, 1201)
+    assert budget.deadline_kind == "stage_timeout"
 
     active = cycle.BattleTimeBudget(0)
     for ts, wave, turn in [(1030, "1/3", "18"), (1090, "1/3", "19"), (1180, "2/3", "1")]:
@@ -678,11 +679,47 @@ def test_f11_time_budget_requires_real_turn_advances_and_has_hard_limit():
     active.check(0, 1200, 1300)
     with pytest.raises(cycle.BattleDeadlineReached):
         active.check(0, 1200, 1360)
+    assert active.deadline_kind == "progress_window"
     capped = cycle.BattleTimeBudget(0)
     for i in range(1, 4):
         capped.observe("2/3", str(i), 1760 + i)
     with pytest.raises(cycle.BattleDeadlineReached):
         capped.check(400, 1200, 1800)
+    assert capped.evidence(1800) == dict(deadline_kind="hard_limit", hard_limit_remaining_sec=0,
+                                         last_advance_age_sec=37, verified_advances=2, last_wave_turn=(2, 3, 3))
+
+
+def test_fallback_reports_observed_turn_separately_from_submission_and_clears_on_exit(tmp_path):
+    beat = cycle.ProgressHeartbeat(tmp_path / "last_progress.json")
+    mirror = SimpleNamespace(floor=13, battle_total_time=0, progress_heartbeat=beat)
+
+    def fight():
+        budget = mirror._battle_budget
+        t = budget.started
+        budget.observe("2/4", "27", t)
+        assert budget.evidence(t)["last_advance_age_sec"] is None
+        budget.observe("2/4", "28", t + 20)
+        budget.observe("2/4", "92", t + 35)
+        beat.record_turn_progress(scene="extreme_battle", floor=13, turn=37, action="fallback_turn_submit", now=t + 40)
+        saved = review.read_json(beat.path)
+        assert saved["battle"]["last_wave_turn"] == [2, 4, 28]
+        assert saved["battle"]["last_advance_age_sec"] == 20
+        assert saved["battle"]["hard_limit_remaining_sec"] == 1760
+        assert saved["battle"]["verified_advances"] == saved["progress_seq"] == 1
+        assert "turn 37" in saved["detail"]
+        assert not beat.record_turn_progress(scene="extreme_battle", floor=13, turn=37, now=t + 41)
+        assert beat.snapshot(t + 50)["battle"]["last_advance_age_sec"] == 30
+        assert beat.progress_seq == 1
+
+    mirror._fight = fight
+    events = []
+    cycle.watch_battles(mirror, events)
+    mirror._fight()
+    assert events[0]["last_wave_turn"] == (2, 4, 28)
+    assert events[0]["deadline_kind"] is None
+    assert "battle" not in beat.snapshot()
+    beat.mark_progress("shop", floor=13)
+    assert "battle" not in review.read_json(beat.path)
 
 
 def test_f11_cumulative_turns_across_waves_keep_a_live_battle_running():

@@ -67,6 +67,8 @@ def watch_battles(mirror: Any, events: list[dict[str, Any]]) -> None:
         if hasattr(mirror, "_consecutive_battle_stalls"):
             mirror._consecutive_battle_stalls = 0
         mirror._battle_budget = budget
+        heartbeat = mirror.progress_heartbeat
+        heartbeat.battle_budget = budget
         try:
             result = fight()
         except BattleDeadlineReached:
@@ -76,6 +78,7 @@ def watch_battles(mirror: Any, events: list[dict[str, Any]]) -> None:
             result = None
         finally:
             mirror._battle_budget = None
+            heartbeat.battle_budget = None
         elapsed = mirror.battle_total_time - before
         # Older standard battles lack a timeout flag. A full timeout window with
         # zero verified turn advances is also evidence of a stalled dispatch.
@@ -92,8 +95,7 @@ def watch_battles(mirror: Any, events: list[dict[str, Any]]) -> None:
             "floor": int(mirror.floor or 0),
             "elapsed_sec": round(elapsed, 2),
             "turn_advances": turns,
-            "verified_advances": budget.advances,
-            "last_wave_turn": budget.last_marker,
+            **budget.evidence(time.time()),
             "recent_wave_turns": budget.recent_markers,
             "wave_resyncs": budget.resyncs,
             "deadline_reached": budget.expired,
