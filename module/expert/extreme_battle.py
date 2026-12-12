@@ -1993,6 +1993,27 @@ def _click_winrate_and_start(
         pass
 
 
+def _submission_state(frame: np.ndarray | None, scale: float, *, verify_only: bool = False) -> str:
+    """Only report a departure on an unobstructed frame. Never click through a drawer."""
+    if frame is None:
+        return "unverified"
+    # The enemy info drawer hides the START gear exactly like playback. Close
+    # it, then let the main loop reacquire the board before another input.
+    if _dismiss_battle_detail_drawer_if_present(frame, scale):
+        return "unverified"
+    if verify_only:
+        # After the last input we only need to check whether START vanished.
+        # Do not consume the next phase or use missing button text as success.
+        return "pending" if _detect_orange_gear_center(frame, scale) else "departed"
+    if _detect_screen_phase is _ORIG_DETECT_SCREEN_PHASE:
+        if _detect_orange_gear_center(frame, scale) is None:
+            return "departed"
+        phase = _detect_screen_phase(frame, scale, check_victory_ocr=False)
+        # A failed button OCR while the gear remains is inconclusive.
+        return "select" if phase == "select" else "unverified"
+    return "select" if _detect_screen_phase(frame, scale) == "select" else "departed"
+
+
 def _submit_battle_turn(
     scale: float,
     *,
@@ -2004,23 +2025,12 @@ def _submit_battle_turn(
     - preserve_manual_chain=True 且 same_turn_streak < 2 时首轮仅点 START 齿轮以保护手动 E.G.O；
     - 若提交后仍停留在选牌界面，返回 False 驱动外层 submit_failed_streak 升级补链，绝不依赖易被遮挡的 TURN 文字。
     """
-    def _is_still_select(frame_chk: np.ndarray | None) -> bool:
-        if frame_chk is None:
-            return False
-        if _detect_screen_phase is _ORIG_DETECT_SCREEN_PHASE:
-            # 橙色齿轮已消失说明本回合已顺利切入交战动画，免跑后续 OCR
-            if _detect_orange_gear_center(frame_chk, scale) is None:
-                return False
-            return _detect_screen_phase(frame_chk, scale, check_victory_ocr=False) == "select"
-        return _detect_screen_phase(frame_chk, scale) == "select"
-
     auto.input_handler.key_press("return")
     time.sleep(1.2)
-    check_frame = _safe_color_screenshot(retries=1)
-    if check_frame is None:
+    state = _submission_state(_safe_color_screenshot(retries=1), scale)
+    if state == "unverified":
         return False
-    still_select = _is_still_select(check_frame)
-    if not still_select:
+    if state == "departed":
         time.sleep(1.8)
         return True
 
@@ -2034,24 +2044,23 @@ def _submit_battle_turn(
     else:
         auto.input_handler.key_press("return")
         time.sleep(0.9)
-        check_frame2 = _safe_color_screenshot(retries=1)
-        if _is_still_select(check_frame2):
+        state = _submission_state(_safe_color_screenshot(retries=1), scale)
+        if state == "unverified":
+            return False
+        if state == "select":
             _click_winrate_and_start(
                 scale,
                 use_damage=False,
                 click_winrate=allow_winrate,
             )
     time.sleep(1.8)
-    final_frame = _safe_color_screenshot(retries=1)
-    if final_frame is None:
-        return False
-    if _detect_orange_gear_center(final_frame, scale) is None or not _is_still_select(final_frame):
+    state = _submission_state(_safe_color_screenshot(retries=1), scale, verify_only=True)
+    if state == "departed":
         return True
-    if same_turn_streak >= 3:
+    if state == "pending" and same_turn_streak >= 3:
         # Confirm the final strike on a second frame without another input.
         time.sleep(0.6)
-        confirm = _safe_color_screenshot(retries=2)
-        return confirm is not None and not _is_still_select(confirm)
+        return _submission_state(_safe_color_screenshot(retries=2), scale, verify_only=True) == "departed"
     return False
 
 

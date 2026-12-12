@@ -348,6 +348,49 @@ def test_f11_fallback_uses_current_button_and_rechecks_after_winrate(monkeypatch
     assert clicks == [(340, 110)] and not keys
 
 
+def test_drawer_does_not_acknowledge_a_submit_or_trigger_blind_retries(monkeypatch) -> None:
+    from module.expert import screen_state
+
+    select = np.ones((12, 16, 3), dtype=np.uint8)
+    drawer = np.zeros_like(select)
+    keys: list[str] = []
+    clicks = []
+    monkeypatch.setattr(eb.time, "sleep", lambda *_a: None)
+    monkeypatch.setattr(eb.auto.input_handler, "key_press", keys.append)
+    monkeypatch.setattr(eb, "_click_winrate_and_start", lambda *a, **kw: clicks.append(kw))
+    monkeypatch.setattr(eb, "_detect_orange_gear_center", lambda f, s: (2, 2) if f is select else None)
+    monkeypatch.setattr(eb, "_default_ocr_text", lambda _crop: "START")
+    monkeypatch.setattr(screen_state, "detect_battle_detail_drawer_bgr",
+                        lambda f: (f is drawer, ["观察等级", "浏览图鉴"] if f is drawer else []))
+    for streak, samples, returns, actions in [
+        (0, [drawer, select], 1, 0),
+        (0, [select, drawer, select], 2, 0),
+        (2, [select, drawer, select], 1, 1),
+        (3, [select, select, drawer, select], 1, 1),
+    ]:
+        keys.clear()
+        clicks.clear()
+        frames = iter(samples)
+        monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **kw: next(frames))
+        assert eb._submit_battle_turn(1.0, same_turn_streak=streak) is False
+        assert keys == ["return"] * returns + ["escape"]
+        assert len(clicks) == actions
+        assert next(frames, None) is None
+
+
+def test_gear_without_legible_buttons_is_not_playback(monkeypatch) -> None:
+    frame = np.ones((12, 16, 3), dtype=np.uint8)
+    monkeypatch.setattr(eb, "_dismiss_battle_detail_drawer_if_present", lambda *_a: False)
+    monkeypatch.setattr(eb, "_detect_orange_gear_center", lambda *_a: (2, 2))
+    monkeypatch.setattr(eb, "_default_ocr_text", lambda _crop: "")
+    assert eb._submission_state(frame, 1.0) == "unverified"
+    monkeypatch.setattr(eb, "_default_ocr_text", lambda _crop: "START")
+    assert eb._submission_state(frame, 1.0) == "select"
+    monkeypatch.setattr(eb, "_detect_orange_gear_center", lambda *_a: None)
+    assert eb._submission_state(frame, 1.0) == "departed"
+    assert eb._submission_state(None, 1.0) == "unverified"
+
+
 def test_fourth_submit_waits_for_delayed_playback_without_more_input(monkeypatch) -> None:
     select = np.ones((8, 8, 3), dtype=np.uint8)
     playing = np.zeros_like(select)
