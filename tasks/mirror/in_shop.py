@@ -252,6 +252,7 @@ def _is_refresh_button_disabled(
     remaining_money: int | None = None,
     *,
     reserve_after: int = MIN_BUY_AFTER_REFRESH,
+    max_cost: int = 500,
 ) -> bool:
     """Detect disabled/exhausted/unaffordable shop refresh buttons via dimmed RGB, red Cost, and OCR."""
     if not btn_pos:
@@ -264,7 +265,7 @@ def _is_refresh_button_disabled(
         scale,
         remaining_money=remaining_money,
         min_cost=50,
-        max_cost=500,
+        max_cost=max_cost,
         reserve_after=reserve_after,
     )
 
@@ -439,6 +440,7 @@ class Shop:
         self.ignore_shop = team_setting.ignore_shop  # 忽略的商店楼层
 
         self.aggressive_also_enhance = team_setting.aggressive_also_enhance  # 激进合成期间也升级饰品
+        self.endless_rich_shop = False  # 15 牢运行时开关：高经费放宽刷新上限并采购低级狗粮用于合成
 
         self.fuse_IV = False
         self.fuse_second_IV = False
@@ -681,8 +683,10 @@ class Shop:
             _sync_budget()
             return False
 
-        def _buy_system_gifts(system_name: str) -> None:
+        def _buy_system_gifts(system_name: str, *, min_reserve: int | None = None) -> None:
             if not _can_afford_buying():
+                return
+            if min_reserve is not None and 0 <= budget["cost"] < min_reserve:
                 return
             system_gift = auto.find_element(
                 f"mirror/shop/enhance_gifts/shop_{system_name}.png",
@@ -694,6 +698,8 @@ class Shop:
                 return
             for gift in sort_points(system_gift):
                 if not _can_afford_buying():
+                    return
+                if min_reserve is not None and 0 <= budget["cost"] < min_reserve:
                     return
                 if _slot_visited(gift) or _is_shop_slot_purchased(auto.screenshot, gift, scale) or _card_too_expensive(gift):
                     _mark_visited(gift)
@@ -709,7 +715,7 @@ class Shop:
                     continue
                 _attempt_purchase_selected()
 
-        def _buy_visible_shelf(rich_floor: bool = False, super_rich: bool = False) -> None:
+        def _buy_visible_shelf(rich_floor: bool = False, super_rich: bool = False, ultra_rich: bool = False) -> None:
             if not _can_afford_buying():
                 return
             if self.shopping_strategy is False or (
@@ -758,7 +764,8 @@ class Shop:
                             continue
                         if isinstance(tier_matches, tuple):
                             tier_matches = [tier_matches]
-                        for t_pos in sort_points(list(tier_matches))[:3]:
+                        tier_limit = 6 if ultra_rich else 3
+                        for t_pos in sort_points(list(tier_matches))[:tier_limit]:
                             if not _can_afford_buying():
                                 return
                             if (
@@ -817,6 +824,22 @@ class Shop:
                     ):
                         _buy_system_gifts(syn_sys)
 
+            # 15 牢高经费（>=2500）且开启激进合成时：采购其余体系低级饰品作合成狗粮，并保留 1500 经费给后续强化/治疗
+            if (
+                ultra_rich
+                and bool(getattr(self, "endless_rich_shop", False))
+                and self.fuse_aggressive_switch
+                and (
+                    self.shopping_strategy is False
+                    or (self.shopping_strategy and self.shopping_strategy_select in (2, 4, 5))
+                )
+            ):
+                fodder_reserve = 1500
+                for fodder_sys in ("burn", "rupture", "sinking", "charge", "pierce", "blunt"):
+                    if fodder_sys == self.system or (self.second_system and fodder_sys == self.second_system_select):
+                        continue
+                    _buy_system_gifts(fodder_sys, min_reserve=fodder_reserve)
+
         log.debug("开始执行饰品购买模块")
         keyword_refresh_count = 0
         normal_refresh_count = 0
@@ -824,11 +847,16 @@ class Shop:
         normal_refresh_exhausted = False
         eff_kw_max = self.max_keyword_refresh
         eff_norm_max = self.max_normal_refresh
-        max_outer_passes = 10
+        endless_rich = bool(getattr(self, "endless_rich_shop", False))
+        max_outer_passes = 16 if endless_rich else 10
         outer_passes = 0
-        shop_deadline = time.monotonic() + 90.0
+        shop_deadline = time.monotonic() + (150.0 if endless_rich else 90.0)
         while outer_passes < max_outer_passes and time.monotonic() < shop_deadline:
             outer_passes += 1
+            advisor_hb = getattr(self, "expert_advisor", None)
+            pb_handler = getattr(advisor_hb, "progress_heartbeat", None) if advisor_hb else None
+            if pb_handler is not None:
+                pb_handler.touch("shop", detail=f"buy_gifts pass {outer_passes}")
             if auto.take_screenshot() is None:
                 continue
 
@@ -839,7 +867,8 @@ class Shop:
                 break
             rich_floor = page_cost >= 1000
             super_rich = page_cost >= 1800
-            _buy_visible_shelf(rich_floor=rich_floor, super_rich=super_rich)
+            ultra_rich = endless_rich and page_cost >= 2500
+            _buy_visible_shelf(rich_floor=rich_floor, super_rich=super_rich, ultra_rich=ultra_rich)
             for _ in range(3):
                 if not _can_afford_buying():
                     break
@@ -849,7 +878,7 @@ class Shop:
                 if not _scroll_shop_shelf_down(scale):
                     break
                 visited_slots.clear()
-                _buy_visible_shelf(rich_floor=rich_floor, super_rich=super_rich)
+                _buy_visible_shelf(rich_floor=rich_floor, super_rich=super_rich, ultra_rich=ultra_rich)
 
             if retry() is False:
                 raise self.RestartGame()
@@ -862,6 +891,18 @@ class Shop:
                 eff_kw_max = max(eff_kw_max, 4)
             if self.max_normal_refresh > 0 and my_remaining_money >= 1500:
                 eff_norm_max = max(eff_norm_max, 4)
+            if endless_rich:
+                if self.max_keyword_refresh > 0 and my_remaining_money >= 4500:
+                    eff_kw_max = max(eff_kw_max, 8)
+                elif self.max_keyword_refresh > 0 and my_remaining_money >= 2500:
+                    eff_kw_max = max(eff_kw_max, 6)
+                if self.max_normal_refresh > 0 and my_remaining_money >= 4500:
+                    eff_norm_max = max(eff_norm_max, 8)
+                elif self.max_normal_refresh > 0 and my_remaining_money >= 2500:
+                    eff_norm_max = max(eff_norm_max, 6)
+
+            refresh_max_cost = 800 if (endless_rich and my_remaining_money >= 2500) else 500
+            refresh_reserve = max(min_refresh_reserve, 400) if (endless_rich and my_remaining_money >= 2500) else min_refresh_reserve
 
             eff_norm_floor = max(MIN_NORMAL_REFRESH_BUDGET, min_refresh_reserve + 100)
             eff_kw_floor = max(MIN_KEYWORD_REFRESH_BUDGET, min_refresh_reserve + 150)
@@ -889,7 +930,8 @@ class Shop:
                     kw_btn,
                     scale,
                     remaining_money=my_remaining_money,
-                    reserve_after=min_refresh_reserve,
+                    reserve_after=refresh_reserve,
+                    max_cost=refresh_max_cost,
                 ):
                     keyword_refresh_exhausted = True
                 else:
@@ -945,7 +987,8 @@ class Shop:
                     norm_btn,
                     scale,
                     remaining_money=my_remaining_money,
-                    reserve_after=min_refresh_reserve,
+                    reserve_after=refresh_reserve,
+                    max_cost=refresh_max_cost,
                 ):
                     normal_refresh_exhausted = True
                     break
@@ -2115,8 +2158,12 @@ class Shop:
         piece_enhanced = False
         stale_count = 0
         scrolled_down = False
-        enhance_deadline = time.monotonic() + 90.0
+        enhance_deadline = time.monotonic() + (120.0 if bool(getattr(self, "endless_rich_shop", False)) else 90.0)
         while time.monotonic() < enhance_deadline:
+            advisor_hb = getattr(self, "expert_advisor", None)
+            pb_handler = getattr(advisor_hb, "progress_heartbeat", None) if advisor_hb else None
+            if pb_handler is not None:
+                pb_handler.touch("shop", detail="enhance_gifts step")
             if auto.take_screenshot() is None:
                 continue
 

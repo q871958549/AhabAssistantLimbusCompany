@@ -1092,3 +1092,78 @@ def test_after_fuse_IV_dual_tier_IV_completion(monkeypatch) -> None:
     assert shop.fuse_aggressive_switch is False
     assert any("双体系四级饰品均已合成" in m for m in infos)
     assert not any("设置出错" in m for m in infos)
+
+
+def test_endless_rich_shop_buys_fodder_with_reserve_and_relaxes_refreshes(monkeypatch) -> None:
+    """15F endless_rich_shop mode buys low-tier fodder above 1500 reserve and relaxes refreshes up to 8 at >=4500."""
+    _mod, shop, fake_auto, clicks, _elem_clicks, _scrolls = _load_in_shop(monkeypatch)
+    shop.endless_rich_shop = True
+    shop.fuse_aggressive_switch = True
+    shop.max_keyword_refresh = 1
+    shop.max_normal_refresh = 0
+    shop.system = "bleed"
+    shop.second_system = True
+    shop.second_system_select = "slash"
+    shop.second_system_action = [1, 1, 1, 1]
+    monkeypatch.setattr(shop, "replacement_skill", lambda: None)
+
+    # First pass at 5200 Cost -> buys charge fodder, then refreshes up to 8 passes before Cost drops
+    costs = iter([5200, 5050, 5050, 4900, 4900, 4750, 4750, 4600, 4600, 4550, 4550, 4520, 4520, 4510, 4510, 4505, 4505, 1100, 1100])
+    monkeypatch.setattr(shop, "_get_cost", lambda **_kw: next(costs, 1100))
+
+    fake_auto.screenshot = _make_shelf_img(draw_arrow=False, fill=200)
+    fake_auto.find_map["mirror/shop/enhance_gifts/shop_charge.png"] = [[(920, 320)]] + [None] * 20
+    fake_auto.click_map["mirror/shop/purchase_assets.png"] = [True] * 3
+    fake_auto.find_map["mirror/shop/refresh_keyword_assets.png"] = [(800, 100)]
+    fake_auto.find_map["mirror/shop/keyword/keyword_bleed.png"] = [(500, 250)]
+    fake_auto.find_map["mirror/shop/keyword/keyword_slash.png"] = [(600, 250)]
+    fake_auto.click_map["mirror/shop/refresh_keyword_confirm_assets.png"] = [True] * 12
+    fake_auto.find_map["mirror/shop/refresh_keyword_confirm_assets.png"] = [None]
+
+    shop.buy_gifts()
+    assert (920, 320) in clicks
+    assert clicks.count((800, 100)) == 8
+
+
+def test_endless_rich_shop_fodder_respects_1500_reserve_and_runs_enhance_after_fuse(monkeypatch) -> None:
+    """Fodder buying stops when Cost < 1500; in_shop executes enhance_gifts when aggressive_also_enhance=True."""
+    _mod, shop, fake_auto, clicks, _elem_clicks, _scrolls = _load_in_shop(monkeypatch)
+    shop.endless_rich_shop = True
+    shop.fuse_aggressive_switch = True
+    shop.aggressive_also_enhance = True
+    shop.do_not_enhance = False
+    shop.max_keyword_refresh = 0
+    shop.max_normal_refresh = 0
+    shop.system = "bleed"
+    shop.second_system = True
+    shop.second_system_select = "slash"
+    shop.second_system_action = [1, 1, 1, 1]
+    monkeypatch.setattr(shop, "replacement_skill", lambda: None)
+
+    # Cost starts at 2600 -> buys first fodder (burn), budget drops to 1400 (<1500 reserve) -> skips charge fodder!
+    costs = iter([2600, 1400, 1400, 1400])
+    monkeypatch.setattr(shop, "_get_cost", lambda **_kw: next(costs, 1400))
+    fake_auto.screenshot = _make_shelf_img(draw_arrow=False, fill=200)
+    fake_auto.find_map["mirror/shop/enhance_gifts/shop_burn.png"] = [[(640, 320)]]
+    fake_auto.find_map["mirror/shop/enhance_gifts/shop_charge.png"] = [[(920, 320)]]
+    fake_auto.click_map["mirror/shop/purchase_assets.png"] = [True, True]
+
+    shop.buy_gifts()
+    assert (640, 320) in clicks
+    assert (920, 320) not in clicks
+
+    # Now verify in_shop calls both fuse_gift and enhance_gifts when aggressive_also_enhance=True
+    stages: list[str] = []
+    shop.skill_replacement = False
+    shop.do_not_heal = True
+    shop.do_not_sell = True
+    shop.do_not_buy = True
+    shop.do_not_fuse = False
+    shop.fuse_switch = True
+    monkeypatch.setattr(shop, "fuse_gift", lambda: stages.append("fuse"))
+    monkeypatch.setattr(shop, "enhance_gifts", lambda: stages.append("enhance"))
+    fake_auto.find_map["mirror/shop/shop_coins_assets.png"] = [(100, 100)]
+    fake_auto.find_map["mirror/road_in_mir/legend_assets.png"] = [(50, 50)]
+    shop.in_shop(layer=11)
+    assert stages == ["fuse", "enhance"]
+

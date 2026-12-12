@@ -612,6 +612,10 @@ def main() -> int:
     team_setting.reward_cards_select = 0
     team_setting.shopping_strategy = False
     team_setting.aggressive_save_systems = True
+    if args.mode == "endless_15f":
+        # 仅在 15 牢运行时内存开启激进合成后同步强化，不回写磁盘 config.yaml
+        team_setting.aggressive_also_enhance = True
+        team_setting.do_not_enhance = False
     team_setting.after_level_IV = True
     team_setting.after_level_IV_select = 2
     team_setting.second_system_action = [1, 1, 1, 1]
@@ -628,6 +632,7 @@ def main() -> int:
     m.expert_advisor.hard_mode = m.hard_mode
     m.expert_advisor.health_gate.use_starlight = False
     m.shop.expert_advisor = m.expert_advisor
+    m.shop.endless_rich_shop = args.mode == "endless_15f"
     m.settle_on_hopeless = True
     m._entry_starlight_shot_path = str(out_dir / "starlight_entry.png")
     if int(args.start_floor) > 0:
