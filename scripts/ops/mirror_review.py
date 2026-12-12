@@ -130,6 +130,22 @@ def save_case(run_dir: Path, summary: dict, commit: str | None, previous_issue: 
 
 def replay_case(case: dict) -> bool:
     events = case["battles"]
+    # Older cases predate exit evidence. For new events, reject a contradictory
+    # verdict even when it did not trigger a second stall on the same floor.
+    for event in events:
+        if "exit_scene" not in event and "fallback_recovered" not in event:
+            continue
+        exit_scene = event["exit_scene"]
+        recovered = event["fallback_recovered"]
+        if exit_scene not in (None, "mirror_map", "reward_card", "gift_card") or type(recovered) is not bool:
+            return False
+        if recovered and exit_scene is None:
+            return False
+        if event["deadline_reached"]:
+            if recovered or event["stalled"] is not True:
+                return False
+        elif exit_scene is not None and event["stalled"] is not False:
+            return False
     repeated = any(repeated_stall(events[i - 1:i + 1]) for i in range(1, len(events)))
     deadline = any(event.get("deadline_reached") for event in events)
     return (

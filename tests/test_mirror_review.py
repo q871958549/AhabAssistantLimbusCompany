@@ -647,6 +647,22 @@ def test_fallback_streak_uses_final_scene_and_same_floor(tmp_path, monkeypatch, 
     assert mirror._last_battle_stalled is (scene is None)
     assert len(events) == 2 and all(e["stalled"] is (scene is None) for e in events)
     assert all(e["fallback_recovered"] is bool(scene) and e["exit_scene"] == scene for e in events)
+    outcome = "stuck_repeated_battle" if scene is None and second_floor == 11 else "timeout"
+    review.save_case(tmp_path, {"outcome": outcome, "battle_events": events}, BASE)
+    assert review.replay_case(review.read_json(tmp_path / "review-case.json"))
+
+
+@pytest.mark.parametrize("change", [
+    {"stalled": True},
+    {"exit_scene": None},
+    {"exit_scene": "unknown"},
+    {"fallback_recovered": "false"},
+])
+def test_replay_rejects_contradictory_recovery_even_across_floors(tmp_path, change):
+    win = dict(floor=11, stalled=False, deadline_reached=False, exit_scene="reward_card", fallback_recovered=True)
+    events = [dict(win, **change), dict(floor=12, stalled=True)]
+    review.save_case(tmp_path, {"outcome": "timeout", "battle_events": events}, BASE)
+    assert not review.replay_case(review.read_json(tmp_path / "review-case.json"))
 
 
 def test_stalled_extreme_fallback_preserves_game_and_writes_evidence(tmp_path, monkeypatch):
