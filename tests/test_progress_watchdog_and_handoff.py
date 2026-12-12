@@ -988,5 +988,28 @@ def test_resolve_analyst_session_strict_pin_and_routing(monkeypatch: pytest.Monk
     assert mirror_loop.resolve_analyst_session() is None
 
 
+def test_package_handoff_recovers_commit_from_summary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """When state lacks commit_at_launch, package_handoff recovers commit from summary or falls back cleanly."""
+    import subprocess
+
+    from scripts.ops import mirror_loop
+
+    run_dir = tmp_path / "run_20261212_153944"
+    run_dir.mkdir(parents=True)
+    summary_file = run_dir / "cycle_summary.json"
+    summary_file.write_text(json.dumps({"outcome": "stuck", "commit": "4d902f91abc"}), encoding="utf-8")
+
+    monkeypatch.setattr(mirror_loop, "LOOP_DIR", tmp_path)
+    monkeypatch.setattr(mirror_loop, "latest_summary", lambda s: {"outcome": "stuck"})
+    monkeypatch.setattr(mirror_loop, "_run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "4d902f9 test", ""))
+
+    state = {"run_dir": str(run_dir)}
+    bundle_path = mirror_loop.package_handoff(state)
+    assert bundle_path is not None
+    content = bundle_path.read_text(encoding="utf-8")
+    assert "4d902f91abc" in content
+
+
+
 
 

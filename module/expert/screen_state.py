@@ -487,6 +487,30 @@ def classify_mirror_screen(
     # -------------------------------------------------------------------------
     # 5. shop (Mirror Shop)
     # -------------------------------------------------------------------------
+    # 5.0 排除「设置制约」/ 制约挑战界面（含"商店"字样被误判为 shop，需作为独立挑战配置弹窗处理）
+    top_left_check = frame_bgr[0 : min(h, int(round(220 * scale))), 0 : min(w, int(round(700 * scale)))]
+    tl_chk_tokens, _ = _safe_ocr(top_left_check, ocr_fn=ocr_fn)
+    tl_chk_text = " ".join(tl_chk_tokens)
+    if "制约" in tl_chk_text or "CONSTRAINT" in tl_chk_text.upper():
+        br_x1, br_y1 = int(w * 0.78), int(h * 0.82)
+        br_crop = frame_bgr[br_y1 : min(h, int(h * 0.98)), br_x1 : min(w, int(w * 0.98))]
+        br_tokens, br_centers = _safe_ocr(br_crop, ocr_fn=ocr_fn)
+        c_pos = None
+        for i_tok, tok_val in enumerate(br_tokens):
+            if any(k in tok_val for k in ("挑战", "CHALLENGE", "确定", "确认", "CONFIRM", "START")):
+                if i_tok < len(br_centers):
+                    c_pos = (br_centers[i_tok][0] + br_x1, br_centers[i_tok][1] + br_y1)
+                break
+        if c_pos is None:
+            c_pos = (int(round(2274 * scale)), int(round(1303 * scale)))
+        return ScreenState(
+            scene="challenge_constraints",
+            confirm_pos=c_pos,
+            confidence=0.95,
+            reason="challenge_constraints_screen",
+            ocr_tokens=tl_chk_tokens + br_tokens,
+        )
+
     shop_matched, s_score, s_pos = _match_template_presence(
         frame_bgr,
         "assets/images/default/share/mirror/shop/shop_coins_assets.png",

@@ -101,6 +101,7 @@ def _detect_in_dungeon_resume_scene() -> str | None:
                     "event",
                     "battle_select",
                     "map_road",
+                    "challenge_constraints",
                 }
                 if state.scene in valid_scenes:
                     return state.scene

@@ -110,7 +110,10 @@ def classify_screen(items: list[dict[str, Any]]) -> dict[str, Any]:
     is_loading = "nowloading" in nospc or "小贴士" in joined
     is_lobby_base = "玻璃窗" in joined and "驾驶席" in joined
     has_lobby_modal = any(k in joined for k in ("确认", "关闭", "今日不再显示", "领取", "公告"))
-    is_shop = "商店" in joined or ("强化" in joined and ("合成" in joined or "出售" in joined or "刷新" in joined))
+    is_challenge_constraints = "设置制约" in joined or "制约点数" in joined or ("制约" in joined and "挑战" in joined)
+    is_shop = not is_challenge_constraints and (
+        "商店" in joined or ("强化" in joined and ("合成" in joined or "出售" in joined or "刷新" in joined))
+    )
     is_event_choice = "进行判定" in joined or "查看判定" in joined or ("跳过" in joined and "选择" in joined)
     is_battle = (
         wave_hint is not None
@@ -141,6 +144,8 @@ def classify_screen(items: list[dict[str, Any]]) -> dict[str, Any]:
         scene = "loading"
     elif is_lobby_base:
         scene = "lobby_with_modal" if has_lobby_modal else "lobby"
+    elif is_challenge_constraints:
+        scene = "challenge_constraints"
     elif is_shop:
         scene = "shop"
     elif is_event_choice:

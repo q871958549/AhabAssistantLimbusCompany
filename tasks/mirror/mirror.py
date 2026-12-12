@@ -664,6 +664,50 @@ class Mirror:
             )
         return True
 
+    def _handle_challenge_constraints_if_present(self) -> bool:
+        """识别高层『设置制约 / 累计制约点数 / 挑战』界面，点击「挑战」推进并上报心跳。"""
+        shot = getattr(auto, "screenshot", None)
+        if shot is None:
+            shot = auto.take_screenshot()
+        if shot is None:
+            return False
+
+        arr = np.array(shot)
+        if arr.ndim < 2 or arr.size == 0:
+            return False
+
+        bgr = arr[:, :, ::-1] if arr.shape[-1] == 3 else arr
+        from module.expert.screen_state import classify_mirror_screen
+
+        state = classify_mirror_screen(bgr)
+        if state.scene != "challenge_constraints":
+            # 快速 OCR 兜底检测（防止模板/裁剪微小位移）
+            h, w = arr.shape[:2]
+            scale = h / 1440.0
+            tl_crop = arr[0 : int(h * 0.20), 0 : int(w * 0.35)]
+            res = ocr.run(tl_crop)
+            txts = [str(t) for t in (getattr(res, "txts", None) or [])]
+            joined_tl = " ".join(txts)
+            if "制约" not in joined_tl:
+                return False
+            target_pos = (int(round(2274 * scale)), int(round(1303 * scale)))
+        else:
+            target_pos = state.confirm_pos or (int(round(2274 * (arr.shape[0] / 1440.0))), int(round(1303 * (arr.shape[0] / 1440.0))))
+
+        log.info(f"[ChallengeConstraints] 识别到挑战制约配置界面，点击挑战确认位置 pos={target_pos}")
+        auto.mouse_click(target_pos[0], target_pos[1])
+        auto.sleep(1.5)
+        auto.take_screenshot()
+
+        # 心跳推进
+        if self.progress_heartbeat is not None:
+            self.progress_heartbeat.mark_progress(
+                "challenge_constraints",
+                floor=self.floor or 8,
+                detail=f"floor {self.floor or 8} challenge confirmed",
+            )
+        return True
+
     def _enter_hard_mode_if_needed(self):
         if self.normal_to_hard_floor > 0 and self.floor >= self.normal_to_hard_floor:
             self.hard_mode = True
@@ -1137,6 +1181,10 @@ class Mirror:
                 ev_dt = time.time() - t0
                 if self._record_scene_dispatch("event", ev_dt, detail=f"floor {self.floor}"):
                     break
+                continue
+
+            # 挑战制约配置（高层进入特殊节点/挑战关卡时的制约面板）
+            if self._handle_challenge_constraints_if_present():
                 continue
 
             # 商店事件（兼容已在治疗/单人复活/结果子界面断线续跑）
@@ -2637,4 +2685,6 @@ class Mirror:
 
     @begin_and_finish_time_log(task_name="镜牢商店")
     def in_shop(self):
+        if getattr(self, "expert_advisor", None) is not None:
+            self.expert_advisor.progress_heartbeat = getattr(self, "progress_heartbeat", None)
         self.shop.in_shop(self.floor)

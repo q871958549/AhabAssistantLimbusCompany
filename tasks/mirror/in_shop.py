@@ -2450,6 +2450,12 @@ class Shop:
                 if auto.take_screenshot() is None:
                     continue
 
+                # 商店内周期性上报心跳，避免长耗时商店操作（选饰品/强化/合成/治疗）触发看门狗
+                advisor_hb = getattr(self, "expert_advisor", None)
+                pb_handler = getattr(advisor_hb, "progress_heartbeat", None) if advisor_hb else None
+                if pb_handler is not None:
+                    pb_handler.touch("shop", floor=layer, detail="in_shop step")
+
                 if not auto.find_element("mirror/shop/shop_coins_assets.png"):
                     advisor_now = getattr(self, "expert_advisor", None)
                     hard_endless_shop_now = bool(getattr(advisor_now, "hard_mode", False)) and int(layer or 0) >= 6
@@ -2532,6 +2538,12 @@ class Shop:
                 # 自动截图
                 if auto.take_screenshot() is None:
                     continue
+
+                # 商店内周期性上报心跳，避免长耗时商店操作（选饰品/强化/合成/治疗）触发看门狗
+                advisor_hb = getattr(self, "expert_advisor", None)
+                pb_handler = getattr(advisor_hb, "progress_heartbeat", None) if advisor_hb else None
+                if pb_handler is not None:
+                    pb_handler.touch("shop", floor=layer, detail="in_shop step")
 
                 if retry() is False:
                     raise self.RestartGame()

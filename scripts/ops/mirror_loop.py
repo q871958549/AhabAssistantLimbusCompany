@@ -304,11 +304,22 @@ def package_handoff(state: dict) -> Path | None:
 
     shots = sorted(p.name for p in run_dir.glob("*.png")) if run_dir.is_dir() else []
     git_log = _run([*GIT, "log", "-5", "--format=%h %s"]).stdout.strip()
+    launch_commit = state.get("commit_at_launch")
+    if not launch_commit and run_dir.is_dir():
+        summary_file = run_dir / "cycle_summary.json"
+        if summary_file.is_file():
+            try:
+                raw_s = json.loads(summary_file.read_text(encoding="utf-8"))
+                launch_commit = raw_s.get("commit")
+            except Exception:
+                pass
+    if not launch_commit:
+        launch_commit = "(未记录)"
     body = (
         f"# 镜牢 15F 交接包 {stamp}\n\n"
         f"- run_dir: `{run_dir}`\n"
         f"- runner 日志: `{run_log}`\n"
-        f"- 代码版本（本轮所用）: {state.get('commit_at_launch', '(未记录)')}\n"
+        f"- 代码版本（本轮所用）: {launch_commit}\n"
         f"- 当前 HEAD: {git_head_short()}\n\n"
         f"## cycle_summary.json\n```json\n{json.dumps(summary, ensure_ascii=False, indent=2)}\n```\n\n"
         f"## 截图清单\n{chr(10).join('- ' + s for s in shots) or '(无)'}\n\n"

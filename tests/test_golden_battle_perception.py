@@ -179,6 +179,26 @@ def test_golden_f7_partial_1of2_gift_select_real_frame() -> None:
     assert state.required_count == 2
 
 
+def test_golden_f8_challenge_constraints_screen_detection() -> None:
+    """Golden frame regression: Floor 8 challenge constraints modal (设置制约/挑战) must be accurately classified."""
+    from module.expert.screen_state import classify_mirror_screen
+
+    fixture_path = GOLDEN_DIR / "f8_challenge_constraints_screen.jpg"
+    assert fixture_path.is_file(), f"Missing fixture: {fixture_path}"
+
+    bgr = cv2.imread(str(fixture_path))
+    assert bgr is not None
+    assert bgr.shape == (1440, 2560, 3)
+
+    state = classify_mirror_screen(bgr)
+    assert state.scene == "challenge_constraints"
+    assert state.confirm_pos is not None
+    # confirm_pos must be bottom-right challenge button
+    assert state.confirm_pos[0] > 2000
+    assert state.confirm_pos[1] > 1200
+    assert state.confidence >= 0.90
+
+
 @pytest.mark.parametrize("filename", ["f8_boss_trial_gift_select.jpg", "f9_boss_trial_gift_12pts_trap.jpg"])
 @pytest.mark.parametrize("threshold", [0.72, 0.65])
 def test_golden_gift_card_nms_suppression_exactly_4_cards(filename: str, threshold: float) -> None:
