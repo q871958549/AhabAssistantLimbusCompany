@@ -559,18 +559,24 @@ class Shop:
         visited_slots: list[tuple[float, float]] = []
         budget = {"cost": -1, "broke": False}
 
-        def _sync_budget(value: int | None = None) -> int:
-            cost_val = self._get_cost() if value is None else value
-            if cost_val >= 0:
-                budget["cost"] = cost_val
-                if cost_val < min_buy_cost:
-                    budget["broke"] = True
-            return budget["cost"]
+        def _sync_budget() -> int:
+            if budget["broke"]:
+                return budget["cost"]
+            # A modal or a shelf refresh can hide the balance. Never reuse a
+            # pre-purchase amount, even if the last confirmed balance was high.
+            cost_val = self._get_cost()
+            if cost_val < 0:
+                auto.sleep(0.4)
+                if auto.take_screenshot() is not None:
+                    cost_val = self._get_cost()
+            budget["cost"] = cost_val
+            budget["broke"] = cost_val < min_buy_cost
+            if cost_val < 0:
+                log.warning("未能确认当前经费，停止本轮购买与刷新")
+            return cost_val
 
         def _can_afford_buying() -> bool:
-            if budget["broke"]:
-                return False
-            return not (0 <= budget["cost"] < min_buy_cost)
+            return not budget["broke"] and budget["cost"] >= min_buy_cost
 
         def _slot_visited(pos) -> bool:
             return any(abs(pos[0] - vx) <= 90 * scale and abs(pos[1] - vy) <= 90 * scale for vx, vy in visited_slots)
@@ -863,7 +869,8 @@ class Shop:
             visited_slots.clear()
             page_cost = _sync_budget()
             if not _can_afford_buying():
-                log.info(f"剩余经费不足 ({page_cost})，停止商店购买与刷新")
+                if page_cost >= 0:
+                    log.info(f"剩余经费不足 ({page_cost})，停止商店购买与刷新")
                 break
             rich_floor = page_cost >= 1000
             super_rich = page_cost >= 1800
@@ -885,7 +892,8 @@ class Shop:
 
             my_remaining_money = _sync_budget()
             if not _can_afford_buying():
-                log.info(f"购买后剩余经费不足 ({my_remaining_money})，跳过后续刷新")
+                if my_remaining_money >= 0:
+                    log.info(f"购买后剩余经费不足 ({my_remaining_money})，跳过后续刷新")
                 break
             if self.max_keyword_refresh > 0 and my_remaining_money >= 1800:
                 eff_kw_max = max(eff_kw_max, 4)

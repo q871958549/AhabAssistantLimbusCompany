@@ -224,6 +224,31 @@ def test_shop_shelf_has_more_below_detects_down_arrow(monkeypatch) -> None:
     assert mod._shop_shelf_has_more_below(None) is False
 
 
+def test_buy_gifts_requires_confirmed_budget_before_any_input(monkeypatch) -> None:
+    _mod, shop, fake_auto, clicks, elem_clicks, scrolls = _load_in_shop(monkeypatch)
+    fake_auto.screenshot = _make_shelf_img(draw_arrow=True, fill=20)
+    fake_auto.find_map["mirror/shop/must_buy_1.png"] = [(600, 400)]
+    reads = []
+    monkeypatch.setattr(shop, "_get_cost", lambda **kw: reads.append(1) or -1)
+    shop.buy_gifts()
+    assert len(reads) == 2
+    assert not clicks and not elem_clicks and not scrolls
+
+
+def test_buy_gifts_discards_old_balance_after_losing_sight_of_shelf(monkeypatch) -> None:
+    _mod, shop, fake_auto, _clicks, elem_clicks, _scrolls = _load_in_shop(monkeypatch)
+    monkeypatch.setattr(_mod, "must_purchase", ["mirror/shop/must_buy_1.png", "mirror/shop/must_buy_2.png"])
+    fake_auto.screenshot = _make_shelf_img(draw_arrow=False, fill=60)
+    fake_auto.find_map["mirror/shop/must_buy_1.png"] = [(600, 400), (850, 400), None]
+    fake_auto.find_map["mirror/shop/must_buy_2.png"] = [(990, 400), None]
+    fake_auto.click_map["mirror/shop/purchase_assets.png"] = [True, True, True]
+    # A transient miss may recover. After buying, two misses invalidate 6388.
+    reads = iter([-1, 6388, -1, -1])
+    monkeypatch.setattr(shop, "_get_cost", lambda **kw: next(reads, 6388))
+    shop.buy_gifts()
+    assert elem_clicks.count("mirror/shop/purchase_assets.png") == 1
+
+
 def test_buy_gifts_scrolls_when_down_arrow_present(monkeypatch) -> None:
     """When shelf shows down-arrow, buy_gifts scrolls once and buys revealed items."""
     _mod, shop, fake_auto, _clicks, elem_clicks, scrolls = _load_in_shop(monkeypatch)
