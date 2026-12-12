@@ -140,6 +140,7 @@ MIN_BUY_AFTER_REFRESH = 150
 MIN_KEYWORD_REFRESH_BUDGET = 350
 MIN_NORMAL_REFRESH_BUDGET = 250
 MIN_ENHANCE_COST = 75
+INFINITY_UPGRADE_RESERVE = 1500
 
 
 def _has_red_cost_text(screenshot, roi: tuple[int, int, int, int]) -> bool:
@@ -216,11 +217,12 @@ def _is_button_unaffordable(
     reserve_after: int = 0,
 ) -> bool:
     """Return True if button region shows red text, insufficient text, or parsed price > remaining_money."""
+    protect_upgrades = reserve_after >= INFINITY_UPGRADE_RESERVE
     if screenshot is None or not btn_pos:
-        return False
+        return protect_upgrades and (remaining_money is None or remaining_money < reserve_after + max_cost)
     width, height = screenshot.size
     if not width or not height:
-        return False
+        return protect_upgrades
     bx, by = float(btn_pos[0]), float(btn_pos[1])
     roi = (
         max(0, int(round(bx - 140 * scale))),
@@ -234,10 +236,18 @@ def _is_button_unaffordable(
         texts = auto.get_text_from_screenshot(roi)
     except Exception:
         texts = []
-    if texts:
-        joined = " ".join(str(t) for t in texts).lower()
-        if any(kw in joined for kw in ("无法", "不可", "上限", "不足", "disabled", "cannot", "insufficient")):
+    joined = " ".join(str(t) for t in (texts or [])).lower()
+    if any(kw in joined for kw in ("无法", "不可", "上限", "不足", "disabled", "cannot", "insufficient")):
+        return True
+    if protect_upgrades:
+        # The old unconditional maximum (999 for an item) rejected even a
+        # clearly affordable offer. Use the ceiling only for an ambiguous quote.
+        digits = re.findall(r"\d+", joined.replace(",", ""))
+        quote = int(digits[0]) if len(digits) == 1 and len(digits[0]) <= 5 else None
+        if quote is not None and quote > max_cost:
             return True
+        price = quote if quote is not None and quote >= min_cost else max_cost
+        return remaining_money is None or remaining_money < reserve_after + price
     if remaining_money is not None and remaining_money >= 0:
         parsed_cost = _extract_first_int_from_roi(screenshot, roi, min_value=min_cost, max_value=max_cost)
         if parsed_cost is not None and remaining_money < parsed_cost + reserve_after:
@@ -682,13 +692,8 @@ class Shop:
             return ""
 
         def _attempt_purchase_selected(*, need_retry: bool = False, reserve: int = 0) -> bool:
-            if reserve and budget["cost"] < reserve + 999:
-                # Generic materials are optional. With no reliable upper
-                # price inside the remaining margin, save it for upgrades.
-                auto.mouse_click_blank(times=1)
-                return False
             purchase_pos = auto.find_element("mirror/shop/purchase_assets.png", take_screenshot=True)
-            if purchase_pos and _is_button_unaffordable(
+            if _is_button_unaffordable(
                 auto.screenshot,
                 purchase_pos,
                 scale,
@@ -884,7 +889,7 @@ class Shop:
                     or (self.shopping_strategy and self.shopping_strategy_select in (2, 4, 5))
                 )
             ):
-                fodder_reserve = 1500
+                fodder_reserve = INFINITY_UPGRADE_RESERVE
                 for fodder_sys in ("burn", "rupture", "sinking", "charge", "pierce", "blunt"):
                     if fodder_sys == self.system or (self.second_system and fodder_sys == self.second_system_select):
                         continue
@@ -921,7 +926,7 @@ class Shop:
             super_rich = page_cost >= 1800
             ultra_rich = endless_rich and page_cost >= 2500
             if ultra_rich and not self.do_not_enhance:
-                upgrade_reserve = 1500
+                upgrade_reserve = INFINITY_UPGRADE_RESERVE
             _buy_visible_shelf(rich_floor=rich_floor, super_rich=super_rich, ultra_rich=ultra_rich)
             for _ in range(3):
                 if not _can_afford_buying():
@@ -958,7 +963,7 @@ class Shop:
 
             refresh_max_cost = 800 if (endless_rich and my_remaining_money >= 2500) else 500
             refresh_reserve = max(min_refresh_reserve, upgrade_reserve)
-            if upgrade_reserve and my_remaining_money < upgrade_reserve + refresh_max_cost:
+            if upgrade_reserve and my_remaining_money < refresh_reserve + 50:
                 log.info(f"预留强化经费，停止额外刷新，当前经费 {my_remaining_money}")
                 break
 
@@ -976,9 +981,12 @@ class Shop:
             if my_remaining_money < 0:
                 log.warning("无法读取剩余金钱，跳过本次刷新")
             elif can_kw_refresh:
+                secondary_ready = self.second_system and (
+                    not endless_rich or (self.second_system_action[1] and (self.second_system_setting == 1 or self.fuse_IV))
+                )
                 refresh_kw = (
                     self.second_system_select
-                    if (self.second_system and keyword_refresh_count % 2 == 1)
+                    if (secondary_ready and keyword_refresh_count % 2 == 1)
                     else self.system
                 )
                 auto.mouse_click_blank(times=1)

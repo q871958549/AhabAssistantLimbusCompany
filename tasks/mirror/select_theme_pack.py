@@ -7,6 +7,7 @@ from module.config import cfg, theme_list
 from module.decorator.decorator import begin_and_finish_time_log
 from module.logger import log
 from tasks.base.back_init_menu import back_init_menu
+from tasks.mirror.pack_rewards import read_pack_rewards
 from utils.path_manager import path_manager
 
 
@@ -28,11 +29,35 @@ def _pack_title(lines) -> str:
     chinese = [t for t in tokens if len(re.findall(r"[一-鿿]", t)) >= 2
                and not any(k in t for k in ("长线战斗", "已持有", "选择主题卡包"))]
     if chinese:
-        return chinese[-1][:48]
+        # The dark title on the flat card often turns 刀 into 办 or 历.
+        return re.sub(r"^[办历刃]与作品", "刀与作品", chinese[-1][:48])
     latin = " ".join(t for t in tokens if len(t) > 1 and t.upper() not in ("WARNING", "OWNED"))
     if "BATTLE" in latin.upper() or "CHAIN" in latin.upper():
         return ""
+    # The translated UI retains these English Line 6 subtitles. The striped
+    # background often corrupts only the "Line 6" prefix.
+    subtitle = re.fullmatch(r"(?:m?[lf]i[nmh]e[a-z0-9]{0,2})?(tarnishing|recollection)", latin.replace(" ", ""), re.I)
+    if subtitle:
+        return f"Line 6 - {subtitle[1].capitalize()}"
     return latin[:48] if len(re.findall("[A-Za-z]", latin)) >= 4 else ""
+
+
+def _read_infinity_title(lines, pack):
+    title = _pack_title(lines)
+    if re.search(r"[一-鿿]|line", title, re.I) or path_manager.current_language != "zh_cn":
+        return title
+    # On flat cards the name is higher. A logo and the LV marker can
+    # otherwise hide the railway number and be scored as an unknown pack.
+    scale = cfg.set_win_size / 1440
+    lane = round((pack[0] / scale - 543) / 421)
+    if not 0 <= lane < 5 or abs(pack[0] / scale - (543 + 421 * lane)) > 20:
+        return title
+    cx = 443 + 421 * lane
+    box = tuple(round(v * scale) for v in (cx - 185, 890, cx + 187, 1004))
+    alt = _pack_title(auto.find_text_element("", my_crop=box, only_text=True))
+    if re.search(r"[一-鿿]|line", alt, re.I):
+        return alt
+    return title
 
 
 def _refresh_count(lines) -> int | None:
@@ -98,6 +123,7 @@ def select_theme_pack(
     team_num=None,
     use_custom_theme_pack_weight=False,
     expert_advisor=None,
+    secondary_reward_system=None,
 ):
     loop_count = 30
     auto.model = "clam"
@@ -196,7 +222,12 @@ def select_theme_pack(
                     if infinity or theme_pack_name == "unknown":
                         try:
                             raw_lines = auto.find_text_element("", my_crop=crop, only_text=True)
-                            title = _pack_title(raw_lines) if infinity else " ".join(raw_lines or [])[:24]
+                            title = _read_infinity_title(raw_lines, pack) if infinity else " ".join(raw_lines or [])[:24]
+                            if infinity and theme_pack_name == "unknown" and title:
+                                for key, weight in theme_pack_list_zh.items():
+                                    if key and key in title:
+                                        theme_pack_weight = weight
+                                        break
                             if title and (theme_pack_name == "unknown" or theme_pack_name in title.lower()):
                                 theme_pack_name = title
                         except Exception as exc:
@@ -224,6 +255,12 @@ def select_theme_pack(
                 if effective_refreshes == 0:
                     refresh_times = 0
                 if expert_advisor is not None and expert_advisor.is_enabled and pack_name:
+                    rewards = []
+                    if infinity:
+                        try:
+                            rewards = read_pack_rewards(auto.screenshot, all_theme_pack)
+                        except Exception as exc:
+                            log.debug(f"卡包奖励栏不可读，保留原有排序: {exc}")
                     expert_choice = expert_advisor.choose_theme_pack(
                         floor=floor or 1,
                         hard_mode=bool(hard_mode),
@@ -232,6 +269,8 @@ def select_theme_pack(
                         refreshes_left=effective_refreshes,
                         preferred_threshold=int(theme_list.preferred_thresholds),
                         screenshot=auto.screenshot,
+                        pack_rewards=rewards,
+                        secondary_reward_system=secondary_reward_system,
                     )
                     if expert_choice is not None:
                         best_idx, should_refresh = expert_choice

@@ -1253,3 +1253,52 @@ def test_endless_rich_shop_fodder_respects_1500_reserve_and_runs_enhance_after_f
     shop.in_shop(layer=11)
     assert stages == ["fuse", "enhance"]
 
+
+def test_infinity_protects_upgrades_using_only_a_single_reliable_price(monkeypatch):
+    mod, _, auto, *_ = _load_in_shop(monkeypatch)
+    auto.screenshot = _make_shelf_img(draw_arrow=False, fill=200)
+
+    def blocked(balance, texts, pos=(300, 240)):
+        auto.ocr_texts = texts
+        return mod._is_button_unaffordable(auto.screenshot, pos, 1, balance, reserve_after=1500)
+
+    assert not blocked(1680, ["购买", "180"])
+    assert blocked(1679, ["180"])
+    assert blocked(1680, ["购买 180", "240"])
+    assert blocked(1680, ["未识别"])
+    assert blocked(1680, ["180"], None)
+    assert blocked(2700, ["1,200"])
+    assert blocked(2700, ["无法购买", "180"])
+    assert not blocked(2499, [])
+
+
+def test_infinity_keyword_refresh_matches_purchase_unlock_and_budget(monkeypatch):
+    _, shop, auto, clicks, actions, _ = _load_in_shop(monkeypatch)
+    shop.endless_rich_shop = True
+    shop.max_keyword_refresh = 2
+    shop.max_normal_refresh = 0
+    shop.second_system_setting = 0
+    shop.second_system_action = [1, 1, 1, 1]
+    shop.skill_replacement = False
+    auto.screenshot = _make_shelf_img(draw_arrow=False, fill=200)
+    auto.find_map["mirror/shop/refresh_keyword_assets.png"] = [(800, 100)]
+    auto.find_map["mirror/shop/keyword/keyword_burn.png"] = [(500, 250)]
+    auto.find_map["mirror/shop/keyword/keyword_bleed.png"] = [(600, 250)]
+    auto.click_map["mirror/shop/refresh_keyword_confirm_assets.png"] = [True]
+    for fused, buy, quote, expected in (
+        (False, 1, "180", ["burn", "burn"]),
+        (True, 1, "180", ["burn", "bleed"]),
+        (True, 0, "180", ["burn", "burn"]),
+        (True, 1, "181", ["burn"]),
+        (True, 1, "???", ["burn"]),
+    ):
+        clicks.clear()
+        actions.clear()
+        auto.ocr_texts = [quote]
+        shop.fuse_IV = fused
+        shop.second_system_action[1] = buy
+        costs = iter([2600, 2600, 1680, 1680, 1500, 1500])
+        monkeypatch.setattr(shop, "_get_cost", lambda **kw: next(costs, 1500))
+        shop.buy_gifts()
+        assert clicks.count((800, 100)) == len(expected)
+        assert [a for a in actions if "/keyword/" in a] == [f"mirror/shop/keyword/keyword_{k}.png" for k in expected]

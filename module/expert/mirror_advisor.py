@@ -274,6 +274,9 @@ class MirrorExpertAdvisor:
         refreshes_left: int,
         preferred_threshold: int = 0,
         screenshot: Any = None,
+        *,
+        pack_rewards: list[list[dict[str, Any]]] | None = None,
+        secondary_reward_system: str | None = None,
     ) -> tuple[int, bool] | None:
         engine = self._get_engine()
         if engine is None or not pack_names:
@@ -339,9 +342,23 @@ class MirrorExpertAdvisor:
                         early_bonus = 4.0
             total = legacy_delta + rust_scores.get(idx, 0.0) + early_bonus - learned_danger - unknown_penalty
             combined.append((total, idx))
-        # A neutral named pack and an unlisted OCR result both contribute
-        # zero legacy points. Break this tie by preference, not screen order.
-        combined.sort(key=lambda pair: (-pair[0], -legacy_weights[pair[1]], pair[1]))
+        # An emblem is not a named gift or evidence of a recipe ingredient.
+        # Keep it outside the Rust name lookup. It can only resolve a tie,
+        # never cancel a refresh or offset a risk or user preference penalty.
+        priority = [(0, 0)] * len(pack_names)
+        if hard_mode and resolved_floor >= 6 and pack_rewards and len(pack_rewards) == len(pack_names):
+            for idx, offers in enumerate(pack_rewards):
+                missing = [o["system"] for o in offers if o.get("owned") is False and o.get("system")]
+                primary = missing.count(self.archetype)
+                secondary = missing.count(secondary_reward_system) if secondary_reward_system != self.archetype else 0
+                priority[idx] = (primary, secondary)
+        def rank_key(pair):
+            score, idx = pair
+            primary, secondary = priority[idx]
+            known = hard_mode and resolved_floor >= 6 and self._lookup_pack_base_danger(pack_names[idx]) is not None
+            return -score, -legacy_weights[idx], not known, -primary, -secondary, idx
+
+        combined.sort(key=rank_key)
 
         best_score, best_idx = combined[0]
         max_legacy = max(legacy_weights) if legacy_weights else -99
@@ -370,6 +387,9 @@ class MirrorExpertAdvisor:
             {
                 "request": request,
                 "legacy_weights": list(legacy_weights),
+                "reward_emblems": pack_rewards or [],
+                "secondary_reward_system": secondary_reward_system,
+                "new_team_rewards": priority,
                 "decision": decision,
                 "best_index": best_idx,
                 "should_refresh": should_refresh,

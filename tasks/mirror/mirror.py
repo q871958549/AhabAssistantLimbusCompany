@@ -974,6 +974,7 @@ class Mirror:
                     self.team_order,
                     self.use_custom_theme_pack_weight,
                     expert_advisor=self.expert_advisor,
+                    secondary_reward_system=self._secondary_reward_system(),
                 )
                 tp_dt = time.time() - t0
                 if self._record_scene_dispatch("theme_pack", tp_dt, detail=f"floor {self.floor}"):
@@ -1960,6 +1961,14 @@ class Mirror:
 
         auto.sleep(3)
 
+    def _secondary_reward_system(self) -> str | None:
+        """Match the shop and team's victory-reward toggle, both before and after fusion."""
+        if not self.second_system or not self.shop.second_system_action[2]:
+            return None
+        if self.second_system_setting == 1 or (self.second_system_setting == 0 and self.shop.fuse_IV):
+            return all_systems[self.second_system_select]
+        return None
+
     @begin_and_finish_time_log(task_name="镜牢寻路")
     def search_road(self):
         if cfg.mirror_keyboard_simple_pathfinding:
@@ -2636,6 +2645,7 @@ class Mirror:
                         return
                 else:
                     system_nums = 0
+                    secondary = self._secondary_reward_system()
                     for button in acquire_card:
                         bbox = (
                             button[0] - 50 * my_scale,
@@ -2657,12 +2667,9 @@ class Mirror:
                             my_list.insert(0, gift_candidate)
                             system_nums += 1
                         else:
-                            if self.second_system and (
-                                self.second_system_setting == 0
-                                or (self.second_system_setting == 1 and self.shop.fuse_IV)
-                            ):
+                            if secondary:
                                 if auto.find_element(
-                                    f"mirror/road_in_mir/acquire_ego_gift/{all_systems[self.second_system_select]}.png",
+                                    f"mirror/road_in_mir/acquire_ego_gift/{secondary}.png",
                                     my_crop=bbox,
                                     threshold=0.85,
                                 ):

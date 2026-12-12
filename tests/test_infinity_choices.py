@@ -78,3 +78,93 @@ def test_keyboard_map_does_not_promote_disconnected_or_ambiguous_nodes(monkeypat
     assert roads._keyboard_options(bus, cols, [(2, mid, mid)]) == ([], {})
     cols[0].append(("shop", (950, 720)))
     assert roads._keyboard_options(bus, cols, [(1, mid, mid)]) == ([], {})
+
+
+def test_partial_railway_titles_are_rechecked_before_reward_ties(monkeypatch, tmp_path):
+    monkeypatch.setattr(packs.path_manager, "current_language", "zh_cn")
+    monkeypatch.setattr(packs.cfg, "set_win_size", 1440)
+    boxes = []
+    monkeypatch.setattr(packs.auto, "find_text_element",
+                        lambda _, my_crop, only_text: boxes.append(my_crop) or ["5号线"])
+    rail = packs._read_infinity_title(["RON", "LV", "n2"], (1382, 453))
+    assert rail == "5号线" and boxes == [(1100, 890, 1472, 1004)]
+    assert packs._pack_title(["Finep7", "Recollection"]) == "Line 6 - Recollection"
+    assert packs._pack_title(["LiheeTarnishing"]) == "Line 6 - Tarnishing"
+    assert packs._pack_title(["mLineb7 Recollection"]) == "Line 6 - Recollection"
+    assert packs._pack_title(["办与作品"]) == "刀与作品"
+    assert packs._pack_title(["历与作品"]) == "刀与作品"
+    assert packs._pack_title(["历与作家"]) == "历与作家"
+    assert packs._pack_title(["Family Recollection"]) == "Family Recollection"
+    advisor = _advisor(monkeypatch, tmp_path)
+    rewards = [[], [{"system": "bleed", "owned": False}]]
+    for bad in (rail, "RON LV n2", "Line 6 - Recollection", "Line 6 - Tarnishing", "刀与作品"):
+        assert advisor.choose_theme_pack(
+            10, True, ["无改变者", bad], [-5, -5], 3, pack_rewards=rewards
+        ) == (0, False)
+
+
+def test_pack_reward_emblems_require_correct_layout_and_exclude_partial_labels():
+    from tasks.mirror.pack_rewards import _templates, read_pack_rewards
+
+    packs = [(543 + 421 * i, 445) for i in range(5)]
+    frame = Image.new("L", (2560, 1440))
+    for slot, kind in enumerate(("bleed", "bleed", "slash", "slash")):
+        icon = Image.fromarray(_templates()[kind][1])
+        x = 313 + 87 * slot
+        frame.paste(icon, (x + 30 - icon.width // 2, 1156 - icon.height // 2))
+        if slot == 1:
+            frame.paste(240, (x - 25, 1178, x + 26, 1193))
+        elif slot == 2:
+            frame.paste(240, (x - 2, 1178, x + 2, 1193))
+    expected = [(0, "bleed", False), (1, "bleed", True), (3, "slash", False)]
+    for height in (1440, 1080):
+        scale = height / 1440
+        strip = frame.resize((round(2560 * scale), height))
+        rows = read_pack_rewards(strip, [(x * scale, y * scale) for x, y in packs])
+        assert [(r["slot"], r["system"], r["owned"]) for r in rows[0]] == expected
+        assert rows[1:] == [[], [], [], []]
+    assert read_pack_rewards(frame, packs[::-1]) == []
+    assert read_pack_rewards(frame, packs[1:]) == []
+    assert read_pack_rewards(frame.resize((1280, 720)), packs) == []
+
+
+def test_reward_priority_uses_only_unowned_systems_without_weakening_pack_safety(monkeypatch, tmp_path):
+    advisor = _advisor(monkeypatch, tmp_path)
+    saved = []
+    advisor.record_stage = lambda _, meta, **kw: saved.append(meta)
+    bleed = {"system": "bleed", "owned": False}
+    slash = {"system": "slash", "owned": False}
+    unknown = {"system": "bleed"}
+    names = ["N公司新九人会", "仲春夜之梦2", "1号线：疯狂"]
+    offers = [[{**bleed, "owned": True}, unknown], [slash], [bleed] * 4]
+    args = (13, True, names, [-5] * 3, 0)
+    assert advisor.choose_theme_pack(*args, pack_rewards=offers) == (0, False)
+    assert advisor.choose_theme_pack(*args, pack_rewards=offers, secondary_reward_system="slash") == (1, False)
+    assert saved[-1]["new_team_rewards"] == [(0, 0), (0, 1), (4, 0)]
+    assert all(item["reward_gifts"] == [] for item in saved[-1]["request"]["candidates"])
+    offers[0] = [bleed]
+    assert advisor.choose_theme_pack(*args, pack_rewards=offers, secondary_reward_system="slash") == (0, False)
+    assert advisor.choose_theme_pack(13, True, names, [-5] * 3, 2, pack_rewards=offers)[1]
+    offers[1] = [bleed] * 3
+    assert advisor.choose_theme_pack(13, True, names, [1, -5, -5], 0, pack_rewards=offers)[0] == 0
+    assert advisor.choose_theme_pack(13, True, ["地震", "1号线"], [0, 0], 1, pack_rewards=[[], [bleed] * 4]) == (0, False)
+    assert advisor.choose_theme_pack(13, True, ["1号线"], [0], 1, pack_rewards=[[bleed] * 4]) == (0, True)
+
+
+def test_pack_and_victory_rewards_follow_secondary_toggle_and_fusion():
+    mirror = Mirror.__new__(Mirror)
+    mirror.second_system = True
+    mirror.second_system_select = 7
+    mirror.shop = SimpleNamespace(second_system_action=[1, 1, 1, 1], fuse_IV=False)
+    mirror.second_system_setting = 0
+    assert mirror._secondary_reward_system() is None
+    mirror.shop.fuse_IV = True
+    assert mirror._secondary_reward_system() == "slash"
+    mirror.shop.fuse_IV = False
+    mirror.second_system_setting = 1
+    assert mirror._secondary_reward_system() == "slash"
+    mirror.shop.second_system_action[2] = 0
+    assert mirror._secondary_reward_system() is None
+    mirror.shop.second_system_action[2] = 1
+    mirror.second_system = False
+    assert mirror._secondary_reward_system() is None
