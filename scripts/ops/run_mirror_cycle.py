@@ -923,6 +923,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
             else (health_report.to_dict() if hasattr(health_report, "to_dict") else {})
         ),
         last_progress=m.progress_heartbeat.snapshot() if m.progress_heartbeat else {},
+        last_battle=battle_events[-1] if battle_events else None,
         transitions=list(m.progress_heartbeat.transitions) if m.progress_heartbeat else [],
         forensic_image_path=getattr(m, "last_forensic_image_path", None),
     )

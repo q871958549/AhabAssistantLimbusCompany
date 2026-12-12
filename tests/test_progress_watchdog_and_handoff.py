@@ -281,6 +281,30 @@ def test_check_heartbeat_staleness(tmp_path: Path) -> None:
     assert info["threshold_sec"] == 480.0
 
 
+def test_timeout_packet_preserves_final_budget_without_duplicating_heartbeat(tmp_path: Path) -> None:
+    history = [{"seq": i, "floor": 13, "scene": "extreme_battle", "timestamp": 1000.0 + i,
+                "frame_sig": "a" * 32, "detail": "选牌回合" * 20} for i in range(20)]
+    progress = {"detail": "floor 13 turn 32 (fallback_turn_submit)", "recent_transitions": history}
+    final = {"floor": 13, "last_wave_turn": [2, 4, 21], "verified_advances": 16, "turn_advances": 22,
+             "deadline_kind": "hard_limit", "deadline_reached": True, "hard_limit_remaining_sec": 0.0,
+             "last_advance_age_sec": 24.22, "recent_wave_turns": [[2, 4, 20], [2, 4, 21]]}
+    packet = build_handoff_packet(
+        outcome="stuck_battle_timeout", last_progress=progress, last_battle=final,
+        transitions=history, health_gate={"status": "healthy"}, telemetry={"battles_count": 0},
+    )
+    path = write_handoff_packet(tmp_path / "handoff.json", packet)
+    assert path.stat().st_size < 3072
+    saved = json.loads(path.read_text())
+    assert saved["last_battle"] == {k: v for k, v in final.items() if k != "recent_wave_turns"}
+    assert saved["last_progress"] == {"detail": progress["detail"]}
+    assert [r["seq"] for r in saved["recent_transitions"]] == list(range(8, 20))
+    assert saved["history_compacted"] is True
+    assert len(progress["recent_transitions"]) == 20 and "frame_sig" in history[-1]
+    assert "recent_wave_turns" in final
+    stale = build_handoff_packet(outcome="stuck_stale_heartbeat", last_progress=progress, transitions=[])
+    assert "last_battle" not in stale and stale["recent_transitions"][-1]["seq"] == 19
+
+
 def test_handoff_packet_serialization_and_compactness(tmp_path: Path) -> None:
     """Test build_handoff_packet, write_handoff_packet, and compact size (< 3 KB)."""
     transitions = [

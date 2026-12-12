@@ -126,12 +126,16 @@ SELECT_STRONG_MARKERS_ZH: tuple[str, ...] = ("胜率",)
 # ============================================================================
 
 
-def _atomic_write_json(target_path: Path, data: dict[str, Any]) -> None:
+def _compact_json(data: dict[str, Any]) -> str:
+    return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+
+
+def _atomic_write_json(target_path: Path, data: dict[str, Any], *, compact: bool = False) -> None:
     """Atomically write JSON data to target_path using a temporary sibling file."""
     try:
         target_path.parent.mkdir(parents=True, exist_ok=True)
         tmp_path = target_path.with_name(f".{target_path.name}.tmp.{os.getpid()}.{time.time_ns()}")
-        content = json.dumps(data, ensure_ascii=False, indent=2)
+        content = _compact_json(data) if compact else json.dumps(data, ensure_ascii=False, indent=2)
         tmp_path.write_text(content, encoding="utf-8")
         tmp_path.replace(target_path)
     except OSError as exc:
@@ -752,15 +756,19 @@ def build_handoff_packet(
     telemetry: dict[str, Any] | None = None,
     health_gate: dict[str, Any] | None = None,
     last_progress: dict[str, Any] | None = None,
+    last_battle: dict[str, Any] | None = None,
     transitions: list[dict[str, Any]] | None = None,
     forensic_image_path: str | Path | None = None,
     timestamp: float | None = None,
 ) -> dict[str, Any]:
     """Produce a compact structured JSON packet for Execution ↔ Analysis handoff."""
     ts = time.time() if timestamp is None else float(timestamp)
-    recent = list(transitions[-12:]) if transitions else []
+    progress = dict(last_progress or {})
+    history = progress.pop("recent_transitions", None)
+    # The heartbeat already contains the same history. Keep it only once.
+    recent = list((transitions or history or [])[-12:])
 
-    return {
+    packet = {
         "schema_version": 1,
         "timestamp": ts,
         "mode": mode,
@@ -771,14 +779,27 @@ def build_handoff_packet(
         "battle_total_time": round(float(battle_total_time), 2),
         "telemetry": dict(telemetry) if telemetry else {},
         "health_gate": dict(health_gate) if health_gate else {},
-        "last_progress": dict(last_progress) if last_progress else {},
+        "last_progress": progress,
         "recent_transitions": recent,
         "forensic_image_path": str(forensic_image_path) if forensic_image_path else "",
     }
+    if last_battle:
+        # The budget has been detached by the time the final heartbeat is read.
+        # Keep accepted evidence separate from raw OCR and stale health metrics.
+        packet["last_battle"] = {k: v for k, v in last_battle.items() if k != "recent_wave_turns"}
+    if len(_compact_json(packet).encode("utf-8")) >= 3072:
+        packet["history_compacted"] = True
+        packet["recent_transitions"] = [
+            {key: row[key] for key in ("seq", "floor", "scene", "timestamp") if key in row}
+            for row in recent if isinstance(row, dict)
+        ]
+        while packet["recent_transitions"] and len(_compact_json(packet).encode("utf-8")) >= 3072:
+            packet["recent_transitions"].pop(0)
+    return packet
 
 
 def write_handoff_packet(path: Path | str, packet: dict[str, Any]) -> Path:
     """Atomically write handoff packet to path and return resolved Path."""
     target = Path(path)
-    _atomic_write_json(target, packet)
+    _atomic_write_json(target, packet, compact=True)
     return target
