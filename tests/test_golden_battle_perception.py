@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import cv2
+import numpy as np
 import pytest
 
 from module.expert.extreme_battle import (
@@ -49,6 +50,56 @@ def test_golden_battle_columns_and_clash_classification(
     ]
     bad_indices = {idx for idx, verdict in enumerate(verdicts) if verdict in _BAD_LABELS}
     assert bad_indices == expected_bad_indices, f"{filename}: verdicts={verdicts}"
+
+
+@pytest.mark.parametrize("scale", [0.5, 0.75, 1.0])
+def test_split_hp_digits_and_dim_sanity_mark_a_real_portrait(monkeypatch, scale):
+    from types import SimpleNamespace
+
+    from module.expert import extreme_battle as eb
+
+    # F13 1/4 TURN 8. The 40 and 22 HP columns have narrow, separated digits.
+    # Their negative or low SP badges do not form the usual wide blue run.
+    base = np.zeros((1440, 2560, 3), np.uint8)
+    for x in (720, 882, 1044, 1207, 1369, 1531, 1693):
+        base[1120:1175, x-35:x+35] = 125
+        base[1260:1310, x-38:x+38] = 180
+        if x in (720, 1693):
+            base[1365:1405, x+20:x+62] = (210, 120, 30)
+        if x in (882, 1044, 1369):
+            for offset in (-39, -23):
+                base[1371:1397, x+offset-5:x+offset+5] = (30, 107, 234)
+        if x in (882, 1369, 1531):
+            color = (43, 32, 180) if x == 882 else (131, 113, 98)
+            cv2.circle(base, (x+42, 1384), 26, color, -1)
+            base[1373:1395, x+35:x+48] = (10, 10, 30)
+    frame = cv2.resize(base, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    cols = detect_battle_columns_bgr(frame, scale)
+    assert [c["is_portrait"] for c in cols] == [True, True, False, False, True, False, True]
+    assert [round(c["owner_portrait_cx"]) for c in cols] == [720, 882, 882, 882, 1369, 1369, 1693]
+
+    # An unreadable batch may use the isolated pair. No single digit, stray
+    # third stroke, or sub-15 value can bypass the existing low-HP checks.
+    heights = []
+    monkeypatch.setattr(eb, "ocr", SimpleNamespace(run=lambda img: heights.append(img.shape[0])))
+    monkeypatch.setattr(eb, "_read_vitals_at_centers_bgr", lambda *a, **kw: (None, None))
+    reads = iter(["40", "-38", "22", "B"])
+    monkeypatch.setattr(eb, "_default_ocr_text", lambda *_a, **_kw: next(reads))
+    vitals = eb.read_columns_vitals_batch_bgr(frame, cols, scale)
+    eb.read_columns_vitals_batch_bgr(frame, [cols[0], cols[-1]], scale)
+    assert len(heights) == 2 and heights[0] == heights[1]
+    assert vitals[1] == (40, -38) and vitals[4] == (22, None)
+    assert vitals[0] == (None, None) and 2 not in vitals and 5 not in vitals
+    for text in ("4", "221", "11", "4O"):
+        monkeypatch.setattr(eb, "_default_ocr_text", lambda *_a, **_kw: text)
+        assert eb.read_columns_vitals_batch_bgr(frame, [cols[1]], scale)[1][0] is None
+
+    # Without any strong blue anchor the remaining red badge still identifies
+    # its own portrait. The neighboring bonus slot has no badge.
+    base[:, :800] = 0
+    base[:, 1160:] = 0
+    solo = cv2.resize(base, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    assert [round(c["cx"]) for c in detect_battle_columns_bgr(solo, scale) if c["is_portrait"]] == [882]
 
 
 def test_golden_battle_vitals_classic_and_season8() -> None:

@@ -587,6 +587,60 @@ def classify_slot_ribbon_bgr(
     )
 
 
+def _paired_hp_digits(frame: np.ndarray, cx: float, scale: float) -> np.ndarray | None:
+    """Isolate two HP glyphs only when the adjacent sanity badge is also visible."""
+    # F13 TURN 8: 40 HP/-38 SP and 22 HP/9 SP. Neither digit alone
+    # spans the 18 px run used by the ordinary blue/orange detector.
+    if scale < 0.5 or frame.shape[0] < 1410 * scale or frame.shape[1] < (cx + 65) * scale:
+        return None
+    badge = frame[
+        round(1361 * scale):round(1408 * scale), round((cx + 20) * scale):round((cx + 65) * scale),
+    ]
+    if not badge.size or frame.shape[2] != 3:
+        return None
+    value = cv2.cvtColor(badge, cv2.COLOR_BGR2GRAY)
+    if not 55 <= value.mean() <= 135 or value.std() < 18:
+        return None
+    left, top = round((cx - 68) * scale), round(1358 * scale)
+    crop = frame[top:round(1410 * scale), left:round((cx - 5) * scale)]
+    if not crop.size:
+        return None
+    mask = cv2.inRange(crop, (0, 60, 161), (87, 178, 255))
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(mask)
+    digits = []
+    for i, (x, y, width, height, area) in enumerate(stats[1:], start=1):
+        if (1368.5 <= (top + y) / scale <= 1374 and 1393 <= (top + y + height) / scale <= 1399
+                and 4 <= width / scale <= 14 and area >= 46 * scale**2):
+            digits.append(((left + x + width / 2) / scale - cx, i))
+    if len(digits) != 2:
+        return None
+    (x1, first), (x2, second) = sorted(digits)
+    if abs(x1 + 39) > 4 or abs(x2 + 24) > 4:
+        return None
+    return ((labels == first) | (labels == second)).astype(np.uint8) * 255
+
+
+def _read_paired_vitals(frame: np.ndarray, cx: float, scale: float) -> tuple[int, int | None] | None:
+    mask = _paired_hp_digits(frame, cx, scale)
+    if mask is None:
+        return None
+    enlarged = cv2.resize(mask, (126, 104), interpolation=cv2.INTER_CUBIC)
+    text = _default_ocr_text(cv2.cvtColor(enlarged, cv2.COLOR_GRAY2BGR)).strip()
+    # Values below 15 still require the ordinary tight-crop verification.
+    if not re.fullmatch(r"[1-9][0-9]", text) or int(text) < 15:
+        return None
+    # Keep the full orb and normalize to the same OCR size. The narrow crop
+    # lost the minus sign on -13 SP at 720p. Never guess a digit from a letter.
+    badge = frame[
+        round(1355 * scale):round(1413 * scale), round((cx + 8) * scale):round((cx + 76) * scale),
+    ]
+    resized = cv2.resize(badge, (204, 174), interpolation=cv2.INTER_CUBIC)
+    padded = cv2.copyMakeBorder(resized, 16, 16, 24, 24, cv2.BORDER_CONSTANT, value=(0, 0, 0))
+    raw_sp = _default_ocr_text(padded).strip()
+    sp = int(raw_sp) if re.fullmatch(r"-?[0-9]{1,2}", raw_sp) and abs(int(raw_sp)) <= 45 else None
+    return int(text), sp
+
+
 def detect_battle_columns_bgr(frame_bgr: np.ndarray | None, scale: float = 1.0) -> list[dict[str, Any]]:
     """按蓝色理智圆圈与点阵节距动态定位当前回合底部全部技能列（兼容增援与多槽位伸展）。"""
     if frame_bgr is None or getattr(frame_bgr, "size", 0) == 0 or frame_bgr.ndim < 3:
@@ -689,8 +743,16 @@ def detect_battle_columns_bgr(frame_bgr: np.ndarray | None, scale: float = 1.0) 
             sp_offset = 42.0
 
     p_cxs.sort()
-    if not p_cxs:
-        return []
+    badge_anchors = bool(p_cxs)
+    if not badge_anchors:
+        # A lone low-HP survivor may supply neither a wide orange run nor
+        # a blue orb. Use the same paired evidence to choose odd/even spacing.
+        for half_step in range(-11, 12):
+            cx = _LATTICE_CENTER_1440 + half_step * _LATTICE_PITCH_1440 / 2
+            if _paired_hp_digits(frame_bgr, cx, scale) is not None:
+                p_cxs.append(cx)
+        if not p_cxs:
+            return []
 
     err_odd = sum(abs(((x - _LATTICE_CENTER_1440) / _LATTICE_PITCH_1440) - round((x - _LATTICE_CENTER_1440) / _LATTICE_PITCH_1440)) for x in p_cxs)
     err_even = sum(abs(((x - _LATTICE_CENTER_1440 - _LATTICE_PITCH_1440 * 0.5) / _LATTICE_PITCH_1440) - round((x - _LATTICE_CENTER_1440 - _LATTICE_PITCH_1440 * 0.5) / _LATTICE_PITCH_1440)) for x in p_cxs)
@@ -704,8 +766,9 @@ def detect_battle_columns_bgr(frame_bgr: np.ndarray | None, scale: float = 1.0) 
     ]
 
     active: list[tuple[float, bool]] = []
+    paired_only: set[float] = set()
     for cx in cands:
-        has_sp = any(abs(px - cx) <= 24.0 for px in p_cxs)
+        has_sp = badge_anchors and any(abs(px - cx) <= 24.0 for px in p_cxs)
         hx1 = max(0, min(w - 1, int(round((cx - 45) * scale))))
         hx2 = max(hx1 + 1, min(w, int(round((cx + 45) * scale))))
         hy1 = max(0, min(h - 1, int(round(1255 * scale))))
@@ -724,6 +787,9 @@ def detect_battle_columns_bgr(frame_bgr: np.ndarray | None, scale: float = 1.0) 
             and float(np.percentile(spatch, 90)) > 65.0
             and float(patch.std()) > 26.0
         )
+        if not has_sp and has_skill_hex and _paired_hp_digits(frame_bgr, cx, scale) is not None:
+            has_sp = True
+            paired_only.add(cx)
         if has_sp or has_skill_hex:
             active.append((cx, has_sp))
 
@@ -761,6 +827,7 @@ def detect_battle_columns_bgr(frame_bgr: np.ndarray | None, scale: float = 1.0) 
                 "hp_cx": round(cx - hp_offset, 1),
                 "sp_cx": round(cx + sp_offset, 1),
                 "is_portrait": has_sp,
+                "paired_hp_only": cx in paired_only,
                 "owner_portrait_cx": round(resolved_owner, 1),
             }
         )
@@ -858,6 +925,10 @@ def read_column_vitals_bgr(
     """根据动态列坐标读取对应罪人头像下方 (HP, SP)，非头像扩槽返回 (None, None)。"""
     if not col or not col.get("is_portrait"):
         return (None, None)
+    if col.get("paired_hp_only") and frame_bgr is not None and frame_bgr.ndim == 3 and ocr_fn is None:
+        paired = _read_paired_vitals(frame_bgr, float(col["cx"]), scale)
+        if paired is not None:
+            return paired
     return _read_vitals_at_centers_bgr(
         frame_bgr,
         hp_cx=float(col["hp_cx"]),
@@ -905,7 +976,17 @@ def read_columns_vitals_batch_bgr(
     if frame_bgr is None or getattr(frame_bgr, "size", 0) == 0 or frame_bgr.ndim < 3 or not cols:
         return results
 
-    portraits = [c for c in cols if c.get("is_portrait")]
+    # Inserting a narrow, newly recovered HP label into the stacked OCR
+    # image changed an unrelated 29 SP to 6 on TURN 12. Keep existing rows
+    # pixel-identical and read only the recovered portraits separately.
+    portraits = []
+    for c in cols:
+        if not c.get("is_portrait"):
+            continue
+        if c.get("paired_hp_only"):
+            results[int(c["col_idx"])] = read_column_vitals_bgr(frame_bgr, c, scale)
+        else:
+            portraits.append(c)
     if not portraits:
         return results
 
