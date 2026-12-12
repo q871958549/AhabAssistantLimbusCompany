@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import subprocess
@@ -128,11 +129,59 @@ def save_case(run_dir: Path, summary: dict, commit: str | None, previous_issue: 
     write_json(run_dir / "review-case.json", case)
 
 
+def _valid_marker(value: object) -> bool:
+    return (isinstance(value, (list, tuple)) and len(value) == 3
+            and all(type(n) is int for n in value)
+            and 1 <= value[0] <= value[1] <= 10 and 1 <= value[2] <= 999)
+
+
+def _valid_battle_budget(event: dict) -> bool:
+    """Replay a recorded clock. Raw OCR and script submission counts are not accepted advances."""
+    retry_fields = {"attempt_advances", "battle_restarts", "last_restart_from"}
+    clock_fields = {"deadline_kind", "hard_limit_remaining_sec", "last_advance_age_sec"}
+    if not (retry_fields | clock_fields).intersection(event):
+        return True  # Legacy runs did not record the clock.
+    if not clock_fields.issubset(event):
+        return False
+    kind, remaining = event["deadline_kind"], event["hard_limit_remaining_sec"]
+    if (kind not in (None, "hard_limit", "stage_timeout", "progress_window")
+            or event.get("deadline_reached") is not (kind is not None)
+            or (kind and event.get("stalled") is not True)
+            or type(remaining) not in (int, float) or not 0 <= remaining <= 1800
+            or (kind == "hard_limit" and remaining != 0)):
+        return False
+    advances, age = event.get("verified_advances"), event["last_advance_age_sec"]
+    marker = event.get("last_wave_turn")
+    if type(advances) is not int or advances < 0 or (marker is not None and not _valid_marker(marker)):
+        return False
+    if advances:
+        if marker is None or type(age) not in (int, float) or age < 0 or not math.isfinite(age):
+            return False
+    elif age is not None:
+        return False
+    current = advances
+    if retry_fields.intersection(event):
+        if not retry_fields.issubset(event):
+            return False
+        retries, current, prior = event["battle_restarts"], event["attempt_advances"], event["last_restart_from"]
+        if type(retries) is not int or type(current) is not int or not 0 <= retries <= advances:
+            return False
+        if retries:
+            if not (1 <= current <= advances and _valid_marker(prior) and prior[1] == marker[1]):
+                return False
+        elif prior is not None or current != advances:
+            return False
+    # A retry preserves the absolute limit but cannot borrow the prior attempt's extension.
+    return kind != "progress_window" or (current >= 2 and age >= 180)
+
+
 def replay_case(case: dict) -> bool:
     events = case["battles"]
     # Older cases predate exit evidence. For new events, reject a contradictory
     # verdict even when it did not trigger a second stall on the same floor.
     for event in events:
+        if not isinstance(event, dict) or not _valid_battle_budget(event):
+            return False
         if "exit_scene" not in event and "fallback_recovered" not in event:
             continue
         exit_scene = event["exit_scene"]

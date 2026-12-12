@@ -77,6 +77,49 @@ def test_last_nights_stalls_stop_after_two_without_reaching_third(tmp_path):
     assert review.replay_history(tmp_path)["failures"] == ["run_f7"]
 
 
+def test_replay_checks_battle_budget_and_attempt_evidence(tmp_path):
+    budget = cycle.BattleTimeBudget(0)
+    for n in (31, 32, 33):
+        budget.observe("3/4", str(n), n)
+    budget.expect_retry()
+    budget.observe("1/4", "1", 1700)
+    budget.observe("1/4", "2", 1710)
+    budget.observe("1/4", "96", 1720)  # rejected raw jump
+    with pytest.raises(cycle.BattleDeadlineReached):
+        budget.check(0, 1800, 1801)
+    event = dict(budget.evidence(1801), floor=13, stalled=True, deadline_reached=True,
+                 exit_scene=None, fallback_recovered=False, recent_wave_turns=budget.recent_markers,
+                 turn_advances=37)
+    review.save_case(tmp_path, {"outcome": "stuck_battle_timeout", "battle_events": [event]}, BASE)
+    case = review.read_json(tmp_path / "review-case.json")
+    assert review.replay_case(case)
+    assert case["battles"][0]["last_wave_turn"] == [1, 4, 2]
+    assert case["battles"][0]["attempt_advances"] == 1
+    for change in (
+        {"hard_limit_remaining_sec": 12}, {"deadline_kind": None}, {"deadline_kind": "unrecognized"},
+        {"verified_advances": True}, {"last_wave_turn": [5, 4, 2]}, {"last_advance_age_sec": -1},
+        {"attempt_advances": 0}, {"battle_restarts": 0}, {"last_restart_from": [3, 5, 33]},
+        {"deadline_kind": "progress_window", "last_advance_age_sec": 181},
+    ):
+        assert not review.replay_case(dict(case, battles=[dict(event, **change)])), change
+    partial = dict(event)
+    del partial["last_restart_from"]
+    assert not review.replay_case(dict(case, battles=[partial]))
+
+
+def test_replay_keeps_pre_retry_clock_and_legacy_events(tmp_path):
+    event = dict(floor=13, stalled=True, deadline_reached=True, last_wave_turn=[1, 4, 8],
+                 verified_advances=2, deadline_kind="progress_window", hard_limit_remaining_sec=400,
+                 last_advance_age_sec=180)
+    review.save_case(tmp_path, {"outcome": "stuck_battle_timeout", "battle_events": [event]}, BASE)
+    case = review.read_json(tmp_path / "review-case.json")
+    assert review.replay_case(case)
+    assert not review.replay_case(dict(case, battles=[dict(event, last_advance_age_sec=179)]))
+    for key in ("deadline_kind", "last_advance_age_sec", "hard_limit_remaining_sec"):
+        del event[key]
+    assert review.replay_case(dict(case, battles=[event]))
+
+
 def test_different_floor_or_healthy_battle_resets_streak():
     stall = {"floor": 7, "stalled": True}
     assert not cycle.repeated_stall([stall, {"floor": 8, "stalled": True}])
