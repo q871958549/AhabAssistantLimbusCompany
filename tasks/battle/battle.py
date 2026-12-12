@@ -459,7 +459,12 @@ class Battle:
                     except Exception:
                         continue
 
-                auto.click_element("battle/dead_all_confirm_assets.png")
+                confirmed = auto.click_element("battle/dead_all_confirm_assets.png")
+                if turn_budget is not None and confirmed:
+                    # A click alone is not a retry. Require fresh first-wave
+                    # evidence before accepting a lower game turn.
+                    turn_budget.expect_retry()
+                    saw_animation_since_turn = True
                 sleep(1)
                 start_time = time.time()
                 self.fail_times += 1

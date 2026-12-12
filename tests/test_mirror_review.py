@@ -686,7 +686,79 @@ def test_f11_time_budget_requires_real_turn_advances_and_has_hard_limit():
     with pytest.raises(cycle.BattleDeadlineReached):
         capped.check(400, 1200, 1800)
     assert capped.evidence(1800) == dict(deadline_kind="hard_limit", hard_limit_remaining_sec=0,
+                                         battle_restarts=0, last_restart_from=None, attempt_advances=2,
                                          last_advance_age_sec=37, verified_advances=2, last_wave_turn=(2, 3, 3))
+
+
+@pytest.mark.parametrize(("confirmed", "expected"), [(True, (1, 4, 2)), (False, (3, 4, 33))])
+def test_f13_retry_needs_defeat_confirmation_and_two_distinct_markers(monkeypatch, confirmed, expected):
+    import importlib
+    import time
+
+    import numpy as np
+
+    import module.expert.extreme_battle as eb
+
+    mod = importlib.import_module("tasks.battle.battle")
+    battle = mod.Battle(is_tool=True)
+    frame = np.zeros((90, 160, 3), dtype=np.uint8)
+    pages = iter(["defeat", "select", "animation", "select"])
+    turns = iter(["1", "2"])
+    budget = cycle.BattleTimeBudget(time.time() - 1650)
+    for n in range(31, 34):
+        budget.observe("3/4", str(n), time.time() - 120)
+
+    def take():
+        auto.page = next(pages)
+        return frame
+
+    def find(asset, **kwargs):
+        if auto.page == "defeat" and asset == "battle/dead_all.png":
+            return [(5, 9), (5, 3), (5, 6)]
+        return None
+
+    auto = SimpleNamespace(screenshot=frame, get_restore_time=lambda: None, take_screenshot=take,
+                           mouse_click=lambda *_: None, mouse_to_blank=lambda: None, find_element=find,
+                           click_element=lambda asset, **kw: confirmed and asset == "battle/dead_all_confirm_assets.png")
+    monkeypatch.setattr(mod, "auto", auto)
+    monkeypatch.setattr(mod, "sleep", lambda *_: None)
+    monkeypatch.setattr(mod, "retry", lambda: True)
+    monkeypatch.setattr(battle, "_is_select_phase_active", lambda **kw: auto.page == "select")
+    monkeypatch.setattr(battle, "_battle_operation", lambda **kw: True)
+    monkeypatch.setattr(battle, "_dismiss_battle_detail_drawer_if_present", lambda: False)
+    monkeypatch.setattr(eb, "_read_wave_turn", lambda *_: ("1/4", next(turns)))
+    seen = []
+
+    def record(*args):
+        seen.append(budget.last_marker)
+        if len(seen) == 2:
+            battle.running = False
+
+    battle.fight(turn_budget=budget, on_turn_progress=record)
+    assert seen == [(3, 4, 33), expected]
+    assert budget.restarts == int(confirmed) and budget.advances == 2 + int(confirmed)
+    assert budget.last_restart_from == ((3, 4, 33) if confirmed else None)
+    assert budget.evidence(time.time())["attempt_advances"] == (1 if confirmed else 2)
+    with pytest.raises(cycle.BattleDeadlineReached):
+        budget.check(time.time(), 1200, budget.started + 1800)
+    assert budget.deadline_kind == "hard_limit"
+
+
+def test_duplicate_and_conflicting_retry_markers_do_not_reset_or_extend_the_clock():
+    budget = cycle.BattleTimeBudget(0)
+    for n in range(31, 34):
+        budget.observe("3/4", str(n), 1100)
+    budget.expect_retry()
+    for wave, number in (("1/4", "1"), ("1/4", "1"), ("1/5", "2"), ("1/4", "2"), ("1/4", "3")):
+        budget.observe(wave, number, 1180)
+    assert budget.last_marker == (3, 4, 33) and budget.restarts == 0
+    assert budget.last_advance == 1100
+    budget.expect_retry()
+    budget.observe("1/4", "1", 1190)
+    budget.observe("1/4", "2", 1198)
+    with pytest.raises(cycle.BattleDeadlineReached):
+        budget.check(0, 1200, 1200)
+    assert budget.deadline_kind == "stage_timeout"
 
 
 def test_fallback_reports_observed_turn_separately_from_submission_and_clears_on_exit(tmp_path):

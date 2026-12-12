@@ -164,12 +164,26 @@ class BattleTimeBudget:
     _pending: tuple[int, int, int] | None = None
     exit_scene: str | None = None
     deadline_kind: str | None = None
+    restarts: int = 0
+    last_restart_from: tuple[int, int, int] | None = None
+    _retry_armed: bool = False
+    _retry_first: tuple[int, int, int] | None = None
+    _before_retry: int = 0
+
+    def expect_retry(self) -> None:
+        """A defeat confirmation permits a possible rollback, never a fresh time budget."""
+        self._retry_armed = self.last_marker is not None
+        self._retry_first = None
+        self._pending = None
 
     def evidence(self, now: float) -> dict[str, Any]:
         """Expose only accepted HUD readings. Never advance a clock from a submission."""
         return {
             "last_wave_turn": self.last_marker,
             "verified_advances": self.advances,
+            "battle_restarts": self.restarts,
+            "last_restart_from": self.last_restart_from,
+            "attempt_advances": self.advances - self._before_retry,
             "last_advance_age_sec": round(max(0.0, now - self.last_advance), 2) if self.advances else None,
             "hard_limit_remaining_sec": round(max(0.0, self.started + BATTLE_HARD_LIMIT_SEC - now), 2),
             "deadline_kind": self.deadline_kind,
@@ -202,6 +216,23 @@ class BattleTimeBudget:
             self.last_marker = marker
             return
         prior, count, previous = self.last_marker
+        if self._retry_armed:
+            # F13 returned from 3/4 TURN 33 to 1/4 TURN 1, then TURN 2.
+            # Only a second distinct first-wave reading can confirm the retry.
+            if total == count and index == 1 and (prior > 1 or number < previous):
+                if marker == self._retry_first:
+                    return
+                if self._retry_first and self._next(self._retry_first, marker):
+                    self.last_restart_from = self.last_marker
+                    self.restarts += 1
+                    self._before_retry = self.advances
+                    self.last_marker = self._retry_first
+                    prior, count, previous = self.last_marker
+                elif number <= 3:
+                    self._retry_first = marker
+                    return
+            self._retry_armed = False
+            self._retry_first = None
         if total != count or index < prior or (index == prior and number <= previous):
             self._pending = None
             return
@@ -220,7 +251,7 @@ class BattleTimeBudget:
 
     def check(self, start_time: float, timeout: float, now: float) -> None:
         deadline = start_time + timeout
-        if self.advances >= 2:
+        if self.advances - self._before_retry >= 2:
             deadline = max(deadline, self.last_advance + 180)
         hard_limit = self.started + BATTLE_HARD_LIMIT_SEC
         if now >= min(deadline, hard_limit):
