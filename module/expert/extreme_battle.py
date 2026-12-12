@@ -2193,6 +2193,16 @@ def run_extreme_battle(
         if turn_budget is not None:
             turn_budget.check(turn_budget.started, BATTLE_HARD_LIMIT_SEC, evidence_clock())
 
+    def notify_progress(ordinal: int, action: str, screen: np.ndarray) -> None:
+        turn_cb = on_turn_progress or getattr(advisor, "on_turn_progress", None)
+        if turn_cb is not None:
+            try:
+                from module.expert.progress_watchdog import compute_frame_signature
+
+                turn_cb(ordinal, action, compute_frame_signature(screen))
+            except Exception as exc:
+                log.debug(f"[ExtremeBattle] on_turn_progress error: {exc}")
+
     same_game_turn_streak = 0
     submit_failed_streak = 0
     ended_cleanly = False
@@ -2348,11 +2358,17 @@ def run_extreme_battle(
             continue
 
         wave_str, game_turn_str = _read_wave_turn(frame, scale)
+        reported_advance = False
         if game_turn_str:
             before = observed_turns.advances
             observed_turns.observe(wave_str, game_turn_str, evidence_clock())
             if observed_turns.advances > before:
                 submit_failed_streak = 0
+                # The previous turn already advanced, even if the next input
+                # gets obstructed. Do not require a second successful submit.
+                if turn_budget is not None:
+                    notify_progress(turn, f"observed wave={wave_str} game_turn={game_turn_str}", frame)
+                    reported_advance = True
             turn_sig = (wave_str, game_turn_str)
             if turn_sig == last_game_turn_sig:
                 same_game_turn_streak += 1
@@ -3156,15 +3172,8 @@ def run_extreme_battle(
         else:
             submit_failed_streak = 0
 
-        turn_cb = on_turn_progress or getattr(advisor, "on_turn_progress", None)
-        if turn_cb is not None and same_game_turn_streak <= 1 and submitted is not False:
-            try:
-                from module.expert.progress_watchdog import compute_frame_signature
-
-                sig = compute_frame_signature(frame) if frame is not None else ""
-                turn_cb(turn, "turn_submit", sig)
-            except Exception as exc:
-                log.debug(f"[ExtremeBattle] on_turn_progress error: {exc}")
+        if not reported_advance and same_game_turn_streak <= 1 and submitted is not False:
+            notify_progress(turn, "turn_submit", frame)
 
     if not ended_cleanly and summary.outcome == "victory":
         summary.outcome = "max_turns"

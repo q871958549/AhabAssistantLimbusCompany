@@ -797,6 +797,50 @@ def tracked_extreme(tmp_path, monkeypatch):
     return SimpleNamespace(mirror=mirror, eb=eb, clock=clock, battle=mir.battle, actions=actions, events=events, shots=shots)
 
 
+def test_real_advance_refreshes_heartbeat_once_even_when_next_submit_fails(tracked_extreme, monkeypatch):
+    test = tracked_extreme
+    # F13 had two rejected submissions on TURN 7 and another two on TURN 8.
+    # Failed inputs alone never imply progress. A confirmed increase does.
+    turns = iter(["7", "7", "8", "8", "9"])
+    results = iter([False, False, False, False, True])
+    phases = iter(["select"] * 5 + ["victory"])
+    monkeypatch.setattr(test.eb, "_read_wave_turn", lambda *_: ("1/4", next(turns)))
+    monkeypatch.setattr(test.eb, "_submit_battle_turn", lambda *a, **kw: next(results))
+    monkeypatch.setattr(test.eb, "_detect_screen_phase", lambda *a, **kw: next(phases))
+    test.mirror._fight()
+    beat = test.mirror.progress_heartbeat
+    assert beat.progress_seq == 2
+    assert "observed wave=1/4 game_turn=9" in beat.detail
+    assert test.events[0]["verified_advances"] == 2
+
+
+@pytest.mark.parametrize("scene", ["reward_card", None])
+def test_extreme_selection_limit_does_not_restart_mid_wave(tracked_extreme, monkeypatch, scene):
+    test = tracked_extreme
+    seen = []
+
+    def capped(*args, turn_budget, **kwargs):
+        turn_budget.observe("1/4", "9", test.clock.time())
+        turn_budget.observe("1/4", "10", test.clock.time())
+        seen.append(turn_budget)
+        return test.eb.ExtremeBattleSummary(floor=13, outcome="max_turns", turns=25)
+
+    def fallback(*, turn_budget, **kw):
+        assert seen == [turn_budget] and seen[0] is turn_budget
+        turn_budget.exit_scene = scene
+        seen.append("finished")
+
+    monkeypatch.setattr(test.eb, "run_extreme_battle", capped)
+    test.battle.fight = fallback
+    test.mirror._fight()
+    assert seen[-1] == "finished" and len(test.events) == 1
+    event = test.events[0]
+    assert event["verified_advances"] == 1
+    assert event["stalled"] is (scene is None)
+    assert event["fallback_recovered"] is bool(scene)
+    assert not test.mirror._request_forfeit_settle
+
+
 def test_extreme_and_fallback_share_verified_turns_without_resetting_heartbeat(tracked_extreme, monkeypatch):
     test = tracked_extreme
     turns = iter(["1", "1", "2", "3", "3", "3", "3", "3"])

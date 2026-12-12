@@ -545,8 +545,12 @@ class Mirror:
             if extreme_summary is not None:
                 outcome_now = str(getattr(extreme_summary, "outcome", "") or "").lower()
                 turns_now = int(getattr(extreme_summary, "turns", 0) or 0)
+                # The extreme controller's selection limit can expire in the
+                # middle of a wave. Finish that same monitored dispatch using
+                # the standard controller and the remaining battle budget.
+                capped = outcome_now == "max_turns" and getattr(self, "_battle_budget", None) is not None
                 if outcome_now not in {"victory", "defeat", "hopeless_abort"}:
-                    if turns_now == 0 or outcome_now in {"timeout", "stalled", "stall"}:
+                    if capped or turns_now == 0 or outcome_now in {"timeout", "stalled", "stall"}:
                         self._last_battle_stalled = True
                     if getattr(self, "_battle_budget", None) is not None:
                         self._save_forensic_screenshot()
@@ -567,9 +571,9 @@ class Mirror:
                 if outcome_now in {"hopeless_abort", "defeat"} and getattr(self, "settle_on_hopeless", False):
                     self._request_forfeit_settle = True
                     log.warning(f"[HopelessSettle] 极难战斗 outcome={outcome_now}，触发直接结算")
-                elif outcome_now == "stalled":
+                elif outcome_now == "stalled" or capped:
                     log.warning(
-                        f"[ExtremeBattle] 第 {self.floor} 层回合卡死(stalled)，退回常规 battle.fight() 破局一次"
+                        f"[ExtremeBattle] 第 {self.floor} 层极难控制结束({outcome_now})，退回常规 battle.fight() 破局一次"
                     )
                     # Fallback starts its counter at one. Keep the heartbeat ordinal
                     # increasing without inventing any observed wave/turn advances.
