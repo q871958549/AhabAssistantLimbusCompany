@@ -1233,6 +1233,44 @@ def _dismiss_battle_detail_drawer_if_present(frame: Any, scale: float) -> bool:
     return True
 
 
+def _dismiss_ego_wheel_if_open(frame: Any, scale: float, *, known_open: bool = False) -> bool:
+    """检测并闭环关闭已展开的 E.G.O 轮盘。
+
+    《边狱巴士》中按 ESC 无法关闭 E.G.O 轮盘；必须点击轮盘外侧且避开战场敌方本体的
+    安全空白边缘（左上/右下/中上），每次点击后复核 `_is_ego_wheel_open` 确认已收起。
+    """
+    if not known_open:
+        if frame is None:
+            return False
+        wheel_open, header_txt = _is_ego_wheel_open(frame)
+        if not wheel_open:
+            return False
+    else:
+        header_txt = ""
+
+    safe_points = (
+        (int(round(340 * scale)), int(round(110 * scale))),
+        (int(round(2380 * scale)), int(round(1280 * scale))),
+        (int(round(760 * scale)), int(round(110 * scale))),
+    )
+    for idx, (cx, cy) in enumerate(safe_points):
+        auto.mouse_click(cx, cy)
+        if idx == len(safe_points) - 1:
+            _send_escape_key()
+        time.sleep(0.28)
+        chk = _safe_color_screenshot(retries=1)
+        still_open, _ = _is_ego_wheel_open(chk)
+        if not still_open:
+            if chk is not None:
+                _dismiss_battle_detail_drawer_if_present(chk, scale)
+            return True
+
+    log.warning(
+        f"[ExtremeBattle EGO] 多次点击安全空白边缘后 E.G.O 轮盘仍未完全收起 (hdr={header_txt[:36]!r})"
+    )
+    return True
+
+
 def _equip_ego_on_slot(
     slot_x_1440: float,
     scale: float,
@@ -1264,10 +1302,9 @@ def _equip_ego_on_slot(
         f"req_pref={require_preferred_match} kw={list(preferred_keywords[:3])}{hdr_diag}{wheel_diag}"
     )
     if target is None:
-        # 仅当轮盘确实已展开时才收起；用 ESC/顶部边缘代替 (1280,200) 点击，避免误中异想体本体弹出详情抽屉
+        # 仅当轮盘确实已展开时才收起：点击安全空白边缘并闭环复核（游戏内 ESC 关不掉 E.G.O 轮盘）
         if wheel_open:
-            _send_escape_key()
-            time.sleep(0.2)
+            _dismiss_ego_wheel_if_open(frame, scale, known_open=True)
         return False
 
     auto.mouse_click(target[0], target[1])
@@ -1282,8 +1319,7 @@ def _equip_ego_on_slot(
         frame3 = _safe_color_screenshot(retries=1)
         still_open2, _ = _is_ego_wheel_open(frame3)
         if still_open2:
-            _send_escape_key()
-            time.sleep(0.2)
+            _dismiss_ego_wheel_if_open(frame3, scale, known_open=True)
             return False
 
     # 误点 Boss 本体可能弹出左侧详情抽屉：就地用 frame2 检测并 ESC 关闭，避免回合等待死锁
@@ -1913,8 +1949,12 @@ def run_extreme_battle(
     )
     last_proactive_turn = -99
     last_heal_portrait_x: float | None = None
+    def _slot_key(px_val: float) -> int:
+        return int(round(px_val / 50.0))
+
     no_heal_slot_keys: set[int] = set()
     no_sp_slot_keys: set[int] = set()
+    no_clash_ego_slot_keys: set[int] = set()
     unopenable_slot_fails: dict[int, int] = {}
     last_valid_col_hp: dict[int, int] = {}
     low_hp_confirm_streak: dict[int, int] = {}
@@ -1944,9 +1984,13 @@ def run_extreme_battle(
                 phase = _detect_screen_phase(frame, scale)
             if phase in {"select", "victory", "defeat"}:
                 break
-            # 误点敌方/角色本体弹出详情抽屉时 ESC 关闭并立即恢复回合等待
+            # 残留 E.G.O 轮盘或详情抽屉遮挡时自动收起并立即恢复回合等待
             # （miss_count % 3 == 1 节流，常规回合轮询零额外开销）
             if miss_count % 3 == 1 and frame is not None:
+                if _dismiss_ego_wheel_if_open(frame, scale):
+                    log.warning(f"[ExtremeBattle F{summary.floor}] 检测到残留 E.G.O 轮盘遮挡，已自动收起并恢复回合等待")
+                    miss_count = 0
+                    continue
                 if _dismiss_battle_detail_drawer_if_present(frame, scale):
                     log.info(f"[ExtremeBattle F{summary.floor}] 详情抽屉已关闭，回合等待计时重置")
                     miss_count = 0
@@ -2286,9 +2330,6 @@ def run_extreme_battle(
             nonlocal last_proactive_turn, last_heal_portrait_x, proactive_used
             cand_portraits: list[float] = []
 
-            def _slot_key(px_val: float) -> int:
-                return int(round(px_val / 50.0))
-
             def _push_cand(val: float, min_dist: float) -> None:
                 if not any(abs(val - existing) < min_dist for existing in cand_portraits):
                     cand_portraits.append(val)
@@ -2365,17 +2406,17 @@ def run_extreme_battle(
                         if counter_attr == "proactive_heals":
                             last_heal_portrait_x = px_try
                         break
-                    # 缓存未命中结果，防止后续回合对同一非治疗/不可开轮盘罪人反复长按空扫
+                    # 缓存未命中结果，防止后续回合对同一非治疗/仅带基础 ZAYIN/不可开轮盘罪人反复长按空扫
                     sk = _slot_key(px_try)
                     if diag:
                         if diag.get("wheel_open"):
                             wheel_joined = " ".join(diag.get("wheel_txts") or [])
-                            if counter_attr == "proactive_heals":
-                                if not any(kw in wheel_joined for kw in _HEAL_EGO_KEYWORDS):
-                                    no_heal_slot_keys.add(sk)
-                            elif counter_attr == "proactive_sp_egos":
-                                if not any(kw in wheel_joined for kw in _SP_EGO_KEYWORDS):
-                                    no_sp_slot_keys.add(sk)
+                            if not any(kw in wheel_joined for kw in _HEAL_EGO_KEYWORDS):
+                                no_heal_slot_keys.add(sk)
+                            if not any(kw in wheel_joined for kw in _SP_EGO_KEYWORDS):
+                                no_sp_slot_keys.add(sk)
+                            if not any(kw in wheel_joined for kw in _CLASH_BREAK_EGO_KEYWORDS):
+                                no_clash_ego_slot_keys.add(sk)
                         else:
                             unopenable_slot_fails[sk] = unopenable_slot_fails.get(sk, 0) + 1
                 if found_ego:
@@ -2590,13 +2631,42 @@ def run_extreme_battle(
 
             if portrait_x in ego_equipped or portrait_x in defense_fallbacks:
                 continue
-            equipped = _equip_ego_on_slot(
-                portrait_x,
-                scale,
-                cfg_obj,
-                preferred_keywords=_CLASH_BREAK_EGO_KEYWORDS,
-                require_preferred_match=True,
-            )
+            sk_clash = _slot_key(portrait_x)
+            if sk_clash in no_clash_ego_slot_keys or unopenable_slot_fails.get(sk_clash, 0) >= 2:
+                log.debug(
+                    f"[ExtremeBattle F{summary.floor} T{turn}] 槽位 cx={portrait_x:.1f} 已缓存无优选拼点 E.G.O，跳过重复掀盘"
+                )
+                equipped = False
+            else:
+                clash_diag: dict[str, Any] = {}
+                if _equip_ego_on_slot is _ORIG_EQUIP_EGO_ON_SLOT:
+                    equipped = _equip_ego_on_slot(
+                        portrait_x,
+                        scale,
+                        cfg_obj,
+                        preferred_keywords=_CLASH_BREAK_EGO_KEYWORDS,
+                        require_preferred_match=True,
+                        diag_out=clash_diag,
+                    )
+                else:
+                    equipped = _equip_ego_on_slot(
+                        portrait_x,
+                        scale,
+                        cfg_obj,
+                        preferred_keywords=_CLASH_BREAK_EGO_KEYWORDS,
+                        require_preferred_match=True,
+                    )
+                if not equipped and clash_diag:
+                    if clash_diag.get("wheel_open"):
+                        wheel_joined = " ".join(clash_diag.get("wheel_txts") or [])
+                        if not any(kw in wheel_joined for kw in _CLASH_BREAK_EGO_KEYWORDS):
+                            no_clash_ego_slot_keys.add(sk_clash)
+                        if not any(kw in wheel_joined for kw in _HEAL_EGO_KEYWORDS):
+                            no_heal_slot_keys.add(sk_clash)
+                        if not any(kw in wheel_joined for kw in _SP_EGO_KEYWORDS):
+                            no_sp_slot_keys.add(sk_clash)
+                    else:
+                        unopenable_slot_fails[sk_clash] = unopenable_slot_fails.get(sk_clash, 0) + 1
             if equipped:
                 _ensure_ego_slot_chained(col_x, scale, pre_active_row=active_row)
                 summary.ego_overrides += 1

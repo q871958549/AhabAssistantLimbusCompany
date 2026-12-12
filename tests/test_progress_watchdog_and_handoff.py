@@ -1135,6 +1135,75 @@ def test_mirror_loop_analyzing_fast_forward_launches_same_tick(tmp_path: Path, m
     assert saved["phase"] == "RUNNING"
 
 
+def test_equip_ego_on_slot_dismisses_wheel_via_safe_margin_not_bare_esc(monkeypatch: pytest.MonkeyPatch) -> None:
+    """When require_preferred_match rejects generic ZAYIN EGO, _equip_ego_on_slot must click safe blank margin and verify close."""
+    import numpy as np
+
+    from module.expert import extreme_battle as eb
+
+    clicks: list[tuple[int, int]] = []
+    esc_calls: list[int] = []
+    wheel_states = iter([(True, "更多信息 侵蚀概率 0%"), (False, "")])
+    fake_frame = np.zeros((1440, 2560, 3), dtype=np.uint8)
+
+    monkeypatch.setattr(eb, "_long_press_portrait", lambda *_a, **_kw: None)
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **_kw: fake_frame)
+    monkeypatch.setattr(
+        eb,
+        "_inspect_ego_wheel_once",
+        lambda *_a, **_kw: (None, True, "更多信息 侵蚀概率 0%", ["捕鲸叉"]),
+    )
+    monkeypatch.setattr(eb, "_is_ego_wheel_open", lambda *_a, **_kw: next(wheel_states, (False, "")))
+    monkeypatch.setattr(eb, "_dismiss_battle_detail_drawer_if_present", lambda *_a, **_kw: False)
+    monkeypatch.setattr(eb, "_send_escape_key", lambda: esc_calls.append(1))
+    monkeypatch.setattr(eb.auto, "mouse_click", lambda x, y: clicks.append((int(x), int(y))))
+    monkeypatch.setattr(eb.time, "sleep", lambda _s: None)
+
+    diag: dict[str, object] = {}
+    ok = eb._equip_ego_on_slot(
+        1044.4,
+        1.0,
+        eb.ExtremeBattleConfig(),
+        preferred_keywords=("障眼把戏", "液囊", "水袋"),
+        require_preferred_match=True,
+        diag_out=diag,
+    )
+    assert ok is False
+    assert diag.get("wheel_open") is True
+    assert (340, 110) in clicks
+    assert (2380, 1280) in clicks
+    assert esc_calls == []
+
+
+def test_stalled_battle_does_not_emit_fake_progress_heartbeat(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Timeout/stalled battle with unchanged frame must NOT mark progress_seq forward (prevents masking watchdog)."""
+    import numpy as np
+
+    from module.expert.progress_watchdog import OscillationBreaker, ProgressHeartbeat
+    from tasks.mirror import mirror as mirror_mod
+
+    hb_path = tmp_path / "last_progress.json"
+    hb = ProgressHeartbeat(hb_path)
+    hb.mark_progress("extreme_battle", floor=11, detail="initial")
+    seq_before = hb.progress_seq
+
+    m = object.__new__(mirror_mod.Mirror)
+    m.floor = 11
+    m.hard_mode = True
+    m.progress_heartbeat = hb
+    m.oscillation_breaker = OscillationBreaker()
+    m._last_scene_name = "extreme_battle"
+    m._last_floor_seen = 11
+    m._last_battle_stalled = True
+    static_frame = np.full((144, 256, 3), 42, dtype=np.uint8)
+    monkeypatch.setattr(mirror_mod.auto, "screenshot", static_frame, raising=False)
+    m._last_frame_sig = mirror_mod.compute_frame_signature(static_frame)
+
+    m._record_scene_dispatch("extreme_battle", 166.5, detail="floor 11")
+    assert hb.progress_seq == seq_before
+
+
+
 
 
 

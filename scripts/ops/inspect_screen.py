@@ -120,18 +120,21 @@ def classify_screen(items: list[dict[str, Any]]) -> dict[str, Any]:
         or ("跳过" in joined and "选择" in joined)
         or (("选项" in joined or "choices" in low) and ("skip" in low or "选择后" in joined or "rec" in low))
     )
+    is_ego_wheel = "侵蚀概率" in joined or ("更多信息" in joined and "抗性信息" in joined)
     is_battle = (
-        wave_hint is not None
+        is_ego_wheel
+        or wave_hint is not None
         or "win rate" in low
         or any(k in joined for k in ("胜率", "优势", "劣势", "均势", "必胜", "惨败", "理智值", "混乱"))
         or ("回合" in joined and ("伤害" in joined or "e.g.o" in low))
     )
     is_mirror_map = floor_hint is not None or "星芒" in joined or "主题卡包" in joined or "经费" in joined
     is_title_screen = "touchtostart" in nospc or "点击屏幕" in joined or "点击开始" in joined
-    # 敌方/角色详情检查抽屉遮挡（误点 Boss 本体弹出，全部战斗控件被挡）
+    # 敌方/角色详情检查抽屉遮挡（误点 Boss 本体弹出，全部战斗控件被挡；排除 E.G.O 轮盘页的底部抗性信息）
     is_battle_detail_drawer = (
         not is_pause_dialog
         and not is_lobby_base
+        and not is_ego_wheel
         and _has_battle_detail_drawer_markers([str(item.get("text") or "") for item in items])
     )
 

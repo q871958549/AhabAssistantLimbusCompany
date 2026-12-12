@@ -200,7 +200,10 @@ class Mirror:
         if scene == "ego_gift":
             true_advanced = bool(getattr(self, "_last_gift_pick_exited", False)) or floor_advanced or frame_changed
         elif scene in {"battle", "extreme_battle"}:
-            true_advanced = (duration_sec >= 8.0) or floor_advanced or scene_changed
+            if getattr(self, "_last_battle_stalled", False):
+                true_advanced = floor_advanced or scene_changed or frame_changed
+            else:
+                true_advanced = (duration_sec >= 8.0) or floor_advanced or scene_changed
         elif scene == "theme_pack":
             true_advanced = floor_advanced or scene_changed or frame_changed
         else:
@@ -276,7 +279,7 @@ class Mirror:
     def _dispatch_fight(self) -> bool:
         """Execute _fight with heartbeat touch and oscillation tracking. Returns True if aborted."""
         scene_name = "extreme_battle" if (self.hard_mode and (self.floor or 0) >= 8) else "battle"
-        if self.progress_heartbeat is not None:
+        if self.progress_heartbeat is not None and not getattr(self, "_last_battle_stalled", False):
             self.progress_heartbeat.touch(scene_name, floor=self.floor)
         t0 = time.time()
         self._fight()
@@ -511,6 +514,7 @@ class Mirror:
         return True
 
     def _fight(self) -> None:
+        self._last_battle_stalled = False
         advisor = getattr(self, "expert_advisor", None)
         pre_alive = self._pre_battle_map_alive
 
@@ -522,7 +526,11 @@ class Mirror:
         used_extreme = False
         extreme_unmitigated = 0
         if self.hard_mode and (self.floor or 0) >= escalation_floor and advisor is not None and advisor.is_enabled:
-            from module.expert.extreme_battle import run_extreme_battle
+            from module.expert.extreme_battle import (
+                _dismiss_ego_wheel_if_open,
+                _safe_color_screenshot,
+                run_extreme_battle,
+            )
 
             used_extreme = True
             extreme_summary, elapsed = self._time_call(
@@ -533,8 +541,17 @@ class Mirror:
             )
             if extreme_summary is not None:
                 outcome_now = str(getattr(extreme_summary, "outcome", "") or "").lower()
+                turns_now = int(getattr(extreme_summary, "turns", 0) or 0)
                 if outcome_now not in {"victory", "defeat", "hopeless_abort"}:
-                    # timeout/stalled 后画面可能仍被详情抽屉遮挡，先 ESC 清理再决定破局方式
+                    if turns_now == 0 or outcome_now in {"timeout", "stalled", "stall"}:
+                        self._last_battle_stalled = True
+                    # timeout/stalled 后画面可能仍被残留 E.G.O 轮盘或详情抽屉遮挡，先闭环清理再决定破局方式
+                    try:
+                        _chk_frame = _safe_color_screenshot(retries=1)
+                        if _chk_frame is not None:
+                            _dismiss_ego_wheel_if_open(_chk_frame, cfg.set_win_size / 1440.0)
+                    except Exception:
+                        pass
                     self._dismiss_battle_detail_drawer_if_present()
                 if hasattr(extreme_summary, "turn_logs"):
                     extreme_unmitigated = sum(

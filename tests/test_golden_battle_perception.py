@@ -236,6 +236,46 @@ def test_golden_f11_event_choice_screen_detection() -> None:
     assert Mirror._is_event_skip_button_active(bright_frame, (2264, 1296), 1.0) is True
 
 
+def test_golden_f11_ego_wheel_snagharpoon_detection() -> None:
+    """Golden frame regression: F11 ZAYIN Snagharpoon EGO wheel must be recognized, rejected as non-preferred, and resumable."""
+    from module.expert.extreme_battle import _inspect_ego_wheel_once, _is_ego_wheel_open
+    from module.expert.screen_state import classify_mirror_screen
+    from scripts.ops import inspect_screen
+
+    fixture_path = GOLDEN_DIR / "f11_ego_wheel_snagharpoon.jpg"
+    assert fixture_path.is_file(), f"Missing fixture: {fixture_path}"
+
+    bgr = cv2.imread(str(fixture_path))
+    assert bgr is not None
+    assert bgr.shape == (1440, 2560, 3)
+
+    wheel_open, hdr = _is_ego_wheel_open(bgr)
+    assert wheel_open is True, f"Expected open EGO wheel, hdr={hdr!r}"
+
+    target, w_open, _hdr, w_txts = _inspect_ego_wheel_once(
+        bgr,
+        preferred_keywords=("障眼把戏", "液囊", "水袋"),
+        require_preferred_match=True,
+    )
+    assert w_open is True
+    assert target is None, f"Should refuse generic ZAYIN Snagharpoon, got target={target}, txts={w_txts}"
+
+    state = classify_mirror_screen(bgr)
+    assert state.scene == "battle_select"
+    assert state.reason == "ego_wheel_overlay"
+
+    classified = inspect_screen.classify_screen(
+        [
+            {"text": "更多信息", "cx": 1410, "cy": 320, "score": 0.99},
+            {"text": "侵蚀概率 0%", "cx": 1200, "cy": 380, "score": 0.99},
+            {"text": "捕鲸叉", "cx": 1280, "cy": 700, "score": 0.99},
+            {"text": "抗性信息", "cx": 670, "cy": 1135, "score": 0.99},
+            {"text": "技能", "cx": 500, "cy": 1180, "score": 0.90},
+        ]
+    )
+    assert classified["scene"] == "battle"
+
+
 @pytest.mark.parametrize("filename", ["f8_boss_trial_gift_select.jpg", "f9_boss_trial_gift_12pts_trap.jpg"])
 @pytest.mark.parametrize("threshold", [0.72, 0.65])
 def test_golden_gift_card_nms_suppression_exactly_4_cards(filename: str, threshold: float) -> None:

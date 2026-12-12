@@ -584,6 +584,21 @@ def classify_mirror_screen(
             ocr_tokens=tl_tokens,
         )
 
+    # 战斗中残留展开的 E.G.O 轮盘界面（顶部出现「侵蚀概率 / 更多信息」）：归入 battle_select 以支持原地续跑
+    wheel_hdr = frame_bgr[
+        min(h - 1, int(round(0.11 * h))) : min(h, int(round(0.32 * h))),
+        min(w - 1, int(round(0.15 * w))) : min(w, int(round(0.85 * w))),
+    ]
+    wh_tokens, _ = _safe_ocr(wheel_hdr, ocr_fn=ocr_fn)
+    wh_text = " ".join(wh_tokens)
+    if "侵蚀" in wh_text or "更多信息" in wh_text:
+        return ScreenState(
+            scene="battle_select",
+            confidence=0.92,
+            reason="ego_wheel_overlay",
+            ocr_tokens=wh_tokens,
+        )
+
     # 敌方/角色详情检查抽屉遮挡（误点 Boss 本体弹出）：仅在其余全部场景排除后兜底识别，
     # 绝不劫持 battle_select / ego_gift / reward_card / shop / settlement / event / map_road。
     drawer_matched, drawer_texts = detect_battle_detail_drawer_bgr(frame_bgr, ocr_fn=ocr_fn)
