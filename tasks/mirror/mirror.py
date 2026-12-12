@@ -540,6 +540,7 @@ class Mirror:
                 self.floor or escalation_floor,
                 advisor=advisor,
                 on_turn_progress=self._on_battle_turn_progress,
+                turn_budget=getattr(self, "_battle_budget", None),
             )
             if extreme_summary is not None:
                 outcome_now = str(getattr(extreme_summary, "outcome", "") or "").lower()
@@ -570,13 +571,18 @@ class Mirror:
                     log.warning(
                         f"[ExtremeBattle] 第 {self.floor} 层回合卡死(stalled)，退回常规 battle.fight() 破局一次"
                     )
+                    # Fallback starts its counter at one. Keep the heartbeat ordinal
+                    # increasing without inventing any observed wave/turn advances.
+                    def fallback_progress(turn: int, action: str, sig: str) -> None:
+                        self._on_battle_turn_progress(turns_now + turn, f"fallback_{action}", sig)
+
                     _, fb_elapsed = self._time_call(
                         battle.fight,
                         avoid_skill_3=self.avoid_skill_3,
                         prioritize_skill_3=self.prioritize_skill_3,
                         defense_first_round=self.defense_first_round,
                         defense_for_solo_state=self.defense_for_solo_state,
-                        on_turn_progress=self._on_battle_turn_progress,
+                        on_turn_progress=fallback_progress,
                         turn_budget=getattr(self, "_battle_budget", None),
                     )
                     elapsed += fb_elapsed

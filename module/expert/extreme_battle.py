@@ -20,6 +20,7 @@ from module.automation import auto
 from module.automation.screenshot import ScreenShot
 from module.config import cfg
 from module.expert.progress_watchdog import (
+    BATTLE_HARD_LIMIT_SEC,
     NON_COMBAT_REJECT_MARKERS,
     SELECT_STRONG_MARKERS_EN,
     SELECT_STRONG_MARKERS_ZH,
@@ -2140,6 +2141,7 @@ def run_extreme_battle(
     advisor: Any = None,
     config: ExtremeBattleConfig | None = None,
     on_turn_progress: Callable[[int, str, str], None] | None = None,
+    turn_budget: BattleTimeBudget | None = None,
 ) -> ExtremeBattleSummary:
     """接管 11–15 层极难战斗：P 键基线 -> S3 保护 -> 劣势 E.G.O 覆写 -> 回合推进。"""
     cfg_obj = config or ExtremeBattleConfig()
@@ -2149,7 +2151,15 @@ def run_extreme_battle(
     consec_hopeless_turns = 0
     prev_turn_all_unmitigated = False
     last_game_turn_sig: tuple[str, str] | None = None
-    observed_turns = BattleTimeBudget(time.monotonic())
+    # The cycle runner and standard fallback use epoch seconds. Preserve the
+    # standalone controller's monotonic clock when there is no shared budget.
+    evidence_clock = time.time if turn_budget is not None else time.monotonic
+    observed_turns = turn_budget if turn_budget is not None else BattleTimeBudget(evidence_clock())
+
+    def check_deadline() -> None:
+        if turn_budget is not None:
+            turn_budget.check(turn_budget.started, BATTLE_HARD_LIMIT_SEC, evidence_clock())
+
     same_game_turn_streak = 0
     submit_failed_streak = 0
     ended_cleanly = False
@@ -2220,7 +2230,10 @@ def run_extreme_battle(
                 phase = _detect_screen_phase(frame, scale, check_victory_ocr=(miss_count % 4 == 0))
             else:
                 phase = _detect_screen_phase(frame, scale)
-            if phase in {"select", "victory", "defeat"}:
+            if phase in {"victory", "defeat"}:
+                break
+            check_deadline()
+            if phase == "select":
                 break
             # 残留 E.G.O 轮盘或详情抽屉遮挡时自动收起并立即恢复回合等待
             # （miss_count % 3 == 1 节流，常规回合轮询零额外开销）
@@ -2293,6 +2306,7 @@ def run_extreme_battle(
             _click_winrate_and_start(scale, use_damage=(eff_pre_streak >= 2), press_start=False)
         frame = _safe_color_screenshot(retries=3)
         if frame is None:
+            check_deadline()
             submitted_none = _submit_battle_turn(scale, same_turn_streak=eff_pre_streak)
             if submitted_none is False:
                 submit_failed_streak += 1
@@ -2307,7 +2321,7 @@ def run_extreme_battle(
         wave_str, game_turn_str = _read_wave_turn(frame, scale)
         if game_turn_str:
             before = observed_turns.advances
-            observed_turns.observe(wave_str, game_turn_str, time.monotonic())
+            observed_turns.observe(wave_str, game_turn_str, evidence_clock())
             if observed_turns.advances > before:
                 submit_failed_streak = 0
             turn_sig = (wave_str, game_turn_str)
@@ -2510,6 +2524,7 @@ def run_extreme_battle(
                 f"(wave={wave_str or '?'} game_turn={game_turn_str or '?'})"
             )
             eff_streak = max(same_game_turn_streak, submit_failed_streak)
+            check_deadline()
             submitted_fast = _submit_battle_turn(scale, same_turn_streak=eff_streak)
             if submitted_fast is False:
                 submit_failed_streak += 1
@@ -2633,6 +2648,7 @@ def run_extreme_battle(
             found_ego = False
             for pass_kw, pass_cands in probe_passes:
                 for px_try in pass_cands:
+                    check_deadline()
                     if _slot_key(px_try) in skip_set or unopenable_slot_fails.get(_slot_key(px_try), 0) >= 2:
                         continue
                     if any(abs(px_try - ex) < 45.0 for ex in ego_equipped):
@@ -2769,6 +2785,7 @@ def run_extreme_battle(
                 ]
                 probe_cap = 6 if turn <= 2 else 4
                 for px_try in filtered_aoe[:probe_cap]:
+                    check_deadline()
                     if len(ego_equipped) >= 3:
                         break
                     if _equip_ego_on_slot(
@@ -2843,6 +2860,7 @@ def run_extreme_battle(
         ego_failed_streak = 0
         aborted_hopeless_midturn = False
         for bad_col in bad_cols:
+            check_deadline()
             col_x = float(bad_col["cx"])
             portrait_x = float(bad_col["owner_portrait_cx"])
             # 保护已装填主动群奶/回理智/群体 E.G.O 或已切守备的槽位，严禁被后续“试切上排普攻”顶掉！
@@ -3052,6 +3070,7 @@ def run_extreme_battle(
                         "elapsed_sec": round(time.monotonic() - turn_t0, 2),
                     }
                 )
+                check_deadline()
                 _give_up_hopeless_battle(scale)
                 aborted_hopeless_midturn = True
                 break
@@ -3089,6 +3108,7 @@ def run_extreme_battle(
 
         prev_turn_all_unmitigated = bool(cols and len(unmitigated_bad_clashes) >= max(3, len(cols) - 1))
         preserve_chain = bool(ego_equipped or defense_fallbacks or toggled_slots)
+        check_deadline()
         eff_streak = max(same_game_turn_streak, submit_failed_streak)
         if _submit_battle_turn is _ORIG_SUBMIT_BATTLE_TURN:
             submitted = _submit_battle_turn(scale, same_turn_streak=eff_streak, preserve_manual_chain=preserve_chain)

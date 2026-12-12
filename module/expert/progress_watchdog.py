@@ -143,6 +143,9 @@ def _atomic_write_json(target_path: Path, data: dict[str, Any]) -> None:
 # ============================================================================
 
 
+BATTLE_HARD_LIMIT_SEC = 1800.0
+
+
 class BattleDeadlineReached(RuntimeError):
     """Stop an isolated run at the battle boundary without changing the game screen."""
 
@@ -208,7 +211,7 @@ class BattleTimeBudget:
         deadline = start_time + timeout
         if self.advances >= 2:
             deadline = max(deadline, self.last_advance + 180)
-        if now >= min(deadline, self.started + 1800):
+        if now >= min(deadline, self.started + BATTLE_HARD_LIMIT_SEC):
             self.expired = True
             raise BattleDeadlineReached(
                 f"elapsed={now - self.started:.1f}s marker={self.last_marker} advances={self.advances}"
@@ -351,7 +354,7 @@ class ProgressHeartbeat:
         action: str = "turn_submit",
         frame_sig: str = "",
         now: float | None = None,
-        max_single_battle_sec: float = 1800.0,
+        max_single_battle_sec: float = BATTLE_HARD_LIMIT_SEC,
     ) -> bool:
         """Record verified in-combat turn progress.
 

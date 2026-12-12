@@ -758,6 +758,93 @@ def test_replay_rejects_contradictory_recovery_even_across_floors(tmp_path, chan
     assert not review.replay_case(review.read_json(tmp_path / "review-case.json"))
 
 
+@pytest.fixture
+def tracked_extreme(tmp_path, monkeypatch):
+    import time
+
+    import numpy as np
+
+    import module.expert.extreme_battle as eb
+    import tasks.mirror.mirror as mir
+
+    mirror = object.__new__(mir.Mirror)
+    mirror.hard_mode = mirror.endless_mode = mirror.settle_on_hopeless = True
+    mirror.floor = 13
+    mirror.battle_total_time = 0.0
+    mirror._pre_battle_map_alive = 12
+    mirror._request_forfeit_settle = False
+    mirror.avoid_skill_3 = mirror.prioritize_skill_3 = mirror.defense_first_round = False
+    mirror.defense_for_solo_state = None
+    mirror.progress_heartbeat = cycle.ProgressHeartbeat(tmp_path / "last_progress.json")
+    mirror.expert_advisor = SimpleNamespace(is_enabled=True, on_battle_finished=lambda **kw: None)
+    mirror._dismiss_battle_detail_drawer_if_present = lambda: False
+    mirror._read_settled_map_alive = lambda **kw: (None, None)
+    shots, actions, events = [], [], []
+    mirror._save_forensic_screenshot = lambda: shots.append("saved")
+    clock = SimpleNamespace(time=time.time, monotonic=time.monotonic, sleep=lambda _: None)
+    frame = np.zeros((48, 64, 3), dtype=np.uint8)
+    monkeypatch.setattr(eb, "time", clock)
+    monkeypatch.setattr(eb, "auto", SimpleNamespace(input_handler=SimpleNamespace(key_press=actions.append)))
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **kw: frame)
+    monkeypatch.setattr(eb, "_detect_screen_phase", lambda *a, **kw: "select")
+    monkeypatch.setattr(eb, "_default_ocr_text", lambda crop: "")
+    monkeypatch.setattr(eb, "_dismiss_ego_wheel_if_open", lambda *_a, **_kw: False)
+    monkeypatch.setattr(eb, "detect_battle_columns_bgr", lambda *_a: [])
+    monkeypatch.setattr(eb, "_click_winrate_and_start", lambda *a, **kw: None)
+    monkeypatch.setattr(eb, "_submit_battle_turn", lambda *a, **kw: actions.append("submit") or True)
+    monkeypatch.setattr(mir, "battle", SimpleNamespace(fight=lambda **kw: pytest.fail("unexpected fallback")))
+    cycle.watch_battles(mirror, events)
+    return SimpleNamespace(mirror=mirror, eb=eb, clock=clock, battle=mir.battle, actions=actions, events=events, shots=shots)
+
+
+def test_extreme_and_fallback_share_verified_turns_without_resetting_heartbeat(tracked_extreme, monkeypatch):
+    test = tracked_extreme
+    turns = iter(["1", "1", "2", "3", "3", "3", "3", "3"])
+    monkeypatch.setattr(test.eb, "_read_wave_turn", lambda *_: ("1/4", next(turns)))
+
+    def fallback(*, turn_budget, on_turn_progress, **kw):
+        assert turn_budget.last_marker == (1, 4, 3) and turn_budget.advances == 2
+        assert turn_budget.last_advance >= turn_budget.started
+        before = test.mirror.progress_heartbeat.progress_seq
+        assert before >= 2
+        on_turn_progress(1, "turn_submit", "")
+        assert test.mirror.progress_heartbeat.progress_seq == before + 1
+        on_turn_progress(1, "turn_submit", "")
+        assert test.mirror.progress_heartbeat.progress_seq == before + 1
+        turn_budget.observe("1/4", "3", test.clock.time())
+        assert turn_budget.advances == 2
+        turn_budget.observe("1/4", "4", test.clock.time())
+        turn_budget.exit_scene = "reward_card"
+
+    test.battle.fight = fallback
+    test.mirror._fight()
+    assert len(test.events) == 1
+    event = test.events[0]
+    assert event["verified_advances"] == 3 and event["last_wave_turn"] == (1, 4, 4)
+    assert event["recent_wave_turns"] == [(1, 4, n) for n in range(1, 5)]
+    assert event["fallback_recovered"] and not event["stalled"] and not test.mirror._request_forfeit_settle
+
+
+@pytest.mark.parametrize("expired_at", ["poll", "selection"])
+def test_extreme_budget_expiration_stops_before_input_and_keeps_evidence(tracked_extreme, monkeypatch, expired_at):
+    test = tracked_extreme
+    elapsed = 1800 if expired_at == "poll" else 1799
+    test.clock.time = lambda: test.mirror._battle_budget.started + elapsed
+
+    def expire():
+        nonlocal elapsed
+        elapsed = 1800
+        return "1/4", "7"
+
+    monkeypatch.setattr(test.eb, "_read_wave_turn", lambda *_: expire())
+    with pytest.raises(cycle.BattleDeadlineReached):
+        test.mirror._fight()
+    assert test.actions == ([] if expired_at == "poll" else ["p"])
+    assert test.shots == ["saved"] and not test.mirror._request_forfeit_settle
+    assert test.mirror._battle_budget is None and len(test.events) == 1
+    assert test.events[0]["deadline_reached"] and test.events[0]["stalled"]
+
+
 def test_stalled_extreme_fallback_preserves_game_and_writes_evidence(tmp_path, monkeypatch):
     import importlib
 
