@@ -431,6 +431,38 @@ def test_f11_time_budget_requires_real_turn_advances_and_has_hard_limit():
         capped.check(400, 1200, 1800)
 
 
+def test_f11_cumulative_turns_across_waves_keep_a_live_battle_running():
+    budget = cycle.BattleTimeBudget(0)
+    # The failed run stopped accepting progress at wave 1, turn 10.
+    # The next screen inspection showed wave 3, turn 20.
+    for turn in range(9, 21):
+        wave = 1 if turn <= 10 else 2 if turn <= 16 else 3
+        budget.observe(f"{wave}/3", str(turn), 600 + 60 * (turn - 9))
+    assert budget.last_marker == (3, 3, 20)
+    assert budget.advances == 11 and budget.resyncs == 0
+    budget.check(125, 1200, 1325.5)
+    with pytest.raises(cycle.BattleDeadlineReached):
+        budget.check(125, 1200, 1440)
+
+
+def test_missed_wave_needs_two_distinct_confirmations_and_does_not_invent_turns():
+    budget = cycle.BattleTimeBudget(0)
+    budget.observe("1/3", "10", 1000)
+    for wave, number in [("3/3", "20"), ("3/3", "20"), ("3/4", "21"), ("1/3", "9"), ("3/3", "20")]:
+        budget.observe(wave, number, 1100)
+    assert budget.last_marker == (1, 3, 10) and budget.advances == 0
+    budget.observe("3/3", "21", 1160)
+    assert budget.last_marker == (3, 3, 21) and budget.advances == budget.resyncs == 1
+    budget.observe("3/3", "22", 1190)
+    budget.check(0, 1200, 1300)
+    for i in range(20):
+        budget.observe("3/3", "22", 1300 + i)
+        budget.observe("1/3", "5", 1300 + i)
+    assert budget.last_advance == 1190 and len(budget.recent_markers) == 12
+    with pytest.raises(cycle.BattleDeadlineReached):
+        budget.check(0, 1200, 1370)
+
+
 def test_stalled_extreme_fallback_preserves_game_and_writes_evidence(tmp_path, monkeypatch):
     import importlib
 

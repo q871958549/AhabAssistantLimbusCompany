@@ -83,6 +83,8 @@ def watch_battles(mirror: Any, events: list[dict[str, Any]]) -> None:
             "turn_advances": turns,
             "verified_advances": budget.advances,
             "last_wave_turn": budget.last_marker,
+            "recent_wave_turns": budget.recent_markers,
+            "wave_resyncs": budget.resyncs,
             "deadline_reached": budget.expired,
             "stalled": stalled,
         })

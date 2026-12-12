@@ -156,6 +156,20 @@ class BattleTimeBudget:
     advances: int = 0
     last_advance: float = 0.0
     expired: bool = False
+    recent_markers: list[tuple[int, int, int]] = field(default_factory=list)
+    resyncs: int = 0
+    _pending: tuple[int, int, int] | None = None
+
+    @staticmethod
+    def _next(old: tuple[int, int, int], new: tuple[int, int, int]) -> bool:
+        # Some encounters keep a cumulative TURN counter across waves.
+        prior, count, previous = old
+        index, total, number = new
+        if total != count:
+            return False
+        if index == prior:
+            return previous < number <= previous + 3
+        return index == prior + 1 and (number <= 3 or previous <= number <= previous + 3)
 
     def observe(self, wave: str, turn: str, now: float) -> None:
         try:
@@ -166,15 +180,25 @@ class BattleTimeBudget:
         if not (1 <= index <= total <= 10 and 1 <= number <= 999):
             return
         marker = (index, total, number)
+        if not self.recent_markers or self.recent_markers[-1] != marker:
+            self.recent_markers.append(marker)
+            del self.recent_markers[:-12]
         if self.last_marker is None:
             self.last_marker = marker
             return
         prior, count, previous = self.last_marker
-        if total != count or not (
-            (index == prior and previous < number <= previous + 3)
-            or (index == prior + 1 and number <= 3)
-        ):
+        if total != count or index < prior or (index == prior and number <= previous):
+            self._pending = None
             return
+        if not self._next(self.last_marker, marker):
+            # A single large OCR jump can be noise. After missed turns or an
+            # entire missed wave, require a second distinct advance in that
+            # wave before accepting just one step of progress.
+            if not (self._pending and index == self._pending[0] and self._next(self._pending, marker)):
+                self._pending = marker
+                return
+            self.resyncs += 1
+        self._pending = None
         self.last_marker = marker
         self.advances += 1
         self.last_advance = now
