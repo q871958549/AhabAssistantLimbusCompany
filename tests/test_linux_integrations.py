@@ -86,8 +86,11 @@ def test_linux_notification_reports_missing_backend(monkeypatch):
 
 
 def test_hotkey_unavailable_backend_can_start_and_stop(monkeypatch):
+    # The module-level import can cache the real X11 backend even with a stub parent.
+    monkeypatch.delitem(sys.modules, "pynput.keyboard", raising=False)
     monkeypatch.setitem(sys.modules, "pynput", ModuleType("pynput"))
     module = runpy.run_path(hotkey_listener.__file__)
+    assert module["keyboard"] is None
     listener = module["ExactGlobalHotKeys"]({"<ctrl>+x": Mock()})
     listener.start()
     listener.stop()

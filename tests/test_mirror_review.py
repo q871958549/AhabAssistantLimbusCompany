@@ -1,6 +1,7 @@
 """Offline replay for a stalled floor, unavailable capacity and review receipts."""
 
 import json
+from pathlib import Path
 from subprocess import CompletedProcess, TimeoutExpired
 from types import SimpleNamespace
 
@@ -191,6 +192,34 @@ def test_independent_review_while_waiting_has_no_cloud_receipt(pending, monkeypa
     assert final["phase"] == "RUNNING" and final["last_review"]["commit"] == FIX
     assert "send" not in pending.calls and "accepted_at" not in final and "request_id" not in final
     assert "git" in pending.calls and loop.sys.executable in pending.calls
+
+
+@pytest.mark.parametrize("verdict", ["accepted", "corrected"])
+def test_pre_review_verdict_is_separate_from_fix_and_delivery(pending, monkeypatch, verdict):
+    loop.tick()
+    state = loop.load_state()
+    ticket = state["ticket"]
+    assert loop.report(ticket, "blocked", "busy", "", triage_verdict=verdict) == 2
+    assert loop.report(ticket, "fixed", "verified", FIX, triage_verdict="unknown") == 2
+    assert loop.report(ticket, "fixed", "verified", FIX, triage_verdict=verdict) == 0
+    assert loop.report(ticket, "fixed", "verified", FIX, triage_verdict=verdict) == 0
+    monkeypatch.setattr(loop, "ensure_game_and_start", lambda state: True)
+    loop.tick()
+    result = loop.load_state()["last_review"]
+    assert result["triage_verdict"] == verdict and result["completion"] == "independent"
+    assert result["triage_digest"] == state["triage_digest"] and len(result["triage_digest"]) == 64
+
+
+@pytest.mark.parametrize("change", [{"analysis": "new draft"}, {"mode": "deterministic"}, {"run": "run_other"}])
+def test_foreign_pre_review_cannot_get_credit_or_block_ungraded_report(pending, change):
+    loop.tick()
+    state = loop.load_state()
+    path = Path(state["last_bundle"]).with_name("local-review.json")
+    review.write_json(path, {**review.read_json(path), **change})
+    assert loop.report(state["ticket"], "fixed", "checked", FIX, triage_verdict="accepted") == 2
+    assert not path.with_name("review.json").exists()
+    assert loop.report(state["ticket"], "fixed", "checked", FIX) == 0
+    assert "triage_verdict" not in review.read_json(path.with_name("review.json"))
 
 
 def test_busy_local_retries_when_ready_without_charging_cloud(pending):

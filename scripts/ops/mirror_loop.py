@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -406,6 +407,14 @@ def _pool_observation(state: dict, pool: str) -> tuple[dict, float | None]:
     return resources, remaining
 
 
+def _triage_digest(local: dict, run: str) -> str:
+    """Bind optional analyst feedback to the exact pre-review offered for this run."""
+    if (not run or local.get("run") != run or local.get("mode") not in review.LOCAL_REVIEW_MODES
+            or not isinstance(local.get("analysis"), str) or not local["analysis"].strip()):
+        return ""
+    return hashlib.sha256(json.dumps(local, sort_keys=True).encode()).hexdigest()
+
+
 def dispatch_analyst(state: dict, bundle: Path) -> bool:
     """Queue exactly one review per bundle. Only retry known non-deliveries."""
     summary = latest_summary(state) or {}
@@ -425,6 +434,7 @@ def dispatch_analyst(state: dict, bundle: Path) -> bool:
     resources, remaining = _pool_observation(state, pool)
     local = review.local_review(Path(state["run_dir"]), bundle, resources)
     state["triage_mode"] = local["mode"]
+    state["triage_digest"] = _triage_digest(local, Path(state["run_dir"]).name)
     if time.monotonic() - started >= QUOTA_MAX_AGE_SEC:
         _, remaining = _pool_observation(state, pool)
     if remaining is None:
@@ -456,6 +466,8 @@ def dispatch_analyst(state: dict, bundle: Path) -> bool:
         "按 AGENTS.md §7 修复并通过 ruff、pytest、Rust 和回放，推送后执行 "
         f".venv/bin/python scripts/ops/mirror_loop.py report --ticket {ticket} --dispatch-id {dispatch_id} "
         "--decision fixed --commit <完整提交号> --reason <简要结论>。"
+        "请对照原始记录单独评估本地预审，结论可靠可直接采用时加 --triage-verdict accepted，"
+        "有明确事实错误时加 --triage-verdict corrected，并在结论中简述证据。未核实或无本地预审则省略。"
         "正常完成且复核无需改动可改用 --decision unchanged 并省略提交号。"
         "如受阻用 --decision blocked 并说明原因。"
     )
@@ -521,7 +533,7 @@ def handoff(state: dict, now: float) -> None:
             notify_executor("[AALC 镜牢] 缺少本轮记录，无法交接")
             return
         for key in ("request_id", "delivery_retry", "ticket", "wait_reason", "analyst_dispatched_at", "base_commit",
-                    "analyst_route", "dispatch_id", "report_seen_at",
+                    "analyst_route", "dispatch_id", "report_seen_at", "triage_digest",
                     "accepted_at", "accepted_pool", "quota_empty_at", "quota_empty_pool", "quota_ready_at"):
             state.pop(key, None)
         state.update(last_bundle=str(bundle), queued_at=now, phase="WAIT_RESOURCES")
@@ -544,7 +556,8 @@ def handoff(state: dict, now: float) -> None:
     save_state(state)
 
 
-def report(ticket: str, decision: str, reason: str, commit: str, dispatch_id: str = "") -> int:
+def report(ticket: str, decision: str, reason: str, commit: str, dispatch_id: str = "",
+           triage_verdict: str = "") -> int:
     state = load_state()
     if not ticket or ticket != state.get("ticket") or state.get("phase") not in {
         "WAIT_RESOURCES", "DISPATCHING", "ANALYZING",
@@ -564,6 +577,13 @@ def report(ticket: str, decision: str, reason: str, commit: str, dispatch_id: st
     elif decision != "blocked":
         return 2
     reply = {"ticket": ticket, "decision": decision, "commit": commit, "reason": reason.strip()[:1000]}
+    if triage_verdict:
+        local = review.read_json(bundle.with_name("local-review.json"))
+        digest = _triage_digest(local, Path(state.get("run_dir") or "").name)
+        if (triage_verdict not in {"accepted", "corrected"} or decision == "blocked"
+                or not digest or digest != state.get("triage_digest")):
+            return 2
+        reply.update(triage_verdict=triage_verdict, triage_digest=digest)
     if dispatch_id:
         if state["phase"] == "WAIT_RESOURCES" or state.get("dispatch_id") != dispatch_id:
             return 2
@@ -1085,6 +1105,7 @@ def main() -> int:
     parser.add_argument("command", nargs="?", default="tick", choices=[*commands, "report", "replay"])
     parser.add_argument("--ticket", default="")
     parser.add_argument("--dispatch-id", default="")
+    parser.add_argument("--triage-verdict", choices=["accepted", "corrected"], default="")
     parser.add_argument("--decision", choices=["fixed", "unchanged", "blocked"])
     parser.add_argument("--commit", default="")
     parser.add_argument("--reason", default="")
@@ -1099,7 +1120,7 @@ def main() -> int:
     with (LOOP_DIR / "loop.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if args.command == "report":
-            return report(args.ticket, args.decision, args.reason, args.commit, args.dispatch_id)
+            return report(args.ticket, args.decision, args.reason, args.commit, args.dispatch_id, args.triage_verdict)
         return commands[args.command]()
 
 
