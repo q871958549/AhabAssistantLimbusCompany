@@ -1,0 +1,99 @@
+"""Per-run evidence for decisions before combat. Never infer purchases from a balance delta alone."""
+
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+
+from scripts.ops.mirror_state import read_json, write_json
+
+FILE = "floor_decisions.json"
+
+
+def _balance(value):
+    return value if type(value) is int and 0 <= value <= 99999 else None
+
+
+class DecisionLedger:
+    """Flush after each decision so even a killed runner has its own partial record."""
+
+    def __init__(self, run_dir: Path):
+        self.path = run_dir / FILE
+        self.floors: dict[int, dict] = {}
+        self._save()
+
+    def _save(self):
+        try:
+            floors = list(self.floors.values())
+            write_json(self.path, {"run": self.path.parent.name, "version": 1, "floors": floors,
+                                   "recent": _compact(floors)})
+        except (OSError, ValueError, TypeError) as exc:
+            logging.warning("镜牢决策记录未能保存: %s", exc)
+
+    def record(self, floor, action, **fields):
+        if type(floor) is not int or not 1 <= floor <= 15:
+            return
+        row = self.floors.setdefault(floor, {"floor": floor, "packs": [], "routes": [], "shops": []})
+        if action == "pack":
+            row["packs"].append(fields)
+            row["packs"] = row["packs"][-12:]
+        elif action == "pack_exit":
+            row["pack_exit"] = fields
+        elif action == "route":
+            row["routes"].append(fields)
+            row["routes"] = row["routes"][-24:]
+        elif action == "route_click" and row["routes"]:
+            row["routes"][-1]["enter_clicked"] = fields["clicked"]
+        elif action == "shop_open":
+            row["shops"].append({"entry": _balance(fields["amount"]), "exit": None,
+                                 "returned": False, "debits": [], "unconfirmed": 0})
+            row["shops"] = row["shops"][-8:]
+        elif not row["shops"] or row["shops"][-1]["returned"]:
+            return
+        else:
+            visit = row["shops"][-1]
+            if action == "shop_close":
+                visit.update(exit=_balance(fields["amount"]), returned=True)
+            elif action in {"purchase", "enhance"}:
+                before, after = _balance(fields.get("before")), _balance(fields.get("after"))
+                if before is not None and after is not None and before > after:
+                    visit["debits"].append({"kind": action, "before": before, "after": after,
+                                            "cost": before - after, "gift": str(fields.get("gift") or "")[:40],
+                                            "selection": fields.get("selection")})
+                else:
+                    visit["unconfirmed"] += 1
+        self._save()
+
+
+def compact_decisions(run_dir: Path) -> list[dict]:
+    """Only the current directory can supply evidence. Missing balances remain unknown."""
+    raw = read_json(run_dir / FILE)
+    if raw.get("run") != run_dir.name or raw.get("version") != 1 or not isinstance(raw.get("floors"), list):
+        return []
+    return _compact(raw["floors"])
+
+
+def _compact(floors: list[dict]) -> list[dict]:
+    result = []
+    for row in floors[-3:]:
+        try:
+            floor = row["floor"]
+            if type(floor) is not int or not 1 <= floor <= 15:
+                continue
+            packs, routes = row["packs"], row["routes"]
+            entry = {"floor": floor, "pack_screens": len(packs),
+                     "refresh_recommendations": sum(p["refresh"] is True for p in packs),
+                     "last_pack": packs[-1] if packs else None,
+                     "pack_exit": row.get("pack_exit"), "routes": len(routes),
+                     "fallbacks": sum(r["direction"] is None for r in routes),
+                     "last_route": routes[-1] if routes else None, "shops": []}
+            for shop in row["shops"]:
+                visit = {k: shop[k] for k in ("entry", "exit", "returned", "unconfirmed")}
+                for action in ("purchase", "enhance"):
+                    charges = [d["cost"] for d in shop["debits"] if d["kind"] == action]
+                    visit[action] = {"count": len(charges), "spent": sum(charges)}
+                entry["shops"].append(visit)
+            result.append(entry)
+        except (KeyError, AttributeError, ValueError, TypeError, IndexError):
+            continue
+    return result

@@ -1982,7 +1982,14 @@ class Mirror:
                     step = None
                 if step:
                     log.info(f"第 {self.floor} 层按已确认连线选择方向 {step}")
-                    return self.mirror_map.enter_next_node(step)
+                    clicked = self.mirror_map.enter_next_node(step)
+                    ledger = getattr(self.expert_advisor, "decision_ledger", None)
+                    if ledger is not None:
+                        ledger.record(self.floor, "route_click", clicked=bool(clicked))
+                    return clicked
+                ledger = getattr(self.expert_advisor, "decision_ledger", None)
+                if ledger is not None:
+                    ledger.record(self.floor, "route", direction=None)
             if search_road_simple_keyboard():
                 return True
             log.debug("简单键盘寻路失败，回退到常规寻路")

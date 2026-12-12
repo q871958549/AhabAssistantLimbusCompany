@@ -170,7 +170,10 @@ def test_pack_and_victory_rewards_follow_secondary_toggle_and_fusion():
     assert mirror._secondary_reward_system() is None
 
 def test_shop_path_needs_matching_map_count_or_high_funds(monkeypatch, tmp_path):
+    from scripts.ops.mirror_decisions import DecisionLedger, compact_decisions
+
     advisor = _advisor(monkeypatch, tmp_path)
+    advisor.decision_ledger = DecisionLedger(tmp_path)
     advisor.watchdog.memory["needs_shop_revive"] = True  # Persisted signal alone is stale.
     saved = []
     advisor.record_stage = lambda _, meta, **kw: saved.append(meta)
@@ -198,6 +201,9 @@ def test_shop_path_needs_matching_map_count_or_high_funds(monkeypatch, tmp_path)
     for alive in (None, 9, 12, 11):
         assert Mirror.search_road(mirror, map_alive=alive)
     assert moves == ["U", "U", "U", "M"]
+    row, = compact_decisions(tmp_path)
+    assert row["routes"] == 4 and row["last_route"]["enter_clicked"]
+    assert row["last_route"]["path"] == ["shop"] and row["last_route"]["cost"] == 400
     assert [r["request"]["confirmed_alive"] for r in saved] == [None, None, None, 11]
     money[:] = ["2,500"]
     assert roads.plan_keyboard_step(advisor, 13, map_alive=12) == "M"

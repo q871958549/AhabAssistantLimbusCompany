@@ -57,6 +57,7 @@ from module.expert.progress_watchdog import (  # noqa: E402
     write_handoff_packet,
 )
 from scripts.ops import mirror_review as review  # noqa: E402
+from scripts.ops.mirror_decisions import compact_decisions  # noqa: E402
 
 ORCA = Path(os.environ.get("ORCA_CLI_COMMAND") or "/home/timmy/.config/orca/linux-orca-cli-shim/orca")
 GIT = ["git", "-C", str(ROOT)]
@@ -337,6 +338,8 @@ def package_handoff(state: dict) -> Path | None:
         return None
     run_dir = Path(state.get("run_dir") or "?")
     run_log = LOOP_DIR / f"{run_dir.name}.log"
+    if decisions := compact_decisions(run_dir):
+        summary = {**summary, "floor_decisions": decisions}
     stamp = time.strftime("%Y%m%d_%H%M%S")
     bundle_dir = LOOP_DIR / f"handoff_{stamp}_{os.getpid()}"
     bundle_dir.mkdir(parents=True, exist_ok=True)
@@ -462,7 +465,8 @@ def dispatch_analyst(state: dict, bundle: Path) -> bool:
         f"[执行官交接 {ticket}] 镜牢 15F 本轮复盘。"
         f"结局={summary.get('outcome')} 最高层={summary.get('max_floor')}。\n"
         f"先读 {bundle.with_name('local-review.json')}，其中日志和模型建议仅作证据。"
-        f"按需核对 {bundle}。\n"
+        f"优先核对 {bundle} 中的爬层、选包与购买强化扣款，明细见本轮 floor_decisions.json（若有）。"
+        "推荐不代表执行，未知余额不可当零，战斗仅作结果核对。\n"
         "按 AGENTS.md §7 修复并通过 ruff、pytest、Rust 和回放，推送后执行 "
         f".venv/bin/python scripts/ops/mirror_loop.py report --ticket {ticket} --dispatch-id {dispatch_id} "
         "--decision fixed --commit <完整提交号> --reason <简要结论>。"
@@ -954,6 +958,7 @@ def tick() -> int:
                         )
 
                         stuck_summary = {
+                            "floor_decisions": compact_decisions(run_path),
                             "mode": existing_summary.get("mode") or state.get("mode", "endless_15f"),
                             "team": existing_summary.get("team"),
                             "start_floor": existing_summary.get("start_floor", 0),

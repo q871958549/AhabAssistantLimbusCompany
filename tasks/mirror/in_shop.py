@@ -515,6 +515,21 @@ class Shop:
         self.enhance_gifts_list = []
         self.first_gift_enhance = False
         self._skill_search_checked = False
+        self._decision_floor = None
+        self._upgrade_context = None
+
+    def _record_debit(self, kind, before, after, gift=""):
+        ledger = getattr(getattr(self, "expert_advisor", None), "decision_ledger", None)
+        if ledger is not None and self._decision_floor is not None:
+            ledger.record(self._decision_floor, kind, before=before, after=after, gift=gift,
+                          selection=self._upgrade_context if kind == "enhance" else None)
+
+    def _observed_shop_balance(self):
+        try:
+            return self._read_cost_quiet(report_health=False)
+        except Exception as exc:
+            log.debug(f"商店复盘余额不可读: {exc}")
+            return None
 
     class RestartGame(Exception):
         pass
@@ -593,6 +608,7 @@ class Shop:
                 raise self.RestartGame()
             after_cost = self._read_cost_quiet(report_health=False)
             if self.endless_rich_shop:
+                self._record_debit("enhance", cur_cost, after_cost)
                 if after_cost < 0 or after_cost >= cur_cost:
                     log.warning("强化后未确认扣款，停止重复操作")
                     return False
@@ -751,6 +767,7 @@ class Shop:
                 auto.mouse_click_blank(times=1)
                 before = budget["cost"]
                 after = _sync_budget()
+                self._record_debit("purchase", before, after, selected_name)
                 if 0 <= after < before:
                     log.info(f"饰品购买已扣款 {before - after}，剩余 {after}，饰品={selected_name or '未识别'}")
                     if selected_name and advisor is not None and hasattr(advisor, "record_acquired_gift"):
@@ -2192,6 +2209,15 @@ class Shop:
                 raise self.RestartGame()
 
     def enhance_gifts(self):
+        def enhance_selected(system, tier=None, *, special=None):
+            if self._decision_floor is None:
+                return self.ego_gift_to_power_up()
+            self._upgrade_context = {"system": system, "tier": tier, "special": special}
+            try:
+                return self.ego_gift_to_power_up()
+            finally:
+                self._upgrade_context = None
+
         _ENHANCE_SCAN_REGION_REL = {
             "left": 0.5151,
             "top": 0.3380,
@@ -2276,7 +2302,7 @@ class Shop:
                         auto.screenshot, level_IV, my_scale
                     ):
                         auto.mouse_click(level_IV[0], level_IV[1])
-                        if self.ego_gift_to_power_up() is False:
+                        if enhance_selected(self.system, 4) is False:
                             break
                         self.enhance_gifts_list.append(level_IV)
                     system_level_IV = True
@@ -2292,7 +2318,7 @@ class Shop:
                             auto.screenshot, level_IV_2, my_scale
                         ):
                             auto.mouse_click(level_IV_2[0], level_IV_2[1])
-                            if self.ego_gift_to_power_up() is False:
+                            if enhance_selected(self.second_system_select, 4) is False:
                                 break
                             self.enhance_gifts_list.append(level_IV_2)
                         second_system_level_IV = True
@@ -2305,7 +2331,7 @@ class Shop:
                         auto.screenshot, piece_pos, my_scale
                     ):
                         auto.mouse_click(piece_pos[0], piece_pos[1])
-                        if self.ego_gift_to_power_up() is False:
+                        if enhance_selected(None, special="piece_of_relationship") is False:
                             break
                         self.enhance_gifts_list.append(piece_pos)
                     piece_enhanced = True
@@ -2318,7 +2344,7 @@ class Shop:
                         auto.screenshot, f_gift, my_scale
                     ):
                         auto.mouse_click(f_gift[0], f_gift[1])
-                        if self.ego_gift_to_power_up() is False:
+                        if enhance_selected(self.system, special="opening") is False:
                             break
                         self.enhance_gifts_list.append(f_gift)
                     self.first_gift_enhance = True
@@ -2359,8 +2385,9 @@ class Shop:
                             cost_exhausted = True
                             next_gift = False
                             break
+                        tier = _upgrade_tier(auto.screenshot, tag, my_scale) if self._decision_floor is not None else None
                         auto.mouse_click(gift[0], gift[1])
-                        if self.ego_gift_to_power_up() is False:
+                        if enhance_selected(target_sys, tier) is False:
                             cost_exhausted = True
                             next_gift = False
                             break
@@ -2585,6 +2612,9 @@ class Shop:
 
     # 在商店的处理
     def in_shop(self, layer):
+        ledger = getattr(getattr(self, "expert_advisor", None), "decision_ledger", None)
+        self._decision_floor = None
+        exit_amount = None
         heal = False
         sell = False
         buy = False
@@ -2624,6 +2654,9 @@ class Shop:
                     auto.mouse_click_blank(times=1)
                     if auto.click_element("mirror/shop/return_assets.png"):
                         auto.sleep(0.35)
+                elif ledger is not None and self._decision_floor is None:
+                    self._decision_floor = layer
+                    ledger.record(layer, "shop_open", amount=self._observed_shop_balance())
 
                 if self.skill_replacement and skill is False:
                     self.replacement_skill()
@@ -2702,9 +2735,15 @@ class Shop:
                 if retry() is False:
                     raise self.RestartGame()
                 if auto.find_element("mirror/road_in_mir/legend_assets.png"):
+                    if ledger is not None and self._decision_floor is not None:
+                        ledger.record(layer, "shop_close", amount=exit_amount)
                     break
                 if auto.click_element("mirror/shop/leave_shop_confirm_assets.png"):
                     continue
+                if (ledger is not None and self._decision_floor is not None
+                        and auto.find_element("mirror/shop/shop_coins_assets.png")
+                        and auto.find_element("mirror/shop/leave_assets.png")):
+                    exit_amount = self._observed_shop_balance()
                 if auto.click_element("mirror/shop/leave_assets.png"):
                     auto.sleep(1)
                     continue
@@ -2723,6 +2762,8 @@ class Shop:
         except self.RestartGame:
             log.error("执行商店操作期间出现错误，尝试重启游戏")
             return
+        finally:
+            self._decision_floor = None
 
     def _read_cost_quiet(self, *, in_heal: bool = False, report_health: bool = False) -> int:
         prev = bool(getattr(self, "_quiet_cost_errors", False))

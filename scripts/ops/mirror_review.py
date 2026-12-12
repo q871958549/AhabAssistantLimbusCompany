@@ -4,33 +4,15 @@ from __future__ import annotations
 
 import json
 import math
-import os
 import re
 import subprocess
 from pathlib import Path
 
+from scripts.ops.mirror_state import read_json, write_json
 from scripts.ops.run_mirror_cycle import repeated_stall
 
 MAX_CONSECUTIVE = 3
 LOCAL_REVIEW_MODES = {"local", "direct", "cadence-managed (warm)", "cadence-managed (woken)"}
-
-
-def write_json(path: Path, payload: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    try:
-        temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        temporary.replace(path)
-    finally:
-        temporary.unlink(missing_ok=True)
-
-
-def read_json(path: Path) -> dict:
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        return {}
 
 
 def _local_command(name: str, args: list[str], timeout: int) -> dict:

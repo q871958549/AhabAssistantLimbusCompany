@@ -1333,3 +1333,35 @@ def test_infinity_upgrade_ranks_known_team_tiers_and_preserves_unreadable_slots(
     monkeypatch.setattr(auto, "mouse_scroll", lambda *_: False)
     shop.enhance_gifts()
     assert attempts == [cards[i] for i in (3, 1, 2, 0)]
+
+def test_shop_observes_only_visible_balances_and_verified_debits(monkeypatch, tmp_path):
+    from scripts.ops.mirror_decisions import DecisionLedger, compact_decisions
+
+    _mod, shop, auto, *_ = _load_in_shop(monkeypatch)
+    shop.expert_advisor = SimpleNamespace(decision_ledger=DecisionLedger(tmp_path), hard_mode=True)
+    shop.endless_rich_shop = True
+    shop.skill_replacement = False
+    shop.do_not_sell = shop.do_not_fuse = True
+    shop.max_keyword_refresh = shop.max_normal_refresh = 0
+    shop.second_system = False
+    shop.aggressive_also_enhance = True
+    shop.system = "burn"
+    monkeypatch.setattr(shop, "heal_sinner", lambda **kw: None)
+    auto.screenshot = _make_shelf_img(draw_arrow=False, fill=200)
+    auto.find_map["mirror/shop/shop_coins_assets.png"] = [(200, 300)]
+    auto.find_map["mirror/shop/leave_assets.png"] = [(740, 300)]
+    auto.find_map["mirror/shop/enhance_gifts/shop_burn.png"] = [[(560, 310)]]
+    auto.click_map["mirror/shop/purchase_assets.png"] = [True]
+    auto.find_map["mirror/shop/power_up_assets.png"] = [(300, 350)]
+    auto.find_map["mirror/shop/power_up_confirm_assets.png"] = [(100, 100), None, (100, 100), None]
+    auto.find_map["mirror/road_in_mir/legend_assets.png"] = [None, (160, 100)]
+    auto.click_map["mirror/shop/leave_assets.png"] = [True]
+    balance = iter([3000, 3000, 2700, 2700, 2700, 2450, 2450, 2150, 2150])
+    monkeypatch.setattr(shop, "_get_cost", lambda **kw: next(balance))
+    monkeypatch.setattr(shop, "enhance_gifts", shop.ego_gift_to_power_up)
+    shop.in_shop(13)
+    visit, = compact_decisions(tmp_path)[0]["shops"]
+    assert visit["entry"] == 3000 and visit["exit"] == 2150 and visit["returned"]
+    assert visit["purchase"] == {"count": 1, "spent": 300}
+    assert visit["enhance"] == {"count": 2, "spent": 550}
+    assert visit["unconfirmed"] == 0 and shop._decision_floor is None

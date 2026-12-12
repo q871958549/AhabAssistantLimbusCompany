@@ -96,6 +96,7 @@ class MirrorExpertAdvisor:
         self._engine = engine
         self._engine_failed = False
         self._recorder = recorder
+        self.decision_ledger = None
         self.memory_path = Path(memory_path) if memory_path else DEFAULT_LEARNED_MEMORY_PATH
         self.watchdog = SelfAuditWatchdog(
             hard_mode=self.hard_mode,
@@ -375,6 +376,12 @@ class MirrorExpertAdvisor:
             if not should_refresh and refreshes_left > 0 and max_legacy < preferred_threshold and best_score < -18.0:
                 should_refresh = True
 
+        if self.decision_ledger is not None:
+            self.decision_ledger.record(
+                resolved_floor, "pack", refresh=should_refresh, left=request["refreshes_left"],
+                candidate=str(pack_names[best_idx])[:48], missing=list(priority[best_idx]),
+                alternatives=[str(name)[:48] for name in pack_names[:5]],
+            )
         if not should_refresh and 0 <= best_idx < len(pack_names):
             self.current_pack_name = str(pack_names[best_idx])
 
@@ -821,6 +828,8 @@ class MirrorExpertAdvisor:
     ) -> dict[str, Any] | None:
         """记录关键 UI 动作的落盘后效验；连续失败时取证并触发健康门禁停机。"""
         floor_num = max(1, int(floor or 1))
+        if stage == "theme_pack" and self.decision_ledger is not None:
+            self.decision_ledger.record(floor_num, "pack_exit", title=str(action)[:48], left_screen=bool(verified))
         msg = self.health_gate.record_action_outcome(stage, action, bool(verified), detail)
         if not verified and screenshot is not None:
             self.record_stage(

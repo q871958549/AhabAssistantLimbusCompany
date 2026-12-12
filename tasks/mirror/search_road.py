@@ -735,11 +735,11 @@ def _keyboard_options(bus, columns, links):
 
 def _map_cost(digits):
     if not isinstance(digits, (list, tuple)) or len(digits) != 1:
-        return 0
+        return None
     raw = str(digits[0]).strip()
     if re.fullmatch(r"(?:[0-9]{1,5}|[0-9]{1,2},[0-9]{3})", raw):
         return int(raw.replace(",", ""))
-    return 0
+    return None
 
 
 def plan_keyboard_step(advisor, floor, *, map_alive=None):
@@ -763,7 +763,7 @@ def plan_keyboard_step(advisor, floor, *, map_alive=None):
     if not moves:
         return None
     # Cost is the rightmost field. Never use the adjacent starlight or a previous shop balance.
-    cost = 0
+    cost = None
     confirmed_alive = None
     if any(n["kind"] == "shop" for n in nodes):
         roi = tuple(round(v * cfg.set_win_size / 1440) for v in (2185, 45, 2310, 135))
@@ -779,11 +779,20 @@ def plan_keyboard_step(advisor, floor, *, map_alive=None):
     # The keyboard view does not report a verified party average. Do not
     # assume full health and claim the healthy-party bonus for risky nodes.
     choice = advisor.choose_next_node(
-        floor=floor, nodes=nodes, avg_hp_pct=0.70, cost=cost, screenshot=frame, confirmed_alive=confirmed_alive,
+        floor=floor, nodes=nodes, avg_hp_pct=0.70, cost=cost or 0, screenshot=frame, confirmed_alive=confirmed_alive,
     )
     if not isinstance(choice, dict):
         return None
-    return moves.get(choice.get("recommended_node_id"))
+    direction = moves.get(choice.get("recommended_node_id"))
+    ledger = getattr(advisor, "decision_ledger", None)
+    if direction and ledger is not None:
+        labels = {n["id"]: n["kind"] for n in nodes}
+        ledger.record(
+            floor, "route", direction=direction, available={d: labels[k] for k, d in moves.items()},
+            path=[labels.get(n, "unknown") for n in choice.get("best_path", [])[:2]],
+            confirmed_alive=confirmed_alive, cost=cost,
+        )
+    return direction
 
 
 class Node:

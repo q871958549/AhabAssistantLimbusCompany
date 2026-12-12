@@ -1,0 +1,76 @@
+"""The review must distinguish advice, attempted input and observed money changes."""
+
+from pathlib import Path
+from subprocess import CompletedProcess
+
+from module.expert.mirror_advisor import MirrorExpertAdvisor
+from scripts.ops import mirror_loop as loop
+from scripts.ops import mirror_review
+from scripts.ops.mirror_decisions import FILE, DecisionLedger, compact_decisions
+
+
+def test_decisions_record_pack_evidence_without_treating_a_refresh_as_execution(monkeypatch, tmp_path):
+    monkeypatch.setattr("module.expert.mirror_advisor.cfg.experimental_rust_expert", True, raising=False)
+    monkeypatch.setattr("module.expert.mirror_advisor.cfg.experimental_record_keyframes", False, raising=False)
+    actor = MirrorExpertAdvisor(archetype="bleed", hard_mode=True, memory_path=tmp_path / "state.json")
+    actor.decision_ledger = DecisionLedger(tmp_path)
+    assert actor.choose_theme_pack(13, True, ["1号线"], [0], 3)[1]
+    assert compact_decisions(tmp_path)[0]["pack_exit"] is None
+    assert actor.choose_theme_pack(13, True, ["地震"], [0], 2) == (0, False)
+    actor.record_action_verification(floor=13, stage="theme_pack", action="地震", verified=False)
+    row, = compact_decisions(tmp_path)
+    assert row["pack_screens"] == 2 and row["refresh_recommendations"] == 1
+    assert row["last_pack"]["candidate"] == "地震"
+    assert row["pack_exit"] == {"title": "地震", "left_screen": False}
+
+
+def test_per_run_handoff_survives_interruption_and_never_counts_attempts_as_debits(tmp_path, monkeypatch):
+    run = tmp_path / "run_interrupted"
+    book = DecisionLedger(run)
+    book.record(12, "route", direction=None)
+    book.record(12, "route", direction="D", path=["shop"])
+    book.record(12, "route_click", clicked=False)
+    book.record(12, "shop_open", amount=6168)
+    for before, after in [(6168, 6168), (6168, -1), (500, 620)]:
+        book.record(12, "enhance", before=before, after=after)
+    book.record(12, "purchase", before=6168, after=5800, gift="未识别")
+    book.record(12, "enhance", before=5800, after=5550)
+    book.record(12, "enhance", before=5550, after=5250)
+    row, = compact_decisions(run)
+    assert row["routes"] == 2 and row["fallbacks"] == 1 and not row["last_route"]["enter_clicked"]
+    shop, = row["shops"]
+    assert shop == {"entry": 6168, "exit": None, "returned": False, "unconfirmed": 3,
+                    "purchase": {"count": 1, "spent": 368}, "enhance": {"count": 2, "spent": 550}}
+    assert mirror_review.read_json(run / FILE)["recent"] == [row]
+    mirror_review.write_json(run / "cycle_summary.json", {"outcome": "timeout"})
+    monkeypatch.setattr(loop, "LOOP_DIR", tmp_path)
+    monkeypatch.setattr(loop, "LOG_PATH", tmp_path / "loop.log")
+    monkeypatch.setattr(loop, "_run", lambda *a, **kw: CompletedProcess([], 0, "sample"))
+    bundle = loop.package_handoff({"run_dir": str(run)})
+    assert isinstance(bundle, Path)
+    text = bundle.read_text()
+    assert '"floor_decisions"' in text and '"spent": 550' in text and '"exit": null' in text
+    other = tmp_path / "other"
+    mirror_review.write_json(other / FILE, mirror_review.read_json(run / FILE))
+    assert compact_decisions(other) == []
+    book.record(12, "shop_close", amount=4970)
+    book.record(12, "purchase", before=4970, after=4000)
+    book.record(12, "shop_open", amount=-1)
+    book.record(12, "shop_close", amount=0)
+    first, second = compact_decisions(run)[0]["shops"]
+    assert first["exit"] == 4970 and first["returned"]
+    assert first["purchase"]["count"] == 1
+    assert second["entry"] is None and second["exit"] == 0
+
+
+def test_decision_save_failure_is_nonfatal_and_the_next_write_recovers(tmp_path, monkeypatch):
+    book = DecisionLedger(tmp_path)
+    with monkeypatch.context() as patch:
+        patch.setattr("scripts.ops.mirror_decisions.write_json", lambda *a: (_ for _ in ()).throw(OSError("full")))
+        book.record(9, "route", direction="U")
+    for floor in (10, 11, 12, 13):
+        book.record(floor, "route", direction="D")
+    assert [f["floor"] for f in compact_decisions(tmp_path)] == [11, 12, 13]
+    assert len(mirror_review.read_json(tmp_path / FILE)["floors"]) == 5
+    (tmp_path / FILE).write_text("{")
+    assert not compact_decisions(tmp_path)
