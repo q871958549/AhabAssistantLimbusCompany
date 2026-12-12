@@ -306,11 +306,44 @@ def _is_shop_slot_purchased(screenshot, pos, scale: float) -> bool:
     return any(kw in joined for kw in ("已购买", "已购", "sold", "purchased"))
 
 
+def _upgrade_center(tag, scale):
+    return tuple(round(p - 58 * scale) for p in tag)
+
+
+def _upgrade_tier(screenshot, tag, scale: float) -> int | None:
+    """Read I–III from the gold strokes at the top left. Core IV has its own template."""
+    if screenshot is None or scale <= 0:
+        return None
+    x, y = _upgrade_center(tag, scale)
+    box = (x - round(75 * scale), y - round(66 * scale), x - round(29 * scale), y - round(30 * scale))
+    if box[0] < 0 or box[1] < 0 or box[2] > screenshot.width or box[3] > screenshot.height:
+        return None
+    label = np.asarray(screenshot.crop(box).convert("L").resize((46, 36)))
+    strokes = (label >= 142).sum(axis=0) >= 27
+    edges = np.diff(np.r_[0, strokes.astype(int), 0])
+    starts, ends = np.flatnonzero(edges == 1), np.flatnonzero(edges == -1)
+    widths = ends - starts
+    centers = (starts + ends) / 2
+    if not 1 <= len(centers) <= 3 or abs(centers.mean() - 23) > 4:
+        return None
+    if np.any((widths < 3) | (widths > 8)) or np.any(abs(np.diff(centers) - 12) > 3):
+        return None
+    return len(centers)
+
+
+def _rank_upgrade_tags(screenshot, tags, scale: float):
+    """Reorder readable tiers within one system. Keep unreadable cards in place."""
+    tiers = [_upgrade_tier(screenshot, tag, scale) for tag in tags]
+    known = [(tier, tag) for tier, tag in zip(tiers, tags) if tier is not None]
+    ranked = iter(sorted(known, key=lambda item: -item[0]))
+    return [next(ranked)[1] if tier is not None else tag for tier, tag in zip(tiers, tags)]
+
+
 def _upgrade_target(screenshot, tag, scale: float):
     """System templates mark the corner emblem, not a card's center or rank."""
     if screenshot is None or scale <= 0:
         return None
-    x, y = (round(p - 58 * scale) for p in tag)
+    x, y = _upgrade_center(tag, scale)
     side = round(76 * scale)
     if x - side < 0 or y - side < 0 or x + side > screenshot.width or y + side > screenshot.height:
         return None
@@ -2312,6 +2345,8 @@ class Shop:
                 ):
                     gifts = sorted(gifts, key=lambda x: (x[1], x[0]))
                     gifts = _filter_enhance_gift_scan_points(gifts, screen_size)
+                    if self.endless_rich_shop and len(gifts) > 1:
+                        gifts = _rank_upgrade_tags(auto.screenshot, gifts, my_scale)
                     for tag in gifts:
                         if self.endless_rich_shop:
                             gift = _upgrade_target(auto.screenshot, tag, my_scale)

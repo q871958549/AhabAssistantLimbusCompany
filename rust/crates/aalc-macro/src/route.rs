@@ -38,6 +38,10 @@ pub struct RouteDecisionRequest {
     pub avg_hp_pct: f32,
     #[serde(default)]
     pub cost: u32,
+    /// Settled map portrait count, corroborated on the current route frame.
+    /// Never infer this from HP or a previous floor's revive request.
+    #[serde(default)]
+    pub confirmed_alive: Option<u8>,
     #[serde(default)]
     pub ledger: TrialLedger,
     #[serde(default)]
@@ -85,7 +89,13 @@ fn score_single_node(node: &RouteNodeInput, req: &RouteDecisionRequest) -> (f64,
             }
         }
         MirrorNodeKind::Shop => {
-            if (6..=10).contains(&f) && req.cost >= 300 {
+            // Keep the bonus below the cost of a dangerous detour: even
+            // -28 + 0.75 * 48 cannot beat a direct normal battle (12).
+            if req.hard_mode && f >= 6 && req.cost >= 250 && matches!(req.confirmed_alive, Some(1..=11)) {
+                (48.0, "地图确认减员且经费充足，优先到店检查复活".to_string())
+            } else if req.hard_mode && f >= 11 && req.cost >= 2500 {
+                (36.0, "高层经费充裕，优先进店强化本队饰品".to_string())
+            } else if (6..=10).contains(&f) && req.cost >= 300 {
                 (36.0, "中期经费充裕，商店采购合成核".to_string())
             } else if req.cost >= 250 {
                 (28.0, "经费充足，进店补充关键饰品".to_string())

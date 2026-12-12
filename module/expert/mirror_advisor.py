@@ -503,6 +503,8 @@ class MirrorExpertAdvisor:
         avg_hp_pct: float = 1.0,
         cost: int = 0,
         screenshot: Any = None,
+        *,
+        confirmed_alive: int | None = None,
     ) -> dict[str, Any] | None:
         engine = self._get_engine()
         if engine is None or not nodes:
@@ -514,6 +516,7 @@ class MirrorExpertAdvisor:
             "hard_mode": self.hard_mode,
             "avg_hp_pct": max(0.05, min(1.0, float(avg_hp_pct))),
             "cost": max(0, int(cost)),
+            "confirmed_alive": confirmed_alive if confirmed_alive in range(1, 13) else None,
             "ledger": dict(self.trial_ledger),
             "nodes": list(nodes),
         }

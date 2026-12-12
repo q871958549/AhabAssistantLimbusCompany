@@ -1019,7 +1019,7 @@ class Mirror:
                 auto.mouse_to_blank()
                 while auto.take_screenshot() is None:
                     continue
-                self._sample_map_alive_count()
+                map_alive = self._sample_map_alive_count()
                 self._read_map_hud_telemetry()
                 if auto.click_element("mirror/road_in_mir/ego_gift_get_confirm_assets.png"):
                     continue
@@ -1044,7 +1044,7 @@ class Mirror:
                 while auto.take_screenshot() is None:
                     continue
                 if auto.find_element("mirror/road_in_mir/legend_assets.png"):
-                    _, elapsed = self._time_call(self.search_road)
+                    _, elapsed = self._time_call(self.search_road, map_alive=map_alive)
                     self.find_road_total_time += elapsed
                     if self._record_scene_dispatch("search_road", elapsed, detail=f"floor {self.floor}"):
                         break
@@ -1970,13 +1970,13 @@ class Mirror:
         return None
 
     @begin_and_finish_time_log(task_name="镜牢寻路")
-    def search_road(self):
+    def search_road(self, *, map_alive=None):
         if cfg.mirror_keyboard_simple_pathfinding:
             if getattr(self, "endless_mode", False):
                 from tasks.mirror.search_road import plan_keyboard_step
 
                 try:
-                    step = plan_keyboard_step(self.expert_advisor, self.floor)
+                    step = plan_keyboard_step(self.expert_advisor, self.floor, map_alive=map_alive)
                 except Exception as exc:
                     log.warning(f"当前地图无法规划，沿用简单键盘寻路: {exc}")
                     step = None

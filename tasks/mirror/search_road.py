@@ -1,4 +1,5 @@
 import heapq
+import re
 import time
 from enum import Enum
 from functools import lru_cache
@@ -732,7 +733,16 @@ def _keyboard_options(bus, columns, links):
     return nodes, moves
 
 
-def plan_keyboard_step(advisor, floor):
+def _map_cost(digits):
+    if not isinstance(digits, (list, tuple)) or len(digits) != 1:
+        return 0
+    raw = str(digits[0]).strip()
+    if re.fullmatch(r"(?:[0-9]{1,5}|[0-9]{1,2},[0-9]{3})", raw):
+        return int(raw.replace(",", ""))
+    return 0
+
+
+def plan_keyboard_step(advisor, floor, *, map_alive=None):
     """Read the unpanned map once. Keep the original keyboard fallback for an unreadable map."""
     if not (cfg.mirror_keyboard_navigation and advisor and advisor.is_enabled):
         return None
@@ -754,14 +764,23 @@ def plan_keyboard_step(advisor, floor):
         return None
     # Cost is the rightmost field. Never use the adjacent starlight or a previous shop balance.
     cost = 0
+    confirmed_alive = None
     if any(n["kind"] == "shop" for n in nodes):
         roi = tuple(round(v * cfg.set_win_size / 1440) for v in (2185, 45, 2310, 135))
-        digits = auto.find_text_element("", my_crop=roi, only_text=True) or []
-        if len(digits) == 1 and str(digits[0]).isdecimal() and len(digits[0]) <= 5:
-            cost = int(digits[0])
+        try:
+            cost = _map_cost(auto.find_text_element("", my_crop=roi, only_text=True))
+        except Exception as exc:
+            log.debug(f"路线经费不可读，保留连线评分: {exc}")
+        if map_alive is not None and 1 <= map_alive <= 12 and frame.mode == "RGB":
+            from module.expert.self_audit import count_alive_sinners_from_bar
+
+            if count_alive_sinners_from_bar(frame) == map_alive:
+                confirmed_alive = map_alive
     # The keyboard view does not report a verified party average. Do not
     # assume full health and claim the healthy-party bonus for risky nodes.
-    choice = advisor.choose_next_node(floor=floor, nodes=nodes, avg_hp_pct=0.70, cost=cost, screenshot=frame)
+    choice = advisor.choose_next_node(
+        floor=floor, nodes=nodes, avg_hp_pct=0.70, cost=cost, screenshot=frame, confirmed_alive=confirmed_alive,
+    )
     if not isinstance(choice, dict):
         return None
     return moves.get(choice.get("recommended_node_id"))

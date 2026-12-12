@@ -208,6 +208,7 @@ mod tests {
             hard_mode: true,
             avg_hp_pct: 0.52,
             cost: 400,
+            confirmed_alive: None,
             ledger: TrialLedger {
                 coin_power: 2,
                 ..Default::default()
@@ -246,5 +247,37 @@ mod tests {
         let dec = plan_mirror_route(&req);
         assert_eq!(dec.recommended_node_id, "rest_1");
         assert_eq!(dec.best_path, vec!["rest_1", "event_2", "boss"]);
+    }
+
+    #[test]
+    fn shop_priority_uses_current_resources_and_keeps_detour_costs() {
+        let mut req: RouteDecisionRequest = serde_json::from_str(r#"{
+            "hard_mode": true, "floor": 13, "cost": 400,
+            "nodes": [
+                {"id":"shop","kind":"shop","is_reachable":true},
+                {"id":"event","kind":"abnormality_event","is_reachable":true}
+            ]
+        }"#).unwrap();
+        assert_eq!(plan_mirror_route(&req).recommended_node_id, "event");
+        req.confirmed_alive = Some(10);
+        assert_eq!(plan_mirror_route(&req).recommended_node_id, "shop");
+        req.cost = 0;
+        assert_eq!(plan_mirror_route(&req).recommended_node_id, "event");
+        req.confirmed_alive = Some(12);
+        req.cost = 2499;
+        assert_eq!(plan_mirror_route(&req).recommended_node_id, "event");
+        req.cost = 2500;
+        assert_eq!(plan_mirror_route(&req).recommended_node_id, "shop");
+        req.confirmed_alive = Some(8);
+        req.nodes[0].is_reachable = false;
+        req.nodes.push(RouteNodeInput {
+            id: "detour".into(),
+            kind: MirrorNodeKind::FocusedBattle,
+            is_reachable: true,
+            next_ids: vec!["shop".into()],
+            label: String::new(),
+        });
+        req.nodes[1].kind = MirrorNodeKind::NormalBattle;
+        assert_eq!(plan_mirror_route(&req).recommended_node_id, "event");
     }
 }

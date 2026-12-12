@@ -1302,3 +1302,34 @@ def test_infinity_keyword_refresh_matches_purchase_unlock_and_budget(monkeypatch
         shop.buy_gifts()
         assert clicks.count((800, 100)) == len(expected)
         assert [a for a in actions if "/keyword/" in a] == [f"mirror/shop/keyword/keyword_{k}.png" for k in expected]
+
+def test_infinity_upgrade_ranks_known_team_tiers_and_preserves_unreadable_slots(monkeypatch):
+    mod, shop, auto, clicks, *_ = _load_in_shop(monkeypatch)
+    shop.endless_rich_shop = True
+    shop.system = "bleed"
+    shop.second_system = False
+    image = np.full((1440, 2560), 14, np.uint8)
+    cards = [(2099, 699), (1549, 882), (1916, 882), (2099, 882)]
+    for (x, y), rank in zip(cards, (1, 2, 0, 3)):
+        tile = image[y - 76:y + 76, x - 76:x + 76]
+        tile[6:-6, 6:-6] = 72
+        tile[16:-16, 16:-16] = 24
+        for i in range(rank):
+            left = x - 55 + 12 * i - 6 * (rank - 1)
+            image[y - 68:y - 27, left:left + 6] = 187
+    tags = [(x + 58, y + 58) for x, y in cards]
+    for h in (1440, 1080):
+        s = h / 1440
+        screen = Image.fromarray(image).resize((round(2560 * s), h))
+        scaled = [(round(x * s), round(y * s)) for x, y in tags]
+        assert [mod._upgrade_tier(screen, tag, s) for tag in scaled] == [1, 2, None, 3]
+        assert mod._rank_upgrade_tags(screen, scaled, s) == [scaled[i] for i in (3, 1, 2, 0)]
+        assert mod._upgrade_tier(Image.new("L", screen.size, 240), scaled[0], s) is None
+    auto.screenshot = Image.fromarray(image)
+    auto.find_map["mirror/shop/sort_button_assets.png"] = [(2220, 311)]
+    auto.find_map["mirror/shop/enhance_gifts/bleed.png"] = [tags]
+    attempts = []
+    monkeypatch.setattr(shop, "ego_gift_to_power_up", lambda: attempts.append(clicks[-1]) or True)
+    monkeypatch.setattr(auto, "mouse_scroll", lambda *_: False)
+    shop.enhance_gifts()
+    assert attempts == [cards[i] for i in (3, 1, 2, 0)]

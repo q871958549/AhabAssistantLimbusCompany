@@ -168,3 +168,42 @@ def test_pack_and_victory_rewards_follow_secondary_toggle_and_fusion():
     mirror.shop.second_system_action[2] = 1
     mirror.second_system = False
     assert mirror._secondary_reward_system() is None
+
+def test_shop_path_needs_matching_map_count_or_high_funds(monkeypatch, tmp_path):
+    advisor = _advisor(monkeypatch, tmp_path)
+    advisor.watchdog.memory["needs_shop_revive"] = True  # Persisted signal alone is stale.
+    saved = []
+    advisor.record_stage = lambda _, meta, **kw: saved.append(meta)
+    frame = Image.new("RGB", (2560, 1440), (30, 30, 30))
+    step = (int(2560 * 0.855) - int(2560 * 0.145)) // 12
+    for idx in range(11):
+        x = int(2560 * 0.145) + step * idx
+        frame.paste((24, 60, 99), (x, 1274, x + step, 1368))
+    monkeypatch.setattr(roads.cfg, "set_win_size", 1440)
+    monkeypatch.setattr(roads.cfg, "mirror_keyboard_simple_pathfinding", True)
+    monkeypatch.setattr(roads.cfg, "mirror_keyboard_navigation", True)
+    monkeypatch.setattr(roads.auto, "screenshot", frame)
+    monkeypatch.setattr(roads.auto, "take_screenshot", lambda **kw: frame)
+    monkeypatch.setattr(roads.auto, "find_element", lambda *a, **kw: (420, 700))
+    monkeypatch.setattr(roads, "identify_nodes", lambda *a, **kw: [
+        ("event", (940, 263)), ("shop", (940, 700)),
+    ])
+    mid = roads.Row.MID
+    monkeypatch.setattr(roads, "identify_road", lambda *a, **kw: [(1, mid, roads.Row.TOP), (1, mid, mid)])
+    money = ["400"]
+    monkeypatch.setattr(roads.auto, "find_text_element", lambda *a, **kw: money)
+    moves = []
+    mirror = SimpleNamespace(floor=13, expert_advisor=advisor, endless_mode=True,
+                             mirror_map=SimpleNamespace(enter_next_node=lambda move: moves.append(move) or True))
+    for alive in (None, 9, 12, 11):
+        assert Mirror.search_road(mirror, map_alive=alive)
+    assert moves == ["U", "U", "U", "M"]
+    assert [r["request"]["confirmed_alive"] for r in saved] == [None, None, None, 11]
+    money[:] = ["2,500"]
+    assert roads.plan_keyboard_step(advisor, 13, map_alive=12) == "M"
+    for malformed in ([], ["266", "6168"], ["?,500"], ["10,00"], ["25%"], ["123456"]):
+        money[:] = malformed
+        assert roads.plan_keyboard_step(advisor, 13, map_alive=11) == "U"
+    monkeypatch.setattr(roads.auto, "find_text_element", lambda *a, **kw: 1 / 0)
+    assert roads.plan_keyboard_step(advisor, 13, map_alive=11) == "U"
+    assert saved[-1]["request"]["cost"] == 0
