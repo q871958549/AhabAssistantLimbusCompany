@@ -159,6 +159,7 @@ class BattleTimeBudget:
     recent_markers: list[tuple[int, int, int]] = field(default_factory=list)
     resyncs: int = 0
     _pending: tuple[int, int, int] | None = None
+    exit_scene: str | None = None
 
     @staticmethod
     def _next(old: tuple[int, int, int], new: tuple[int, int, int]) -> bool:

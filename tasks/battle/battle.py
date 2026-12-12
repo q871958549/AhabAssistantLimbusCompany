@@ -424,6 +424,8 @@ class Battle:
                     # Avoid tight PrintWindow polling spin while waiting in infinite_battle mode
                     sleep(0.5)
                     continue
+                if turn_budget is not None and not self.fail_times:
+                    turn_budget.exit_scene = "mirror_map"
                 return False
 
             # 战斗开始前的加载
@@ -471,15 +473,17 @@ class Battle:
                 if infinite_battle:
                     sleep(0.5)
                     continue
+                if turn_budget is not None and not self.fail_times:
+                    turn_budget.exit_scene = "reward_card"
                 break
 
-            if (
-                auto.find_element("mirror/road_in_mir/acquire_ego_gift_card.png")
-                or (chance <= (self.INIT_CHANCE // 2 + 1) and auto.find_element("teams/identify_assets.png"))
-            ):
+            gift_card = auto.find_element("mirror/road_in_mir/acquire_ego_gift_card.png")
+            if gift_card or (chance <= (self.INIT_CHANCE // 2 + 1) and auto.find_element("teams/identify_assets.png")):
                 if infinite_battle:
                     sleep(0.5)
                     continue
+                if gift_card and turn_budget is not None and not self.fail_times:
+                    turn_budget.exit_scene = "gift_card"
                 break
 
             # 4) 战斗结算页（兼容 12-10 更新后确认按钮模板失配：battle_statistics + 局部「确认」OCR）

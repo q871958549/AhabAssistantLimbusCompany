@@ -62,6 +62,10 @@ def watch_battles(mirror: Any, events: list[dict[str, Any]]) -> None:
         before = mirror.battle_total_time
         before_seq = mirror.progress_heartbeat.progress_seq
         budget = BattleTimeBudget(time.time())
+        # Only this runner owns the same-floor streak. A legacy cross-floor
+        # counter must not request settlement before the fallback is assessed.
+        if hasattr(mirror, "_consecutive_battle_stalls"):
+            mirror._consecutive_battle_stalls = 0
         mirror._battle_budget = budget
         try:
             result = fight()
@@ -76,7 +80,14 @@ def watch_battles(mirror: Any, events: list[dict[str, Any]]) -> None:
         # Older standard battles lack a timeout flag. A full timeout window with
         # zero verified turn advances is also evidence of a stalled dispatch.
         turns = mirror.progress_heartbeat.progress_seq - before_seq
-        stalled = budget.expired or bool(getattr(mirror, "_last_battle_stalled", False)) or (elapsed >= 1200 and turns == 0)
+        flagged = bool(getattr(mirror, "_last_battle_stalled", False))
+        confirmed = bool(budget.exit_scene) and not budget.expired
+        recovered = flagged and confirmed
+        if recovered:
+            mirror._last_battle_stalled = False
+            if hasattr(mirror, "_consecutive_battle_stalls"):
+                mirror._consecutive_battle_stalls = 0
+        stalled = budget.expired or (not confirmed and (flagged or (elapsed >= 1200 and turns == 0)))
         events.append({
             "floor": int(mirror.floor or 0),
             "elapsed_sec": round(elapsed, 2),
@@ -86,6 +97,8 @@ def watch_battles(mirror: Any, events: list[dict[str, Any]]) -> None:
             "recent_wave_turns": budget.recent_markers,
             "wave_resyncs": budget.resyncs,
             "deadline_reached": budget.expired,
+            "exit_scene": budget.exit_scene,
+            "fallback_recovered": recovered,
             "stalled": stalled,
         })
         if repeated_stall(events):

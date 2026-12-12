@@ -530,6 +530,60 @@ def test_missed_wave_needs_two_distinct_confirmations_and_does_not_invent_turns(
         budget.check(0, 1200, 1370)
 
 
+@pytest.mark.parametrize("second_floor", [11, 12])
+@pytest.mark.parametrize(("asset", "scene"), [
+    ("select_encounter_reward_card_assets.png", "reward_card"),
+    ("acquire_ego_gift_card.png", "gift_card"),
+    ("legend_assets.png", "mirror_map"),
+    (None, None),
+])
+def test_fallback_streak_uses_final_scene_and_same_floor(tmp_path, monkeypatch, second_floor, asset, scene):
+    import importlib
+
+    import module.expert.extreme_battle as eb
+    import tasks.mirror.mirror as mir
+
+    battle_mod = importlib.import_module("tasks.battle.battle")
+    mirror = object.__new__(mir.Mirror)
+    mirror.hard_mode = mirror.endless_mode = mirror.settle_on_hopeless = True
+    mirror._request_forfeit_settle = False
+    mirror._pre_battle_map_alive = 12
+    mirror._read_settled_map_alive = lambda **kw: (None, None)
+    mirror.battle_total_time = 0
+    mirror.avoid_skill_3 = mirror.prioritize_skill_3 = mirror.defense_first_round = False
+    mirror.defense_for_solo_state = None
+    mirror.expert_advisor = SimpleNamespace(is_enabled=True, get_combat_escalation_floor=lambda: 8,
+                                            on_battle_finished=lambda **kw: None)
+    mirror.progress_heartbeat = cycle.ProgressHeartbeat(tmp_path / "last_progress.json")
+    mirror._dismiss_battle_detail_drawer_if_present = lambda: False
+    mirror._save_forensic_screenshot = lambda: None
+    mirror._consecutive_battle_stalls = 0
+    monkeypatch.setattr(eb, "run_extreme_battle",
+                        lambda floor, **kw: eb.ExtremeBattleSummary(floor=floor, outcome="stalled"))
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **kw: None)
+    reward = f"mirror/road_in_mir/{asset}"
+    fake_auto = SimpleNamespace(take_screenshot=lambda: object(), get_restore_time=lambda: None,
+                                find_element=lambda asset, **kw: asset == reward)
+    monkeypatch.setattr(battle_mod, "auto", fake_auto)
+    monkeypatch.setattr(mir, "battle", battle_mod.Battle(is_tool=True))
+    if asset is None:
+        monkeypatch.setattr(mir.battle, "fight", lambda **kw: None)
+    events = []
+    cycle.watch_battles(mirror, events)
+    mirror.floor = 11
+    mirror._fight()
+    mirror.floor = second_floor
+    if asset is None and second_floor == 11:
+        with pytest.raises(cycle.RepeatedBattleStall):
+            mirror._fight()
+    else:
+        mirror._fight()
+    assert not mirror._request_forfeit_settle
+    assert mirror._last_battle_stalled is (scene is None)
+    assert len(events) == 2 and all(e["stalled"] is (scene is None) for e in events)
+    assert all(e["fallback_recovered"] is bool(scene) and e["exit_scene"] == scene for e in events)
+
+
 def test_stalled_extreme_fallback_preserves_game_and_writes_evidence(tmp_path, monkeypatch):
     import importlib
 
