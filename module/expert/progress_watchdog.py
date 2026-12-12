@@ -173,11 +173,27 @@ class BattleTimeBudget:
     _retry_armed: bool = False
     _retry_first: tuple[int, int, int] | None = None
     _before_retry: int = 0
+    _retry_first_visible: int | None = None
+    _wave_rosters: list[dict[str, int]] = field(default_factory=list)
+
+    def _record_roster(self, visible: int | None) -> None:
+        """First/last readable bar for an accepted wave, separate for each attempt."""
+        if self.last_marker is None or type(visible) is not int or not 1 <= visible <= 12:
+            return
+        wave, _, turn = self.last_marker
+        attempt = self.restarts + 1
+        prior = self._wave_rosters[-1] if self._wave_rosters else None
+        if prior and (prior["attempt"], prior["wave"]) == (attempt, wave):
+            prior.update(last_turn=turn, last_visible=visible)
+        else:
+            self._wave_rosters.append(dict(attempt=attempt, wave=wave, first_turn=turn, first_visible=visible,
+                                           last_turn=turn, last_visible=visible))
 
     def expect_retry(self) -> None:
         """A defeat confirmation permits a possible rollback, never a fresh time budget."""
         self._retry_armed = self.last_marker is not None
         self._retry_first = None
+        self._retry_first_visible = None
         self._pending = None
 
     def evidence(self, now: float) -> dict[str, Any]:
@@ -188,6 +204,7 @@ class BattleTimeBudget:
             "battle_restarts": self.restarts,
             "last_restart_from": self.last_restart_from,
             "attempt_advances": self.advances - self._before_retry,
+            **({"wave_rosters": [dict(row) for row in self._wave_rosters]} if self._wave_rosters else {}),
             "last_advance_age_sec": round(max(0.0, now - self.last_advance), 2) if self.advances else None,
             "hard_limit_remaining_sec": round(max(0.0, self.started + BATTLE_HARD_LIMIT_SEC - now), 2),
             "deadline_kind": self.deadline_kind,
@@ -204,7 +221,7 @@ class BattleTimeBudget:
             return previous < number <= previous + 3
         return index == prior + 1 and (number <= 3 or previous <= number <= previous + 3)
 
-    def observe(self, wave: str, turn: str, now: float) -> None:
+    def observe(self, wave: str, turn: str, now: float, *, visible: int | None = None) -> None:
         try:
             index, total = map(int, wave.split("/"))
             number = int(turn)
@@ -218,6 +235,7 @@ class BattleTimeBudget:
             del self.recent_markers[:-12]
         if self.last_marker is None:
             self.last_marker = marker
+            self._record_roster(visible)
             return
         prior, count, previous = self.last_marker
         if self._retry_armed:
@@ -231,9 +249,11 @@ class BattleTimeBudget:
                     self.restarts += 1
                     self._before_retry = self.advances
                     self.last_marker = self._retry_first
+                    self._record_roster(self._retry_first_visible)
                     prior, count, previous = self.last_marker
                 elif number <= 3:
                     self._retry_first = marker
+                    self._retry_first_visible = visible
                     return
             self._retry_armed = False
             self._retry_first = None
@@ -250,6 +270,7 @@ class BattleTimeBudget:
             self.resyncs += 1
         self._pending = None
         self.last_marker = marker
+        self._record_roster(visible)
         self.advances += 1
         self.last_advance = now
 

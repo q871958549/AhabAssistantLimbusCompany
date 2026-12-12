@@ -102,6 +102,32 @@ def test_split_hp_digits_and_dim_sanity_mark_a_real_portrait(monkeypatch, scale)
     assert [round(c["cx"]) for c in detect_battle_columns_bgr(solo, scale) if c["is_portrait"]] == [882]
 
 
+@pytest.mark.parametrize("scale", [0.5, 0.75, 1.0])
+def test_fielded_portraits_ignore_extra_actions_and_hidden_bars(scale):
+    from module.expert.extreme_battle import count_fielded_portraits
+
+    for name, expected in (("run4_f11_t2_p.png", 7), ("live_s8_unopposed.png", 7),
+                           ("shop_revive_screen2.png", None), ("f11_ego_wheel_snagharpoon.jpg", None)):
+        frame = cv2.imread(str(GOLDEN_DIR / name))
+        small = cv2.resize(frame, (round(2560 * scale), round(1440 * scale)), interpolation=cv2.INTER_AREA)
+        assert count_fielded_portraits(small) == expected
+        assert count_fielded_portraits(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)) == expected
+
+    # Six action columns, one combatant. The five extra columns have neither
+    # HP text nor a sanity badge. One missing post invalidates the whole bar.
+    frame = np.zeros((1440, 2560), np.uint8)
+    for post in (707, 1717):
+        frame[1235:1397, post-4:post+4] = 165
+    for x in (801, 963, 1125, 1288, 1450, 1612):
+        frame[1364:1405, x-67:x-36] = 42
+    frame[1364:1405, 734:765] = 95
+    frame[1360:1409, 820:866] = 130
+    frame[1360:1409, 820:845] = 60
+    assert count_fielded_portraits(cv2.resize(frame, None, fx=scale, fy=scale)) == 1
+    frame[:, 1713:1721] = 0
+    assert count_fielded_portraits(cv2.resize(frame, None, fx=scale, fy=scale)) is None
+
+
 def test_golden_battle_vitals_classic_and_season8() -> None:
     """True-RGB Classic and Season-8 screenshots decode low HP and SP accurately."""
     s8_img = cv2.imread(str(GOLDEN_DIR / "live_s8_unopposed.png"))

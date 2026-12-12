@@ -77,6 +77,39 @@ def test_last_nights_stalls_stop_after_two_without_reaching_third(tmp_path):
     assert review.replay_history(tmp_path)["failures"] == ["run_f7"]
 
 
+def test_wave_rosters_follow_only_accepted_hud_readings(tmp_path):
+    budget = cycle.BattleTimeBudget(0)
+    budget.observe("2/4", "22", 1, visible=3)
+    snapshot = budget.evidence(1)
+    budget.observe("2/4", "22", 2, visible=1)
+    budget.observe("2/4", "25", 3, visible=1)
+    budget.observe("3/4", "26", 4, visible=1)
+    budget.observe("3/4", "27", 5, visible=None)
+    budget.observe("3/4", "96", 6, visible=7)
+    assert snapshot["wave_rosters"][0]["last_visible"] == 3
+    assert budget.advances == 3 and budget.last_advance == 5
+    budget.expect_retry()
+    budget.observe("1/4", "1", 7, visible=7)
+    assert len(budget.evidence(7)["wave_rosters"]) == 2
+    budget.observe("1/4", "2", 8, visible=6)
+    budget.observe("1/4", "3", 9, visible=True)
+    budget.observe("1/4", "4", 10, visible=13)
+    event = dict(budget.evidence(10), floor=13, stalled=False, deadline_reached=False)
+    rows = event["wave_rosters"]
+    assert rows == [
+        dict(attempt=1, wave=2, first_turn=22, first_visible=3, last_turn=25, last_visible=1),
+        dict(attempt=1, wave=3, first_turn=26, first_visible=1, last_turn=26, last_visible=1),
+        dict(attempt=2, wave=1, first_turn=1, first_visible=7, last_turn=2, last_visible=6),
+    ]
+    review.save_case(tmp_path, {"outcome": "timeout", "battle_events": [event]}, BASE)
+    case = review.read_json(tmp_path / "review-case.json")
+    assert review.replay_case(case)
+    for change in (dict(first_visible=True), dict(last_visible=0), dict(attempt=3), dict(last_turn=5),
+                   dict(first_turn=2), dict(wave=2), dict(last_visible=13)):
+        bad = dict(event, wave_rosters=rows[:-1] + [dict(rows[-1], **change)])
+        assert not review.replay_case(dict(case, battles=[bad]))
+
+
 def test_replay_checks_battle_budget_and_attempt_evidence(tmp_path):
     budget = cycle.BattleTimeBudget(0)
     for n in (31, 32, 33):
@@ -782,6 +815,7 @@ def test_f13_retry_needs_defeat_confirmation_and_two_distinct_markers(
     monkeypatch.setattr(battle, "_battle_operation", lambda **kw: True)
     monkeypatch.setattr(battle, "_dismiss_battle_detail_drawer_if_present", lambda: False)
     monkeypatch.setattr(eb, "_read_wave_turn", lambda *_: ("1/4", next(turns)))
+    monkeypatch.setattr(eb, "count_fielded_portraits", lambda _: 7)
     seen = []
 
     def record(*args):
@@ -795,6 +829,7 @@ def test_f13_retry_needs_defeat_confirmation_and_two_distinct_markers(
     assert budget.restarts == int(confirmed) and budget.advances == 2 + int(confirmed)
     assert budget.last_restart_from == ((3, 4, 33) if confirmed else None)
     assert budget.evidence(time.time())["attempt_advances"] == (1 if confirmed else 2)
+    assert ("wave_rosters" in budget.evidence(time.time())) is confirmed
     # A resolved loss must not reach Mirror's one-failure settlement branch.
     # A later loss still needs its own confirmed restart and terminal scene.
     assert budget.exit_scene == (scene if confirmed else None)
@@ -1245,6 +1280,7 @@ def test_same_rejected_turn_never_repeats_low_hp_toggle(tracked_extreme, monkeyp
 
 def test_real_advance_refreshes_heartbeat_once_even_when_next_submit_fails(tracked_extreme, monkeypatch):
     test = tracked_extreme
+    monkeypatch.setattr(test.eb, "count_fielded_portraits", lambda _: 5)
     # F13 had two rejected submissions on TURN 7 and another two on TURN 8.
     # Failed inputs alone never imply progress. A confirmed increase does.
     turns = iter(["7", "7", "8", "8", "9"])
@@ -1258,6 +1294,9 @@ def test_real_advance_refreshes_heartbeat_once_even_when_next_submit_fails(track
     assert beat.progress_seq == 2
     assert "observed wave=1/4 game_turn=9" in beat.detail
     assert test.events[0]["verified_advances"] == 2
+    assert test.events[0]["wave_rosters"] == [
+        dict(attempt=1, wave=1, first_turn=7, last_turn=9, first_visible=5, last_visible=5),
+    ]
 
 
 @pytest.mark.parametrize("scene", ["reward_card", None])

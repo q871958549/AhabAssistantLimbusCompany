@@ -587,6 +587,50 @@ def classify_slot_ribbon_bgr(
     )
 
 
+def count_fielded_portraits(frame: np.ndarray | None) -> int | None:
+    """Count visible combatants, never reserves or bonus actions. Read-only telemetry."""
+    if not isinstance(frame, np.ndarray) or frame.ndim not in (2, 3) or frame.dtype != np.uint8:
+        return None
+    h, w = frame.shape[:2]
+    if h < 720 or abs(w / h - 16 / 9) > 0.02:
+        return None
+    # Both controllers see the same bar. The ordinary fallback captures
+    # grayscale, so only luminance goes into this measurement.
+    strip = frame[round(1230 * h / 1440):]
+    if frame.ndim == 3:
+        if frame.shape[2] != 3:
+            return None
+        strip = cv2.cvtColor(strip, cv2.COLOR_BGR2GRAY)
+    if h != 1440 or w != 2560:
+        strip = cv2.resize(strip, (2560, 210), interpolation=cv2.INTER_LINEAR)
+    # Gold posts at either end of the bar move half a pitch per action.
+    vertical = (strip[14:165] >= 93).mean(axis=0)
+
+    def post(x: int) -> bool:
+        return int((vertical[x - 8:x + 9] >= 0.76).sum()) >= 3
+
+    widths = []
+    for width in range(1, 13):
+        delta = round((width - 7) * _LATTICE_PITCH_1440 / 2)
+        if post(626 - delta) and post(1798 + delta):
+            widths.append(width)
+    if len(widths) != 1:
+        return None
+    width = widths[0]
+    count = 0
+    for i in range(width):
+        cx = round(_LATTICE_CENTER_1440 + (i - (width - 1) / 2) * _LATTICE_PITCH_1440)
+        hp = strip[134:175, cx - 67:cx - 6]
+        sanity = strip[130:179, cx + 19:cx + 65]
+        strength = hp.std()
+        if strength >= 28 and 53 <= sanity.mean() <= 140 and sanity.std() >= 17:
+            count += 1
+        elif i == 0 or not (12 <= strength <= 24):
+            # An obscured badge or incomplete bar cannot establish a count.
+            return None
+    return count or None
+
+
 def _paired_hp_digits(frame: np.ndarray, cx: float, scale: float) -> np.ndarray | None:
     """Isolate two HP glyphs only when the adjacent sanity badge is also visible."""
     # F13 TURN 8: 40 HP/-38 SP and 22 HP/9 SP. Neither digit alone
@@ -2582,7 +2626,10 @@ def run_extreme_battle(
         reported_advance = False
         if game_turn_str:
             before = observed_turns.advances
-            observed_turns.observe(wave_str, game_turn_str, evidence_clock())
+            observed_turns.observe(
+                wave_str, game_turn_str, evidence_clock(),
+                visible=count_fielded_portraits(frame) if turn_budget is not None else None,
+            )
             if observed_turns.advances > before:
                 submit_failed_streak = 0
                 # The previous turn already advanced, even if the next input

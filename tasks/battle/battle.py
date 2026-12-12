@@ -666,11 +666,11 @@ class Battle:
                     saw_animation_since_turn = False
                     if turn_budget is not None:
                         try:
-                            from module.expert.extreme_battle import _read_wave_turn
+                            from module.expert.extreme_battle import _read_wave_turn, count_fielded_portraits
 
                             frame = np.asarray(auto.screenshot)
                             wave, number = _read_wave_turn(frame, frame.shape[1] / 2560.0)
-                            turn_budget.observe(wave, number, time.time())
+                            turn_budget.observe(wave, number, time.time(), visible=count_fielded_portraits(frame))
                         except Exception as exc:
                             log.debug(f"[Battle] Missing turn evidence: {exc}")
 
