@@ -296,6 +296,25 @@ def _is_shop_slot_purchased(screenshot, pos, scale: float) -> bool:
     return any(kw in joined for kw in ("已购买", "已购", "sold", "purchased"))
 
 
+def _upgrade_target(screenshot, tag, scale: float):
+    """System templates mark the corner emblem, not a card's center or rank."""
+    if screenshot is None or scale <= 0:
+        return None
+    x, y = (round(p - 58 * scale) for p in tag)
+    side = round(76 * scale)
+    if x - side < 0 or y - side < 0 or x + side > screenshot.width or y + side > screenshot.height:
+        return None
+    tile = screenshot.crop((x - side, y - side, x + side, y + side)).convert("L").resize((152, 152))
+    pixels = np.asarray(tile)
+    # The gold rim stays bright on dark artwork. The tier and the colored
+    # emblem remain bright even on disabled cards, so exclude both.
+    rim = np.concatenate((pixels[36:114, 4:16].ravel(), pixels[137:148, 28:117].ravel(),
+                          pixels[36:114, 136:148].ravel()))
+    if np.percentile(rim, 90) < 44 or _card_has_max_badge(screenshot, (x, y), scale):
+        return None
+    return x, y
+
+
 def _is_enhance_card_dimmed(screenshot, pos, scale: float) -> bool:
     """Return True when an inventory gift card is clearly darkened (maxed/non-upgradable)."""
     if screenshot is None or not pos:
@@ -479,6 +498,9 @@ class Shop:
                 return True
 
             cur_cost = self._read_cost_quiet(report_health=False)
+            if cur_cost < 0 and self.endless_rich_shop:
+                log.warning("强化页余额不明，停止本轮强化")
+                return False
             if _is_button_unaffordable(
                 auto.screenshot,
                 btn_pos,
@@ -527,6 +549,11 @@ class Shop:
             if retry() is False:
                 raise self.RestartGame()
             after_cost = self._read_cost_quiet(report_health=False)
+            if self.endless_rich_shop:
+                if after_cost < 0 or after_cost >= cur_cost:
+                    log.warning("强化后未确认扣款，停止重复操作")
+                    return False
+                log.info(f"饰品强化已扣款 {cur_cost - after_cost}，剩余 {after_cost}")
             if 0 <= after_cost < MIN_ENHANCE_COST:
                 return False
         return True
@@ -654,7 +681,12 @@ class Shop:
                 return ""
             return ""
 
-        def _attempt_purchase_selected(*, need_retry: bool = False) -> bool:
+        def _attempt_purchase_selected(*, need_retry: bool = False, reserve: int = 0) -> bool:
+            if reserve and budget["cost"] < reserve + 999:
+                # Generic materials are optional. With no reliable upper
+                # price inside the remaining margin, save it for upgrades.
+                auto.mouse_click_blank(times=1)
+                return False
             purchase_pos = auto.find_element("mirror/shop/purchase_assets.png", take_screenshot=True)
             if purchase_pos and _is_button_unaffordable(
                 auto.screenshot,
@@ -663,6 +695,7 @@ class Shop:
                 remaining_money=budget["cost"] if budget["cost"] >= 0 else None,
                 min_cost=50,
                 max_cost=999,
+                reserve_after=reserve,
             ):
                 auto.mouse_click_blank(times=1)
                 auto.sleep(0.25)
@@ -678,10 +711,14 @@ class Shop:
                     take_screenshot=True,
                 )
                 auto.mouse_click_blank(times=1)
-                if selected_name and advisor is not None and hasattr(advisor, "record_acquired_gift"):
-                    advisor.record_acquired_gift(selected_name, source="shop")
-                _sync_budget()
-                return True
+                before = budget["cost"]
+                after = _sync_budget()
+                if 0 <= after < before:
+                    log.info(f"饰品购买已扣款 {before - after}，剩余 {after}，饰品={selected_name or '未识别'}")
+                    if selected_name and advisor is not None and hasattr(advisor, "record_acquired_gift"):
+                        advisor.record_acquired_gift(selected_name, source="shop")
+                    return True
+                return False
             if auto.click_element("mirror/road_in_mir/ego_gift_get_confirm_assets.png", take_screenshot=True):
                 auto.sleep(0.3)
             auto.mouse_click_blank(times=1)
@@ -719,7 +756,14 @@ class Shop:
                     auto.mouse_click_blank(times=1)
                     auto.sleep(0.3)
                     continue
-                _attempt_purchase_selected()
+                _attempt_purchase_selected(reserve=min_reserve or 0)
+
+        def _buy_team_gifts() -> None:
+            if not self.shopping_strategy or self.shopping_strategy_select in (2, 4, 5):
+                _buy_system_gifts(self.system)
+            if self.second_system and self.second_system_action[1]:
+                if self.second_system_setting == 1 or (self.second_system_setting == 0 and self.fuse_IV):
+                    _buy_system_gifts(self.second_system_select)
 
         def _buy_visible_shelf(rich_floor: bool = False, super_rich: bool = False, ultra_rich: bool = False) -> None:
             if not _can_afford_buying():
@@ -752,6 +796,11 @@ class Shop:
 
             if not _can_afford_buying():
                 return
+            # In Infinity a generic high-tier purchase must not consume the
+            # budget before the team's actual build has even been checked.
+            if endless_rich:
+                _buy_team_gifts()
+            reserve = upgrade_reserve
             if self.fuse_aggressive_switch or rich_floor:
                 log.debug("开始购买高阶/强化素材")
                 if self.shopping_strategy is False or (
@@ -774,6 +823,8 @@ class Shop:
                         for t_pos in sort_points(list(tier_matches))[:tier_limit]:
                             if not _can_afford_buying():
                                 return
+                            if budget["cost"] < reserve + min_buy_cost:
+                                break
                             if (
                                 _slot_visited(t_pos)
                                 or _is_shop_slot_purchased(auto.screenshot, t_pos, scale)
@@ -790,17 +841,10 @@ class Shop:
                                 auto.mouse_click_blank(times=1)
                                 auto.sleep(0.3)
                                 continue
-                            _attempt_purchase_selected(need_retry=True)
+                            _attempt_purchase_selected(need_retry=True, reserve=reserve)
 
-            if self.shopping_strategy is False or (
-                self.shopping_strategy and self.shopping_strategy_select in (2, 4, 5)
-            ):
-                log.debug("开始购买本体系饰品")
-                _buy_system_gifts(self.system)
-
-            if self.second_system and self.second_system_action[1]:
-                if self.second_system_setting == 1 or (self.second_system_setting == 0 and self.fuse_IV is True):
-                    _buy_system_gifts(self.second_system_select)
+            if not endless_rich:
+                _buy_team_gifts()
 
             if (
                 rich_floor
@@ -816,7 +860,7 @@ class Shop:
                     and "poise" != self.system
                     and "poise" != self.second_system_select
                 ):
-                    _buy_system_gifts("poise")
+                    _buy_system_gifts("poise", min_reserve=reserve)
 
             if super_rich and (
                 self.shopping_strategy is False
@@ -828,7 +872,7 @@ class Shop:
                         and syn_sys != self.system
                         and (not self.second_system or syn_sys != self.second_system_select)
                     ):
-                        _buy_system_gifts(syn_sys)
+                        _buy_system_gifts(syn_sys, min_reserve=reserve)
 
             # 15 牢高经费（>=2500）且开启激进合成时：采购其余体系低级饰品作合成狗粮，并保留 1500 经费给后续强化/治疗
             if (
@@ -854,6 +898,7 @@ class Shop:
         eff_kw_max = self.max_keyword_refresh
         eff_norm_max = self.max_normal_refresh
         endless_rich = bool(getattr(self, "endless_rich_shop", False))
+        upgrade_reserve = 0
         max_outer_passes = 16 if endless_rich else 10
         outer_passes = 0
         shop_deadline = time.monotonic() + (150.0 if endless_rich else 90.0)
@@ -875,6 +920,8 @@ class Shop:
             rich_floor = page_cost >= 1000
             super_rich = page_cost >= 1800
             ultra_rich = endless_rich and page_cost >= 2500
+            if ultra_rich and not self.do_not_enhance:
+                upgrade_reserve = 1500
             _buy_visible_shelf(rich_floor=rich_floor, super_rich=super_rich, ultra_rich=ultra_rich)
             for _ in range(3):
                 if not _can_afford_buying():
@@ -910,7 +957,10 @@ class Shop:
                     eff_norm_max = max(eff_norm_max, 6)
 
             refresh_max_cost = 800 if (endless_rich and my_remaining_money >= 2500) else 500
-            refresh_reserve = max(min_refresh_reserve, 400) if (endless_rich and my_remaining_money >= 2500) else min_refresh_reserve
+            refresh_reserve = max(min_refresh_reserve, upgrade_reserve)
+            if upgrade_reserve and my_remaining_money < upgrade_reserve + refresh_max_cost:
+                log.info(f"预留强化经费，停止额外刷新，当前经费 {my_remaining_money}")
+                break
 
             eff_norm_floor = max(MIN_NORMAL_REFRESH_BUDGET, min_refresh_reserve + 100)
             eff_kw_floor = max(MIN_KEYWORD_REFRESH_BUDGET, min_refresh_reserve + 150)
@@ -2254,17 +2304,18 @@ class Shop:
                 ):
                     gifts = sorted(gifts, key=lambda x: (x[1], x[0]))
                     gifts = _filter_enhance_gift_scan_points(gifts, screen_size)
-                    for gift in gifts:
+                    for tag in gifts:
+                        if self.endless_rich_shop:
+                            gift = _upgrade_target(auto.screenshot, tag, my_scale)
+                        else:
+                            gift = tag if not _is_enhance_card_unupgradable(auto.screenshot, tag, my_scale) else None
+                        if gift is None or check_enhanced(gift):
+                            continue
                         cur_cost = self._read_cost_quiet(report_health=False)
                         if 0 <= cur_cost < MIN_ENHANCE_COST:
                             cost_exhausted = True
                             next_gift = False
                             break
-                        if check_enhanced(gift):
-                            continue
-                        if _is_enhance_card_unupgradable(auto.screenshot, gift, my_scale):
-                            self.enhance_gifts_list.append(gift)
-                            continue
                         auto.mouse_click(gift[0], gift[1])
                         if self.ego_gift_to_power_up() is False:
                             cost_exhausted = True
@@ -2272,7 +2323,9 @@ class Shop:
                             break
                         self.enhance_gifts_list.append(gift)
                         next_gift = False
-                if cost_exhausted:
+                        if self.endless_rich_shop:
+                            break  # Re-read the shelf after each attempted enhancement.
+                if cost_exhausted or (self.endless_rich_shop and not next_gift):
                     break
 
             if cost_exhausted:
@@ -2298,7 +2351,10 @@ class Shop:
                     continue
 
             if not next_gift:
-                break
+                if not self.endless_rich_shop:
+                    break
+                stale_count = 0
+                continue
 
             stale_count += 1
             if stale_count > 1:
@@ -2706,6 +2762,19 @@ class Shop:
                 return []
 
         """获取当前剩余的经费"""
+        if (not in_heal and getattr(auto, "screenshot", None) is not None
+                and auto.find_element("mirror/shop/sort_button_assets.png")
+                and auto.find_element("mirror/shop/power_up_assets.png")):
+            # The generic shop ROI clipped the leading 6 from 6168 in the
+            # enhancement window. Never fall back to the obscured shelf here.
+            scale = auto.screenshot.height / 1440
+            box = tuple(round(v * scale) for v in (2016, 151, 2231, 257))
+            texts = auto.get_text_from_screenshot(box) or []
+            if len(texts) == 1:
+                amount = str(texts[0]).strip().replace(",", "")
+                if amount.isdecimal() and len(amount) <= 5:
+                    return int(amount)
+            return -1
         my_remaining_money = -1
         money_bbox = None
         my_money = None

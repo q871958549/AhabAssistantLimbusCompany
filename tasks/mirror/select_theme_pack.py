@@ -1,3 +1,5 @@
+import re
+
 import numpy as np
 
 from module.automation import TextMatchResult, auto
@@ -6,6 +8,41 @@ from module.decorator.decorator import begin_and_finish_time_log
 from module.logger import log
 from tasks.base.back_init_menu import back_init_menu
 from utils.path_manager import path_manager
+
+
+def _pack_title_box(pack, height: int) -> tuple[int, int, int, int]:
+    # The marker is the magnifier. On Infinity cards the upper half is
+    # occupied by the CHAIN BATTLE badge, the title sits just above the loot.
+    x, y = pack
+    s = height / 1440
+    return (max(0, round(x - 287 * s)), max(0, round(y + 421 * s)),
+            min(round(x + 112 * s), round(2560 * s)), min(round(y + 584 * s), height))
+
+
+def _pack_title(lines) -> str:
+    if not isinstance(lines, (list, tuple)):
+        return ""
+    tokens = [str(t).strip(' .…"“”！!') for t in lines]
+    # Keep the full Chinese title, including a railway number. The English
+    # logo is often in the same crop and can itself match a different pack.
+    chinese = [t for t in tokens if len(re.findall(r"[一-鿿]", t)) >= 2
+               and not any(k in t for k in ("长线战斗", "已持有", "选择主题卡包"))]
+    if chinese:
+        return chinese[-1][:48]
+    latin = " ".join(t for t in tokens if len(t) > 1 and t.upper() not in ("WARNING", "OWNED"))
+    if "BATTLE" in latin.upper() or "CHAIN" in latin.upper():
+        return ""
+    return latin[:48] if len(re.findall("[A-Za-z]", latin)) >= 4 else ""
+
+
+def _refresh_count(lines) -> int | None:
+    if not isinstance(lines, (list, tuple)):
+        return None
+    label = "".join(map(str, lines)).replace(" ", "")
+    match = re.search(r"(?:刷新|refresh)([0-5])/([1-5])$", label, re.I)
+    if match and int(match[1]) <= int(match[2]):
+        return int(match[1])
+    return None
 
 
 def _is_refresh_button_active(screenshot, pos, scale: float) -> bool:
@@ -85,6 +122,8 @@ def select_theme_pack(
     # 游戏更新后新增的主题包尚未收录时的兜底权重，取自「未知 / unknown」配置项
     unknown_weight = int(theme_pack_list_zh.get("未知", theme_pack_list_en.get("unknown", -5)))
     refresh_times = 3
+    infinity = bool(hard_mode and (floor or 0) >= 6)
+    refresh_checked = False
     if auto.find_element("mirror/road_in_mir/legend_assets.png", take_screenshot=True):
         return
     def _commit_pack_pick(pack_pos, chosen_name: str, note: str) -> None:
@@ -145,6 +184,8 @@ def select_theme_pack(
                         min(pack[1] + 390 * scale, cfg.set_win_size),
                     )
                     crop = (top_left[0], top_left[1], bottom_right[0], bottom_right[1])
+                    if infinity:
+                        crop = _pack_title_box(pack, cfg.set_win_size)
                     result = auto.find_language_text(theme_pack_list_zh, theme_pack_list_en, crop)
                     if isinstance(result, TextMatchResult):
                         theme_pack_weight = result.value
@@ -152,20 +193,29 @@ def select_theme_pack(
                     else:
                         theme_pack_weight = unknown_weight
                         theme_pack_name = "unknown"
+                    if infinity or theme_pack_name == "unknown":
                         try:
                             raw_lines = auto.find_text_element("", my_crop=crop, only_text=True)
-                            if isinstance(raw_lines, list):
-                                joined = " ".join(str(t).strip() for t in raw_lines if str(t).strip())
-                                if joined:
-                                    theme_pack_name = joined[:24]
-                        except Exception:
-                            pass
+                            title = _pack_title(raw_lines) if infinity else " ".join(raw_lines or [])[:24]
+                            if title and (theme_pack_name == "unknown" or theme_pack_name in title.lower()):
+                                theme_pack_name = title
+                        except Exception as exc:
+                            log.debug(f"卡包标题补读失败: {exc}")
 
                     weight_list.append(theme_pack_weight)  # 采用最大值的形式，权重越大，优先级越高
                     pack_name.append(theme_pack_name)
 
                 skip_legacy_pick = False
                 refresh_pos = auto.find_element("mirror/theme_pack/refresh_assets.png")
+                if infinity and refresh_pos and not refresh_checked:
+                    refresh_checked = True
+                    box = tuple(round(i * cfg.set_win_size / 1440) for i in (1992, 43, 2334, 143))
+                    try:
+                        visible = _refresh_count(auto.find_text_element("", my_crop=box, only_text=True))
+                        if visible is not None:
+                            refresh_times = visible
+                    except Exception as exc:
+                        log.debug(f"主题包刷新次数不可读，沿用原有上限: {exc}")
                 effective_refreshes = (
                     max(0, refresh_times)
                     if (refresh_times > 0 and _is_refresh_button_active(auto.screenshot, refresh_pos, scale))

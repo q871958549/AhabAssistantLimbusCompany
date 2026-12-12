@@ -216,6 +216,67 @@ def _load_in_shop(monkeypatch, *, not_skip_whitegossypium: bool = False):
     return mod, shop, fake_auto, clicks, elem_clicks, scrolls
 
 
+def test_infinity_enhance_balance_uses_correct_header_or_declines(monkeypatch):
+    mod, shop, auto, clicks, *_ = _load_in_shop(monkeypatch)
+    shop.endless_rich_shop = True
+    auto.screenshot = Image.new("L", (2560, 1440))
+    auto.find_map["mirror/shop/sort_button_assets.png"] = [(2220, 311)]
+    auto.find_map["mirror/shop/power_up_assets.png"] = [(1609, 1171)]
+    actual = mod.Shop._get_cost.__get__(shop, mod.Shop)
+    seen = []
+    monkeypatch.setattr(auto, "get_text_from_screenshot", lambda box: (seen.append(box), ["6168"])[1])
+    assert actual() == 6168 and seen == [(2016, 151, 2231, 257)]
+    for raw in (["6168", "7"], ["??"], []):
+        monkeypatch.setattr(auto, "get_text_from_screenshot", lambda box: raw)
+        assert actual() == -1
+    monkeypatch.setattr(shop, "_get_cost", actual)
+    monkeypatch.setattr(mod, "_is_region_enabled_bright", lambda *a, **kw: True)
+    assert shop.ego_gift_to_power_up() is False
+    assert not clicks
+
+
+def test_infinity_checks_rim_and_uses_center_instead_of_bottom_right_badge(monkeypatch):
+    mod, shop, auto, clicks, *_ = _load_in_shop(monkeypatch)
+    shop.endless_rich_shop = True
+    shop.system = "bleed"
+    image = np.full((1440, 2560), 14, np.uint8)
+    for x, y in ((1549, 882), (1916, 882), (2099, 699)):
+        tile = image[y - 76:y + 76, x - 76:x + 76]
+        tile[6:-6, 6:-6] = 72
+        tile[16:-16, 16:-16] = 24
+    auto.screenshot = Image.fromarray(image)
+    auto.find_map["mirror/shop/sort_button_assets.png"] = [(2220, 311)]
+    tags = [(1607, 940), (1974, 940), (2157, 757), (2157, 940)]
+    auto.find_map["mirror/shop/enhance_gifts/bleed.png"] = [tags]
+    assert mod._is_enhance_card_dimmed(auto.screenshot, tags[0], 1)
+    assert mod._upgrade_target(auto.screenshot, tags[0], 1) == (1549, 882)
+    assert mod._upgrade_target(auto.screenshot, tags[-1], 1) is None
+    attempts = []
+    monkeypatch.setattr(shop, "ego_gift_to_power_up", lambda: attempts.append(clicks[-1]) or True)
+    monkeypatch.setattr(auto, "mouse_scroll", lambda *_: False)
+    shop.enhance_gifts()
+    assert attempts == [(2099, 699), (1549, 882), (1916, 882)]
+
+
+def test_infinity_buys_team_before_generic_tiers_and_reserves_enhancement_budget(monkeypatch):
+    _mod, shop, auto, clicks, _, _ = _load_in_shop(monkeypatch)
+    shop.endless_rich_shop = True
+    shop.system = "bleed"
+    shop.second_system_select = "slash"
+    shop.second_system_setting = 1
+    shop.max_normal_refresh = shop.max_keyword_refresh = 0
+    auto.screenshot = _make_shelf_img(draw_arrow=False, fill=210)
+    auto.find_map["mirror/shop/enhance_gifts/shop_bleed.png"] = [[(540, 320)]]
+    auto.find_map["mirror/shop/enhance_gifts/shop_slash.png"] = [[(720, 320)]]
+    auto.find_map["mirror/shop/level_IV_to_buy.png"] = [[(920, 320)]]
+    auto.click_map["mirror/shop/purchase_assets.png"] = [True]
+    costs = iter([2700, 2100, 1500])
+    monkeypatch.setattr(shop, "_get_cost", lambda **kw: next(costs, 1500))
+    shop.buy_gifts()
+    assert clicks[:2] == [(540, 320), (720, 320)]
+    assert (920, 320) not in clicks
+
+
 def test_shop_shelf_has_more_below_detects_down_arrow(monkeypatch) -> None:
     """Detects beige down-arrow in shelf bottom-center ROI."""
     mod, *_ = _load_in_shop(monkeypatch)

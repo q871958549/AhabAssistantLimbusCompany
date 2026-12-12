@@ -1963,6 +1963,17 @@ class Mirror:
     @begin_and_finish_time_log(task_name="镜牢寻路")
     def search_road(self):
         if cfg.mirror_keyboard_simple_pathfinding:
+            if getattr(self, "endless_mode", False):
+                from tasks.mirror.search_road import plan_keyboard_step
+
+                try:
+                    step = plan_keyboard_step(self.expert_advisor, self.floor)
+                except Exception as exc:
+                    log.warning(f"当前地图无法规划，沿用简单键盘寻路: {exc}")
+                    step = None
+                if step:
+                    log.info(f"第 {self.floor} 层按已确认连线选择方向 {step}")
+                    return self.mirror_map.enter_next_node(step)
             if search_road_simple_keyboard():
                 return True
             log.debug("简单键盘寻路失败，回退到常规寻路")

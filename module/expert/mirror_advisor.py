@@ -339,17 +339,19 @@ class MirrorExpertAdvisor:
                         early_bonus = 4.0
             total = legacy_delta + rust_scores.get(idx, 0.0) + early_bonus - learned_danger - unknown_penalty
             combined.append((total, idx))
-        combined.sort(key=lambda pair: (-pair[0], pair[1]))
+        # A neutral named pack and an unlisted OCR result both contribute
+        # zero legacy points. Break this tie by preference, not screen order.
+        combined.sort(key=lambda pair: (-pair[0], -legacy_weights[pair[1]], pair[1]))
 
         best_score, best_idx = combined[0]
         max_legacy = max(legacy_weights) if legacy_weights else -99
-        if self.hard_mode and resolved_floor >= 6:
+        if hard_mode and resolved_floor >= 6:
             floor_mult = 1.0 + 0.16 * max(0, resolved_floor - 5)
             best_base = self._lookup_pack_base_danger(pack_names[best_idx]) if 0 <= best_idx < len(pack_names) else None
             should_refresh = bool(
                 refreshes_left > 0
-                and max_legacy < preferred_threshold
-                and (best_score < -(21.0 * floor_mult) or (best_base is not None and best_base >= 22.0))
+                and ((best_base is not None and best_base >= 22.0)
+                     or (legacy_weights[best_idx] < preferred_threshold and best_score < -(21.0 * floor_mult)))
             )
         else:
             should_refresh = bool(decision.get("should_refresh", False)) and max_legacy < preferred_threshold

@@ -472,7 +472,7 @@ def _get_ort_session():
     return ort.InferenceSession("./assets/model/best.onnx")
 
 
-def identify_nodes(bus_x):
+def identify_nodes(bus_x, *, frame=None):
     import numpy as np
 
     model_input_height = 544
@@ -487,9 +487,11 @@ def identify_nodes(bus_x):
         "shop",
         "abnormality_focused_encounter",
     ]
-    if auto.take_screenshot(gray=False) is None:
-        return None
-    original = np.array(auto.screenshot)
+    if frame is None:
+        if auto.take_screenshot(gray=False) is None:
+            return None
+        frame = auto.screenshot
+    original = np.array(frame)
     session = _get_ort_session()
 
     # 等比例缩放并填充到模型输入尺寸；保留比例和偏移以便还原检测框坐标。
@@ -549,9 +551,9 @@ def identify_nodes(bus_x):
     return node_list
 
 
-def identify_road(bus_position, nodes_column, bus_row):
+def identify_road(bus_position, nodes_column, bus_row, *, reuse_frame=False):
     """返回相邻节点列中经模板确认的连接。"""
-    if not nodes_column or auto.take_screenshot() is None:
+    if not nodes_column or (not reuse_frame and auto.take_screenshot() is None):
         return []
 
     scale = cfg.set_win_size / 1440
@@ -688,6 +690,81 @@ class Row(Enum):
     TOP = 1
     MID = 0
     BOTTOM = -1
+
+
+_ROUTE_KINDS = {
+    "battle": "normal_battle",
+    "boss_battle": "boss",
+    "event": "abnormality_event",
+    "shop": "shop",
+    "risky_encounter": "risky_battle",
+    "focused_encounter": "focused_battle",
+    "abnormality_focused_encounter": "focused_battle",
+}
+
+
+def _keyboard_options(bus, columns, links):
+    """Keep only observed edges from this bus. Never promote a future node to a first move."""
+    seen = {}
+    for depth, column in enumerate(columns, 1):
+        for kind, point in column:
+            row = _position_from_y(point[1], bus, Row.MID)
+            if row is None or kind not in _ROUTE_KINDS:
+                continue
+            if (depth, row) in seen:
+                return [], {}
+            seen[depth, row] = {
+                "id": f"{depth}-{row.name}", "kind": _ROUTE_KINDS[kind],
+                "is_reachable": False, "next_ids": [], "label": kind,
+            }
+    moves = {}
+    for depth, src, dst in sorted(links, key=lambda link: link[0]):
+        node = seen.get((depth, dst))
+        if node is None:
+            continue
+        if depth == 1 and src == Row.MID:
+            node["is_reachable"] = True
+            moves[node["id"]] = {Row.TOP: "U", Row.MID: "M", Row.BOTTOM: "D"}[dst]
+        elif depth == 2 and (parent := seen.get((1, src))) and parent["is_reachable"]:
+            parent["next_ids"].append(node["id"])
+    children = {child for item in seen.values() for child in item["next_ids"]}
+    nodes = [n for n in seen.values() if n["is_reachable"] or n["id"] in children]
+    return nodes, moves
+
+
+def plan_keyboard_step(advisor, floor):
+    """Read the unpanned map once. Keep the original keyboard fallback for an unreadable map."""
+    if not (cfg.mirror_keyboard_navigation and advisor and advisor.is_enabled):
+        return None
+    frame = auto.take_screenshot(gray=False)
+    if frame is None:
+        return None
+    # All templates, OCR, and the detector must refer to the same viewport.
+    auto.screenshot = frame.convert("L")
+    bus = auto.find_element("mirror/mybus_default_distance.png")
+    if not bus:
+        return None
+    raw = identify_nodes(bus[0], frame=frame)
+    if not raw:
+        return None
+    columns = divide_the_area_by_x(raw)[:2]
+    links = identify_road(bus, columns, Row.MID, reuse_frame=True)
+    nodes, moves = _keyboard_options(bus, columns, links)
+    if not moves:
+        return None
+    # Cost is the rightmost field. Never use the adjacent starlight or a previous shop balance.
+    cost = 0
+    if any(n["kind"] == "shop" for n in nodes):
+        roi = tuple(round(v * cfg.set_win_size / 1440) for v in (2185, 45, 2310, 135))
+        digits = auto.find_text_element("", my_crop=roi, only_text=True) or []
+        if len(digits) == 1 and str(digits[0]).isdecimal() and len(digits[0]) <= 5:
+            cost = int(digits[0])
+    # The keyboard view does not report a verified party average. Do not
+    # assume full health and claim the healthy-party bonus for risky nodes.
+    choice = advisor.choose_next_node(floor=floor, nodes=nodes, avg_hp_pct=0.70, cost=cost, screenshot=frame)
+    if not isinstance(choice, dict):
+        return None
+    return moves.get(choice.get("recommended_node_id"))
 
 
 class Node:
