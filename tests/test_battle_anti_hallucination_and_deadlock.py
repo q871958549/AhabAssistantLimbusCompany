@@ -378,6 +378,37 @@ def test_drawer_does_not_acknowledge_a_submit_or_trigger_blind_retries(monkeypat
         assert next(frames, None) is None
 
 
+def test_manual_chain_closes_drawer_before_enter_and_verifies_playback(monkeypatch) -> None:
+    from module.expert import screen_state
+
+    select, drawer, playing, unreadable = [np.ones((12, 16, 3), dtype=np.uint8) for _ in range(4)]
+    keys: list[str] = []
+    monkeypatch.setattr(eb.time, "sleep", lambda *_a: None)
+    monkeypatch.setattr(eb.auto.input_handler, "key_press", keys.append)
+    monkeypatch.setattr(eb, "_click_winrate_and_start", lambda *a, **kw: keys.append("click"))
+    monkeypatch.setattr(eb, "_detect_orange_gear_center",
+                        lambda f, s: (2, 2) if f is select or f is unreadable else None)
+    monkeypatch.setattr(eb, "_default_ocr_text", lambda crop: "START" if np.shares_memory(crop, select) else "")
+    monkeypatch.setattr(screen_state, "detect_battle_detail_drawer_bgr", lambda f: (f is drawer, []))
+    for samples, result, expected in [
+        ([select, playing], True, ["return"]),
+        ([drawer, select, select, playing], True, ["escape", "return"]),
+        ([drawer, select, select, drawer, select], False, ["escape", "return", "escape"]),
+        ([drawer, select, None], False, ["escape"]),
+        ([drawer, select, unreadable], False, ["escape"]),
+        ([drawer, select, drawer], False, ["escape"]),
+        ([drawer, select, playing], False, ["escape"]),
+        ([playing, playing], False, []),
+        ([None], False, []),
+    ]:
+        keys.clear()
+        frames = iter(samples)
+        monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **kw: next(frames))
+        assert eb._submit_battle_turn(1.0, preserve_manual_chain=True) is result
+        assert keys == expected
+        assert list(frames) == []
+
+
 def test_gear_without_legible_buttons_is_not_playback(monkeypatch) -> None:
     frame = np.ones((12, 16, 3), dtype=np.uint8)
     monkeypatch.setattr(eb, "_dismiss_battle_detail_drawer_if_present", lambda *_a: False)

@@ -1312,7 +1312,9 @@ def test_submit_battle_turn_returns_false_when_stuck_and_escalates_on_streak(
 
     # Case 2: Streak >= 2 overrides preserve_manual_chain (click_winrate=True, use_damage=True) and returns True once gear leaves
     winrate_calls.clear()
-    monkeypatch.setattr(eb, "_detect_orange_gear_center", lambda _f, _s: None)
+    # The manual chain must still be on the selection screen before the first Enter.
+    gear = iter([(1850, 1132), None])
+    monkeypatch.setattr(eb, "_detect_orange_gear_center", lambda _f, _s: next(gear, None))
     phases = iter(["select", "animating"])
     monkeypatch.setattr(eb, "_detect_screen_phase", lambda *_a, **_kw: next(phases, "animating"))
     ok_unstuck = eb._submit_battle_turn(1.0, same_turn_streak=2, preserve_manual_chain=True)

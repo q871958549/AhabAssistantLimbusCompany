@@ -2014,6 +2014,28 @@ def _submission_state(frame: np.ndarray | None, scale: float, *, verify_only: bo
     return "select" if _detect_screen_phase(frame, scale) == "select" else "departed"
 
 
+def _manual_chain_ready(scale: float) -> bool:
+    """Confirm the controls are back before Enter can act on a manual selection."""
+    from module.expert.screen_state import detect_battle_detail_drawer_bgr
+
+    frame = _safe_color_screenshot(retries=1)
+    if frame is None:
+        return False
+    dismissed = _dismiss_battle_detail_drawer_if_present(frame, scale)
+    if not dismissed and _detect_orange_gear_center(frame, scale) is not None:
+        return True
+
+    # Enemy targeting can open its details over an already prepared chain.
+    # Recheck without clicking, sending a second Escape, or reselecting skills.
+    time.sleep(0.25)
+    restored = _safe_color_screenshot(retries=1)
+    if restored is None or detect_battle_detail_drawer_bgr(restored)[0]:
+        return False
+    if _detect_orange_gear_center(restored, scale) is None:
+        return False
+    return _detect_screen_phase(restored, scale, check_victory_ocr=False) == "select"
+
+
 def _submit_battle_turn(
     scale: float,
     *,
@@ -2025,6 +2047,9 @@ def _submit_battle_turn(
     - preserve_manual_chain=True 且 same_turn_streak < 2 时首轮仅点 START 齿轮以保护手动 E.G.O；
     - 若提交后仍停留在选牌界面，返回 False 驱动外层 submit_failed_streak 升级补链，绝不依赖易被遮挡的 TURN 文字。
     """
+    if preserve_manual_chain and not _manual_chain_ready(scale):
+        log.warning("[ExtremeBattle] 手动连线后未确认选牌界面，跳过本次提交")
+        return False
     auto.input_handler.key_press("return")
     time.sleep(1.2)
     state = _submission_state(_safe_color_screenshot(retries=1), scale)
