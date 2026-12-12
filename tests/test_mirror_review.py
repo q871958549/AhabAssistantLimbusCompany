@@ -507,6 +507,27 @@ def test_mixed_failure_replay_checks_the_actual_stop_decision(pending):
     assert not review.replay_case(dict(case, prior_strikes=0))
 
 
+def test_reload_requires_completed_dispatch_not_a_shop_touch(tmp_path):
+    path = tmp_path / "last_progress.json"
+    hb = cycle.ProgressHeartbeat(path, now=100)
+    hb.mark_progress("start", floor=13, now=100)
+    hb.touch("shop", floor=13, detail="in_shop step", now=104)
+
+    def ready(now):
+        _, heartbeat = loop.check_heartbeat_staleness(path, now=now)
+        return loop._reload_boundary(heartbeat, now)
+
+    assert not ready(104)
+    hb.mark_progress("shop", floor=13, detail="floor 13", now=205)
+    assert ready(206)
+    assert not ready(220)
+    hb.touch("shop", floor=13, detail="in_shop step", now=207)
+    assert not ready(207)
+    hb.mark_progress("battle", floor=13, now=210)
+    assert not ready(210)
+    assert not loop._reload_boundary({"status": "corrupt"}, 211)
+
+
 def test_coordinator_only_change_does_not_restart_game(monkeypatch):
     files = ["scripts/ops/mirror_loop.py", "scripts/ops/mirror_review.py", "tests/test_mirror_review.py"]
     monkeypatch.setattr(loop, "_run", lambda cmd, **kw: CompletedProcess(cmd, 0, "\n".join(files), ""))

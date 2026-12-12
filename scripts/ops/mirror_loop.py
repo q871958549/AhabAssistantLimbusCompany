@@ -297,6 +297,24 @@ def _current_git_head() -> str:
         return ""
 
 
+def _reload_boundary(heartbeat: dict, now: float) -> bool:
+    """Only reload immediately after a completed dispatch, never on an in-shop touch."""
+    progressed = heartbeat.get("last_progress_at")
+    scene = heartbeat.get("scene")
+    # Legacy theme-pack transitions may lack a sequence number. A shop step
+    # can be a transaction, so require a completed dispatch after startup.
+    shop = scene == "shop"
+    return (
+        heartbeat.get("status") == "ok"
+        and scene in {"theme_pack", "search_road", "shop"}
+        and 1 <= heartbeat.get("floor", 0) <= 15
+        and (not shop or heartbeat.get("progress_seq", 0) >= 2)
+        and type(progressed) in (int, float)
+        and heartbeat.get("last_touch_at") == progressed
+        and 0 <= now - progressed <= (5 if shop else 15)
+    )
+
+
 def _coordinator_only_change(before: str, after: str) -> bool:
     """Timer code reloads on every tick. Do not interrupt a game for those updates."""
     if not all(re.fullmatch(r"[0-9a-f]{7,40}", rev) for rev in (before, after)):
@@ -902,8 +920,14 @@ def tick() -> int:
                     cur_head = _current_git_head()
                     if runner_head and cur_head and cur_head != runner_head:
                         scene = str(hb_info.get("scene", ""))
-                        safe_scenes = {"theme_pack", "shop", "search_road"}
-                        if scene in safe_scenes and not _coordinator_only_change(runner_head, cur_head):
+                        if _reload_boundary(hb_info, now) and not _coordinator_only_change(runner_head, cur_head):
+                            # A new action may have started during the version check.
+                            _, latest = check_heartbeat_staleness(hb_file)
+                            fields = ("progress_seq", "floor", "scene", "last_progress_at")
+                            if (any(latest.get(k) != hb_info[k] for k in fields)
+                                    or not _reload_boundary(latest, time.time())):
+                                save_state(state)
+                                return 0
                             resume_floor = int(hb_info.get("floor", 1) or 1)
                             log(
                                 f"[CODE_DRIFT] 检测到代码更新 {runner_head} -> {cur_head}，"
