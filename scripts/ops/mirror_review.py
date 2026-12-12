@@ -51,9 +51,14 @@ def local_review(run_dir: Path, bundle: Path, resources: dict) -> dict:
     """Cache successful local work across quota waits. Keep generated text advisory."""
     path = bundle.with_name("local-review.json")
     previous = read_json(path)
-    if previous.get("analysis") and previous.get("run") == run_dir.name:
+    if previous.get("run") != run_dir.name:
+        previous = {}
+    attempts = int(previous.get("model_attempts", 0))
+    if previous.get("analysis") or attempts >= 2:
         return previous
-    ready = (resources.get("local") or {}).get("ready") is True
+    # Only this bounded diagnostic can use the lower-memory short-text route.
+    capacity_info = resources.get("local_short_text") or resources.get("local") or {}
+    ready = capacity_info.get("ready") is True
     if previous and not ready:
         return previous
     args = ["--run-dir", str(run_dir), "--log", str(run_dir.with_suffix(".log")), "--json"]
@@ -63,9 +68,10 @@ def local_review(run_dir: Path, bundle: Path, resources: dict) -> dict:
     triage = result.get("triage") or {}
     review = {
         "run": run_dir.name,
+        "model_attempts": attempts + int(ready),
         "mode": triage.get("mode") or "summary-only",
-        "analysis": str(triage.get("analysis") or "")[:1800],
-        "digest": str(result.get("digest_markdown") or "")[:3500],
+        "analysis": str(triage.get("analysis") or "").strip()[:1800],
+        "digest": str(result.get("digest_markdown") or previous.get("digest") or "")[:3500],
     }
     write_json(path, review)
     return review

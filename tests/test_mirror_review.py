@@ -134,6 +134,35 @@ def test_busy_local_retries_when_ready_without_charging_cloud(pending):
     assert "send" not in pending.calls
 
 
+def test_short_review_once_while_regular_workers_are_deferred(pending):
+    pending.resources["local"]["ready"] = False
+    pending.resources["local_short_text"] = {"ready": True}
+    loop.tick()
+    loop.tick()
+    state = loop.load_state()
+    assert state["phase"] == "WAIT_RESOURCES" and state["triage_mode"] == "local"
+    assert pending.calls.count("aalc-triage") == 1 and "send" not in pending.calls
+
+
+def test_failed_short_review_stops_at_two_and_keeps_digest(pending, monkeypatch):
+    bundle = pending.run.parent / "bundle.md"
+    calls = []
+
+    def attempt(name, args, timeout):
+        calls.append(name)
+        if len(calls) == 1:
+            return {"digest_markdown": "F7 timeout", "triage": {"mode": "deterministic-fallback"}}
+        return {}
+
+    monkeypatch.setattr(review, "_local_command", attempt)
+    for _ in range(4):
+        result = review.local_review(pending.run, bundle, pending.resources)
+    assert result["digest"] == "F7 timeout" and not result["analysis"]
+    assert result["model_attempts"] == len(calls) == 2
+    fresh = review.local_review(pending.run.parent / "run_2", bundle, pending.resources)
+    assert fresh["model_attempts"] == 1 and fresh["digest"] == ""
+
+
 def test_ambiguous_send_never_dispatches_twice(pending, monkeypatch):
     pending.resources["gemini_min_pct"] = 50
     original = loop._run
