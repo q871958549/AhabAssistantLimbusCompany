@@ -306,6 +306,61 @@ def test_golden_f11_focused_enemy_slots_and_ego_drag_link(monkeypatch: pytest.Mo
     assert (dx, dy) in slots
 
 
+@pytest.mark.parametrize("scale", [0.5, 0.75, 1.0])
+@pytest.mark.parametrize(("filename", "centers"), [
+    ("f11_focused_unlinked_ego_slots.jpg", [(1142, 480), (1374, 433), (1486, 433), (1598, 433)]),
+    ("f4_t9_red_bg_unopposed.jpg", [(1272, 520)]),
+    ("f11_ego_wheel_snagharpoon.jpg", []),
+    ("f11_event_choice_screen.jpg", []),
+])
+def test_enemy_target_centers_require_rim_part_and_speed(filename, centers, scale):
+    from module.expert import extreme_battle as eb
+
+    bgr = cv2.imread(str(GOLDEN_DIR / filename))
+    frame = cv2.resize(bgr, (round(2560 * scale), round(1440 * scale)), interpolation=cv2.INTER_AREA)
+    points = eb._detect_focused_enemy_slots_bgr(frame, scale)
+    assert len(points) == len(centers)
+    for (x, y), (cx, cy) in zip(points, centers, strict=True):
+        assert max(abs(x / scale - cx), abs(y / scale - cy)) <= 8
+
+
+def test_no_ego_drag_when_only_color_or_unlabelled_rims_are_visible(monkeypatch):
+    from module.expert import extreme_battle as eb
+
+    frame = cv2.imread(str(GOLDEN_DIR / "f11_focused_unlinked_ego_slots.jpg"))
+    # Cover the overhead labels without disturbing the skill icons or the rest of the HUD.
+    frame[270:420, 1080:1640] = 0
+    frame[350:445, 1730:1840] = (220, 60, 10)
+    frame[455:540, 1900:2000] = (45, 55, 155)
+    assert eb._detect_focused_enemy_slots_bgr(frame) == []
+    monkeypatch.setattr(eb, "_drag_slot_to_enemy_target", lambda *_: pytest.fail("unconfirmed target"))
+    monkeypatch.setattr(eb.auto, "mouse_click", lambda *_: pytest.fail("unconfirmed row"))
+    monkeypatch.setattr(eb, "classify_column_sins_bgr", lambda *_: (None, None, False))
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **_: frame)
+    assert not eb._ensure_ego_slot_chained(1206.5, 1.0)
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **_: None)
+    assert not eb._ensure_ego_slot_chained(1206.5, 1.0, pre_active_row=None)
+
+
+@pytest.mark.parametrize("last_capture", ["drawer", None])
+def test_second_card_click_checks_only_the_newest_capture(monkeypatch, last_capture):
+    from module.expert import extreme_battle as eb
+
+    frames = iter(["initial", "wheel", last_capture])
+    checked = []
+    clicks = []
+    monkeypatch.setattr(eb, "_long_press_portrait", lambda *_: None)
+    monkeypatch.setattr(eb.time, "sleep", lambda _: None)
+    monkeypatch.setattr(eb.auto, "mouse_click", lambda x, y: clicks.append((x, y)))
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **_: next(frames))
+    monkeypatch.setattr(eb, "_inspect_ego_wheel_once", lambda *a, **kw: ((1500, 900), True, "", []))
+    monkeypatch.setattr(eb, "_is_ego_wheel_open", lambda frame: (frame == "wheel", ""))
+    monkeypatch.setattr(eb, "_dismiss_battle_detail_drawer_if_present", lambda frame, _: checked.append(frame))
+    assert eb._equip_ego_on_slot(900, 1, eb.ExtremeBattleConfig()) is bool(last_capture)
+    assert clicks == [(1500, 900)] * 2
+    assert checked == ([last_capture] if last_capture else [])
+
+
 @pytest.mark.parametrize("filename", ["f8_boss_trial_gift_select.jpg", "f9_boss_trial_gift_12pts_trap.jpg"])
 @pytest.mark.parametrize("threshold", [0.72, 0.65])
 @pytest.mark.usefixtures("golden_1440p")

@@ -1312,43 +1312,70 @@ def _long_press_portrait(px: int, py: int, hold_sec: float) -> None:
     auto.mouse_click(px, py)
 
 
+def _has_focused_slot_label(gold: np.ndarray, x: int, y: int, radius: int) -> bool:
+    """部位图标和速度在槽正上方。背景、角色立绘和技能特效也可能有大片红色。"""
+    r = radius
+    width = round(0.4 * r)
+    # 从上到下依次核对图标上方留白、图标中心、速度数字及数字与红框之间的间隙。
+    band = gold[:, x - width:x + width]
+    icon_half = round(0.31 * r)
+    icon = gold[y - round(2.87 * r):y - round(2.30 * r), x - icon_half:x + icon_half]
+    if icon.mean() < 0.40 or band[y - round(3.22 * r):y - 3 * r].mean() > 0.30:
+        return False
+    speed = band[y - round(1.98 * r):y - round(1.13 * r)]
+    if not 0.018 < speed.mean() < 0.40 or band[y - round(1.08 * r):y - round(0.96 * r)].mean() > 0.20:
+        return False
+    # 避开大段金色文字或明亮背景，图标两旁不应同样高亮。
+    for top, bottom, margin in ((3.0, 2.15, round(0.6 * r)), (1.98, 1.13, width)):
+        row = gold[y - round(top * r):y - round(bottom * r)]
+        if max(row[:, x - r:x - margin].mean(), row[:, x + margin:x + r].mean()) > 0.10:
+            return False
+    return True
+
+
 def _detect_focused_enemy_slots_bgr(frame_bgr: np.ndarray | None, scale: float = 1.0) -> list[tuple[int, int]]:
-    """纯 OpenCV 检测聚焦遭遇战上方敌方目标槽（蓝/红/橙六边形技能槽），零 OCR 开销。"""
-    if frame_bgr is None or getattr(frame_bgr, "size", 0) == 0 or frame_bgr.ndim < 3:
+    """匹配技能槽红色外框与上方标记，返回可用于连线的槽中心。"""
+    if frame_bgr is None or frame_bgr.ndim != 3 or frame_bgr.shape[2] < 3 or scale <= 0:
         return []
-    h, w = frame_bgr.shape[:2]
-    x1, x2 = int(round(0.42 * w)), int(round(0.84 * w))
-    y1, y2 = int(round(0.24 * h)), int(round(0.38 * h))
-    roi = frame_bgr[y1:y2, x1:x2]
-    if roi.size == 0:
+    # 留出槽顶图标。F13 第一波的技能槽中心接近旧裁剪上沿，截断后容易错选角色本体。
+    x0, y0 = round(960 * scale), round(140 * scale)
+    roi = frame_bgr[y0:round(674 * scale), x0:round(2296 * scale), :3]
+    if not roi.size:
         return []
-    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
-    mask = ((hsv[:, :, 1] >= 100) & (hsv[:, :, 2] >= 105)).astype(np.uint8) * 255
-    k = max(3, int(round(5 * scale)) | 1)
-    closed = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
-    num, _, stats, centroids = cv2.connectedComponentsWithStats(closed)
-    slot_w_est = max(70.0, 115.0 * scale)
-    min_h, max_h = int(round(45 * scale)), int(round(165 * scale))
-    min_w = int(round(45 * scale))
-    min_area = int(round(1200 * (scale**2)))
-    slots: list[tuple[int, int]] = []
-    for i in range(1, num):
-        area = int(stats[i, cv2.CC_STAT_AREA])
-        bx = int(stats[i, cv2.CC_STAT_LEFT])
-        bw, bh = int(stats[i, cv2.CC_STAT_WIDTH]), int(stats[i, cv2.CC_STAT_HEIGHT])
-        if area < min_area or bw < min_w or not (min_h <= bh <= max_h):
+    b, g, r = cv2.split(roi)
+    red = ((r > 90) & (r < 218) & (r > np.float32(1.75) * g) & (r > np.float32(1.85) * b) & (g > 22) & (g < 101))
+    gold = ((r > 110) & (g > 84) & (b > 42) & (r > g) & (r < np.float32(1.45) * g) & (g > np.float32(1.08) * b))
+    if not red.any() or not gold.any():
+        return []
+
+    # 左半框可随连线状态变暗，只拟合右半框。镜头远近影响图标大小。
+    rim = np.array([(0.08, -0.89), (0.42, -0.89), (0.89, -0.26), (0.68, 0.53), (0.22, 0.76)])
+    mask = red.astype(np.uint8)
+    peaks = np.ones((17, 17), np.uint8)
+    candidates: list[tuple[float, int, int]] = []
+    for base_radius in (36, 43, 49, 55):
+        radius = round(base_radius * scale)
+        if radius < 8 or 2 * radius + 1 > min(mask.shape):
             continue
-        cy = y1 + int(round(centroids[i][1]))
-        n_sub = max(1, int(round(bw / slot_w_est))) if bw > slot_w_est * 1.45 else 1
-        for j in range(n_sub):
-            cx = x1 + bx + int(round((j + 0.5) * (bw / n_sub)))
-            slots.append((cx, cy))
-    slots.sort(key=lambda p: p[0])
-    dedup: list[tuple[int, int]] = []
-    for pt in slots:
-        if not any(abs(pt[0] - kpt[0]) < 65 * scale and abs(pt[1] - kpt[1]) < 65 * scale for kpt in dedup):
-            dedup.append(pt)
-    return dedup
+        template = np.zeros((2 * radius + 1, 2 * radius + 1), np.uint8)
+        points = np.rint(rim * radius).astype(np.int32) + radius
+        cv2.polylines(template, [points], False, 1, round(0.12 * radius))
+        scores = cv2.matchTemplate(mask, template, cv2.TM_CCORR) / float(template.sum())
+        maxima = (scores >= 0.43) & (scores == cv2.dilate(scores, peaks))
+        if np.count_nonzero(maxima) > 1024:  # 大片纯色会产生平坦峰值，不能据此定位
+            continue
+        for top, left in np.argwhere(maxima).tolist():
+            x, y = left + radius, top + radius
+            if y < 3.25 * radius or not 299 * scale <= y + y0 <= 595 * scale:
+                continue
+            if _has_focused_slot_label(gold, x, y, radius):
+                candidates.append((float(scores[top, left]), x + x0, y + y0))
+
+    slots: list[tuple[int, int]] = []
+    for _, x, y in sorted(candidates, reverse=True):
+        if all(max(abs(x - px), abs(y - py)) > 48 * scale for px, py in slots):
+            slots.append((x, y))
+    return sorted(slots)
 
 
 def _drag_slot_to_enemy_target(src_x: int, src_y: int, dst_x: int, dst_y: int) -> None:
@@ -1407,7 +1434,7 @@ def _ensure_ego_slot_chained(
             _drag_slot_to_enemy_target(cx_px, cy_px, target_ex, target_ey)
             log.info(
                 f"[ExtremeBattle EGO] 聚焦战检测到 {len(enemy_slots)} 个敌方目标槽，"
-                f"已将 E.G.O 槽 ({cx_px},{cy_px}) 拖拽指派至 ({target_ex},{target_ey})"
+                f"尝试将 E.G.O 槽 ({cx_px},{cy_px}) 拖拽指派至 ({target_ex},{target_ey})"
             )
             return True
 
@@ -1552,15 +1579,16 @@ def _equip_ego_on_slot(
     if still_open:
         auto.mouse_click(target[0], target[1])
         time.sleep(0.3)
-        frame3 = _safe_color_screenshot(retries=1)
-        still_open2, _ = _is_ego_wheel_open(frame3)
+        frame2 = _safe_color_screenshot(retries=1)
+        still_open2, _ = _is_ego_wheel_open(frame2)
         if still_open2:
-            _dismiss_ego_wheel_if_open(frame3, scale, known_open=True)
+            _dismiss_ego_wheel_if_open(frame2, scale, known_open=True)
             return False
 
-    # 误点 Boss 本体可能弹出左侧详情抽屉：就地用 frame2 检测并 ESC 关闭，避免回合等待死锁
-    if frame2 is not None:
-        _dismiss_battle_detail_drawer_if_present(frame2, scale)
+    # 再次点卡后必须检查最新画面，不能把前一帧仍打开的轮盘当成确认依据。
+    if frame2 is None:
+        return False
+    _dismiss_battle_detail_drawer_if_present(frame2, scale)
     return True
 
 
