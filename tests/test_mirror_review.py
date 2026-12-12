@@ -343,6 +343,71 @@ def test_runner_matching_excludes_editors_and_shells():
     assert not loop.wd.is_runner_argv(["python", "helper.py", "run_mirror_cycle.py"])
 
 
+def test_runner_does_not_signal_old_or_concurrent_controllers(tmp_path, monkeypatch):
+    import os
+
+    from scripts.ops import inspect_screen as probe
+
+    monkeypatch.setattr(cycle, "ROOT", tmp_path)
+    monkeypatch.setattr(os, "kill", lambda *args: pytest.fail("must never signal other processes"))
+    owners = [{"pid": 123}]
+    monkeypatch.setattr(probe, "collect_processes", lambda: {"ops_runners": owners})
+    monkeypatch.setattr(cycle, "_run_cycle", lambda args: pytest.fail("must not open game"))
+    assert cycle._run_exclusively(None) == os.EX_TEMPFAIL
+    owners.clear()
+
+    def inside(args):
+        assert cycle._run_exclusively(args) == os.EX_TEMPFAIL
+        return 0
+
+    monkeypatch.setattr(cycle, "_run_cycle", inside)
+    assert cycle._run_exclusively(None) == 0
+    assert cycle._run_exclusively(None) == 0
+
+
+def test_passive_probe_distinguishes_script_from_text(monkeypatch):
+    import io
+
+    from scripts.ops import inspect_screen as probe
+
+    commands = {
+        "1": b"bash\x00-c\x00cat run_mirror_cycle.py",
+        "2": b"python\x00-c\x00print('run_mirror_cycle.py')",
+        "3": b"python3\x00-u\x00/app/run_mirror_cycle.py",
+        "4": b"python\x00/app/run_15f_chunk.py",
+        "5": b"python\x00/app/run_daily_once.py",
+    }
+    monkeypatch.setattr(probe.os, "listdir", lambda path: list(commands))
+    monkeypatch.setattr(probe.os, "getpid", lambda: 10)
+    monkeypatch.setattr(probe, "open", lambda path, mode: io.BytesIO(commands[path.split("/")[2]]), raising=False)
+    assert [p["pid"] for p in probe.collect_processes()["ops_runners"]] == [3, 4, 5]
+
+
+@pytest.mark.parametrize("props", ["", "LoadState=loaded\nActiveState=active\nMainPID=12",
+                                   "LoadState=loaded\nActiveState=activating\nMainPID=0"])
+def test_launch_does_not_stop_an_existing_or_unknown_unit(monkeypatch, props):
+    def probe(cmd, **kw):
+        assert cmd[:3] == ["systemctl", "--user", "show"]
+        return CompletedProcess(cmd, 0, props, "")
+
+    monkeypatch.setattr(loop, "_run", probe)
+    monkeypatch.setattr(loop, "log", lambda msg: None)
+    monkeypatch.setattr(loop.subprocess, "run", lambda *a, **kw: pytest.fail("unexpected command"))
+    assert not loop._launch_runner({})
+
+
+def test_wait_for_systemd_to_collect_transient_runner(monkeypatch):
+    states = iter(["loaded", "not-found"])
+    monkeypatch.setattr(loop.time, "sleep", lambda seconds: None)
+
+    def probe(cmd, **kw):
+        assert cmd[:3] == ["systemctl", "--user", "show"]
+        return CompletedProcess(cmd, 0, f"LoadState={next(states)}\nActiveState=inactive\nMainPID=0", "")
+
+    monkeypatch.setattr(loop, "_run", probe)
+    assert loop._runner_slot_available()
+
+
 def test_no_change_only_releases_successful_reviewed_run(pending, monkeypatch):
     review.write_json(pending.run / "cycle_summary.json", {"outcome": "completed"})
     pending.resources["gemini_min_pct"] = 55

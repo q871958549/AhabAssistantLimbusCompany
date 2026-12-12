@@ -17,6 +17,8 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from scripts.ops.watchdog_mirror import is_runner_argv  # noqa: E402
+
 _RUNNER_NAMES = (
     "run_mirror_cycle.py",
     "run_daily_once.py",
@@ -211,17 +213,18 @@ def collect_processes() -> dict[str, list[dict[str, Any]]]:
             continue
         try:
             with open(f"/proc/{pid}/cmdline", "rb") as f:
-                cmd = f.read().replace(b"\x00", b" ").decode("utf-8", errors="replace").strip()
+                argv = [os.fsdecode(a) for a in f.read().split(b"\x00") if a]
         except OSError:
             continue
-        if not cmd:
+        if not argv:
             continue
+        cmd = " ".join(argv)
         short_cmd = cmd[:160]
         if "gamescope" in cmd:
             found["gamescope"].append({"pid": pid, "cmd": short_cmd})
         if "LimbusCompany.exe" in cmd:
             found["limbus"].append({"pid": pid, "cmd": short_cmd})
-        if any(runner in cmd for runner in _RUNNER_NAMES):
+        if is_runner_argv(argv, _RUNNER_NAMES):
             found["ops_runners"].append({"pid": pid, "cmd": short_cmd})
     return found
 

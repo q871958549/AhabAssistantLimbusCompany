@@ -74,7 +74,7 @@ def save_state(state: dict) -> None:
     STATE_PATH.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def is_runner_argv(argv: list[str]) -> bool:
+def is_runner_argv(argv: list[str], names: tuple[str, ...] = (RUNNER_SCRIPT.name,)) -> bool:
     """Match the interpreter's script argument, never a shell, editor or log viewer."""
     if not argv or not Path(argv[0]).name.startswith("python"):
         return False
@@ -82,7 +82,7 @@ def is_runner_argv(argv: list[str]) -> bool:
         if arg in {"-c", "-m"}:
             return False
         if not arg.startswith("-"):
-            return Path(arg).name == RUNNER_SCRIPT.name
+            return Path(arg).name in names
     return False
 
 

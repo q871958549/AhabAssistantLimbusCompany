@@ -583,9 +583,28 @@ def ensure_game_and_start(state: dict) -> bool:
     return False
 
 
+def _runner_slot_available() -> bool:
+    """Allow --collect to release the previous unit without stopping a live owner."""
+    for attempt in range(6):
+        if attempt:
+            time.sleep(0.4)
+        probe = _run(["systemctl", "--user", "show", RUNNER_UNIT, "-p", "LoadState,ActiveState,MainPID"], timeout=5)
+        props = dict(line.split("=", 1) for line in probe.stdout.splitlines() if "=" in line)
+        if probe.returncode or props.get("MainPID") != "0":
+            return False
+        if props.get("LoadState") == "not-found" and props.get("ActiveState") == "inactive":
+            return True
+        if props.get("ActiveState") == "failed":
+            _run(["systemctl", "--user", "reset-failed", RUNNER_UNIT], timeout=5)
+        elif props.get("ActiveState") not in {"inactive", "deactivating"}:
+            return False
+    return False
+
+
 def _launch_runner(state: dict, *, resume_floor: int | None = None) -> bool:
-    subprocess.run(["systemctl", "--user", "stop", RUNNER_UNIT], capture_output=True, check=False)
-    subprocess.run(["systemctl", "--user", "reset-failed", RUNNER_UNIT], capture_output=True, check=False)
+    if not _runner_slot_available():
+        log("STARTING：runner 单元未释放或状态未知，保留现有进程")
+        return False
     stamp = time.strftime("%Y%m%d_%H%M%S")
     out_dir = LOOP_DIR / f"run_{stamp}"
     log_path = LOOP_DIR / f"run_{stamp}.log"

@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import logging
 import os
 import re
-import signal
 import sys
 import time
 from pathlib import Path
@@ -205,24 +205,24 @@ def _detect_in_dungeon_resume_scene() -> str | None:
     return None
 
 
-def _kill_other_runners() -> None:
-    my_pid = os.getpid()
-    for pid_str in os.listdir("/proc"):
-        if not pid_str.isdigit():
-            continue
-        pid = int(pid_str)
-        if pid == my_pid:
-            continue
+def _run_exclusively(args: argparse.Namespace) -> int:
+    """Leave the current controller in charge, including during a rolling upgrade."""
+    from scripts.ops.inspect_screen import collect_processes
+
+    path = ROOT / "logs" / "ops" / "mirror-runner.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a") as lock:
         try:
-            with open(f"/proc/{pid}/cmdline", "rb") as f:
-                cmd = f.read().replace(b"\x00", b" ").decode("utf-8", errors="replace")
-        except OSError:
-            continue
-        if any(name in cmd for name in ("run_mirror_cycle.py", "run_15f_bleed.py", "run_15f_chunk.py")):
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except OSError:
-                pass
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            _emit("[RUNNER_BUSY] Mirror runner already holds the lock")
+            return os.EX_TEMPFAIL
+        # Older runners and daily tasks do not yet take this lock.
+        others = [p["pid"] for p in collect_processes()["ops_runners"]]
+        if others:
+            _emit(f"[RUNNER_BUSY] Active controller PIDs: {others}")
+            return os.EX_TEMPFAIL
+        return _run_cycle(args)
 
 
 def _attach_stdout_logger() -> None:
@@ -495,8 +495,10 @@ def main() -> int:
         default=None,
         help="Output telemetry/screenshot directory (default: logs/ops/run_<timestamp>)",
     )
-    args = parser.parse_args()
+    return _run_exclusively(parser.parse_args())
 
+
+def _run_cycle(args: argparse.Namespace) -> int:
     os.environ["AALC_ISOLATED_DISPLAY"] = args.display
     socket_path = _display_socket_path(args.display)
 
@@ -516,7 +518,6 @@ def main() -> int:
     path_manager = rt["path_manager"]
 
     _attach_stdout_logger()
-    _kill_other_runners()
 
     # Guarantee in-memory overrides never flush back to config.yaml on disk.
     cfg._save_config = lambda *a, **kw: None
