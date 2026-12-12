@@ -695,6 +695,17 @@ class Mirror:
             target_pos = state.confirm_pos or (int(round(2274 * (arr.shape[0] / 1440.0))), int(round(1303 * (arr.shape[0] / 1440.0))))
 
         log.info(f"[ChallengeConstraints] 识别到挑战制约配置界面，点击挑战确认位置 pos={target_pos}")
+        try:
+            from utils.path_manager import path_manager
+
+            if path_manager.current_language is None:
+                tokens_all = list(state.ocr_tokens or [])
+                if sum(1 for t in tokens_all for ch in str(t) if "\u4e00" <= ch <= "\u9fff") >= 2 or (
+                    state.scene != "challenge_constraints"
+                ):
+                    path_manager.set_language("zh_cn")
+        except Exception:
+            pass
         auto.mouse_click(target_pos[0], target_pos[1])
         auto.sleep(1.5)
         auto.take_screenshot()
@@ -1164,7 +1175,9 @@ class Mirror:
                     pass
 
             # 遇到事件
-            if auto.click_element("event/skip_assets.png", times=6):
+            if skip_pos := auto.find_element("event/skip_assets.png"):
+                if self._is_event_skip_button_active(auto.screenshot, skip_pos, cfg.set_win_size / 1440.0):
+                    auto.click_element("event/skip_assets.png", times=6)
                 t0 = time.time()
                 self.event_handling()
                 ev_dt = time.time() - t0
@@ -2018,13 +2031,40 @@ class Mirror:
         self.current_floor_time_complete = False
         self.floor_detect_failed = False
 
+    @staticmethod
+    def _is_event_skip_button_active(screenshot, pos, scale: float) -> bool:
+        """检查事件右下角 SKIP 按钮是否为亮色可点状态（选项出现时灰暗不可点返回 False）。"""
+        if screenshot is None or pos is None:
+            return True
+        try:
+            arr = np.asarray(screenshot)
+            if arr.ndim < 2 or arr.size == 0:
+                return True
+            h, w = arr.shape[:2]
+            cx, cy = int(round(pos[0])), int(round(pos[1]))
+            half_w = max(24, int(round(120 * scale)))
+            half_h = max(14, int(round(45 * scale)))
+            x1, x2 = max(0, cx - half_w), min(w, cx + half_w)
+            y1, y2 = max(0, cy - half_h), min(h, cy + half_h)
+            if x2 <= x1 or y2 <= y1:
+                return True
+            crop = arr[y1:y2, x1:x2]
+            return float(np.percentile(crop, 95)) >= 75.0 and float(crop.max()) >= 95.0
+        except Exception:
+            return True
+
     def event_handling(self):
         # 遇到有SKIP的情况
         event_start_time = time.time()
         loop_count = 30
         auto.model = "clam"
         event_chance = 15
-        while True:
+        scale = cfg.set_win_size / 1440.0
+        consecutive_skip_clicks = 0
+        max_iterations = 80
+        iteration = 0
+        while iteration < max_iterations:
+            iteration += 1
             # 自动截图
             if auto.take_screenshot() is None:
                 continue
@@ -2087,6 +2127,9 @@ class Mirror:
                     event_handling.click_option_avoiding_unknown()
                 else:
                     auto.mouse_click(unknown_pos[0], unknown_pos[1])
+                consecutive_skip_clicks = 0
+                if self.progress_heartbeat is not None:
+                    self.progress_heartbeat.touch("event", floor=self.floor)
                 event_chance -= 1
                 continue
             if positions_list := auto.find_element(
@@ -2096,19 +2139,30 @@ class Mirror:
             ):
                 positions_list = sorted(positions_list, key=lambda x: (x[1], x[0]))
                 auto.mouse_click(positions_list[0][0], positions_list[0][1])
+                consecutive_skip_clicks = 0
+                if self.progress_heartbeat is not None:
+                    self.progress_heartbeat.touch("event", floor=self.floor)
                 event_chance -= 1
                 continue
             if auto.click_element("event/advantage_check.png"):
+                consecutive_skip_clicks = 0
+                if self.progress_heartbeat is not None:
+                    self.progress_heartbeat.touch("event", floor=self.floor)
                 event_chance -= 1
                 continue
             if auto.click_element("event/gain_a_ego_depending_on_result.png"):
+                consecutive_skip_clicks = 0
+                if self.progress_heartbeat is not None:
+                    self.progress_heartbeat.touch("event", floor=self.floor)
                 event_chance -= 1
                 continue
 
-            # 如果需要罪人判定
-            if auto.find_element("event/choices_assets.png") and auto.find_element(
-                "event/select_first_option_assets.png"
-            ):
+            # 如果需要罪人判定或选项界面（兼容 choices 模板未命中但存在选项框且 SKIP 灰暗不可点）
+            has_first_option = bool(auto.find_element("event/select_first_option_assets.png"))
+            has_choices_header = bool(auto.find_element("event/choices_assets.png"))
+            skip_pos = auto.find_element("event/skip_assets.png")
+            skip_is_active = bool(skip_pos) and self._is_event_skip_button_active(auto.screenshot, skip_pos, scale)
+            if has_first_option and (has_choices_header or (skip_pos is not None and not skip_is_active)):
                 option_positions = auto.find_element(
                     "event/select_first_option_assets.png",
                     find_type="image_with_multiple_targets",
@@ -2119,6 +2173,9 @@ class Mirror:
                     and self._try_expert_event_choice(option_positions)
                 ):
                     auto.click_element("event/select_first_option_assets.png")
+                consecutive_skip_clicks = 0
+                if self.progress_heartbeat is not None:
+                    self.progress_heartbeat.touch("event", floor=self.floor)
                 event_chance -= 1
                 continue
             if auto.find_element(
@@ -2126,20 +2183,40 @@ class Mirror:
                 threshold=0.75,
             ) and event_handling.decision_event_handling():
                 # 输入后立即刷新画面，避免继续在已失效的判定帧上匹配其它按钮。
+                consecutive_skip_clicks = 0
+                if self.progress_heartbeat is not None:
+                    self.progress_heartbeat.touch("event", floor=self.floor)
                 continue
             if auto.click_element("event/continue_assets.png"):
+                consecutive_skip_clicks = 0
+                if self.progress_heartbeat is not None:
+                    self.progress_heartbeat.touch("event", floor=self.floor)
                 continue
             if auto.click_element("event/proceed_assets.png"):
+                consecutive_skip_clicks = 0
+                if self.progress_heartbeat is not None:
+                    self.progress_heartbeat.touch("event", floor=self.floor)
                 continue
             if auto.click_element("event/commence_assets.png"):
+                consecutive_skip_clicks = 0
+                if self.progress_heartbeat is not None:
+                    self.progress_heartbeat.touch("event", floor=self.floor)
                 continue
             if auto.click_element("event/commence_battle_assets.png"):
+                consecutive_skip_clicks = 0
+                if self.progress_heartbeat is not None:
+                    self.progress_heartbeat.touch("event", floor=self.floor)
                 continue
 
             if auto.click_element("mirror/road_in_mir/ego_gift_get_confirm_assets.png"):
+                consecutive_skip_clicks = 0
+                if self.progress_heartbeat is not None:
+                    self.progress_heartbeat.touch("event", floor=self.floor)
                 continue
 
-            if auto.click_element("event/skip_assets.png", times=6):
+            if skip_pos and skip_is_active and consecutive_skip_clicks < 6:
+                auto.click_element("event/skip_assets.png", times=6)
+                consecutive_skip_clicks += 1
                 continue
 
             loop_count -= 1

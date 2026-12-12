@@ -700,7 +700,13 @@ def tick() -> int:
         return 0
 
     if phase == "ANALYZING":
-        state["phase"] = _handle_analyzing(state, now)
+        new_phase = _handle_analyzing(state, now)
+        state["phase"] = new_phase
+        if new_phase == "STARTING":
+            if ensure_game_and_start(state):
+                state["phase"] = "RUNNING"
+            else:
+                state["phase"] = "STARTING"
         save_state(state)
         return 0
 

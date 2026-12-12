@@ -741,6 +741,20 @@ class Automation(metaclass=SingletonMeta):
             return None
         return False
 
+    @staticmethod
+    def _ocr_dict_has_cjk(ocr_dict: dict, min_chars: int = 2) -> bool:
+        """检查 OCR 字典中是否包含足够的中文汉字，用于防止中文界面因英文徽标误切 en 并淘汰 zh_cn 路径。"""
+        if not isinstance(ocr_dict, dict) or not ocr_dict:
+            return False
+        cjk_count = 0
+        for key in ocr_dict:
+            for ch in str(key):
+                if "\u4e00" <= ch <= "\u9fff":
+                    cjk_count += 1
+                    if cjk_count >= min_chars:
+                        return True
+        return False
+
     def find_language_text(
         self,
         zh_text,
@@ -756,7 +770,8 @@ class Automation(metaclass=SingletonMeta):
         - 当前语言为 zh_cn 时，只匹配 zh_text。
         - 当前语言为 en 时，只匹配 en_text。
         - 当前语言未知时，先匹配 zh_text；中文命中则同步语言为 zh_cn。
-        - 中文未命中时再匹配 en_text；英文命中则同步语言为 en，并移除 zh_cn 图片路径。
+        - 中文未命中但画面已出现明显中文字符时，锁定语言为 zh_cn，禁止被英文徽标误切 en。
+        - 画面无中文字符且英文命中时，同步语言为 en，并移除 zh_cn 图片路径。
 
         Args:
             zh_text: 中文目标文本，支持 str、list、dict，规则同 find_text_element。
@@ -781,6 +796,10 @@ class Automation(metaclass=SingletonMeta):
         if zh_result is not False and zh_result is not None:
             path_manager.set_language("zh_cn", log_stacklevel=additional_stack + 4)
             return zh_result
+
+        if self._ocr_dict_has_cjk(ocr_dict):
+            path_manager.set_language("zh_cn", log_stacklevel=additional_stack + 4)
+            return False
 
         en_result = self._find_target_in_ocr_dict(en_text, ocr_dict, all_text=all_text)
         if en_result is not False and en_result is not None:

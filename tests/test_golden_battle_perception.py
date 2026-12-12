@@ -199,6 +199,43 @@ def test_golden_f8_challenge_constraints_screen_detection() -> None:
     assert state.confidence >= 0.90
 
 
+def test_golden_f11_event_choice_screen_detection() -> None:
+    """Golden frame regression: Floor 11 abnormality event choice screen must be classified and detect dark SKIP."""
+    import numpy as np
+
+    from module.expert.screen_state import classify_mirror_screen
+    from scripts.ops import inspect_screen
+    from tasks.mirror.mirror import Mirror
+
+    fixture_path = GOLDEN_DIR / "f11_event_choice_screen.jpg"
+    assert fixture_path.is_file(), f"Missing fixture: {fixture_path}"
+
+    bgr = cv2.imread(str(fixture_path))
+    assert bgr is not None
+    assert bgr.shape == (1440, 2560, 3)
+
+    state = classify_mirror_screen(bgr)
+    assert state.scene == "event", f"Expected event, got {state}"
+    assert state.confidence >= 0.80
+
+    # inspect_screen.classify_screen must also recognize Chinese '选项' + 'SKIP' event screens
+    classified = inspect_screen.classify_screen(
+        [
+            {"text": "选项", "cx": 1515, "cy": 254, "score": 0.99},
+            {"text": "切断电缆。", "cx": 1554, "cy": 424, "score": 0.99},
+            {"text": "选择后，获得1件斩击E.G.O饰品", "cx": 1679, "cy": 472, "score": 0.94},
+            {"text": "SKIP", "cx": 2271, "cy": 1297, "score": 0.99},
+        ]
+    )
+    assert classified["scene"] == "event_choice"
+
+    # Disabled dark SKIP button on choice screen must return False; bright enabled SKIP must return True
+    assert Mirror._is_event_skip_button_active(bgr, (2264, 1296), 1.0) is False
+    bright_frame = np.zeros((1440, 2560, 3), dtype=np.uint8)
+    bright_frame[1240:1350, 2140:2390] = (40, 120, 185)
+    assert Mirror._is_event_skip_button_active(bright_frame, (2264, 1296), 1.0) is True
+
+
 @pytest.mark.parametrize("filename", ["f8_boss_trial_gift_select.jpg", "f9_boss_trial_gift_12pts_trap.jpg"])
 @pytest.mark.parametrize("threshold", [0.72, 0.65])
 def test_golden_gift_card_nms_suppression_exactly_4_cards(filename: str, threshold: float) -> None:

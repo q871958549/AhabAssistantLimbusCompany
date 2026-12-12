@@ -79,6 +79,16 @@ def _load_runtime() -> dict[str, Any]:
     return _RUNTIME
 
 
+def _sync_zh_language_from_tokens(tokens: list[str] | tuple[str, ...], path_manager_obj: Any) -> bool:
+    """当原地续跑绕过大厅导致语言未知时，若界面 OCR 已含明显中文字符，主动锁定 zh_cn，防止被英文徽标误切 en。"""
+    if path_manager_obj is None or getattr(path_manager_obj, "current_language", None) is not None:
+        return False
+    cjk_count = sum(1 for t in (tokens or ()) for ch in str(t) if "\u4e00" <= ch <= "\u9fff")
+    if cjk_count >= 2:
+        return bool(path_manager_obj.set_language("zh_cn"))
+    return False
+
+
 def _detect_in_dungeon_resume_scene() -> str | None:
     """检测当前游戏是否停在镜牢内可恢复界面。若匹配则返回 scene 名字，否则返回 None。"""
     rt = _load_runtime()
@@ -93,6 +103,7 @@ def _detect_in_dungeon_resume_scene() -> str | None:
                 from module.expert.screen_state import classify_mirror_screen
 
                 state = classify_mirror_screen(bgr)
+                _sync_zh_language_from_tokens(getattr(state, "ocr_tokens", ()), rt.get("path_manager"))
                 valid_scenes = {
                     "ego_gift",
                     "reward_card",
@@ -487,6 +498,7 @@ def main() -> int:
                 r_boxes_raw = getattr(r_res, "boxes", None)
                 r_txts = [str(t).strip() for t in r_txts_raw] if r_txts_raw is not None else []
                 r_boxes = list(r_boxes_raw) if r_boxes_raw is not None else []
+                _sync_zh_language_from_tokens(r_txts, path_manager)
                 if any(k in " ".join(r_txts) for k in ("迷宫进度", "Dungeon Progress")):
                     cont_pos = None
                     for t_it, b_it in zip(r_txts, r_boxes):

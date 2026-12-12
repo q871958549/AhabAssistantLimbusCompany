@@ -938,7 +938,7 @@ def test_run_mirror_cycle_detect_in_dungeon_resume_scene(monkeypatch: pytest.Mon
     assert scene == "ego_gift"
 
 
-def test_resolve_analyst_session_strict_pin_and_routing(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_resolve_analyst_session_strict_pin_and_routing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Test resolve_analyst_session prioritizes pinned ID, then title='分析官', and rejects mis-routing."""
     from scripts.ops import mirror_loop
 
@@ -969,6 +969,7 @@ def test_resolve_analyst_session_strict_pin_and_routing(monkeypatch: pytest.Monk
         },
     ]
 
+    monkeypatch.setattr(mirror_loop, "LOG_PATH", tmp_path / "loop.log")
     monkeypatch.setattr(mirror_loop, "_orca_json", lambda cmd: {"result": {"agents": mock_agents}})
 
     # Case 1: Pinned analyst_session_id exists -> returns pinned ID
@@ -1000,6 +1001,7 @@ def test_package_handoff_recovers_commit_from_summary(tmp_path: Path, monkeypatc
     summary_file.write_text(json.dumps({"outcome": "stuck", "commit": "4d902f91abc"}), encoding="utf-8")
 
     monkeypatch.setattr(mirror_loop, "LOOP_DIR", tmp_path)
+    monkeypatch.setattr(mirror_loop, "LOG_PATH", tmp_path / "loop.log")
     monkeypatch.setattr(mirror_loop, "latest_summary", lambda s: {"outcome": "stuck"})
     monkeypatch.setattr(mirror_loop, "_run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "4d902f9 test", ""))
 
@@ -1008,6 +1010,130 @@ def test_package_handoff_recovers_commit_from_summary(tmp_path: Path, monkeypatc
     assert bundle_path is not None
     content = bundle_path.read_text(encoding="utf-8")
     assert "4d902f91abc" in content
+
+
+def test_find_language_text_does_not_flip_to_en_when_cjk_present(monkeypatch: pytest.MonkeyPatch) -> None:
+    """中文界面包含英文徽标（如 !CHAINBATTLE! / line）时，find_language_text 绝不能误切 en 并淘汰 zh_cn 路径。"""
+    from module.automation import auto
+    from utils.path_manager import path_manager
+
+    prev_paths = path_manager.active_paths.copy()
+    prev_dark = path_manager.is_dark_eliminated
+    prev_zh = path_manager.is_zh_cn_eliminated
+    prev_theme = path_manager.current_theme
+    prev_lang = path_manager.current_language
+
+    try:
+        # Case 1: CJK + English badge on an unknown F11 pack -> lock zh_cn, never eliminate zh_cn!
+        path_manager.initialize_paths(reset_eliminations=True)
+        monkeypatch.setattr(
+            auto,
+            "_run_ocr_for_text",
+            lambda **_kw: {"!CHAINBATTLE! 长线战斗 无洗成为血": (100, 100), "line": (100, 120)},
+        )
+        res = auto.find_language_text({"未收录旧包": 1}, {"line": -5})
+        assert res is False
+        assert path_manager.current_language == "zh_cn"
+        assert path_manager.is_zh_cn_eliminated is False
+        assert any(p.endswith("/zh_cn") for p in path_manager.pic_path)
+
+        # Case 2: Genuine English screen (no CJK) -> cleanly resolves to en
+        path_manager.initialize_paths(reset_eliminations=True)
+        monkeypatch.setattr(
+            auto,
+            "_run_ocr_for_text",
+            lambda **_kw: {"Refraction Railway Line": (100, 100)},
+        )
+        res_en = auto.find_language_text({"未收录旧包": 1}, {"line": -5})
+        assert res_en is not False
+        assert path_manager.current_language == "en"
+        assert path_manager.is_zh_cn_eliminated is True
+    finally:
+        path_manager.active_paths = prev_paths
+        path_manager.is_dark_eliminated = prev_dark
+        path_manager.is_zh_cn_eliminated = prev_zh
+        path_manager.current_theme = prev_theme
+        path_manager.current_language = prev_lang
+
+
+def test_event_handling_never_loops_on_disabled_skip_and_picks_option(monkeypatch: pytest.MonkeyPatch) -> None:
+    """事件选项界面 SKIP 灰暗不可点且 choices_assets 未命中时，event_handling 必须点击选项而非死循环狂点 SKIP。"""
+    import numpy as np
+
+    from tasks.mirror import mirror as mirror_mod
+
+    m = object.__new__(mirror_mod.Mirror)
+    m.defense_for_solo = False
+    m.floor = 11
+    m.event_total_time = 0.0
+    m.event_times = 0
+    m.progress_heartbeat = None
+    m._try_expert_event_choice = lambda _opts: False
+
+    dark_frame = np.full((1440, 2560, 3), 18, dtype=np.uint8)
+    step = {"n": 0}
+    clicked: list[str] = []
+
+    def fake_take_screenshot(*_a, **_kw):
+        mirror_mod.auto.screenshot = dark_frame
+        return dark_frame
+
+    def fake_find_element(target, **kw):
+        if target == "mirror/road_in_mir/legend_assets.png":
+            return (100, 100) if step["n"] >= 1 else None
+        if target == "event/select_first_option_assets.png":
+            if kw.get("find_type") == "image_with_multiple_targets":
+                return [(1397, 393), (1397, 640)]
+            return (1397, 393)
+        if target == "event/skip_assets.png":
+            return (2264, 1296)
+        return None
+
+    def fake_click_element(target, **_kw):
+        clicked.append(target)
+        if target == "event/select_first_option_assets.png":
+            step["n"] += 1
+        return True
+
+    monkeypatch.setattr(mirror_mod.auto, "take_screenshot", fake_take_screenshot)
+    monkeypatch.setattr(mirror_mod.auto, "find_element", fake_find_element)
+    monkeypatch.setattr(mirror_mod.auto, "click_element", fake_click_element)
+    monkeypatch.setattr(mirror_mod, "retry", lambda: True)
+
+    m.event_handling()
+
+    assert "event/select_first_option_assets.png" in clicked
+    assert "event/skip_assets.png" not in clicked
+
+
+def test_mirror_loop_analyzing_fast_forward_launches_same_tick(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """ANALYZING 拉取分析官新提交后应在同一 tick 立即拉起 runner，不再空等下一个 5 分钟周期。"""
+    from scripts.ops import mirror_loop
+
+    state_file = tmp_path / "loop_state.json"
+    state_file.write_text(json.dumps({"phase": "ANALYZING", "base_commit": "old111"}), encoding="utf-8")
+
+    monkeypatch.setattr(mirror_loop, "LOOP_DIR", tmp_path)
+    monkeypatch.setattr(mirror_loop, "STATE_PATH", state_file)
+    monkeypatch.setattr(mirror_loop, "LOG_PATH", tmp_path / "loop.log")
+    monkeypatch.setattr(mirror_loop.wd, "scan_procs", lambda: ([], [12345]))
+    monkeypatch.setattr(mirror_loop, "_handle_analyzing", lambda _s, _now: "STARTING")
+
+    launched = {"called": 0}
+
+    def fake_start(state: dict) -> bool:
+        launched["called"] += 1
+        state["run_dir"] = str(tmp_path / "run_new")
+        return True
+
+    monkeypatch.setattr(mirror_loop, "ensure_game_and_start", fake_start)
+
+    rc = mirror_loop.tick()
+    assert rc == 0
+    assert launched["called"] == 1
+    saved = json.loads(state_file.read_text(encoding="utf-8"))
+    assert saved["phase"] == "RUNNING"
+
 
 
 

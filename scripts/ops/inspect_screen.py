@@ -114,7 +114,12 @@ def classify_screen(items: list[dict[str, Any]]) -> dict[str, Any]:
     is_shop = not is_challenge_constraints and (
         "商店" in joined or ("强化" in joined and ("合成" in joined or "出售" in joined or "刷新" in joined))
     )
-    is_event_choice = "进行判定" in joined or "查看判定" in joined or ("跳过" in joined and "选择" in joined)
+    is_event_choice = (
+        "进行判定" in joined
+        or "查看判定" in joined
+        or ("跳过" in joined and "选择" in joined)
+        or (("选项" in joined or "choices" in low) and ("skip" in low or "选择后" in joined or "rec" in low))
+    )
     is_battle = (
         wave_hint is not None
         or "win rate" in low

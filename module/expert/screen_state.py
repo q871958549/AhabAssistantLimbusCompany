@@ -534,9 +534,9 @@ def classify_mirror_screen(
     # -------------------------------------------------------------------------
     # 6. event / settlement / map_road via targeted OCR
     # -------------------------------------------------------------------------
-    # Sample mid-screen for victory/settlement/event markers
+    # Sample mid-screen for victory/settlement/event markers (start at y=180 to capture '选项'/'CHOICES' header at y~254)
     mid_crop = frame_bgr[
-        min(h - 1, int(round(250 * scale))) : min(h, int(round(1050 * scale))),
+        min(h - 1, int(round(180 * scale))) : min(h, int(round(1050 * scale))),
         min(w - 1, int(round(600 * scale))) : min(w, int(round(1950 * scale))),
     ]
     mid_tokens, _ = _safe_ocr(mid_crop, ocr_fn=ocr_fn)
@@ -561,10 +561,13 @@ def classify_mirror_screen(
             ocr_tokens=mid_tokens,
         )
 
-    if any(k in mid_text for k in ("判定", "检定", "事件", "通过", "失败")):
+    if (
+        any(k in mid_text for k in ("选项", "选择后，获得", "选择后获得", "判定", "检定", "事件", "通过", "失败"))
+        or "CHOICES" in upper_mid
+    ):
         return ScreenState(
             scene="event",
-            confidence=0.82,
+            confidence=0.86,
             reason="event_choice_markers",
             ocr_tokens=mid_tokens,
         )
