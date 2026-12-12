@@ -428,7 +428,7 @@ class SelfAuditWatchdog:
         screenshot_path: str | None = None,
         allow_pack_penalty: bool = True,
     ) -> dict[str, Any] | None:
-        """战后核查：若出现减员或异常超时，写入战报并按策略更新主题包风险覆盖权重。"""
+        """战后记录减员与耗时。单凭耗时无法认定卡死。"""
         casualties = 0
         if pre_alive is not None and post_alive is not None and pre_alive > 0:
             casualties = max(0, pre_alive - post_alive)
@@ -449,7 +449,7 @@ class SelfAuditWatchdog:
 
         ev = self._record_anomaly(
             AnomalyEvent(
-                kind="battle_casualty" if casualties > 0 else "battle_stall",
+                kind="battle_casualty" if casualties > 0 else "battle_slow",
                 floor=floor,
                 severity=severity,
                 pack_name=pack_name,
@@ -782,12 +782,20 @@ class SelfAuditWatchdog:
 
         has_timeout = any(str(eb.get("outcome", "")).lower() == "timeout" for eb in extreme_battles)
         avg_elapsed = float(telemetry.get("avg_elapsed_sec", 0.0) or 0.0)
-        if has_timeout or avg_elapsed > 200.0:
+        if has_timeout:
             causal_findings.append(
                 {
                     "kind": "battle_exit_or_turn_stall",
                     "severity": "high",
-                    "detail": f"存在极难战斗超时退出(timeout={has_timeout})或单场均耗过长({avg_elapsed:.1f}s)",
+                    "detail": "极难战斗记录中有明确的超时退出。",
+                }
+            )
+        elif avg_elapsed > 200.0:
+            causal_findings.append(
+                {
+                    "kind": "battle_slow",
+                    "severity": "medium",
+                    "detail": f"记录中的平均战斗耗时为 {avg_elapsed:.1f} 秒，需结合回合进度判断原因。",
                 }
             )
 

@@ -178,6 +178,32 @@ def test_self_audit_watchdog_reranks_misscored_trial_and_persists_casualties(tmp
     assert list((tmp_path / "anomalies").glob("postmortem_*.json"))
 
 
+def test_duration_alone_is_not_evidence_of_stall_in_battle_or_run(tmp_path: Path) -> None:
+    # F12 reached the encounter rewards after 1010.93 s. The party was hidden
+    # by the reward panel and the extreme controller had handed off to normal.
+    wd = SelfAuditWatchdog(hard_mode=True, memory_path=tmp_path / "memory.json",
+                           anomalies_dir=tmp_path / "anomalies")
+    event = wd.audit_battle_outcome(floor=12, pack_name="", pre_alive=None, post_alive=None,
+                                    elapsed_sec=1010.93, trial_ledger={})
+    assert event["kind"] == "battle_slow" and event["severity"] == "warning"
+    reflection = wd.reflect_on_anomaly(event=event, used_extreme_battle=True)
+    assert reflection["root_cause"] == "battle_slow"
+    assert not wd.memory.get("needs_shop_revive")
+    telemetry = tmp_path / "battle.jsonl"
+    wd.record_battle_telemetry({"floor": 12, "elapsed_sec": 1010.93, "outcome": "victory"}, telemetry)
+    wd.record_extreme_battle_summary(floor=12, summary={"outcome": "stalled"})
+
+    def findings():
+        report = wd.generate_run_postmortem(archetype="bleed", max_floor=12, trial_ledger={},
+                                            owned_gifts=[], telemetry_path=telemetry, output_dir=tmp_path)
+        return {finding["kind"] for finding in report["causal_findings"]}
+
+    assert "battle_slow" in findings()
+    assert "battle_exit_or_turn_stall" not in findings()
+    wd.record_extreme_battle_summary(floor=12, summary={"outcome": "timeout"})
+    assert "battle_exit_or_turn_stall" in findings()
+
+
 def test_extract_trial_card_fields_splits_gift_name_and_trial_section() -> None:
     gift_name, trial_sec, has_trial = Mirror._extract_trial_card_fields(
         ["已持有", "获得E.G.O饰品", "融化的眼球", "下回合施加5层攻击等级降低", "追加的苦难", "敌方等级增加", "+2", "强韧X"]
