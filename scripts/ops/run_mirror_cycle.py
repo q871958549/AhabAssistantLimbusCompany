@@ -36,6 +36,48 @@ _STARLIGHT_PRESETS: dict[str, list[int]] = {
 _RUNTIME: dict[str, Any] = {}
 
 
+class RepeatedBattleStall(Exception):
+    """Return the current dungeon to the coordinator without abandoning it."""
+
+
+def repeated_stall(events: list[dict[str, Any]]) -> bool:
+    """A floor change or an intervening successful battle clears the streak."""
+    if len(events) < 2:
+        return False
+    previous, latest = events[-2:]
+    return (
+        previous["floor"] == latest["floor"]
+        and previous["stalled"] is True
+        and latest["stalled"] is True
+    )
+
+
+def watch_battles(mirror: Any, events: list[dict[str, Any]]) -> None:
+    """Count one dispatch including any fallback as a single battle."""
+    fight = mirror._fight
+
+    def watched_fight():
+        before = mirror.battle_total_time
+        before_seq = mirror.progress_heartbeat.progress_seq
+        result = fight()
+        elapsed = mirror.battle_total_time - before
+        # Older standard battles lack a timeout flag. A full timeout window with
+        # zero verified turn advances is also evidence of a stalled dispatch.
+        turns = mirror.progress_heartbeat.progress_seq - before_seq
+        stalled = bool(getattr(mirror, "_last_battle_stalled", False)) or (elapsed >= 1200 and turns == 0)
+        events.append({
+            "floor": int(mirror.floor or 0),
+            "elapsed_sec": round(elapsed, 2),
+            "turn_advances": turns,
+            "stalled": stalled,
+        })
+        if repeated_stall(events):
+            raise RepeatedBattleStall(f"floor={mirror.floor} consecutive_stalls=2")
+        return result
+
+    mirror._fight = watched_fight
+
+
 def _emit(msg: str) -> None:
     sys.stdout.write(msg + "\n")
     sys.stdout.flush()
@@ -645,6 +687,9 @@ def main() -> int:
         modules_before=modules_before,
     )
     m.progress_heartbeat.mark_progress("start", floor=m.floor, detail="Cycle started")
+    battle_events: list[dict[str, Any]] = []
+    if m.endless_mode:
+        watch_battles(m, battle_events)
 
     provisional_summary = {
         "mode": args.mode,
@@ -685,6 +730,9 @@ def main() -> int:
 
     def guarded_take(*a, **kw):
         nonlocal missing_display_since, missing_shots
+        # Perception fallback handlers can catch a dispatch exception.
+        if repeated_stall(battle_events):
+            raise RepeatedBattleStall(f"floor={m.floor} consecutive_stalls=2")
         if time.monotonic() >= deadline:
             raise _CycleTimeout(f"max_minutes={args.max_minutes} reached")
         if not socket_path.exists():
@@ -747,6 +795,9 @@ def main() -> int:
             outcome = "hopeless_settled" if res_ok else "hopeless_forfeit_failed"
         elif not res_ok:
             outcome = "forfeited"
+    except RepeatedBattleStall as exc:
+        outcome = "stuck_repeated_battle"
+        error_detail = str(exc)
     except _CycleTimeout as exc:
         outcome = "timeout"
         error_detail = str(exc)
@@ -762,7 +813,7 @@ def main() -> int:
         mirror_module.back_init_menu = orig_back_menu
 
     max_floor_seen = max(max_floor_seen, int(getattr(m, "floor", 0) or 0))
-    if outcome != "display_lost" and socket_path.exists():
+    if outcome not in {"display_lost", "stuck_repeated_battle"} and socket_path.exists():
         time.sleep(1.0)
         _ensure_in_lobby()
         modules_after, stam_after_cur, stam_after_max, shot_after = read_lobby_resources()
@@ -811,6 +862,7 @@ def main() -> int:
         "trial_ledger": dict(getattr(m.expert_advisor, "trial_ledger", {}) or {}),
         "health_gate": health_report,
         "telemetry": t_metrics,
+        "battle_events": battle_events,
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
     (out_dir / "cycle_summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

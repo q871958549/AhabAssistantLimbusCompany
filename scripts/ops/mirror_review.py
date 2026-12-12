@@ -1,0 +1,159 @@
+"""Resource checks, compact local diagnosis and replayable 15F incidents."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+from pathlib import Path
+
+from scripts.ops.run_mirror_cycle import repeated_stall
+
+
+def write_json(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def read_json(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _local_command(name: str, args: list[str], timeout: int) -> dict:
+    # The user timer runs without the interactive shell's PATH.
+    tool = Path.home() / ".local" / "bin" / name
+    try:
+        proc = subprocess.run([str(tool), *args], capture_output=True, text=True,
+                              stdin=subprocess.DEVNULL, timeout=timeout, check=True)
+        data = json.loads(proc.stdout)
+        return data if isinstance(data, dict) else {}
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return {}
+
+
+def capacity() -> dict:
+    return _local_command("agy-quota", ["--dispatch-json"], 20)
+
+
+def local_review(run_dir: Path, bundle: Path, resources: dict) -> dict:
+    """Cache successful local work across quota waits. Keep generated text advisory."""
+    path = bundle.with_name("local-review.json")
+    previous = read_json(path)
+    if previous.get("analysis") and previous.get("run") == run_dir.name:
+        return previous
+    ready = (resources.get("local") or {}).get("ready") is True
+    if previous and not ready:
+        return previous
+    args = ["--run-dir", str(run_dir), "--log", str(run_dir.with_suffix(".log")), "--json"]
+    if not ready:
+        args.append("--no-llm")
+    result = _local_command("aalc-triage", args, 85 if ready else 10)
+    triage = result.get("triage") or {}
+    review = {
+        "run": run_dir.name,
+        "mode": triage.get("mode") or "summary-only",
+        "analysis": str(triage.get("analysis") or "")[:1800],
+        "digest": str(result.get("digest_markdown") or "")[:3500],
+    }
+    write_json(path, review)
+    return review
+
+
+def issue_key(summary: dict) -> str:
+    outcome = str(summary.get("outcome") or "missing_summary")
+    name = outcome if outcome.startswith("exception:") else outcome.partition(":")[0]
+    return f"{name}:F{summary.get('max_floor') or 0}"
+
+
+def recovery_action(summary: dict, previous_issue: str | None) -> str:
+    outcome = str(summary.get("outcome") or "missing_summary")
+    if outcome == "stopped_low_modules":
+        return "COOLDOWN"
+    if outcome in {"completed", "timeout", "hopeless_settled", "hopeless_forfeit_failed", "forfeited"}:
+        return "HANDOFF"
+    if outcome.startswith("stuck_") or issue_key(summary) == previous_issue:
+        return "HANDOFF"
+    return "STARTING"
+
+
+def save_case(run_dir: Path, summary: dict, commit: str | None, previous_issue: str | None = None) -> None:
+    """Keep inputs and the expected decision together so later code can replay them."""
+    case = {
+        "run": run_dir.name,
+        "commit": commit,
+        "issue": issue_key(summary),
+        "previous_issue": previous_issue,
+        "outcome": summary.get("outcome"),
+        "max_floor": summary.get("max_floor"),
+        "battles": summary.get("battle_events") or [],
+        "detail": str(summary.get("error_detail") or "")[:500],
+        "expected": recovery_action(summary, previous_issue),
+    }
+    write_json(run_dir / "review-case.json", case)
+
+
+def replay_case(case: dict) -> bool:
+    events = case["battles"]
+    repeated = any(repeated_stall(events[i - 1:i + 1]) for i in range(1, len(events)))
+    return (
+        repeated == (case["outcome"] == "stuck_repeated_battle")
+        and recovery_action(case, case.get("previous_issue")) == case["expected"]
+    )
+
+
+def legacy_stalls(log: Path) -> list[dict]:
+    """Only count explicit timeouts paired with postmortems, never slow wins."""
+    events = []
+    timeout = False
+    with log.open(encoding="utf-8", errors="replace") as stream:
+        for line in stream:
+            if "开始执行 一次战斗" in line:
+                timeout = False
+            if re.search(r"已卡死超过\d+秒", line):
+                timeout = True
+            match = re.search(r"第 (\d+) 层战后自检触发", line)
+            if match:
+                events.append({"floor": int(match[1]), "stalled": timeout})
+                timeout = False
+    return events
+
+
+def replay_history(loop_dir: Path) -> dict:
+    failures = []
+    tested = 0
+    for path in sorted(loop_dir.glob("run_*/review-case.json")):
+        case = read_json(path)
+        try:
+            if not replay_case(case):
+                failures.append(path.parent.name)
+            tested += 1
+        except (KeyError, TypeError, ValueError):
+            failures.append(path.parent.name)
+    # Earlier builds logged stalls but carried no structured battle events.
+    # Replay those timeouts against the new two-strike rule without changing history.
+    legacy = 0
+    for path in sorted(loop_dir.glob("run_*/cycle_summary.json")):
+        if (path.parent / "review-case.json").exists() or read_json(path).get("outcome") != "timeout":
+            continue
+        log = path.parent.with_suffix(".log")
+        if not log.is_file():
+            continue
+        events = legacy_stalls(log)
+        for i, event in enumerate(events[1:], start=1):
+            prev = events[i - 1]
+            if event["stalled"] and prev == event:
+                if not repeated_stall(events[:i + 1]):
+                    failures.append(path.parent.name)
+                legacy += 1
+                break
+    return {"tested": tested, "legacy_timeouts": legacy, "failures": failures}

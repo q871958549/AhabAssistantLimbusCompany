@@ -128,6 +128,7 @@ def test_golden_shop_revive_screen2_slots() -> None:
     assert [idx for idx, _, _ in detect_revivable_sinner_slots(no_blue_sp_img)] == [1, 2, 5, 6, 9, 11]
 
 
+@pytest.mark.usefixtures("golden_1440p")
 def test_golden_f8_boss_trial_gift_select_real_frame() -> None:
     """真实 F8 Boss 战后 Trial+EGO 饰品四选二界面不误判为战斗 select，并精确识别全部 4 张卡牌。"""
     from PIL import Image
@@ -307,6 +308,7 @@ def test_golden_f11_focused_enemy_slots_and_ego_drag_link(monkeypatch: pytest.Mo
 
 @pytest.mark.parametrize("filename", ["f8_boss_trial_gift_select.jpg", "f9_boss_trial_gift_12pts_trap.jpg"])
 @pytest.mark.parametrize("threshold", [0.72, 0.65])
+@pytest.mark.usefixtures("golden_1440p")
 def test_golden_gift_card_nms_suppression_exactly_4_cards(filename: str, threshold: float) -> None:
     """2D box-aware NMS 必须在阈值 0.72 与 0.65 下均严格检出恰好 4 张卡牌（绝非 12/15 张重叠幽灵点）。"""
     from utils.image_utils import ImageUtils

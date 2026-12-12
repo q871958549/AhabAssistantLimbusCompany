@@ -485,12 +485,7 @@ class Mirror:
     def _confirm_endless_modal_if_present(self, *, confirmed_present: bool = False) -> bool:
         if not getattr(self, "endless_mode", False):
             return False
-        shot = getattr(auto, "screenshot", None)
-        if shot is not None and hasattr(shot, "size"):
-            w, h = int(shot.size[0]), int(shot.size[1])
-        else:
-            h = int(cfg.set_win_size)
-            w = int(h * 16 / 9)
+        w, h = battle._screenshot_size()
         if w <= 0 or h <= 0:
             return False
 

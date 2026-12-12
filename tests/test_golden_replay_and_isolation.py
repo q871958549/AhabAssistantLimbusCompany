@@ -535,6 +535,7 @@ def test_local_self_reflection_shields_safe_packs_and_triggers_health_halt(tmp_p
     assert advisor.last_health_halt["status"] == "halt"
 
 
+@pytest.mark.usefixtures("golden_1440p")
 def test_extreme_battle_defense_fallback_and_forensic_jpeg(tmp_path: Path, monkeypatch) -> None:
     mem_path = tmp_path / "learned_memory.json"
     advisor = MirrorExpertAdvisor(archetype="bleed", hard_mode=True, memory_path=mem_path)
@@ -2053,6 +2054,7 @@ def test_hp_ocr_rejects_standalone_il_and_prefers_tight_over_sub15(monkeypatch) 
     assert (hp, sp) == (214, 45)
 
 
+@pytest.mark.usefixtures("golden_1440p")
 def test_extreme_battle_tries_alt_row_before_ego_and_protects_extra_slot_portrait(monkeypatch) -> None:
     """第一行劣势时应先试切另一行技能（转优即跳过 EGO）；额外行动槽仍劣时不得覆写主头像位置。"""
     frame = np.full((1440, 2560, 3), 35, dtype=np.uint8)

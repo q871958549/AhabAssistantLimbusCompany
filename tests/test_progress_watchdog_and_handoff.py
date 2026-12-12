@@ -815,7 +815,8 @@ def test_mirror_loop_infra_strikes_persistence_and_progress_reset(tmp_path: Path
     assert s["phase"] == "STARTING"
     assert s.get("infra_strikes") == 1
 
-    # Cycle 2: STARTING -> RUNNING -> dead with lobby_ocr_failed
+    # Mixed failure types still use the global three-strike ceiling.
+    summary_file.write_text(json.dumps({"outcome": "display_lost"}), encoding="utf-8")
     mirror_loop.tick()
     s = json.loads(state_file.read_text(encoding="utf-8"))
     assert s["phase"] == "RUNNING"
@@ -826,7 +827,7 @@ def test_mirror_loop_infra_strikes_persistence_and_progress_reset(tmp_path: Path
     assert s["phase"] == "STARTING"
     assert s.get("infra_strikes") == 2
 
-    # Cycle 3: STARTING -> RUNNING -> dead with lobby_ocr_failed (strikes=3 -> STALLED)
+    summary_file.write_text(json.dumps({"outcome": "lobby_ocr_failed"}), encoding="utf-8")
     mirror_loop.tick()
     mirror_loop.tick()
     s = json.loads(state_file.read_text(encoding="utf-8"))
@@ -847,6 +848,7 @@ def test_mirror_loop_infra_strikes_persistence_and_progress_reset(tmp_path: Path
     assert "infra_strikes" not in s
 
 
+@pytest.mark.usefixtures("golden_1440p")
 def test_try_expert_trial_pick_toggle_recovery(monkeypatch: pytest.MonkeyPatch) -> None:
     """Test _try_expert_trial_pick starting at 1/2 restores card if clicking it toggles to 0/2."""
     from unittest.mock import MagicMock

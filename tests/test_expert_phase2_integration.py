@@ -185,12 +185,21 @@ def test_mirror_acquire_ego_gift_uses_expert_advisor_to_avoid_coin_power_trial(m
 
     clicks = []
     monkeypatch.setattr(mirror_module.auto, "mouse_click", lambda x, y: clicks.append((x, y)))
-    monkeypatch.setattr(mirror_module.auto, "click_element", lambda target, **_kw: (clicks.append(target) or False) if "confirm" not in target else False)
+    def click_gift(target, **_kw):
+        clicks.append(target)
+        if target == "mirror/road_in_mir/acquire_ego_gift_select_assets.png":
+            return (1100, 700) in clicks
+        if target == "mirror/road_in_mir/ego_gift_get_confirm_assets.png":
+            return "mirror/road_in_mir/acquire_ego_gift_select_assets.png" in clicks
+        return False
+
+    monkeypatch.setattr(mirror_module.auto, "click_element", click_gift)
     monkeypatch.setattr(mirror_module.ImageUtils, "load_image", lambda *_a, **_kw: None)
 
     m.acquire_ego_gift(type=1)
     assert (1100, 700) in clicks
     assert (500, 700) not in clicks
+    assert m._last_gift_pick_exited is True
     assert m.expert_advisor.trial_ledger["max_hp_pct"] == 20
 
 

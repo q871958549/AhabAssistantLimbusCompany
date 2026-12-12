@@ -74,6 +74,18 @@ def save_state(state: dict) -> None:
     STATE_PATH.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
+def is_runner_argv(argv: list[str]) -> bool:
+    """Match the interpreter's script argument, never a shell, editor or log viewer."""
+    if not argv or not Path(argv[0]).name.startswith("python"):
+        return False
+    for arg in argv[1:]:
+        if arg in {"-c", "-m"}:
+            return False
+        if not arg.startswith("-"):
+            return Path(arg).name == RUNNER_SCRIPT.name
+    return False
+
+
 def scan_procs() -> tuple[list[int], list[int]]:
     """扫描 /proc，返回 (runner_pids, game_pids)。看门狗自身 cmdline 不含匹配串。"""
     my_pid = os.getpid()
@@ -92,8 +104,7 @@ def scan_procs() -> tuple[list[int], list[int]]:
         if not raw:
             continue
         argv = [a.decode("utf-8", errors="replace") for a in raw.split(b"\x00") if a]
-        cmd = " ".join(argv)
-        if "run_mirror_cycle.py" in cmd:
+        if is_runner_argv(argv):
             runners.append(pid)
             continue
         if argv:

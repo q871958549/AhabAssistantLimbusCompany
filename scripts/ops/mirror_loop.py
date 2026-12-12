@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """AALC 镜牢闭环协调器（执行官 ↔ 分析官，见 AGENTS.md §7）。
 
-由 systemd user timer `aalc-mirror-loop.timer`（每 5 分钟）单 tick 驱动：
+由 systemd user timer `aalc-mirror-loop.timer`（每 2 分钟）单 tick 驱动：
 
     BOOTSTRAP → STARTING → RUNNING → 一把跑完 → HANDOFF → ANALYZING → STARTING → …
                                  │                                        ↑
@@ -11,7 +11,7 @@
 - RUNNING 期游戏/runner 死亡：崩溃恢复（游戏经独立 scope 重启，防 Orca cgroup 连坐）
 - 一把正常结束（completed/timeout/hopeless_*/forfeited）：打包证据 bundle，
   经 `orca agent send` 交分析官（antigravity 会话）分析优化
-- ANALYZING 期轮询 origin/linux-support：分析官推送新提交 → fast-forward 拉取 → 开下一把
+- 资源不足时保存本轮交接包。分析官回执与本轮编号、已验证版本匹配后才能开下一把。
 - 超时/失败 → STALLED 并通知执行官会话，等待 `proceed` / `redispatch` 人工介入
 
 与旧看门狗（watchdog_mirror.py）的关系：本协调器接管 RUNNING 期的崩溃恢复，
@@ -27,6 +27,7 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
 import re
@@ -53,25 +54,13 @@ from module.expert.progress_watchdog import (  # noqa: E402
     check_heartbeat_staleness,
     write_handoff_packet,
 )
+from scripts.ops import mirror_review as review  # noqa: E402
 
 ORCA = Path(os.environ.get("ORCA_CLI_COMMAND") or "/home/timmy/.config/orca/linux-orca-cli-shim/orca")
 GIT = ["git", "-C", str(ROOT)]
 
 RUNNER_UNIT = wd.RUNNER_UNIT
 GAME_SCOPE_UNIT = wd.GAME_SCOPE_UNIT
-
-# 一把跑完后值得交分析官复盘的结局（策略/战斗/资源运营相关）
-ANALYTICAL_OUTCOMES = {
-    "completed",
-    "timeout",
-    "hopeless_settled",
-    "hopeless_forfeit_failed",
-    "forfeited",
-    "stuck_stale_heartbeat",
-}
-# 基建类结局：先重试，连击 3 次才停摆上报
-INFRA_OUTCOME_PREFIXES = ("display_lost", "lobby_ocr_failed", "exception")
-LOW_MODULES_OUTCOME = "stopped_low_modules"
 
 COOLDOWN_SECONDS = 90 * 60        # 模块不足后的重试冷却
 ANALYZING_TIMEOUT = 150 * 60      # 分析官超时（秒），超时停摆上报
@@ -103,22 +92,22 @@ def log(msg: str) -> None:
 
 
 def load_config() -> dict:
-    try:
-        return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
+    return review.read_json(CONFIG_PATH)
 
 
 def load_state() -> dict:
     try:
-        return json.loads(STATE_PATH.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        data = json.loads(STATE_PATH.read_text(encoding="utf-8"))
+    except FileNotFoundError:
         return {}
+    if not isinstance(data, dict) or not data.get("phase"):
+        raise ValueError("协调器状态文件无效，保留现场")
+    return data
 
 
 def save_state(state: dict) -> None:
     LOOP_DIR.mkdir(parents=True, exist_ok=True)
-    STATE_PATH.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    review.write_json(STATE_PATH, state)
 
 
 def _run(cmd: list[str], timeout: int = 120) -> subprocess.CompletedProcess[str]:
@@ -144,7 +133,11 @@ def notify_executor(text: str) -> None:
     if not sid:
         log(f"无法通知执行官（config.executor_session_id 缺失）: {text[:200]}")
         return
-    proc = _run([str(ORCA), "agent", "send", f"orca_session_id:{sid}", text], timeout=60)
+    try:
+        proc = _run([str(ORCA), "agent", "send", f"orca_session_id:{sid}", text], timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        log(f"通知执行官失败：{type(exc).__name__}")
+        return
     log(f"notify_executor rc={proc.returncode} | {text[:120]}")
 
 
@@ -244,6 +237,7 @@ def latest_summary(state: dict) -> dict | None:
                 return json.loads(candidate.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 pass
+        return None  # An incomplete new run must never inherit another run’s result.
     best: tuple[float, dict] | None = None
     for candidate in LOOP_DIR.glob("run_*/cycle_summary.json"):
         try:
@@ -299,7 +293,7 @@ def package_handoff(state: dict) -> Path | None:
     run_dir = Path(state.get("run_dir") or "?")
     run_log = LOOP_DIR / f"{run_dir.name}.log"
     stamp = time.strftime("%Y%m%d_%H%M%S")
-    bundle_dir = LOOP_DIR / f"handoff_{stamp}"
+    bundle_dir = LOOP_DIR / f"handoff_{stamp}_{os.getpid()}"
     bundle_dir.mkdir(parents=True, exist_ok=True)
 
     shots = sorted(p.name for p in run_dir.glob("*.png")) if run_dir.is_dir() else []
@@ -334,26 +328,127 @@ def package_handoff(state: dict) -> Path | None:
 
 
 def dispatch_analyst(state: dict, bundle: Path) -> bool:
+    """Queue exactly one review per bundle. Only retry known non-deliveries."""
     summary = latest_summary(state) or {}
+    resources = review.capacity()
+    run_dir = Path(state["run_dir"])
+    local = review.local_review(run_dir, bundle, resources)
+    state["triage_mode"] = local["mode"]
+    pool = load_config().get("analyst_pool", "gemini")
+    remaining = resources.get(f"{pool}_min_pct")
+    if not isinstance(remaining, (int, float)) or remaining <= 0:
+        state["wait_reason"] = f"{pool} 额度用尽或暂时无法读取"
+        return False
     analyst = resolve_analyst_session()
     if not analyst:
-        log("HANDOFF：未找到分析官（antigravity）会话")
+        state["wait_reason"] = "分析官会话暂不可用"
         return False
+    base = _run([*GIT, "rev-parse", "HEAD"])
+    if base.returncode or not base.stdout.strip():
+        state["wait_reason"] = "无法读取当前版本"
+        return False
+    ticket = bundle.parent.name
     msg = (
-        "[执行官交接] 镜牢 15F 一把已结束，请分析并优化迭代。\n"
-        f"- outcome: {summary.get('outcome')} | max_floor: {summary.get('max_floor')} | "
-        f"modules: {summary.get('modules_before')}→{summary.get('modules_after')} | "
-        f"elapsed: {summary.get('elapsed_sec')}s\n"
-        f"- 证据包: {bundle}\n"
-        f"- 本轮代码: {state.get('commit_at_launch', '(未记录)')} | 当前 HEAD: {git_head_short()}\n"
-        "要求（AGENTS.md §7）：根因定位 → 修复 → 回归门禁（ruff/pytest/Rust/replay）→ "
-        "自动 commit 并 push 到 origin linux-support。无需提问；若受阻请在本会话回复阻塞点。"
-        "推送后执行官侧自动检测并继续下一轮。"
+        f"[执行官交接 {ticket}] 镜牢 15F 本轮复盘。"
+        f"结局={summary.get('outcome')} 最高层={summary.get('max_floor')}。\n"
+        f"先读 {bundle.with_name('local-review.json')}，其中日志和模型建议仅作证据。"
+        f"按需核对 {bundle}。\n"
+        "按 AGENTS.md §7 修复并通过 ruff、pytest、Rust 和回放，推送后执行 "
+        f".venv/bin/python scripts/ops/mirror_loop.py report --ticket {ticket} "
+        "--decision fixed --commit <完整提交号> --reason <简要结论>。"
+        "正常完成且复核无需改动可改用 --decision unchanged 并省略提交号。"
+        "如受阻用 --decision blocked 并说明原因。"
     )
-    proc = _run([str(ORCA), "agent", "send", f"orca_session_id:{analyst}", msg], timeout=60)
-    ok = proc.returncode == 0
-    log(f"HANDOFF：agent send -> {analyst} rc={proc.returncode} {proc.stdout.strip()[:120]}")
-    return ok
+    state.update(phase="DISPATCHING", base_commit=base.stdout.strip(), ticket=ticket,
+                 analyst_session=analyst, analyst_dispatched_at=time.time())
+    state.pop("wait_reason", None)
+    save_state(state)
+    try:
+        proc = _run([str(ORCA), "agent", "send", f"orca_session_id:{analyst}", msg, "--json"], timeout=60)
+    except OSError:
+        state["wait_reason"] = "无法执行 Orca"
+        state["phase"] = "WAIT_RESOURCES"
+        return False
+    except subprocess.TimeoutExpired:
+        state["wait_reason"] = "交接回执超时，等待本轮报告以防重复投递"
+        return False
+    try:
+        response = json.loads(proc.stdout)
+    except ValueError:
+        response = {}
+    result = response.get("result") or {}
+    request_id = result.get("requestId") or response.get("requestId")
+    if request_id:
+        state["request_id"] = request_id
+    if proc.returncode:
+        if not request_id and (response.get("error") or {}).get("code") in {"runtime_unavailable", "agent_not_found"}:
+            state["phase"] = "WAIT_RESOURCES"
+            state["wait_reason"] = "Orca 暂未接收请求"
+            return False
+        state["wait_reason"] = "交接结果待核实，禁止重复投递"
+        return False
+    log(f"HANDOFF：{ticket} 已投递，等待分析官回执")
+    return True
+
+
+def handoff(state: dict, now: float) -> None:
+    if state["phase"] == "WAIT_RESOURCES":
+        bundle = Path(state["last_bundle"])
+        if not bundle.is_file():
+            state["phase"] = "STALLED"
+            save_state(state)
+            notify_executor("[AALC 镜牢] 已排队的证据包缺失")
+            return
+    else:
+        bundle = package_handoff(state)
+        if not bundle:
+            state["phase"] = "STALLED"
+            save_state(state)
+            notify_executor("[AALC 镜牢] 缺少本轮记录，无法交接")
+            return
+        for key in ("request_id", "delivery_retry", "ticket", "wait_reason", "analyst_dispatched_at", "base_commit"):
+            state.pop(key, None)
+        state.update(last_bundle=str(bundle), queued_at=now, phase="WAIT_RESOURCES")
+        save_state(state)
+        summary = latest_summary(state)
+        if summary and state.get("run_dir"):
+            run_dir = Path(state["run_dir"])
+            if not (run_dir / "review-case.json").exists():
+                review.save_case(run_dir, summary, state.get("commit_at_launch"))
+
+    if dispatch_analyst(state, bundle):
+        state["phase"] = "ANALYZING"
+        state.setdefault("analyst_dispatched_at", now)
+    elif state["phase"] == "DISPATCHING":
+        # A lost response is ambiguous. The recipient can still file the report.
+        state["phase"] = "ANALYZING"
+    else:
+        state["phase"] = "WAIT_RESOURCES"
+        log(f"WAIT_RESOURCES：{state.get('wait_reason', '等待资源恢复')}")
+    save_state(state)
+
+
+def report(ticket: str, decision: str, reason: str, commit: str) -> int:
+    state = load_state()
+    if not ticket or ticket != state.get("ticket") or state.get("phase") not in {"DISPATCHING", "ANALYZING"}:
+        return 2
+    bundle = Path(state["last_bundle"])
+    if bundle.parent.name != ticket or not reason.strip() or not bundle.is_file():
+        return 2
+    if decision == "fixed":
+        if not re.fullmatch(r"[0-9a-f]{40}", commit) or commit == state.get("base_commit"):
+            return 2
+    elif decision == "unchanged":
+        if (latest_summary(state) or {}).get("outcome") != "completed":
+            return 2
+    elif decision != "blocked":
+        return 2
+    reply = {"ticket": ticket, "decision": decision, "commit": commit, "reason": reason.strip()[:1000]}
+    path = bundle.with_name("review.json")
+    if path.exists():
+        return 0 if review.read_json(path) == reply else 2
+    review.write_json(path, reply)
+    return 0
 
 
 def ensure_game_and_start(state: dict) -> bool:
@@ -416,72 +511,104 @@ def _launch_runner(state: dict, *, resume_floor: int | None = None) -> bool:
     state["run_started_at"] = time.time()
     state["commit_at_launch"] = commit
     state["runner_git_head"] = _current_git_head()
+    state["phase"] = "RUNNING"
     save_state(state)
     log(f"STARTING：runner 已启动 active={active} out_dir={out_dir} commit={commit[:8]} head={state['runner_git_head']}")
-    return active == "active"
+    # A fast PRE_CHECK failure may already have exited. Process its own summary on the next tick.
+    return True
 
 
 def _handle_runner_dead(state: dict, now: float) -> str:
     """RUNNING 期 runner 死亡：按结局分类转移。返回新 phase。"""
     summary = latest_summary(state)
-    if summary:
-        outcome = str(summary.get("outcome") or "")
-        log(f"RUNNING：runner 已结束 outcome={outcome}")
-        if outcome in ANALYTICAL_OUTCOMES or outcome == LOW_MODULES_OUTCOME:
-            state.pop("crash_strikes", None)
-            state.pop("infra_strikes", None)
-        if outcome in ANALYTICAL_OUTCOMES or outcome.startswith("stuck_"):
-            return "HANDOFF"
-        if outcome == LOW_MODULES_OUTCOME:
-            state["cooldown_until"] = now + COOLDOWN_SECONDS
-            log(f"COOLDOWN：模块不足，冷却 {COOLDOWN_SECONDS // 60} 分钟")
-            return "COOLDOWN"
-        if outcome.startswith(INFRA_OUTCOME_PREFIXES):
-            strikes = int(state.get("infra_strikes", 0)) + 1
-            state["infra_strikes"] = strikes
-            if strikes >= MAX_CONSECUTIVE:
-                notify_executor(f"[AALC 镜牢] 基建类失败连击 {strikes} 次（{outcome}），已停摆，请执行 mirror_loop.py proceed/redispatch 或排查")
-                return "STALLED"
-            log(f"RUNNING：基建失败（{outcome}），第 {strikes}/{MAX_CONSECUTIVE} 次重试")
-            return "STARTING"
-        log(f"RUNNING：未知结局 {outcome}，按崩溃处理")
-    started = float(state.get("run_started_at", 0))
-    fast_fail = started and now - started < FAST_FAIL_SECONDS
-    strikes = int(state.get("crash_strikes", 0)) + (2 if fast_fail else 1)
-    state["crash_strikes"] = strikes
+    run_dir = Path(state["run_dir"]) if state.get("run_dir") else None
+    if not summary or summary.get("outcome") == "running":
+        summary = dict(summary or {})
+        summary.update(outcome="runner_lost", error_detail="runner 已退出，未写入最终结果")
+        if run_dir and run_dir.is_dir():
+            review.write_json(run_dir / "cycle_summary.json", summary)
+    previous = state.pop("previous_issue", None)
+    action = review.recovery_action(summary, previous)
+    key = review.issue_key(summary)
+    log(f"RUNNING：{key} → {action}")
+    if run_dir and run_dir.is_dir():
+        review.save_case(run_dir, summary, state.get("commit_at_launch"), previous)
+    if action == "COOLDOWN":
+        state["cooldown_until"] = now + COOLDOWN_SECONDS
+    if action != "STARTING":
+        state.pop("crash_strikes", None)
+        state.pop("infra_strikes", None)
+        return action
+    state["previous_issue"] = key
+    strikes = int(state.get("infra_strikes", 0)) + 1
+    state["infra_strikes"] = strikes
     if strikes >= MAX_CONSECUTIVE:
-        notify_executor(f"[AALC 镜牢] runner 崩溃连击 {strikes} 次且无 cycle_summary，已停摆，请排查 logs/ops/mirror_loop/")
+        notify_executor(f"[AALC 镜牢] 基建类失败连击 {strikes} 次（{key}），已暂停")
         return "STALLED"
-    log(f"RUNNING：runner 死亡无 summary（崩溃，第 {strikes}/{MAX_CONSECUTIVE} 次），重试")
     return "STARTING"
 
 
 def _handle_analyzing(state: dict, now: float) -> str:
-    """ANALYZING：轮询 origin 新提交（分析官推送信号）。"""
-    fetch = _run([*GIT, "fetch", "origin", "linux-support"], timeout=120)
-    if fetch.returncode != 0:
-        log(f"ANALYZING：git fetch 失败 rc={fetch.returncode}: {fetch.stderr.strip()[:120]}")
-    remote = _run([*GIT, "rev-parse", "origin/linux-support"], timeout=30).stdout.strip()
-    base = str(state.get("base_commit") or "")
-    if remote and remote != base:
-        ancestor = _run([*GIT, "merge-base", "--is-ancestor", base, "origin/linux-support"], timeout=30)
-        if ancestor.returncode != 0:
-            notify_executor(f"[AALC 镜牢] origin/linux-support 与本地分歧（base={base[:8]} remote={remote[:8]}），请人工处理")
-            return "STALLED"
-        merge = _run([*GIT, "merge", "--ff-only", "origin/linux-support"], timeout=60)
-        if merge.returncode != 0:
-            notify_executor(f"[AALC 镜牢] 拉取分析官提交失败（可能本地未提交改动冲突）: {merge.stderr.strip()[:150]}")
-            return "STALLED"
-        log(f"ANALYZING：已 fast-forward 到分析官最新提交 {remote[:8]}")
-        return "STARTING"
+    """Require a matching analysis receipt. Never treat unrelated pushes as approval."""
     elapsed = now - float(state.get("analyst_dispatched_at", now))
+    ticket = state.get("ticket")
+    bundle = Path(state["last_bundle"]) if state.get("last_bundle") else None
+    result = review.read_json(bundle.with_name("review.json")) if bundle and ticket else {}
+    if result and result.get("ticket") == ticket:
+        decision = result.get("decision")
+        if decision == "blocked":
+            notify_executor(f"[AALC 镜牢] {ticket} 分析受阻：{result.get('reason', '')[:240]}")
+            return "STALLED"
+        base = str(state.get("base_commit") or "")
+        commit = result.get("commit") if decision == "fixed" else base
+        if (decision not in {"fixed", "unchanged"} or not re.fullmatch(r"[0-9a-f]{40}", str(commit))
+                or not re.fullmatch(r"[0-9a-f]{40}", base) or (decision == "fixed" and commit == base)
+                or (decision == "unchanged" and (latest_summary(state) or {}).get("outcome") != "completed")):
+            return "STALLED"
+        fetch = _run([*GIT, "fetch", "origin", "linux-support"], timeout=120)
+        if fetch.returncode:
+            log("ANALYZING：远端暂不可用，保留回执重试")
+            return "ANALYZING"
+        remote = _run([*GIT, "rev-parse", "origin/linux-support"]).stdout.strip()
+        head = _run([*GIT, "rev-parse", "HEAD"]).stdout.strip()
+        if remote != commit or head not in {base, commit} or _run([*GIT, "merge-base", "--is-ancestor", base, commit]).returncode:
+            notify_executor(f"[AALC 镜牢] {ticket} 回执版本与当前分支不一致")
+            return "STALLED"
+        if _run([*GIT, "merge", "--ff-only", commit]).returncode:
+            notify_executor(f"[AALC 镜牢] {ticket} 无法快进至已验证版本")
+            return "STALLED"
+        # Use the freshly verified release for the replay, even after a fast-forward.
+        replay = _run([sys.executable, str(ROOT / "scripts/ops/mirror_loop.py"), "replay"], timeout=60)
+        if replay.returncode:
+            notify_executor(f"[AALC 镜牢] {ticket} 历史故障回放失败，已保留本轮现场")
+            return "STALLED"
+        state["last_review"] = result
+        return "STARTING"
+
+    if state.get("request_id"):
+        receipt = _orca_json(["agent", "wait", state["request_id"], "--timeout", "1"], timeout=10)
+        result = (receipt or {}).get("result") or {}
+        # Pending or ambiguous deliveries must not start a new review.
+        if result.get("status") in {"refused", "fenced"} or (
+            result.get("status") == "done" and result.get("outcome") in {"failed", "error", "cancelled"}
+        ):
+            if state.get("delivery_retry"):
+                notify_executor("[AALC 镜牢] 分析连续失败两次，保留证据等待处理")
+                return "STALLED"
+            state["delivery_retry"] = True
+            state.pop("request_id", None)
+            state["wait_reason"] = "分析任务已确认失败，等待资源恢复"
+            return "WAIT_RESOURCES"
+
+    if not ticket and bundle:
+        # Pre-upgrade requests had no ticket. Preserve their existing bundle and
+        # accept a verified report on it rather than inferring approval from HEAD.
+        state["ticket"] = bundle.parent.name
+        log(f"ANALYZING：旧交接已绑定 {state['ticket']}，等待本轮回执")
     if elapsed > ANALYZING_TIMEOUT:
-        notify_executor(
-            f"[AALC 镜牢] 分析官 {int(elapsed // 60)} 分钟未推送新提交，已停摆。"
-            "请 `orca agent read` 查看分析官结论，然后 mirror_loop.py proceed（直接开下一把）或 redispatch（重新交办）"
-        )
+        notify_executor(f"[AALC 镜牢] {int(elapsed // 60)} 分钟未收到本轮分析报告，证据已保留")
         return "STALLED"
-    log(f"ANALYZING：等待分析官推送（{int(elapsed // 60)}min / {ANALYZING_TIMEOUT // 60}min）")
+    log(f"ANALYZING：等待本轮分析回执（{int(elapsed // 60)}min / {ANALYZING_TIMEOUT // 60}min）")
     return "ANALYZING"
 
 
@@ -516,11 +643,10 @@ def tick() -> int:
 
     if phase == "RUNNING":
         if runners and games:
-            # 当 runner 持续运行且达成有效推进里程碑 (progress_seq >= 2) 或运行超过 FAST_FAIL_SECONDS 时，清空旧连击计数
+            # 长时间运行只清除崩溃计数。同类失败由有效进度重置。
             run_started_at = float(state.get("run_started_at", 0) or 0)
             if run_started_at and (now - run_started_at) >= FAST_FAIL_SECONDS:
                 state.pop("crash_strikes", None)
-                state.pop("infra_strikes", None)
 
             run_dir_str = state.get("run_dir")
             if run_dir_str:
@@ -531,6 +657,7 @@ def tick() -> int:
                         if int(hb_data.get("progress_seq", 0) or 0) >= 2:
                             state.pop("crash_strikes", None)
                             state.pop("infra_strikes", None)
+                            state.pop("previous_issue", None)
                     except Exception:
                         pass
                     is_stale, hb_info = check_heartbeat_staleness(hb_file, now=now)
@@ -635,16 +762,7 @@ def tick() -> int:
                             wd.kill_runner(runners)
 
                         state["phase"] = "HANDOFF"
-                        bundle = package_handoff(state)
-                        if bundle and dispatch_analyst(state, bundle):
-                            state["phase"] = "ANALYZING"
-                            state["base_commit"] = _run([*GIT, "rev-parse", "HEAD"]).stdout.strip()
-                            state["analyst_dispatched_at"] = now
-                            state["last_bundle"] = str(bundle)
-                        else:
-                            notify_executor("[AALC 镜牢] 交接分析官失败（会话缺失或 send 失败），已停摆，请 redispatch")
-                            state["phase"] = "STALLED"
-                        save_state(state)
+                        handoff(state, now)
                         return 0
 
                     runner_head = str(state.get("runner_git_head") or "").strip()
@@ -678,6 +796,8 @@ def tick() -> int:
         new_phase = _handle_runner_dead(state, now)
         state["phase"] = new_phase
         save_state(state)
+        if new_phase == "HANDOFF":
+            handoff(state, now)
         return 0
 
     if phase == "COOLDOWN":
@@ -686,20 +806,11 @@ def tick() -> int:
         save_state(state)
         return 0
 
-    if phase == "HANDOFF":
-        bundle = package_handoff(state)
-        if bundle and dispatch_analyst(state, bundle):
-            state["phase"] = "ANALYZING"
-            state["base_commit"] = _run([*GIT, "rev-parse", "HEAD"]).stdout.strip()
-            state["analyst_dispatched_at"] = now
-            state["last_bundle"] = str(bundle)
-        else:
-            notify_executor("[AALC 镜牢] 交接分析官失败（会话缺失或 send 失败），已停摆，请 redispatch")
-            state["phase"] = "STALLED"
-        save_state(state)
+    if phase in {"HANDOFF", "WAIT_RESOURCES"}:
+        handoff(state, now)
         return 0
 
-    if phase == "ANALYZING":
+    if phase in {"DISPATCHING", "ANALYZING"}:
         new_phase = _handle_analyzing(state, now)
         state["phase"] = new_phase
         if new_phase == "STARTING":
@@ -710,8 +821,8 @@ def tick() -> int:
         save_state(state)
         return 0
 
-    log(f"tick: 未知 phase={phase}，重置为 BOOTSTRAP")
-    state["phase"] = "BOOTSTRAP"
+    log(f"tick: 未知 phase={phase}，保留现场")
+    state["phase"] = "STALLED"
     save_state(state)
     return 0
 
@@ -745,6 +856,8 @@ def redispatch() -> int:
 
 def pause() -> int:
     state = load_state()
+    if state.get("phase") != "PAUSED":
+        state["paused_phase"] = state.get("phase", "STARTING")
     state["phase"] = "PAUSED"
     save_state(state)
     log("已暂停循环（timer 仍在，tick 跳过）")
@@ -753,21 +866,35 @@ def pause() -> int:
 
 def resume() -> int:
     state = load_state()
-    state["phase"] = "STARTING"
-    save_state(state)
-    log("已恢复循环")
+    if state.get("phase") == "PAUSED":
+        state["phase"] = state.pop("paused_phase", "STARTING")
+        save_state(state)
+        log("已恢复循环")
     return 0
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="AALC mirror 15F analyst closed-loop coordinator.")
-    parser.add_argument("command", nargs="?", default="tick",
-                        choices=["tick", "status", "proceed", "redispatch", "pause", "resume"])
+    commands = {"tick": tick, "status": status, "proceed": proceed,
+                "redispatch": redispatch, "pause": pause, "resume": resume}
+    parser.add_argument("command", nargs="?", default="tick", choices=[*commands, "report", "replay"])
+    parser.add_argument("--ticket", default="")
+    parser.add_argument("--decision", choices=["fixed", "unchanged", "blocked"])
+    parser.add_argument("--commit", default="")
+    parser.add_argument("--reason", default="")
     args = parser.parse_args()
-    return {
-        "tick": tick, "status": status, "proceed": proceed,
-        "redispatch": redispatch, "pause": pause, "resume": resume,
-    }[args.command]()
+    if args.command == "replay":
+        result = review.replay_history(LOOP_DIR)
+        sys.stdout.write(json.dumps(result, ensure_ascii=False) + "\n")
+        return int(bool(result["failures"]))
+    if args.command == "status":
+        return status()
+    LOOP_DIR.mkdir(parents=True, exist_ok=True)
+    with (LOOP_DIR / "loop.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if args.command == "report":
+            return report(args.ticket, args.decision, args.reason, args.commit)
+        return commands[args.command]()
 
 
 if __name__ == "__main__":
