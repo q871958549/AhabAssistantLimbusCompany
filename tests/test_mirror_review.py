@@ -25,6 +25,7 @@ def pending(tmp_path, monkeypatch):
     monkeypatch.setattr(loop, "CONFIG_PATH", tmp_path / "config.json")
     monkeypatch.setattr(loop.wd, "scan_procs", lambda: ([], [12]))
     monkeypatch.setattr(loop, "resolve_analyst_session", lambda: "analyst")
+    monkeypatch.setattr(loop, "analyst_route", lambda: "subscription")
     monkeypatch.setattr(loop, "notify_executor", lambda msg: None)
     monkeypatch.setattr(loop, "ensure_game_and_start", lambda state: pytest.fail("unreviewed launch"))
     calls = []
@@ -127,6 +128,69 @@ def test_wait_persist_resume_cache_and_exact_receipt(pending, monkeypatch):
     loop.tick()
     assert loop.load_state()["phase"] == "RUNNING"
     assert pending.calls.count("send") == 1
+
+
+@pytest.mark.parametrize(("override", "expected"), [
+    ({}, "subscription"),
+    ({"chatKeyOnAgy": True, "chatUsesAgy": False}, "paid_api"),
+    ({"chatKeyOnAgy": True}, "paid_api"),
+    ({"chatUsesAgy": False}, "unknown"),
+    ({"chatKeyOnAgy": None}, "unknown"),
+    ({"chatAgySignedOut": True}, "signed_out"),
+    ({"agyAdcAuth": True}, "unknown"),
+    ({"currentAccount": None}, "unknown"),
+    ({"currentAccount": {"authMethod": "other"}}, "unknown"),
+])
+def test_chat_billing_independent_of_terminal_login(monkeypatch, override, expected):
+    result = {"currentAccount": {"authMethod": "consumer"}, "chatKeyOnAgy": False,
+              "chatUsesAgy": True, "chatAgySignedOut": False, **override}
+
+    def status(args, timeout):
+        assert args == ["account", "list", "--agent", "antigravity"]
+        return {"ok": True, "result": result}
+
+    monkeypatch.setattr(loop, "_orca_json", status)
+    assert loop.analyst_route() == expected
+    monkeypatch.setattr(loop, "_orca_json", lambda *a, **kw: None)
+    assert loop.analyst_route() == "unknown"
+
+
+def test_paid_or_unknown_chat_waits_and_resumes_same_ticket(pending, monkeypatch):
+    pending.resources["gemini_min_pct"] = 1.6
+    routes = iter(["paid_api", "unknown", "signed_out", "subscription"])
+    monkeypatch.setattr(loop, "analyst_route", lambda: next(routes))
+    tickets = set()
+    for mode in ("paid_api", "unknown", "signed_out"):
+        loop.tick()
+        state = loop.load_state()
+        assert state["phase"] == "WAIT_RESOURCES" and state["analyst_route"] == mode
+        assert "send" not in pending.calls and "accepted_at" not in state
+        assert "quota_empty_at" not in state and state["base_commit"] == BASE
+        tickets.add(state["ticket"])
+    loop.tick()
+    state = loop.load_state()
+    assert state["phase"] == "ANALYZING" and tickets == {state["ticket"]}
+    assert pending.calls.count("send") == pending.calls.count("aalc-triage") == 1
+
+
+@pytest.mark.parametrize("crash", [False, True])
+def test_independent_review_while_waiting_has_no_cloud_receipt(pending, monkeypatch, crash):
+    loop.tick()
+    state = loop.load_state()
+    assert loop.report(state["ticket"], "unchanged", "not completed", "") == 2
+    assert loop.report("old", "fixed", "stale", FIX) == 2
+    assert loop.report(state["ticket"], "fixed", "verified fix", FIX) == 0
+    if crash:
+        loop.save_state(state)
+        pending.resources["gemini_min_pct"] = 80
+        loop.tick()
+    assert loop.load_state()["phase"] == "ANALYZING"
+    monkeypatch.setattr(loop, "ensure_game_and_start", lambda state: True)
+    loop.tick()
+    final = loop.load_state()
+    assert final["phase"] == "RUNNING" and final["last_review"]["commit"] == FIX
+    assert "send" not in pending.calls and "accepted_at" not in final and "request_id" not in final
+    assert "git" in pending.calls and loop.sys.executable in pending.calls
 
 
 def test_busy_local_retries_when_ready_without_charging_cloud(pending):

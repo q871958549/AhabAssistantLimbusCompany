@@ -11,7 +11,7 @@
 - RUNNING 期游戏/runner 死亡：崩溃恢复（游戏经独立 scope 重启，防 Orca cgroup 连坐）
 - 一把正常结束（completed/timeout/hopeless_*/forfeited）：打包证据 bundle，
   经 `orca agent send` 交分析官（antigravity 会话）分析优化
-- 资源不足时保存本轮交接包。分析官回执与本轮编号、已验证版本匹配后才能开下一把。
+- 资源不足或聊天使用付费 API 时保留工单。人工复核与自动分析均须提交同一工单的版本回执。
 - 超时/失败 → STALLED 并通知执行官会话，等待 `proceed` / `redispatch` 人工介入
 
 与旧看门狗（watchdog_mirror.py）的关系：本协调器接管 RUNNING 期的崩溃恢复，
@@ -180,6 +180,26 @@ def resolve_analyst_session() -> str | None:
     # Level 3: 未找到匹配项，记录警告并返回 None，严禁盲目回退到其他角色
     log("未找到标题含「分析官」或已绑定 analyst_session_id 的 Antigravity 会话，拒绝误投至其他角色会话")
     return None
+
+
+def analyst_route() -> str:
+    """Read Orca's *chat* billing mode, independent of the terminal's quota."""
+    data = _orca_json(["account", "list", "--agent", "antigravity"], timeout=10)
+    if not data or data.get("ok") is not True:
+        return "unknown"
+    mode = data.get("result")
+    if not isinstance(mode, dict):
+        return "unknown"
+    if mode.get("chatKeyOnAgy") is True:
+        return "paid_api"
+    if mode.get("chatAgySignedOut") is True:
+        return "signed_out"
+    account = mode.get("currentAccount")
+    if (mode.get("chatUsesAgy") is True and mode.get("chatKeyOnAgy") is False
+            and mode.get("chatAgySignedOut") is False and not mode.get("agyAdcAuth")
+            and isinstance(account, dict) and account.get("authMethod") == "consumer"):
+        return "subscription"
+    return "unknown"
 
 
 def scan_game_chain_pids() -> list[int]:
@@ -359,6 +379,15 @@ def dispatch_analyst(state: dict, bundle: Path) -> bool:
     run_dir = Path(state["run_dir"])
     local = review.local_review(run_dir, bundle, resources)
     state["triage_mode"] = local["mode"]
+    # An independent review can use the original ticket during a resource wait.
+    # Bind its base before waiting, never after the reviewer has pushed a fix.
+    ticket = bundle.parent.name
+    if state.get("ticket") != ticket or not state.get("base_commit"):
+        base = _run([*GIT, "rev-parse", "HEAD"])
+        if base.returncode or not re.fullmatch(r"[0-9a-f]{40}", base.stdout.strip()):
+            state["wait_reason"] = "无法读取当前版本"
+            return False
+        state.update(ticket=ticket, base_commit=base.stdout.strip())
     pool = load_config().get("analyst_pool", "gemini")
     remaining = resources.get(f"{pool}_min_pct")
     if type(remaining) not in (int, float) or not 0 <= remaining <= 100:
@@ -376,11 +405,14 @@ def dispatch_analyst(state: dict, bundle: Path) -> bool:
     if not analyst:
         state["wait_reason"] = "分析官会话暂不可用"
         return False
-    base = _run([*GIT, "rev-parse", "HEAD"])
-    if base.returncode or not base.stdout.strip():
-        state["wait_reason"] = "无法读取当前版本"
+    route = analyst_route()
+    state["analyst_route"] = route
+    if route != "subscription":
+        state["wait_reason"] = {
+            "paid_api": "分析官使用付费 API，保留工单等待订阅通道",
+            "signed_out": "分析官订阅通道未登录",
+        }.get(route, "无法确认分析官使用订阅通道")
         return False
-    ticket = bundle.parent.name
     msg = (
         f"[执行官交接 {ticket}] 镜牢 15F 本轮复盘。"
         f"结局={summary.get('outcome')} 最高层={summary.get('max_floor')}。\n"
@@ -392,8 +424,7 @@ def dispatch_analyst(state: dict, bundle: Path) -> bool:
         "正常完成且复核无需改动可改用 --decision unchanged 并省略提交号。"
         "如受阻用 --decision blocked 并说明原因。"
     )
-    state.update(phase="DISPATCHING", base_commit=base.stdout.strip(), ticket=ticket,
-                 analyst_session=analyst, analyst_dispatched_at=time.time())
+    state.update(phase="DISPATCHING", analyst_session=analyst, analyst_dispatched_at=time.time())
     state.pop("wait_reason", None)
     save_state(state)
     try:
@@ -434,6 +465,18 @@ def handoff(state: dict, now: float) -> None:
             save_state(state)
             notify_executor("[AALC 镜牢] 已排队的证据包缺失")
             return
+        # A crash after writing the report but before saving the phase must
+        # not cause a second review when capacity returns.
+        if bundle.with_name("review.json").exists():
+            reply = review.read_json(bundle.with_name("review.json"))
+            if reply.get("ticket") == state.get("ticket") == bundle.parent.name:
+                state["phase"] = "ANALYZING"
+                state.pop("wait_reason", None)
+            else:
+                state["phase"] = "STALLED"
+                state["wait_reason"] = "已排队的分析报告与工单不符"
+            save_state(state)
+            return
     else:
         bundle = package_handoff(state)
         if not bundle:
@@ -442,6 +485,7 @@ def handoff(state: dict, now: float) -> None:
             notify_executor("[AALC 镜牢] 缺少本轮记录，无法交接")
             return
         for key in ("request_id", "delivery_retry", "ticket", "wait_reason", "analyst_dispatched_at", "base_commit",
+                    "analyst_route",
                     "accepted_at", "accepted_pool", "quota_empty_at", "quota_empty_pool", "quota_ready_at"):
             state.pop(key, None)
         state.update(last_bundle=str(bundle), queued_at=now, phase="WAIT_RESOURCES")
@@ -466,7 +510,11 @@ def handoff(state: dict, now: float) -> None:
 
 def report(ticket: str, decision: str, reason: str, commit: str) -> int:
     state = load_state()
-    if not ticket or ticket != state.get("ticket") or state.get("phase") not in {"DISPATCHING", "ANALYZING"}:
+    if not ticket or ticket != state.get("ticket") or state.get("phase") not in {
+        "WAIT_RESOURCES", "DISPATCHING", "ANALYZING",
+    }:
+        return 2
+    if not re.fullmatch(r"[0-9a-f]{40}", str(state.get("base_commit") or "")):
         return 2
     bundle = Path(state["last_bundle"])
     if bundle.parent.name != ticket or not reason.strip() or not bundle.is_file():
@@ -481,9 +529,15 @@ def report(ticket: str, decision: str, reason: str, commit: str) -> int:
         return 2
     reply = {"ticket": ticket, "decision": decision, "commit": commit, "reason": reason.strip()[:1000]}
     path = bundle.with_name("review.json")
-    if path.exists():
-        return 0 if review.read_json(path) == reply else 2
-    review.write_json(path, reply)
+    if path.exists() and review.read_json(path) != reply:
+        return 2
+    if not path.exists():
+        review.write_json(path, reply)
+    if state["phase"] == "WAIT_RESOURCES":
+        # The normal verifier still checks remote HEAD, ancestry and replay.
+        state["phase"] = "ANALYZING"
+        state.pop("wait_reason", None)
+        save_state(state)
     return 0
 
 
