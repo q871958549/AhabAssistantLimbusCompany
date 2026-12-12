@@ -321,6 +321,16 @@ def resolve_daily_luxcavation_counts(exp_times: int, thread_times: int) -> tuple
     return exp_times, thread_times
 
 
+def _convert_post_daily_stamina() -> None:
+    """每日采光（经验本/纺锤本）结束后补做一次零狂气自然体力压饼，消化升级回满的溢出体力。"""
+    back_init_menu()
+    try:
+        make_enkephalin_module(cancel=True, skip=False, task_name="日常后补压饼")
+    except TypeError:
+        # 兼容单测中无参 make_enkephalin_module stub
+        make_enkephalin_module()
+
+
 def Daily_task_wrapper(get_reward=None):
     def wrapper():
         back_init_menu()
@@ -344,6 +354,8 @@ def Daily_task_wrapper(get_reward=None):
             _batch_combat(onetime_thread_process, thread_times, max_times)
         else:
             _single_combat_run(exp_times, thread_times)
+        if exp_times > 0 or thread_times > 0:
+            _convert_post_daily_stamina()
 
     return wrapper
 

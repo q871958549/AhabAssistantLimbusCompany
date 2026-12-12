@@ -239,3 +239,90 @@ def test_watchdog_stuck_summary_preserves_modules_before(tmp_path: Path, monkeyp
     assert summary_after["modules_before"] == 72
     assert summary_after["max_floor"] == 7
 
+
+def test_daily_task_wrapper_converts_post_levelup_stamina_with_skip_false(monkeypatch) -> None:
+    """每日采光完成后必须补做一次零狂气自然体力压饼 (skip=False)，消化升级回满的体力；若当日未刷本则不重复压饼。"""
+    from types import SimpleNamespace
+
+    from tasks.base import script_task_scheme
+
+    events: list[tuple[str, dict]] = []
+
+    def fake_make(*args, **kwargs):
+        events.append(("make_module", dict(kwargs)))
+        return True
+
+    monkeypatch.setattr(script_task_scheme, "back_init_menu", lambda: events.append(("back", {})))
+    monkeypatch.setattr(script_task_scheme, "make_enkephalin_module", fake_make)
+    monkeypatch.setattr(script_task_scheme, "query_thread_daily_bonus", lambda: (3, 3))
+    monkeypatch.setattr(
+        script_task_scheme,
+        "onetime_EXP_process",
+        lambda combat_count=1: events.append(("exp", {"n": combat_count})),
+    )
+    monkeypatch.setattr(
+        script_task_scheme,
+        "onetime_thread_process",
+        lambda combat_count=1: events.append(("thread", {"n": combat_count})),
+    )
+    monkeypatch.setattr(script_task_scheme.cfg, "set_EXP_count", 1)
+    monkeypatch.setattr(script_task_scheme.cfg, "set_thread_count", 3)
+    monkeypatch.setattr(
+        script_task_scheme.cfg,
+        "config",
+        SimpleNamespace(use_continuous_combat=True, use_continuous_combat_select=1),
+    )
+
+    script_task_scheme.Daily_task_wrapper()()
+    names = [e[0] for e in events]
+    assert names == ["back", "make_module", "exp", "thread", "back", "make_module"]
+    # Post-daily call must force skip=False & cancel=True (works even when cfg.skip_enkephalin=True)
+    assert events[-1][1].get("skip") is False
+    assert events[-1][1].get("cancel") is True
+
+    # When daily bonus is already 0/3 (no runs executed), should not trigger post-daily conversion
+    events.clear()
+    monkeypatch.setattr(script_task_scheme, "query_thread_daily_bonus", lambda: (0, 3))
+    script_task_scheme.Daily_task_wrapper()()
+    assert [e[0] for e in events] == ["back", "make_module", "back"]
+
+
+def test_make_enkephalin_module_exits_cleanly_when_stamina_below_20(monkeypatch) -> None:
+    """自然体力不足 20（换体面板可见但无全换按钮）时，make_enkephalin_module 必须快速收起退出，绝不点狂气也不空转 60s。"""
+    from tasks.base import make_enkephalin_module as mem
+
+    clicked: list[str] = []
+    monkeypatch.setattr(mem.auto, "check_stop", lambda: None)
+    monkeypatch.setattr(mem.auto, "get_restore_time", lambda: None)
+    monkeypatch.setattr(mem.auto, "take_screenshot", lambda: object())
+    monkeypatch.setattr(mem.auto, "mouse_to_blank", lambda: None)
+    monkeypatch.setattr(mem.auto, "mouse_click_blank", lambda: None)
+    monkeypatch.setattr(mem.auto, "sleep", lambda _s: None)
+    monkeypatch.setattr(
+        mem.auto,
+        "find_element",
+        lambda target, **_kw: (100, 100) if target == "enkephalin/enkephalin_cancel_assets.png" else None,
+    )
+    monkeypatch.setattr(
+        mem.auto,
+        "click_element",
+        lambda target, **_kw: (clicked.append(target) or True)
+        if target == "enkephalin/enkephalin_cancel_assets.png"
+        else False,
+    )
+
+    ok = mem.make_enkephalin_module(cancel=True, skip=False, task_name="日常后补压饼")
+    assert ok is True
+    assert clicked == ["enkephalin/enkephalin_cancel_assets.png", "enkephalin/enkephalin_cancel_assets.png"]
+    assert "enkephalin/use_lunacy_assets.png" not in clicked
+
+
+def test_run_daily_once_performs_post_daily_zero_lunacy_module_conversion() -> None:
+    """run_daily_once.py 必须在领奖后强制执行一次零狂气补压饼，防止升级回满的体力溢出。"""
+    src = (ROOT / "scripts" / "ops" / "run_daily_once.py").read_text(encoding="utf-8")
+    assert "cfg.config.buy_enkephalin = False" in src
+    idx_reward = src.index("to_get_reward()")
+    idx_post_mk = src.index('make_enkephalin_module(cancel=True, skip=False, task_name="日常后补压饼")')
+    assert idx_post_mk > idx_reward
+
+

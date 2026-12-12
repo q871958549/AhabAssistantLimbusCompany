@@ -121,6 +121,7 @@ def make_enkephalin_module(cancel=True, skip=True, *, task_name: str = "体力�
     popup_marker_threshold = 0.7
     open_panel_click_cooldown = 0.5
     last_open_panel_click_time = 0.0
+    panel_without_all_in_count = 0
 
     while True:
         auto.check_stop()
@@ -196,9 +197,15 @@ def make_enkephalin_module(cancel=True, skip=True, *, task_name: str = "体力�
                 auto.mouse_to_blank()
             return True
         elif panel_visible:
-            # 如果可见换体界面但不可见全换按钮, 则说明上次操作未恢复初始界面
+            # 可见换体界面但不可见全换按钮（如自然体力 < 20 已无可压模块，或弹窗处于非初始页）：
+            # 最多重试关闭 2 次，避免体力不足时原地空转 60 秒触发卡死告警。
+            panel_without_all_in_count += 1
             if not auto.click_element("enkephalin/enkephalin_cancel_assets.png"):
                 auto.mouse_click_blank()
+            if panel_without_all_in_count >= 2:
+                log.info(f"{task_name}：换体面板无可压自然体力（未见全换按钮），安全收起并结束")
+                auto.mouse_to_blank()
+                return True
 
         auto.sleep(0.2)
         continue

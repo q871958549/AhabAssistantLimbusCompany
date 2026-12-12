@@ -86,26 +86,31 @@ def main() -> int:
             return 2
         path_manager.initialize_paths()
         auto.prepare_input()
-        _emit("Step 1/5: back_init_menu")
+        _emit("Step 1/6: back_init_menu")
         if not back_init_menu(allow_restart=False):
             _emit("STATUS=BACK_INIT_FAILED")
             _save_lobby_shot(auto, out_png)
             return 3
 
-        _emit("Step 2/5: make_enkephalin_module (free natural stamina)")
+        _emit("Step 2/6: make_enkephalin_module (free natural stamina)")
         mk_ok = make_enkephalin_module(skip=False)
         _emit(f"  make_enkephalin_module={mk_ok}")
         back_init_menu(allow_restart=False)
 
-        _emit("Step 3/5: Daily_task_wrapper (1x EXP, 3x Thread)")
+        _emit("Step 3/6: Daily_task_wrapper (1x EXP, 3x Thread + post-luxcavation module conversion)")
         Daily_task_wrapper()()
         _emit("  Daily_task_wrapper done")
 
-        _emit("Step 4/5: to_get_reward (missions + mail, no battle pass rewards)")
+        _emit("Step 4/6: to_get_reward (missions + mail, no battle pass rewards)")
         to_get_reward()
         _emit("  to_get_reward done")
 
-        _emit("Step 5/5: final back_init_menu + capture")
+        _emit("Step 5/6: post-daily make_enkephalin_module (zero-Lunacy level-up refill conversion)")
+        back_init_menu(allow_restart=False)
+        post_mk_ok = make_enkephalin_module(cancel=True, skip=False, task_name="日常后补压饼")
+        _emit(f"  post_daily_make_enkephalin_module={post_mk_ok}")
+
+        _emit("Step 6/6: final back_init_menu + capture")
         ok_end = back_init_menu(allow_restart=False)
         time.sleep(1.5)
         _save_lobby_shot(auto, out_png)
