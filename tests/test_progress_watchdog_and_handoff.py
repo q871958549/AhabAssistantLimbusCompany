@@ -1274,6 +1274,45 @@ def test_click_winrate_and_start_uses_safe_top_left_margin(monkeypatch: pytest.M
     assert (1280, 120) not in clicks
 
 
+def test_submit_battle_turn_returns_false_when_stuck_and_escalates_on_streak(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """聚焦战齿轮未消失时 _submit_battle_turn 必须返回 False，且 streak>=2 时强制补点胜率/伤害脱困。"""
+    import numpy as np
+
+    from module.expert import extreme_battle as eb
+
+    dummy_frame = np.zeros((1440, 2560, 3), dtype=np.uint8)
+    winrate_calls: list[tuple[bool, bool]] = []
+    monkeypatch.setattr(eb.auto.input_handler, "key_press", lambda *_a, **_kw: None)
+    monkeypatch.setattr(eb.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda retries=1: dummy_frame)
+    monkeypatch.setattr(
+        eb,
+        "_click_winrate_and_start",
+        lambda _s, *, use_damage=False, press_start=True, click_winrate=True: winrate_calls.append(
+            (bool(click_winrate), bool(use_damage))
+        ),
+    )
+
+    # Case 1: Orange gear stays on screen -> returns False, and streak=0 preserves manual chain (click_winrate=False)
+    monkeypatch.setattr(eb, "_detect_orange_gear_center", lambda _f, _s: (1850, 1132))
+    monkeypatch.setattr(eb, "_detect_screen_phase", lambda *_a, **_kw: "select")
+    ok_stuck = eb._submit_battle_turn(1.0, same_turn_streak=0, preserve_manual_chain=True)
+    assert ok_stuck is False
+    assert winrate_calls == [(False, False)]
+
+    # Case 2: Streak >= 2 overrides preserve_manual_chain (click_winrate=True, use_damage=True) and returns True once gear leaves
+    winrate_calls.clear()
+    monkeypatch.setattr(eb, "_detect_orange_gear_center", lambda _f, _s: None)
+    phases = iter(["select", "animating"])
+    monkeypatch.setattr(eb, "_detect_screen_phase", lambda *_a, **_kw: next(phases, "animating"))
+    ok_unstuck = eb._submit_battle_turn(1.0, same_turn_streak=2, preserve_manual_chain=True)
+    assert ok_unstuck is True
+    assert winrate_calls == [(True, True)]
+
+
+
 
 
 

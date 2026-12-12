@@ -276,6 +276,35 @@ def test_golden_f11_ego_wheel_snagharpoon_detection() -> None:
     assert classified["scene"] == "battle"
 
 
+def test_golden_f11_focused_enemy_slots_and_ego_drag_link(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Golden frame regression: F11 focused encounter must detect overhead enemy slots and drag EGO slot to target."""
+    from module.expert import extreme_battle as eb
+
+    fixture_path = GOLDEN_DIR / "f11_focused_unlinked_ego_slots.jpg"
+    assert fixture_path.is_file(), f"Missing fixture: {fixture_path}"
+
+    bgr = cv2.imread(str(fixture_path))
+    assert bgr is not None
+    assert bgr.shape == (1440, 2560, 3)
+
+    slots = eb._detect_focused_enemy_slots_bgr(bgr, 1.0)
+    assert len(slots) >= 3, f"Expected >=3 overhead enemy slots, got {slots}"
+    assert all(1050 <= cx <= 1900 and 350 <= cy <= 545 for cx, cy in slots)
+
+    drags: list[tuple[int, int, int, int]] = []
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda retries=1: bgr)
+    monkeypatch.setattr(
+        eb,
+        "_drag_slot_to_enemy_target",
+        lambda sx, sy, dx, dy: drags.append((int(sx), int(sy), int(dx), int(dy))),
+    )
+    assert eb._ensure_ego_slot_chained(1206.5, 1.0, pre_active_row=1) is True
+    assert len(drags) == 1
+    sx, sy, dx, dy = drags[0]
+    assert sx == 1206 and sy == 1145
+    assert (dx, dy) in slots
+
+
 @pytest.mark.parametrize("filename", ["f8_boss_trial_gift_select.jpg", "f9_boss_trial_gift_12pts_trap.jpg"])
 @pytest.mark.parametrize("threshold", [0.72, 0.65])
 def test_golden_gift_card_nms_suppression_exactly_4_cards(filename: str, threshold: float) -> None:

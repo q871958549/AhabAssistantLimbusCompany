@@ -1247,6 +1247,79 @@ def _long_press_portrait(px: int, py: int, hold_sec: float) -> None:
     auto.mouse_click(px, py)
 
 
+def _detect_focused_enemy_slots_bgr(frame_bgr: np.ndarray | None, scale: float = 1.0) -> list[tuple[int, int]]:
+    """纯 OpenCV 检测聚焦遭遇战上方敌方目标槽（蓝/红/橙六边形技能槽），零 OCR 开销。"""
+    if frame_bgr is None or getattr(frame_bgr, "size", 0) == 0 or frame_bgr.ndim < 3:
+        return []
+    h, w = frame_bgr.shape[:2]
+    x1, x2 = int(round(0.42 * w)), int(round(0.84 * w))
+    y1, y2 = int(round(0.24 * h)), int(round(0.38 * h))
+    roi = frame_bgr[y1:y2, x1:x2]
+    if roi.size == 0:
+        return []
+    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    mask = ((hsv[:, :, 1] >= 100) & (hsv[:, :, 2] >= 105)).astype(np.uint8) * 255
+    k = max(3, int(round(5 * scale)) | 1)
+    closed = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
+    num, _, stats, centroids = cv2.connectedComponentsWithStats(closed)
+    slot_w_est = max(70.0, 115.0 * scale)
+    min_h, max_h = int(round(45 * scale)), int(round(165 * scale))
+    min_w = int(round(45 * scale))
+    min_area = int(round(1200 * (scale**2)))
+    slots: list[tuple[int, int]] = []
+    for i in range(1, num):
+        area = int(stats[i, cv2.CC_STAT_AREA])
+        bx = int(stats[i, cv2.CC_STAT_LEFT])
+        bw, bh = int(stats[i, cv2.CC_STAT_WIDTH]), int(stats[i, cv2.CC_STAT_HEIGHT])
+        if area < min_area or bw < min_w or not (min_h <= bh <= max_h):
+            continue
+        cy = y1 + int(round(centroids[i][1]))
+        n_sub = max(1, int(round(bw / slot_w_est))) if bw > slot_w_est * 1.45 else 1
+        for j in range(n_sub):
+            cx = x1 + bx + int(round((j + 0.5) * (bw / n_sub)))
+            slots.append((cx, cy))
+    slots.sort(key=lambda p: p[0])
+    dedup: list[tuple[int, int]] = []
+    for pt in slots:
+        if not any(abs(pt[0] - kpt[0]) < 65 * scale and abs(pt[1] - kpt[1]) < 65 * scale for kpt in dedup):
+            dedup.append(pt)
+    return dedup
+
+
+def _drag_slot_to_enemy_target(src_x: int, src_y: int, dst_x: int, dst_y: int) -> None:
+    """将聚焦战 E.G.O 槽拖拽至敌方目标槽完成连线指派。"""
+    drag_fn = getattr(auto, "mouse_drag", None)
+    if callable(drag_fn):
+        try:
+            drag_fn(src_x, src_y, drag_time=0.35, dx=dst_x - src_x, dy=dst_y - src_y)
+            time.sleep(0.2)
+            return
+        except Exception:
+            pass
+    backend = getattr(auto.input_handler, "backend", None)
+    if backend is not None and hasattr(auto.input_handler, "pos_offset"):
+        p1 = auto.input_handler.pos_offset(src_x, src_y)
+        p2 = auto.input_handler.pos_offset(dst_x, dst_y)
+        clamp = getattr(auto.input_handler, "_clamp_to_active_monitor", None)
+        if callable(clamp):
+            p1 = clamp(*p1)
+            p2 = clamp(*p2)
+        backend.moveTo(p1[0], p1[1])
+        time.sleep(0.06)
+        backend.mouseDown()
+        time.sleep(0.12)
+        backend.moveTo(p2[0], p2[1])
+        time.sleep(0.12)
+        backend.mouseUp()
+        time.sleep(0.2)
+        return
+    # 兜底：聚焦战先点选 E.G.O 槽再点选敌方目标槽亦可完成连线
+    auto.mouse_click(src_x, src_y)
+    time.sleep(0.18)
+    auto.mouse_click(dst_x, dst_y)
+    time.sleep(0.2)
+
+
 def _ensure_ego_slot_chained(
     slot_x_1440: float,
     scale: float,
@@ -1254,12 +1327,25 @@ def _ensure_ego_slot_chained(
     pre_active_row: int | None = None,
 ) -> bool:
     """闭环校验并纠正 E.G.O 连线：
-    在边狱公司中，长按头像选中的 E.G.O 会装备在【下排技能槽 (y=1145)】。
-    若该槽位此前因 P 键或上一轮选排激活的是上排技能 (active_row == 1 或 top_active 为 True)，
-    连线会卡在上排一技能/二技能上而不会打出下排的 E.G.O。
-    此时必须主动点击下排 (x, 1145) 将连线切换至下排 E.G.O 槽。
+    - 聚焦遭遇战：检测到敌方头顶目标槽时，将下排 E.G.O 槽 (x, 1145) 拖拽指派至敌方目标槽，
+      避免装备 E.G.O 后断链悬空导致橙色齿轮变空心无法开战；
+    - 常规遭遇战：若连线仍在上排 (pre_active_row == 1 或 top_active 为 True)，点击下排 (x, 1145) 切链。
     """
     chk = _safe_color_screenshot(retries=1)
+    cx_px = int(round(slot_x_1440 * scale))
+    cy_px = int(round(1145 * scale))
+
+    if chk is not None:
+        enemy_slots = _detect_focused_enemy_slots_bgr(chk, scale)
+        if enemy_slots:
+            target_ex, target_ey = min(enemy_slots, key=lambda pt: abs(pt[0] - cx_px))
+            _drag_slot_to_enemy_target(cx_px, cy_px, target_ex, target_ey)
+            log.info(
+                f"[ExtremeBattle EGO] 聚焦战检测到 {len(enemy_slots)} 个敌方目标槽，"
+                f"已将 E.G.O 槽 ({cx_px},{cy_px}) 拖拽指派至 ({target_ex},{target_ey})"
+            )
+            return True
+
     top_active = False
     if chk is not None:
         try:
@@ -1268,8 +1354,6 @@ def _ensure_ego_slot_chained(
             top_active = False
 
     if pre_active_row == 1 or top_active:
-        cx_px = int(round(slot_x_1440 * scale))
-        cy_px = int(round(1145 * scale))
         auto.mouse_click(cx_px, cy_px)
         time.sleep(0.25)
         log.info(
@@ -1899,45 +1983,54 @@ def _submit_battle_turn(
     *,
     same_turn_streak: int = 0,
     preserve_manual_chain: bool = False,
-) -> None:
-    """提交本回合动作；若 Enter 未离开选牌界面，自动回退鼠标点选胜率/伤害 + START 齿轮。
-    若 preserve_manual_chain 为 True 且 same_turn_streak < 2，严禁点击『胜率/伤害』以保护已装填的 E.G.O 连线。
+) -> bool:
+    """提交本回合动作并返回是否真正离开选牌界面（橙色齿轮消失）。
+    - 若 Enter 未离开选牌界面，自动回退鼠标点选胜率/伤害 + START 齿轮；
+    - preserve_manual_chain=True 且 same_turn_streak < 2 时首轮仅点 START 齿轮以保护手动 E.G.O；
+    - 若提交后仍停留在选牌界面，返回 False 驱动外层 submit_failed_streak 升级补链，绝不依赖易被遮挡的 TURN 文字。
     """
+    def _is_still_select(frame_chk: np.ndarray | None) -> bool:
+        if frame_chk is None:
+            return False
+        if _detect_screen_phase is _ORIG_DETECT_SCREEN_PHASE:
+            # 橙色齿轮已消失说明本回合已顺利切入交战动画，免跑后续 OCR
+            if _detect_orange_gear_center(frame_chk, scale) is None:
+                return False
+            return _detect_screen_phase(frame_chk, scale, check_victory_ocr=False) == "select"
+        return _detect_screen_phase(frame_chk, scale) == "select"
+
     auto.input_handler.key_press("return")
     time.sleep(1.2)
     check_frame = _safe_color_screenshot(retries=1)
-    still_select = False
-    if check_frame is not None:
-        if _detect_screen_phase is _ORIG_DETECT_SCREEN_PHASE:
-            # 橙色齿轮已消失说明本回合已顺利切入交战动画，免跑后续 OCR
-            if _detect_orange_gear_center(check_frame, scale) is not None:
-                still_select = _detect_screen_phase(check_frame, scale, check_victory_ocr=False) == "select"
-        else:
-            still_select = _detect_screen_phase(check_frame, scale) == "select"
-    if still_select:
-        allow_winrate = not (preserve_manual_chain and same_turn_streak < 2)
-        if same_turn_streak >= 1:
+    still_select = _is_still_select(check_frame)
+    if not still_select:
+        time.sleep(1.8)
+        return True
+
+    allow_winrate = not (preserve_manual_chain and same_turn_streak < 2)
+    if same_turn_streak >= 1:
+        _click_winrate_and_start(
+            scale,
+            use_damage=(same_turn_streak >= 2),
+            click_winrate=allow_winrate,
+        )
+    else:
+        auto.input_handler.key_press("return")
+        time.sleep(0.9)
+        check_frame2 = _safe_color_screenshot(retries=1)
+        if _is_still_select(check_frame2):
             _click_winrate_and_start(
                 scale,
-                use_damage=(same_turn_streak >= 2),
+                use_damage=False,
                 click_winrate=allow_winrate,
             )
-        else:
-            auto.input_handler.key_press("return")
-            time.sleep(0.9)
-            check_frame2 = _safe_color_screenshot(retries=1)
-            still_select2 = (
-                (_detect_orange_gear_center(check_frame2, scale) is not None and _detect_screen_phase(check_frame2, scale, check_victory_ocr=False) == "select")
-                if (_detect_screen_phase is _ORIG_DETECT_SCREEN_PHASE and check_frame2 is not None)
-                else (_detect_screen_phase(check_frame2, scale) == "select")
-            )
-            if still_select2:
-                _click_winrate_and_start(
-                    scale,
-                    use_damage=False,
-                    click_winrate=allow_winrate,
-                )
     time.sleep(1.8)
+    final_frame = _safe_color_screenshot(retries=1)
+    if final_frame is not None and _detect_orange_gear_center(final_frame, scale) is not None:
+        if _detect_screen_phase is _ORIG_DETECT_SCREEN_PHASE:
+            return _detect_screen_phase(final_frame, scale, check_victory_ocr=False) != "select"
+        return False
+    return True
 
 
 _ORIG_SUBMIT_BATTLE_TURN = _submit_battle_turn
@@ -2001,6 +2094,7 @@ def run_extreme_battle(
     prev_turn_all_unmitigated = False
     last_game_turn_sig: tuple[str, str] | None = None
     same_game_turn_streak = 0
+    submit_failed_streak = 0
     ended_cleanly = False
     last_frame: np.ndarray | None = None
 
@@ -2134,14 +2228,23 @@ def run_extreme_battle(
             break
 
         summary.turns = turn
-        if same_game_turn_streak == 0:
+        eff_pre_streak = max(same_game_turn_streak, submit_failed_streak)
+        if eff_pre_streak == 0:
             auto.input_handler.key_press("p")
             time.sleep(0.8)
         else:
-            _click_winrate_and_start(scale, use_damage=(same_game_turn_streak >= 2), press_start=False)
+            _click_winrate_and_start(scale, use_damage=(eff_pre_streak >= 2), press_start=False)
         frame = _safe_color_screenshot(retries=3)
         if frame is None:
-            _submit_battle_turn(scale, same_turn_streak=same_game_turn_streak)
+            submitted_none = _submit_battle_turn(scale, same_turn_streak=eff_pre_streak)
+            if submitted_none is False:
+                submit_failed_streak += 1
+                if submit_failed_streak >= 4:
+                    summary.outcome = "stalled"
+                    ended_cleanly = True
+                    break
+            else:
+                submit_failed_streak = 0
             continue
 
         wave_str, game_turn_str = _read_wave_turn(frame, scale)
@@ -2345,7 +2448,19 @@ def run_extreme_battle(
                 f"bad=0 ego=0 def=0 dt={turn_elapsed:.1f}s tier={tier} "
                 f"(wave={wave_str or '?'} game_turn={game_turn_str or '?'})"
             )
-            _submit_battle_turn(scale, same_turn_streak=same_game_turn_streak)
+            eff_streak = max(same_game_turn_streak, submit_failed_streak)
+            submitted_fast = _submit_battle_turn(scale, same_turn_streak=eff_streak)
+            if submitted_fast is False:
+                submit_failed_streak += 1
+                if submit_failed_streak >= 4:
+                    log.warning(
+                        f"[ExtremeBattle F{summary.floor} T{turn}] 连续 {submit_failed_streak} 次提交未能离开选牌界面，判定回合卡死"
+                    )
+                    summary.outcome = "stalled"
+                    ended_cleanly = True
+                    break
+            else:
+                submit_failed_streak = 0
             prev_turn_all_unmitigated = False
             continue
 
@@ -2913,16 +3028,34 @@ def run_extreme_battle(
 
         prev_turn_all_unmitigated = bool(cols and len(unmitigated_bad_clashes) >= max(3, len(cols) - 1))
         preserve_chain = bool(ego_equipped or defense_fallbacks or toggled_slots)
+        eff_streak = max(same_game_turn_streak, submit_failed_streak)
         if _submit_battle_turn is _ORIG_SUBMIT_BATTLE_TURN:
-            _submit_battle_turn(scale, same_turn_streak=same_game_turn_streak, preserve_manual_chain=preserve_chain)
+            submitted = _submit_battle_turn(scale, same_turn_streak=eff_streak, preserve_manual_chain=preserve_chain)
         else:
             try:
-                _submit_battle_turn(scale, same_turn_streak=same_game_turn_streak, preserve_manual_chain=preserve_chain)
+                submitted = _submit_battle_turn(scale, same_turn_streak=eff_streak, preserve_manual_chain=preserve_chain)
             except TypeError:
-                _submit_battle_turn(scale, same_turn_streak=same_game_turn_streak)
+                submitted = _submit_battle_turn(scale, same_turn_streak=eff_streak)
+
+        if submitted is False:
+            submit_failed_streak += 1
+            log.warning(
+                f"[ExtremeBattle F{summary.floor} T{turn}] 回合提交未离开选牌界面 "
+                f"(submit_failed_streak={submit_failed_streak}, game_turn={game_turn_str or '?'})，"
+                f"下轮升级补链/胜率破局"
+            )
+            if submit_failed_streak >= 4:
+                log.warning(
+                    f"[ExtremeBattle F{summary.floor} T{turn}] 连续 {submit_failed_streak} 次提交未能离开选牌界面，判定回合卡死"
+                )
+                summary.outcome = "stalled"
+                ended_cleanly = True
+                break
+        else:
+            submit_failed_streak = 0
 
         turn_cb = on_turn_progress or getattr(advisor, "on_turn_progress", None)
-        if turn_cb is not None and same_game_turn_streak <= 1:
+        if turn_cb is not None and same_game_turn_streak <= 1 and submitted is not False:
             try:
                 from module.expert.progress_watchdog import compute_frame_signature
 

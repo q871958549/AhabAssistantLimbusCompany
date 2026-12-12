@@ -392,7 +392,9 @@ def test_bad_col_floor_11_skips_ego_on_struggling_clash_and_requires_preferred_o
     assert sum_hopeless.ego_overrides == 1
     assert len(equip_calls) == 1
     assert equip_calls[0]["req_pref"] is True
-    assert "液囊" in equip_calls[0]["kws"]
+    assert "永劫" in equip_calls[0]["kws"]
+    assert "障眼把戏" in equip_calls[0]["kws"]
+    assert "液囊" not in equip_calls[0]["kws"]
 
 
 def test_multi_slot_single_turn_false_low_hp_spike_debounced(monkeypatch) -> None:
