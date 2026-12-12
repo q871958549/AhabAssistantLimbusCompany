@@ -356,7 +356,8 @@ def guided_winrate_target(
     # the adjacent dimmed 伤害 button distinguish it from normal manual play.
     arrow = frame[round(1300 * scale):round(1370 * scale), round(1950 * scale):round(2010 * scale)]
     hsv = cv2.cvtColor(arrow, cv2.COLOR_BGR2HSV)
-    if cv2.countNonZero(cv2.inRange(hsv, (18, 180, 235), (40, 255, 255))) < 220 * scale * scale:
+    pointer_area = cv2.countNonZero(cv2.inRange(hsv, (18, 180, 235), (40, 255, 255))) / (scale * scale)
+    if pointer_area < 220:
         return None
     gear = _detect_orange_gear_center(frame, scale)
     if not gear or not (1790 <= gear[0] / scale <= 1950 and 1190 <= gear[1] / scale <= 1310):
@@ -368,7 +369,10 @@ def guided_winrate_target(
     rates, damage = [], []
     for token, (cx, cy) in zip(tokens, centers):
         px, py = (x + cx) / scale, (y + cy) / scale
-        if token in {"胜率", "酷率"} and 2015 <= px <= 2095 and 1300 <= py <= 1365:
+        # On downscaled F13 frames only the second glyph survives. Require
+        # a prominent pointer and the narrow right-hand part of the label.
+        partial = token == "率" and pointer_area >= 500 and 2040 <= px <= 2085 and 1315 <= py <= 1350
+        if partial or (token in {"胜率", "酷率"} and 2015 <= px <= 2095 and 1300 <= py <= 1365):
             rates.append((x + cx, y + cy))
         if token == "伤害" and 1970 <= px <= 2050 and 1370 <= py <= 1430:
             damage.append((x + cx, y + cy))

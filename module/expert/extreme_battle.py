@@ -286,6 +286,15 @@ def _read_wave_turn(
     txt = _default_ocr_text(crop, ocr_fn=ocr_fn)
     wave_m = re.search(r"\b(\d+/\d+)\b", txt)
     turn_m = re.search(r"TURN\D*(\d+)", txt, flags=re.IGNORECASE)
+    # The tight crop can merge the WAVE digits with the left edge of the HUD.
+    # Retry the same frame with its original padding. Never combine conflicting reads.
+    if (wave_m is None) != (turn_m is None) and h >= 190 * scale and w >= 235 * scale:
+        padded = _default_ocr_text(frame_bgr[:round(190 * scale), :round(235 * scale)], ocr_fn=ocr_fn)
+        wave = re.search(r"\b(\d+/\d+)\b", padded)
+        turn = re.search(r"TURN\D*(\d+)", padded, flags=re.IGNORECASE)
+        if (wave and turn and (not wave_m or wave_m.group(1) == wave.group(1))
+                and (not turn_m or turn_m.group(1) == turn.group(1))):
+            return wave.group(1), turn.group(1)
     return (wave_m.group(1) if wave_m else "", turn_m.group(1) if turn_m else "")
 
 
@@ -1966,17 +1975,43 @@ def _detect_orange_gear_center(frame: np.ndarray | None, scale: float) -> tuple[
     return (int(round(x1 + float(xs.mean()))), int(round(y1 + float(ys.mean()))))
 
 
+def _assignment_target(
+    frame: np.ndarray, scale: float, *, use_damage: bool,
+    card: tuple[int, int] | None, gear: tuple[int, int] | None,
+) -> tuple[int, int] | None:
+    """Locate the two-button stack without using the centroid of unrelated orange effects."""
+    if card:
+        # The card template straddles the left edge of both controls.
+        return round(card[0] + 50 * scale), round(card[1] + (42 if use_damage else -50) * scale)
+    if gear and 1750 <= gear[0] / scale <= 1960 and 1040 <= gear[1] / scale <= 1160:
+        return (round(2040 * scale), round(1170 * scale)) if use_damage else (round(2048 * scale), round(1085 * scale))
+
+    # Special layouts may lack both templates. Only accept a unique visible label.
+    from module.expert.screen_state import _safe_ocr
+
+    x, y = round(1900 * scale), round(1000 * scale)
+    tokens, centers = _safe_ocr(frame[y:, x:round(2200 * scale)])
+    if len(tokens) != len(centers):
+        return None
+    label = "伤害" if use_damage else "胜率"
+    bands = ((1140, 1200), (1370, 1430)) if use_damage else ((1060, 1120), (1300, 1365))
+    matches = [(x + cx, y + cy) for token, (cx, cy) in zip(tokens, centers)
+               if token == label and 1970 <= (x + cx) / scale <= 2095
+               and any(lo <= (y + cy) / scale <= hi for lo, hi in bands)]
+    return matches[0] if len(matches) == 1 else None
+
+
 def _click_winrate_and_start(
     scale: float,
     *,
     use_damage: bool = False,
     press_start: bool = True,
     click_winrate: bool = True,
-) -> None:
+) -> bool:
     """鼠标直点『胜率/伤害』并可选点『START 齿轮』，绕过 Focused Encounter 或 X11 失焦下的 P+Enter 死锁。
     当 click_winrate=False 时，跳过胜率/伤害点击，直接点击 START 齿轮并回车，保护人工切链与 E.G.O 槽位。
     """
-    from module.expert.screen_state import _match_template_presence
+    from module.expert.screen_state import _match_template_presence, guided_winrate_target
 
     # The extreme loop captures BGR frames directly. auto.find_element would
     # instead search auto.screenshot, which can still be from a prior turn.
@@ -1991,40 +2026,35 @@ def _click_winrate_and_start(
     time.sleep(0.15)
     cur_frame = _safe_color_screenshot(retries=1)
     gear_center = _detect_orange_gear_center(cur_frame, scale)
-    if cur_frame is None or gear_center is None:
-        return
-    focused_lower = gear_center[1] > int(round(1190 * scale))
-
+    if cur_frame is None or gear_center is None or guided_winrate_target(cur_frame) is not None:
+        return False
     if click_winrate:
-        if use_damage:
-            dmg_y = 1385 if focused_lower else 1170
-            auto.mouse_click(int(round(2040 * scale)), int(round(dmg_y * scale)))
-        else:
-            pos = button(cur_frame, "win_rate_card")
-            if pos:
-                auto.mouse_click(int(round(pos[0] + 50 * scale)), int(round(pos[1] - 50 * scale)))
-            else:
-                wr_y = 1333 if focused_lower else 1085
-                auto.mouse_click(int(round(2048 * scale)), int(round(wr_y * scale)))
+        card = button(cur_frame, "win_rate_card")
+        target = _assignment_target(cur_frame, scale, use_damage=use_damage, card=card,
+                                    gear=None if card else button(cur_frame, "gear_right"))
+        if target is None:
+            return False
+        auto.mouse_click(*target)
         time.sleep(0.55)
 
     if not press_start:
-        return
+        return True
     if click_winrate:
         cur_frame = _safe_color_screenshot(retries=1)
         gear_center = _detect_orange_gear_center(cur_frame, scale)
-        if cur_frame is None or gear_center is None:
-            return
+        if cur_frame is None or gear_center is None or guided_winrate_target(cur_frame) is not None:
+            return False
     gear_pos = button(cur_frame, "gear_right") or gear_center
     auto.mouse_click(*gear_pos)
     time.sleep(0.35)
     # The click can already have started playback. Do not submit again then.
     if _detect_orange_gear_center(_safe_color_screenshot(retries=1), scale) is None:
-        return
+        return True
     try:
         auto.input_handler.key_press("return")
     except Exception:
         pass
+    return True
 
 
 def _submission_state(frame: np.ndarray | None, scale: float, *, verify_only: bool = False) -> str:
@@ -2359,11 +2389,12 @@ def run_extreme_battle(
 
         summary.turns = turn
         eff_pre_streak = max(same_game_turn_streak, submit_failed_streak)
+        assigned = False
         if eff_pre_streak == 0:
             auto.input_handler.key_press("p")
             time.sleep(0.8)
         else:
-            _click_winrate_and_start(scale, use_damage=(eff_pre_streak >= 2), press_start=False)
+            assigned = _click_winrate_and_start(scale, use_damage=(eff_pre_streak >= 2), press_start=False)
         frame = _safe_color_screenshot(retries=3)
         if frame is None:
             check_deadline()
@@ -2559,7 +2590,14 @@ def run_extreme_battle(
                         if summary.min_hp_seen is None or hp < summary.min_hp_seen:
                             summary.min_hp_seen = hp
 
-        if tier == "guard" and not bad_cols and (turn_min_hp is None or turn_min_hp > eff_heal_hp):
+        # P/auto-assignment has already rebuilt the chain. Reapplying the same
+        # manual edits on a rejected turn can break it again. Keep the first
+        # attempt's tactics. Re-evaluate after animation even if the HUD lags.
+        prior = summary.turn_logs[-1] if summary.turn_logs else {}
+        retry_assignment = bool(submit_failed_streak and miss_count == 0 and not guide_clicked and wave_str and game_turn_str
+                                and prior.get("turn") == turn - 1 and prior.get("wave") == wave_str
+                                and prior.get("game_turn") == game_turn_str)
+        if retry_assignment or (tier == "guard" and not bad_cols and (turn_min_hp is None or turn_min_hp > eff_heal_hp)):
             turn_elapsed = round(time.monotonic() - turn_t0, 2)
             summary.turn_logs.append(
                 {
@@ -2569,7 +2607,8 @@ def run_extreme_battle(
                     "game_turn": game_turn_str,
                     "cols": len(cols),
                     "min_hp": turn_min_hp,
-                    "bad_cols": [],
+                    "bad_cols": [float(c["cx"]) for c in bad_cols],
+                    "retry_assignment": retry_assignment,
                     "ego_equipped": [],
                     "defense_fallbacks": [],
                     "toggled_slots": [],
@@ -2579,12 +2618,15 @@ def run_extreme_battle(
             )
             log.info(
                 f"[ExtremeBattle F{summary.floor} T{turn}] cols={len(cols)} min_hp={turn_min_hp} "
-                f"bad=0 ego=0 def=0 dt={turn_elapsed:.1f}s tier={tier} "
+                f"bad={len(bad_cols)} ego=0 def=0 dt={turn_elapsed:.1f}s tier={tier} retry={int(retry_assignment)} "
                 f"(wave={wave_str or '?'} game_turn={game_turn_str or '?'})"
             )
             eff_streak = max(same_game_turn_streak, submit_failed_streak)
             check_deadline()
-            submitted_fast = _submit_battle_turn(scale, same_turn_streak=eff_streak)
+            if retry_assignment and (not assigned or not _manual_chain_ready(scale)):
+                submitted_fast = False
+            else:
+                submitted_fast = _submit_battle_turn(scale, same_turn_streak=eff_streak)
             if submitted_fast is False:
                 submit_failed_streak += 1
                 if submit_failed_streak >= 4:

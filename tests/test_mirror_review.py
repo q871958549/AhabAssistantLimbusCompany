@@ -812,6 +812,14 @@ def test_lower_winrate_guide_requires_matching_control_positions_and_arrow(scale
     assert locate() is None
     arrow[:] = [0, 235, 255]
     assert locate() == (px(1900) + px(152), px(1235) + px(98))
+    reply["txts"][0] = "率"
+    assert locate() is not None
+    arrow[:px(26)] = 0
+    assert locate() is None
+    arrow[:] = [0, 235, 255]
+    reply["boxes"][0] = box(120, 98)
+    assert locate() is None
+    reply["boxes"][0] = box(152, 98)
     reply["txts"][0] = "胜率"
     assert locate() is not None
     reply["txts"][1] = "取消"
@@ -888,11 +896,98 @@ def tracked_extreme(tmp_path, monkeypatch):
     monkeypatch.setattr(eb, "_default_ocr_text", lambda crop: "")
     monkeypatch.setattr(eb, "_dismiss_ego_wheel_if_open", lambda *_a, **_kw: False)
     monkeypatch.setattr(eb, "detect_battle_columns_bgr", lambda *_a: [])
-    monkeypatch.setattr(eb, "_click_winrate_and_start", lambda *a, **kw: None)
+    monkeypatch.setattr(eb, "_click_winrate_and_start", lambda *a, **kw: True)
+    monkeypatch.setattr(eb, "_manual_chain_ready", lambda *_a: True)
     monkeypatch.setattr(eb, "_submit_battle_turn", lambda *a, **kw: actions.append("submit") or True)
     monkeypatch.setattr(mir, "battle", SimpleNamespace(fight=lambda **kw: pytest.fail("unexpected fallback")))
     cycle.watch_battles(mirror, events)
     return SimpleNamespace(mirror=mirror, eb=eb, clock=clock, battle=mir.battle, actions=actions, events=events, shots=shots)
+
+
+@pytest.mark.parametrize("scale", [0.5, 1.0])
+def test_assignment_uses_real_controls_over_shifted_orange_centroid(monkeypatch, scale):
+    import numpy as np
+
+    import module.expert.extreme_battle as eb
+    from module.expert import screen_state as ss
+
+    # F13 TURN 21 had its orange centroid at 1203, but the gear template at 1096.
+    actions = []
+    frame = np.zeros((round(1440 * scale), round(2560 * scale), 3), dtype=np.uint8)
+    points = {"gear_right": (1828, 1096)}
+
+    def xy(x, y):
+        return round(x * scale), round(y * scale)
+
+    def match(frame, name, **kw):
+        pt = points.get(Path(name).stem)
+        return (True, 0.95, xy(*pt)) if pt else (False, 0.5, None)
+
+    monkeypatch.setattr(ss, "_match_template_presence", match)
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **kw: frame)
+    monkeypatch.setattr(eb, "_detect_orange_gear_center", lambda *_: xy(1883, 1203))
+    monkeypatch.setattr(eb, "auto", SimpleNamespace(mouse_click=lambda *args: actions.append(args)))
+    monkeypatch.setattr(eb.time, "sleep", lambda _: None)
+    for damage, expected in [(False, (2048, 1085)), (True, (2040, 1170))]:
+        assert eb._click_winrate_and_start(scale, use_damage=damage, press_start=False)
+        assert actions[-1] == xy(*expected)
+    points["win_rate_card"] = (1954, 1128)
+    assert eb._click_winrate_and_start(scale, use_damage=True, press_start=False)
+    assert actions[-1] == xy(2004, 1170)
+    points.clear()
+    labels = ["胜率", "伤害"]
+    centers = [xy(164, 342), xy(110, 400)]
+    monkeypatch.setattr(ss, "_safe_ocr", lambda *_: (labels, centers))
+    for damage, expected in [(False, (2064, 1342)), (True, (2010, 1400))]:
+        assert eb._click_winrate_and_start(scale, use_damage=damage, press_start=False)
+        assert actions[-1] == xy(*expected)
+    labels.append("胜率")
+    centers.append(xy(114, 92))
+    actions.clear()
+    assert not eb._click_winrate_and_start(scale)
+    assert actions == [xy(340, 110)]
+    monkeypatch.setattr(ss, "guided_winrate_target", lambda _: xy(2064, 1342))
+    assert not eb._click_winrate_and_start(scale, use_damage=True)
+    assert actions == [xy(340, 110)] * 2
+
+
+@pytest.mark.parametrize(("second", "expected"), [
+    ("WAVE 2/4 TURN 21", ("2/4", "21")),
+    ("WAVE 2/4 TURN 22", ("", "21")),
+    ("WAVE 2/4", ("", "21")),
+])
+def test_padded_turn_read_requires_agreement(second, expected):
+    import numpy as np
+
+    import module.expert.extreme_battle as eb
+
+    frame = np.zeros((1440, 2560, 3), dtype=np.uint8)
+    labels = {(180, 220): "h2 WAVE TURN 21", (190, 235): second}
+    assert eb._read_wave_turn(frame, ocr_fn=lambda crop: labels[crop.shape[:2]]) == expected
+
+
+@pytest.mark.parametrize(("assigned", "ready"), [(True, True), (False, True), (True, False)])
+def test_same_rejected_turn_never_repeats_low_hp_toggle(tracked_extreme, monkeypatch, assigned, ready):
+    eb = tracked_extreme.eb
+    phases = iter(["select"] * 4 + ["victory"])
+    turns = iter([("2/4", "21"), ("2/4", "21"), ("2/4", "21"), ("2/4", "22")])
+    slots = [dict(col_idx=0, cx=1368.6, owner_portrait_cx=1368.6, is_portrait=True, ribbon_x=1424.6)]
+    toggles, submissions = [], []
+    monkeypatch.setattr(eb, "_detect_screen_phase", lambda *a, **kw: next(phases))
+    monkeypatch.setattr(eb, "_read_wave_turn", lambda *_: next(turns))
+    monkeypatch.setattr(eb, "detect_battle_columns_bgr", lambda *_: slots)
+    monkeypatch.setattr(eb, "_classify_ribbon_at_cx_bgr", lambda *a, **kw: "favorable")
+    monkeypatch.setattr(eb, "read_column_vitals_bgr", lambda *_: (64, 30))
+    monkeypatch.setattr(eb, "_equip_ego_on_slot", lambda *a, **kw: False)
+    monkeypatch.setattr(eb.auto, "mouse_click", lambda *p: toggles.append(p), raising=False)
+    monkeypatch.setattr(eb, "_click_winrate_and_start", lambda *a, **kw: assigned)
+    monkeypatch.setattr(eb, "_manual_chain_ready", lambda *_: ready)
+    monkeypatch.setattr(eb, "_submit_battle_turn", lambda *a, **kw: submissions.append(kw["same_turn_streak"]) or False)
+    result = eb.run_extreme_battle(13, config=eb.ExtremeBattleConfig(enable_post_p_tactics=False))
+    assert len(toggles) == 2
+    assert [entry["defense_fallbacks"] for entry in result.turn_logs] == [[1368.6], [], [], [1368.6]]
+    assert submissions == ([0, 1, 2, 0] if assigned and ready else [0, 0])
+    assert result.outcome == "victory"
 
 
 def test_real_advance_refreshes_heartbeat_once_even_when_next_submit_fails(tracked_extreme, monkeypatch):
