@@ -12,6 +12,7 @@ from pathlib import Path
 import psutil
 
 from scripts.ops import mirror_loop as loop
+from scripts.ops import mirror_recovery as recovery
 from scripts.ops.daily_refill import due, game_day
 from scripts.ops.inspect_screen import inspect_screen
 from scripts.ops.mirror_report import review_cycle
@@ -40,8 +41,35 @@ def next_launch(s):
     return "farm_hard", 3 - s["team"]
 
 
+def still_authorized(stamp):
+    return loop.STATE_PATH.stat().st_mtime_ns == stamp and loop.load_state().get("phase") == "PAUSED"
+
+
+def recover_game_if_lost(stamp):
+    if not still_authorized(stamp):
+        return False
+    runners, games = loop.wd.scan_procs()
+    if runners:
+        return False
+    if games:
+        return True
+    if not loop._runner_slot_available():
+        return False
+    # No input into a different application, even if it took the previous display number.
+    for _ in range(10):
+        if not Path("/tmp/.X11-unix/X2").exists():
+            break
+        time.sleep(0.5)
+    else:
+        return False
+    if not still_authorized(stamp):
+        return False
+    _emit("游戏已退出，重新登录后核对存档")
+    return loop.wd.relaunch_game() and still_authorized(stamp)
+
+
 def free_lobby(stamp):
-    if loop.STATE_PATH.stat().st_mtime_ns != stamp or loop.load_state().get("phase") != "PAUSED":
+    if not still_authorized(stamp):
         return False
     d, rc = inspect_screen(display=":2", no_save=True)
     return (
@@ -69,16 +97,37 @@ def complete_daily_refills():
 def follow(run_dir, stamp):
     while True:
         summary = read_json(run_dir / "cycle_summary.json")
+        if summary.get("outcome") in {"stopped_low_modules", "lobby_ocr_failed", "recovery_denied"}:
+            _emit(f"保留现场 {run_dir.name} {summary.get('outcome')} {summary.get('error_detail') or ''}")
+            return 0
         if summary.get("mode") != "farm_hard" or not (report := review_cycle(run_dir, summary)):
             raise RuntimeError(f"未确认本局已结束，保留现场 {run_dir.name}")
         _emit(f"{run_dir.name} {report['review']}")
         plan = next_launch(summary)
+        resume_args = []
+        if summary.get("outcome") in recovery.INTERRUPTED:
+            try:
+                info = recovery.checkpoint(run_dir, "farm_hard", summary.get("team"), "value")
+            except recovery.RecoveryDenied as exc:
+                _emit(f"续局停止 {exc}")
+                return 0
+            plan = ("farm_hard", info["team"])
+            resume_args = ["--recover-from", str(run_dir)]
+            if not recover_game_if_lost(stamp):
+                _emit("已暂停、游戏未就绪或已有其他控制程序")
+                return 0
         with (loop.LOOP_DIR / "loop.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            if not free_lobby(stamp):
+            if free_lobby(stamp):
+                complete_daily_refills()
+            elif resume_args and still_authorized(stamp) and loop._runner_slot_available():
+                screen, rc = inspect_screen(display=":2", no_save=True)
+                if rc or not recovery.same_battle(info, screen, recovery.current_game_start()):
+                    _emit("无法核对原战斗，保留现场")
+                    return 0
+            else:
                 _emit("调度状态已变或未回空闲大厅，保留现场")
                 return 0
-            complete_daily_refills()
             if not plan:
                 _emit("未满足下一轮启动条件，停止刷取")
                 return 0
@@ -87,7 +136,8 @@ def follow(run_dir, stamp):
                 return loop.proceed()
             run_dir = OPS / time.strftime("farm_%Y%m%d_%H%M%S")
             run_dir.mkdir(exist_ok=False)
-            _emit(f"新局 {run_dir.name} 队伍 {team}")
+            label = "原局恢复" if resume_args else "新局"
+            _emit(f"{label} {run_dir.name} 队伍 {team}")
             with run_dir.with_suffix(".log").open("x") as log:
                 runner = subprocess.Popen(
                     [
@@ -100,6 +150,7 @@ def follow(run_dir, stamp):
                         str(team),
                         "--starlight-preset",
                         "value",
+                        *resume_args,
                         "--min-modules",
                         "10",
                         "--max-minutes",

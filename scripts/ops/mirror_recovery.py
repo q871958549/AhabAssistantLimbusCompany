@@ -1,0 +1,194 @@
+"""Recover an interrupted dungeon only from its own recorded attempt and a confirmed save."""
+
+from __future__ import annotations
+
+import re
+import time
+from pathlib import Path
+
+import psutil
+
+from scripts.ops.inspect_screen import inspect_screen
+from scripts.ops.mirror_state import read_json, write_json
+
+INTERRUPTED = {"timeout", "display_lost", "game_lost", "stuck_battle_timeout"}
+MAX_SAME_FLOOR = 2
+
+
+class RecoveryDenied(RuntimeError):
+    pass
+
+
+def checkpoint(source: Path, mode: str, team: int, preset: str) -> dict:
+    s = read_json(source / "cycle_summary.json")
+    h = read_json(source / "last_progress.json")
+    floor = h.get("floor")
+    if (
+        s.get("outcome") not in INTERRUPTED
+        or mode not in ("farm_hard", "endless_15f")
+        or team not in (1, 2)
+        or (s.get("mode"), s.get("team"), s.get("starlight_preset")) != (mode, team, preset)
+        or type(floor) is not int
+        or not 1 <= floor <= (5 if mode == "farm_hard" else 15)
+        or s.get("max_floor") != floor
+        or not h.get("last_progress_at")
+    ):
+        raise RecoveryDenied("中断记录、楼层或队伍不匹配")
+    before, after = s.get("modules_before"), s.get("modules_after")
+    if after is not None and (after < 10 or (before is not None and before > after)):
+        raise RecoveryDenied("模块不足或已扣除结算费用")
+    prior = s.get("recovery") or {}
+    count = prior.get("attempt", 0) if prior.get("floor") == floor else 0
+    if count >= MAX_SAME_FLOOR:
+        raise RecoveryDenied("同一层续局次数已达上限")
+    return dict(
+        source=source.name,
+        mode=mode,
+        team=team,
+        preset=preset,
+        floor=floor,
+        attempt=count + 1,
+        entry_starlight=s.get("entry_starlight"),
+        last_progress_at=h["last_progress_at"],
+        started_at=h.get("started_at"),
+        last_scene=h.get("scene"),
+        modules_before=before,
+        last_wave_turn=(h.get("battle") or {}).get("last_wave_turn"),
+    )
+
+
+def _words(screen):
+    return [item["text"].replace(" ", "") for item in screen["ocr_items"]]
+
+
+def check_screen(screen):
+    if (
+        screen.get("source") != "live_display"
+        or not screen.get("display_alive")
+        or screen.get("danger_flags")
+        or screen.get("capture_error")
+        or screen["processes"]["ops_runners"]
+        or not screen["processes"]["limbus"]
+        or any(k in "".join(_words(screen)) for k in ("是否", "购买", "确认", "确定", "退出游戏", "放弃"))
+    ):
+        raise RecoveryDenied("界面不明或已有控制程序")
+
+
+def check_save(info, screen, *, dialog):
+    check_screen(screen)
+    tokens = _words(screen)
+    if (
+        screen["scene"] != ("pause_dialog" if dialog else "mirror_map")
+        or screen["floor_hint"] != info["floor"]
+        or "探索状态" not in tokens
+        or not any("西西弗之镜" in t for t in tokens)
+        or not any("[HARD]" in t or "[EXTREME]" in t for t in tokens)
+        or not any(re.search(r"第\d+层", t) for t in tokens)
+    ):
+        raise RecoveryDenied("无法核实同一困难镜牢存档")
+    width, height = screen["image_size"]
+    if info["entry_starlight"] is not None:
+        values = [
+            int(i["text"])
+            for i in screen["ocr_items"]
+            if i["text"].isdigit() and i["cx"] > width * 0.86 and 0.11 * height < i["cy"] < 0.20 * height
+        ]
+        if values != [info["entry_starlight"]]:
+            raise RecoveryDenied("入口星芒与中断局不符")
+    if not dialog:
+        if "进入" not in tokens or "终止探索" in tokens:
+            raise RecoveryDenied("未确认镜牢入口")
+        return None
+    buttons = [
+        (i["cx"], i["cy"])
+        for i in screen["ocr_items"]
+        if i["text"] == "继续" and 0.42 * width < i["cx"] < 0.58 * width and 0.45 * height < i["cy"] < 0.69 * height
+    ]
+    if not {"迷宫进度", "终止探索", "取消"} <= set(tokens) or len(buttons) != 1:
+        raise RecoveryDenied("未确认唯一的继续按钮")
+    return buttons[0]
+
+
+def enter_save(auto, info, out_dir, display):
+    """Check the entrance and progress separately. Never click a coordinate fallback."""
+
+    def frame(stage):
+        screen, rc = inspect_screen(display=display, save_path=out_dir / f"recover_{stage}.png", quiet=False)
+        if rc:
+            raise RecoveryDenied("无法截图")
+        check_screen(screen)
+        return screen
+
+    def click(target):
+        if auto.take_screenshot() is None or not auto.click_element(target, offset=False, model="normal"):
+            raise RecoveryDenied(f"未确认导航按钮 {target}")
+        auto.mouse_to_blank()
+        auto.sleep(2)
+
+    lobby = frame("lobby")
+    if lobby["scene"] != "lobby":
+        raise RecoveryDenied("大厅被遮挡")
+    if not auto.find_element("home/mirror_dungeons_assets.png", take_screenshot=True):
+        click("home/drive_assets.png")
+    if frame("drive")["scene"] != "lobby":
+        raise RecoveryDenied("未到达驾驶席")
+    click("home/mirror_dungeons_assets.png")
+    check_save(info, frame("menu"), dialog=False)
+    click("mirror/road_to_mir/enter_assets.png")
+    dialog = frame("dialog")
+    pos = check_save(info, dialog, dialog=True)
+    info.update(menu_verified_at=time.time(), continue_position=pos)
+    write_json(out_dir / "recovery.json", info)
+    auto.mouse_click(*pos)
+    auto.mouse_to_blank()
+    auto.sleep(2)
+
+    for _ in range(8):
+        d, rc = inspect_screen(display=display, save_path=out_dir / "recover_after.png", quiet=False)
+        if not rc:
+            check_screen(d)
+            landed = d["scene"] == "mirror_map" and d.get("floor_hint") == info["floor"] and "探索状态" not in _words(d)
+            if landed or (d["scene"] == "battle" and d.get("wave_hint")):
+                record_resume(info, out_dir, d["scene"])
+                return
+            if d["scene"] not in ("unknown", "loading", "pause_dialog"):
+                break
+        auto.sleep(1)
+    raise RecoveryDenied("继续后未确认原局落点")
+
+
+def record_resume(info, out_dir, scene):
+    now = time.time()
+    info.update(confirmed_at=now, resumed_scene=scene, gap_sec=round(now - info["last_progress_at"], 2))
+    write_json(out_dir / "recovery.json", info)
+
+
+def same_battle(info, screen, game_start):
+    """A surviving battle must match the last wave and predate this run. No input here."""
+    check_screen(screen)
+    marker = info.get("last_wave_turn")
+    if (
+        info.get("last_scene") not in {"battle", "extreme_battle"}
+        or screen["scene"] != "battle"
+        or not game_start
+        or not info.get("started_at")
+        or game_start > info["started_at"]
+        or not isinstance(marker, (tuple, list))
+        or len(marker) != 3
+        or (info.get("modules_before") or 0) < 10
+        or screen.get("floor_hint") not in (None, info["floor"])
+    ):
+        return False
+    return screen.get("wave_hint") == f"WAVE {marker[0]}/{marker[1]}"
+
+
+def current_game_start():
+    from scripts.ops.watchdog_mirror import scan_procs
+
+    _, games = scan_procs()
+    if len(games) != 1:
+        return None
+    try:
+        return psutil.Process(games[0]).create_time()
+    except psutil.Error:
+        return None

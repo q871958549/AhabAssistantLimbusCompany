@@ -1365,3 +1365,12 @@ def test_shop_observes_only_visible_balances_and_verified_debits(monkeypatch, tm
     assert visit["purchase"] == {"count": 1, "spent": 300}
     assert visit["enhance"] == {"count": 2, "spent": 550}
     assert visit["unconfirmed"] == 0 and shop._decision_floor is None
+
+
+def test_failed_recipe_entry_skips_duplicate_fusion_navigation(monkeypatch):
+    _, shop, _, clicks, *_ = _load_in_shop(monkeypatch)
+    calls = []
+    monkeypatch.setattr(shop, "enter_fuse", lambda: calls.append("enter") or False)
+    monkeypatch.setattr(shop, "fuse_useless_gifts", lambda: calls.append("random"))
+    assert shop.fuse_gift() is False
+    assert calls == ["enter"] and not clicks

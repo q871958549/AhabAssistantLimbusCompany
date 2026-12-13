@@ -24,6 +24,7 @@ from module.expert.progress_watchdog import (  # noqa: E402
     build_handoff_packet,
     write_handoff_packet,
 )
+from scripts.ops import mirror_recovery as recovery  # noqa: E402
 from scripts.ops.mirror_decisions import DecisionLedger, compact_decisions  # noqa: E402
 from scripts.ops.mirror_report import review_cycle  # noqa: E402
 
@@ -243,7 +244,15 @@ def _run_exclusively(args: argparse.Namespace) -> int:
         if others:
             _emit(f"[RUNNER_BUSY] Active controller PIDs: {others}")
             return os.EX_TEMPFAIL
-        return _run_cycle(args)
+        try:
+            return _run_cycle(args)
+        except recovery.RecoveryDenied as exc:
+            _emit(f"[RECOVERY_STOP] {exc}")
+            if args.out_dir:
+                from scripts.ops.mirror_state import write_json
+                write_json(Path(args.out_dir) / "cycle_summary.json", dict(mode=args.mode, team=args.team,
+                    outcome="recovery_denied", error_detail=str(exc), timestamp=time.strftime("%Y-%m-%d %H:%M:%S")))
+            return 22
 
 
 def _attach_stdout_logger() -> None:
@@ -508,6 +517,7 @@ def main() -> int:
     parser.add_argument("--observe-gift", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--start-floor", type=int, default=0)
     parser.add_argument("--resume-in-place", action="store_true")
+    parser.add_argument("--recover-from", type=Path, help="Require the same saved dungeon after an interruption")
     parser.add_argument("--min-modules", type=int, default=10)
     parser.add_argument("--max-minutes", type=float, default=55.0)
     parser.add_argument("--display", default=":2", help="Isolated X11 display (default: :2)")
@@ -516,7 +526,11 @@ def main() -> int:
         default=None,
         help="Output telemetry/screenshot directory (default: logs/ops/run_<timestamp>)",
     )
-    return _run_exclusively(parser.parse_args())
+    args = parser.parse_args()
+    if args.recover_from and (args.resume_in_place or args.start_floor):
+        parser.error("Recovery resolves its own floor and requires a verified save")
+    args.min_modules = max(10, args.min_modules)
+    return _run_exclusively(args)
 
 
 def _run_cycle(args: argparse.Namespace) -> int:
@@ -558,7 +572,21 @@ def _run_cycle(args: argparse.Namespace) -> int:
     stam_max: int | None = None
     shot_before = None
 
-    if not args.resume_in_place:
+    resume = None
+    if args.recover_from:
+        resume = recovery.checkpoint(args.recover_from, args.mode, args.team, args.starlight_preset)
+        args.start_floor = resume["floor"]
+        initial, rc = recovery.inspect_screen(display=args.display, no_save=True, quiet=False)
+        if rc:
+            raise recovery.RecoveryDenied("续局前无法读取画面")
+        recovery.check_screen(initial)
+        if initial["scene"] != "lobby":
+            if not recovery.same_battle(resume, initial, recovery.current_game_start()):
+                raise recovery.RecoveryDenied("未确认同一局战斗或空闲大厅")
+            args.resume_in_place = True
+            modules_before = resume["modules_before"]
+            recovery.record_resume(resume, out_dir, "battle")
+    if not args.resume_in_place and not resume:
         auto_scene = _detect_in_dungeon_resume_scene()
         if auto_scene is not None:
             _emit(f"[AUTO_RESUME] 检测到游戏当前停在镜牢内页面 (scene={auto_scene})，自动切换为原地续跑，跳过返回大厅")
@@ -586,9 +614,6 @@ def _run_cycle(args: argparse.Namespace) -> int:
             shot_resume = ScreenShot.take_screenshot(gray=False)
             if shot_resume is not None:
                 shot_resume.save(out_dir / "resume_before.png")
-                rw, rh = shot_resume.size
-                del rw
-                r_scale = rh / 1440.0
                 r_res = ocr.run(np.asarray(shot_resume.convert("RGB")))
                 r_txts_raw = getattr(r_res, "txts", None)
                 r_boxes_raw = getattr(r_res, "boxes", None)
@@ -605,7 +630,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
                             )
                             break
                     if cont_pos is None:
-                        cont_pos = (int(round(1280 * r_scale)), int(round(928 * r_scale)))
+                        raise recovery.RecoveryDenied("未读到继续按钮，保留进度页")
                     auto.mouse_click(cont_pos[0], cont_pos[1])
                     _emit(f"[RESUME_IN_PLACE] Dismissed pause dialog via 继续 pos={cont_pos}")
                     time.sleep(0.8)
@@ -673,6 +698,10 @@ def _run_cycle(args: argparse.Namespace) -> int:
             _emit(f"[CYCLE_SUMMARY] {json.dumps(summary, ensure_ascii=False)}")
             return 20
 
+    if resume and not args.resume_in_place:
+        recovery.enter_save(auto, resume, out_dir, args.display)
+        _emit(f"[RECOVERY] source={resume['source']} floor={args.start_floor} team={args.team}")
+
     # In-memory Mirror configuration (never modify config.yaml)
     cfg.unsaved_set_value("hard_mirror", args.mode != "farm_normal")
     cfg.endless_15f_mode = args.mode == "endless_15f"
@@ -699,7 +728,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
         team_setting.defense_for_solo = False
 
     opening_bonus = list(_STARLIGHT_PRESETS[args.starlight_preset])
-    opening_cost = sum(_STARLIGHT_BONUS_COSTS[i] * int(opening_bonus[i]) for i in range(10))
+    opening_cost = 0 if resume or args.resume_in_place else sum(_STARLIGHT_BONUS_COSTS[i] * int(opening_bonus[i]) for i in range(10))
     team_setting.opening_bonus = opening_bonus
     team_setting.use_starlight = False
     team_setting.shop_fuse_use_starlight = False
@@ -730,6 +759,11 @@ def _run_cycle(args: argparse.Namespace) -> int:
     m.shop.expert_advisor = m.expert_advisor
     m.shop.endless_rich_shop = args.mode == "endless_15f"
     m.settle_on_hopeless = True
+    if resume:
+        m.entry_starlight = resume["entry_starlight"]
+        # An interrupted late boss should get the monitored clash controller on re-entry.
+        if args.start_floor >= 5:
+            m._force_extreme_next_battle = True
     m._entry_starlight_shot_path = str(out_dir / "starlight_entry.png")
     if int(args.start_floor) > 0:
         m.floor = int(args.start_floor)
@@ -746,6 +780,8 @@ def _run_cycle(args: argparse.Namespace) -> int:
     watch_battles(m, battle_events)
 
     provisional_summary = {
+        "recovery": resume,
+        "entry_starlight": m.entry_starlight,
         "mode": args.mode,
         "team": team_num,
         "start_floor": int(args.start_floor),
@@ -861,7 +897,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
         outcome = "display_lost"
         error_detail = str(exc)
     except Exception as exc:
-        outcome = f"exception:{type(exc).__name__}"
+        outcome = f"exception:{type(exc).__name__}" if socket_path.exists() else "display_lost"
         error_detail = str(exc)
     finally:
         auto.take_screenshot = orig_take
@@ -891,6 +927,8 @@ def _run_cycle(args: argparse.Namespace) -> int:
         pass
 
     summary = {
+        "recovery": resume,
+        "start_floor": args.start_floor,
         "mode": args.mode,
         "team": team_num,
         "starlight_preset": args.starlight_preset,

@@ -326,6 +326,11 @@ class MirrorExpertAdvisor:
             early_bonus = 0.0
             if resolved_floor <= 5 and raw_name:
                 base_danger = self._lookup_pack_base_danger(pack_names[idx])
+                # Later-floor losses are shared across teams and difficulties.
+                # Retain a tie-break cost, but do not let that history push a
+                # known low-risk farm offer below the refresh line by itself.
+                if hard_mode and base_danger is not None and base_danger <= 10.0:
+                    learned_danger = min(learned_danger, max(0.0, 18.0 - base_danger))
                 if base_danger is None or base_danger <= 10.0:
                     early_synergy_tokens = (
                         "地狱鸡",

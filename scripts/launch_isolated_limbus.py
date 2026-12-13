@@ -20,6 +20,7 @@ from module.automation.isolated_display import (  # noqa: E402
     detect_limbus_isolated_display,
     format_steam_launch_options,
 )
+from scripts.ops import game_runtime  # noqa: E402
 
 LIMBUS_APP_ID = "1973530"
 
@@ -252,7 +253,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--detect", action="store_true", help="探测当前是否已有隔离显示器中的 Limbus 实例")
     parser.add_argument("--launch", action="store_true", help="通过 gamescope + SteamLinuxRuntime 拉起 Limbus Company")
     parser.add_argument("--skip-update-check", action="store_true", help="跳过启动前 Steam manifest 更新门控")
-    parser.add_argument("--update-only", action="store_true", help="仅检查并等待 Steam 更新完成，不启动游戏")
+    parser.add_argument("--renderer", choices=("d3d11", "default"), default=os.getenv("AALC_RENDERER", "d3d11"))
+    parser.add_argument("--update-only", "--ensure-updated", action="store_true", help="仅检查并等待 Steam 更新完成，不启动游戏")
     parser.add_argument("--game-width", type=int, default=2560)
     parser.add_argument("--game-height", type=int, default=1440)
     parser.add_argument("--output-width", type=int, default=1920)
@@ -288,6 +290,12 @@ def main(argv: list[str] | None = None) -> int:
         )
         if not args.launch:
             return 0
+
+    from scripts.ops.watchdog_mirror import scan_procs
+
+    if scan_procs()[1]:
+        sys.stderr.write("已有游戏进程，拒绝重复启动。\n")
+        return os.EX_TEMPFAIL
 
     if shutil.which("gamescope") is None:
         sys.stderr.write("错误：未找到 gamescope，无法启动隔离显示器。\n")
@@ -375,17 +383,12 @@ def main(argv: list[str] | None = None) -> int:
         child_cmd = ["python3", str(proton_bin), "waitforexitandrun", str(exe_path)]
 
     cmd = gs_args + ["--"] + child_cmd
-    log_path = Path("/tmp/gamescope_limbus.log")
-    with log_path.open("w", encoding="utf-8") as log_f:
-        subprocess.Popen(
-            cmd,
-            env=env,
-            cwd=str(exe_path.parent),
-            stdout=log_f,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
-    sys.stdout.write(f"已后台启动 gamescope 隔离 Limbus 实例（日志 {log_path}）：{' '.join(cmd)}\n")
+    try:
+        proc = game_runtime.launch(cmd, env, exe_path.parent, compat_dir, args.renderer)
+    except BlockingIOError:
+        sys.stderr.write("另一启动程序正在运行，保留现有实例。\n")
+        return os.EX_TEMPFAIL
+    sys.stdout.write(f"已后台启动 gamescope pid={proc.pid} renderer={args.renderer} 记录位置 {game_runtime.STATE}\n")
     return 0
 
 

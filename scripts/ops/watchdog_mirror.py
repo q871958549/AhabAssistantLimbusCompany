@@ -144,11 +144,17 @@ def relaunch_game() -> bool:
     """
 
     def _once() -> tuple[int, str]:
-        subprocess.run(
-            ["systemctl", "--user", "stop", "--no-block", f"{GAME_SCOPE_UNIT}.scope"],
-            capture_output=True,
-            check=False,
-        )
+        # Never tear down a newly recovered game while a previous scope drains.
+        for _ in range(20):
+            if scan_procs()[1]:
+                return 1, "Existing game detected, no relaunch"
+            unit = subprocess.run(["systemctl","--user","is-active",f"{GAME_SCOPE_UNIT}.scope"],
+                                  capture_output=True, text=True, check=False)
+            if unit.stdout.strip() in {"inactive", "failed", "unknown"}:
+                break
+            time.sleep(.5)
+        else:
+            return 1, "Previous gamescope still active"
         proc = subprocess.run(
             [
                 "systemd-run", "--user", "--scope", "--quiet",

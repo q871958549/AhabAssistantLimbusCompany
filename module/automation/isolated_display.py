@@ -54,7 +54,11 @@ def detect_limbus_isolated_display(
         except OSError:
             continue
         cand_display = env.get("DISPLAY", "").strip()
-        if not cand_display or cand_display == host:
+        # A worker may already be on the target display. Only a confirmed
+        # gamescope process may override the implicit host exclusion.
+        same_target = (host_display is None and env.get("GAMESCOPE_WAYLAND_DISPLAY")
+                       and os.environ.get("AALC_ISOLATED_DISPLAY") == cand_display)
+        if not cand_display or (cand_display == host and not same_target):
             continue
         if proc_root == Path("/proc") and cand_display.startswith(":"):
             disp_num = cand_display[1:].split(".", 1)[0]

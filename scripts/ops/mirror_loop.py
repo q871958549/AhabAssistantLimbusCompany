@@ -32,6 +32,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -612,11 +613,11 @@ def ensure_game_and_start(state: dict) -> bool:
         # 已有 runner 在跑（人工拉起或竞态）：直接采纳
         log("STARTING：检测到存活 runner，采纳为当前轮")
         return True
-    if not games or not game_in_loop_scope(games):
-        if games:
-            log("STARTING：游戏存活但不在独立 scope，re-home（终止后重拉）")
-            kill_game_chain()
-            games = []
+    if games and not game_in_loop_scope(games):
+        log("检测到其他会话的游戏，暂停自动接管")
+        state.update(phase="STALLED", wait_reason="游戏不属于当前独立会话")
+        return False
+    if not games:
         if not wd.relaunch_game():
             fails = int(state.get("consecutive_relaunch_fail", 0)) + 1
             state["consecutive_relaunch_fail"] = fails
@@ -662,10 +663,10 @@ def _launch_runner(state: dict, *, resume_floor: int | None = None) -> bool:
     args = list(wd.RUNNER_ARGS)
     if resume_floor is not None:
         args.extend(["--start-floor", str(resume_floor), "--resume-in-place"])
-    inner = (
-        f"exec {wd.PY} {wd.RUNNER_SCRIPT} {' '.join(args)} "
-        f"--out-dir {out_dir} >> {log_path} 2>&1"
-    )
+    elif state.get("recover_from"):
+        args.extend(["--recover-from", state["recover_from"]])
+    command = shlex.join([str(wd.PY), str(wd.RUNNER_SCRIPT), *args, "--out-dir", str(out_dir)])
+    inner = f"exec {command} >> {shlex.quote(str(log_path))} 2>&1"
     cmd = [
         "systemd-run", "--user", "--collect", "--quiet",
         f"--unit={RUNNER_UNIT}",
@@ -680,6 +681,7 @@ def _launch_runner(state: dict, *, resume_floor: int | None = None) -> bool:
     time.sleep(2)
     active = _run(["systemctl", "--user", "is-active", RUNNER_UNIT], timeout=30).stdout.strip()
     commit = _run([*GIT, "rev-parse", "HEAD"]).stdout.strip()
+    state.pop("recover_from", None)
     state["run_dir"] = str(out_dir)
     state["run_started_at"] = time.time()
     state["commit_at_launch"] = commit
@@ -711,6 +713,17 @@ def _handle_runner_dead(state: dict, now: float, *, game_lost: bool = False) -> 
             review.write_json(run_dir / "cycle_summary.json", summary)
     previous = state.pop("previous_issue", None)
     prior = int(state.get("infra_strikes", 0))
+    from scripts.ops.mirror_recovery import INTERRUPTED, RecoveryDenied, checkpoint
+
+    if run_dir and summary.get("mode") == "endless_15f" and summary.get("outcome") in INTERRUPTED:
+        try:
+            checkpoint(run_dir, "endless_15f", 2, "full_3")
+        except RecoveryDenied as exc:
+            summary["resume_checked"] = False
+            state["wait_reason"] = str(exc)
+        else:
+            summary["resume_checked"] = True
+            state["recover_from"] = str(run_dir)
     action = review.recovery_action(summary, previous, prior)
     key = review.issue_key(summary)
     log(f"RUNNING：{key} → {action}")
@@ -725,7 +738,12 @@ def _handle_runner_dead(state: dict, now: float, *, game_lost: bool = False) -> 
         state["previous_issue"] = key
         state["infra_strikes"] = prior + 1
         if action == "STALLED":
-            notify_executor(f"[AALC 镜牢] 基建类失败连击 {prior + 1} 次（{key}），已暂停")
+            if summary.get("outcome") in {"stopped_low_modules", "recovery_denied"} or summary.get("resume_checked") is False:
+                reason = state.get("wait_reason") or summary.get("error_detail") or key
+                state["wait_reason"] = str(reason)[:200]
+                notify_executor(f"[AALC 镜牢] 已暂停，{state['wait_reason']}")
+            else:
+                notify_executor(f"[AALC 镜牢] 基建类失败连击 {prior + 1} 次（{key}），已暂停")
     return action
 
 
@@ -861,7 +879,7 @@ def tick() -> int:
     if phase in ("BOOTSTRAP", "STARTING"):
         if ensure_game_and_start(state):
             state["phase"] = "RUNNING"
-        else:
+        elif state.get("phase") != "STALLED":
             state["phase"] = "STARTING"
         save_state(state)
         return 0
@@ -1046,7 +1064,7 @@ def tick() -> int:
         if new_phase == "STARTING":
             if ensure_game_and_start(state):
                 state["phase"] = "RUNNING"
-            else:
+            elif state.get("phase") != "STALLED":
                 state["phase"] = "STARTING"
         save_state(state)
         return 0

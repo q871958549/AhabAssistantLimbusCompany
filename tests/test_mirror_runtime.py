@@ -1,0 +1,228 @@
+"""No real input, game processes, or network in the recovery and graphics gates."""
+
+from __future__ import annotations
+
+import io
+from types import SimpleNamespace
+
+import pytest
+
+from module.automation.isolated_display import detect_limbus_isolated_display
+from scripts.ops import farm_chain as farm
+from scripts.ops import game_runtime as runtime
+from scripts.ops import mirror_loop as loop
+from scripts.ops import mirror_recovery as recovery
+from scripts.ops import mirror_review as review
+from scripts.ops import relaunch_and_login as login
+from scripts.ops.mirror_state import read_json, write_json
+
+
+def test_renderer_switch_and_safe_local_log_path(tmp_path):
+    target = tmp_path / "x y.pipe"
+    forced = runtime.player_args("d3d11", target)
+    assert forced[0] == "-force-d3d11" and forced[-2] == "-logFile"
+    assert forced[-1].startswith("Z:") and forced[-1].endswith("x y.pipe")
+    assert runtime.player_args("default", target) == forced[1:]
+    with pytest.raises(ValueError):
+        runtime.player_args("other", target)
+
+
+def test_log_retention_noise_and_crash_sample(tmp_path):
+    log = tmp_path / "pfx/drive_c/users/steamuser/AppData/LocalLow/ProjectMoon/LimbusCompany/Player.log"
+    log.parent.mkdir(parents=True)
+    log.write_text("Version: Direct3D 12\nCrash!!!\n")
+    dump = (
+        tmp_path / "pfx/drive_c/users/steamuser/AppData/Local/Temp/ProjectMoon/LimbusCompany/Crashes/Crash_1/crash.dmp"
+    )
+    dump.parent.mkdir(parents=True)
+    dump.write_bytes(b"fixture")
+    root = tmp_path / "runtime"
+    data = (
+        b"Initialize engine version: 6000.3.12f1\nVersion:  Direct3D 11.0 [level 11.1]\n"
+        + b"Material A doesn't have _Stencil property\n" * 5000
+        + b"Fatal error: initial\n"
+        + b"other messages\n" * 200
+        + b"Crash!!!\nPrimary child shut down!\n"
+    )
+    runtime.capture(io.BytesIO(data), tmp_path, "d3d11", root=root, limit=400)
+    (s,) = read_json(root / "sessions.json")["sessions"]
+    assert s["previous"]["renderer"] == "Direct3D 12" and s["previous"]["crashed"]
+    assert s["observed"] == "Direct3D 11" and s["suppressed"] == 5000
+    assert s["first_signal"]["message"] == "Fatal error: initial" and s["crash_at"] <= s["ended_at"]
+    assert s["signals"][-1]["message"] == "Primary child shut down!"
+    files = list(root.glob("player.log*"))
+    assert len(files) == 4 and sum(p.stat().st_size for p in files) <= 1600
+    assert dump.read_bytes() == b"fixture" and log.read_text().endswith("Crash!!!\n")
+
+
+def test_detect_reuses_own_isolated_display_only_with_gamescope(tmp_path, monkeypatch):
+    p = tmp_path / "123"
+    p.mkdir()
+    (p / "cmdline").write_bytes(b"LimbusCompany.exe\x00")
+    monkeypatch.setenv("DISPLAY", ":2")
+    monkeypatch.setenv("AALC_ISOLATED_DISPLAY", ":2")
+    (p / "environ").write_bytes(b"DISPLAY=:2\x00")
+    assert detect_limbus_isolated_display(proc_root=tmp_path) is None
+    (p / "environ").write_bytes(b"DISPLAY=:2\x00GAMESCOPE_WAYLAND_DISPLAY=game\x00")
+    assert detect_limbus_isolated_display(proc_root=tmp_path) == ":2"
+    assert detect_limbus_isolated_display(host_display=":2", proc_root=tmp_path) is None
+
+
+def test_login_never_attaches_to_different_display(tmp_path, monkeypatch):
+    monkeypatch.setattr(login.subprocess, "run", lambda *a, **kw: SimpleNamespace(returncode=0, stdout="DISPLAY=:3"))
+    monkeypatch.setattr(login.subprocess, "Popen", lambda *a, **kw: pytest.fail("no second game"))
+    assert not login.launch_and_detect(tmp_path, ":2")
+    assert not login.find_btn([("确认购买", 200, 300)], ["确认"], 2560, 1440)
+
+
+def _checkpoint(path, mode="farm_hard", outcome="timeout", **changes):
+    team = 1 if mode == "farm_hard" else 2
+    s = dict(
+        mode=mode,
+        outcome=outcome,
+        team=team,
+        starlight_preset="value" if team == 1 else "full_3",
+        max_floor=5,
+        entry_starlight=500,
+        modules_before=87,
+        modules_after=87,
+    )
+    write_json(path / "cycle_summary.json", s | changes)
+    write_json(
+        path / "last_progress.json",
+        dict(floor=5, scene="battle", started_at=100, last_progress_at=500, battle={"last_wave_turn": [1, 1, 30]}),
+    )
+    return s | changes
+
+
+def _live(scene, *words):
+    return dict(
+        source="live_display",
+        display_alive=True,
+        scene=scene,
+        floor_hint=5,
+        danger_flags=[],
+        processes={"ops_runners": [], "limbus": [{"pid": 123}]},
+        image_size=(2560, 1440),
+        ocr_items=[dict(text=w, cx=1281, cy=796) for w in words] + [dict(text="500", cx=2314, cy=230)],
+    )
+
+
+SAVE = ("探索状态", "西西弗之镜第5层", "绞丝结线[HARD]", "进入")
+DIALOG = (*SAVE, "迷宫进度", "继续", "终止探索", "取消")
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        dict(outcome="completed"),
+        dict(team=2),
+        dict(max_floor=4),
+        dict(modules_after=82),
+        dict(modules_after=9),
+        dict(recovery={"floor": 5, "attempt": 2}),
+    ],
+)
+def test_invalid_checkpoint_never_becomes_a_new_run(tmp_path, bad):
+    _checkpoint(tmp_path, **bad)
+    with pytest.raises(recovery.RecoveryDenied):
+        recovery.checkpoint(tmp_path, "farm_hard", 1, "value")
+
+
+def test_restore_after_crash_checks_menu_continue_and_landing(monkeypatch, tmp_path):
+    _checkpoint(tmp_path, outcome="display_lost")
+    info = recovery.checkpoint(tmp_path, "farm_hard", 1, "value")
+    frames = iter(
+        [
+            _live("lobby"),
+            _live("lobby"),
+            _live("mirror_map", *SAVE),
+            _live("pause_dialog", *DIALOG),
+            _live("loading"),
+            _live("mirror_map", "正在探索第5层"),
+        ]
+    )
+    monkeypatch.setattr(recovery, "inspect_screen", lambda **kw: (next(frames), 0))
+    calls = []
+    auto = SimpleNamespace(
+        take_screenshot=lambda: True,
+        find_element=lambda *a, **kw: False,
+        click_element=lambda t, **kw: calls.append(t) or True,
+        sleep=lambda n: None,
+        mouse_click=lambda *xy: calls.append(xy),
+        mouse_to_blank=lambda: None,
+    )
+    recovery.enter_save(auto, info, tmp_path, ":2")
+    assert calls == [
+        "home/drive_assets.png",
+        "home/mirror_dungeons_assets.png",
+        "mirror/road_to_mir/enter_assets.png",
+        (1281, 796),
+    ]
+    receipt = read_json(tmp_path / "recovery.json")
+    assert receipt["attempt"] == 1 and receipt["resumed_scene"] == "mirror_map" and receipt["team"] == 1
+
+
+@pytest.mark.parametrize("change", ["floor", "button", "two_buttons", "modal", "account", "offline", "other_runner"])
+def test_mismatched_or_unknown_dialog_is_never_confirmed(tmp_path, change):
+    _checkpoint(tmp_path)
+    info = recovery.checkpoint(tmp_path, "farm_hard", 1, "value")
+    d = _live("pause_dialog", *DIALOG)
+    if change == "floor":
+        d["floor_hint"] = 4
+    if change == "button":
+        d["ocr_items"] = [i for i in d["ocr_items"] if i["text"] != "继续"]
+    if change == "two_buttons":
+        d["ocr_items"].append(dict(text="继续", cx=1280, cy=790))
+    if change == "modal":
+        d["ocr_items"].append(dict(text="确认购买", cx=1220, cy=680))
+    if change == "account":
+        d["ocr_items"][-1]["text"] = "655"
+    if change == "offline":
+        d["source"] = "screenshot"
+    if change == "other_runner":
+        d["processes"]["ops_runners"] = [{"pid": 456}]
+    with pytest.raises(recovery.RecoveryDenied):
+        recovery.check_save(info, d, dialog=True)
+
+
+def test_in_place_continuation_requires_same_session_and_wave(tmp_path):
+    _checkpoint(tmp_path, outcome="stuck_battle_timeout")
+    info = recovery.checkpoint(tmp_path, "farm_hard", 1, "value")
+    screen = _live("battle", "胜率") | {"wave_hint": "WAVE 1/1"}
+    assert recovery.same_battle(info, screen, 90)
+    assert not recovery.same_battle(info, screen, 110)
+    assert not recovery.same_battle(info, dict(screen, wave_hint="WAVE 2/3"), 90)
+    assert not recovery.same_battle(info, dict(screen, scene="unknown"), 90)
+
+
+def test_reload_after_loss_respects_pause_and_never_relaunches_existing_game(monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setattr(loop, "STATE_PATH", tmp_path / "coordinator.json")
+    write_json(loop.STATE_PATH, {"phase": "PAUSED"})
+    stamp = loop.STATE_PATH.stat().st_mtime_ns
+    monkeypatch.setattr(loop.wd, "scan_procs", lambda: ([], []))
+    monkeypatch.setattr(loop, "_runner_slot_available", lambda: True)
+    monkeypatch.setattr(loop.wd, "relaunch_game", lambda: calls.append("login") or True)
+    monkeypatch.setattr(farm, "Path", lambda p: tmp_path / "no-display")
+    assert not farm.recover_game_if_lost(stamp - 1)
+    assert farm.recover_game_if_lost(stamp)
+    monkeypatch.setattr(loop.wd, "scan_procs", lambda: ([], [900]))
+    assert farm.recover_game_if_lost(stamp)
+    assert calls == ["login"]
+
+
+@pytest.mark.parametrize("outcome", ["timeout", "game_lost", "display_lost"])
+def test_15f_recovery_can_only_reuse_a_checked_attempt(tmp_path, monkeypatch, outcome):
+    run = tmp_path / "run_a"
+    _checkpoint(run, mode="endless_15f", outcome=outcome)
+    monkeypatch.setattr(loop, "log", lambda *a: None)
+    monkeypatch.setattr(loop, "notify_executor", lambda *a: None)
+    s = {"run_dir": str(run)}
+    assert loop._handle_runner_dead(s, 100) == "STARTING"
+    assert s["recover_from"] == str(run)
+    assert review.replay_case(read_json(run / "review-case.json"))
+    _checkpoint(run, mode="endless_15f", outcome=outcome, team=1)
+    assert loop._handle_runner_dead({"run_dir": str(run)}, 200) == "STALLED"
+    assert review.replay_case(read_json(run / "review-case.json"))
+    assert review.recovery_action({"outcome": "stopped_low_modules"}, None) == "STALLED"

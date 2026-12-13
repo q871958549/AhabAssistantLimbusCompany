@@ -42,6 +42,9 @@ def launch_and_detect(out_dir: Path, display: str) -> bool:
         check=False,
     )
     if probe.returncode == 0:
+        if not probe.stdout.strip().endswith(f"DISPLAY={display}"):
+            _emit("STATUS=WRONG_DISPLAY")
+            return False
         _emit(f"Reusing active isolated display: {probe.stdout.strip()}")
         return True
     with relaunch_log.open("w", encoding="utf-8") as log_f:
@@ -65,6 +68,9 @@ def launch_and_detect(out_dir: Path, display: str) -> bool:
             check=False,
         )
         if r.returncode == 0:
+            if not r.stdout.strip().endswith(f"DISPLAY={display}"):
+                _emit("STATUS=WRONG_DISPLAY")
+                return False
             _emit(f"Detected isolated display after {(i + 1) * 3}s: {r.stdout.strip()}")
             return True
         time.sleep(3)
@@ -107,14 +113,6 @@ def find_btn(
             if "清除" in txt or "语言" in txt or "放弃" in txt or "abandon" in txt.lower():
                 continue
             if txt.strip().lower() == label.lower():
-                return (txt, cx, cy)
-    for label in exact_labels:
-        for txt, cx, cy in pairs:
-            if cy > int(h * max_y_frac):
-                continue
-            if "清除" in txt or "语言" in txt or "放弃" in txt or "abandon" in txt.lower():
-                continue
-            if label.lower() in txt.lower() and len(txt.strip()) <= max(8, len(label) + 4):
                 return (txt, cx, cy)
     return None
 
@@ -178,6 +176,10 @@ def main() -> int:
 
         has_lobby_cn = "玻璃窗" in joined and "驾驶席" in joined
         has_abandon = "放弃" in joined or "abandon" in low
+        if has_abandon or any(k in joined for k in ("购买", "消耗狂气", "退出游戏", "是否清除", "是否删除", "迷宫进度")):
+            img.save(diag_lobby)
+            _emit("STATUS=UNSAFE_DIALOG")
+            return EXIT_LOGIN_TIMEOUT
 
         if (
             "当前游戏客户端不是最新版本" in joined
@@ -213,7 +215,7 @@ def main() -> int:
         can_click = (time.monotonic() - last_click_ts) >= 8.0
 
         # 1. In-game download / update confirmation modal
-        if (any(k in joined for k in ("下载", "更新", "资源")) or "download" in low) and (not has_abandon):
+        if ("下载" in joined or "download" in low) and any(k in low for k in ("更新", "资源", "mb", "gb")):
             btn = find_btn(pairs, ["确认", "确定", "Confirm", "OK"], w, h)
             if btn and can_click:
                 _emit(f"t={elapsed:.0f}s Clicking download modal btn={btn}")
@@ -227,30 +229,22 @@ def main() -> int:
             continue
 
         # 2. Notice / event / login popup (with Lobby possibly visible underneath)
-        if (
-            any(k in joined for k in ("公告", "今日不再显示", "领取", "通知", "签到", "补偿", "奖励"))
-            or (has_lobby_cn and ("关闭" in joined or "确认" in joined or "确定" in joined))
-        ) and (not has_abandon):
-            btn = find_btn(pairs, ["关闭", "领取", "确认", "确定", "OK", "Close"], w, h)
+        if any(k in joined for k in ("公告", "今日不再显示", "签到奖励", "登录奖励", "维护补偿")):
+            btn = find_btn(pairs, ["关闭", "领取", "Close"], w, h)
             if btn and can_click:
                 _emit(f"t={elapsed:.0f}s Dismissing popup btn={btn}")
                 auto.mouse_click(btn[1], btn[2])
                 last_click_ts = time.monotonic()
                 last_action = f"popup:{btn[0]}"
-            elif can_click and not btn:
-                sx, sy = max(40, int(w * 0.04)), max(120, int(h * 0.22))
-                _emit(f"t={elapsed:.0f}s Dismissing popup via safe edge ({sx},{sy}) texts={joined[:160]}")
-                auto.mouse_click(sx, sy)
-                last_click_ts = time.monotonic()
-                last_action = "popup_edge"
             time.sleep(5)
             continue
 
         # 3. Title screen
         if (
-            ("touchtostart" in nospc or "点击屏幕" in joined or "点击开始" in joined or "steam" in low)
+            ("touchtostart" in nospc or "点击屏幕" in joined or "点击开始" in joined or ("steam" in low and "清除所有缓存" in joined and "选择自定义语言" in joined))
             and (not has_lobby_cn)
             and (not has_loading)
+            and (not has_modal_words)
         ):
             if can_click:
                 cx, cy = w // 2, h // 2

@@ -83,8 +83,12 @@ def issue_key(summary: dict) -> str:
 
 def recovery_action(summary: dict, previous_issue: str | None, prior_strikes: int = 0) -> str:
     outcome = str(summary.get("outcome") or "missing_summary")
-    if outcome == "stopped_low_modules":
-        return "COOLDOWN"
+    if outcome in {"recovery_denied", "stopped_low_modules"}:
+        return "STALLED"
+    if summary.get("resume_checked") is False:
+        return "STALLED"
+    if summary.get("resume_checked") is True and outcome in {"game_lost","display_lost","timeout","stuck_battle_timeout"}:
+        return "STARTING" if prior_strikes + 1 < MAX_CONSECUTIVE else "STALLED"
     if outcome in {"completed", "timeout", "hopeless_settled", "hopeless_forfeit_failed", "forfeited"}:
         return "HANDOFF"
     if outcome.startswith("stuck_") or issue_key(summary) == previous_issue:
@@ -101,6 +105,7 @@ def save_case(run_dir: Path, summary: dict, commit: str | None, previous_issue: 
         "run": run_dir.name,
         "commit": commit,
         "issue": issue_key(summary),
+        "resume_checked": summary.get("resume_checked"),
         "previous_issue": previous_issue,
         "prior_strikes": prior_strikes,
         "outcome": summary.get("outcome"),

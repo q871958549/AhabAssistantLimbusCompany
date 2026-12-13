@@ -213,3 +213,14 @@ def test_shop_path_needs_matching_map_count_or_high_funds(monkeypatch, tmp_path)
     monkeypatch.setattr(roads.auto, "find_text_element", lambda *a, **kw: 1 / 0)
     assert roads.plan_keyboard_step(advisor, 13, map_alive=11) == "U"
     assert saved[-1]["request"]["cost"] == 0
+
+
+def test_hard_farm_does_not_refresh_safe_first_screen_due_to_old_loss(monkeypatch, tmp_path):
+    advisor = _advisor(monkeypatch, tmp_path)
+    advisor.watchdog.memory["pack_danger_overrides"] = {"经验记忆": 40.0}
+    offers = ["O 迎宝 Spring Cultivation ", "自以为", "经验", "号线", "清扫"]
+    assert advisor.choose_theme_pack(5, True, offers, [-5] * 5, 3) == (2, False)
+    assert advisor.watchdog.extra_pack_danger("经验") == 40.0
+    # An explicit player blacklist and higher-floor risk are still honored.
+    assert advisor.choose_theme_pack(5, True, offers, [-5, -5, -99, -5, -5], 3)[0] != 2
+    assert advisor.choose_theme_pack(12, True, offers, [-5] * 5, 3) != (2, False)

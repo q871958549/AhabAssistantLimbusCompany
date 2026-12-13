@@ -1505,7 +1505,10 @@ class Shop:
             if g[0] in target_systems:
                 system_gifts.append(gift)
 
-        self.enter_fuse()
+        if self.enter_fuse() is False:
+            # No verified fusion screen. Repeating the same navigation for
+            # random fusion immediately would also risk spending recipe items.
+            return False
 
         max_fuse_rounds = 20
         for _fuse_round in range(max_fuse_rounds):
@@ -1739,7 +1742,8 @@ class Shop:
     def fuse_gift(self):
         # 优先合成固定公式体系饰品（如血雾、镇魂等），避免素材/经费被随机合成消耗
         if self.fuse_switch and not self.only_aggressive_fuse and not self.do_not_system_fuse:
-            self.fuse_system_gifts()
+            if self.fuse_system_gifts() is False:
+                return False
             auto.mouse_click_blank(times=1)
         # 激进合成
         if self.fuse_aggressive_switch and not self.only_system_fuse:
