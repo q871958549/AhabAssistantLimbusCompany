@@ -610,6 +610,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
     shot_before = None
 
     resume = None
+    reload_requested = args.resume_in_place and not args.recover_from
     loss = None
     if args.check_after_loss:
         loss = read_json(args.check_after_loss / "cycle_summary.json")
@@ -822,6 +823,15 @@ def _run_cycle(args: argparse.Namespace) -> int:
         # An interrupted late boss should get the monitored clash controller on re-entry.
         if args.start_floor >= 5:
             m._force_extreme_next_battle = True
+    elif (reload_requested and args.mode == "endless_15f" and team_num == 2 and args.starlight_preset == "full_3"
+          and out_dir.parent.resolve() == (ROOT / "logs/ops/mirror_loop").resolve()):
+        history = recovery.restore_reload(m.expert_advisor, out_dir, args.start_floor)
+        if history:
+            advisor_source = history["source"]
+            modules_before = history["modules_before"]
+            m.entry_starlight = history["entry_starlight"]
+            m.shop.skip_skill_floor = history["skip_skill_floor"]
+            _emit(f"[RELOAD] restored opening and advisor history from {advisor_source}")
     m.observe_receipt = lambda shot: capture_receipt(m, out_dir, shot)
     if args.mode == "farm_hard" and (resume or not args.start_floor):
         m.observe_offer = lambda shot: capture_offer(out_dir, shot)

@@ -341,6 +341,56 @@ def _advisor(tmp_path):
     return MirrorExpertAdvisor(memory_path=tmp_path / "memory.json")
 
 
+@pytest.mark.parametrize("condition", [
+    "clean", "recovery", "missing_record", "stale", "later_job", "wrong_floor", "wrong_preset", "new_game",
+    "settled", "in_shop", "same_time_battle", "different_resource", "bad_ledger", "old_capture", "already_active",
+])
+def test_only_the_adjacent_completed_dispatch_can_transfer_history_on_reload(tmp_path, monkeypatch, condition):
+    import os
+
+    root = tmp_path / "mirror_loop"
+    source = root / "run_20261214_032450"
+    target = root / "run_20261214_033758"
+    adj = _advisor(tmp_path)
+    ledger = dict(adj.trial_ledger, max_hp_pct=34, offense_level=3)
+    header = dict(mode="endless_15f", team=2, starlight_preset="full_3", start_floor=0,
+                  outcome="running", modules_before=88, entry_starlight=1233, owned_gifts=["染血铁钉", "拒绝饰品"],
+                  trial_ledger=ledger)
+    if condition in {"recovery", "missing_record"}:
+        header.update(start_floor=4, recovery=dict(confirmed_at=93, entry_starlight=1233, skip_skill_floor=4))
+        if condition == "recovery":
+            write_json(source / "recovery.json", header["recovery"])
+    if condition == "wrong_preset":
+        header["starlight_preset"] = "value"
+    if condition == "settled":
+        header["outcome"] = "completed"
+    if condition == "bad_ledger":
+        header["trial_ledger"] = dict(ledger, max_hp_pct="34")
+    write_json(source / "cycle_summary.json", header)
+    beat = dict(floor=4, scene="battle" if condition == "same_time_battle" else "shop", progress_seq=21,
+                started_at=100, last_progress_at=210, last_touch_at=211 if condition == "in_shop" else 210,
+                modules_before=80 if condition == "different_resource" else 88)
+    write_json(source / "last_progress.json", beat)
+    write_json(tmp_path / "latest_progress.json", beat if condition != "later_job" else dict(beat, progress_seq=30))
+    target.mkdir()
+    if condition == "already_active":
+        write_json(target / "last_progress.json", beat)
+    shot = target / "resume_before.png"
+    shot.touch()
+    at = 90 if condition == "old_capture" else 212
+    os.utime(shot, (at, at))
+    monkeypatch.setattr(recovery, "time", SimpleNamespace(time=lambda: 251 if condition == "stale" else 214))
+    monkeypatch.setattr(recovery, "current_game_start", lambda: 110 if condition == "new_game" else 80)
+    info = recovery.restore_reload(adj, target, 3 if condition == "wrong_floor" else 4)
+    if condition in ("clean", "recovery"):
+        assert info == dict(source=source.name, modules_before=88, entry_starlight=1233,
+                            skip_skill_floor=4 if condition == "recovery" else None)
+        assert adj.owned_gifts == ["染血铁钉"] and adj.trial_ledger == ledger
+        assert recovery.restore_reload(adj, target, 4) is None
+    else:
+        assert not info and not adj.owned_gifts and not any(adj.trial_ledger.values())
+
+
 @pytest.mark.parametrize("mode,scene", [("farm_hard", "shop"), ("farm_hard", "mirror_map"), ("endless_15f", "battle")])
 def test_restore_scoring_history_only_after_verified_landing(tmp_path, mode, scene):
     current, prior = tmp_path / "current", tmp_path / "prior"

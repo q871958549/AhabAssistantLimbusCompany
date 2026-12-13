@@ -2685,6 +2685,25 @@ class Shop:
             return "预计余额与报价不符"
         return None
 
+    def _skip_exhausted_skill_search(self):
+        """An unavailable S1 cannot produce a 1→3 quote. Leave only a known, unchanged choice page."""
+        stock = (1192, 248, 1392, 325)
+        if self._shop_field(stock).upper() not in {"SKILL1X0", "SKILL1×0"}:
+            return False
+        title_box = (438, 206, 1090, 338)
+        title = self._shop_field(title_box)
+        if (not re.fullmatch(r"替换[一-鿿·]{1,12}的技能", title) or auto.take_screenshot() is None
+                or self._shop_field(title_box) != title
+                or self._shop_field(stock).upper() not in {"SKILL1X0", "SKILL1×0"}
+                or self._shop_field((1540, 1041, 1725, 1127)) != "确认"
+                or self._shop_field((947, 1040, 1187, 1127)) != "取消"):
+            return True
+        scale = cfg.set_win_size / 1440
+        auto.mouse_click(round(1067 * scale), round(1084 * scale))
+        auto.sleep(0.5)
+        log.info("当前人格一技能数量为零，取消本次替换选择")
+        return True
+
     def _replace_selected_skill(self, *, before=None, slot=0, ordinary=False):
         """Return whether a confirmation was sent, independently of the debit evidence."""
         modes = {3: (1, 0), 4: (0, 1)}.get(self.skill_replacement_mode, (self.skill_replacement_mode,))
@@ -2698,6 +2717,9 @@ class Shop:
             )
             # 购买成功关闭界面或识别不完整时停止，不猜测选项位置。
             if not coins or len(coins) != 3:
+                return False
+            if (self._skill_search_checked and not ordinary and slot == 0 and self.skill_replacement_mode == 0
+                    and self._skip_exhausted_skill_search()):
                 return False
             coins = sorted(coins, key=lambda x: x[0])
             select_mode = 2 - mode

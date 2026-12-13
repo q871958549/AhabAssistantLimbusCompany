@@ -90,6 +90,11 @@ def skipped_skill_quote(s):
     )
 
 
+def _previous_run(source):
+    return max((p for p in source.parent.glob("run_*") if p.is_dir() and p.name < source.name
+                and re.fullmatch(r"run_[0-9]{8}_[0-9]{6}", p.name)), default=None)
+
+
 def _reload_origin(source: Path, s, h):
     """Bind a legacy in-place reload to its adjacent, still-running opening segment."""
     from scripts.ops.mirror_credit import _ocr, _opening
@@ -100,8 +105,7 @@ def _reload_origin(source: Path, s, h):
                 or s.get("recovery") or s.get("opening_cost") != 0 or not s.get("start_floor")
                 or not re.fullmatch(r"run_[0-9]{8}_[0-9]{6}", source.name)):
             return None
-        prior = max((p for p in source.parent.glob("run_*") if p.is_dir() and p.name < source.name
-                     and re.fullmatch(r"run_[0-9]{8}_[0-9]{6}", p.name)), default=None)
+        prior = _previous_run(source)
         if not prior:
             return None
         prev = read_json(prior / "cycle_summary.json")
@@ -203,6 +207,10 @@ def restore_advisor(advisor, source: Path, out_dir: Path, info: dict) -> bool:
         return False
     if any(info.get(key) != value for key, value in expected.items()):
         return False
+    return _restore_history(advisor, saved)
+
+
+def _restore_history(advisor, saved):
     ledger = saved.get("trial_ledger")
     gifts = saved.get("owned_gifts")
     if (not isinstance(ledger, dict) or ledger.keys() != advisor.trial_ledger.keys()
@@ -216,6 +224,50 @@ def restore_advisor(advisor, source: Path, out_dir: Path, info: dict) -> bool:
     for gift in gifts:
         advisor.record_acquired_gift(gift, source="resume")
     return True
+
+
+def restore_reload(advisor, out_dir, floor):
+    """Read an adjacent 15F handover before the new runner publishes its first heartbeat.
+
+    No gameplay input, new bonus selection, or retry permission is granted here.
+    A manual resume without complete evidence keeps its normal empty history.
+    """
+    try:
+        if (out_dir.parent.name != "mirror_loop" or not re.fullmatch(r"run_[0-9]{8}_[0-9]{6}", out_dir.name)
+                or not 1 <= floor <= 15 or (out_dir / "last_progress.json").exists()):
+            return None
+        prior = _previous_run(out_dir)
+        if not prior:
+            return None
+        saved = read_json(prior / "cycle_summary.json")
+        beat = read_json(prior / "last_progress.json")
+        latest = out_dir.parent.parent / "latest_progress.json"
+        if (saved.get("outcome") != "running" or saved.get("mode") != "endless_15f"
+                or saved.get("team") != 2 or saved.get("starlight_preset") != "full_3"
+                or saved.get("modules_after") is not None or saved.get("starlight_after") is not None
+                or not beat or beat != read_json(latest) or beat.get("floor") != floor
+                or beat.get("scene") not in {"shop", "theme_pack", "search_road"}
+                or beat.get("progress_seq", 0) < 2 or beat.get("last_touch_at") != beat.get("last_progress_at")):
+            return None
+        before, balance = saved.get("modules_before"), saved.get("entry_starlight")
+        game, stop = current_game_start(), beat["last_progress_at"]
+        landing = (out_dir / "resume_before.png").stat().st_mtime
+        if (type(before) is not int or before < 10 or before != beat.get("modules_before")
+                or type(balance) is not int or balance < 1100 or not game
+                or not game <= beat["started_at"] <= stop <= landing <= time.time() <= stop + 30):
+            return None
+        recovery = saved.get("recovery") or {}
+        if recovery and (recovery != read_json(prior / "recovery.json") or not recovery.get("confirmed_at")
+                         or recovery.get("entry_starlight") != balance):
+            return None
+        if saved != read_json(prior / "cycle_summary.json") or beat != read_json(latest):
+            return None
+        if not _restore_history(advisor, saved):
+            return None
+        return dict(source=prior.name, entry_starlight=balance, modules_before=before,
+                    skip_skill_floor=floor if recovery.get("skip_skill_floor") == floor else None)
+    except (OSError, TypeError, ValueError, KeyError, AttributeError):
+        return None
 
 
 def save_advisor_changes(advisor, summary: dict, out_dir: Path) -> None:

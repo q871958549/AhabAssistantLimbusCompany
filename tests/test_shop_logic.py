@@ -1609,6 +1609,42 @@ def _two_skill_panels(shop, auto, monkeypatch, tmp_path):
     return fields, asset
 
 
+@pytest.mark.parametrize("issue", [None, "quantity", "different", "purchase", "cancel", "frame", "missing_title"])
+def test_empty_s1_search_never_opens_the_disabled_quote(monkeypatch, tmp_path, issue):
+    _, shop, auto, clicks, buttons, _ = _load_in_shop(monkeypatch)
+    fields, _ = _two_skill_panels(shop, auto, monkeypatch, tmp_path)
+    shop._skill_search_checked = True
+    fields[(1540, 1041, 1725, 1127)] = "购买" if issue == "purchase" else "确认"
+    fields[(947, 1040, 1187, 1127)] = "未知" if issue == "cancel" else "取消"
+    counts = iter(["SKILL1x0", "SKILL1x2" if issue == "quantity" else "SKILL1X0"])
+    titles = iter(["" if issue == "missing_title" else "替换李箱的技能",
+                   "替换堂吉诃德的技能" if issue == "different" else "替换李箱的技能"])
+
+    def read(box):
+        if box == (1192, 248, 1392, 325):
+            return [next(counts)]
+        if box == (438, 206, 1090, 338):
+            return [next(titles)]
+        return [fields[box]]
+
+    monkeypatch.setattr(auto, "get_text_from_screenshot", read)
+    if issue == "frame":
+        monkeypatch.setattr(auto, "take_screenshot", lambda: None)
+    assert not shop._replace_selected_skill(before=2331)
+    assert not buttons
+    assert clicks == ([(1067, 1084)] if issue is None else [])
+
+
+def test_available_s1_search_keeps_the_verified_purchase_path(monkeypatch, tmp_path):
+    _, shop, auto, clicks, buttons, _ = _load_in_shop(monkeypatch)
+    fields, asset = _two_skill_panels(shop, auto, monkeypatch, tmp_path)
+    fields[(1192, 248, 1392, 325)] = "SKILL1x2"
+    shop._skill_search_checked = True
+    monkeypatch.setattr(shop, "_get_cost", lambda **kw: 1680)
+    assert shop._replace_selected_skill(before=1764)
+    assert buttons == [asset] and clicks == [(2133, 429), (1510, 1084)]
+
+
 @pytest.mark.parametrize("new,valid", [(["944"], True), (["944", "?"], False), (["994"], False), ([], False)])
 def test_skill_balance_excludes_separator_and_still_requires_one_exact_amount(monkeypatch, tmp_path, new, valid):
     _, shop, auto, clicks, buttons, _ = _load_in_shop(monkeypatch)
