@@ -2050,6 +2050,40 @@ def test_normal_refresh_unchanged_shelf_has_no_confirmed_charge(monkeypatch, tmp
     assert visit["unconfirmed"] == 1 and "normal_refresh" not in visit
 
 
+@pytest.mark.parametrize("outcome", ["changed", "fade", "same", "missing_balance", "not_submitted"])
+def test_free_keyword_refresh_needs_new_stock_after_confirmation(monkeypatch, tmp_path, outcome):
+    from scripts.ops.mirror_decisions import compact_decisions
+
+    mod, shop, auto, _, actions, _ = _load_in_shop(monkeypatch)
+    _track_shop(shop, auto, tmp_path, 500)
+    shop.max_keyword_refresh = 1
+    shop.skill_replacement = False
+    auto.screenshot = _make_shelf_img(draw_arrow=False, fill=210)
+    auto.find_map["mirror/shop/refresh_keyword_assets.png"] = [(800, 100)]
+    auto.find_map["mirror/shop/keyword/keyword_burn.png"] = [(500, 250)]
+    confirm = "mirror/shop/refresh_keyword_confirm_assets.png"
+    auto.click_map[confirm] = [outcome != "not_submitted"]
+    monkeypatch.setattr(mod, "_refresh_quote", lambda *a: 0)
+    if outcome == "missing_balance":
+        monkeypatch.setattr(shop, "_visible_shelf_balance", lambda: None)
+
+    def refresh():
+        if confirm in actions:
+            if outcome == "fade":
+                auto.screenshot = auto.screenshot.point(lambda p: p / 2)
+            elif outcome != "same":
+                auto.screenshot = auto.screenshot.copy()
+                auto.screenshot.paste((70, 40, 20), (480, 180, 860, 280))
+        return True
+
+    monkeypatch.setattr(mod, "retry", refresh)
+    shop.buy_gifts()
+    visit = compact_decisions(tmp_path)[0]["shops"][0]
+    assert actions.count(confirm) == 1 and "keyword_refresh" not in visit
+    assert visit.get("free_keyword_refreshes", 0) == int(outcome == "changed")
+    assert visit["unconfirmed"] == int(outcome not in ("changed", "not_submitted"))
+
+
 def test_keyword_refresh_does_not_repeat_when_dialog_is_leaving(monkeypatch, tmp_path):
     from scripts.ops.mirror_decisions import compact_decisions
 

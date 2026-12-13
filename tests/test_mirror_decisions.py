@@ -144,6 +144,28 @@ def test_shop_counts_only_observed_refreshes_and_preserves_missing_costs(tmp_pat
     assert visit["unattributed_delta"] == -220
 
 
+def test_keyword_refresh_requires_free_quote_changed_stock_and_same_verified_balance(tmp_path):
+    from scripts.ops.mirror_report import review_cycle
+
+    ledger = DecisionLedger(tmp_path)
+    ledger.record(7, "shop_open", amount=4472)
+    for _ in range(2):
+        ledger.record(7, "keyword_refresh", before=4472, after=4472, quote=0, shelf_changed=True)
+    ledger.record(7, "normal_refresh", before=4472, after=4472, quote=0, shelf_changed=True)
+    ledger.record(7, "keyword_refresh", before=4472, after=4352, quote=120)
+    for before, after, quote, moved in [
+        (4352, 4352, 0, False), (4352, 4352, None, True), (None, None, 0, True),
+        (4352, 4352, False, True), (4352, None, 0, True), (4352, 4242, 0, True),
+    ]:
+        ledger.record(7, "keyword_refresh", before=before, after=after, quote=quote, shelf_changed=moved)
+    ledger.record(7, "shop_close", amount=4242)
+    report = review_cycle(tmp_path, {"outcome": "completed"})
+    visit = report["decisions"][0]["shops"][0]
+    assert visit["free_keyword_refreshes"] == 2 and visit["free_refreshes"] == 1
+    assert visit["keyword_refresh"] == {"count": 1, "spent": 120}
+    assert report["unconfirmed_debits"] == 6 and visit["unattributed_delta"] == -110
+
+
 def test_quote_mismatch_or_missing_shelf_change_cannot_verify_refresh(tmp_path):
     ledger = DecisionLedger(tmp_path)
     ledger.record(1, "shop_open", amount=520)

@@ -78,9 +78,10 @@ class DecisionLedger:
             elif action in DEBIT_KINDS:
                 before, after = _balance(fields.get("before")), _balance(fields.get("after"))
                 quote = fields.get("quote") if action in ("normal_refresh", "keyword_refresh", "party_heal", "enhance") else None
-                if (action == "normal_refresh" and fields.get("shelf_changed") is True
+                if (action in ("normal_refresh", "keyword_refresh") and fields.get("shelf_changed") is True
                         and _balance(quote) == 0 and before is not None and after == before):
-                    visit["free_refreshes"] = visit.get("free_refreshes", 0) + 1
+                    key = "free_keyword_refreshes" if action == "keyword_refresh" else "free_refreshes"
+                    visit[key] = visit.get(key, 0) + 1
                 elif (before is not None and after is not None and before > after
                       and ((quote is None and action != "party_heal") or _balance(quote) == before - after)):
                     visit["debits"].append({"kind": action, "before": before, "after": after,
@@ -93,7 +94,7 @@ class DecisionLedger:
                     attempt = {"kind": action, "before": before, "after": after}
                     if quote is not None:
                         attempt["quote"] = _balance(quote)
-                    if action == "normal_refresh":
+                    if action == "normal_refresh" or (action == "keyword_refresh" and quote == 0):
                         attempt["shelf_changed"] = fields.get("shelf_changed") is True
                     if action == "purchase" and fields.get("gift"):
                         attempt["gift"] = str(fields["gift"])[:40]
@@ -135,8 +136,9 @@ def _compact(floors: list[dict], *, all_floors: bool = False) -> list[dict]:
                 visit = {k: shop[k] for k in ("entry", "exit", "returned", "unconfirmed")}
                 if shop.get("unconfirmed_actions"):
                     visit["unconfirmed_actions"] = shop["unconfirmed_actions"]
-                if shop.get("free_refreshes"):
-                    visit["free_refreshes"] = shop["free_refreshes"]
+                for key in ("free_refreshes", "free_keyword_refreshes"):
+                    if shop.get(key):
+                        visit[key] = shop[key]
                 if shop.get("fusion_prompts"):
                     visit["fusion_prompts"] = shop["fusion_prompts"]
                 if shop.get("skill_refusal"):

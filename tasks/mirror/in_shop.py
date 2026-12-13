@@ -1253,6 +1253,8 @@ class Shop:
                 ):
                     keyword_refresh_exhausted = True
                 else:
+                    # A zero quote alone is not proof the shelf was rerolled.
+                    free_shelf = auto.screenshot if kw_price == 0 and self._decision_floor is not None else None
                     auto.mouse_click(kw_btn[0], kw_btn[1])
                     auto.sleep(0.6)
                     auto.take_screenshot()
@@ -1304,7 +1306,13 @@ class Shop:
                         pending = auto.find_element("mirror/shop/refresh_keyword_confirm_assets.png")
                         if self._decision_floor is not None and submitted:
                             after = None if pending else self._visible_shelf_balance()
-                            self._record_debit("keyword_refresh", my_remaining_money, after, quote=kw_price)
+                            changed = False
+                            if free_shelf is not None and after == my_remaining_money:
+                                w, h = free_shelf.size
+                                roi = (round(.42 * w), round(.30 * h), round(.92 * w), round(.72 * h))
+                                changed = _list_changed(free_shelf, auto.screenshot, roi)
+                            self._record_debit("keyword_refresh", my_remaining_money, after,
+                                               quote=kw_price, shelf_changed=changed)
                         if pending:
                             break
                         if self.skill_replacement and self.replacement < 3:
