@@ -106,20 +106,34 @@ def _opening_run(run, summary, earlier, window):
 
 def farm_credit(run, following, window, state, *, save=False, earlier=()):
     """For reporting only. Never use a map value or adjacent balance alone."""
-    if not following or following.parent != run.parent:
+    if not following:
         return None
     try:
         prior, nxt = (read_json(p / "cycle_summary.json") for p in (run, following))
-        if (prior.get("mode") != "farm_hard" or nxt.get("mode") != "farm_hard"
+        if (prior.get("mode") != "farm_hard" or prior.get("team") not in (1, 2)
                 or nxt.get("recovery") or nxt.get("start_floor") or (following / "resume_before.png").exists()):
             return None
         if (prior.get("outcome") != "completed" or prior.get("max_floor") != 5
-                or prior.get("starlight_after") is not None or prior.get("team") not in (1, 2)
-                or nxt.get("team") != 3 - prior["team"]):
+                or prior.get("starlight_after") is not None):
             return None
         start, end = prior.get("entry_starlight"), nxt.get("entry_starlight")
         before, after = prior.get("modules_before"), prior.get("modules_after")
         if any(type(v) is not int or v < 0 for v in (start, end, before, after)) or before <= after:
+            return None
+        # At 1100 the managed handoff starts team 2 regardless of the farming
+        # team. Require its additional opening confirmation before crediting the farm.
+        full = nxt.get("mode") == "endless_15f"
+        if full:
+            if (following.parent != run.parent / "mirror_loop"
+                    or not re.fullmatch(r"farm_[0-9]{8}_[0-9]{6}", run.name)
+                    or not re.fullmatch(r"run_[0-9]{8}_[0-9]{6}", following.name)
+                    or prior.get("starlight_preset") != "value" or nxt.get("starlight_preset") != "full_3"
+                    or nxt.get("start_floor") != 0 or nxt.get("team") != 2
+                    or end < 1100 or type(nxt.get("modules_before")) is not int
+                    or not 10 <= after <= nxt["modules_before"]):
+                return None
+        elif (nxt.get("mode") != "farm_hard" or following.parent != run.parent
+              or nxt.get("team") != 3 - prior["team"]):
             return None
         private = state / run.name
         opening = _opening_run(run, prior, iter(earlier), window)
@@ -138,6 +152,11 @@ def farm_credit(run, following, window, state, *, save=False, earlier=()):
                 <= offered <= received <= finished < new_start <= reopened <= window["end"]
                 and new_start - finished <= 90):
             return None
+        if full:
+            verified = following / "verified_opening.png"
+            if not verified.is_file() or not reopened < verified.stat().st_mtime <= window["end"]:
+                return None
+            paths = (*paths, verified)
         delta, cost = end - start, before - after
         # Reuse a successful OCR pass only for the same four image contents
         # and the same expected values. Re-evaluate the timing guards every time.
@@ -148,8 +167,8 @@ def farm_credit(run, following, window, state, *, save=False, earlier=()):
             proof["source"] = opening.name
         if read_json(cache) == proof:
             return delta
-        entry, offer, award, next_entry = map(_ocr, paths)
-        if not (_opening(entry, start) and _opening(next_entry, end)
+        entry, offer, award, *next_entries = map(_ocr, paths)
+        if not (_opening(entry, start) and all(_opening(frame, end) for frame in next_entries)
                 and _receipt_dialog(*award, pending_total=True)
                 and _field(offer, 994, 872, 90, 30) == "星芒"
                 and _field(offer, 994, 940, 90, 28) in (str(delta), f"{delta:+d}")

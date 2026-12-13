@@ -8,6 +8,7 @@ import math
 import subprocess
 import sys
 import time
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
 
@@ -213,8 +214,24 @@ def compare(ops, windows, *, save_credit=False, history_path=None):
         window.pop("recoveries", None)
     grouped = {}
     history = None
-    paths = sorted(ops.glob("**/cycle_summary.json"))
-    for index, path in enumerate(paths):
+    def launch_order(path):
+        # The coordinator writes to mirror_loop/run_<stamp>, the farm to
+        # farm_<stamp>. Keep failed launches in the sequence even without a heartbeat.
+        folder = path.parent
+        if folder.parent == ops / "mirror_loop" and folder.name.startswith("run_"):
+            return ops / ("farm_" + folder.name[4:]) / path.name
+        return path
+
+    reports = sorted(ops.glob("**/cycle_summary.json"))
+    paths = sorted(reports, key=launch_order)
+    starts = Counter(map(launch_order, paths))
+    # Two workers with the same launch stamp are not a verified sequence.
+    pairs = {
+        path: i for i, (path, nxt) in enumerate(zip(paths, paths[1:]))
+        if starts[launch_order(path)] == starts[launch_order(nxt)] == 1
+    }
+    # Preserve existing cohort order. Only cross-run proof uses launch order.
+    for path in reports:
         run = path.parent
         s = read_json(path)
         h = read_json(run / "last_progress.json")
@@ -304,7 +321,8 @@ def compare(ops, windows, *, save_credit=False, history_path=None):
             net = None
             if type(s.get("starlight_after")) is int and type(s.get("entry_starlight")) is int:
                 net = s["starlight_after"] - s["entry_starlight"]
-            elif s.get("starlight_after") is None and s.get("mode") == "farm_hard" and index + 1 < len(paths):
+            elif s.get("starlight_after") is None and s.get("mode") == "farm_hard" and path in pairs:
+                index = pairs[path]
                 following = paths[index + 1].parent
                 earlier = (paths[i].parent for i in range(index - 1, -1, -1))
                 net = farm_credit(run, following, w, STATE, save=save_credit, earlier=earlier)

@@ -50,6 +50,93 @@ def pair(tmp_path, monkeypatch):
     return previous, current, images, window, state
 
 
+@pytest.fixture
+def full_handoff(pair):
+    previous, current, images, window, state = pair
+    ops = previous.parent
+    run = previous.rename(ops / "farm_20261213_230000")
+    (ops / "mirror_loop").mkdir()
+    following = current.rename(ops / "mirror_loop" / "run_20261214_000001")
+    for src in list(images):
+        dest = run if src.parent == previous else following
+        images[dest / src.name] = images.pop(src)
+    path = run / "cycle_summary.json"
+    write_json(path, dict(read_json(path), starlight_preset="value", entry_starlight=1000))
+    os.utime(path, (620, 620))
+    path = following / "cycle_summary.json"
+    write_json(path, dict(read_json(path), mode="endless_15f", team=2, entry_starlight=1100,
+                          starlight_preset="full_3", start_floor=0))
+    images[run / "starlight_entry.png"] = _start(1000)
+    images[following / "starlight_entry.png"] = _start(1100)
+    confirmation = following / "verified_opening.png"
+    Image.new("L", (32, 18), 12).save(confirmation)
+    os.utime(confirmation, (681, 681))
+    images[confirmation] = _start(1100)
+    # A different parent must not make yesterday's or tomorrow's run the next one.
+    write_json(ops / "mirror_loop" / "run_20261212_120000" / "cycle_summary.json", dict(outcome="timeout"))
+    write_json(ops / "farm_20261214_060000" / "cycle_summary.json", dict(outcome="running"))
+    return run, following, images, window, state
+
+
+@pytest.mark.parametrize("team", [1, 2])
+def test_full_boost_handoff_credits_only_the_farm_with_both_openings(full_handoff, team, monkeypatch):
+    run, following, images, window, state = full_handoff
+    source = run / "cycle_summary.json"
+    write_json(source, dict(read_json(source), team=team))
+    os.utime(source, (620, 620))
+    group, = validation.compare(run.parent, [window], save_credit=True)
+    assert group["team"] == team and group["mode"] == "farm_hard"
+    assert group["confirmed_net_starlight"] == [100] and group["settlements"] == 1
+    proof = read_json(state / run.name / "verified_credit.json")
+    assert proof["following"] == following.name and len(proof["hashes"]) == 5
+    monkeypatch.setattr(credit, "_ocr", lambda path: pytest.fail("cached handoff should not repeat recognition"))
+    assert credit.farm_credit(run, following, window, state) == 100
+    (following / "verified_opening.png").unlink()
+    assert credit.farm_credit(run, following, window, state) is None
+
+
+@pytest.mark.parametrize("issue", [
+    "conflicting", "missing", "early", "late", "interrupted", "wrong_team", "wrong_preset",
+    "wrong_mode", "below_threshold", "modules_spent", "duplicate_run", "same_stamp", "overlap",
+])
+def test_reject_incomplete_or_unrelated_full_boost_handoff(full_handoff, issue):
+    run, following, images, window, state = full_handoff
+    confirmation = following / "verified_opening.png"
+    change = {}
+    if issue == "conflicting":
+        images[confirmation] = _start(1101)
+    elif issue == "missing":
+        confirmation.unlink()
+    elif issue == "early":
+        os.utime(confirmation, (675, 675))
+    elif issue == "late":
+        os.utime(confirmation, (910, 910))
+    elif issue == "interrupted":
+        change["recovery"] = {"source": run.name}
+    elif issue == "wrong_team":
+        change["team"] = 1
+    elif issue == "wrong_preset":
+        change["starlight_preset"] = "value"
+    elif issue == "wrong_mode":
+        change["mode"] = "farm_hard"
+    elif issue == "below_threshold":
+        change["entry_starlight"] = 1099
+        images[confirmation] = images[following / "starlight_entry.png"] = _start(1099)
+        images[run / "reward_offer.png"][0][1]["text"] = "99"
+    elif issue == "modules_spent":
+        change["modules_before"] = 103
+    elif issue == "duplicate_run":
+        write_json(run.parent / "farm_20261214_000000" / "cycle_summary.json", dict(outcome="running"))
+    elif issue == "same_stamp":
+        write_json(run.parent / "farm_20261214_000001" / "cycle_summary.json", dict(outcome="running"))
+    elif issue == "overlap":
+        write_json(following / "last_progress.json", dict(started_at=610))
+    path = following / "cycle_summary.json"
+    write_json(path, dict(read_json(path), **change))
+    group, = validation.compare(run.parent, [window], save_credit=True)
+    assert not group["confirmed_net_starlight"] and not state.exists()
+
+
 def test_full_credit_requires_four_frames_and_keeps_original_report(pair, monkeypatch):
     previous, current, images, window, state = pair
     source = (previous / "cycle_summary.json").read_bytes()
