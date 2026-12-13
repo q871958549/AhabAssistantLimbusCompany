@@ -1,0 +1,11 @@
+[Unit]
+Description=AALC isolated daily tasks, verified refills and module conversion
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/Projects/AALC
+ExecStart=%h/Projects/AALC/.venv/bin/python -u -m scripts.ops.daily_schedule
+Environment=PYTHONUNBUFFERED=1
+SuccessExitStatus=75
+TimeoutStartSec=2h
+UMask=0077

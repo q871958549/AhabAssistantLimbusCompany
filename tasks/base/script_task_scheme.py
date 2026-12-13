@@ -131,15 +131,18 @@ def onetime_mir_process(team_setting: TeamSetting, team_num: int):
 
 def to_get_reward():
     if not (cfg.claim_mission_rewards or cfg.claim_battle_pass_rewards or cfg.claim_mail_rewards):
-        return
-    back_init_menu()
+        return True
+    if back_init_menu() is False:
+        return False
     if cfg.claim_mission_rewards or cfg.claim_battle_pass_rewards:
         if not get_pass_prize(claim_missions=cfg.claim_mission_rewards, claim_rewards=cfg.claim_battle_pass_rewards):
-            return
-        back_init_menu()
+            return False
+        if back_init_menu() is False:
+            return False
     if cfg.claim_mail_rewards:
-        get_mail_prize()
-        back_init_menu()
+        claimed = get_mail_prize()
+        return back_init_menu() is not False and claimed is not False
+    return True
 
 
 def init_game():

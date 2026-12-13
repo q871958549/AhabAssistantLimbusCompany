@@ -1,0 +1,210 @@
+"""Game-day checkpoints and single-owner scheduling for the isolated daily plan."""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+from scripts.ops import daily_refill
+from scripts.ops.mirror_state import read_json, write_json
+
+ROOT = Path(__file__).resolve().parents[2]
+OPS = ROOT / "logs" / "ops"
+STATE = daily_refill.STATE.parent / "daily"
+RUNNER = OPS / "mirror-runner.lock"
+LOOP = OPS / "mirror_loop" / "loop.lock"
+TIMER = "aalc-daily.timer"
+DEFER = os.EX_TEMPFAIL
+
+
+def enabled():
+    # Opt in per installation. Never start dailies from a different checkout.
+    config = Path(os.getenv("XDG_CONFIG_HOME") or Path.home() / ".config")
+    unit = config / "systemd/user/timers.target.wants" / TIMER
+    return unit.is_file() and unit.resolve() == ROOT / "scripts/ops/systemd" / TIMER
+
+
+class DailyPlan:
+    def __init__(self):
+        self.day = daily_refill.game_day()
+        self.path = STATE / f"{self.day}.json"
+        self.data = read_json(self.path)
+        if self.path.exists() and self.data.get("day") != self.day:
+            raise RuntimeError("日常记录无法核对，保留现场")
+
+    def check_day(self):
+        if self.day != daily_refill.game_day():
+            raise RuntimeError("游戏已换日，留给新一轮重新核对")
+
+    def save(self, **values):
+        self.check_day()
+        self.data.update(day=self.day, updated_at=time.time(), **values)
+        write_json(self.path, self.data)
+
+    def status(self):
+        if self.day < read_json(STATE / "schedule.json").get("first_day", ""):
+            return "not_due"
+        if self.data.get("completed") is True:
+            return "complete"
+        return "pending"
+
+    def free_check_due(self):
+        # The dungeon runner converts before a new game. Check idle lobbies only.
+        return (self.status() == "complete" and
+                time.time() - self.data.get("updated_at", 0) >= 3 * 3600)
+
+    def reconcile_experience(self, modules):
+        """Resume a completed dispatch before making any more modules."""
+        pending = self.data.get("exp_before")
+        if pending is None or self.data.get("exp") is True:
+            return
+        current = modules()
+        if current == pending:
+            self.save(exp_before=None, exp_returned=False)
+        elif self.data.get("exp_returned") is True and 0 <= current < pending:
+            self.save(exp=True, exp_after=current)
+        else:
+            raise RuntimeError("经验本中断后模块变化未核实，不能重复开战")
+
+    def battles(self, *, modules, experience, remaining, thread):
+        """Checkpoint EXP using the module debit. Query the actual remaining Thread bonus on retry."""
+        self.check_day()
+        if self.data.get("exp") is not True:
+            before = modules()
+            if self.data.get("exp_before") is not None:
+                raise RuntimeError("尚有待复核的经验本，禁止重复开战")
+            self.save(exp_before=before, exp_returned=False)
+            if experience() is False:
+                raise RuntimeError("经验本未成功进入")
+            self.save(exp_returned=True)
+            after = modules()
+            if not 0 <= after < before:
+                raise RuntimeError("未核实经验本模块扣减")
+            self.save(exp=True, exp_after=after)
+        if self.data.get("thread_remaining") == 0:
+            return
+        self.check_day()
+        count = remaining()
+        if type(count) is not int or not 0 <= count <= 3:
+            raise RuntimeError("未核实纺锤每日加成")
+        self.save(thread_remaining=count)
+        if count:
+            if thread(count) is False:
+                raise RuntimeError("纺锤本未成功进入")
+            self.check_day()
+            left = remaining()
+            if type(left) is not int or not 0 <= left < count:
+                raise RuntimeError("纺锤每日加成没有确认减少")
+            self.save(thread_remaining=left)
+            if left:
+                raise RuntimeError("纺锤每日加成尚未用完，下次只补剩余次数")
+
+    def finish(self, modules, stamina):
+        receipt = read_json(daily_refill.STATE)
+        if (receipt.get("day") != self.day or receipt.get("verified") is not True
+                or type(receipt.get("total")) is not int or not 3 <= receipt["total"] <= 10
+                or self.data.get("exp") is not True or self.data.get("thread_remaining") != 0
+                or self.data.get("rewards") is not True
+                or type(modules) is not int or modules < 0 or type(stamina) is not int or not 0 <= stamina < 20):
+            raise RuntimeError("日常、换体或压饼未全部核实")
+        self.save(completed=True, modules=modules, stamina=stamina, refill=receipt)
+
+
+def execute(plan, *, parent=None):
+    from scripts.ops import mirror_loop as loop
+    from scripts.ops.inspect_screen import collect_processes, inspect_screen
+    from scripts.ops.run_daily_once import run_daily
+
+    allowed = [parent] if parent is not None else []
+    runners, games = loop.wd.scan_procs()
+    if runners != allowed or [r["pid"] for r in collect_processes()["ops_runners"]] != allowed:
+        return DEFER
+    free_only = plan.free_check_due()
+    if not games and parent is None and not free_only:
+        if Path("/tmp/.X11-unix/X2").exists() or not loop._runner_slot_available():
+            return DEFER
+        if not loop.wd.relaunch_game():
+            return 2
+        runners, games = loop.wd.scan_procs()
+    if runners != allowed or len(games) != 1 or not loop.game_in_loop_scope(games):
+        return DEFER
+    live, rc = inspect_screen(display=":2", no_save=True)
+    if (rc or live.get("scene") != "lobby" or live.get("danger_flags") or not live.get("display_alive")
+            or [r["pid"] for r in live["processes"]["ops_runners"]] != allowed):
+        return DEFER
+    plan.check_day()
+    out = OPS / time.strftime("daily_%Y%m%d_%H%M%S")
+    if free_only:
+        rc = run_daily(SimpleNamespace(display=":2", out_dir=str(out), no_refill=True, refill_only=True))
+        if not rc:
+            plan.save(last_free_check=time.time())
+        return rc
+    plan.save(attempts=plan.data.get("attempts", 0) + 1, run=out.name)
+    args = SimpleNamespace(display=":2", out_dir=str(out), no_refill=False, refill_only=False, plan=plan)
+    rc = run_daily(args)
+    return 0 if not rc and plan.status() == "complete" else rc or 4
+
+
+def tick(owner_fd=None):
+    if not enabled():
+        return 0
+    plan = DailyPlan()
+    if plan.status() != "pending" and (owner_fd is not None or not plan.free_check_due()):
+        return 0
+    if owner_fd is not None:
+        # Only the already-locked Mirror child may yield its own slot before a fresh run.
+        if not os.path.samestat(os.fstat(owner_fd), RUNNER.stat()):
+            return DEFER
+        try:
+            fcntl.flock(owner_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return DEFER
+        plan = DailyPlan()
+        return execute(plan, parent=os.getppid()) if plan.status() == "pending" else 0
+    LOOP.parent.mkdir(parents=True, exist_ok=True)
+    with LOOP.open("a") as loop, RUNNER.open("a") as runner:
+        try:
+            for lock in (loop, runner):
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return DEFER
+        plan = DailyPlan()
+        return execute(plan) if plan.status() == "pending" or plan.free_check_due() else 0
+
+
+def before_mirror(args, lock):
+    if (not enabled() or args.display != ":2" or args.start_floor or args.recover_from
+            or args.resume_in_place or args.check_after_loss or DailyPlan().status() != "pending"):
+        return True
+    fd = lock.fileno()
+    result = subprocess.run(
+        [sys.executable, "-m", "scripts.ops.daily_schedule", "--owner-fd", str(fd)],
+        cwd=ROOT, pass_fds=(fd,), check=False,
+    )
+    return result.returncode == 0 and DailyPlan().status() != "pending"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--owner-fd", type=int, help=argparse.SUPPRESS)
+    parser.add_argument("--status", action="store_true")
+    args = parser.parse_args()
+    if args.status:
+        plan = DailyPlan()
+        sys.stdout.write(json.dumps(dict(enabled=enabled(), game_day=plan.day,
+                                         status=plan.status(), progress=plan.data)) + "\n")
+        return 0
+    rc = tick(args.owner_fd)
+    sys.stdout.write(f"DAILY_SCHEDULE game_day={daily_refill.game_day()} rc={rc}\n")
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())

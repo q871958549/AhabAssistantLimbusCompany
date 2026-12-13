@@ -54,6 +54,14 @@ def main() -> int:
             return os.EX_TEMPFAIL
         if collect_processes()["ops_runners"]:
             return os.EX_TEMPFAIL
+        if not args.no_refill and not args.refill_only and args.display == ":2":
+            from scripts.ops.daily_schedule import DailyPlan, enabled
+
+            if enabled():
+                args.plan = DailyPlan()
+                if args.plan.status() != "pending":
+                    _emit(f"DAILY_SKIP day={args.plan.day} status={args.plan.status()}")
+                    return 0
         return run_daily(args)
 
 
@@ -72,7 +80,13 @@ def run_daily(args) -> int:
     from module.game_and_screen import screen
     from tasks.base.back_init_menu import back_init_menu
     from tasks.base.make_enkephalin_module import make_enkephalin_module
-    from tasks.base.script_task_scheme import Daily_task_wrapper, to_get_reward
+    from tasks.base.script_task_scheme import (
+        Daily_task_wrapper,
+        onetime_EXP_process,
+        onetime_thread_process,
+        query_thread_daily_bonus,
+        to_get_reward,
+    )
     from tasks.battle import battle
     from utils.path_manager import path_manager
 
@@ -87,6 +101,7 @@ def run_daily(args) -> int:
         cfg._save_now = lambda *a, **kw: None
 
     target = 0 if args.no_refill or not cfg.buy_enkephalin else min(3, max(0, cfg.set_lunacy_to_enkephalin))
+    plan = getattr(args, "plan", None)
     # Only the price-checked daily step can spend. Disable the general task planner's purchase.
     cfg.config.buy_enkephalin = False
     cfg.config.skip_enkephalin = True
@@ -113,8 +128,34 @@ def run_daily(args) -> int:
             _emit("STATUS=LOBBY_REQUIRED")
             return 3
 
+        if plan:
+            plan.check_day()
+            if target != 3:
+                raise RuntimeError("当前换体设置与每日三次计划不一致")
         receipt = refill(auto, target)
         _emit(f"REFILL={receipt}")
+        if plan:
+            if receipt.get("day") != plan.day or not receipt.get("verified"):
+                raise RuntimeError("未确认当日换体记录")
+            plan.save(refill=receipt)
+
+        def lobby_modules():
+            current, code = inspect_screen(display=args.display, no_save=True)
+            if code or current["scene"] != "lobby" or current["danger_flags"]:
+                raise RuntimeError("尚未确认回到大厅")
+            count = read_lobby_resources()[0]
+            if type(count) is not int or count < 0:
+                raise RuntimeError("无法确认大厅模块数")
+            return count
+
+        def remaining_bonus():
+            first = query_thread_daily_bonus()
+            second = query_thread_daily_bonus()
+            if not back_init_menu(allow_restart=False):
+                raise RuntimeError("查询加成后未能回到大厅")
+            if first is None or first != second or first[1] != 3:
+                raise RuntimeError("两次纺锤加成读数不一致")
+            return first[0]
 
         def needs_conversion():
             shot = auto.take_screenshot(gray=False)
@@ -124,12 +165,24 @@ def run_daily(args) -> int:
             _emit(f"LOBBY modules={modules} stamina={stamina}")
             return stamina is None or stamina >= 20
 
+        if plan:
+            plan.reconcile_experience(lobby_modules)
         if needs_conversion() and not (make_enkephalin_module(skip=False) and back_init_menu(allow_restart=False)):
             return 4
         if not args.refill_only:
             _emit("Daily_task_wrapper: EXP x1, Thread x3")
-            Daily_task_wrapper(convert_after=False)()
-            to_get_reward()
+            if plan:
+                plan.battles(modules=lobby_modules, experience=onetime_EXP_process,
+                             thread=onetime_thread_process, remaining=remaining_bonus)
+                plan.check_day()
+            else:
+                Daily_task_wrapper(convert_after=False)()
+            if not plan or not plan.data.get("rewards"):
+                claimed = to_get_reward()
+                if plan and claimed is not True:
+                    raise RuntimeError("任务或邮件奖励尚未核实")
+                if plan:
+                    plan.save(rewards=True)
             if not back_init_menu(allow_restart=False):
                 return 4
             if needs_conversion():
@@ -141,10 +194,13 @@ def run_daily(args) -> int:
         end, rc = inspect_screen(display=args.display, no_save=True)
         ok_end = not rc and end["scene"] == "lobby" and not end["danger_flags"]
         if ok_end:
-            modules, stamina, _, _ = read_lobby_resources(auto.take_screenshot(gray=False))
+            modules, stamina, _, _ = (read_lobby_resources() if plan
+                                       else read_lobby_resources(auto.take_screenshot(gray=False)))
             _emit(f"FINAL modules={modules} stamina={stamina}")
             ok_end = stamina is not None and stamina < 20
         _save_lobby_shot(auto, out_png)
+        if plan and ok_end:
+            plan.finish(modules, stamina)
         status = "REFILL_DONE" if args.refill_only else "DAILY_DONE"
         _emit(f"STATUS={status} ok_end={ok_end} elapsed={time.monotonic() - t0:.1f}s")
         return 0 if ok_end else 4

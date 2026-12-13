@@ -253,6 +253,10 @@ def _run_exclusively(args: argparse.Namespace) -> int:
             _emit(f"[RUNNER_BUSY] Active controller PIDs: {others}")
             return os.EX_TEMPFAIL
         try:
+            from scripts.ops.daily_schedule import before_mirror
+
+            if args is not None and not before_mirror(args, lock):
+                raise recovery.RecoveryDenied("日常未通过核验，保留当前画面，不开新镜牢")
             return _run_cycle(args)
         except recovery.RecoveryDenied as exc:
             _emit(f"[RECOVERY_STOP] {exc}")
