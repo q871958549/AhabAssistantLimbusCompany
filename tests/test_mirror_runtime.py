@@ -693,6 +693,51 @@ def test_incomplete_floor_and_missing_receipts_do_not_inflate_returns(tmp_path):
     assert group["net_starlight_per_hour"] is None
 
 
+@pytest.mark.parametrize("key,old,wide,second,expected", [
+    ("落泪", "落泪", "客泪者们", "落泪 者们", "落泪者们"),
+    ("落泪", "落泪", "客泪者们", "客泪者们", "客泪者们"),
+    ("落泪", "落泪", "客泪者们", "落泪者们C", "客泪者们"),
+    ("当斩", "当斩之物", "折物", "当斩之物", "当斩之物"),
+    ("地震", "异常地震带", "常地震带", "异常地震带", "异常地震带"),
+    ("地震", "异常地震带", "常地震带", "另一地震带", "常地震带"),
+    ("地震", "地震", "异常地震带", None, "异常地震带"),
+    ("号线", "1号线", "2号线：疯狂", None, "2号线：疯狂"),
+    ("unknown", "", "落泪者们", None, "落泪者们"),
+])
+def test_title_retry_needs_same_floor_exit_and_matching_map_pixels(monkeypatch, key, old, wide, second, expected):
+    import numpy as np
+
+    from tasks.mirror import mirror
+
+    task = mirror.Mirror.__new__(mirror.Mirror)
+    choice = dict(title=key, left_screen=False)
+    task.expert_advisor = SimpleNamespace(
+        is_enabled=True, current_pack_name=old, decision_ledger=SimpleNamespace(floors={3: {"pack_exit": choice}}),
+    )
+    shot = np.zeros((1440, 2560), dtype=np.uint8)
+    task._capture_bar_shot = lambda: shot
+    calls = []
+
+    def recognize(crop):
+        calls.append(crop.shape)
+        value = {(60, 410): wide, (61, 265): second}.get(crop.shape, "")
+        return SimpleNamespace(txts=[value] if value else [])
+
+    monkeypatch.setattr(mirror, "ocr", SimpleNamespace(run=recognize))
+    for floor, verified in [(3, False), (4, True), (3, True)]:
+        calls.clear()
+        task.floor = floor
+        task._last_hud_sample_ts = -100
+        task.expert_advisor.current_pack_name = old
+        choice["left_screen"] = verified
+        hud = task._read_map_hud_telemetry()
+        match = verified and floor == 3
+        assert hud["pack"] == task.expert_advisor.current_pack_name == (expected if match else wide)
+        assert calls.count((60, 410)) == 1
+        assert calls.count((61, 265)) == int(match and second is not None)
+        assert hud.get("pack_observed") == (wide if match and expected != wide else None)
+
+
 def test_event_clock_requires_a_blank_panel_and_unambiguous_time(monkeypatch):
     import numpy as np
 

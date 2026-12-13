@@ -1,5 +1,6 @@
 import re
 import time
+from functools import cache
 from pathlib import Path
 
 import numpy as np
@@ -424,6 +425,7 @@ class Mirror:
             return {}
         h, w = arr.shape[:2]
 
+        @cache  # Floor and pack checks can share this frame, never the next one.
         def _ocr_crop_str(crop_box: tuple[int, int, int, int]) -> str:
             x1, y1, x2, y2 = crop_box
             patch = arr[max(0, y1) : min(h, y2), max(0, x1) : min(w, x2)]
@@ -482,8 +484,24 @@ class Mirror:
         if cost_val is not None:
             hud["cost"] = cost_val
 
-        pack_raw = _ocr_crop_str(pack_roi).strip()
-        pack_raw = re.sub(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])", "", pack_raw)
+        def read_title(box):
+            return re.sub(r"(?<=[一-鿿])\s+(?=[一-鿿])", "", _ocr_crop_str(box).strip())
+
+        pack_raw = read_title(pack_roi)
+        ledger = getattr(advisor, "decision_ledger", None)
+        choice = getattr(ledger, "floors", {}).get(self.floor, {}).get("pack_exit") or {}
+        key = choice.get("title") or ""
+        previous = getattr(advisor, "current_pack_name", "") or ""
+        # On short Chinese titles the first route icon can be mistaken for
+        # part of the text. Require an independent read, never substitute a recommendation.
+        missing = key not in pack_raw
+        clipped = previous != pack_raw and previous.endswith(pack_raw) and key in previous
+        if (choice.get("left_screen") is True and (missing or clipped)
+                and re.fullmatch(r"[一-鿿]{2,7}", key) and re.fullmatch(r"[一-鿿]{0,7}", pack_raw)):
+            narrow = read_title((int(w * 55 / 2560), int(h * 239 / 1440), int(w * 320 / 2560), int(h * 300 / 1440)))
+            if key in narrow and re.fullmatch(r"[一-鿿]{2,7}", narrow) and (missing or narrow == previous):
+                hud["pack_observed"] = pack_raw
+                pack_raw = narrow
         if pack_raw and 2 <= len(pack_raw) <= 20 and pack_raw.lower() != "unknown" and "%" not in pack_raw:
             hud["pack"] = pack_raw
             advisor.current_pack_name = pack_raw
