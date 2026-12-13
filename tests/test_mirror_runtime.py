@@ -578,3 +578,88 @@ def test_moving_event_can_wait_once_without_clicking_skip_or_returning_early(mon
     run.event_handling()
     assert returning == ([] if expected is None else [expected])
     assert list(readings) == []
+
+
+@pytest.mark.parametrize("readings,expected,takes", [
+    ([113, 113], 113, 2), ([9, 9], 9, 2), ([9, 19, 9], None, 3), ([19, 9, 9], 9, 3),
+    ([None, 85, 85], 85, 3), ([None, 85, None], None, 3), ([85, None, 85], 85, 3),
+])
+def test_live_module_readings_need_distinct_frames(monkeypatch, readings, expected, takes):
+    import numpy as np
+    from PIL import Image
+
+    from scripts.ops import run_mirror_cycle as runner
+
+    values = iter(readings)
+    captured = []
+
+    def take(**kwargs):
+        captured.append(next(values))
+        return Image.new("RGB", (2560, 1440))
+
+    def detect(patch):
+        if captured[-1] is None:
+            return SimpleNamespace(txts=(), boxes=())
+        return SimpleNamespace(txts=(str(captured[-1]), "22 / 134"), boxes=([(274, 47)], [(132, 110)]))
+
+    rt = dict(auto=SimpleNamespace(mouse_to_blank=lambda: None), ScreenShot=SimpleNamespace(take_screenshot=take),
+              np=np, ocr=SimpleNamespace(run=detect))
+    monkeypatch.setattr(runner, "_load_runtime", lambda: rt)
+    monkeypatch.setattr(runner, "time", SimpleNamespace(sleep=lambda _: None))
+    modules, _, _, shot = runner.read_lobby_resources()
+    assert modules == expected and len(captured) == takes
+    if readings[-1] is not None:
+        assert runner.read_lobby_resources(shot)[:3] == (readings[-1], 22, 134)
+        assert len(captured) == takes
+
+
+@pytest.mark.parametrize("stage", ["before", "after"])
+def test_non_lobby_never_produces_a_balance_or_settlement(monkeypatch, tmp_path, stage):
+    from PIL import Image
+
+    from scripts.ops import run_mirror_cycle as runner
+
+    auto = SimpleNamespace(screenshot=Image.new("L", (12, 12)))
+    monkeypatch.setattr(runner, "_ensure_in_lobby", lambda: False)
+    monkeypatch.setattr(runner, "_load_runtime", lambda: dict(auto=auto))
+    monkeypatch.setattr(runner, "read_lobby_resources", lambda: pytest.fail("no resource OCR outside lobby"))
+    if stage == "before":
+        with pytest.raises(recovery.RecoveryDenied):
+            runner._lobby_snapshot(tmp_path, stage)
+    else:
+        assert runner._lobby_snapshot(tmp_path, stage) == (None, None, None, None)
+    assert (tmp_path / f"unverified_{stage}.png").exists()
+    assert not (tmp_path / f"lobby_{stage}.png").exists()
+
+
+@pytest.mark.parametrize("visible,has_frame,ok", [
+    ({"home/window_assets.png"}, True, False),
+    ({"home/enkephalin_box_assets.png"}, True, False),
+    ({"home/enkephalin_box_assets.png", "home/drive_assets.png"}, False, False),
+    ({"home/enkephalin_box_assets.png", "home/window_assets.png"}, True, True),
+    ({"home/enkephalin_box_assets.png", "home/drive_assets.png"}, True, True),
+    ({"home/enkephalin_box_assets.png", "home/drive_assets.png", "取消"}, True, False),
+])
+def test_lobby_requires_fresh_navigation_and_resource_bar(monkeypatch, visible, has_frame, ok):
+    from scripts.ops import run_mirror_cycle as runner
+
+    actions = []
+    reads = []
+
+    def find(name, **kw):
+        if kw.get("find_type") == "text":
+            reads.append(name)
+            return any(marker in visible for marker in name)
+        return name in visible
+
+    auto = SimpleNamespace(take_screenshot=lambda: object() if has_frame else None,
+                           input_handler=SimpleNamespace(key_press=actions.append),
+                           find_element=find)
+    monkeypatch.setattr(runner, "_load_runtime", lambda: dict(auto=auto, back_init_menu=lambda **kw: actions.append("back")))
+    monkeypatch.setattr(runner, "time", SimpleNamespace(sleep=lambda _: None))
+    assert runner._ensure_in_lobby() is ok
+    if ok or not has_frame:
+        assert not actions
+        assert len(reads) == int(has_frame)
+    if "取消" in visible:
+        assert actions == ["escape"]

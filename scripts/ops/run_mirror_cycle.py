@@ -274,37 +274,45 @@ def _ensure_in_lobby() -> bool:
     back_init_menu = rt["back_init_menu"]
 
     def _has_overlay() -> bool:
-        return bool(
-            auto.find_element("补充脑啡肽", find_type="text", model="clam")
-            or auto.find_element("要制作脑啡肽模块吗", find_type="text", model="clam")
-            or auto.find_element("取消", find_type="text", model="clam")
-            or auto.find_element("退出游戏", find_type="text", model="clam")
-            or auto.find_element("PC快捷键", find_type="text", model="clam")
-        )
+        # A list matches any marker against the same OCR result.
+        return bool(auto.find_element(
+            ["补充脑啡肽", "要制作脑啡肽模块吗", "取消", "退出游戏", "PC快捷键"],
+            find_type="text", model="clam",
+        ))
 
-    auto.take_screenshot()
-    if _has_overlay():
-        auto.input_handler.key_press("escape")
-        time.sleep(0.5)
-        auto.take_screenshot()
-    if bool(
-        auto.find_element("home/drive_assets.png")
-        or auto.find_element("home/enkephalin_box_assets.png")
-        or auto.find_element("home/window_assets.png")
-    ):
-        return True
-    back_init_menu(allow_restart=False)
-    time.sleep(0.8)
-    auto.take_screenshot()
-    if _has_overlay():
-        auto.input_handler.key_press("escape")
-        time.sleep(0.5)
-        auto.take_screenshot()
-    return bool(
-        auto.find_element("home/drive_assets.png")
-        or auto.find_element("home/enkephalin_box_assets.png")
-        or auto.find_element("home/window_assets.png")
-    )
+    for attempt in range(2):
+        if attempt:
+            back_init_menu(allow_restart=False)
+            time.sleep(0.8)
+        if auto.take_screenshot() is None:
+            return False
+        if _has_overlay():
+            auto.input_handler.key_press("escape")
+            time.sleep(0.5)
+            if auto.take_screenshot() is None or _has_overlay():
+                return False
+        if auto.find_element("home/enkephalin_box_assets.png", model="clam") and (
+            auto.find_element("home/drive_assets.png", model="clam")
+            or auto.find_element("home/window_assets.png", model="clam")
+        ):
+            return True
+    return False
+
+
+def _lobby_snapshot(out_dir: Path, stage: str):
+    """A failed return must never turn numbers on a dungeon screen into a module balance."""
+    if not _ensure_in_lobby():
+        shot = getattr(_load_runtime()["auto"], "screenshot", None)
+        if shot is not None:
+            shot.save(out_dir / f"unverified_{stage}.png")
+        if stage == "after":
+            _emit("[LOBBY] 未确认结算后已回大厅，模块余额留空")
+            return None, None, None, None
+        raise recovery.RecoveryDenied("没有确认回到大厅，保留当前画面")
+    modules, cur, maximum, shot = read_lobby_resources()
+    if shot is not None:
+        shot.save(out_dir / f"lobby_{stage}.png")
+    return modules, cur, maximum, shot
 
 
 def read_lobby_resources(shot_override: Any = None) -> tuple[int | None, int | None, int | None, Any]:
@@ -425,11 +433,13 @@ def read_lobby_resources(shot_override: Any = None) -> tuple[int | None, int | N
                 if found_mod_this_attempt:
                     break
 
-        if attempt >= 1 and modules_vals:
-            break
+        # A caller-supplied still image has exactly one sample. Live spending
+        # decisions require agreement across frames, not two crops of one frame.
+        agreed = len(modules_vals) >= 2 and modules_vals[-1] == modules_vals[-2]
+        if found_mod_this_attempt and (shot_override is not None or agreed):
+            return modules_vals[-1], stamina_cur, stamina_max, last_shot
 
-    resolved_modules = modules_vals[-1] if modules_vals else None
-    return resolved_modules, stamina_cur, stamina_max, last_shot
+    return None, stamina_cur, stamina_max, last_shot
 
 
 def _summarize_telemetry_slice(telemetry_path: Path, start_offset: int) -> dict[str, Any]:
@@ -653,22 +663,16 @@ def _run_cycle(args: argparse.Namespace) -> int:
                     _emit(f"[RESUME_IN_PLACE] Dismissed pause dialog via 继续 pos={cont_pos}")
                     time.sleep(0.8)
     if not args.resume_in_place:
-        _ensure_in_lobby()
-        modules_before, stam_cur, stam_max, shot_before = read_lobby_resources()
-        if shot_before is not None:
-            shot_before.save(out_dir / "lobby_before.png")
+        modules_before, stam_cur, stam_max, shot_before = _lobby_snapshot(out_dir, "before")
 
-        if stam_cur is not None and stam_cur >= 20:
+        if modules_before is not None and modules_before >= args.min_modules and stam_cur is not None and stam_cur >= 20:
             cfg.unsaved_set_value("skip_enkephalin", False)
             try:
                 make_enkephalin_module(cancel=True, skip=False)
             finally:
                 cfg.unsaved_set_value("skip_enkephalin", True)
             time.sleep(0.6)
-            _ensure_in_lobby()
-            modules_before, stam_cur, stam_max, shot_after_conv = read_lobby_resources()
-            if shot_after_conv is not None:
-                shot_after_conv.save(out_dir / "lobby_before.png")
+            modules_before, stam_cur, stam_max, shot_before = _lobby_snapshot(out_dir, "before")
 
         _emit(f"[PRE_CHECK] modules={modules_before} stamina={stam_cur}/{stam_max} min_modules={args.min_modules}")
 
@@ -936,12 +940,9 @@ def _run_cycle(args: argparse.Namespace) -> int:
     max_floor_seen = max(max_floor_seen, int(getattr(m, "floor", 0) or 0))
     if outcome not in {"display_lost", "stuck_repeated_battle", "stuck_battle_timeout"} and socket_path.exists():
         time.sleep(1.0)
-        _ensure_in_lobby()
-        modules_after, stam_after_cur, stam_after_max, shot_after = read_lobby_resources()
-        if shot_after is not None:
-            shot_after.save(out_dir / "lobby_after.png")
+        modules_after, stam_after_cur, stam_after_max, _ = _lobby_snapshot(out_dir, "after")
     else:
-        modules_after, stam_after_cur, stam_after_max, shot_after = None, None, None, None
+        modules_after, stam_after_cur, stam_after_max = None, None, None
 
     t_metrics = _summarize_telemetry_slice(telemetry_path, telemetry_start_offset)
     entry_sl = getattr(m, "entry_starlight", None)
