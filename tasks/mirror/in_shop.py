@@ -32,6 +32,23 @@ def _gift_names() -> frozenset[str]:
     return frozenset(g["name"] for g in catalog["gifts"] if g.get("name"))
 
 
+def _purchase_title(shot, button) -> str:
+    """The nameplate is below the item at left, never in the effect column."""
+    if shot is None or not button or not shot.height or abs(shot.width / shot.height - 16 / 9) > 0.02:
+        return ""
+    scale = shot.height / 1440
+    if not (1440 <= button[0] / scale <= 1575 and 920 <= button[1] / scale <= 1010):
+        return ""
+    try:
+        box = tuple(round(v * scale) for v in (680, 723, 1011, 871))
+        texts = [str(t).strip() for t in (ocr.run(shot.crop(box)).txts or ()) if str(t).strip()]
+        if len(texts) == 1 and texts[0] in _gift_names():
+            return texts[0]
+    except (AttributeError, ImportError, KeyError, OSError, TypeError, ValueError, RuntimeError) as exc:
+        log.debug(f"无法确认购买页饰品名称: {exc}")
+    return ""
+
+
 def _fusion_receipt_name(shot) -> str | None:
     """Read the actual reward on the confirmation frame, never infer it from materials."""
     if shot is None:
@@ -418,6 +435,14 @@ def _upgrade_header(shot) -> tuple[int, int | None]:
         return -1, None
     left, right = arrows[0]
     amounts = read(1830, 2248)
+    if any(not t.isdecimal() for t in amounts):
+        # The border or the triangular separator can introduce a spurious
+        # punctuation token. Re-read the strip without the verified arrow.
+        start = min(1918, (left + right) // 2 - 164)
+        strip = shot.crop(tuple(round(v * scale) for v in (start, 160, 2240, 250))).convert("L")
+        edges = (round((left - start - 3) * scale), 0, round((right - start + 8) * scale), strip.height)
+        strip.paste(int(np.median(np.asarray(strip)[:max(1, round(8 * scale))])), edges)
+        amounts = [str(t).strip().replace(",", "") for t in (ocr.run(strip).txts or ())]
     if len(amounts) != 2 or not all(re.fullmatch(r"[0-9]{1,5}", t) for t in amounts):
         return -1, None
     if read(left - 156, left - 5) != amounts[:1] or read(right + 6, 2240) != amounts[1:]:
@@ -816,16 +841,24 @@ class Shop:
         visited_slots: list[tuple[float, float]] = []
         budget = {"cost": -1, "broke": False}
 
-        def _sync_budget() -> int:
+        def _sync_budget(*, after_purchase=False) -> int:
             if budget["broke"]:
                 return budget["cost"]
             # A modal or a shelf refresh can hide the balance. Never reuse a
             # pre-purchase amount, even if the last confirmed balance was high.
-            cost_val = self._get_cost()
-            if cost_val < 0:
-                auto.sleep(0.4)
-                if auto.take_screenshot() is not None:
-                    cost_val = self._get_cost()
+            cost_val = -1
+            for attempt in range(2):
+                if attempt:
+                    auto.sleep(0.4)
+                if (attempt or after_purchase) and auto.take_screenshot() is None:
+                    continue
+                if after_purchase and self._decision_floor is not None and not auto.find_element(
+                    "mirror/shop/shop_coins_assets.png", model="clam"
+                ):
+                    continue
+                cost_val = self._get_cost()
+                if cost_val >= 0:
+                    break
             budget["cost"] = cost_val
             budget["broke"] = cost_val < min_buy_cost
             if cost_val < 0:
@@ -876,61 +909,6 @@ class Shop:
             price = _extract_first_int_from_roi(auto.screenshot, price_roi, min_value=50, max_value=999)
             return price is not None and budget["cost"] < price
 
-        def _read_selected_gift_name(purchase_pos) -> str:
-            if advisor is None or auto.screenshot is None or not purchase_pos:
-                return ""
-            try:
-                shot = auto.screenshot
-                sw, sh = shot.size
-                if not sw or not sh:
-                    return ""
-                px, py = float(purchase_pos[0]), float(purchase_pos[1])
-                roi = (
-                    max(0, int(round(px - 220 * scale))),
-                    max(0, int(round(py - 460 * scale))),
-                    min(sw, int(round(px + 220 * scale))),
-                    max(1, int(round(py - 160 * scale))),
-                )
-                if roi[2] <= roi[0] or roi[3] <= roi[1]:
-                    return ""
-                res = ocr.run(shot.crop(roi))
-                for raw in getattr(res, "txts", None) or []:
-                    cand = str(raw).strip()
-                    if (
-                        2 <= len(cand) <= 14
-                        and not cand.isdigit()
-                        and not any(
-                            p in cand
-                            for p in (
-                                "。",
-                                "，",
-                                "%",
-                                "购买",
-                                "确认",
-                                "Tier",
-                                "使带有",
-                                "均带有",
-                                "生效",
-                                "拼点",
-                                "施加",
-                                "友方",
-                                "敌方",
-                                "单位",
-                                "回合",
-                                "技能",
-                                "层",
-                                "（",
-                                "）",
-                                "(",
-                                ")",
-                            )
-                        )
-                    ):
-                        return cand
-            except Exception:
-                return ""
-            return ""
-
         def _attempt_purchase_selected(*, need_retry: bool = False, reserve: int = 0) -> bool:
             purchase_pos = auto.find_element("mirror/shop/purchase_assets.png", take_screenshot=True)
             if _is_button_unaffordable(
@@ -946,18 +924,20 @@ class Shop:
                 auto.sleep(0.25)
                 _sync_budget()
                 return False
-            selected_name = _read_selected_gift_name(purchase_pos)
             if auto.click_element("mirror/shop/purchase_assets.png", take_screenshot=True):
+                selected_name = _purchase_title(auto.screenshot, purchase_pos) if advisor is not None else ""
                 auto.sleep(0.55)
                 if need_retry and retry() is False:
                     raise self.RestartGame()
-                auto.click_element(
+                confirmed = auto.click_element(
                     "mirror/road_in_mir/ego_gift_get_confirm_assets.png",
                     take_screenshot=True,
                 )
+                if confirmed and not selected_name and advisor is not None:
+                    selected_name = _fusion_receipt_name(auto.screenshot) or ""
                 auto.mouse_click_blank(times=1)
                 before = budget["cost"]
-                after = _sync_budget()
+                after = _sync_budget(after_purchase=True)
                 self._record_debit("purchase", before, after, selected_name)
                 if 0 <= after < before:
                     log.info(f"饰品购买已扣款 {before - after}，剩余 {after}，饰品={selected_name or '未识别'}")
@@ -1038,8 +1018,6 @@ class Shop:
                         auto.sleep(0.3)
                         continue
                     _attempt_purchase_selected()
-                    while auto.take_screenshot() is None:
-                        continue
 
             if not _can_afford_buying():
                 return

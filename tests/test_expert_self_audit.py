@@ -509,6 +509,8 @@ def test_trial_card_and_gift_ledger_filter_ocr_descriptions(tmp_path: Path) -> N
     )
     advisor.record_picked_trial("回合开始时，随机对1名敌方", "", floor=2, has_trial=False)
     advisor.record_acquired_gift("使带有", source="shop")
+    advisor.record_acquired_gift("曾加3级破裂强度并对其放", source="resume")
+    advisor.record_acquired_gift("增加1级流血层数", source="shop")
     advisor.record_acquired_gift("经费（不受通过战斗时获得经费", source="event")
     advisor.record_picked_trial("染血铁钉", "追加的苦难\n攻击等级 +1", floor=1, has_trial=True)
     advisor.record_acquired_gift("由血而成之肉，由肉而成之血", source="shop")

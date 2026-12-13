@@ -271,6 +271,93 @@ def test_selected_upgrade_checks_both_sides_of_the_arrow(monkeypatch, height):
         assert mod._upgrade_header(auto.screenshot) == expected
 
 
+def test_upgrade_arrow_ocr_noise_only_retries_the_read_and_checks_each_side(monkeypatch):
+    mod, _, auto, *_ = _load_in_shop(monkeypatch)
+    pixels = np.full((1440, 2560), 24, dtype=np.uint8)
+    for y in range(-9, 10):
+        pixels[205 + y, 2074:2092 - 2 * abs(y)] = 221
+    auto.screenshot = Image.fromarray(pixels)
+    answers = {1830: ["3427-", "3343", "?"], 1918: ["3427"], 2098: ["3343"]}
+    monkeypatch.setattr(auto, "get_text_from_screenshot", lambda box: answers[box[0]])
+
+    def read(strip):
+        assert strip.size == (322, 90)
+        assert np.asarray(strip).max() == 24
+        return SimpleNamespace(txts=["3427", "3343"])
+
+    monkeypatch.setattr(mod.ocr, "run", read)
+    assert mod._upgrade_header(auto.screenshot) == (3427, 84)
+    assert np.asarray(auto.screenshot).max() == 221
+    answers[1918] = ["3421"]
+    assert mod._upgrade_header(auto.screenshot) == (-1, None)
+    answers[1830] = ["3427", "3343", "3"]
+    monkeypatch.setattr(mod.ocr, "run", lambda _: pytest.fail("ambiguous numeric values"))
+    assert mod._upgrade_header(auto.screenshot) == (-1, None)
+
+
+@pytest.mark.parametrize("scale", [1, .75, .5])
+def test_purchase_name_uses_only_the_plate_below_the_item(monkeypatch, scale):
+    mod, *_ = _load_in_shop(monkeypatch)
+    frame = Image.new("L", (round(2560 * scale), round(1440 * scale)))
+    box = tuple(round(n * scale) for n in (680, 723, 1011, 871))
+    frame.paste(180, box)
+    button = (1507 * scale, 968 * scale)
+    monkeypatch.setattr(mod, "_gift_names", lambda: {"荆棘套索", "仿造发电机"})
+    for result, expected in [(["荆棘套索"], "荆棘套索"), (["曾加3级破裂强度并对其放"], ""),
+                             (["荆棘套索", "仿造发电机"], ""), ([], "")]:
+        def read(plate):
+            assert plate.getextrema() == (180, 180)
+            return SimpleNamespace(txts=result)
+
+        monkeypatch.setattr(mod.ocr, "run", read)
+        assert mod._purchase_title(frame, button) == expected
+    monkeypatch.setattr(mod.ocr, "run", lambda _: pytest.fail("wrong page"))
+    for pos in (None, (1204 * scale, 1063 * scale)):
+        assert not mod._purchase_title(frame, pos)
+
+
+@pytest.mark.parametrize("state", ["fresh", "lost", "unchanged", "receipt_only"])
+def test_purchase_uses_fresh_post_receipt_shelf_before_recording_item(monkeypatch, tmp_path, state):
+    from scripts.ops.mirror_decisions import compact_decisions
+
+    mod, shop, auto, _, actions, _ = _load_in_shop(monkeypatch)
+    _track_shop(shop, auto, tmp_path, 700)
+    purchase = "mirror/shop/purchase_assets.png"
+    receipt = "mirror/road_in_mir/ego_gift_get_confirm_assets.png"
+    auto.find_map["mirror/shop/must_buy_1.png"] = [(510, 300)]
+    auto.find_map[purchase] = [(1507, 968)]
+    auto.click_map[purchase] = auto.click_map[receipt] = [True]
+    shelf, overlay = (_make_shelf_img(draw_arrow=False, fill=c) for c in (200, 40))
+    acquired = []
+    shop.expert_advisor.record_acquired_gift = lambda name, source: acquired.append((name, source))
+    monkeypatch.setattr(mod, "_purchase_title", lambda *a: "" if state == "receipt_only" else "仿造发电机")
+    monkeypatch.setattr(mod, "_fusion_receipt_name", lambda shot: "绿色鞘翅" if shot is overlay else "")
+    misses = []
+
+    def take(**kwargs):
+        if receipt in actions and state == "lost":
+            misses.append(1)
+            assert len(misses) <= 2, "do not wait indefinitely for a missing shelf"
+            return None
+        auto.screenshot = overlay if purchase in actions and receipt not in actions else shelf
+        return auto.screenshot
+
+    def cost(**kwargs):
+        assert auto.screenshot is shelf
+        return 700 if receipt not in actions or state == "unchanged" else 446
+
+    monkeypatch.setattr(auto, "take_screenshot", take)
+    monkeypatch.setattr(shop, "_get_cost", cost)
+    shop.buy_gifts()
+    assert actions.count(purchase) == 1
+    visit = compact_decisions(tmp_path)[0]["shops"][0]
+    if state in ("lost", "unchanged"):
+        assert visit["unconfirmed"] == 1 and not acquired
+    else:
+        assert visit["purchase"] == {"count": 1, "spent": 254}
+        assert acquired == [("绿色鞘翅" if state == "receipt_only" else "仿造发电机", "shop")]
+
+
 @pytest.mark.parametrize("lost_panel,remaining", [(True, 3454), (False, 3455), (False, 3506)])
 def test_upgrade_without_corresponding_debit_never_repeats(monkeypatch, tmp_path, lost_panel, remaining):
     from scripts.ops.mirror_decisions import compact_decisions

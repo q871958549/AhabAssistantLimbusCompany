@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 from pathlib import Path
 from typing import Any
@@ -62,7 +63,7 @@ def _normalize_archetype(raw: str | None) -> str:
 def _is_valid_gift_name(name: str) -> bool:
     """校验传入账本的 E.G.O 饰品名是否为有效名称，过滤效果描述 OCR 片段。"""
     cleaned = str(name or "").strip()
-    if not cleaned or cleaned.isdigit() or len(cleaned) > 16:
+    if not cleaned or cleaned.isdigit() or len(cleaned) > 16 or re.search(r"\d+级.{0,8}(?:强度|层数)", cleaned):
         return False
     return not any(marker in cleaned for marker in _GIFT_DESC_MARKERS)
 
