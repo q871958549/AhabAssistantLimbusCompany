@@ -2129,6 +2129,8 @@ class Mirror:
         consecutive_skip_clicks = 0
         max_iterations = 80
         iteration = 0
+        intro_at = None
+        extended_intro = False
         while iteration < max_iterations:
             iteration += 1
             # 自动截图
@@ -2286,6 +2288,18 @@ class Mirror:
                 continue
 
             loop_count -= 1
+            # Two observations near the deadline distinguish a slow intro from a
+            # frozen check. Do not spend an entire lobby recovery cycling Escape.
+            if not extended_intro and loop_count in (2, -1) and skip_pos and not skip_is_active and not has_first_option:
+                clock = event_handling.intro_clock(auto.screenshot)
+                if loop_count == 2:
+                    intro_at = clock
+                elif intro_at is not None and clock is not None and clock > intro_at:
+                    extended_intro = True
+                    loop_count = 15
+                    auto.model = "clam"
+                    log.info("事件计时仍在前进，等待判定面板出现")
+                    continue
             if loop_count % 3 == 0:
                 log.debug(f"事件处理识别次数剩余{loop_count}次")
             if loop_count < 20:

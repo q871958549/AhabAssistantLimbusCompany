@@ -523,3 +523,58 @@ def test_incomplete_floor_and_missing_receipts_do_not_inflate_returns(tmp_path):
     _checkpoint(tmp_path / "second", max_floor=4, modules_after=82, outcome="completed", elapsed_sec=900)
     (group,) = validation.compare(tmp_path, windows)
     assert group["net_starlight_per_hour"] is None
+
+
+def test_event_clock_requires_a_blank_panel_and_unambiguous_time(monkeypatch):
+    import numpy as np
+
+    from module.ocr import ocr
+    from tasks.event import event_handling
+
+    frame = np.zeros((720, 1280), dtype=np.uint8)
+    for token, result in [("00:00:09:02", 902), ("00:00:71:01", None), ("???", None)]:
+        monkeypatch.setattr(ocr, "run", lambda crop: SimpleNamespace(txts=[token]))
+        assert event_handling.intro_clock(frame) == result
+    monkeypatch.setattr(ocr, "run", lambda crop: pytest.fail("no OCR with a visible panel"))
+    frame[300:440, 800:1100] = 120
+    assert event_handling.intro_clock(frame) is None
+    assert event_handling.intro_clock(None) is None
+
+
+@pytest.mark.parametrize("clock,arrives,expected", [
+    ((510, 902), 32, None), ((510, 902), 100, 47), ((510, 510), 100, 31),
+    ((510, None), 100, 31), ((900, 100), 100, 31),
+])
+def test_moving_event_can_wait_once_without_clicking_skip_or_returning_early(monkeypatch, clock, arrives, expected):
+    from tasks.mirror import mirror
+
+    run = object.__new__(mirror.Mirror)
+    run.floor = 2
+    run.defense_for_solo = False
+    run.event_total_time = run.event_times = 0
+    run.progress_heartbeat = None
+    returning, frames = [], []
+    readings = iter(clock)
+
+    def find(name, **kw):
+        if name == "mirror/road_in_mir/legend_assets.png" and len(frames) >= arrives:
+            return (12, 44)
+        if name == "event/skip_assets.png":
+            return (2264, 1296)
+        return None
+
+    def click(name, **kw):
+        assert name != "event/skip_assets.png"
+        return False
+
+    monkeypatch.setattr(mirror, "auto", SimpleNamespace(
+        find_element=find, take_screenshot=lambda: frames.append(True) or True, screenshot=object(),
+        click_element=click, mouse_to_blank=lambda **kw: None,
+    ))
+    monkeypatch.setattr(run, "_is_event_skip_button_active", lambda *a: False)
+    monkeypatch.setattr(mirror.event_handling, "intro_clock", lambda image: next(readings))
+    monkeypatch.setattr(mirror, "retry", lambda: True)
+    monkeypatch.setattr(mirror, "back_init_menu", lambda: returning.append(len(frames)))
+    run.event_handling()
+    assert returning == ([] if expected is None else [expected])
+    assert list(readings) == []

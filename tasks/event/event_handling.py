@@ -1,3 +1,4 @@
+import re
 import time
 
 import cv2
@@ -33,6 +34,37 @@ class EventHandling:
 
     def _can_retry(self, now: float) -> bool:
         return now - self.last_action_time >= self.ACTION_RETRY_INTERVAL
+
+    @staticmethod
+    def intro_clock(screenshot) -> int | None:
+        """Read the REC timer only while the event's decision panel is still empty."""
+        if screenshot is None:
+            return None
+        image = np.asarray(screenshot)
+        if image.ndim not in (2, 3) or image.size == 0:
+            return None
+        h, w = image.shape[:2]
+        if abs(w / h - 16 / 9) > 0.02:
+            return None
+        scale = h / 1440
+        panel = image[round(530 * scale):round(1020 * scale), round(1440 * scale):round(2330 * scale)]
+        if not panel.size or np.count_nonzero(panel > 36) > panel.size / 100:
+            return None
+        from module.ocr import ocr
+
+        timer = image[round(242 * scale):round(322 * scale), round(153 * scale):round(424 * scale)]
+        if not timer.size:
+            return None
+        if timer.ndim == 2:
+            timer = cv2.cvtColor(timer, cv2.COLOR_GRAY2RGB)
+        try:
+            tokens = getattr(ocr.run(timer), "txts", None)
+        except (ValueError, RuntimeError, cv2.error):
+            return None
+        if tokens is None or len(tokens) != 1:
+            return None
+        stamp = re.fullmatch(r"00:00:([0-5][0-9]):([0-9]{2})", str(tokens[0]).strip())
+        return int(stamp[1]) * 100 + int(stamp[2]) if stamp else None
 
     def decision_event_handling(self) -> bool:
         """选择成功率最高的罪人；模板和 OCR 都失败时仍能安全轮换兜底。"""
