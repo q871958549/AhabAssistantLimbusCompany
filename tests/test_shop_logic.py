@@ -1388,6 +1388,56 @@ def _track_shop(shop, auto, tmp_path, balance):
     return book
 
 
+@pytest.mark.parametrize(("quote", "message", "remaining", "confirmed"), [
+    ("100", "全体罪人的体力与理智值恢复了。", 1256, True),
+    ("100", "全体罪人的体力与理智值恢复了。", 1156, False),
+    ("100", "全体罪人的体力与理智值恢复了。", -1, False),
+    ("100", "选择要复活的罪人", 1256, False),
+    ("10?", "全体罪人的体力与理智值恢复了。", 1256, False),
+])
+def test_party_heal_uses_quote_result_and_returned_shelf_without_more_clicks(
+    monkeypatch, tmp_path, quote, message, remaining, confirmed,
+):
+    from scripts.ops.mirror_decisions import compact_decisions
+
+    _, shop, auto, _, buttons, _ = _load_in_shop(monkeypatch)
+    _track_shop(shop, auto, tmp_path, 1356)
+    stage = [0]
+    auto.screenshot = Image.new("L", (2560, 1440))
+    menu = "mirror/shop/heal_sinner/heal_sinner_return_assets.png"
+    heal = "mirror/shop/heal_sinner/heal_all_sinner_assets.png"
+    shelf = "mirror/shop/shop_coins_assets.png"
+    fields = {(2215, 180, 2420, 275): "1356", (2331, 539, 2437, 614): quote,
+              (69, 674, 1288, 880): message, (1620, 517, 2455, 652): "额外恢复。"}
+
+    def take():
+        stage[0] += 1
+        assert stage[0] <= 3
+        return auto.screenshot
+
+    def lookup(path, **kw):
+        if kw.get("take_screenshot"):
+            take()
+        if stage[0] == 2 and confirmed and kw.get("find_type") == "text":
+            raise AssertionError("the confirmed result needs no second full-screen text search")
+        return (5, 5) if (stage[0], path) in [(1, menu), (2, "额外恢复"), (3, shelf)] else None
+
+    def cost(**kw):
+        assert stage[0] != 2, "animation may hide the last digit"
+        return 1356 if stage[0] == 1 else remaining
+
+    auto.click_map = {heal: [True], "离开": [True]}
+    monkeypatch.setattr(auto, "get_text_from_screenshot", lambda box: [fields[box]])
+    monkeypatch.setattr(auto, "take_screenshot", take)
+    monkeypatch.setattr(auto, "find_element", lookup)
+    monkeypatch.setattr(shop, "_get_cost", cost)
+    shop.heal_sinner()
+    assert buttons == [heal, "离开"] and stage[0] == 3
+    visit = compact_decisions(tmp_path)[0]["shops"][0]
+    assert visit.get("party_heal") == ({"count": 1, "spent": 100} if confirmed else None)
+    assert visit["unconfirmed"] == int(not confirmed)
+
+
 def test_skill_confirm_uses_new_frame_and_never_double_submits(monkeypatch, tmp_path):
     from scripts.ops.mirror_decisions import compact_decisions
 

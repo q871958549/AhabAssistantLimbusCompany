@@ -103,6 +103,28 @@ def test_quote_mismatch_or_missing_shelf_change_cannot_verify_refresh(tmp_path):
     assert not {"normal_refresh", "keyword_refresh", "free_refreshes"}.intersection(visit)
 
 
+def test_heal_requires_a_quote_and_cannot_absorb_an_unexplained_delta(tmp_path):
+    ledger = DecisionLedger(tmp_path)
+    ledger.record(5, "shop_open", amount=1764)
+    ledger.record(5, "skill_replacement", before=1764, after=1680)
+    ledger.record(5, "skill_replacement", before=1680, after=1596)
+    ledger.record(5, "skill_replacement", before=1596, after=1356)
+    ledger.record(5, "party_heal", before=1356, after=1256, quote=100)
+    ledger.record(5, "keyword_refresh", before=1256, after=1166, quote=90)
+    ledger.record(5, "normal_refresh", before=1166, after=1166, quote=0, shelf_changed=True)
+    ledger.record(5, "normal_refresh", before=1166, after=1121, quote=45)
+    ledger.record(5, "shop_close", amount=1121)
+    ledger.record(5, "shop_open", amount=485)
+    ledger.record(5, "party_heal", before=485, after=385)
+    ledger.record(5, "party_heal", before=485, after=385, quote=10)
+    ledger.record(5, "shop_close", amount=385)
+    resolved, unknown = compact_decisions(tmp_path)[0]["shops"]
+    assert resolved["party_heal"] == {"count": 1, "spent": 100}
+    assert resolved["unattributed_delta"] == 0 and resolved["unconfirmed"] == 0
+    assert unknown["unattributed_delta"] == -100 and "party_heal" not in unknown
+    assert unknown["unconfirmed"] == 2
+
+
 def test_shop_difference_never_substitutes_for_itemized_costs(tmp_path):
     from scripts.ops.mirror_report import review_cycle
 

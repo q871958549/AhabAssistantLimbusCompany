@@ -564,6 +564,16 @@ class Shop:
             return None
         return self._observed_shop_balance()
 
+    @staticmethod
+    def _shop_field(box):
+        """Read a single field on the existing shop frame, without another capture."""
+        scale = cfg.set_win_size / 1440
+        roi = tuple(round(v * scale) for v in box)
+        if auto.screenshot is None or roi[2] > auto.screenshot.width or roi[3] > auto.screenshot.height:
+            return ""
+        texts = auto.get_text_from_screenshot(roi)
+        return str(texts[0]).replace(" ", "").strip() if texts and len(texts) == 1 else ""
+
     class RestartGame(Exception):
         pass
 
@@ -1837,6 +1847,25 @@ class Shop:
                 self.enhance_gifts()
             return
 
+    def _party_heal_offer(self):
+        # Read the selected menu item before the result animation changes the balance.
+        try:
+            balance = self._shop_field((2215, 180, 2420, 275))
+            quote = self._shop_field((2331, 539, 2437, 614))
+            if re.fullmatch(r"[0-9]{1,5}", balance) and re.fullmatch(r"[1-9][0-9]{0,3}", quote):
+                return int(balance), int(quote)
+        except Exception as exc:
+            log.debug(f"全体恢复报价不可读: {exc}")
+        return None, None
+
+    def _party_heal_result(self):
+        try:
+            return (self._shop_field((69, 674, 1288, 880)).rstrip("。.") == "全体罪人的体力与理智值恢复了"
+                    and self._shop_field((1620, 517, 2455, 652)).rstrip("。.") == "额外恢复")
+        except Exception as exc:
+            log.debug(f"全体恢复结果不可读: {exc}")
+            return False
+
     def heal_sinner(self, always_check_revive: bool = False):
         # 全体治疗与阵亡罪人复活
         advisor = getattr(self, "expert_advisor", None)
@@ -1852,6 +1881,7 @@ class Shop:
         revived_any = False
         revive_attempts = 0
         healed_all = False
+        pending_heal = None
         no_dead_left = False
         revive_blocked_by_cost = False
         last_known_cost: int | None = None
@@ -2094,7 +2124,8 @@ class Shop:
                 break
 
             in_heal_menu = bool(auto.find_element("mirror/shop/heal_sinner/heal_sinner_return_assets.png"))
-            in_revive_select = bool(auto.find_element("选择要复活", find_type="text", model="clam"))
+            party_result = pending_heal is not None and not in_heal_menu and self._party_heal_result()
+            in_revive_select = not party_result and bool(auto.find_element("选择要复活", find_type="text", model="clam"))
             if (
                 always_check_revive
                 and (not needs_revive)
@@ -2113,7 +2144,7 @@ class Shop:
                         log.info("[ShopRevive] 硬牢高层探测第3项成功打开复活界面，自动开启复活流程")
                         continue
                     log.info("[ShopRevive] 硬牢高层第3项复活未激活（全员存活或经费不足），继续常规恢复")
-            in_result_screen = (
+            in_result_screen = party_result or (
                 (not in_heal_menu)
                 and (not in_revive_select)
                 and bool(
@@ -2136,6 +2167,10 @@ class Shop:
                         revive_done = True
                         log.info(f"[ShopRevive] 结果界面检测经费不足 100 ({money})，停止继续单人复活")
                 if (not revive_done) or (not healed_all):
+                    if pending_heal is not None:
+                        # A different recovery could be charged before we see the shelf.
+                        self._record_debit("party_heal", pending_heal[0], None, quote=pending_heal[1])
+                        pending_heal = None
                     if auto.click_element("额外恢复", find_type="text", model="clam") or auto.click_element(
                         "选择恢复类型", find_type="text", model="clam"
                     ):
@@ -2150,6 +2185,11 @@ class Shop:
                 ):
                     auto.sleep(0.6)
                     if auto.find_element("mirror/shop/shop_coins_assets.png", take_screenshot=True):
+                        if pending_heal is not None:
+                            before, quote = pending_heal
+                            after = self._observed_shop_balance() if party_result else None
+                            self._record_debit("party_heal", before, after, quote=quote)
+                            pending_heal = None
                         if revive_fully_cleared:
                             _clear_revive_flag()
                         break
@@ -2226,6 +2266,8 @@ class Shop:
                 and (not healed_all)
                 and auto.click_element("mirror/shop/heal_sinner/heal_all_sinner_assets.png")
             ):
+                if getattr(self, "_decision_floor", None) is not None:
+                    pending_heal = self._party_heal_offer()
                 healed_all = True
                 sinner_be_heal = True
                 auto.sleep(0.55)
@@ -2268,6 +2310,9 @@ class Shop:
 
             if retry() is False:
                 raise self.RestartGame()
+
+        if pending_heal is not None:
+            self._record_debit("party_heal", pending_heal[0], None, quote=pending_heal[1])
 
     def enhance_gifts(self):
         def enhance_selected(system, tier=None, *, special=None):
@@ -2558,25 +2603,15 @@ class Shop:
             position = (position[0] - 307 * cfg.set_win_size / 1440, position[1])
         return self._skill_card_sold(position)
 
-    @staticmethod
-    def _skill_text(box):
-        """Read one field on the current 16:9 skill panel, without taking another frame."""
-        scale = cfg.set_win_size / 1440
-        roi = tuple(round(v * scale) for v in box)
-        if auto.screenshot is None or roi[2] > auto.screenshot.width or roi[3] > auto.screenshot.height:
-            return ""
-        texts = auto.get_text_from_screenshot(roi)
-        return str(texts[0]).replace(" ", "").strip() if texts and len(texts) == 1 else ""
-
     def _selected_skill_offer(self, coin):
         # The first checkmark selects an option. Its screenshot still contains
         # the price of that option, not the price of either adjacent column.
         scale = cfg.set_win_size / 1440
         x, y = (int(v) / scale for v in coin)
-        price = self._skill_text((x + 20, y - 34, x + 100, y + 34))
+        price = self._shop_field((x + 20, y - 34, x + 100, y + 34))
         if not re.fullmatch(r"[1-9][0-9]{0,3}", price):
             return None
-        title = self._skill_text((438, 206, 1090, 338))
+        title = self._shop_field((438, 206, 1090, 338))
         if not re.fullmatch(r"替换[一-鿿·]{1,12}的技能", title):
             return None
         return title, int(price)
@@ -2586,15 +2621,15 @@ class Shop:
         if not offer:
             return False
         title, price = offer
-        prompt = self._skill_text((932, 947, 1623, 1030))
+        prompt = self._shop_field((932, 947, 1623, 1030))
         if prompt.rstrip("？?") != f"是否消耗{price}经费进行技能替换":
             return False
-        if self._skill_text((1540, 1041, 1725, 1127)) != "购买":
+        if self._shop_field((1540, 1041, 1725, 1127)) != "购买":
             return False
-        if self._skill_text((438, 206, 1090, 338)) != title:
+        if self._shop_field((438, 206, 1090, 338)) != title:
             return False
-        old = self._skill_text((1935, 225, 2057, 325))
-        new = self._skill_text((2080, 223, 2227, 333))
+        old = self._shop_field((1935, 225, 2057, 325))
+        new = self._shop_field((2080, 223, 2227, 333))
         if not re.fullmatch(r"[0-9]{1,5}", old) or not re.fullmatch(r"[0-9]{1,5}", new):
             return False
         if before is None and self._decision_floor is None:

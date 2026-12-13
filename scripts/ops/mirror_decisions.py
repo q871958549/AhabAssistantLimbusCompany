@@ -8,7 +8,7 @@ from pathlib import Path
 from scripts.ops.mirror_state import read_json, write_json
 
 FILE = "floor_decisions.json"
-DEBIT_KINDS = ("purchase", "enhance", "keyword_refresh", "normal_refresh", "skill_replacement")
+DEBIT_KINDS = ("purchase", "enhance", "keyword_refresh", "normal_refresh", "skill_replacement", "party_heal")
 
 
 def _balance(value):
@@ -57,12 +57,12 @@ class DecisionLedger:
                 visit.update(exit=_balance(fields["amount"]), returned=True)
             elif action in DEBIT_KINDS:
                 before, after = _balance(fields.get("before")), _balance(fields.get("after"))
-                quote = fields.get("quote") if action in ("normal_refresh", "keyword_refresh") else None
+                quote = fields.get("quote") if action in ("normal_refresh", "keyword_refresh", "party_heal") else None
                 if (action == "normal_refresh" and fields.get("shelf_changed") is True
                         and _balance(quote) == 0 and before is not None and after == before):
                     visit["free_refreshes"] = visit.get("free_refreshes", 0) + 1
                 elif (before is not None and after is not None and before > after
-                      and (quote is None or _balance(quote) == before - after)):
+                      and ((quote is None and action != "party_heal") or _balance(quote) == before - after)):
                     visit["debits"].append({"kind": action, "before": before, "after": after,
                                             "cost": before - after, "gift": str(fields.get("gift") or "")[:40],
                                             "selection": fields.get("selection")})
