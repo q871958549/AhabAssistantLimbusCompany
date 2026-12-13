@@ -1603,10 +1603,34 @@ def _two_skill_panels(shop, auto, monkeypatch, tmp_path):
         (932, 947, 1623, 1030): "是否消耗84经费进行技能替换？",
         (1540, 1041, 1725, 1127): "购买",
         (1935, 225, 2057, 325): "1764",
-        (2080, 223, 2227, 333): "1680",
+        (2104, 223, 2227, 333): "1680",
     }
     monkeypatch.setattr(auto, "get_text_from_screenshot", lambda box: [fields[box]])
     return fields, asset
+
+
+@pytest.mark.parametrize("new,valid", [(["944"], True), (["944", "?"], False), (["994"], False), ([], False)])
+def test_skill_balance_excludes_separator_and_still_requires_one_exact_amount(monkeypatch, tmp_path, new, valid):
+    _, shop, auto, clicks, buttons, _ = _load_in_shop(monkeypatch)
+    fields, _ = _two_skill_panels(shop, auto, monkeypatch, tmp_path)
+    title = "替换浮士德的技能"
+    fields[(438, 206, 1090, 338)] = title
+    fields[(932, 947, 1623, 1030)] = "是否消耗120经费进行技能替换？"
+    fields[(1935, 225, 2057, 325)] = "1064"
+    reads = []
+
+    def read(box):
+        if box[1] == 223:
+            reads.append(box)
+            if box[0] <= 2101:
+                return ["944", "?"]
+            return new
+        return [fields[box]]
+
+    monkeypatch.setattr(auto, "get_text_from_screenshot", read)
+    error = shop._skill_quote_error((title, 120), 1064)
+    assert error == (None if valid else "预计余额与报价不符")
+    assert reads == [(2104, 223, 2227, 333)] and not clicks and not buttons
 
 
 def test_skill_purchase_needs_distinct_matching_quote_and_rechecks_animation(monkeypatch, tmp_path):
@@ -1629,7 +1653,7 @@ def test_skill_purchase_needs_distinct_matching_quote_and_rechecks_animation(mon
     ((932, 947, 1623, 1030), "是否消耗240经费进行技能替换？"),
     ((1540, 1041, 1725, 1127), "确认"),
     ((1935, 225, 2057, 325), "1763"),
-    ((2080, 223, 2227, 333), "1600"),
+    ((2104, 223, 2227, 333), "1600"),
 ])
 def test_stale_skill_choice_or_unverified_purchase_never_submits(monkeypatch, tmp_path, box, value):
     from scripts.ops.mirror_decisions import compact_decisions
@@ -1672,7 +1696,7 @@ def test_rejected_choice_keeps_both_original_frames_and_first_failure(monkeypatc
     if issue == "old":
         fields[(1935, 225, 2057, 325)] = ""
     if issue == "new":
-        fields[(2080, 223, 2227, 333)] = "1608"
+        fields[(2104, 223, 2227, 333)] = "1608"
     with pytest.raises(mod.SkillQuoteRejected, match="未提交购买"):
         shop._replace_selected_skill(before=1763 if issue == "shelf" else 1764, slot=1)
     assert buttons == [asset] and clicks == [(2133, 429)] and not auto.screenshots_queue

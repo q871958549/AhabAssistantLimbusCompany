@@ -2246,9 +2246,9 @@ class Mirror:
         previous = None
         first_frame = auto.screenshot
         last_clock = None
-        # F3 still had an empty panel at REC 17.93. At 18.06 the recovery
-        # menu covered the first selectable frame. Poll only this moving tail
-        # more frequently, without sending Escape or restarting the event.
+        # In consecutive F3 events the panels opened near REC 18s and 25s.
+        # Require fresh progress, not a specific starting value. Shorter final
+        # checks keep the recovery menu off the first selectable frame.
         delays = (2.0, 2.0, 4.0, 4.0, 4.0, 2.0, 2.0, 2.0)
         for sample in range(len(delays) + 1):
             if (event_handling.pending_sinner_check(auto) or event_handling.check_continue_visible(auto)
@@ -2272,8 +2272,6 @@ class Mirror:
                     last_clock = event_handling.intro_clock(first_frame)
                 current = event_handling.intro_clock(auto.screenshot)
                 if last_clock is None or current is None or current <= last_clock:
-                    break
-                if sample >= 5 and not 1725 <= current <= 1810:
                     break
                 last_clock = current
             previous = timer.copy()

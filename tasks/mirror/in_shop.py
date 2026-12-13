@@ -2678,7 +2678,9 @@ class Shop:
             before = int(old)
         if type(before) is not int or before != int(old):
             return "当前余额与货架不符"
-        new = self._shop_field((2080, 223, 2227, 333))
+        # On a 4→3 digit change the separator arrow extends to x=2101.
+        # Including it can produce a second OCR token beside the actual quote.
+        new = self._shop_field((2104, 223, 2227, 333))
         if not re.fullmatch(r"[0-9]{1,5}", new) or before - price != int(new):
             return "预计余额与报价不符"
         return None

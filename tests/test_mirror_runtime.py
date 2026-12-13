@@ -1315,7 +1315,7 @@ def test_late_sinner_check_never_clicks_or_waits_indefinitely(monkeypatch, condi
 @pytest.mark.parametrize("ticks,panel,expected,extra", [
     ([1636, 1689], 3, True, 1), ([1556, 1613, 1670], 4, True, 2),
     ([1556, 1613, 1613], 4, False, 1), ([1556, 1613, None], 4, False, 1),
-    ([1556, 1613, 1670, 10], 5, False, 2), ([100, 150, 200, 250, 300], 6, False, 3),
+    ([1556, 1613, 1670, 10], 5, False, 2), ([100, 150, 200, 250, 300, 300], 7, False, 4),
     ([None, 1689], 3, False, 0), ([1636, None], 3, False, 0),
     ([1636, 1636], 3, False, 0), ([1636, 1], 3, False, 0),
     ([1530, 1589, 1648, 1708, 1765, 1793], 7, True, 5),
@@ -1325,8 +1325,12 @@ def test_late_sinner_check_never_clicks_or_waits_indefinitely(monkeypatch, condi
     ([1530, 1589, 1648, 1708, 1765, 1765], 7, False, 4),
     ([1530, 1589, 1648, 1708, 1765, None], 7, False, 4),
     ([1530, 1589, 1648, 1708, 1765, 100], 7, False, 4),
-    ([1530, 1589, 1648, 1708, 1820], 6, False, 3),
-    ([1530, 1589, 1648, 1708, 1724], 6, False, 3),
+    ([1530, 1589, 1648, 1708, 1820], 6, True, 4),
+    ([1530, 1589, 1648, 1708, 1724], 6, True, 4),
+    ([2271, 2329, 2386, 2443, 2501, 2529], 7, True, 5),
+    ([2271, 2329, 2386, 2443, 2501, 2501], 7, False, 4),
+    ([2271, 2329, 2386, 2443, 2501, None], 7, False, 4),
+    ([5710, 5768, 5825, 5882, 5940, 15], 7, False, 4),
 ])
 def test_late_event_wait_requires_advancing_counters(monkeypatch, ticks, panel, expected, extra):
     import numpy as np
