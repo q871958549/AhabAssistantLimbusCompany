@@ -21,6 +21,14 @@ def analyze(summary: dict, decisions: list[dict]) -> dict:
     unverified = sum(s["unconfirmed"] for s in shops)
     failed_packs = [r["floor"] for r in decisions if (r.get("pack_exit") or {}).get("left_screen") is False]
     notes = []
+    incomplete_timing = summary.get("outcome") == "timeout" and not events
+    partial = events[-1] if events and events[-1].get("interrupted_by") == "cycle_timeout" else None
+    if partial:
+        notes.append(
+            f"全局时限在第 {partial['floor']} 层战斗中到达，已用 {partial['elapsed_sec']} 秒，尚未确认战斗结束。"
+        )
+    elif incomplete_timing:
+        notes.append("旧战报缺少逐战记录，全局超时可能漏计最后一战，暂不按耗时占比排序。")
     if stalled or restarts or str(summary.get("outcome")).startswith("stuck_"):
         notes.append(
             f"核查战斗停滞和重试，先检查第 {slow.get('floor') or summary.get('max_floor')} 层的末次回合及选牌。"
@@ -32,7 +40,7 @@ def analyze(summary: dict, decisions: list[dict]) -> dict:
         notes.append(f"有 {fallback} 次未读清路线，复核连线和键盘方向。")
     if unverified:
         notes.append(f"有 {unverified} 次商店操作未确认扣款，复核价格和离店余额。")
-    if elapsed and fighting:
+    if elapsed and fighting and not incomplete_timing:
         if fighting > elapsed / 2:
             notes.append("战斗占时过半，优先比较最慢战斗的回合数和相同楼层的选包。")
         else:
@@ -40,7 +48,7 @@ def analyze(summary: dict, decisions: list[dict]) -> dict:
             largest = max(other, key=lambda k: summary.get(other[k]) or 0)
             if summary.get(other[largest]):
                 notes.append(f"已计时的非战斗环节中{largest}最慢，先排查重复识别和等待。")
-    if not events:
+    if not events and not incomplete_timing:
         notes.append("缺少逐战记录，不能据此判定未发生重试。")
     return {
         "outcome": summary.get("outcome"),
@@ -48,9 +56,15 @@ def analyze(summary: dict, decisions: list[dict]) -> dict:
         "team": summary.get("team"),
         "max_floor": summary.get("max_floor"),
         "elapsed_sec": elapsed,
-        "battle_percent": round(100 * fighting / elapsed, 1) if elapsed and 0 <= fighting <= elapsed else None,
+        "battle_percent": (
+            round(100 * fighting / elapsed, 1)
+            if not incomplete_timing and elapsed and 0 <= fighting <= elapsed
+            else None
+        ),
         "timings": {k: summary.get(k + "_total_time") for k in ("battle", "find_road", "shop", "event")},
-        "slowest_battle": {k: slow.get(k) for k in ("floor", "elapsed_sec", "last_wave_turn", "turn_advances")},
+        "slowest_battle": {
+            k: slow.get(k) for k in ("floor", "elapsed_sec", "last_wave_turn", "turn_advances", "interrupted_by")
+        },
         "battle_samples": len(events),
         "stalls": stalled if events else None,
         "restarts": restarts if events and all("battle_restarts" in e for e in events) else None,

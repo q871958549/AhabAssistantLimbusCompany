@@ -1417,3 +1417,50 @@ def test_stalled_extreme_fallback_preserves_game_and_writes_evidence(tmp_path, m
     review.save_case(tmp_path, summary, BASE)
     case = review.read_json(tmp_path / "review-case.json")
     assert case["expected"] == "HANDOFF" and review.replay_case(case)
+
+
+@pytest.mark.parametrize("credited", [False, True])
+def test_farm_cycle_limit_preserves_last_battle_without_double_counting(tmp_path, monkeypatch, credited):
+    beat = SimpleNamespace(progress_seq=1)
+    mirror = SimpleNamespace(floor=5, battle_total_time=3495.37, progress_heartbeat=beat)
+    clock = iter([100.0, 1810.0, 1810.0])
+    monkeypatch.setattr(cycle, "time", SimpleNamespace(time=lambda: next(clock)))
+
+    def fight():
+        budget = mirror._battle_budget
+        budget.observe("1/1", "29", 1700)
+        budget.observe("1/1", "30", 1780)
+        if credited:
+            mirror.battle_total_time += 1600
+            budget.exit_scene = "mirror_map"
+        raise cycle._CycleTimeout("max_minutes=120.0 reached")
+
+    mirror._fight = fight
+    events = []
+    cycle.watch_battles(mirror, events)
+    with pytest.raises(cycle._CycleTimeout, match="max_minutes"):
+        mirror._fight()
+    event, = events
+    assert not event["deadline_reached"] and not event["stalled"]
+    assert event["last_wave_turn"] == (1, 1, 30) and event["verified_advances"] == 1
+    assert event["elapsed_sec"] == (1600 if credited else 1710)
+    assert mirror.battle_total_time == pytest.approx(3495.37 + event["elapsed_sec"])
+    assert beat.battle_budget is None and mirror._battle_budget is None
+    run = tmp_path / "run_farm"
+    summary = dict(mode="farm_hard", outcome="timeout", max_floor=5, elapsed_sec=7230.07,
+                   battle_total_time=mirror.battle_total_time, battle_events=events)
+    review.save_case(run, summary, BASE)
+    report = review.read_json(run / "cycle_review.json")
+    assert report["slowest_battle"]["interrupted_by"] == (None if credited else "cycle_timeout")
+    assert any("全局时限" in note for note in report["review"]) is not credited
+    assert report["battle_percent"] > 70 and report["stalls"] == 0
+    assert review.replay_case(review.read_json(run / "review-case.json"))
+
+
+def test_legacy_farm_timeout_cannot_blame_shop_for_missing_battle_time(tmp_path):
+    summary = dict(mode="farm_hard", outcome="timeout", max_floor=5, elapsed_sec=7230.07,
+                   battle_total_time=3495.37, shop_total_time=721.92, battle_events=[])
+    report = review.review_cycle(tmp_path, summary)
+    assert report["battle_percent"] is None
+    assert "漏计最后一战" in report["review"][0]
+    assert not any("商店最慢" in note for note in report["review"])

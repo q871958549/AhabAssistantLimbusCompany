@@ -44,6 +44,10 @@ class RepeatedBattleStall(Exception):
     """Return the current dungeon to the coordinator without abandoning it."""
 
 
+class _CycleTimeout(Exception):
+    """The whole run ran out of time, independent of a single battle's deadline."""
+
+
 def repeated_stall(events: list[dict[str, Any]]) -> bool:
     """A floor change or an intervening successful battle clears the streak."""
     if len(events) < 2:
@@ -71,8 +75,17 @@ def watch_battles(mirror: Any, events: list[dict[str, Any]]) -> None:
         mirror._battle_budget = budget
         heartbeat = mirror.progress_heartbeat
         heartbeat.battle_budget = budget
+        cycle_limit = None
+        interrupted = False
         try:
             result = fight()
+        except _CycleTimeout as exc:
+            # Mirror credits elapsed time before its post-fight map check. Only
+            # an unfinished dispatch needs to be added to the running total.
+            cycle_limit = exc
+            if mirror.battle_total_time == before:
+                mirror.battle_total_time += max(0.0, time.time() - budget.started)
+                interrupted = not budget.exit_scene
         except BattleDeadlineReached:
             budget.expired = True
             mirror.battle_total_time += time.time() - budget.started
@@ -92,7 +105,7 @@ def watch_battles(mirror: Any, events: list[dict[str, Any]]) -> None:
             mirror._last_battle_stalled = False
             if hasattr(mirror, "_consecutive_battle_stalls"):
                 mirror._consecutive_battle_stalls = 0
-        stalled = budget.expired or (not confirmed and (flagged or (elapsed >= 1200 and turns == 0)))
+        stalled = budget.expired or (not interrupted and not confirmed and (flagged or (elapsed >= 1200 and turns == 0)))
         events.append({
             "floor": int(mirror.floor or 0),
             "elapsed_sec": round(elapsed, 2),
@@ -104,7 +117,10 @@ def watch_battles(mirror: Any, events: list[dict[str, Any]]) -> None:
             "exit_scene": budget.exit_scene,
             "fallback_recovered": recovered,
             "stalled": stalled,
+            **({"interrupted_by": "cycle_timeout"} if interrupted else {}),
         })
+        if cycle_limit is not None:
+            raise cycle_limit
         if repeated_stall(events):
             raise RepeatedBattleStall(f"floor={mirror.floor} consecutive_stalls=2")
         if budget.expired:
@@ -756,9 +772,6 @@ def _run_cycle(args: argparse.Namespace) -> int:
     orig_take = auto.take_screenshot
     orig_get_floor = mirror_module.get_floor
     orig_back_menu = mirror_module.back_init_menu
-
-    class _CycleTimeout(Exception):
-        pass
 
     class _DisplayLostError(Exception):
         pass
