@@ -8,7 +8,8 @@ from pathlib import Path
 from scripts.ops.mirror_state import read_json, write_json
 
 FILE = "floor_decisions.json"
-DEBIT_KINDS = ("purchase", "enhance", "keyword_refresh", "normal_refresh", "skill_replacement", "party_heal")
+RECOVERY_KINDS = ("party_heal", "single_revive")
+DEBIT_KINDS = ("purchase", "enhance", "keyword_refresh", "normal_refresh", "skill_replacement", *RECOVERY_KINDS)
 
 
 def _balance(value):
@@ -77,13 +78,13 @@ class DecisionLedger:
                         logging.warning("技能报价画面未保存 %s", exc)
             elif action in DEBIT_KINDS:
                 before, after = _balance(fields.get("before")), _balance(fields.get("after"))
-                quote = fields.get("quote") if action in ("normal_refresh", "keyword_refresh", "party_heal", "enhance") else None
+                quote = fields.get("quote") if action in ("normal_refresh", "keyword_refresh", "enhance", *RECOVERY_KINDS) else None
                 if (action in ("normal_refresh", "keyword_refresh") and fields.get("shelf_changed") is True
                         and _balance(quote) == 0 and before is not None and after == before):
                     key = "free_keyword_refreshes" if action == "keyword_refresh" else "free_refreshes"
                     visit[key] = visit.get(key, 0) + 1
                 elif (before is not None and after is not None and before > after
-                      and ((quote is None and action != "party_heal") or _balance(quote) == before - after)):
+                      and ((quote is None and action not in RECOVERY_KINDS) or _balance(quote) == before - after)):
                     visit["debits"].append({"kind": action, "before": before, "after": after,
                                             "cost": before - after, "gift": str(fields.get("gift") or "")[:40],
                                             "selection": fields.get("selection")})

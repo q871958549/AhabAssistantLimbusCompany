@@ -5,7 +5,7 @@ import time
 from functools import cache
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
 
 from module.automation import auto
 from module.config import TeamSetting, cfg
@@ -408,8 +408,8 @@ def _upgrade_header(shot) -> tuple[int, int | None]:
     """Read the current balance and, if selected, the expected debit before confirmation."""
     scale = shot.height / 1440
 
-    def read(left, right):
-        box = tuple(round(v * scale) for v in (left, 151, right, 257))
+    def read(left, right, pad=0):
+        box = tuple(round(v * scale) for v in (left, 151 - pad, right, 257 + pad))
         return [str(t).strip().replace(",", "") for t in auto.get_text_from_screenshot(box) or []]
 
     # Selected gifts shift the balance left. The bright right-pointing arrow
@@ -438,14 +438,24 @@ def _upgrade_header(shot) -> tuple[int, int | None]:
     if any(not t.isdecimal() for t in amounts):
         # The border or the triangular separator can introduce a spurious
         # punctuation token. Re-read the strip without the verified arrow.
+        visible_numbers = [t for t in amounts if t.isdecimal()]
         start = min(1918, (left + right) // 2 - 164)
         strip = shot.crop(tuple(round(v * scale) for v in (start, 160, 2240, 250))).convert("L")
         edges = (round((left - start - 3) * scale), 0, round((right - start + 8) * scale), strip.height)
         strip.paste(int(np.median(np.asarray(strip)[:max(1, round(8 * scale))])), edges)
         amounts = [str(t).strip().replace(",", "") for t in (ocr.run(strip).txts or ())]
+        if len(amounts) == 1 and amounts[0].isdecimal():
+            # Sometimes only the bright preview survives masking. Recover the
+            # dim balance without accepting a change to the digit run we saw.
+            brighter = ocr.run(ImageOps.autocontrast(strip, cutoff=8))
+            pair = [str(t).strip().replace(",", "") for t in (brighter.txts or ())]
+            if pair == visible_numbers and pair[1:] == amounts:
+                amounts = pair
     if len(amounts) != 2 or not all(re.fullmatch(r"[0-9]{1,5}", t) for t in amounts):
         return -1, None
-    if read(left - 156, left - 5) != amounts[:1] or read(right + 6, 2240) != amounts[1:]:
+    # Retry only a missing field. A conflicting number still vetoes the spend.
+    balance = read(left - 156, left - 5) or read(left - 171, left - 7, pad=10)
+    if balance != amounts[:1] or read(right + 6, 2240) != amounts[1:]:
         return -1, None
     current, preview = map(int, amounts)
     if not 0 < current - preview <= 600:
@@ -1971,16 +1981,25 @@ class Shop:
                 self.enhance_gifts()
             return
 
-    def _party_heal_offer(self):
-        # Read the selected menu item before the result animation changes the balance.
+    def _recovery_balance(self):
         try:
             balance = self._shop_field((2215, 180, 2420, 275))
-            quote = self._shop_field((2331, 539, 2437, 614))
-            if re.fullmatch(r"[0-9]{1,5}", balance) and re.fullmatch(r"[1-9][0-9]{0,3}", quote):
-                return int(balance), int(quote)
+            if re.fullmatch(r"[0-9]{1,5}", balance):
+                return int(balance)
         except Exception as exc:
-            log.debug(f"全体恢复报价不可读: {exc}")
-        return None, None
+            log.debug(f"恢复菜单余额不可读: {exc}")
+        return None
+
+    def _recovery_offer(self, *, revive=False):
+        # The third row revives one sinner. The second row heals the party.
+        before = self._recovery_balance()
+        try:
+            quote = self._shop_field((2348, 800, 2435, 888) if revive else (2331, 539, 2437, 614))
+            if re.fullmatch(r"[1-9][0-9]{0,3}", quote):
+                return before, int(quote)
+        except Exception as exc:
+            log.debug(f"恢复菜单报价不可读: {exc}")
+        return before, None
 
     def _party_heal_result(self):
         try:
@@ -2006,6 +2025,9 @@ class Shop:
         revive_attempts = 0
         healed_all = False
         pending_heal = None
+        tracking = getattr(self, "_decision_floor", None) is not None
+        revive_offer = pending_revive = None
+        left_revive_result = False
         no_dead_left = False
         revive_blocked_by_cost = False
         last_known_cost: int | None = None
@@ -2108,7 +2130,36 @@ class Shop:
                         continue
             return None
 
+        def _open_single_revive() -> bool:
+            nonlocal revive_offer
+            if not (auto.click_element("复活一名罪人", find_type="text", model="clam")
+                    or auto.click_element("复活所选罪人", find_type="text", model="clam")):
+                return False
+            if tracking:
+                revive_offer = self._recovery_offer(revive=True)
+            return True
+
+        def _finish_revive_receipt(*, returned=False):
+            nonlocal pending_revive, left_revive_result
+            if pending_revive is not None:
+                before, quote = pending_revive
+                # Never use the animation, the estimated -100 or a later party heal.
+                after = self._recovery_balance() if returned and left_revive_result else None
+                self._record_debit("single_revive", before, after, quote=quote)
+                pending_revive = None
+                left_revive_result = False
+
         def _try_single_revive() -> bool:
+            nonlocal revive_offer, pending_revive
+            _finish_revive_receipt()
+            offer, revive_offer = revive_offer, None
+            if not _submit_single_revive():
+                return False
+            if tracking:
+                pending_revive = offer or (None, None)
+            return True
+
+        def _submit_single_revive() -> bool:
             nonlocal sinner_be_heal
             auto.sleep(0.45)
             shot = _capture_color_or_fallback()
@@ -2250,6 +2301,9 @@ class Shop:
             in_heal_menu = bool(auto.find_element("mirror/shop/heal_sinner/heal_sinner_return_assets.png"))
             party_result = pending_heal is not None and not in_heal_menu and self._party_heal_result()
             in_revive_select = not party_result and bool(auto.find_element("选择要复活", find_type="text", model="clam"))
+            if in_heal_menu and not in_revive_select:
+                _finish_revive_receipt(returned=True)
+                revive_offer = None
             if (
                 always_check_revive
                 and (not needs_revive)
@@ -2258,9 +2312,7 @@ class Shop:
                 and (not in_revive_select)
             ):
                 checked_bar_revive = True
-                if auto.click_element("复活一名罪人", find_type="text", model="clam") or auto.click_element(
-                    "复活所选罪人", find_type="text", model="clam"
-                ):
+                if _open_single_revive():
                     auto.sleep(0.35)
                     if auto.find_element("选择要复活", find_type="text", model="clam", take_screenshot=True):
                         needs_revive = True
@@ -2298,6 +2350,8 @@ class Shop:
                     if auto.click_element("额外恢复", find_type="text", model="clam") or auto.click_element(
                         "选择恢复类型", find_type="text", model="clam"
                     ):
+                        if pending_revive is not None and not party_result:
+                            left_revive_result = True
                         auto.sleep(0.55)
                         log.info("[ShopRevive] 结果界面点击额外恢复返回治疗菜单")
                         continue
@@ -2358,9 +2412,7 @@ class Shop:
                         continue
                     auto.click_element("取消", find_type="text", model="clam")
                     continue
-                elif auto.click_element("复活一名罪人", find_type="text", model="clam") or auto.click_element(
-                    "复活所选罪人", find_type="text", model="clam"
-                ):
+                elif _open_single_revive():
                     if _try_single_revive():
                         revived_any = True
                         if last_known_cost is not None:
@@ -2390,8 +2442,8 @@ class Shop:
                 and (not healed_all)
                 and auto.click_element("mirror/shop/heal_sinner/heal_all_sinner_assets.png")
             ):
-                if getattr(self, "_decision_floor", None) is not None:
-                    pending_heal = self._party_heal_offer()
+                if tracking:
+                    pending_heal = self._recovery_offer()
                 healed_all = True
                 sinner_be_heal = True
                 auto.sleep(0.55)
@@ -2435,6 +2487,7 @@ class Shop:
             if retry() is False:
                 raise self.RestartGame()
 
+        _finish_revive_receipt()
         if pending_heal is not None:
             self._record_debit("party_heal", pending_heal[0], None, quote=pending_heal[1])
 

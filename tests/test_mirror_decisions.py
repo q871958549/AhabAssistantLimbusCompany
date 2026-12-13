@@ -234,6 +234,24 @@ def test_heal_requires_a_quote_and_cannot_absorb_an_unexplained_delta(tmp_path):
     assert unknown["unconfirmed"] == 2
 
 
+def test_revive_and_party_heal_must_reconcile_separately(tmp_path):
+    book = DecisionLedger(tmp_path)
+    book.record(10, "shop_open", amount=4612)
+    book.record(10, "single_revive", before=4612, after=4512, quote=100)
+    book.record(10, "party_heal", before=4512, after=4412, quote=100)
+    book.record(10, "shop_close", amount=4412)
+    book.record(10, "shop_open", amount=4612)
+    book.record(10, "single_revive", before=4612, after=4512)
+    book.record(10, "single_revive", before=4612, after=4412, quote=100)
+    book.record(10, "single_revive", before=4612, after=None, quote=100)
+    book.record(10, "shop_close", amount=4512)
+    matched, missing = compact_decisions(tmp_path)[0]["shops"]
+    assert matched["single_revive"] == matched["party_heal"] == {"count": 1, "spent": 100}
+    assert matched["unattributed_delta"] == 0
+    assert "single_revive" not in missing and missing["unconfirmed"] == 3
+    assert missing["unattributed_delta"] == -100
+
+
 def test_shop_difference_never_substitutes_for_itemized_costs(tmp_path):
     from scripts.ops.mirror_report import review_cycle
 

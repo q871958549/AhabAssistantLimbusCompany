@@ -295,6 +295,29 @@ def test_upgrade_arrow_ocr_noise_only_retries_the_read_and_checks_each_side(monk
     assert mod._upgrade_header(auto.screenshot) == (-1, None)
 
 
+@pytest.mark.parametrize("pair,balance,expected", [
+    (["2973", "2903"], [], (2973, 70)),
+    (["2973", "2903"], ["2971"], (-1, None)),
+    (["2973", "2889"], [], (-1, None)),
+    (["2978", "2903"], [], (-1, None)),
+    (["2903"], [], (-1, None)),
+])
+def test_dim_upgrade_only_recovers_missing_fields(monkeypatch, pair, balance, expected):
+    mod, _, auto, *_ = _load_in_shop(monkeypatch)
+    pixels = np.full((1440, 2560), 24, dtype=np.uint8)
+    for y in range(-9, 10):
+        pixels[205 + y, 2074:2092 - 2 * abs(y)] = 221
+    auto.screenshot = Image.fromarray(pixels)
+    answers = {1830: ["2973", "2903", "?"], 1918: balance, 1903: ["2973"], 2098: ["2903"]}
+    seen = []
+    monkeypatch.setattr(auto, "get_text_from_screenshot", lambda box: (seen.append(box[0]), answers[box[0]])[1])
+    readings = iter([["2903"], pair])
+    monkeypatch.setattr(mod.ocr, "run", lambda strip: SimpleNamespace(txts=next(readings)))
+    assert mod._upgrade_header(auto.screenshot) == expected
+    if balance:
+        assert 1903 not in seen
+
+
 @pytest.mark.parametrize("scale", [1, .75, .5])
 def test_purchase_name_uses_only_the_plate_below_the_item(monkeypatch, scale):
     mod, *_ = _load_in_shop(monkeypatch)
@@ -1328,13 +1351,21 @@ def test_heal_sinner_seeds_main_shop_cost_and_ignores_unseeded_single_digit_misr
     assert stage["n"] == 6
 
 
-def test_hard_floor6_shop_forces_heal_and_detects_bar_revive(monkeypatch, tmp_path) -> None:
+@pytest.mark.parametrize("known,price,returned,confirmed", [
+    (False, "100", "800", True), (True, "100", "800", True),
+    (True, "10?", "800", False), (False, "100", "700", False),
+    (True, "100", "", False),
+])
+def test_hard_floor6_shop_forces_heal_and_detects_bar_revive(
+    monkeypatch, tmp_path, known, price, returned, confirmed,
+) -> None:
     from types import SimpleNamespace
 
     import numpy as np
     from PIL import Image
 
     import module.expert.self_audit as _sa
+    from scripts.ops.mirror_decisions import compact_decisions
 
     mod, shop, _fake_auto, _clicks, _elem_clicks, _ = _load_in_shop(monkeypatch)
     shop.do_not_heal = True
@@ -1356,11 +1387,9 @@ def test_hard_floor6_shop_forces_heal_and_detects_bar_revive(monkeypatch, tmp_pa
 
     mod2, shop2, fake_auto, _clicks2, clicked, _ = _load_in_shop(monkeypatch)
     shop2.do_not_heal = True
-    shop2.expert_advisor = SimpleNamespace(
-        hard_mode=True,
-        watchdog=SimpleNamespace(memory={"needs_shop_revive": False}),
-        memory_path=tmp_path / "learned_memory.json",
-    )
+    _track_shop(shop2, fake_auto, tmp_path, 900)
+    shop2.expert_advisor.watchdog = SimpleNamespace(memory={"needs_shop_revive": known})
+    shop2.expert_advisor.memory_path = tmp_path / "learned_memory.json"
     fake_auto.screenshot = Image.new("RGB", (2560, 1440), (15, 15, 15))
     fake_auto.take_screenshot = lambda: fake_auto.screenshot
     monkeypatch.setattr(_sa, "save_learned_memory", lambda *_a, **_kw: None)
@@ -1372,6 +1401,16 @@ def test_hard_floor6_shop_forces_heal_and_detects_bar_revive(monkeypatch, tmp_pa
 
     stage = {"n": 0}
     dead_state = {"revived": False}
+
+    def read_field(box):
+        if box == (2215, 180, 2420, 275):
+            assert stage["n"] in (2, 4), "result animation cannot confirm a debit"
+            return "900" if stage["n"] == 2 else returned
+        if box == (2348, 800, 2435, 888):
+            return price
+        return ""
+
+    monkeypatch.setattr(shop2, "_shop_field", read_field)
 
     def fake_find(target, **kwargs):
         if kwargs.get("take_screenshot"):
@@ -1446,6 +1485,10 @@ def test_hard_floor6_shop_forces_heal_and_detects_bar_revive(monkeypatch, tmp_pa
     assert "复活一名罪人" in clicked
     assert "mirror/shop/heal_sinner/heal_all_sinner_assets.png" in clicked
     assert stage["n"] == 5
+    visit = compact_decisions(tmp_path)[0]["shops"][0]
+    assert visit.get("single_revive") == ({"count": 1, "spent": 100} if confirmed else None)
+    assert sum(a["kind"] == "single_revive" for a in visit.get("unconfirmed_actions", ())) == int(not confirmed)
+    assert sum(x >= 2000 for x, _ in _clicks2) == 1
 
 
 def test_heal_sinner_option3_probe_falls_back_when_disabled(monkeypatch, tmp_path) -> None:
