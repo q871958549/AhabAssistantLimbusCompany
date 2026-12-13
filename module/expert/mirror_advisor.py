@@ -28,6 +28,8 @@ _VALID_ARCHETYPES = frozenset(
 
 
 _GIFT_DESC_MARKERS = (
+    "拒绝饰品",
+    "遭遇战奖励卡",
     "。",
     "（",
     "(",

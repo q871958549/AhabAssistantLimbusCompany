@@ -463,6 +463,34 @@ def test_unknown_pack_penalized_on_high_hard_floor(tmp_path: Path) -> None:
     assert choice[0] == 1
 
 
+def test_pure_gift_ocr_includes_the_title_and_stops_before_the_refusal_button(monkeypatch):
+    from tasks.mirror import mirror
+
+    for scale in (0.5, 0.75, 1.0):
+        monkeypatch.setattr(mirror.cfg, "set_win_size", int(1440 * scale))
+        for x in (553, 1082, 1611):
+            for shift in (-10, 0, 10):
+                bounds = Mirror._gift_card_bbox((x * scale, (720 + shift) * scale), scale)
+                assert bounds[0] == (x - 50) * scale and bounds[2] == (x + 450) * scale
+                assert bounds[1] <= 300 * scale and 1040 * scale < bounds[3] < 1100 * scale
+        trial = Mirror._gift_card_bbox((286 * scale, 591 * scale), scale)
+        assert trial == tuple(n * scale for n in (236, 291, 736, 1411))
+
+
+def test_gift_footer_and_description_never_become_owned_gifts(tmp_path: Path):
+    advisor = MirrorExpertAdvisor(archetype="bleed", hard_mode=True, memory_path=tmp_path / "memory.json")
+    for label in ("拒绝饰品", "遭遇战奖励卡中的第一张变为"):
+        assert Mirror._extract_trial_card_fields([label, "拒绝饰品"]) == ("", "", False)
+        advisor.record_picked_trial(label, "", floor=1, has_trial=False)
+        advisor.record_acquired_gift(label, source="resume")
+    assert advisor.owned_gifts == []
+    for name in ("撕裂的血囊", "锈蚀的美工刀", "烟霾与铁丝网", "魔鬼所享", "追忆吊坠", "明日的运势"):
+        lines = ["获得E.G.O饰品", name, "遭遇战奖励卡中的第一张变为", "拒绝饰品"]
+        assert Mirror._extract_trial_card_fields(lines) == (name, "", False)
+        advisor.record_picked_trial(name, "", floor=1, has_trial=False)
+    assert len(advisor.owned_gifts) == 6
+
+
 def test_trial_card_and_gift_ledger_filter_ocr_descriptions(tmp_path: Path) -> None:
     assert Mirror._extract_trial_card_fields(
         ["回合开始时，随机对1名敌方", "单位造成首次对敌方单位造成", "使带有"]

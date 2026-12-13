@@ -2506,6 +2506,7 @@ class Mirror:
         """从单张苦难/饰品卡的 OCR 行中准确分离饰品名与苦难正文。"""
         skip_tokens = {
             "已持有",
+            "拒绝饰品",
             "Owned",
             "获得E.G.O饰品",
             "获得E.G.O",
@@ -2525,6 +2526,7 @@ class Mirror:
             "%",
             "回合",
             "关卡",
+            "遭遇战奖励卡",
             "商店",
             "友方",
             "敌方",
@@ -2567,6 +2569,20 @@ class Mirror:
             return gift_name, "\n".join(texts[trial_start_idx:]), True
         return gift_name, "", False
 
+    @staticmethod
+    def _gift_card_bbox(button, scale: float):
+        # Pure gifts and trials have the same title band but different
+        # anchor heights (720 vs 591 at 1440p). Keep the footer outside
+        # pure cards, and preserve the entire modifier block on trials.
+        x, y = button
+        pure = abs(y - 720 * scale) <= 24 * scale
+        return (
+            max(0.0, x - 50 * scale),
+            max(0.0, y - (430 if pure else 300) * scale),
+            min(cfg.set_win_size * 16 / 9, x + 450 * scale),
+            min(float(cfg.set_win_size), y + (365 if pure else 820) * scale),
+        )
+
     def _try_expert_trial_pick(self, acquire_card, my_scale: float) -> tuple[bool, bool]:
         """当启用 Rust 专家决策引擎时，评估各饰品与苦难词条的净收益并闭环择优选择。"""
         advisor = getattr(self, "expert_advisor", None)
@@ -2576,12 +2592,7 @@ class Mirror:
         acquire_card = self._dedup_gift_cards(acquire_card, my_scale)
         cards = []
         for button in acquire_card:
-            bbox = (
-                max(0.0, button[0] - 50 * my_scale),
-                max(0.0, button[1] - 300 * my_scale),
-                min(cfg.set_win_size * 16 / 9, button[0] + 450 * my_scale),
-                min(float(cfg.set_win_size), button[1] + 820 * my_scale),
-            )
+            bbox = self._gift_card_bbox(button, my_scale)
             if not cfg.not_skip_whitegossypium:
                 ocr_white = auto.find_language_text("白棉花", ["white", "gossypium"], bbox)
                 if isinstance(ocr_white, list) and len(ocr_white) >= 1:
