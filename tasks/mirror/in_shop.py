@@ -113,7 +113,7 @@ def _shop_shelf_has_more_below(screenshot) -> bool:
 
 def _scroll_shop_shelf_down(scale: float) -> bool:
     """Scroll the shop shelf down one page and return True only if shelf pixels changed."""
-    before_img = auto.screenshot or auto.take_screenshot()
+    before_img = auto.screenshot or auto.take_screenshot(gray=False)
     if before_img is None:
         return False
     width, height = before_img.size
@@ -135,8 +135,8 @@ def _scroll_shop_shelf_down(scale: float) -> bool:
         auto.mouse_swipe_for_scroll(1710 * scale, 880 * scale, duration=0.35, dx=0, dy=-340 * scale)
 
     auto.sleep(0.45)
-    after_img = auto.take_screenshot()
-    if after_img is None:
+    after_img = auto.take_screenshot(gray=False)
+    if after_img is None or after_img.size != before_img.size:
         return False
     after_arr = np.asarray(after_img.crop(shelf_roi).convert("RGB"), dtype=np.int16)
     return float(np.mean(np.abs(after_arr - before_arr))) > 2.0
@@ -764,6 +764,21 @@ class Shop:
         def _can_afford_buying() -> bool:
             return not budget["broke"] and budget["cost"] >= min_buy_cost
 
+        shelf_frame = None
+
+        def _find_on_shelf(target, **kwargs):
+            """Share a color frame across misses only. A hit may lead to input."""
+            nonlocal shelf_frame
+            if shelf_frame is None or auto.screenshot is not shelf_frame:
+                shelf_frame = auto.take_screenshot(gray=False)
+                if shelf_frame is None:
+                    budget.update(cost=-1, broke=True)
+                    return None
+            match = auto.find_element(target, **kwargs)
+            if match:
+                shelf_frame = None
+            return match
+
         def _slot_visited(pos) -> bool:
             return any(abs(pos[0] - vx) <= 90 * scale and abs(pos[1] - vy) <= 90 * scale for vx, vy in visited_slots)
 
@@ -886,11 +901,10 @@ class Shop:
                 return
             if min_reserve is not None and 0 <= budget["cost"] < min_reserve:
                 return
-            system_gift = auto.find_element(
+            system_gift = _find_on_shelf(
                 f"mirror/shop/enhance_gifts/shop_{system_name}.png",
                 find_type="image_with_multiple_targets",
                 threshold=0.85,
-                take_screenshot=True,
             )
             if not system_gift:
                 return
@@ -921,6 +935,8 @@ class Shop:
                     _buy_system_gifts(self.second_system_select)
 
         def _buy_visible_shelf(rich_floor: bool = False, super_rich: bool = False, ultra_rich: bool = False) -> None:
+            nonlocal shelf_frame
+            shelf_frame = None
             if not _can_afford_buying():
                 return
             if self.shopping_strategy is False or (
@@ -930,7 +946,7 @@ class Shop:
                 for commodity in must_purchase:
                     if not _can_afford_buying():
                         return
-                    pos = auto.find_element(commodity, threshold=0.85, take_screenshot=True)
+                    pos = _find_on_shelf(commodity, threshold=0.85)
                     if not pos:
                         continue
                     if _slot_visited(pos) or _is_shop_slot_purchased(auto.screenshot, pos, scale) or _card_too_expensive(pos):
@@ -964,11 +980,10 @@ class Shop:
                     for tier_tmpl in ("mirror/shop/level_IV_to_buy.png", "mirror/shop/level_III_to_buy.png"):
                         if not _can_afford_buying():
                             return
-                        tier_matches = auto.find_element(
+                        tier_matches = _find_on_shelf(
                             tier_tmpl,
                             find_type="image_with_multiple_targets",
                             threshold=0.82,
-                            take_screenshot=True,
                         )
                         if not tier_matches:
                             continue
@@ -1081,8 +1096,11 @@ class Shop:
             for _ in range(3):
                 if not _can_afford_buying():
                     break
-                auto.take_screenshot()
-                if not _shop_shelf_has_more_below(auto.screenshot):
+                # The beige arrow cannot be distinguished in a grayscale capture.
+                page = auto.take_screenshot(gray=False)
+                if page is None:
+                    return
+                if not _shop_shelf_has_more_below(page):
                     break
                 if not _scroll_shop_shelf_down(scale):
                     break

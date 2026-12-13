@@ -88,6 +88,18 @@ class DecisionLedger:
                                             "selection": fields.get("selection")})
                 else:
                     visit["unconfirmed"] += 1
+                    # An unchanged shelf balance can mean a missed input. Keep
+                    # evidence separate from charges, even if the visit reconciles.
+                    attempt = {"kind": action, "before": before, "after": after}
+                    if quote is not None:
+                        attempt["quote"] = _balance(quote)
+                    if action == "normal_refresh":
+                        attempt["shelf_changed"] = fields.get("shelf_changed") is True
+                    if action == "purchase" and fields.get("gift"):
+                        attempt["gift"] = str(fields["gift"])[:40]
+                    attempts = visit.setdefault("unconfirmed_actions", [])
+                    attempts.append(attempt)
+                    del attempts[:-12]
         self._save()
 
 
@@ -121,6 +133,8 @@ def _compact(floors: list[dict], *, all_floors: bool = False) -> list[dict]:
                 ]
             for shop in row["shops"]:
                 visit = {k: shop[k] for k in ("entry", "exit", "returned", "unconfirmed")}
+                if shop.get("unconfirmed_actions"):
+                    visit["unconfirmed_actions"] = shop["unconfirmed_actions"]
                 if shop.get("free_refreshes"):
                     visit["free_refreshes"] = shop["free_refreshes"]
                 if shop.get("fusion_prompts"):

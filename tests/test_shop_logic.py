@@ -316,14 +316,92 @@ def test_buy_gifts_scrolls_when_down_arrow_present(monkeypatch) -> None:
     _mod, shop, fake_auto, _clicks, elem_clicks, scrolls = _load_in_shop(monkeypatch)
     top_arrow = _make_shelf_img(draw_arrow=True, fill=20)
     bottom_plain = _make_shelf_img(draw_arrow=False, fill=60)
-    fake_auto.screenshot = top_arrow
-    fake_auto.screenshots_queue = [top_arrow] * 4 + [bottom_plain] * 4
+    # As on X11, default screenshots are grayscale. Only scrolling reveals the next page.
+    def capture(gray=True):
+        page = bottom_plain if scrolls else top_arrow
+        fake_auto.screenshot = page.convert("L") if gray else page
+        return fake_auto.screenshot
+
+    monkeypatch.setattr(fake_auto, "take_screenshot", capture)
     fake_auto.find_map["mirror/shop/must_buy_1.png"] = [None, (600, 400), None]
     fake_auto.click_map["mirror/shop/purchase_assets.png"] = [True]
 
     shop.buy_gifts()
     assert scrolls == [-6]
     assert elem_clicks.count("mirror/shop/purchase_assets.png") == 1
+
+
+def test_shop_misses_share_one_frame_and_still_check_all_systems(monkeypatch):
+    mod, shop, auto, clicks, actions, scrolls = _load_in_shop(monkeypatch)
+    shop.endless_rich_shop = shop.fuse_aggressive_switch = True
+    shop.second_system_setting = 1
+    monkeypatch.setattr(shop, "_get_cost", lambda **kw: 3309)
+    monkeypatch.setattr(mod, "must_purchase", [f"gift_{i}.png" for i in range(5)])
+    frames, scans = [], []
+
+    def capture(gray=True):
+        auto.screenshot = _make_shelf_img(draw_arrow=False, fill=30)
+        frames.append(gray)
+        return auto.screenshot
+
+    def inspect(path, **kw):
+        assert not kw.get("take_screenshot")
+        scans.append((path, len(frames)))
+        return None
+
+    monkeypatch.setattr(auto, "take_screenshot", capture)
+    monkeypatch.setattr(auto, "find_element", inspect)
+    shop.buy_gifts()
+    assert len(scans) >= 15 and len({n for _, n in scans}) == 1
+    assert frames == [True, False, False]
+    assert not clicks and not actions and not scrolls
+
+
+@pytest.mark.parametrize("lost", [False, True])
+def test_shop_never_reuses_shelf_after_input_or_capture_failure(monkeypatch, lost):
+    mod, shop, auto, clicks, _, scrolls = _load_in_shop(monkeypatch)
+    monkeypatch.setattr(mod, "must_purchase", ["first", "second"])
+    frames, scans = [], []
+
+    def capture(gray=True):
+        if clicks and not gray and lost:
+            return None
+        frames.append(gray)
+        auto.screenshot = _make_shelf_img(draw_arrow=False)
+        return auto.screenshot
+
+    original_find = auto.find_element
+
+    def search(path, **kw):
+        if path in ("first", "second"):
+            scans.append((path, len(frames), frames[-1]))
+            return (520, 310) if path == "first" else (820, 310)
+        return original_find(path, **kw)
+
+    monkeypatch.setattr(auto, "take_screenshot", capture)
+    monkeypatch.setattr(auto, "find_element", search)
+    shop.buy_gifts()
+    assert scans[0] == ("first", 2, False)
+    assert not scrolls
+    if lost:
+        assert len(scans) == 1 and clicks == [(520, 310)]
+    else:
+        assert scans[1][1] > scans[0][1] and scans[1][2] is False
+        assert clicks == [(520, 310), (820, 310)]
+
+
+def test_no_extra_page_if_scroll_does_not_move_colored_shelf(monkeypatch):
+    _, shop, auto, clicks, actions, scrolls = _load_in_shop(monkeypatch)
+    top = _make_shelf_img(draw_arrow=True)
+
+    def capture(gray=True):
+        auto.screenshot = top.convert("L") if gray else top
+        return auto.screenshot
+
+    monkeypatch.setattr(auto, "take_screenshot", capture)
+    auto.find_map["mirror/shop/must_buy_1.png"] = [None, (610, 400)]
+    shop.buy_gifts()
+    assert scrolls == [-6] and not clicks and not actions
 
 
 def test_ego_gift_to_power_up_skips_maxed_and_caps_at_two(monkeypatch) -> None:

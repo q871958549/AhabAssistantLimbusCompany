@@ -40,6 +40,9 @@ def test_per_run_handoff_survives_interruption_and_never_counts_attempts_as_debi
     assert row["routes"] == 2 and row["fallbacks"] == 1 and not row["last_route"]["enter_clicked"]
     shop, = row["shops"]
     assert shop == {"entry": 6168, "exit": None, "returned": False, "unconfirmed": 3,
+                    "unconfirmed_actions": [{"kind": "enhance", "before": 6168, "after": 6168},
+                                            {"kind": "enhance", "before": 6168, "after": None},
+                                            {"kind": "enhance", "before": 500, "after": 620}],
                     "purchase": {"count": 1, "spent": 368}, "enhance": {"count": 2, "spent": 550}}
     assert mirror_review.read_json(run / FILE)["recent"] == [row]
     mirror_review.write_json(run / "cycle_summary.json", {"outcome": "timeout"})
@@ -151,7 +154,28 @@ def test_quote_mismatch_or_missing_shelf_change_cannot_verify_refresh(tmp_path):
     ledger.record(1, "shop_close", amount=340)
     visit = compact_decisions(tmp_path)[0]["shops"][0]
     assert visit["unconfirmed"] == 4 and visit["unattributed_delta"] == -180
+    assert visit["unconfirmed_actions"][-1] == {
+        "kind": "keyword_refresh", "before": 475, "after": 340, "quote": 35,
+    }
+    assert [a["shelf_changed"] for a in visit["unconfirmed_actions"][:3]] == [False, True, True]
     assert not {"normal_refresh", "keyword_refresh", "free_refreshes"}.intersection(visit)
+
+
+def test_reconciled_shop_still_reports_unconfirmed_actions_separately(tmp_path):
+    from scripts.ops.mirror_report import review_cycle
+
+    ledger = DecisionLedger(tmp_path)
+    ledger.record(5, "shop_open", amount=3309)
+    ledger.record(5, "party_heal", before=3309, after=3209, quote=100)
+    for i in range(15):
+        ledger.record(5, "purchase", before=3209, after=3209, gift=str(i))
+    ledger.record(5, "keyword_refresh", before=3209, after=3089, quote=120)
+    ledger.record(5, "shop_close", amount=3089)
+    report = review_cycle(tmp_path, {"outcome": "completed"})
+    assert report["unconfirmed_debits"] == 15 and not report["shop_discrepancies"]
+    visit = report["decisions"][0]["shops"][0]
+    assert visit["purchase"] == {"count": 0, "spent": 0}
+    assert [a["gift"] for a in visit["unconfirmed_actions"]] == [str(i) for i in range(3, 15)]
 
 
 def test_heal_requires_a_quote_and_cannot_absorb_an_unexplained_delta(tmp_path):
