@@ -59,6 +59,8 @@ def baseline(session):
         "renderer": prev["renderer"],
         "start": born,
         "end": end,
+        "crash_at": end,
+        "dump": str(base),
         "seconds": end - born,
         "crashes": 1,
         "legacy": True,
@@ -83,12 +85,19 @@ def session_windows(sessions, now, started):
         if live:
             start = max(start, started)
         end = now if live else session.get("ended_at") or session.get("last_output_at") or start
-        dump = (session.get("final") or {}).get("dump_time", 0)
-        crashed = bool(session.get("crash_at") or start <= dump <= end + 5)
+        final = session.get("final") or {}
+        dump = final.get("dump_time", 0)
+        own_dump = start <= dump <= end + 5
+        crash_at = session.get("crash_at") or (dump if own_dump else None)
+        crashed = bool(crash_at)
         duration = max(0, end - start)
         windows.append(
             dict(
                 renderer=session["observed"],
+                engine=session.get("engine"),
+                first_signal=session.get("first_signal"),
+                crash_at=crash_at,
+                dump=final.get("dump") if own_dump else None,
                 start=start,
                 end=end,
                 seconds=round(duration, 1),
@@ -105,6 +114,41 @@ def session_windows(sessions, now, started):
     return windows
 
 
+def add_mirror_context(window, run, heartbeat, summary):
+    """Keep the last observed scene and its age. A quiet lobby can follow hours later."""
+    cutoff = min(window["end"], window.get("crash_at") or window["end"])
+    start = heartbeat["started_at"]
+    samples = [
+        *(heartbeat.get("recent_transitions") or []),
+        dict(timestamp=heartbeat.get("last_touch_at"), scene=heartbeat.get("scene"), floor=heartbeat.get("floor")),
+    ]
+    for event in samples:
+        if not isinstance(event, dict):
+            continue
+        at = event.get("timestamp")
+        if type(at) not in (int, float) or not start <= at <= cutoff or not event.get("scene"):
+            continue
+        if at <= window.get("last_mirror_observation", {}).get("at", 0):
+            continue
+        window["last_mirror_observation"] = dict(
+            at=at, age_sec=round(cutoff - at, 2), run=run.name, scene=event["scene"],
+            floor=event.get("floor"), team=summary.get("team"), mode=summary.get("mode"),
+        )
+    resume = summary.get("recovery") or {}
+    confirmed, stopped = resume.get("confirmed_at"), resume.get("interrupted_at")
+    if (
+        resume.get("resumed_scene") in {"battle", "mirror_map"}
+        and type(confirmed) in (int, float) and type(stopped) in (int, float)
+        and 0 < stopped <= confirmed <= start and window["start"] <= confirmed <= cutoff
+        and resume.get("team") == summary.get("team") and resume.get("mode") == summary.get("mode")
+        and resume.get("source")
+    ):
+        window.setdefault("recoveries", []).append(dict(
+            source=resume["source"], run=run.name, floor=resume.get("floor"),
+            scene=resume["resumed_scene"], recovery_sec=round(confirmed - stopped, 2),
+        ))
+
+
 def resolution(folder):
     for name in ("lobby_before.png", "resume_before.png", "lobby_after.png"):
         try:
@@ -117,6 +161,9 @@ def resolution(folder):
 
 def compare(ops, windows):
     """Group wall time by renderer, mode, team, floor, and actual captured resolution."""
+    for window in windows:
+        window.pop("last_mirror_observation", None)
+        window.pop("recoveries", None)
     grouped = {}
     for path in sorted(ops.glob("**/cycle_summary.json")):
         run = path.parent
@@ -129,6 +176,7 @@ def compare(ops, windows):
         if len(matches) != 1:
             continue
         w = matches[0]
+        add_mirror_context(w, run, h, s)
         status = s.get("outcome")
         if status in ("running", None, "recovery_denied", "lobby_ocr_failed", "stopped_low_modules"):
             continue
@@ -146,6 +194,7 @@ def compare(ops, windows):
                 resolution=key[4],
                 segments=0,
                 settlements=0,
+                full_clears=0,
                 run_sec=0,
                 full_clear_sec=[],
                 timeouts=0,
@@ -175,8 +224,11 @@ def compare(ops, windows):
             and (s.get("modules_before") or 0) > s["modules_after"]
         ):
             b["settlements"] += 1
-            if not s.get("recovery") and not s.get("start_floor") and not (run / "resume_before.png").exists():
-                b["full_clear_sec"].append(duration)
+            target = {"farm_hard": 5, "farm_normal": 5, "endless_15f": 15}.get(s.get("mode"))
+            if target and s.get("max_floor") == target:
+                b["full_clears"] += 1
+                if not s.get("recovery") and not s.get("start_floor") and not (run / "resume_before.png").exists():
+                    b["full_clear_sec"].append(duration)
             if isinstance(s.get("starlight_after"), int) and isinstance(s.get("entry_starlight"), int):
                 b["confirmed_net_starlight"].append(s["starlight_after"] - s["entry_starlight"])
     for b in grouped.values():
@@ -185,6 +237,10 @@ def compare(ops, windows):
         if not b["sampled"]:
             b["reassignments"] = b["after_ego"] = None
         b["settlements_per_hour"] = round(3600 * b["settlements"] / b["run_sec"], 3)
+        net = b["confirmed_net_starlight"]
+        b["net_starlight_per_hour"] = (
+            round(3600 * sum(net) / b["run_sec"], 2) if net and len(net) == b["settlements"] else None
+        )
         b["turn_read_pct"] = round(100 * b["readable"] / b["sampled"], 1) if b["sampled"] else None
     return list(grouped.values())
 
@@ -196,12 +252,13 @@ def snapshot():
     for w in windows:
         w["crashes_per_hour"] = round(3600 * w["crashes"] / w["seconds"], 5) if w["seconds"] else None
     disk = sum(p.stat().st_size for p in STATE.glob("player.log*") if p.is_file())
+    cohorts = compare(ROOT / "logs/ops", windows)
     return dict(
         checked_at=now,
         sessions=windows,
         player_log_bytes=disk,
         rotation_budget=LOG_BYTES * (1 + BACKUPS),
-        cohorts=compare(ROOT / "logs/ops", windows),
+        cohorts=cohorts,
     )
 
 

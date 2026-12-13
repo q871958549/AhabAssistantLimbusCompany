@@ -27,6 +27,7 @@ from module.expert.progress_watchdog import (  # noqa: E402
 from scripts.ops import mirror_recovery as recovery  # noqa: E402
 from scripts.ops.mirror_decisions import DecisionLedger, compact_decisions  # noqa: E402
 from scripts.ops.mirror_report import capture_receipt, review_cycle  # noqa: E402
+from scripts.ops.mirror_state import read_json, write_json  # noqa: E402
 
 _STARLIGHT_BONUS_COSTS = (10, 10, 20, 20, 30, 30, 40, 40, 50, 60)
 _STARLIGHT_PRESETS: dict[str, list[int]] = {
@@ -249,7 +250,6 @@ def _run_exclusively(args: argparse.Namespace) -> int:
         except recovery.RecoveryDenied as exc:
             _emit(f"[RECOVERY_STOP] {exc}")
             if args.out_dir:
-                from scripts.ops.mirror_state import write_json
                 write_json(Path(args.out_dir) / "cycle_summary.json", dict(mode=args.mode, team=args.team,
                     outcome="recovery_denied", error_detail=str(exc), timestamp=time.strftime("%Y-%m-%d %H:%M:%S")))
             return 22
@@ -581,7 +581,6 @@ def _run_cycle(args: argparse.Namespace) -> int:
     resume = None
     loss = None
     if args.check_after_loss:
-        from scripts.ops.mirror_state import read_json
         loss = read_json(args.check_after_loss / "cycle_summary.json")
         if not recovery.loss_candidate(loss) or args.team != 3 - loss["team"]:
             raise recovery.RecoveryDenied("上一局记录不支持换队")
@@ -818,9 +817,9 @@ def _run_cycle(args: argparse.Namespace) -> int:
         "error_detail": None,
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
-    (out_dir / "cycle_summary.json").write_text(
-        json.dumps(provisional_summary, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
+    write_json(out_dir / "cycle_summary.json", provisional_summary)
+    m.check_opening = lambda value: recovery.record_opening(
+        provisional_summary, value, out_dir, args.display, resuming=bool(resume or args.resume_in_place or args.start_floor)
     )
 
     telemetry_path = m.expert_advisor.memory_path.parent / "telemetry" / "battle_telemetry.jsonl"
@@ -919,6 +918,9 @@ def _run_cycle(args: argparse.Namespace) -> int:
     except _DisplayLostError as exc:
         outcome = "display_lost"
         error_detail = str(exc)
+    except recovery.RecoveryDenied:
+        # Leave the blocked opening untouched. The exclusive caller writes the stop report.
+        raise
     except Exception as exc:
         outcome = f"exception:{type(exc).__name__}" if socket_path.exists() else "display_lost"
         error_detail = str(exc)
@@ -927,6 +929,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
         mirror_module.get_floor = orig_get_floor
         mirror_module.back_init_menu = orig_back_menu
 
+    interrupted_at = time.time() if outcome in recovery.INTERRUPTED else None
     max_floor_seen = max(max_floor_seen, int(getattr(m, "floor", 0) or 0))
     if outcome not in {"display_lost", "stuck_repeated_battle", "stuck_battle_timeout"} and socket_path.exists():
         time.sleep(1.0)
@@ -951,6 +954,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
 
     summary = {
         "recovery": resume,
+        "interrupted_at": interrupted_at,
         "start_floor": args.start_floor,
         "mode": args.mode,
         "team": team_num,
@@ -984,7 +988,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
         "floor_decisions": compact_decisions(out_dir),
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
-    (out_dir / "cycle_summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    write_json(out_dir / "cycle_summary.json", summary)
     _emit(f"[CYCLE_SUMMARY] {json.dumps(summary, ensure_ascii=False)}")
 
     review_cycle(out_dir, summary)

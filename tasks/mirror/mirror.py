@@ -1567,6 +1567,7 @@ class Mirror:
     def enter_mir_with_star(self):
         coins = auto.find_element("mirror/road_to_mir/dreaming_star/coins_assets.png",model="normal")
         scale = cfg.set_win_size / 1440
+        entry_val = None
         if coins:
             try:
                 star_shot = self._capture_bar_shot()
@@ -1608,6 +1609,8 @@ class Mirror:
                         log.info(f"[Starlight] 开局加护页读取星芒余额={self.entry_starlight}")
             except Exception as exc:
                 log.debug(f"[Starlight] 开局星芒余额读取跳过: {exc}")
+        if getattr(self, "check_opening", None):
+            self.check_opening(entry_val)
         first_starlight = [coins[0] - 1800 * scale, coins[1] + 300 * scale]
         starlights_X = [first_starlight[0] + (i % 5) * 400 * scale for i in range(10)]
         starlights_Y = [first_starlight[1] + (i // 5) * 480 * scale for i in range(10)]

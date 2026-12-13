@@ -19,6 +19,42 @@ class RecoveryDenied(RuntimeError):
     pass
 
 
+def owned_starlight(screen):
+    """Read the owned balance, never the available bonus or the coin conversion."""
+    check_screen(screen)
+    if not {"西西弗的星之恩惠", "拥有", "可用"} <= set(_words(screen)):
+        raise RecoveryDenied("未确认星芒加护页")
+    width, height = screen["image_size"]
+    values = [
+        i for i in screen["ocr_items"]
+        if 1560 <= i["cx"] * 2560 / width <= 1775 and 60 <= i["cy"] * 1440 / height <= 125
+        and re.fullmatch(r"[0-9]{1,5}", i["text"])
+    ]
+    if len(values) != 1 or (values[0].get("score") or 0) < 0.85:
+        raise RecoveryDenied("星芒余额不明确")
+    return int(values[0]["text"])
+
+
+def record_opening(summary, value, out_dir, display, *, resuming):
+    """Save the opening evidence before any bonus selection can be made."""
+    if resuming:
+        raise RecoveryDenied("续局意外进入新局加护页，停止选择加成")
+    if summary.get("starlight_preset") == "full_3":
+        if type(value) is not int or value < 1100:
+            raise RecoveryDenied("未确认拥有至少 1100 星芒，停止满加成")
+        screen, rc = inspect_screen(display=display, save_path=out_dir / "verified_opening.png", quiet=False)
+        if rc or owned_starlight(screen) != value:
+            raise RecoveryDenied("两次星芒读数不符，停止满加成")
+    if type(value) is not int or value < 0:
+        return
+    if summary.get("entry_starlight") is not None:
+        if summary["entry_starlight"] != value:
+            raise RecoveryDenied("开局余额已变化，避免重复选择加成")
+        return
+    summary["entry_starlight"] = value
+    write_json(out_dir / "cycle_summary.json", summary)
+
+
 def checkpoint(source: Path, mode: str, team: int, preset: str) -> dict:
     s = read_json(source / "cycle_summary.json")
     h = read_json(source / "last_progress.json")
@@ -49,6 +85,7 @@ def checkpoint(source: Path, mode: str, team: int, preset: str) -> dict:
         floor=floor,
         attempt=count + 1,
         entry_starlight=s.get("entry_starlight"),
+        interrupted_at=s.get("interrupted_at"),
         last_progress_at=h["last_progress_at"],
         started_at=h.get("started_at"),
         last_scene=h.get("scene"),
@@ -204,6 +241,9 @@ def enter_save(auto, info, out_dir, display, *, after_loss=False):
 def record_resume(info, out_dir, scene):
     now = time.time()
     info.update(confirmed_at=now, resumed_scene=scene, gap_sec=round(now - info["last_progress_at"], 2))
+    interrupted = info.get("interrupted_at")
+    if type(interrupted) in (float, int) and info["last_progress_at"] <= interrupted <= now:
+        info["recovery_sec"] = round(now - interrupted, 2)
     write_json(out_dir / "recovery.json", info)
 
 

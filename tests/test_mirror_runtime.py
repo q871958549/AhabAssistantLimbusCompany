@@ -426,3 +426,100 @@ def test_only_stable_sinner_check_stops_mirror_recovery_before_escape(monkeypatc
     else:
         assert frames == [second] and "esc" not in calls
         assert list(retry) == ([False] if second == "check" else [])
+
+
+def _opening_screen(balance):
+    d = _live("shop", "西西弗的星之恩惠", "拥有", "可用")
+    d["ocr_items"][-1:] = [
+        dict(cx=x, cy=96, score=0.98, text=str(amount))
+        for x, amount in ((1670, balance), (2019, 65), (2267, 325))
+    ]
+    return d
+
+
+@pytest.mark.parametrize("case", ["low", "missing", "mismatch", "other", "weak", "multiple", "modal", "resumed"])
+def test_full_boost_refused_before_input(monkeypatch, tmp_path, case):
+    from tasks.mirror import mirror
+
+    screen = _opening_screen(1100)
+    if case == "mismatch":
+        screen["ocr_items"][-3]["text"] = "1099"
+    elif case == "other":
+        screen["ocr_items"].pop(0)
+    elif case == "weak":
+        screen["ocr_items"][-3]["score"] = 0.5
+    elif case == "multiple":
+        screen["ocr_items"].append(dict(cx=1600, cy=90, score=1, text="1130"))
+    elif case == "modal":
+        screen["danger_flags"] = ["unknown_modal"]
+    monkeypatch.setattr(recovery, "inspect_screen", lambda **kw: (screen, 0))
+    monkeypatch.setattr(mirror, "auto", SimpleNamespace(find_element=lambda *a, **kw: (2000, 100)))
+    run = object.__new__(mirror.Mirror)
+    run._capture_bar_shot = lambda: None
+    run.check_opening = lambda value: recovery.record_opening(
+        {"starlight_preset": "full_3"}, value, tmp_path, ":2", resuming=case == "resumed"
+    )
+    # A missing image must block the real controller before any click.
+    with pytest.raises(recovery.RecoveryDenied):
+        run.enter_mir_with_star()
+    with pytest.raises(recovery.RecoveryDenied):
+        run.check_opening({"low": 1099, "missing": None}.get(case, 1100))
+    assert not (tmp_path / "cycle_summary.json").exists()
+
+
+@pytest.mark.parametrize("preset,balance", [("full_3", 1100), ("value", 500)])
+def test_opening_checkpoint_survives_a_lost_child_without_assuming_any_charge(monkeypatch, tmp_path, preset, balance):
+    summary = dict(mode="farm_hard", outcome="running", starlight_preset=preset, entry_starlight=None)
+    checks = []
+    monkeypatch.setattr(recovery, "inspect_screen", lambda **kw: (checks.append(kw) or _opening_screen(balance), 0))
+    recovery.record_opening(summary, balance, tmp_path, ":2", resuming=False)
+    assert len(checks) == int(preset == "full_3")
+    saved = read_json(tmp_path / "cycle_summary.json")
+    assert saved == summary and saved["entry_starlight"] == balance and saved["outcome"] == "running"
+    assert "starlight_after" not in saved
+    with pytest.raises(recovery.RecoveryDenied):
+        recovery.record_opening(summary, balance, tmp_path, ":2", resuming=True)
+
+
+def test_recovery_duration_and_scene_do_not_inherit_old_session_or_late_frames(tmp_path, monkeypatch):
+    from scripts.ops import mirror_validation as validation
+
+    _checkpoint(tmp_path / "old", interrupted_at=520)
+    info = recovery.checkpoint(tmp_path / "old", "farm_hard", 1, "value")
+    monkeypatch.setattr(recovery, "time", SimpleNamespace(time=lambda: 550))
+    recovery.record_resume(info, tmp_path / "new", "mirror_map")
+    assert info["recovery_sec"] == 30 and info["gap_sec"] == 50
+    old = dict(start=50, end=525, crash_at=510, renderer="Direct3D 12")
+    new = dict(start=530, end=700, renderer="Direct3D 11")
+    write_json(tmp_path / "old" / "last_progress.json", dict(
+        started_at=100, last_touch_at=511, scene="late", floor=6,
+        recent_transitions=[dict(timestamp=499, scene="battle", floor=5), dict(timestamp=514, scene="late")],
+    ))
+    _checkpoint(tmp_path / "new", outcome="running", recovery=info)
+    write_json(tmp_path / "new" / "last_progress.json", dict(
+        started_at=560, last_touch_at=599, scene="event", floor=5,
+    ))
+    for _ in range(2):
+        validation.compare(tmp_path, [old, new])
+        assert old["last_mirror_observation"]["scene"] == "battle"
+        assert old["last_mirror_observation"]["age_sec"] == 11
+        assert new["last_mirror_observation"]["scene"] == "event"
+        assert new["last_mirror_observation"]["age_sec"] == 101
+        assert len(new["recoveries"]) == 1 and new["recoveries"][0]["recovery_sec"] == 30
+    del info["resumed_scene"]
+    _checkpoint(tmp_path / "new", outcome="running", recovery=info)
+    validation.compare(tmp_path, [old, new])
+    assert "recoveries" not in new
+
+
+def test_incomplete_floor_and_missing_receipts_do_not_inflate_returns(tmp_path):
+    from scripts.ops import mirror_validation as validation
+
+    windows = [dict(start=1, end=800, renderer="Direct3D 11")]
+    _checkpoint(tmp_path / "first", max_floor=4, modules_after=82, outcome="completed", elapsed_sec=1800, starlight_after=580)
+    (group,) = validation.compare(tmp_path, windows)
+    assert group["net_starlight_per_hour"] == 160
+    assert not group["full_clears"] and group["full_clear_sec"] == []
+    _checkpoint(tmp_path / "second", max_floor=4, modules_after=82, outcome="completed", elapsed_sec=900)
+    (group,) = validation.compare(tmp_path, windows)
+    assert group["net_starlight_per_hour"] is None
