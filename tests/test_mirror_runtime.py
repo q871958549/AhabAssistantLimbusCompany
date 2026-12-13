@@ -468,6 +468,85 @@ def test_new_skill_stop_requires_shop_heartbeat_and_open_visit(tmp_path):
     assert recovery.checkpoint(tmp_path, "farm_hard", 1, "value")["skip_skill_floor"] == 5
 
 
+def _full_refusal(path, **kw):
+    data = dict(mode="endless_15f", outcome=recovery.SKILL_REFUSAL, entry_starlight=1233,
+                interrupted_at=510, floor_decisions=[dict(floor=5, shops=[dict(
+                    entry=2571, exit=None, returned=False, unconfirmed=1,
+                    skill_refusal=dict(reason="购买提示或报价不符", before=2331))])])
+    return _skill_checkpoint(path, **(data | kw))
+
+
+def test_full_refusal_only_reenters_checked_shop_once(tmp_path, monkeypatch):
+    source = tmp_path / "run_a"
+    s = _full_refusal(source)
+    assert recovery.skipped_skill_quote(s)
+    monkeypatch.setattr(loop, "log", lambda *a: None)
+    monkeypatch.setattr(loop, "notify_executor", lambda *a: None)
+    state = dict(run_dir=str(source))
+    assert loop._handle_runner_dead(state, 560) == "STARTING"
+    assert state["recover_from"] == str(source)
+    assert review.replay_case(read_json(source / "review-case.json"))
+    info = recovery.checkpoint(source, "endless_15f", 2, "full_3")
+    assert info["skip_skill_floor"] == info["floor"] == 5
+    assert review.recovery_action(s, None) == "STALLED"
+    _full_refusal(source, recovery=info)
+    assert loop._handle_runner_dead(dict(run_dir=str(source)), 700) == "STALLED"
+
+
+@pytest.mark.parametrize("bad", [
+    dict(team=1), dict(starlight_preset="value"), dict(error_detail="技能购买窗口仍在，停止重复提交"),
+    dict(entry_starlight=1099), dict(entry_starlight=None), dict(modules_before=None),
+    dict(modules_after=82), dict(modules_after=None), dict(starlight_after=300),
+    dict(floor_decisions=[dict(floor=5, shops=[dict(entry=200, returned=False, exit=None, unconfirmed=1)])]),
+])
+def test_full_refusal_requires_unsubmitted_quote_and_consistent_resources(tmp_path, bad):
+    _full_refusal(tmp_path, **bad)
+    with pytest.raises(recovery.RecoveryDenied):
+        recovery.checkpoint(tmp_path, "endless_15f", 2, "full_3")
+
+
+@pytest.mark.parametrize("issue", [
+    None, "late", "different_game", "unrelated", "floor", "another_team", "still_shopping",
+    "conflicting_modules", "missing_image", "balance", "intervening", "repeated", "settled",
+])
+def test_15f_reload_binds_only_adjacent_live_opening_evidence(tmp_path, monkeypatch, issue):
+    import os
+
+    from scripts.ops import mirror_credit
+
+    original, source = (tmp_path / ("run_20261214_" + stamp) for stamp in ("032450", "033758"))
+    prior = dict(mode="endless_15f", team=1 if issue == "another_team" else 2, starlight_preset="full_3",
+                 start_floor=0, outcome="running" if issue != "settled" else "completed",
+                 modules_before=87, entry_starlight=1233)
+    write_json(original / "cycle_summary.json", prior)
+    write_json(original / "last_progress.json", dict(
+        started_at=50, last_progress_at=95, last_touch_at=96 if issue == "still_shopping" else 95,
+        scene="shop", floor=2 if issue == "floor" else 1, modules_before=87))
+    _full_refusal(source, opening_cost=930 if issue == "unrelated" else 0, start_floor=1, entry_starlight=None,
+                  modules_before=None, modules_after=86 if issue == "conflicting_modules" else 87,
+                  recovery={"floor": 5, "attempt": 1} if issue == "repeated" else None)
+    for image, stamp in ((original / "starlight_entry.png", 55), (original / "verified_opening.png", 56),
+                         (source / "resume_before.png", 140 if issue == "late" else 97)):
+        image.touch()
+        os.utime(image, (stamp, stamp))
+    if issue == "missing_image":
+        (original / "verified_opening.png").unlink()
+    if issue == "intervening":
+        (tmp_path / "run_20261214_033700").mkdir()
+    monkeypatch.setattr(recovery, "current_game_start", lambda: 70 if issue == "different_game" else 30)
+    monkeypatch.setattr(mirror_credit, "_ocr", lambda path: path.name)
+    monkeypatch.setattr(mirror_credit, "_opening", lambda name, value:
+                        value == 1233 and not (name == "verified_opening.png" and issue == "balance"))
+    if issue is not None:
+        with pytest.raises(recovery.RecoveryDenied):
+            recovery.checkpoint(source, "endless_15f", 2, "full_3")
+        return
+    info = recovery.checkpoint(source, "endless_15f", 2, "full_3")
+    assert info["opening_source"] == original.name and info["source"] == source.name
+    assert info["modules_before"] == 87 and info["entry_starlight"] == 1233 and info["skip_skill_floor"] == 5
+    assert read_json(source / "cycle_summary.json")["modules_before"] is None
+
+
 @pytest.mark.parametrize("landing", ["mirror_map", "shop", "purchase", "partial"])
 def test_restore_after_crash_checks_menu_continue_and_landing(monkeypatch, tmp_path, landing):
     if landing == "mirror_map":

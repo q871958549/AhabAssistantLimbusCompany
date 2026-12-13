@@ -739,6 +739,8 @@ def _run_cycle(args: argparse.Namespace) -> int:
             return 20
 
     if resume and not args.resume_in_place:
+        if resume.get("skip_skill_floor") == resume["floor"] and modules_before < resume["modules_before"]:
+            raise recovery.RecoveryDenied("技能未提交后模块减少，停止续局")
         recovery.enter_save(auto, resume, out_dir, args.display)
         _emit(f"[RECOVERY] source={resume['source']} floor={args.start_floor} team={args.team}")
     if loss:
@@ -966,7 +968,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
         mirror_module.get_floor = orig_get_floor
         mirror_module.back_init_menu = orig_back_menu
 
-    interrupted_at = time.time() if outcome in recovery.INTERRUPTED or outcome == "exception:SkillQuoteRejected" else None
+    interrupted_at = time.time() if outcome in recovery.INTERRUPTED else None
     max_floor_seen = max(max_floor_seen, int(getattr(m, "floor", 0) or 0))
     if outcome not in {"display_lost", "stuck_repeated_battle", "stuck_battle_timeout"} and socket_path.exists():
         time.sleep(1.0)

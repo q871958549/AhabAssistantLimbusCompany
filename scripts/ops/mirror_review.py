@@ -87,6 +87,8 @@ def recovery_action(summary: dict, previous_issue: str | None, prior_strikes: in
         return "STALLED"
     if summary.get("resume_checked") is False:
         return "STALLED"
+    if outcome == "exception:SkillQuoteRejected":
+        return "STARTING" if summary.get("resume_checked") is True and prior_strikes + 1 < MAX_CONSECUTIVE else "STALLED"
     if outcome == "daily_pending":
         # This is a preflight, never a lost save or a battle to hand off.
         if (summary.get("resume_checked") is not None or summary.get("max_floor") is not None

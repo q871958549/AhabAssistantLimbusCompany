@@ -13,7 +13,8 @@ import psutil
 from scripts.ops.inspect_screen import inspect_screen
 from scripts.ops.mirror_state import read_json, write_json
 
-INTERRUPTED = {"timeout", "display_lost", "game_lost", "stuck_battle_timeout"}
+SKILL_REFUSAL = "exception:SkillQuoteRejected"
+INTERRUPTED = {"timeout", "display_lost", "game_lost", "stuck_battle_timeout", SKILL_REFUSAL}
 MAX_SAME_FLOOR = 2
 
 
@@ -59,9 +60,10 @@ def record_opening(summary, value, out_dir, display, *, resuming):
 
 def skipped_skill_quote(s):
     """Only a pre-submit refusal can resume. A stuck purchase is a different failure."""
-    if s.get("mode") != "farm_hard" or s.get("starlight_preset") != "value":
+    full = (s.get("mode"), s.get("team"), s.get("starlight_preset")) == ("endless_15f", 2, "full_3")
+    if not full and (s.get("mode") != "farm_hard" or s.get("starlight_preset") != "value"):
         return False
-    if s.get("outcome") != "exception:SkillQuoteRejected" and not (
+    if s.get("outcome") != SKILL_REFUSAL and not (
         s.get("outcome") == "exception:RuntimeError"
         and s.get("error_detail") == "技能替换报价或画面不符，未提交购买"
     ):
@@ -70,15 +72,62 @@ def skipped_skill_quote(s):
     last = floors[-1] if floors else {}
     shops = last.get("shops") or []
     shop = shops[-1] if shops else {}
+    if full:
+        refusal = shop.get("skill_refusal")
+        if (s.get("outcome") != SKILL_REFUSAL or s.get("error_detail") != "技能替换报价或画面不符，未提交购买"
+                or not isinstance(refusal, dict) or not refusal.get("reason")
+                or type(refusal.get("before")) is not int or refusal["before"] < 0
+                or type(s.get("modules_after")) is not int):
+            return False
     return (
         type(s.get("modules_before")) is int and s["modules_before"] >= 10
         and s.get("modules_after") == s["modules_before"]
-        and type(s.get("entry_starlight")) is int and s["entry_starlight"] >= 30
+        and type(s.get("entry_starlight")) is int and s["entry_starlight"] >= (1100 if full else 30)
         and s.get("starlight_after") is None
         and last.get("floor") == s.get("max_floor")
         and type(shop.get("entry")) is int and shop["entry"] >= 0
         and shop.get("returned") is False and shop.get("exit") is None and shop.get("unconfirmed") == 1
     )
+
+
+def _reload_origin(source: Path, s, h):
+    """Bind a legacy in-place reload to its adjacent, still-running opening segment."""
+    from scripts.ops.mirror_credit import _ocr, _opening
+
+    try:
+        if (s.get("mode") != "endless_15f" or s.get("team") != 2 or s.get("starlight_preset") != "full_3"
+                or s.get("entry_starlight") is not None or s.get("modules_before") is not None
+                or s.get("recovery") or s.get("opening_cost") != 0 or not s.get("start_floor")
+                or not re.fullmatch(r"run_[0-9]{8}_[0-9]{6}", source.name)):
+            return None
+        prior = max((p for p in source.parent.glob("run_*") if p.is_dir() and p.name < source.name
+                     and re.fullmatch(r"run_[0-9]{8}_[0-9]{6}", p.name)), default=None)
+        if not prior:
+            return None
+        prev = read_json(prior / "cycle_summary.json")
+        beat = read_json(prior / "last_progress.json")
+        before, balance = prev.get("modules_before"), prev.get("entry_starlight")
+        stop = beat.get("last_progress_at")
+        game = current_game_start()
+        if (not game or prev.get("outcome") != "running" or prev.get("start_floor") != 0
+                or prev.get("recovery") or prev.get("modules_after") is not None
+                or any(s.get(k) != prev.get(k) for k in ("mode", "team", "starlight_preset"))
+                or type(before) is not int or before < 10 or before != beat.get("modules_before")
+                or type(balance) is not int or balance < 1100
+                or beat.get("scene") not in {"shop", "theme_pack", "search_road"}
+                or beat.get("floor") != s["start_floor"] or beat.get("last_touch_at") != stop
+                or not 1 <= s["start_floor"] <= h["floor"] <= 15):
+            return None
+        first, verified = prior / "starlight_entry.png", prior / "verified_opening.png"
+        resumed = (source / "resume_before.png").stat().st_mtime
+        if not (game <= beat["started_at"] <= first.stat().st_mtime < verified.stat().st_mtime
+                <= stop <= resumed <= h["started_at"] <= stop + 30
+                and h["started_at"] <= h["last_progress_at"] <= s["interrupted_at"]
+                and _opening(_ocr(first), balance) and _opening(_ocr(verified), balance)):
+            return None
+        return dict(entry_starlight=balance, modules_before=before, opening_source=prior.name)
+    except (OSError, TypeError, ValueError, KeyError, AttributeError, RuntimeError):
+        return None
 
 
 def checkpoint(source: Path, mode: str, team: int, preset: str) -> dict:
@@ -89,9 +138,13 @@ def checkpoint(source: Path, mode: str, team: int, preset: str) -> dict:
 
 def _checkpoint_from(source, mode, team, preset, s, h):
     floor = h.get("floor")
+    origin = {}
+    if s.get("outcome") == SKILL_REFUSAL and mode == "endless_15f":
+        origin = _reload_origin(source, s, h) or {}
+        s = s | origin
     skip_skill = skipped_skill_quote(s)
     if (
-        (s.get("outcome") not in INTERRUPTED and not skip_skill)
+        (not skip_skill and (s.get("outcome") == SKILL_REFUSAL or s.get("outcome") not in INTERRUPTED))
         or (skip_skill and h.get("scene") != "shop")
         or mode not in ("farm_hard", "endless_15f")
         or team not in (1, 2)
@@ -111,6 +164,7 @@ def _checkpoint_from(source, mode, team, preset, s, h):
         raise RecoveryDenied("同一层续局次数已达上限")
     return dict(
         source=source.name,
+        **({"opening_source": origin["opening_source"]} if origin else {}),
         mode=mode,
         team=team,
         preset=preset,
