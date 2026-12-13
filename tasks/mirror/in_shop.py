@@ -2534,9 +2534,8 @@ class Shop:
         log.info("合成四级，切换到非激进模式")
 
     @staticmethod
-    def _ordinary_skill_sold(position):
-        # The ordinary shop has a different slot layout from the super shop.
-        # Anchor the label to the detected replacement card, never a neighboring gift.
+    def _skill_card_sold(position):
+        # The same sold label is drawn above each skill card in both shop layouts.
         if not position:
             return False
         x, y = position
@@ -2546,6 +2545,18 @@ class Shop:
             return False
         return bool(auto.find_element("mirror/shop/ID_skill_replace_0_purchased_assets.png",
                                       model="aggressive", my_crop=box, threshold=0.88))
+
+    def _skill_purchased(self, slot, *, ordinary=False, fresh=False):
+        if ordinary:
+            card = "mirror/shop/skill_replacement_assets.png"
+        else:
+            card = f"mirror/shop/super_shop_skill_replacement_{slot or 1}_assets.png"
+        position = auto.find_element(card, model="clam", take_screenshot=fresh)
+        if position and not ordinary and slot == 0:
+            # The purchased search card loses its icon. Its neighboring price
+            # stays visible. Use the column spacing only for reading, never for clicks.
+            position = (position[0] - 307 * cfg.set_win_size / 1440, position[1])
+        return self._skill_card_sold(position)
 
     def _replace_selected_skill(self, *, before=None, slot=0, ordinary=False):
         """Return whether a confirmation was sent, independently of the debit evidence."""
@@ -2571,16 +2582,9 @@ class Shop:
                 raise self.RestartGame()
             auto.sleep(0.5)
             if self._decision_floor is not None:
-                if ordinary:
-                    purchased = self._ordinary_skill_sold(auto.find_element(
-                        "mirror/shop/skill_replacement_assets.png", model="clam", take_screenshot=True,
-                    ))
-                    if purchased:
-                        self.replacement = 3
-                else:
-                    purchased = auto.find_element(
-                        f"mirror/shop/ID_skill_replace_{slot}_purchased_assets.png", model="clam", take_screenshot=True,
-                    )
+                purchased = self._skill_purchased(slot, ordinary=ordinary, fresh=True)
+                if purchased:
+                    self.replacement = 3 if ordinary else self.replacement + 1
                 self._record_debit("skill_replacement", before, self._visible_shelf_balance() if purchased else None)
             return True
         return False
@@ -2594,8 +2598,8 @@ class Shop:
             image_path (str): 代表该技能替换模块的图片路径。
         """
         if module_position := auto.find_element(image_path, model="clam"):
-            if slot == 0 and self._ordinary_skill_sold(module_position):
-                self.replacement = 3
+            if self._skill_card_sold(module_position):
+                self.replacement = 3 if slot == 0 else self.replacement + 1
                 return
             my_scale = cfg.set_win_size / 1440
             bbox = (
@@ -2630,6 +2634,9 @@ class Shop:
         参数:
             image_path (str): 代表该技能替换模块的图片路径。
         """
+        if self._skill_purchased(0):
+            self.replacement += 1
+            return
         if self._skill_search_checked:
             return
         self._skill_search_checked = True
@@ -2655,17 +2662,19 @@ class Shop:
         sinner_nums = {0: 1, 1: 3, 2: 7}.get(self.skill_replacement_select, 12)
         sinner_indices = [i for i in range(sinner_nums) if (i + 1) in self.sinner_team]
         before = self._visible_shelf_balance()
+        if not sinner_indices or not auto.click_element(image_path, model="clam"):
+            return
+        auto.sleep(0.5)
+        back = "mirror/shop/ID_skill_replace_search_return_assets.png"
         for i in sinner_indices:
-            if auto.find_element("mirror/shop/ID_skill_replace_0_purchased_assets.png"):
+            if not auto.find_element(back, model="normal", take_screenshot=True):
                 return
-            auto.click_element(image_path)
-            auto.sleep(0.5)
             auto.mouse_click(sinner_x[i], sinner_y)
             auto.sleep(0.5)
             if self._replace_selected_skill(before=before):
                 return
         # 如果所有优先罪人都没有技能可替换，则点击返回按钮退出该界面
-        auto.click_element("mirror/shop/ID_skill_replace_search_return_assets.png")
+        auto.click_element(back, model="normal", take_screenshot=True)
 
     def replacement_skill(self):
         """
@@ -2678,24 +2687,13 @@ class Shop:
         log.debug(msg)
         self.replacement = 0
         # 检查是否在超级商店
-        is_super_shop = auto.find_element("mirror/shop/super_shop_assets.png")
+        is_super_shop = auto.find_element("mirror/shop/super_shop_assets.png", model="clam")
         if is_super_shop:
             log.debug("超级商店")
 
-            # 1. 超级商店存在两个普通技能替换
-            if not auto.find_element("mirror/shop/ID_skill_replace_1_purchased_assets.png"):
-                self.id_skill_replacement("mirror/shop/super_shop_skill_replacement_1_assets.png", slot=1)
-            else:
-                self.replacement += 1
-            if not auto.find_element("mirror/shop/ID_skill_replace_2_purchased_assets.png"):
-                self.id_skill_replacement("mirror/shop/super_shop_skill_replacement_2_assets.png", slot=2)
-            else:
-                self.replacement += 1
-
-            if not auto.find_element("mirror/shop/ID_skill_replace_0_purchased_assets.png"):
-                self.selected_id_skill_replacement("mirror/shop/ID_skill_search_assets.png")
-            else:
-                self.replacement += 1
+            for slot in (1, 2):
+                self.id_skill_replacement(f"mirror/shop/super_shop_skill_replacement_{slot}_assets.png", slot=slot)
+            self.selected_id_skill_replacement("mirror/shop/ID_skill_search_assets.png")
 
         # 普通商店流程
         else:

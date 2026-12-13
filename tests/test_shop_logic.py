@@ -1394,7 +1394,8 @@ def test_skill_confirm_uses_new_frame_and_never_double_submits(monkeypatch, tmp_
     _track_shop(shop, auto, tmp_path, 520)
     shop.skill_replacement_mode = 3
     auto.find_map["mirror/shop/skill_replacement_coins.png"] = [[(40, 50), (80, 50), (120, 50)]]
-    auto.find_map["mirror/shop/ID_skill_replace_1_purchased_assets.png"] = [(440, 300)]
+    auto.find_map["mirror/shop/super_shop_skill_replacement_1_assets.png"] = [(1548, 636)]
+    auto.find_map["mirror/shop/ID_skill_replace_0_purchased_assets.png"] = [(1557, 458)]
     confirms = []
 
     def confirm(path, **kw):
@@ -1525,7 +1526,84 @@ def test_ordinary_skill_uses_its_own_sold_label_without_reopening(monkeypatch):
     shop.replacement_skill()
     assert shop.replacement == 3 and not clicks and not actions
     assert crops == [(1109, 410, 1377, 513)]
-    assert not shop._ordinary_skill_sold((1553, 637))
+    assert not shop._skill_card_sold((1553, 637))
+
+
+def _special_shop_slots(auto, monkeypatch, sold):
+    auto.find_map["mirror/shop/super_shop_assets.png"] = [(513, 248)]
+    auto.find_map["mirror/shop/super_shop_skill_replacement_1_assets.png"] = [(1548, 636)]
+    auto.find_map["mirror/shop/super_shop_skill_replacement_2_assets.png"] = [(1856, 636)]
+    previous = auto.find_element
+
+    def lookup(path, **kw):
+        if path.endswith("ID_skill_replace_0_purchased_assets.png"):
+            x1, y1, x2, y2 = kw["my_crop"]
+            matches = [pos for pos in sold if x1 <= pos[0] < x2 and y1 <= pos[1] < y2]
+            assert len(matches) <= 1
+            return next(iter(matches), None)
+        return previous(path, **kw)
+
+    monkeypatch.setattr(auto, "find_element", lookup)
+
+
+def test_special_shop_skips_all_three_sold_cards_without_portrait_clicks(monkeypatch):
+    _, shop, auto, clicks, buttons, _ = _load_in_shop(monkeypatch)
+    _special_shop_slots(auto, monkeypatch, [(1247, 457), (1557, 458), (1867, 456)])
+
+    def no_ocr(*args, **kwargs):
+        raise AssertionError("do not read names on purchased cards")
+
+    monkeypatch.setattr(auto, "find_language_text", no_ocr)
+    shop.replacement_skill()
+    assert shop.replacement == 3
+    assert not buttons and not clicks
+
+
+def test_special_shop_missing_search_or_panel_never_picks_a_portrait(monkeypatch):
+    _, shop, auto, clicks, buttons, _ = _load_in_shop(monkeypatch)
+    _special_shop_slots(auto, monkeypatch, [(1557, 458), (1867, 456)])
+    search = "mirror/shop/ID_skill_search_assets.png"
+    for clicked in (False, True):
+        buttons.clear()
+        shop._skill_search_checked = False
+        auto.click_map[search] = [clicked]
+        shop.replacement_skill()
+        shop.replacement_skill()
+        assert shop.replacement == 2
+        assert buttons == [search] and not clicks
+
+
+def test_search_opens_once_and_stops_when_panel_disappears(monkeypatch):
+    _, shop, auto, clicks, buttons, _ = _load_in_shop(monkeypatch)
+    _special_shop_slots(auto, monkeypatch, [(1557, 458), (1867, 456)])
+    search = "mirror/shop/ID_skill_search_assets.png"
+    auto.click_map[search] = [True]
+    auto.find_map["mirror/shop/ID_skill_replace_search_return_assets.png"] = [(100, 200), (100, 200), None]
+    shop.replacement_skill()
+    assert buttons == [search]
+    assert clicks == [(198, 1299), (353, 1299)]
+
+
+def test_special_skill_debit_requires_label_on_the_requested_card(monkeypatch, tmp_path):
+    from scripts.ops.mirror_decisions import compact_decisions
+
+    _, shop, auto, _, _, _ = _load_in_shop(monkeypatch)
+    _track_shop(shop, auto, tmp_path, 1587)
+    sold = [(1557, 458)]
+    _special_shop_slots(auto, monkeypatch, sold)
+    auto.find_map["mirror/shop/skill_replacement_coins.png"] = [[(40, 50), (80, 50), (120, 50)]]
+    auto.click_map["mirror/shop/skill_replacement_confirm_assets.png"] = [True]
+    amounts = iter((1427, 1267))
+    monkeypatch.setattr(shop, "_get_cost", lambda **kw: next(amounts))
+    assert shop._replace_selected_skill(before=1587, slot=2)
+    sold.append((1867, 456))
+    assert shop._replace_selected_skill(before=1587, slot=2)
+    sold.append((1247, 457))
+    assert shop._replace_selected_skill(before=1427, slot=0)
+    visit = compact_decisions(tmp_path)[0]["shops"][0]
+    assert visit["unconfirmed"] == 1
+    assert visit["skill_replacement"] == {"count": 2, "spent": 320}
+    assert shop.replacement == 2
 
 
 def test_ordinary_skill_requires_fresh_card_and_label_for_debit(monkeypatch, tmp_path):
