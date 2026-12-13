@@ -147,7 +147,7 @@ def review_cycle(run_dir: Path, summary: dict) -> dict:
         return {}
 
 
-def _receipt_dialog(items, size):
+def _receipt_dialog(items, size, *, pending_total=False):
     """The award overlay has one central OK button above the background claim button."""
     w, h = size
     if w <= 0 or h <= 0:
@@ -157,15 +157,21 @@ def _receipt_dialog(items, size):
         "获得奖励": (1100, 400, 1460, 605),
         "确认": (1190, 860, 1410, 1020),
     }
+    if pending_total:
+        required.update({"总进度": (330, 900, 620, 1020), "100%": (330, 1020, 620, 1150)})
     seen = set()
     for item in items:
         text = item["text"].replace(" ", "")
         if any(token in text for token in ("取消", "放弃", "是否", "狂气", "购买")):
             return False
+        x, y = item["cx"] * 2560 / w, item["cy"] * 1440 / h
+        # A visible but inconsistent total must never fall through to the
+        # animation case, even when OCR confidence is low.
+        if pending_total and 1860 <= x <= 2210 and 900 <= y <= 1040 and text:
+            return False
         if text not in required:
             continue
         x1, y1, x2, y2 = required[text]
-        x, y = item["cx"] * 2560 / w, item["cy"] * 1440 / h
         if text in seen or (item.get("score") or 0) < 0.85 or not (x1 <= x <= x2 and y1 <= y <= y2):
             return False
         seen.add(text)
@@ -205,7 +211,13 @@ def capture_receipt(mirror, run_dir, shot) -> bool:
             return _receipt_dialog(items, shot.size)
         amount = receipt_balance(items, shot.size, mirror.entry_starlight)
         if amount is None:
-            return False
+            # A full clear can already show the read-only award overlay while
+            # the right panel is still counting up. Keep the frame for review,
+            # without treating the animated number as an actual payment.
+            if not _receipt_dialog(items, shot.size, pending_total=True):
+                return False
+            shot.save(run_dir / "reward_pending_total.png")
+            return True
         existing = getattr(mirror, "confirmed_starlight", None)
         if existing is not None:
             return existing == amount

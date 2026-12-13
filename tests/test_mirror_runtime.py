@@ -312,6 +312,33 @@ def test_unknown_or_inconsistent_dialog_is_not_acknowledged(monkeypatch, tmp_pat
     assert not hasattr(mirror, "confirmed_starlight") and not (tmp_path / "verified_reward.png").exists()
 
 
+@pytest.mark.parametrize("progress,extra,ok", [
+    ("100%", [], True),
+    ("85%", [], False),
+    ("100%", [dict(text="=540", cx=2026, cy=975, score=.95)], False),
+    ("100%", [dict(text="=5?", cx=2026, cy=975, score=.42)], False),
+    ("100%", [dict(text="放弃奖励", cx=760, cy=1090, score=.98)], False),
+    ("100%", [dict(text="确认", cx=2130, cy=1200, score=.96)], False),
+])
+def test_completed_receipt_animation_never_invents_a_balance(monkeypatch, tmp_path, progress, extra, ok):
+    from PIL import Image
+
+    from scripts.ops import inspect_screen
+    from scripts.ops.mirror_report import capture_receipt
+
+    items = _award_items()[:3] + [
+        dict(text="总进度", cx=474, cy=974, score=.99),
+        dict(text=progress, cx=470, cy=1076, score=.99),
+        dict(text="100", cx=2177, cy=658, score=.98),
+    ] + extra
+    monkeypatch.setattr(inspect_screen, "_run_ocr_on_image", lambda *a, **kw: items)
+    mirror = SimpleNamespace(entry_starlight=500)
+    assert capture_receipt(mirror, tmp_path, Image.new("L", (2560, 1440))) is ok
+    assert not hasattr(mirror, "confirmed_starlight")
+    assert (tmp_path / "reward_pending_total.png").exists() is ok
+    assert not (tmp_path / "verified_reward.png").exists()
+
+
 @pytest.mark.parametrize("entry", [1018, None])
 def test_shifted_reward_uses_fresh_receipt_once_before_background_claim(monkeypatch, tmp_path, entry):
     from PIL import Image
