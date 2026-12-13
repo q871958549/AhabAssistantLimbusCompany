@@ -144,6 +144,9 @@ def test_full_credit_requires_four_frames_and_keeps_original_report(pair, monkey
     group, = validation.compare(previous.parent, [window])
     assert group["confirmed_net_starlight"] == [100] and group["reconciled_runs"] == [previous.name]
     assert group["net_starlight_per_hour"] == round(3600 * 100 / 520, 2)
+    interval, = window["verified_farm_sequences"]
+    assert interval["elapsed_sec"] == 562 and interval["resumed_settlements"] == 0
+    assert interval["net_starlight_per_hour"] == round(3600 * 100 / 562, 2)
     assert not state.exists()
     assert credit.farm_credit(previous, current, window, state, save=True) == 100
     monkeypatch.setattr(credit, "_ocr", lambda path: pytest.fail("stable evidence should not repeat OCR"))
@@ -196,6 +199,7 @@ def test_no_cross_credit_on_incomplete_or_conflicting_evidence(pair, issue):
         write_json(previous.parent / "farm_015" / "cycle_summary.json", dict(outcome="running"))
     group, = validation.compare(previous.parent, [window])
     assert group["net_starlight_per_hour"] is None and not group["confirmed_net_starlight"]
+    assert "verified_farm_sequences" not in window
     assert not state.exists()
 
 
@@ -249,10 +253,65 @@ def test_shop_recovery_credits_verified_reward_once_and_excludes_tail_from_rates
     assert b["full_clear_sec"] == [] and b["rate_seconds"] == 0
     assert b["net_starlight_per_hour"] is None and b["settlements_per_hour"] is None
     assert window["recoveries"][0]["recovery_sec"] == 44
+    interval, = window["verified_farm_sequences"]
+    assert interval["resumed_settlements"] == 1 and interval["elapsed_sec"] == 562
+    assert interval["runs"] == [dict(source=source.name, run=run.name, team=2, elapsed_sec=562, net_starlight=100)]
     assert read_json(state / run.name / "verified_credit.json")["source"] == source.name
     assert credit.farm_credit(run, following, window, state) is None
     (run / "recovery.json").unlink()
     assert credit.farm_credit(run, following, window, state, earlier=[source]) is None
+    validation.compare(source.parent, [window])
+    assert "verified_farm_sequences" not in window
+
+
+def test_chain_counts_verified_recovery_and_next_clear_once_without_extra_ocr(shop_resume, monkeypatch):
+    source, run, second, images, window, state = shop_resume
+    final = second.parent / "farm_03"
+    report = second / "cycle_summary.json"
+    write_json(report, dict(read_json(report), outcome="completed", max_floor=5, modules_after=104, elapsed_sec=180))
+    os.utime(report, (820, 820))
+    write_json(final / "cycle_summary.json", dict(
+        mode="farm_hard", team=2, outcome="running", modules_before=104, entry_starlight=700))
+    write_json(final / "last_progress.json", dict(started_at=830, last_progress_at=870))
+    for i, (name, stamp) in enumerate([("reward_offer.png", 805), ("reward_pending_total.png", 810)]):
+        file = second / name
+        Image.new("L", (32, 18), 13 + i).save(file)
+        os.utime(file, (stamp, stamp))
+        images[file] = images[run / name]
+    boundary = final / "starlight_entry.png"
+    Image.new("L", (32, 18), 30).save(boundary)
+    os.utime(boundary, (865, 865))
+    images[boundary] = _start(700)
+    old = validation.compare(source.parent, [window], save_credit=True)
+    monkeypatch.setattr(credit, "_ocr", lambda *_: pytest.fail("unchanged evidence"))
+    assert validation.compare(source.parent, [window]) == old
+    seq, = window["verified_farm_sequences"]
+    assert seq["start"] == 115 and seq["end"] == 865 and seq["elapsed_sec"] == 750
+    assert seq["settlements"] == 2 and seq["resumed_settlements"] == 1
+    assert seq["opening"] == 500 and seq["closing"] == 700 and seq["following"] == final.name
+    assert seq["modules_spent"] == 10 and seq["net_starlight"] == 200
+    assert seq["net_starlight_per_hour"] == 960 and seq["settlements_per_hour"] == 9.6
+    assert [r["elapsed_sec"] for r in seq["runs"]] == [562, 188]
+    assert [r["team"] for r in seq["runs"]] == [2, 1]
+    # Invalidating one proof must not retain the chain or lose the separate next payout.
+    (run / "reward_offer.png").unlink()
+    validation.compare(source.parent, [window])
+    seq, = window["verified_farm_sequences"]
+    assert seq["start"] == 677 and seq["settlements"] == 1 and seq["net_starlight"] == 100
+
+
+@pytest.mark.parametrize("change", [
+    dict(first_hash="other"), dict(opened=21), dict(source="unrelated"), dict(opening=210, delta=90),
+])
+def test_different_time_balance_run_or_image_never_bridges_missing_evidence(change):
+    a = dict(source="a", run="a", following="b", team=1, opened=10, reopened=20, opening=100, closing=200,
+             cost=5, delta=100, first_hash="first", next_hash="second")
+    b = dict(a, source="b", run="b", following="c", team=2, opened=20, reopened=30, opening=200,
+             closing=300, first_hash="second", next_hash="third")
+    one, two = validation._farm_sequences([dict(b, **change), a])
+    assert one["following"] == "b" and two["following"] == "c"
+    assert one["settlements"] == two["settlements"] == 1
+    assert not validation._farm_sequences([dict(a, cost=4), dict(b, reopened=20)])
 
 
 def _threshold_receipts(run, opening, images, *, start=1010, delta=117):

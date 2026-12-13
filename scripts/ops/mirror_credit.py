@@ -156,6 +156,12 @@ def check_full_boost_candidate(run, summary, session_start):
 
 def farm_credit(run, following, window, state, *, save=False, earlier=()):
     """For reporting only. Never use a map value or adjacent balance alone."""
+    interval = verified_farm_interval(run, following, window, state, save=save, earlier=earlier)
+    return interval["delta"] if interval else None
+
+
+def verified_farm_interval(run, following, window, state, *, save=False, earlier=()):
+    """Measure between the same two opening frames used to prove this payout."""
     if not following:
         return None
     try:
@@ -215,8 +221,11 @@ def farm_credit(run, following, window, state, *, save=False, earlier=()):
                      cost=cost, delta=delta, hashes=[_digest(p) for p in paths])
         if opening != run:
             proof["source"] = opening.name
+        interval = dict(source=opening.name, run=run.name, following=following.name, team=prior["team"],
+                        opened=opened, reopened=reopened, opening=start, closing=end, cost=cost, delta=delta,
+                        first_hash=proof["hashes"][0], next_hash=proof["hashes"][3])
         if read_json(cache) == proof:
-            return delta
+            return interval
         entry, offer, award, *next_entries = map(_ocr, paths)
         if not (_opening(entry, start) and all(_opening(frame, end) for frame in next_entries)
                 and _receipt_dialog(*award, pending_total=True)
@@ -229,7 +238,7 @@ def farm_credit(run, following, window, state, *, save=False, earlier=()):
             return None
         if save:
             write_json(cache, proof)
-        return delta
+        return interval
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError) as exc:
         logging.warning("跳过无法核对的镜牢收支 %s %s", run.name, exc)
         return None

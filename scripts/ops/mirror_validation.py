@@ -17,7 +17,7 @@ from PIL import Image
 
 from module.expert.battle_telemetry import iter_battles
 from scripts.ops.game_runtime import BACKUPS, LOG_BYTES, STATE
-from scripts.ops.mirror_credit import farm_credit
+from scripts.ops.mirror_credit import verified_farm_interval
 from scripts.ops.mirror_report import settlement_timing, turn_evidence
 from scripts.ops.mirror_state import read_json, write_json
 from scripts.ops.watchdog_mirror import ROOT, scan_procs
@@ -207,11 +207,43 @@ def _prior_rosters(summary, started, history):
     return sum(r["post_alive"] is not None for r in rows), count
 
 
+def _farm_sequences(intervals):
+    """Time consecutive paid clears including recovery, idle and handoff time.
+
+    Only the very same entry frame joins two intervals. A gap in attribution
+    starts a separate sample, never a shorter denominator for the whole chain.
+    """
+    sequences = []
+    last = None
+    for row in sorted(intervals, key=lambda item: item["opened"]):
+        if row["cost"] != 5 or row["reopened"] <= row["opened"]:
+            continue
+        first = (row["source"], row["opened"], row["opening"], row["first_hash"])
+        if first != last:
+            sequences.append(dict(start=row["opened"], opening=row["opening"], runs=[]))
+        seq = sequences[-1]
+        seq["runs"].append(dict(source=row["source"], run=row["run"], team=row["team"],
+                                elapsed_sec=round(row["reopened"] - row["opened"], 2), net_starlight=row["delta"]))
+        seq.update(end=row["reopened"], closing=row["closing"], following=row["following"])
+        last = (row["following"], row["reopened"], row["closing"], row["next_hash"])
+    for seq in sequences:
+        seconds = seq["end"] - seq["start"]
+        clears = len(seq["runs"])
+        resumed = sum(r["run"] != r["source"] for r in seq["runs"])
+        net = seq["closing"] - seq["opening"]
+        seq.update(elapsed_sec=round(seconds, 2), settlements=clears, resumed_settlements=resumed,
+                   modules_spent=5 * clears, net_starlight=net, settlements_per_hour=round(3600 * clears / seconds, 3),
+                   net_starlight_per_hour=round(3600 * net / seconds, 2))
+    return sequences
+
+
 def compare(ops, windows, *, save_credit=False, history_path=None):
     """Group wall time by renderer, mode, team, floor, and actual captured resolution."""
     for window in windows:
         window.pop("last_mirror_observation", None)
         window.pop("recoveries", None)
+        window.pop("verified_farm_sequences", None)
+    intervals = {id(w): [] for w in windows}
     grouped = {}
     history = None
     def launch_order(path):
@@ -327,13 +359,18 @@ def compare(ops, windows, *, save_credit=False, history_path=None):
                 index = pairs[path]
                 following = paths[index + 1].parent
                 earlier = (paths[i].parent for i in range(index - 1, -1, -1))
-                net = farm_credit(run, following, w, STATE, save=save_credit, earlier=earlier)
-                if net is not None:
+                proof = verified_farm_interval(run, following, w, STATE, save=save_credit, earlier=earlier)
+                if proof:
+                    net = proof["delta"]
+                    intervals[id(w)].append(proof)
                     b.setdefault("reconciled_runs", []).append(run.name)
             if net is not None:
                 b["confirmed_net_starlight"].append(net)
                 if resumed:
                     b["resumed_net_starlight"].append(net)
+    for window in windows:
+        if sequences := _farm_sequences(intervals[id(window)]):
+            window["verified_farm_sequences"] = sequences
     for b in grouped.values():
         if not b["retry_samples"]:
             b["retries"] = None
