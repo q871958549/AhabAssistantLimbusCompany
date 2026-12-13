@@ -2246,12 +2246,16 @@ class Mirror:
         previous = None
         first_frame = auto.screenshot
         last_clock = None
-        for sample in range(6):
+        # F3 still had an empty panel at REC 17.93. At 18.06 the recovery
+        # menu covered the first selectable frame. Poll only this moving tail
+        # more frequently, without sending Escape or restarting the event.
+        delays = (2.0, 2.0, 4.0, 4.0, 4.0, 2.0, 2.0, 2.0)
+        for sample in range(len(delays) + 1):
             if (event_handling.pending_sinner_check(auto) or event_handling.check_continue_visible(auto)
                     or auto.find_element("mirror/road_in_mir/legend_assets.png")
                     or auto.find_element("battle/turn_assets.png")):
                 return True
-            if sample == 5:
+            if sample == len(delays):
                 break
             timer = event_handling.event_timer_region(auto.screenshot)
             if timer is None or (previous is not None and np.array_equal(timer, previous)):
@@ -2269,9 +2273,11 @@ class Mirror:
                 current = event_handling.intro_clock(auto.screenshot)
                 if last_clock is None or current is None or current <= last_clock:
                     break
+                if sample >= 5 and not 1725 <= current <= 1810:
+                    break
                 last_clock = current
             previous = timer.copy()
-            auto.sleep(4.0 if sample >= 2 else 2.0)
+            auto.sleep(delays[sample])
             if auto.take_screenshot() is None:
                 break
         return False
