@@ -1374,3 +1374,129 @@ def test_failed_recipe_entry_skips_duplicate_fusion_navigation(monkeypatch):
     monkeypatch.setattr(shop, "fuse_useless_gifts", lambda: calls.append("random"))
     assert shop.fuse_gift() is False
     assert calls == ["enter"] and not clicks
+
+
+def _track_shop(shop, auto, tmp_path, balance):
+    from scripts.ops.mirror_decisions import DecisionLedger
+
+    book = DecisionLedger(tmp_path)
+    book.record(1, "shop_open", amount=balance)
+    shop.expert_advisor = SimpleNamespace(decision_ledger=book, hard_mode=True)
+    shop._decision_floor = 1
+    auto.find_map["mirror/shop/shop_coins_assets.png"] = [(200, 300)]
+    return book
+
+
+def test_skill_confirm_uses_new_frame_and_never_double_submits(monkeypatch, tmp_path):
+    from scripts.ops.mirror_decisions import compact_decisions
+
+    _, shop, auto, clicks, _, _ = _load_in_shop(monkeypatch)
+    _track_shop(shop, auto, tmp_path, 520)
+    shop.skill_replacement_mode = 3
+    auto.find_map["mirror/shop/skill_replacement_coins.png"] = [[(40, 50), (80, 50), (120, 50)]]
+    auto.find_map["mirror/shop/ID_skill_replace_1_purchased_assets.png"] = [(440, 300)]
+    confirms = []
+
+    def confirm(path, **kw):
+        assert kw.get("take_screenshot") is True
+        confirms.append(path)
+        return True
+
+    monkeypatch.setattr(auto, "click_element", confirm)
+    monkeypatch.setattr(shop, "_get_cost", lambda **kw: 270)
+    assert shop._replace_selected_skill(before=520, slot=1)
+    assert confirms == ["mirror/shop/skill_replacement_confirm_assets.png"]
+    assert clicks == [(80, 50)]
+    visit = compact_decisions(tmp_path)[0]["shops"][0]
+    assert visit["skill_replacement"] == {"count": 1, "spent": 250}
+    assert visit["unconfirmed"] == 0
+
+
+def test_skill_missing_completion_marker_keeps_delta_unattributed(monkeypatch, tmp_path):
+    from scripts.ops.mirror_decisions import compact_decisions
+
+    _, shop, auto, clicks, _, _ = _load_in_shop(monkeypatch)
+    ledger = _track_shop(shop, auto, tmp_path, 520)
+    shop.skill_replacement_mode = 4
+    auto.find_map["mirror/shop/skill_replacement_coins.png"] = [[(40, 50), (80, 50), (120, 50)]]
+    auto.click_map["mirror/shop/skill_replacement_confirm_assets.png"] = [False, True]
+    assert shop._replace_selected_skill(before=520)
+    assert clicks == [(120, 50), (80, 50)]
+    ledger.record(1, "shop_close", amount=270)
+    visit = compact_decisions(tmp_path)[0]["shops"][0]
+    assert "skill_replacement" not in visit
+    assert visit["unconfirmed"] == 1 and visit["unattributed_delta"] == -250
+
+
+def test_keyword_refresh_measures_balance_before_skill_selection(monkeypatch, tmp_path):
+    from scripts.ops.mirror_decisions import compact_decisions
+
+    _, shop, auto, _, _, _ = _load_in_shop(monkeypatch)
+    _track_shop(shop, auto, tmp_path, 520)
+    shop.max_keyword_refresh = 1
+    auto.screenshot = _make_shelf_img(draw_arrow=False, fill=200)
+    auto.find_map["mirror/shop/refresh_keyword_assets.png"] = [(800, 100)]
+    auto.find_map["mirror/shop/keyword/keyword_burn.png"] = [(500, 250)]
+    auto.click_map["mirror/shop/refresh_keyword_confirm_assets.png"] = [True]
+    cost = [520]
+    monkeypatch.setattr(shop, "_get_cost", lambda **kw: cost[0])
+    monkeypatch.setattr(shop, "_observed_shop_balance", lambda: 420 if cost[0] == 520 else 270)
+    monkeypatch.setattr(shop, "replacement_skill", lambda: cost.__setitem__(0, 270))
+    shop.buy_gifts()
+    visit = compact_decisions(tmp_path)[0]["shops"][0]
+    assert visit["keyword_refresh"] == {"count": 1, "spent": 100}
+
+
+def test_normal_refresh_unchanged_shelf_has_no_confirmed_charge(monkeypatch, tmp_path):
+    from scripts.ops.mirror_decisions import compact_decisions
+
+    _, shop, auto, _, _, _ = _load_in_shop(monkeypatch)
+    _track_shop(shop, auto, tmp_path, 500)
+    shop.max_normal_refresh = 1
+    auto.screenshot = _make_shelf_img(draw_arrow=False, fill=200)
+    auto.find_map["mirror/shop/refresh_assets.png"] = [(700, 100)]
+    shop.buy_gifts()
+    visit = compact_decisions(tmp_path)[0]["shops"][0]
+    assert visit["unconfirmed"] == 1 and "normal_refresh" not in visit
+
+
+def test_keyword_refresh_does_not_repeat_when_dialog_is_leaving(monkeypatch, tmp_path):
+    from scripts.ops.mirror_decisions import compact_decisions
+
+    _, shop, auto, _, actions, _ = _load_in_shop(monkeypatch)
+    _track_shop(shop, auto, tmp_path, 500)
+    shop.max_keyword_refresh = 1
+    shop.skill_replacement = False
+    auto.screenshot = _make_shelf_img(draw_arrow=False, fill=200)
+    auto.find_map["mirror/shop/refresh_keyword_assets.png"] = [(800, 100)]
+    auto.find_map["mirror/shop/keyword/keyword_burn.png"] = [(500, 250)]
+    confirm = "mirror/shop/refresh_keyword_confirm_assets.png"
+    auto.find_map[confirm] = [(610, 310), None]
+    auto.click_map[confirm] = [True]
+    shop.buy_gifts()
+    assert actions.count(confirm) == 1
+    visit = compact_decisions(tmp_path)[0]["shops"][0]
+    assert visit["unconfirmed"] == 1 and "keyword_refresh" not in visit
+
+
+def test_normal_refresh_changed_shelf_and_visible_debit(monkeypatch, tmp_path):
+    from scripts.ops.mirror_decisions import compact_decisions
+
+    _, shop, auto, _, _, _ = _load_in_shop(monkeypatch)
+    _track_shop(shop, auto, tmp_path, 500)
+    shop.max_normal_refresh = 1
+    shop.skill_replacement = False
+    auto.screenshot = _make_shelf_img(draw_arrow=False, fill=200)
+    auto.find_map["mirror/shop/refresh_assets.png"] = [(700, 100)]
+    amount = [500]
+
+    def click(x, y):
+        assert (x, y) == (700, 100)
+        auto.screenshot = _make_shelf_img(draw_arrow=False, fill=180)
+        amount[0] = 450
+
+    monkeypatch.setattr(auto, "mouse_click", click)
+    monkeypatch.setattr(shop, "_get_cost", lambda **kw: amount[0])
+    shop.buy_gifts()
+    visit = compact_decisions(tmp_path)[0]["shops"][0]
+    assert visit["normal_refresh"] == {"count": 1, "spent": 50}

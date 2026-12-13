@@ -531,6 +531,11 @@ class Shop:
             log.debug(f"商店复盘余额不可读: {exc}")
             return None
 
+    def _visible_shelf_balance(self):
+        if self._decision_floor is None or not auto.find_element("mirror/shop/shop_coins_assets.png", model="clam"):
+            return None
+        return self._observed_shop_balance()
+
     class RestartGame(Exception):
         pass
 
@@ -1067,23 +1072,29 @@ class Shop:
                             take_screenshot=True,
                         )
                         auto.sleep(0.4)
-                        auto.click_element("mirror/shop/refresh_keyword_confirm_assets.png")
+                        submitted = auto.click_element(
+                            "mirror/shop/refresh_keyword_confirm_assets.png", take_screenshot=True
+                        )
                         for _ in range(3):
                             if auto.find_element(
                                 "mirror/shop/refresh_keyword_confirm_assets.png",
                                 take_screenshot=True,
                             ):
-                                log.debug("关键词刷新确认未生效，重试中")
                                 auto.sleep(0.4)
+                                if not auto.find_element(
+                                    "mirror/shop/refresh_keyword_confirm_assets.png", take_screenshot=True
+                                ):
+                                    break
+                                log.debug("关键词刷新确认未生效，重试中")
                                 auto.click_element(
                                     f"mirror/shop/keyword/keyword_{refresh_kw}.png",
-                                    take_screenshot=True,
                                 )
                                 auto.sleep(0.4)
-                                auto.click_element(
+                                clicked = auto.click_element(
                                     "mirror/shop/refresh_keyword_confirm_assets.png",
                                     take_screenshot=True,
                                 )
+                                submitted = submitted or clicked
                             else:
                                 break
                         keyword_refresh_count += 1
@@ -1091,6 +1102,14 @@ class Shop:
                         auto.sleep(1.5)
                         if retry() is False:
                             raise self.RestartGame()
+                        # retry() has just captured the next frame. Read before
+                        # a possible skill change can affect the same balance.
+                        pending = auto.find_element("mirror/shop/refresh_keyword_confirm_assets.png")
+                        if self._decision_floor is not None and submitted:
+                            after = None if pending else self._visible_shelf_balance()
+                            self._record_debit("keyword_refresh", my_remaining_money, after)
+                        if pending:
+                            break
                         if self.skill_replacement and self.replacement < 3:
                             self.replacement_skill()
                         continue
@@ -1134,10 +1153,14 @@ class Shop:
                         after_arr = np.asarray(after_img.crop(shelf_roi).convert("RGB"), dtype=np.int16)
                         if float(np.mean(np.abs(after_arr - before_arr))) <= 2.0:
                             normal_refresh_exhausted = True
+                            self._record_debit("normal_refresh", my_remaining_money, None)
                             break
                 normal_refresh_count += 1
                 if retry() is False:
                     raise self.RestartGame()
+                if self._decision_floor is not None:
+                    after = self._visible_shelf_balance() if before_arr is not None and after_img is not None else None
+                    self._record_debit("normal_refresh", my_remaining_money, after)
                 if self.skill_replacement and self.replacement < 3:
                     self.replacement_skill()
                 continue
@@ -2476,12 +2499,12 @@ class Shop:
         self.fuse_aggressive_switch = False
         log.info("合成四级，切换到非激进模式")
 
-    def _replace_selected_skill(self):
-        """按配置顺序尝试技能替换；每次重新识别，避免购买后点击旧坐标。"""
+    def _replace_selected_skill(self, *, before=None, slot=0):
+        """Return whether a confirmation was sent, independently of the debit evidence."""
         modes = {3: (1, 0), 4: (0, 1)}.get(self.skill_replacement_mode, (self.skill_replacement_mode,))
         for mode in modes:
             if mode not in (0, 1, 2):
-                return
+                return False
             coins = auto.find_element(
                 "mirror/shop/skill_replacement_coins.png",
                 find_type="image_with_multiple_targets",
@@ -2489,18 +2512,25 @@ class Shop:
             )
             # 购买成功关闭界面或识别不完整时停止，不猜测选项位置。
             if not coins or len(coins) != 3:
-                return
+                return False
             coins = sorted(coins, key=lambda x: x[0])
             select_mode = 2 - mode
             auto.mouse_click(coins[select_mode][0], coins[select_mode][1])
             auto.sleep(0.5)
-            auto.click_element("mirror/shop/skill_replacement_confirm_assets.png")
-            auto.click_element("mirror/shop/skill_replacement_confirm_assets.png")
+            if not auto.click_element("mirror/shop/skill_replacement_confirm_assets.png", take_screenshot=True):
+                continue
             if retry() is False:
                 raise self.RestartGame()
             auto.sleep(0.5)
+            if self._decision_floor is not None:
+                purchased = auto.find_element(
+                    f"mirror/shop/ID_skill_replace_{slot}_purchased_assets.png", take_screenshot=True,
+                )
+                self._record_debit("skill_replacement", before, self._visible_shelf_balance() if purchased else None)
+            return True
+        return False
 
-    def id_skill_replacement(self, image_path):
+    def id_skill_replacement(self, image_path, *, slot=0):
         """
         处理普通技能替换选项。识别指定模块位置的技能替换区域，
         根据当前语言和队伍配置构建优先罪人列表，若匹配则执行替换点击流程。
@@ -2528,9 +2558,10 @@ class Shop:
                 if (i + 1) in self.sinner_team
             ]
             if auto.find_language_text(sinner_zh, sinner_en, my_crop=bbox):
+                before = self._visible_shelf_balance()
                 auto.mouse_click(module_position[0], module_position[1] - 100 * my_scale)
                 auto.sleep(0.5)
-                self._replace_selected_skill()
+                self._replace_selected_skill(before=before, slot=slot)
 
     def selected_id_skill_replacement(self, image_path):
         """
@@ -2565,6 +2596,7 @@ class Shop:
         sinner_y = 1299 * my_scale
         sinner_nums = {0: 1, 1: 3, 2: 7}.get(self.skill_replacement_select, 12)
         sinner_indices = [i for i in range(sinner_nums) if (i + 1) in self.sinner_team]
+        before = self._visible_shelf_balance()
         for i in sinner_indices:
             if auto.find_element("mirror/shop/ID_skill_replace_0_purchased_assets.png"):
                 return
@@ -2572,7 +2604,8 @@ class Shop:
             auto.sleep(0.5)
             auto.mouse_click(sinner_x[i], sinner_y)
             auto.sleep(0.5)
-            self._replace_selected_skill()
+            if self._replace_selected_skill(before=before):
+                return
         # 如果所有优先罪人都没有技能可替换，则点击返回按钮退出该界面
         auto.click_element("mirror/shop/ID_skill_replace_search_return_assets.png")
 
@@ -2593,11 +2626,11 @@ class Shop:
 
             # 1. 超级商店存在两个普通技能替换
             if not auto.find_element("mirror/shop/ID_skill_replace_1_purchased_assets.png"):
-                self.id_skill_replacement("mirror/shop/super_shop_skill_replacement_1_assets.png")
+                self.id_skill_replacement("mirror/shop/super_shop_skill_replacement_1_assets.png", slot=1)
             else:
                 self.replacement += 1
             if not auto.find_element("mirror/shop/ID_skill_replace_2_purchased_assets.png"):
-                self.id_skill_replacement("mirror/shop/super_shop_skill_replacement_2_assets.png")
+                self.id_skill_replacement("mirror/shop/super_shop_skill_replacement_2_assets.png", slot=2)
             else:
                 self.replacement += 1
 

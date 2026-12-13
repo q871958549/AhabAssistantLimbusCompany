@@ -74,3 +74,34 @@ def test_decision_save_failure_is_nonfatal_and_the_next_write_recovers(tmp_path,
     assert len(mirror_review.read_json(tmp_path / FILE)["floors"]) == 5
     (tmp_path / FILE).write_text("{")
     assert not compact_decisions(tmp_path)
+
+
+def test_shop_difference_never_substitutes_for_itemized_costs(tmp_path):
+    from scripts.ops.mirror_report import review_cycle
+
+    ledger = DecisionLedger(tmp_path)
+    ledger.record(1, "shop_open", amount=520)
+    ledger.record(1, "shop_close", amount=270)
+    ledger.record(2, "shop_open", amount=1100)
+    ledger.record(2, "normal_refresh", before=1100, after=1050)
+    ledger.record(2, "keyword_refresh", before=1050, after=950)
+    ledger.record(2, "skill_replacement", before=950, after=800)
+    ledger.record(2, "skill_replacement", before=800, after=800)
+    ledger.record(2, "shop_close", amount=800)
+    ledger.record(2, "shop_open", amount=500)
+    ledger.record(2, "shop_close", amount=710)
+    ledger.record(2, "shop_open", amount=None)
+    ledger.record(2, "shop_close", amount=720)
+    report = review_cycle(tmp_path, {"outcome": "completed"})
+    first, second = report["decisions"]
+    assert first["shops"][0]["purchase"] == {"count": 0, "spent": 0}
+    assert first["shops"][0]["unattributed_delta"] == -250
+    assert "skill_replacement" not in first["shops"][0]
+    assert second["shops"][0]["unattributed_delta"] == 0
+    assert second["shops"][0]["skill_replacement"] == {"count": 1, "spent": 150}
+    assert "unattributed_delta" not in second["shops"][2]
+    assert report["unconfirmed_debits"] == 1
+    assert report["shop_discrepancies"] == [
+        {"floor": 1, "visit": 1, "delta": -250}, {"floor": 2, "visit": 2, "delta": 210},
+    ]
+    assert any("-250" in note for note in report["review"])

@@ -45,6 +45,11 @@ def analyze(summary: dict, decisions: list[dict]) -> dict:
     shops = [s for row in decisions for s in row["shops"]]
     fallback = sum(row["fallbacks"] for row in decisions)
     unverified = sum(s["unconfirmed"] for s in shops)
+    discrepancies = [
+        {"floor": row["floor"], "visit": index, "delta": visit["unattributed_delta"]}
+        for row in decisions for index, visit in enumerate(row["shops"], start=1)
+        if visit.get("unattributed_delta")
+    ]
     failed_packs = [r["floor"] for r in decisions if (r.get("pack_exit") or {}).get("left_screen") is False]
     notes = []
     incomplete_timing = summary.get("outcome") == "timeout" and not events
@@ -66,6 +71,9 @@ def analyze(summary: dict, decisions: list[dict]) -> dict:
         notes.append(f"有 {fallback} 次未读清路线，复核连线和键盘方向。")
     if unverified:
         notes.append(f"有 {unverified} 次商店操作未确认扣款，复核价格和离店余额。")
+    if discrepancies:
+        gaps = "、".join(f"第 {g['floor']} 层第 {g['visit']} 次 {g['delta']:+d}" for g in discrepancies)
+        notes.append(f"离店余额与已确认扣款有差额（{gaps}），需复核收支和读数。")
     if elapsed and fighting and not incomplete_timing:
         if fighting > elapsed / 2:
             notes.append("战斗占时过半，优先比较最慢战斗的回合数和相同楼层的选包。")
@@ -102,6 +110,7 @@ def analyze(summary: dict, decisions: list[dict]) -> dict:
         },
         "route_fallbacks": fallback if decisions else None,
         "unconfirmed_debits": unverified if shops else None,
+        "shop_discrepancies": discrepancies,
         "decisions": decisions,
         "review": notes,
     }

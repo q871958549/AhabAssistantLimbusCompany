@@ -8,6 +8,7 @@ from pathlib import Path
 from scripts.ops.mirror_state import read_json, write_json
 
 FILE = "floor_decisions.json"
+DEBIT_KINDS = ("purchase", "enhance", "keyword_refresh", "normal_refresh", "skill_replacement")
 
 
 def _balance(value):
@@ -54,7 +55,7 @@ class DecisionLedger:
             visit = row["shops"][-1]
             if action == "shop_close":
                 visit.update(exit=_balance(fields["amount"]), returned=True)
-            elif action in {"purchase", "enhance"}:
+            elif action in DEBIT_KINDS:
                 before, after = _balance(fields.get("before")), _balance(fields.get("after"))
                 if before is not None and after is not None and before > after:
                     visit["debits"].append({"kind": action, "before": before, "after": after,
@@ -89,9 +90,15 @@ def _compact(floors: list[dict], *, all_floors: bool = False) -> list[dict]:
                      "last_route": routes[-1] if routes else None, "shops": []}
             for shop in row["shops"]:
                 visit = {k: shop[k] for k in ("entry", "exit", "returned", "unconfirmed")}
-                for action in ("purchase", "enhance"):
+                tracked = 0
+                for action in DEBIT_KINDS:
                     charges = [d["cost"] for d in shop["debits"] if d["kind"] == action]
-                    visit[action] = {"count": len(charges), "spent": sum(charges)}
+                    if charges or action in ("purchase", "enhance"):
+                        visit[action] = {"count": len(charges), "spent": sum(charges)}
+                        tracked += sum(charges)
+                if visit["returned"] and _balance(visit["entry"]) is not None and _balance(visit["exit"]) is not None:
+                    # Positive residuals can include sales. Negative ones do not prove a purchase.
+                    visit["unattributed_delta"] = visit["exit"] - visit["entry"] + tracked
                 entry["shops"].append(visit)
             result.append(entry)
         except (KeyError, AttributeError, ValueError, TypeError, IndexError):
