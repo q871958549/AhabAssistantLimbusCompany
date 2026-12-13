@@ -47,7 +47,8 @@ def _fusion_receipt_name(shot) -> str | None:
         headers = read(990, 251, 1550, 408)
         if not any(re.sub(r"[\s.!！。]", "", header) == "获得EGO饰品" for header in headers):
             return None
-        names = read(636, 848, 1129, 956)
+        # Stop before the description column, which can extend below the name.
+        names = read(636, 848, 1008, 956)
         if len(names) == 1 and names <= _gift_names():
             return names.pop()
     except (AttributeError, ImportError, KeyError, OSError, TypeError, ValueError) as exc:
@@ -590,6 +591,23 @@ class Shop:
             ledger.record(self._decision_floor, kind, before=before, after=after, gift=gift, quote=quote,
                           shelf_changed=shelf_changed,
                           selection=self._upgrade_context if kind == "enhance" else None)
+
+    def _record_fusion_prompt(self, shot, method, *, recipe=None):
+        """Retain one observation per prompt, not one per dismissal attempt."""
+        ledger = getattr(getattr(self, "expert_advisor", None), "decision_ledger", None)
+        if method != "system" and (ledger is None or self._decision_floor is None):
+            return None
+        name = _fusion_receipt_name(shot)
+        log.info(f"合成回执：{name or '产物未核实'}")
+        if ledger is not None and self._decision_floor is not None:
+            ledger.record(self._decision_floor, "fusion_prompt", method=method, recipe=recipe, gift=name)
+        return name
+
+    def _fragment_receipt(self, method):
+        name = self._record_fusion_prompt(getattr(auto, "screenshot", None), method)
+        if name and ("残片" in name or "罪孽" in name):
+            return True
+        return auto.find_language_text(["残片", "罪孽"], ["fragment", "corrosion", "resources"])
 
     def _observed_shop_balance(self):
         try:
@@ -1387,7 +1405,7 @@ class Shop:
                     continue
 
                 if ego_gift_get_confirm := auto.find_element("mirror/road_in_mir/ego_gift_get_confirm_assets.png"):
-                    if auto.find_language_text(["残片", "罪孽"], ["fragment", "corrosion", "resources"]):
+                    if self._fragment_receipt("aggressive"):
                         fuse = True
                     else:
                         if auto.find_language_text(system_cn_zh[self.system], self.system):
@@ -1542,32 +1560,24 @@ class Shop:
                     ) and auto.find_element("mirror/shop/fuse_90%_assets.png"):
                         fuse_IV = True
 
-                    if auto.find_element("mirror/road_in_mir/ego_gift_get_confirm_assets.png"):
+                    if receipt := auto.find_element("mirror/road_in_mir/ego_gift_get_confirm_assets.png"):
                         if fuse_IV:
-                            if auto.find_language_text(["残片", "罪孽"], ["fragment", "corrosion", "resources"]):
-                                pass
-                            else:
-                                if auto.find_language_text(system_cn_zh[self.system], self.system):
-                                    self.fuse_IV = True
-                                    self.fuse_aggressive_switch = False
-                                    log.info("合成四级，切换到非激进模式")
-                            fuse = True
-                            auto.click_element("mirror/road_in_mir/ego_gift_get_confirm_assets.png")
-                            auto.sleep(1)
-                            auto.click_element(
-                                "mirror/road_in_mir/ego_gift_get_confirm_assets.png",
-                                take_screenshot=True,
-                            )
-                            break
+                            if (not self._fragment_receipt("normal")
+                                    and auto.find_language_text(system_cn_zh[self.system], self.system)):
+                                self.fuse_IV = True
+                                self.fuse_aggressive_switch = False
+                                log.info("合成四级，切换到非激进模式")
                         else:
-                            if auto.click_element("mirror/road_in_mir/ego_gift_get_confirm_assets.png"):
-                                fuse = True
-                                auto.sleep(1)
-                                auto.click_element(
-                                    "mirror/road_in_mir/ego_gift_get_confirm_assets.png",
-                                    take_screenshot=True,
-                                )
-                                break
+                            self._record_fusion_prompt(getattr(auto, "screenshot", None), "normal")
+                        if not auto.mouse_action_with_pos(receipt, find_type="image"):
+                            continue
+                        fuse = True
+                        auto.sleep(1)
+                        auto.click_element(
+                            "mirror/road_in_mir/ego_gift_get_confirm_assets.png",
+                            take_screenshot=True,
+                        )
+                        break
 
                     if auto.click_element(
                         "mirror/shop/enhance_and_fuse_and_sell_confirm_assets.png",
@@ -1679,11 +1689,7 @@ class Shop:
                 auto.mouse_to_blank()
                 shot = getattr(auto, "screenshot", None)
                 if auto.click_element("mirror/road_in_mir/ego_gift_get_confirm_assets.png"):
-                    name = _fusion_receipt_name(shot)
-                    log.info(f"合成回执：{name or '产物未核实'}")
-                    ledger = getattr(getattr(self, "expert_advisor", None), "decision_ledger", None)
-                    if ledger is not None and self._decision_floor is not None:
-                        ledger.record(self._decision_floor, "fusion_prompt", recipe=recipe, gift=name)
+                    self._record_fusion_prompt(shot, "system", recipe=recipe)
                     break
 
                 if chance < 0:

@@ -551,7 +551,60 @@ def test_fusion_uses_the_receipt_not_the_selected_recipe(monkeypatch, tmp_path, 
     shop.fuse_system_gifts()
     assert clicks == [(600, 400)] and len(frames) == 2
     visit, = compact_decisions(tmp_path)[0]["shops"]
-    assert visit["fusion_prompts"] == [{"recipe": "bleed_hard_2.png", "gift": expected}]
+    assert visit["fusion_prompts"] == [{"method": "system", "recipe": "bleed_hard_2.png", "gift": expected}]
+
+
+@pytest.mark.parametrize("method,high_tier", [("normal", False), ("normal", True), ("aggressive", True)])
+def test_random_fusion_records_only_the_displayed_result_once(monkeypatch, tmp_path, method, high_tier):
+    from scripts.ops.mirror_decisions import DecisionLedger, compact_decisions
+
+    mod, shop, auto, clicks, buttons, _ = _load_in_shop(monkeypatch)
+    shop.expert_advisor = SimpleNamespace(decision_ledger=DecisionLedger(tmp_path))
+    shop._decision_floor = 4
+    shop.expert_advisor.decision_ledger.record(4, "shop_open", amount=1676)
+    shop.fuse_aggressive_switch = method == "aggressive"
+    auto.screenshot = Image.new("L", (2560, 1440))
+    receipt = "mirror/road_in_mir/ego_gift_get_confirm_assets.png"
+    auto.find_map[receipt] = [(1204, 1063)]
+    auto.click_map[receipt] = [True]  # even a lingering dialog is just one observation
+    auto.find_map["mirror/shop/fuse_label.png"] = [[(400, 200)], []]
+    if high_tier:
+        auto.find_map["mirror/shop/fuse_90%_assets.png"] = [(600, 600)]
+        auto.find_map["mirror/shop/fusion_level_IV_gift_assets.png"] = [(600, 500)]
+    monkeypatch.setattr(mod, "must_be_abandoned", ["disposable"])
+    auto.find_map["disposable"] = [[(100, 400), (320, 400), (540, 400)], []]
+    monkeypatch.setattr(mod, "_gift_names", lambda: {"骄慢残片"})
+    monkeypatch.setattr(auto, "find_language_text", lambda *a: pytest.fail("fragment name already read"))
+    crops = []
+
+    def read(crop):
+        crops.append(crop.shape)
+        return SimpleNamespace(txts=["获得E.G.O饰品！" if len(crops) == 1 else "骄慢残片"])
+
+    monkeypatch.setattr(mod.ocr, "run", read)
+    if method == "aggressive":
+        shop.fuse_useless_gifts_aggressive()
+    else:
+        shop.fuse_useless_gifts()
+    assert crops == [(157, 560), (108, 372)]
+    assert clicks.count((1204, 1063)) == 1 and buttons.count(receipt) == 1
+    visit, = compact_decisions(tmp_path)[0]["shops"]
+    assert visit["fusion_prompts"] == [{"method": method, "recipe": None, "gift": "骄慢残片"}]
+    assert visit["purchase"]["spent"] == 0 and not shop.fuse_IV
+
+
+def test_fragment_receipt_keeps_language_fallback_on_an_unreadable_name(monkeypatch, tmp_path):
+    from scripts.ops.mirror_decisions import DecisionLedger, compact_decisions
+
+    mod, shop, auto, *_ = _load_in_shop(monkeypatch)
+    shop._decision_floor = 5
+    shop.expert_advisor = SimpleNamespace(decision_ledger=DecisionLedger(tmp_path))
+    shop.expert_advisor.decision_ledger.record(5, "shop_open", amount=650)
+    monkeypatch.setattr(mod, "_fusion_receipt_name", lambda shot: None)
+    monkeypatch.setattr(auto, "find_language_text", lambda zh, en: "fragment" in en)
+    assert shop._fragment_receipt("normal")
+    visit, = compact_decisions(tmp_path)[0]["shops"]
+    assert visit["fusion_prompts"] == [{"method": "normal", "recipe": None, "gift": None}]
 
 
 def test_get_cost_parses_noisy_ocr_and_falls_back_to_coin_anchor(monkeypatch) -> None:
