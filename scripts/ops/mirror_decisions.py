@@ -77,7 +77,7 @@ class DecisionLedger:
                         logging.warning("技能报价画面未保存 %s", exc)
             elif action in DEBIT_KINDS:
                 before, after = _balance(fields.get("before")), _balance(fields.get("after"))
-                quote = fields.get("quote") if action in ("normal_refresh", "keyword_refresh", "party_heal") else None
+                quote = fields.get("quote") if action in ("normal_refresh", "keyword_refresh", "party_heal", "enhance") else None
                 if (action == "normal_refresh" and fields.get("shelf_changed") is True
                         and _balance(quote) == 0 and before is not None and after == before):
                     visit["free_refreshes"] = visit.get("free_refreshes", 0) + 1

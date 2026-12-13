@@ -178,6 +178,18 @@ def test_reconciled_shop_still_reports_unconfirmed_actions_separately(tmp_path):
     assert [a["gift"] for a in visit["unconfirmed_actions"]] == [str(i) for i in range(3, 15)]
 
 
+def test_only_matching_upgrade_preview_and_observed_balance_confirm_a_charge(tmp_path):
+    ledger = DecisionLedger(tmp_path)
+    ledger.record(6, "shop_open", amount=3506)
+    ledger.record(6, "enhance", before=3506, after=3454, quote=52)
+    ledger.record(6, "enhance", before=3454, after=3412, quote=70)
+    ledger.record(6, "shop_close", amount=3412)
+    visit = compact_decisions(tmp_path)[0]["shops"][0]
+    assert visit["enhance"] == {"count": 1, "spent": 52}
+    assert visit["unconfirmed_actions"] == [{"kind": "enhance", "before": 3454, "after": 3412, "quote": 70}]
+    assert visit["unattributed_delta"] == -42
+
+
 def test_heal_requires_a_quote_and_cannot_absorb_an_unexplained_delta(tmp_path):
     ledger = DecisionLedger(tmp_path)
     ledger.record(5, "shop_open", amount=1764)

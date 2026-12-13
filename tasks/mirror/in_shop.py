@@ -202,7 +202,9 @@ def _has_red_cost_text(screenshot, roi: tuple[int, int, int, int]) -> bool:
     r = arr[:, :, 0].astype(np.int16)
     g = arr[:, :, 1].astype(np.int16)
     b = arr[:, :, 2].astype(np.int16)
-    red_mask = (r > 165) & ((r - g) > 65) & ((r - b) > 65)
+    # Affordable prices are amber (roughly 235, 121, 2), also high in red.
+    # Restrict the warning to true reds, including slightly tinted glyph edges.
+    red_mask = (r > 165) & ((r - g) > 65) & ((r - b) > 65) & (3 * (g - b) <= r - b)
     return float(np.mean(red_mask)) >= 0.015
 
 
@@ -365,6 +367,47 @@ def _is_shop_slot_purchased(screenshot, pos, scale: float) -> bool:
         return False
     joined = " ".join(str(t) for t in texts).lower()
     return any(kw in joined for kw in ("已购买", "已购", "sold", "purchased"))
+
+
+def _upgrade_header(shot) -> tuple[int, int | None]:
+    """Read the current balance and, if selected, the expected debit before confirmation."""
+    scale = shot.height / 1440
+
+    def read(left, right):
+        box = tuple(round(v * scale) for v in (left, 151, right, 257))
+        return [str(t).strip().replace(",", "") for t in auto.get_text_from_screenshot(box) or []]
+
+    # Selected gifts shift the balance left. The bright right-pointing arrow
+    # separates the current amount from the result of a prospective upgrade.
+    box = tuple(round(v * scale) for v in (1960, 181, 2190, 231))
+    mask = np.asarray(shot.crop(box).convert("L").resize((230, 50))) > 145
+    columns = mask[14:35].any(axis=0) & ~mask[:9].any(axis=0) & ~mask[40:].any(axis=0)
+    edges = np.diff(np.r_[0, columns.astype(int), 0])
+    arrows = []
+    for left, right in zip(np.flatnonzero(edges == 1), np.flatnonzero(edges == -1)):
+        if 13 <= right - left <= 23:
+            heights = mask[:, left:right].sum(axis=0)
+            # One edge column can be lost during display scaling.
+            if np.median(heights[:4]) < 13 or np.median(heights[-4:]) > 7:
+                return -1, None
+            arrows.append((1960 + int(left), 1960 + int(right)))
+    if not arrows:
+        texts = read(2016, 2231)
+        if len(texts) == 1 and re.fullmatch(r"[0-9]{1,5}", texts[0]):
+            return int(texts[0]), None
+        return -1, None
+    if len(arrows) != 1:
+        return -1, None
+    left, right = arrows[0]
+    amounts = read(1830, 2248)
+    if len(amounts) != 2 or not all(re.fullmatch(r"[0-9]{1,5}", t) for t in amounts):
+        return -1, None
+    if read(left - 156, left - 5) != amounts[:1] or read(right + 6, 2240) != amounts[1:]:
+        return -1, None
+    current, preview = map(int, amounts)
+    if not 0 < current - preview <= 600:
+        return -1, None
+    return current, current - preview
 
 
 def _upgrade_center(tag, scale):
@@ -655,8 +698,12 @@ class Shop:
             if not _is_region_enabled_bright(auto.screenshot, btn_pos, 90 * scale, 28 * scale, p95_threshold=145.0):
                 return True
 
-            cur_cost = self._read_cost_quiet(report_health=False)
-            if cur_cost < 0 and self.endless_rich_shop:
+            upgrade_panel = auto.find_element("mirror/shop/sort_button_assets.png")
+            if upgrade_panel:
+                cur_cost, expected = _upgrade_header(auto.screenshot)
+            else:
+                cur_cost, expected = self._read_cost_quiet(report_health=False), None
+            if cur_cost < 0 and (self.endless_rich_shop or upgrade_panel):
                 log.warning("强化页余额不明，停止本轮强化")
                 return False
             if _is_button_unaffordable(
@@ -706,10 +753,16 @@ class Shop:
             auto.sleep(0.4)
             if retry() is False:
                 raise self.RestartGame()
-            after_cost = self._read_cost_quiet(report_health=False)
+            if expected is not None and not (
+                auto.find_element("mirror/shop/sort_button_assets.png")
+                and auto.find_element("mirror/shop/power_up_assets.png")
+            ):
+                after_cost = -1
+            else:
+                after_cost = self._read_cost_quiet(report_health=False)
             if self.endless_rich_shop:
-                self._record_debit("enhance", cur_cost, after_cost)
-                if after_cost < 0 or after_cost >= cur_cost:
+                self._record_debit("enhance", cur_cost, after_cost, quote=expected)
+                if after_cost < 0 or after_cost >= cur_cost or (expected is not None and cur_cost - after_cost != expected):
                     log.warning("强化后未确认扣款，停止重复操作")
                     return False
                 log.info(f"饰品强化已扣款 {cur_cost - after_cost}，剩余 {after_cost}")
@@ -785,10 +838,15 @@ class Shop:
         def _mark_visited(pos) -> None:
             visited_slots.append((float(pos[0]), float(pos[1])))
 
-        def _card_too_expensive(pos) -> bool:
+        def _card_too_expensive(pos, *, tier_badge=False) -> bool:
             if not (0 <= budget["cost"] and auto.screenshot is not None):
                 return False
             px, py = float(pos[0]), float(pos[1])
+            if tier_badge:
+                # Tier tags sit above the icon. Otherwise the price check
+                # includes the red artwork and bleed badge of the gift itself.
+                px += 39 * scale
+                py += 78 * scale
             price_roi = (
                 int(round(px - 95 * scale)),
                 int(round(py + 35 * scale)),
@@ -998,7 +1056,7 @@ class Shop:
                             if (
                                 _slot_visited(t_pos)
                                 or _is_shop_slot_purchased(auto.screenshot, t_pos, scale)
-                                or _card_too_expensive(t_pos)
+                                or _card_too_expensive(t_pos, tier_badge=True)
                             ):
                                 _mark_visited(t_pos)
                                 continue
@@ -3141,16 +3199,8 @@ class Shop:
         if (not in_heal and getattr(auto, "screenshot", None) is not None
                 and auto.find_element("mirror/shop/sort_button_assets.png")
                 and auto.find_element("mirror/shop/power_up_assets.png")):
-            # The generic shop ROI clipped the leading 6 from 6168 in the
-            # enhancement window. Never fall back to the obscured shelf here.
-            scale = auto.screenshot.height / 1440
-            box = tuple(round(v * scale) for v in (2016, 151, 2231, 257))
-            texts = auto.get_text_from_screenshot(box) or []
-            if len(texts) == 1:
-                amount = str(texts[0]).strip().replace(",", "")
-                if amount.isdecimal() and len(amount) <= 5:
-                    return int(amount)
-            return -1
+            # Never fall back to the obscured shelf or count a preview as a debit.
+            return _upgrade_header(auto.screenshot)[0]
         my_remaining_money = -1
         money_bbox = None
         my_money = None

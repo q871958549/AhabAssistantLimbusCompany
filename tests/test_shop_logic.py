@@ -236,6 +236,55 @@ def test_infinity_enhance_balance_uses_correct_header_or_declines(monkeypatch):
     assert not clicks
 
 
+@pytest.mark.parametrize("height", [1440, 1080, 720])
+def test_selected_upgrade_checks_both_sides_of_the_arrow(monkeypatch, height):
+    mod, _, auto, *_ = _load_in_shop(monkeypatch)
+    s = height / 1440
+    frame = np.full((1440, 2560), 23, dtype=np.uint8)
+    for y in range(-9, 10):
+        frame[205 + y, 2074:2092 - 2 * abs(y)] = 221
+    auto.screenshot = Image.fromarray(frame).resize((round(2560 * s), height))
+    for amounts, left, right, expected in [
+        (["3506", "3454"], ["3506"], ["3454"], (3506, 52)),
+        (["3506", "3436"], ["3506"], ["3436"], (3506, 70)),
+        (["06", "3454"], ["3506"], ["3454"], (-1, None)),
+        (["3506", "3454"], ["3506"], ["3451"], (-1, None)),
+        (["3506", "3454"], [], ["3454"], (-1, None)),
+        (["3506", "3454"], ["3506", "7"], ["3454"], (-1, None)),
+        (["3506", "3506"], ["3506"], ["3506"], (-1, None)),
+        (["3436", "3506"], ["3436"], ["3506"], (-1, None)),
+        (["3506", "454"], ["3506"], ["454"], (-1, None)),
+        (["3454"], ["3506"], ["3454"], (-1, None)),
+    ]:
+        def read(box):
+            if box[0] == round(1830 * s):
+                return amounts
+            return left if box[2] < 2080 * s else right
+
+        monkeypatch.setattr(auto, "get_text_from_screenshot", read)
+        assert mod._upgrade_header(auto.screenshot) == expected
+
+
+@pytest.mark.parametrize("lost_panel,remaining", [(True, 3454), (False, 3455), (False, 3506)])
+def test_upgrade_without_corresponding_debit_never_repeats(monkeypatch, tmp_path, lost_panel, remaining):
+    from scripts.ops.mirror_decisions import compact_decisions
+
+    mod, shop, auto, clicks, *_ = _load_in_shop(monkeypatch)
+    _track_shop(shop, auto, tmp_path, 3506)
+    shop.endless_rich_shop = True
+    auto.screenshot = _make_shelf_img(draw_arrow=False, fill=210)
+    auto.find_map["mirror/shop/sort_button_assets.png"] = [(610, 115), None if lost_panel else (610, 115)]
+    auto.find_map["mirror/shop/power_up_assets.png"] = [(300, 350)]
+    auto.find_map["mirror/shop/power_up_confirm_assets.png"] = [(650, 410), None]
+    monkeypatch.setattr(mod, "_upgrade_header", lambda shot: (3506, 52))
+    monkeypatch.setattr(shop, "_read_cost_quiet", lambda **kw: remaining)
+    assert shop.ego_gift_to_power_up() is False
+    assert clicks == [(300, 350), (650, 410)]
+    visit = compact_decisions(tmp_path)[0]["shops"][0]
+    assert visit["unconfirmed"] == 1 and visit["enhance"]["count"] == 0
+    assert visit["unconfirmed_actions"][0]["quote"] == 52
+
+
 def test_infinity_checks_rim_and_uses_center_instead_of_bottom_right_badge(monkeypatch):
     mod, shop, auto, clicks, *_ = _load_in_shop(monkeypatch)
     shop.endless_rich_shop = True
@@ -901,6 +950,22 @@ def test_buy_gifts_stops_on_low_cost_and_unaffordable_refresh(monkeypatch) -> No
     monkeypatch.setattr(shop, "_get_cost", lambda **_kw: 300)
     shop.buy_gifts()
     assert (700, 100) not in clicks
+
+
+def test_tier_price_checks_ignore_red_art_and_accept_amber_but_reject_red_digits(monkeypatch):
+    mod, shop, auto, clicks, _, _ = _load_in_shop(monkeypatch)
+    shop.endless_rich_shop = True
+    monkeypatch.setattr(shop, "_get_cost", lambda **kw: 3956)
+    pixels = np.full((1440, 2560, 3), 12, dtype=np.uint8)
+    pixels[840:899, 1200:1280] = (235, 30, 30)
+    pixels[933:951, 1235:1291] = (235, 121, 2)
+    pixels[933:951, 1541:1597] = (235, 36, 32)
+    auto.screenshot = Image.fromarray(pixels)
+    auto.find_map["mirror/shop/level_III_to_buy.png"] = [[(1210, 801), (1517, 801)]]
+    assert not mod._has_red_cost_text(auto.screenshot, (1220, 925, 1300, 960))
+    assert mod._has_red_cost_text(auto.screenshot, (1526, 925, 1606, 960))
+    shop.buy_gifts()
+    assert clicks == [(1210, 801)]
 
 
 def test_buy_gifts_skips_unaffordable_card_price_and_red_purchase(monkeypatch) -> None:
