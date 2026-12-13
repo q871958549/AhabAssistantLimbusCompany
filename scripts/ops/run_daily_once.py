@@ -149,8 +149,8 @@ def run_daily(args) -> int:
             return count
 
         def remaining_bonus():
-            first = query_thread_daily_bonus()
-            second = query_thread_daily_bonus()
+            first = query_thread_daily_bonus(verified_only=True)
+            second = query_thread_daily_bonus(verified_only=True)
             if not back_init_menu(allow_restart=False):
                 raise RuntimeError("查询加成后未能回到大厅")
             if first is None or first != second or first[1] != 3:
@@ -167,7 +167,11 @@ def run_daily(args) -> int:
 
         if plan:
             plan.reconcile_experience(lobby_modules)
-        if needs_conversion() and not (make_enkephalin_module(skip=False) and back_init_menu(allow_restart=False)):
+        # Do not hide an interrupted batch's debit by producing fresh modules.
+        pending_thread = plan is not None and plan.data.get("thread_before") is not None
+        if not pending_thread and needs_conversion() and not (
+            make_enkephalin_module(skip=False) and back_init_menu(allow_restart=False)
+        ):
             return 4
         if not args.refill_only:
             _emit("Daily_task_wrapper: EXP x1, Thread x3")

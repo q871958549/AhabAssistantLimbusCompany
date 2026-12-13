@@ -606,6 +606,9 @@ def test_read_thread_daily_bonus_handles_ocr_fraction_and_gold_bars(monkeypatch)
         lambda _t, my_crop=None, only_text=False: ["每日加成", "2/3"] if only_text else None,
     )
     assert luxcavation._read_thread_daily_bonus(1.0) == (2, 3)
+    assert luxcavation._read_thread_daily_bonus(1.0, verified_only=True) == (2, 3)
+    monkeypatch.setattr(luxcavation.auto, "find_text_element", lambda *a, **kw: ["每日加成", "3/3", "0/3"])
+    assert luxcavation._read_thread_daily_bonus(1.0, verified_only=True) is None
 
     # 2. RapidOCR 把 "2/3" 误识为 "2/月" 时，通过 3 格金色进度条点亮数精准读出
     for expected in (3, 2, 1, 0):
@@ -616,6 +619,7 @@ def test_read_thread_daily_bonus_handles_ocr_fraction_and_gold_bars(monkeypatch)
             lambda _t, my_crop=None, only_text=False: ["每日加成", "2/月"] if only_text else None,
         )
         assert luxcavation._read_thread_daily_bonus(1.0) == (expected, 3)
+        assert luxcavation._read_thread_daily_bonus(1.0, verified_only=True) == (expected, 3)
 
     # 3. 离散噪点（非从左到右连续点亮）不应被误判
     arr = np.array(make_bonus_shot(0))
@@ -649,12 +653,16 @@ def test_read_thread_daily_bonus_rejects_swapped_cyan_and_handles_flipped_full_o
         lambda _t, my_crop=None, only_text=False: ["E/E", "每日加成"] if only_text else None,
     )
     assert luxcavation._read_thread_daily_bonus(1.0) == (3, 3)
+    assert luxcavation._read_thread_daily_bonus(1.0, verified_only=True) == (3, 3)
+    monkeypatch.setattr(luxcavation.auto, "screenshot", make_bar_shot((54, 36, 21)), raising=False)
+    assert luxcavation._read_thread_daily_bonus(1.0, verified_only=True) is None
 
     # 2. 若进度条被红蓝反转为蓝青色 (30, 178, 215)，金条计数返回 None 绝不误报 0/3
     cyan_shot = make_bar_shot((30, 178, 215))
     assert luxcavation._count_thread_bonus_gold_bars(cyan_shot, 1.0) is None
     monkeypatch.setattr(luxcavation.auto, "screenshot", cyan_shot, raising=False)
     assert luxcavation._read_thread_daily_bonus(1.0) == (3, 3)
+    assert luxcavation._read_thread_daily_bonus(1.0, verified_only=True) is None
 
     # 3. 纯黑 / 高亮空白非金条区域不得触发 0/3，必须返回 None；仅真实暗槽才返回 0/3
     monkeypatch.setattr(

@@ -277,7 +277,7 @@ def _capture_color_screenshot():
     return color_shot
 
 
-def _read_thread_daily_bonus(scale: float) -> tuple[int, int] | None:
+def _read_thread_daily_bonus(scale: float, *, verified_only=False) -> tuple[int, int] | None:
     """读取纺锤本界面顶部的每日加成剩余次数 (remaining, total)。"""
     roi = _scaled_roi(_THREAD_BONUS_TEXT_ROI_REF, scale)
     if roi is None:
@@ -285,16 +285,23 @@ def _read_thread_daily_bonus(scale: float) -> tuple[int, int] | None:
     texts = auto.find_text_element("", my_crop=roi, only_text=True)
     exact, hint, has_label = _parse_thread_bonus_texts(texts)
     if exact is not None:
+        if verified_only:
+            readings = {int(n) for item in texts for n, total in _THREAD_BONUS_FRACTION_RE.findall(str(item))
+                        if total == "3"}
+            if readings != {exact}:
+                return None
         return exact, _THREAD_DAILY_BONUS_TOTAL
     if has_label or hint is not None:
         color_shot = _capture_color_screenshot()
         bars = _count_thread_bonus_gold_bars(color_shot, scale)
         if bars == 0 and hint == _THREAD_DAILY_BONUS_TOTAL:
+            if verified_only:
+                return None
             log.warning("每日加成 OCR('E/E')与进度条(0/3)冲突，按未耗尽处理避免误跳过日常")
             return _THREAD_DAILY_BONUS_TOTAL, _THREAD_DAILY_BONUS_TOTAL
         if bars is not None:
             return bars, _THREAD_DAILY_BONUS_TOTAL
-    if hint is not None and has_label:
+    if not verified_only and hint is not None and has_label:
         return hint, _THREAD_DAILY_BONUS_TOTAL
     return None
 
@@ -322,7 +329,7 @@ def _step_luxcavation_navigation() -> bool:
     return False
 
 
-def query_thread_daily_bonus(max_loops: int = 20) -> tuple[int, int] | None:
+def query_thread_daily_bonus(max_loops: int = 20, *, verified_only=False) -> tuple[int, int] | None:
     """进入采光-纺锤页并读取顶部每日加成 (remaining, total)；无游戏画面时快速返回 None。"""
     from module.game_and_screen import screen
 
@@ -342,12 +349,12 @@ def query_thread_daily_bonus(max_loops: int = 20) -> tuple[int, int] | None:
             return None
         scale = cfg.set_win_size / 1440
         if auto.find_element("luxcavation/thread_enter_up80_assets.png"):
-            bonus = _read_thread_daily_bonus(scale)
+            bonus = _read_thread_daily_bonus(scale, verified_only=verified_only)
             if bonus is not None:
                 return bonus
             sleep(0.3)
             if auto.take_screenshot() is not None:
-                return _read_thread_daily_bonus(scale)
+                return _read_thread_daily_bonus(scale, verified_only=verified_only)
             return None
         if auto.click_element("luxcavation/thread_assets.png"):
             sleep(0.5)

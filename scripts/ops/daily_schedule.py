@@ -73,8 +73,28 @@ class DailyPlan:
         else:
             raise RuntimeError("经验本中断后模块变化未核实，不能重复开战")
 
+    def _thread_balance(self, modules, remaining, *, retry):
+        """A stale bonus after a debit must not send the same batch again."""
+        self.check_day()
+        count = remaining()
+        prior = self.data.get("thread_remaining", 3)
+        if type(count) is not int or type(prior) is not int or not 0 <= count <= prior <= 3:
+            raise RuntimeError("未核实纺锤每日加成或同日次数增加")
+        before = self.data.get("thread_before")
+        if before is not None:
+            after = modules()
+            if type(before) is not int or type(after) is not int or min(before, after) < 0:
+                raise RuntimeError("未核实纺锤本前后模块数")
+            unchanged = retry and count == prior and after == before
+            if not unchanged and not (count < prior and after < before):
+                raise RuntimeError("纺锤加成与模块扣减不一致，保留记录等待复核")
+            self.save(thread_remaining=count, thread_before=None, thread_after=after)
+        elif count == 0:
+            self.save(thread_remaining=0)
+        return count
+
     def battles(self, *, modules, experience, remaining, thread):
-        """Checkpoint EXP using the module debit. Query the actual remaining Thread bonus on retry."""
+        """Checkpoint EXP and Thread separately before returning control to the dungeon."""
         self.check_day()
         if self.data.get("exp") is not True:
             before = modules()
@@ -88,22 +108,17 @@ class DailyPlan:
             if not 0 <= after < before:
                 raise RuntimeError("未核实经验本模块扣减")
             self.save(exp=True, exp_after=after)
-        if self.data.get("thread_remaining") == 0:
+        if self.data.get("thread_remaining") == 0 and self.data.get("thread_before") is None:
             return
-        self.check_day()
-        count = remaining()
-        if type(count) is not int or not 0 <= count <= 3:
-            raise RuntimeError("未核实纺锤每日加成")
-        self.save(thread_remaining=count)
+        count = self._thread_balance(modules, remaining, retry=True)
         if count:
+            before = modules()
+            if type(before) is not int or before <= 0:
+                raise RuntimeError("未核实纺锤本开始前的可用模块")
+            self.save(thread_remaining=count, thread_before=before)
             if thread(count) is False:
                 raise RuntimeError("纺锤本未成功进入")
-            self.check_day()
-            left = remaining()
-            if type(left) is not int or not 0 <= left < count:
-                raise RuntimeError("纺锤每日加成没有确认减少")
-            self.save(thread_remaining=left)
-            if left:
+            if self._thread_balance(modules, remaining, retry=False):
                 raise RuntimeError("纺锤每日加成尚未用完，下次只补剩余次数")
 
     def finish(self, modules, stamina):
@@ -111,6 +126,7 @@ class DailyPlan:
         if (receipt.get("day") != self.day or receipt.get("verified") is not True
                 or type(receipt.get("total")) is not int or not 3 <= receipt["total"] <= 10
                 or self.data.get("exp") is not True or self.data.get("thread_remaining") != 0
+                or type(self.data.get("thread_remaining")) is not int or self.data.get("thread_before") is not None
                 or self.data.get("rewards") is not True
                 or type(modules) is not int or modules < 0 or type(stamina) is not int or not 0 <= stamina < 20):
             raise RuntimeError("日常、换体或压饼未全部核实")
