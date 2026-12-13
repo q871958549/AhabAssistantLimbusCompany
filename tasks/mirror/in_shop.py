@@ -111,10 +111,33 @@ def _shop_shelf_has_more_below(screenshot) -> bool:
     return float(np.mean(mask)) >= 0.10
 
 
+def _list_changed(before, after, roi) -> bool:
+    """A hover on one item alone does not establish that the list moved."""
+    if before is None or after is None or before.size != after.size:
+        return False
+    a = np.asarray(before.crop(roi).convert("L"), dtype=np.float32)
+    b = np.asarray(after.crop(roi).convert("L"), dtype=np.float32)
+    if not a.size or a.shape[1] < 2:
+        return False
+    # The refresh overlay fades over a stationary shelf. Compare structure
+    # at the lower of the two mean brightness levels.
+    for old, new in zip(np.array_split(a, 2, axis=1), np.array_split(b, 2, axis=1)):
+        ma, mb = old.mean(), new.mean()
+        if min(ma, mb) <= 0:
+            return False
+        if ma > mb:
+            old *= mb / ma
+        else:
+            new *= ma / mb
+        if np.abs(old - new).mean() <= 2:
+            return False
+    return True
+
+
 def _scroll_shop_shelf_down(scale: float) -> bool:
     """Scroll the shop shelf down one page and return True only if shelf pixels changed."""
     before_img = auto.screenshot or auto.take_screenshot(gray=False)
-    if before_img is None:
+    if before_img is None or not auto.find_element("mirror/shop/shop_coins_assets.png", model="clam"):
         return False
     width, height = before_img.size
     shelf_roi = (
@@ -123,12 +146,8 @@ def _scroll_shop_shelf_down(scale: float) -> bool:
         int(round(0.92 * width)),
         int(round(0.72 * height)),
     )
-    before_arr = np.asarray(before_img.crop(shelf_roi).convert("RGB"), dtype=np.int16)
-
-    if hasattr(auto, "mouse_move"):
-        auto.mouse_move((1710 * scale, 700 * scale))
     try:
-        scrolled = bool(auto.mouse_scroll(-6))
+        scrolled = bool(auto.mouse_scroll_at(round(1710 * scale), round(700 * scale), -6))
     except InputAttributeError:
         scrolled = False
     if not scrolled:
@@ -136,10 +155,9 @@ def _scroll_shop_shelf_down(scale: float) -> bool:
 
     auto.sleep(0.45)
     after_img = auto.take_screenshot(gray=False)
-    if after_img is None or after_img.size != before_img.size:
-        return False
-    after_arr = np.asarray(after_img.crop(shelf_roi).convert("RGB"), dtype=np.int16)
-    return float(np.mean(np.abs(after_arr - before_arr))) > 2.0
+    return _list_changed(before_img, after_img, shelf_roi) and bool(
+        auto.find_element("mirror/shop/shop_coins_assets.png", model="clam")
+    )
 
 
 def _is_region_enabled_bright(
@@ -1162,6 +1180,7 @@ class Shop:
                     break
                 if not _scroll_shop_shelf_down(scale):
                     break
+                log.info("下翻后货架两侧均有变化，继续检查新一页")
                 visited_slots.clear()
                 _buy_visible_shelf(rich_floor=rich_floor, super_rich=super_rich, ultra_rich=ultra_rich)
 
@@ -2628,21 +2647,26 @@ class Shop:
 
             if next_gift and not scrolled_down:
                 did_scroll = False
+                previous_page = auto.screenshot
                 if block_pos := auto.find_element("mirror/shop/gifts_list_block.png"):
                     auto.mouse_drag(block_pos[0], block_pos[1], drag_time=0.6, dy=360 * my_scale)
                     did_scroll = True
                 elif auto.screenshot is not None:
                     w, h = auto.screenshot.size
-                    if hasattr(auto, "mouse_move"):
-                        auto.mouse_move((0.70 * w, 0.52 * h))
                     try:
-                        did_scroll = bool(auto.mouse_scroll(-6))
+                        did_scroll = bool(auto.mouse_scroll_at(round(0.70 * w), round(0.52 * h), -6))
                     except InputAttributeError:
                         did_scroll = False
+                scrolled_down = True
                 if did_scroll:
-                    scrolled_down = True
-                    self.enhance_gifts_list.clear()
                     auto.sleep(0.45)
+                    w, h = previous_page.size
+                    roi = (round(.5151 * w), round(.338 * h), round(.8844 * w), round(.713 * h))
+                    if not _list_changed(previous_page, auto.take_screenshot(), roi) or not auto.find_element(
+                        "mirror/shop/sort_button_assets.png"
+                    ):
+                        break
+                    self.enhance_gifts_list.clear()
                     continue
 
             if not next_gift:

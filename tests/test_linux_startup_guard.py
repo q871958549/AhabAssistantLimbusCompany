@@ -143,6 +143,33 @@ def test_linux_team_scroll_uses_input_gate_and_existing_swipe(monkeypatch, gate_
     assert drag.call_args.kwargs["move_back"] is False
 
 
+@pytest.mark.parametrize("ready", [(False,), (True, False), (True, True)])
+def test_linux_shop_scroll_positions_pointer_inside_one_gate(monkeypatch, ready):
+    handler = object.__new__(linux_input.LinuxInput)
+    events = []
+    backend = SimpleNamespace(moveTo=lambda x, y: events.append(("move", x, y)),
+                              scroll=lambda steps: events.append(("scroll", steps)))
+    monkeypatch.setattr(linux_input.LinuxInput, "backend", property(lambda self: backend))
+    monkeypatch.setattr(handler, "_window_is_ready", Mock(side_effect=ready))
+    monkeypatch.setattr(handler, "pos_offset", lambda x, y: (x + 100, y + 200))
+    monkeypatch.setattr(handler, "_clamp_to_active_monitor", lambda x, y: (x, y))
+    monkeypatch.setattr(handler, "wait_pause", lambda: None)
+    monkeypatch.setattr(linux_input, "LinuxInput", lambda: handler)
+    monkeypatch.setattr(automation_module, "IS_WINDOWS", False)
+    monkeypatch.setattr(automation_module, "cfg",
+                        SimpleNamespace(simulator=False, win_input_type="foreground", memory_protection=False))
+    auto = object.__new__(automation_module.Automation)
+    auto.input_handler = None
+    auto._input_lock = threading.RLock()
+    auto._interaction_gate = Mock()
+    auto._interaction_gate.wait.return_value = True
+    auto._interaction_gate.is_set.side_effect = [False, True]
+    auto.init_input()
+    assert auto.mouse_scroll_at(1710, 700, -6) is all(ready)
+    assert auto._interaction_gate.wait.call_count == 2
+    assert events == [("move", 1810, 900), ("scroll", -6)][:sum(ready)]
+
+
 def test_x11_handle_resets_poisoned_display_on_broken_pipe_typeerror() -> None:
     handle = object.__new__(X11Handle)
     handle._hwnd = 0

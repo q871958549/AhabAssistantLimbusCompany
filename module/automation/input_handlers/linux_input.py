@@ -218,6 +218,13 @@ class LinuxInput(AbstractInput, metaclass=SingletonMeta):
         plan = [(self.pos_offset(*point), move_duration) for point, move_duration in raw_plan]
         self._drag_path(plan, settle_duration=settle_duration, move_back=move_back)
 
+    def mouse_scroll_at(self, x, y, direction: int = -3) -> bool:
+        """Keep the pointer move and wheel under the same interaction lock."""
+        if not self._window_is_ready():
+            return False
+        self.mouse_move(self.pos_offset(x, y))
+        return self.mouse_scroll(direction)
+
     def mouse_scroll(self, direction: int = -3) -> bool:
         if not self._window_is_ready():
             return False

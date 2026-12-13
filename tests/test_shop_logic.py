@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-import importlib
+import importlib.util
 import sys
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import numpy as np
@@ -49,8 +50,9 @@ def _load_in_shop(monkeypatch, *, not_skip_whitegossypium: bool = False):
         def mouse_click_blank(self, *_args, **_kwargs) -> bool:
             return True
 
-        def mouse_move(self, *_args, **_kwargs) -> None:
-            return None
+        def mouse_scroll_at(self, x, y, direction=-3) -> bool:
+            self.wheel_position = (x, y)
+            return self.mouse_scroll(direction)
 
         def mouse_click(self, x, y, *_args, **_kwargs) -> bool:
             clicks.append((x, y))
@@ -179,9 +181,13 @@ def _load_in_shop(monkeypatch, *, not_skip_whitegossypium: bool = False):
         ("utils.image_utils", img_utils_mod),
     ]:
         monkeypatch.setitem(sys.modules, name, mod)
-    monkeypatch.delitem(sys.modules, "tasks.mirror.in_shop", raising=False)
-
-    mod = importlib.import_module("tasks.mirror.in_shop")
+    # Restore an initially absent module too. A normal import would otherwise
+    # leave the stubbed three-system shop cached for subsequent replay tests.
+    path = Path(__file__).resolve().parents[1] / "tasks/mirror/in_shop.py"
+    spec = importlib.util.spec_from_file_location("tasks.mirror.in_shop", path)
+    mod = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, mod)
+    spec.loader.exec_module(mod)
     team_setting = SimpleNamespace(
         team_system=0,
         sinner_order=list(range(1, 13)),
@@ -365,6 +371,8 @@ def test_buy_gifts_scrolls_when_down_arrow_present(monkeypatch) -> None:
     _mod, shop, fake_auto, _clicks, elem_clicks, scrolls = _load_in_shop(monkeypatch)
     top_arrow = _make_shelf_img(draw_arrow=True, fill=20)
     bottom_plain = _make_shelf_img(draw_arrow=False, fill=60)
+    bottom_plain.paste((170, 150, 10), (520, 190, 843, 250))
+    fake_auto.find_map["mirror/shop/shop_coins_assets.png"] = [(1106, 271)]
     # As on X11, default screenshots are grayscale. Only scrolling reveals the next page.
     def capture(gray=True):
         page = bottom_plain if scrolls else top_arrow
@@ -377,6 +385,7 @@ def test_buy_gifts_scrolls_when_down_arrow_present(monkeypatch) -> None:
 
     shop.buy_gifts()
     assert scrolls == [-6]
+    assert fake_auto.wheel_position == (1710, 700)
     assert elem_clicks.count("mirror/shop/purchase_assets.png") == 1
 
 
@@ -442,6 +451,7 @@ def test_shop_never_reuses_shelf_after_input_or_capture_failure(monkeypatch, los
 def test_no_extra_page_if_scroll_does_not_move_colored_shelf(monkeypatch):
     _, shop, auto, clicks, actions, scrolls = _load_in_shop(monkeypatch)
     top = _make_shelf_img(draw_arrow=True)
+    auto.find_map["mirror/shop/shop_coins_assets.png"] = [(1106, 271)]
 
     def capture(gray=True):
         auto.screenshot = top.convert("L") if gray else top
@@ -450,6 +460,42 @@ def test_no_extra_page_if_scroll_does_not_move_colored_shelf(monkeypatch):
     monkeypatch.setattr(auto, "take_screenshot", capture)
     auto.find_map["mirror/shop/must_buy_1.png"] = [None, (610, 400)]
     shop.buy_gifts()
+    assert scrolls == [-6] and not clicks and not actions
+
+
+def test_inventory_scroll_must_reveal_new_items_before_rescanning(monkeypatch):
+    _, shop, auto, _, _, scrolls = _load_in_shop(monkeypatch)
+    auto.screenshot = _make_shelf_img(draw_arrow=False, fill=170)
+    auto.find_map["mirror/shop/sort_button_assets.png"] = [(810, 100)]
+    shop.enhance_gifts()
+    assert scrolls == [-6] and auto.wheel_position == (700, 260)
+
+
+def test_list_motion_rejects_hover_missing_and_resized_captures(monkeypatch):
+    mod, *_ = _load_in_shop(monkeypatch)
+    first = _make_shelf_img(draw_arrow=True)
+    hover = first.copy()
+    hover.paste((230, 150, 20), (520, 185, 616, 245))
+    roi = (420, 150, 920, 360)
+    for after in (hover, None, first.resize((900, 450)), first.convert("L")):
+        assert not mod._list_changed(first, after, roi)
+    assert not mod._list_changed(first, _make_shelf_img(draw_arrow=False, fill=120), roi)
+    hover.paste((230, 150, 20), (703, 185, 790, 245))
+    assert mod._list_changed(first, hover, roi)
+    assert not mod._list_changed(hover, hover.point(lambda pixel: pixel / 2), roi)
+
+
+def test_shelf_scroll_stops_on_modal_or_missing_shop(monkeypatch):
+    mod, _, auto, clicks, actions, scrolls = _load_in_shop(monkeypatch)
+    top = _make_shelf_img(draw_arrow=True)
+    modal = _make_shelf_img(draw_arrow=False)
+    modal.paste((240, 230, 210), (500, 170, 880, 290))
+    auto.screenshot = top
+    auto.screenshots_queue = [modal]
+    assert not mod._scroll_shop_shelf_down(1)
+    assert not scrolls
+    auto.find_map["mirror/shop/shop_coins_assets.png"] = [(1106, 271), None]
+    assert not mod._scroll_shop_shelf_down(1)
     assert scrolls == [-6] and not clicks and not actions
 
 
