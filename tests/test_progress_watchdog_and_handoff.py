@@ -1130,7 +1130,7 @@ def test_event_handling_never_loops_on_disabled_skip_and_picks_option(monkeypatc
     monkeypatch.setattr(mirror_mod.auto, "take_screenshot", fake_take_screenshot)
     monkeypatch.setattr(mirror_mod.auto, "find_element", fake_find_element)
     monkeypatch.setattr(mirror_mod.auto, "click_element", fake_click_element)
-    monkeypatch.setattr(mirror_mod, "retry", lambda: True)
+    monkeypatch.setattr(mirror_mod, "retry", fake_take_screenshot)
 
     m.event_handling()
 

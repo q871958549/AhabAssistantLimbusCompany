@@ -36,8 +36,8 @@ class EventHandling:
         return now - self.last_action_time >= self.ACTION_RETRY_INTERVAL
 
     @staticmethod
-    def intro_clock(screenshot) -> int | None:
-        """Read the REC timer only while the event's decision panel is still empty."""
+    def intro_clock(screenshot, *, result=False) -> int | None:
+        """Read REC during a blank introduction or an explicitly identified result."""
         if screenshot is None:
             return None
         image = np.asarray(screenshot)
@@ -48,7 +48,7 @@ class EventHandling:
             return None
         scale = h / 1440
         panel = image[round(530 * scale):round(1020 * scale), round(1440 * scale):round(2330 * scale)]
-        if not panel.size or np.count_nonzero(panel > 36) > panel.size / 100:
+        if not panel.size or (not result and np.count_nonzero(panel > 36) > panel.size / 100):
             return None
         from module.ocr import ocr
 
@@ -61,10 +61,29 @@ class EventHandling:
             tokens = getattr(ocr.run(timer), "txts", None)
         except (ValueError, RuntimeError, cv2.error):
             return None
-        if tokens is None or len(tokens) != 1:
+        if tokens is None or not 1 <= len(tokens) <= 3:
             return None
-        stamp = re.fullmatch(r"00:00:([0-5][0-9]):([0-9]{2})", str(tokens[0]).strip())
+        # REC sometimes splits at the first colon or reads the fixed zero
+        # prefix as 0O. Never correct a digit in the changing part of the time.
+        text = "".join(str(t).strip() for t in tokens).replace("：", ":")
+        stamp = re.fullmatch(r"0[0Oo]:{0,2}00:?([0-5][0-9])[:.]([0-9]{2})", text)
         return int(stamp[1]) * 100 + int(stamp[2]) if stamp else None
+
+    @staticmethod
+    def check_result_visible(controller) -> bool:
+        scale = cfg.set_win_size / 1440
+        box = tuple(round(v * scale) for v in (1545, 934, 2223, 1066))
+        return controller.get_text_from_screenshot(box) in (["判定成功"], ["判定失败"])
+
+    @classmethod
+    def check_continue_visible(cls, controller) -> bool:
+        # When the result finishes playing, SKIP and the empty portrait
+        # disappear. A generic Continue button alone is not an event.
+        if not controller.find_element("event/continue_assets.png", model="clam", threshold=0.90):
+            return False
+        scale = cfg.set_win_size / 1440
+        box = tuple(round(v * scale) for v in (2090, 1196, 2446, 1383))
+        return cls.check_result_visible(controller) and controller.get_text_from_screenshot(box) == ["继续"]
 
     def decision_event_handling(self) -> bool:
         """选择成功率最高的罪人；模板和 OCR 都失败时仍能安全轮换兜底。"""

@@ -1222,6 +1222,7 @@ class Mirror:
                 auto.find_element("event/choices_assets.png")
                 or auto.find_element("event/select_first_option_assets.png")
                 or auto.find_element("event/perform_the_check_feature_assets.png")
+                or event_handling.check_continue_visible(auto)
             ):
                 t0 = time.time()
                 self.event_handling()
@@ -2114,6 +2115,28 @@ class Mirror:
         except Exception:
             return True
 
+    def _wait_for_event_transition(self, clock, scale, *, result):
+        """Observe a moving noninteractive animation, never sending an input."""
+        # One bounded wait per stage. The slowest observed REC advanced about
+        # 0.14 seconds per real second. Leave early when the panel changes.
+        for step in range(36):
+            auto.sleep(1.5)
+            if auto.take_screenshot() is None:
+                return
+            skip = auto.find_element("event/skip_assets.png", model="clam")
+            if not skip or self._is_event_skip_button_active(auto.screenshot, skip, scale):
+                return
+            if (auto.find_element("event/perform_the_check_feature_assets.png", threshold=0.75, model="clam")
+                    or auto.find_element("event/select_first_option_assets.png", model="clam")):
+                return
+            if step % 3 == 2:
+                if result and not event_handling.check_result_visible(auto):
+                    return
+                new_clock = event_handling.intro_clock(auto.screenshot, result=result)
+                if new_clock is None or new_clock <= clock:
+                    return
+                clock = new_clock
+
     def event_handling(self):
         # 遇到有SKIP的情况
         event_start_time = time.time()
@@ -2126,12 +2149,10 @@ class Mirror:
         iteration = 0
         intro_at = None
         extended_intro = False
+        check_selected = False
         while iteration < max_iterations:
             iteration += 1
-            # 自动截图
-            if auto.take_screenshot() is None:
-                continue
-
+            # retry() already takes a fresh screenshot, including after reconnects.
             if retry() is False:
                 return False
 
@@ -2245,6 +2266,12 @@ class Mirror:
                 "event/perform_the_check_feature_assets.png",
                 threshold=0.75,
             ) and event_handling.decision_event_handling():
+                if not check_selected:
+                    # The result has its own animation. A repeated attempt to
+                    # select the same portrait must not reset the limit again.
+                    check_selected = True
+                    loop_count, intro_at, extended_intro = 30, None, False
+                    auto.model = "clam"
                 # 输入后立即刷新画面，避免继续在已失效的判定帧上匹配其它按钮。
                 consecutive_skip_clicks = 0
                 if self.progress_heartbeat is not None:
@@ -2286,7 +2313,11 @@ class Mirror:
             # Two observations near the deadline distinguish a slow intro from a
             # frozen check. Do not spend an entire lobby recovery cycling Escape.
             if not extended_intro and loop_count in (2, -1) and skip_pos and not skip_is_active and not has_first_option:
-                clock = event_handling.intro_clock(auto.screenshot)
+                if check_selected:
+                    clock = (event_handling.intro_clock(auto.screenshot, result=True)
+                             if event_handling.check_result_visible(auto) else None)
+                else:
+                    clock = event_handling.intro_clock(auto.screenshot)
                 if loop_count == 2:
                     intro_at = clock
                 elif intro_at is not None and clock is not None and clock > intro_at:
@@ -2294,6 +2325,7 @@ class Mirror:
                     loop_count = 15
                     auto.model = "clam"
                     log.info("事件计时仍在前进，等待判定面板出现")
+                    self._wait_for_event_transition(clock, scale, result=check_selected)
                     continue
             if loop_count % 3 == 0:
                 log.debug(f"事件处理识别次数剩余{loop_count}次")

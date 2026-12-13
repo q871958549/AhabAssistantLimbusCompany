@@ -10,6 +10,7 @@ from module.ocr import ocr
 from module.platform_compat import get_isolated_x11_display
 from tasks.base import update_model_for_retry
 from tasks.base.retry import click_title_screen_safely, ensure_simulator_game_started, get_task_stall_timeout, retry
+from tasks.event import event_handling
 from tasks.mirror.reward_card import get_reward_card
 
 LOOP_COUNT = 30
@@ -226,6 +227,9 @@ def back_init_menu(*, allow_restart: bool = True, preserve_mirror_checks: bool =
                 log.info("[BackInitMenu] 仍在选择判定罪人，交回镜牢事件处理")
                 return False
             continue
+        if preserve_mirror_checks and event_handling.check_continue_visible(auto):
+            log.info("[BackInitMenu] 已确认判定结果，交回镜牢事件处理")
+            return False
 
         if auto.find_element("home/window_assets.png"):
             if _dismiss_settings_menu_ocr(getattr(auto, "screenshot", None)):

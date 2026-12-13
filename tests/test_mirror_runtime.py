@@ -650,6 +650,14 @@ def test_event_clock_requires_a_blank_panel_and_unambiguous_time(monkeypatch):
     for token, result in [("00:00:09:02", 902), ("00:00:71:01", None), ("???", None)]:
         monkeypatch.setattr(ocr, "run", lambda crop: SimpleNamespace(txts=[token]))
         assert event_handling.intro_clock(frame) == result
+    for tokens, result in [
+        (["00:", "00:09:10"], 910), (["0O:00:07:42"], 742), (["00", "：00:05:00"], 500),
+        (["00", "00:05:98"], 598), (["00:0018:23"], 1823), (["00:00:0O:12"], None),
+        (["00:", "：00:06:68"], 668), (["00", "0014:47"], 1447), (["0O:00:15.71"], 1571),
+        (["00:00:09:10", "00:00:09:11"], None), (["00:00:09:11", "REC"], None),
+    ]:
+        monkeypatch.setattr(ocr, "run", lambda crop: SimpleNamespace(txts=tokens))
+        assert event_handling.intro_clock(frame) == result
     monkeypatch.setattr(ocr, "run", lambda crop: pytest.fail("no OCR with a visible panel"))
     frame[300:440, 800:1100] = 120
     assert event_handling.intro_clock(frame) is None
@@ -668,7 +676,7 @@ def test_moving_event_can_wait_once_without_clicking_skip_or_returning_early(mon
     run.defense_for_solo = False
     run.event_total_time = run.event_times = 0
     run.progress_heartbeat = None
-    returning, frames = [], []
+    returning, frames, waits = [], [], []
     readings = iter(clock)
 
     def find(name, **kw):
@@ -688,11 +696,82 @@ def test_moving_event_can_wait_once_without_clicking_skip_or_returning_early(mon
     ))
     monkeypatch.setattr(run, "_is_event_skip_button_active", lambda *a: False)
     monkeypatch.setattr(mirror.event_handling, "intro_clock", lambda image: next(readings))
-    monkeypatch.setattr(mirror, "retry", lambda: True)
+    monkeypatch.setattr(mirror, "retry", lambda: mirror.auto.take_screenshot())
+    monkeypatch.setattr(run, "_wait_for_event_transition",
+                        lambda stamp, scale, *, result: waits.append((stamp, result)))
     monkeypatch.setattr(mirror, "back_init_menu", lambda: returning.append(len(frames)))
     run.event_handling()
     assert returning == ([] if expected is None else [expected])
+    assert waits == ([(902, False)] if expected != 31 else [])
+    assert len(frames) == (expected or arrives)
     assert list(readings) == []
+
+
+@pytest.mark.parametrize("condition,count", [
+    ("frozen", 3), ("reset", 3), ("missing", 3), ("choice", 2), ("sinner", 2),
+    ("continue", 2), ("lost_result", 3), ("active_skip", 2), ("moving", 36),
+])
+def test_passive_event_wait_is_bounded_and_never_clicks(monkeypatch, condition, count):
+    from tasks.mirror import mirror
+
+    run = object.__new__(mirror.Mirror)
+    frames = []
+
+    def find(target, **kw):
+        if target == "event/skip_assets.png":
+            return None if condition == "continue" and len(frames) == 2 else (2264, 1296)
+        if len(frames) == 2 and (
+            (condition == "sinner" and target == "event/perform_the_check_feature_assets.png")
+            or (condition == "choice" and target == "event/select_first_option_assets.png")
+        ):
+            return (10, 10)
+        return None
+
+    monkeypatch.setattr(mirror, "auto", SimpleNamespace(
+        find_element=find, sleep=lambda t: None, take_screenshot=lambda: frames.append(1) or True,
+        screenshot=object(),
+    ))
+    monkeypatch.setattr(run, "_is_event_skip_button_active",
+                        lambda *a: condition == "active_skip" and len(frames) == 2)
+    monkeypatch.setattr(mirror.event_handling, "check_result_visible", lambda controller: False)
+    monkeypatch.setattr(mirror.event_handling, "intro_clock", lambda *a, **kw: {
+        "frozen": 642, "reset": 103, "missing": None,
+    }.get(condition, 642 + len(frames)))
+    run._wait_for_event_transition(642, 1, result=condition == "lost_result")
+    assert len(frames) == count
+
+
+@pytest.mark.parametrize("label,button,expected", [
+    ("判定成功", "继续", True), ("判定失败", "继续", True), ("判定成功", "SKIP", False),
+    ("等待判定", "继续", False), ("判定成功", "放弃", False), ("", "继续", False),
+])
+def test_only_finished_event_and_continue_together_allow_redispatch(monkeypatch, label, button, expected):
+    from tasks.event import event_handling
+    from tasks.mirror import mirror
+
+    monkeypatch.setattr(mirror.cfg, "set_win_size", 1440)
+    controller = SimpleNamespace(
+        find_element=lambda name, **kw: (2262, 1294) if name == "event/continue_assets.png" else None,
+        get_text_from_screenshot=lambda box: [button if box[0] == 2090 else label],
+    )
+    assert event_handling.check_continue_visible(controller) is expected
+
+
+def test_lobby_recovery_returns_a_completed_check_to_the_mirror_without_esc(monkeypatch):
+    import importlib
+
+    menu = importlib.import_module("tasks.base.back_init_menu")
+    monkeypatch.setattr(menu.cfg, "set_win_size", 1440)
+    monkeypatch.setattr(menu, "retry", lambda: None)
+    monkeypatch.setattr(menu, "ensure_simulator_game_started", lambda: False)
+    monkeypatch.setattr(menu, "get_task_stall_timeout", lambda: 90)
+    monkeypatch.setattr(menu, "update_model_for_retry", lambda *a, **kw: None)
+    monkeypatch.setattr(menu, "auto", SimpleNamespace(
+        check_stop=lambda: None,
+        find_element=lambda name, **kw: (2262, 1294) if name == "event/continue_assets.png" else None,
+        get_text_from_screenshot=lambda box: ["继续" if box[0] == 2090 else "判定成功"],
+    ))
+    assert menu.back_init_menu(allow_restart=False, preserve_mirror_checks=True) is False
 
 
 @pytest.mark.parametrize("readings,expected,takes", [
