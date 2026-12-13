@@ -66,7 +66,7 @@ def main() -> int:
 
 
 def run_daily(args) -> int:
-    from scripts.ops.daily_refill import refill
+    from scripts.ops.daily_refill import confirm_after_battles, needs_post_battle_quote, refill
     from scripts.ops.inspect_screen import inspect_screen
     from scripts.ops.run_mirror_cycle import read_lobby_resources
 
@@ -137,7 +137,7 @@ def run_daily(args) -> int:
         if plan:
             if receipt.get("day") != plan.day or not receipt.get("verified"):
                 raise RuntimeError("未确认当日换体记录")
-            plan.save(refill=receipt)
+            plan.save(refill=receipt, completed=False)
 
         def lobby_modules():
             current, code = inspect_screen(display=args.display, no_save=True)
@@ -179,6 +179,11 @@ def run_daily(args) -> int:
                 plan.battles(modules=lobby_modules, experience=onetime_EXP_process,
                              thread=onetime_thread_process, remaining=remaining_bonus)
                 plan.check_day()
+                if needs_post_battle_quote(receipt, plan.day):
+                    lobby_modules()
+                    receipt = confirm_after_battles(auto, receipt)
+                    _emit(f"REFILL_AFTER_BATTLES={receipt}")
+                    plan.save(refill=receipt)
             else:
                 Daily_task_wrapper(convert_after=False)()
             if not plan or not plan.data.get("rewards"):

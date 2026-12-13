@@ -90,6 +90,45 @@ def test_refill_disabled_and_hard_cap(shop, tmp_path):
     assert not shop.clicks
 
 
+@pytest.mark.parametrize(("fresh", "expected"), [
+    (26, [26, 52, 78]), (52, [52, 78]), (78, [78]), (104, []), (130, []),
+])
+def test_reopen_previous_days_fourth_quote_once_after_battles(shop, tmp_path, fresh, expected):
+    path = tmp_path / "receipt.json"
+    shop.price = 104
+    stale = ref.refill(shop, 3, path=path)
+    assert ref.needs_post_battle_quote(stale, ref.game_day()) and not shop.clicks
+    shop.price = fresh
+    result = ref.confirm_after_battles(shop, stale, path=path)
+    assert result["post_battle"] is True and result["prices"] == expected
+    assert result["spent"] == result["before"] - result["after"] == sum(expected)
+    assert not ref.needs_post_battle_quote(result, ref.game_day())
+    for receipt in (stale, result):
+        with pytest.raises(RuntimeError, match="禁止重复"):
+            ref.confirm_after_battles(shop, receipt, path=path)
+    assert ref.refill(shop, 3, path=path) == result
+    assert shop.clicks == expected
+
+
+@pytest.mark.parametrize("case", ["prior_debit", "rollover", "inconsistent", "changed", "unsteady"])
+def test_requote_excludes_paid_changed_and_ambiguous_cases(shop, tmp_path, monkeypatch, case):
+    path = tmp_path / "receipt.json"
+    prior = dict(day=ref.game_day(), total=3, spent=0, before=31872, after=31872, verified=True)
+    if case == "prior_debit":
+        prior.update(spent=156, after=31716)
+    if case == "rollover":
+        prior.update(day="2020-01-01")
+    if case == "inconsistent":
+        prior.update(after=31846)
+    write_json(path, prior if case != "changed" else dict(prior, spent=156, after=31716))
+    if case == "unsteady":
+        prices = iter([26, 104])
+        monkeypatch.setattr(ref, "quote", lambda *args: next(prices))
+    with pytest.raises(RuntimeError):
+        ref.confirm_after_battles(shop, prior, path=path)
+    assert not shop.clicks
+
+
 CLEAR = {
     "mode": "farm_hard",
     "outcome": "completed",

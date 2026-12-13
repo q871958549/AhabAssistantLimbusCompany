@@ -51,7 +51,9 @@ class DailyPlan:
     def status(self):
         if self.day < read_json(STATE / "schedule.json").get("first_day", ""):
             return "not_due"
-        if self.data.get("completed") is True:
+        if self.data.get("completed") is True and not daily_refill.needs_post_battle_quote(
+            self.data.get("refill", {}), self.day
+        ):
             return "complete"
         return "pending"
 
@@ -124,6 +126,7 @@ class DailyPlan:
     def finish(self, modules, stamina):
         receipt = read_json(daily_refill.STATE)
         if (receipt.get("day") != self.day or receipt.get("verified") is not True
+                or daily_refill.needs_post_battle_quote(receipt, self.day)
                 or type(receipt.get("total")) is not int or not 3 <= receipt["total"] <= 10
                 or self.data.get("exp") is not True or self.data.get("thread_remaining") != 0
                 or type(self.data.get("thread_remaining")) is not int or self.data.get("thread_before") is not None
@@ -162,7 +165,7 @@ def execute(plan, *, parent=None):
         if not rc:
             plan.save(last_free_check=time.time())
         return rc
-    plan.save(attempts=plan.data.get("attempts", 0) + 1, run=out.name)
+    plan.save(attempts=plan.data.get("attempts", 0) + 1, run=out.name, completed=False)
     args = SimpleNamespace(display=":2", out_dir=str(out), no_refill=False, refill_only=False, plan=plan)
     rc = run_daily(args)
     return 0 if not rc and plan.status() == "complete" else rc or 4

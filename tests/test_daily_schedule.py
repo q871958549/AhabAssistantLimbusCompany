@@ -349,7 +349,7 @@ def test_invalid_progress_does_not_trigger_a_new_purchase(env):
     assert not env.calls and read_json(path) == {"day": "wrong"}
 
 
-@pytest.mark.parametrize("failed_at", [None, "reward", "bonus", "final", "exp", "after_thread"])
+@pytest.mark.parametrize("failed_at", [None, "reward", "bonus", "final", "exp", "after_thread", "stale", "legacy"])
 def test_full_scheduled_path_verifies_lobby_and_retries_only_unfinished_steps(env, monkeypatch, failed_at):
     import module.automation
     import module.config
@@ -375,11 +375,30 @@ def test_full_scheduled_path_verifies_lobby_and_retries_only_unfinished_steps(en
     monkeypatch.setattr(run_mirror_cycle, "read_lobby_resources",
                         lambda *a: (state.modules, state.stamina, 133, None))
 
+    stale = dict(day=env.day, total=3, spent=0, before=31872, after=31872, verified=True)
+    if failed_at == "legacy":
+        write_json(ref.STATE, stale)
+        before = daily.DailyPlan()
+        before.save(completed=True, exp=True, thread_remaining=0, rewards=True, refill=stale)
+        assert before.status() == "pending"
+        with pytest.raises(RuntimeError):
+            before.finish(87, 5)
+        state.stamina = 5
+        state.remaining = 0
+
     def refill(ui, target):
         assert ui is auto and target == 3 and not cfg.config.buy_enkephalin
         if not ref.STATE.exists():
             env.calls.append("refill")
-            write_json(ref.STATE, dict(day=env.day, total=3, spent=156, verified=True))
+            write_json(ref.STATE, stale if failed_at == "stale" else dict(day=env.day, total=3, spent=156, verified=True))
+        return read_json(ref.STATE)
+
+    def confirm(ui, receipt):
+        assert receipt == stale and ui is auto and state.remaining == 0
+        assert daily.DailyPlan().data["exp"] is True
+        env.calls.append("recheck")
+        state.stamina += 402
+        write_json(ref.STATE, dict(stale, post_battle=True, spent=156, after=31716))
         return read_json(ref.STATE)
 
     def compress(**kwargs):
@@ -418,11 +437,21 @@ def test_full_scheduled_path_verifies_lobby_and_retries_only_unfinished_steps(en
         return None if state.fail == "bonus" else (state.remaining, 3)
 
     monkeypatch.setattr(ref, "refill", refill)
+    monkeypatch.setattr(ref, "confirm_after_battles", confirm)
     monkeypatch.setattr(make_enkephalin_module, "make_enkephalin_module", compress)
     monkeypatch.setattr(scheme, "onetime_EXP_process", experience)
     monkeypatch.setattr(scheme, "onetime_thread_process", thread)
     monkeypatch.setattr(scheme, "query_thread_daily_bonus", bonus)
     monkeypatch.setattr(scheme, "to_get_reward", rewards)
+    if failed_at in ("stale", "legacy"):
+        assert daily.tick() == daily.tick() == 0
+        assert daily.DailyPlan().status() == "complete"
+        assert daily.DailyPlan().data["refill"]["spent"] == 156
+        if failed_at == "legacy":
+            assert env.calls == ["recheck", "convert"]
+        else:
+            assert env.calls == ["refill", "convert", "exp", "thread", "recheck", "rewards", "convert"]
+        return
     if failed_at:
         assert daily.tick() != 0 and daily.DailyPlan().status() == "pending"
         state.fail = None

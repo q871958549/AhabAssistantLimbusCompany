@@ -84,24 +84,48 @@ def quote(auto, previous=None):
     raise RuntimeError("换体价格无法确认或未更新，停止点击")
 
 
+def _stable_quote(auto, previous=None):
+    price = quote(auto, previous)
+    auto.sleep(0.35)
+    if quote(auto) != price:
+        raise RuntimeError("换体报价前后不一致，停止点击")
+    return price
+
+
 def purchase(auto, day, target, balance):
-    price = quote(auto)
+    price = _stable_quote(auto)
     if price not in range(26, 261, 26):
         raise RuntimeError("未知换体价格")
     done = price // 26 - 1
-    spent = 0
+    prices = []
     while done < target:
-        if day != game_day() or price != PRICES[done] or spent + price > balance:
+        if day != game_day() or price != PRICES[done] or sum(prices) + price > balance:
             raise RuntimeError("日期、价格或余额不符，停止换体")
         if not auto.click_element("enkephalin/enkephalin_confirm_assets.png", offset=False, model="normal"):
             raise RuntimeError("未识别换体确认按钮")
         auto.mouse_to_blank()
         auto.sleep(0.6)
-        spent += price
+        prices.append(price)
         done += 1
         if done < target:
-            price = quote(auto, price)
-    return done, spent
+            price = _stable_quote(auto, price)
+    return done, prices
+
+
+def needs_post_battle_quote(receipt, day):
+    # A lobby left open across reset may still show yesterday's fourth price.
+    return (receipt.get("day") == day and receipt.get("verified") is True
+            and receipt.get("total") == 3 and receipt.get("spent") == 0
+            and receipt.get("post_battle") is not True)
+
+
+def confirm_after_battles(auto, receipt, *, path=STATE):
+    """Reopen only an unchanged, zero-debit receipt after a new game-day battle."""
+    day = game_day()
+    if (not needs_post_battle_quote(receipt, day) or receipt != read_json(path)
+            or type(receipt.get("before")) is not int or receipt["before"] != receipt.get("after")):
+        raise RuntimeError("换体回执已变化，禁止重复购买")
+    return _settle(auto, day, 3, path, post_battle=True)
 
 
 def refill(auto, target, *, path=STATE):
@@ -110,10 +134,15 @@ def refill(auto, target, *, path=STATE):
     day = game_day()
     if not due(day, target, path):
         return read_json(path) if target else {"total": 0, "spent": 0, "disabled": True}
+    return _settle(auto, day, target, path, post_battle=False)
+
+
+def _settle(auto, day, target, path, *, post_battle):
     before = _lobby_balance(auto)
     _click_tab(auto, "home/enkephalin_box_assets.png")
     _click_tab(auto, "enkephalin/use_lunacy_assets.png")
-    done, spent = purchase(auto, day, target, before)
+    done, prices = purchase(auto, day, target, before)
+    spent = sum(prices)
     # The final quote can disappear on reaching a limit. Reconcile against the lobby balance.
     for _ in range(12):
         if auto.take_screenshot() is not None:
@@ -126,6 +155,7 @@ def refill(auto, target, *, path=STATE):
     after = _lobby_balance(auto)
     if before - after != spent or day != game_day():
         raise RuntimeError(f"狂气扣款未核实，预计 {spent}，实测 {before - after}，不重复购买")
-    receipt = dict(day=day, total=done, spent=spent, before=before, after=after, verified=True)
+    receipt = dict(day=day, total=done, spent=spent, before=before, after=after, verified=True,
+                   post_battle=post_battle, prices=prices)
     write_json(path, receipt)
     return receipt
