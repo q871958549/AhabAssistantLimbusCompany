@@ -115,7 +115,7 @@ def save_case(run_dir: Path, summary: dict, commit: str | None, previous_issue: 
         "expected": recovery_action(summary, previous_issue, prior_strikes),
     }
     write_json(run_dir / "review-case.json", case)
-    review_cycle(run_dir, summary)
+    review_cycle(run_dir, summary, reuse=True)
 
 
 def _valid_wave_rosters(event: dict) -> bool:

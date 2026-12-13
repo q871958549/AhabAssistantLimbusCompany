@@ -127,7 +127,7 @@ def follow(run_dir, stamp):
         if summary.get("outcome") in {"stopped_low_modules", "lobby_ocr_failed", "recovery_denied"}:
             _emit(f"保留现场 {run_dir.name} {summary.get('outcome')} {summary.get('error_detail') or ''}")
             return 0
-        if summary.get("mode") != "farm_hard" or not (report := review_cycle(run_dir, summary)):
+        if summary.get("mode") != "farm_hard" or not (report := review_cycle(run_dir, summary, reuse=True)):
             raise RuntimeError(f"未确认本局已结束，保留现场 {run_dir.name}")
         _emit(f"{run_dir.name} {report['review']}")
         plan = next_launch(summary)

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import math
 import re
@@ -202,11 +204,42 @@ def analyze(summary: dict, decisions: list[dict], *, settlement: dict | None = N
     }
 
 
-def review_cycle(run_dir: Path, summary: dict) -> dict:
-    """A re-read only replaces the report if the evidence has changed."""
+def _review_sources(run_dir: Path) -> list | None:
+    """Check the local files that affect decisions, turn evidence and settlement timing."""
+    names = ("cycle_summary.json", "floor_decisions.json", "last_progress.json", "reward_offer.png",
+             "reward_pending_total.png", "verified_reward.png", "lobby_after.png")
+    stamps = []
+    for path in [run_dir.with_suffix(".log"), *(run_dir / name for name in names)]:
+        try:
+            s = path.stat()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return None
+        stamps.append((path.name, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns))
+    return stamps
+
+
+def _review_key(summary, sources, report):
+    # JSON normalizes integer keys to strings when the child writes the summary.
+    data = json.loads(json.dumps([summary, sources, report]))
+    return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def review_cycle(run_dir: Path, summary: dict, *, reuse: bool = False) -> dict:
+    """A supervisor may predate its child. Keep the child's review when the evidence still matches."""
     if summary.get("outcome") in (None, "running", "stopped_low_modules", "lobby_ocr_failed"):
         return {}
     try:
+        dest = run_dir / "cycle_review.json"
+        sources = _review_sources(run_dir)
+        previous = read_json(dest)
+        if reuse and sources is not None and previous.get("run") == run_dir.name:
+            key = previous.get("review_key")
+            body = {k: v for k, v in previous.items() if k != "review_key"}
+            if (key and isinstance(body.get("review"), list) and body.get("outcome") == summary["outcome"]
+                    and key == _review_key(summary, sources, body)):
+                return previous
         data = analyze(summary, compact_decisions(run_dir, all_floors=True),
                        settlement=settlement_timing(run_dir, summary))
         report = {"run": run_dir.name, **data}
@@ -219,8 +252,9 @@ def review_cycle(run_dir: Path, summary: dict) -> dict:
                         f"第 {floor} 层同回合重新选牌 {bucket['reassignments']} 次，"
                         f"其中 {bucket['after_ego']} 次紧跟 E.G.O 操作。"
                     )
-        dest = run_dir / "cycle_review.json"
-        if read_json(dest) != report:
+        if sources is not None and sources == _review_sources(run_dir):
+            report["review_key"] = _review_key(summary, sources, report)
+        if previous != report:
             write_json(dest, report)
         return report
     except (TypeError, ValueError, OSError, AttributeError, KeyError) as exc:

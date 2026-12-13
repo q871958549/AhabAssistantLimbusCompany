@@ -152,6 +152,84 @@ def test_return_to_lobby_reviews_before_topping_up_even_when_stopping(tmp_path, 
     assert calls[0]["outcome"] == "completed" and calls[0]["stalls"] is None
 
 
+@pytest.mark.parametrize("mode", ["farm_hard", "endless_15f"])
+def test_coordinator_keeps_newer_child_review_without_rescanning(tmp_path, monkeypatch, mode):
+    from scripts.ops import mirror_report, mirror_review
+
+    summary = dict(CLEAR, mode=mode, max_floor=5 if mode == "farm_hard" else 15,
+                   modules_after=9, scores={1: 4, 2: 7})
+    write_json(tmp_path / "cycle_summary.json", summary)
+    analyze = mirror_report.analyze
+    monkeypatch.setattr(mirror_report, "analyze", lambda *a, **kw: {
+        **analyze(*a, **kw), "new_field": {"gift": "明镜止水"},
+    })
+    report = review_cycle(tmp_path, summary)
+    path = tmp_path / "cycle_review.json"
+    timestamp = path.stat().st_mtime_ns
+    assert report["new_field"]["gift"] == "明镜止水" and report["review_key"]
+    monkeypatch.setattr(mirror_report, "analyze", analyze)
+    monkeypatch.setattr(mirror_report, "turn_evidence", lambda _: pytest.fail("second log scan"))
+    monkeypatch.setattr(mirror_report, "compact_decisions", lambda *a, **kw: pytest.fail("second decision scan"))
+    if mode == "farm_hard":
+        monkeypatch.setattr(farm.loop, "LOOP_DIR", tmp_path)
+        monkeypatch.setattr(farm, "free_lobby", lambda stamp: False)
+        assert farm.follow(tmp_path, 0) == 0
+    else:
+        mirror_review.save_case(tmp_path, read_json(tmp_path / "cycle_summary.json"), None)
+        assert read_json(tmp_path / "review-case.json")["outcome"] == "completed"
+    assert read_json(path) == report and path.stat().st_mtime_ns == timestamp
+
+
+@pytest.mark.parametrize("change", [
+    "summary", "ledger", "log", "heartbeat", "receipt", "lobby", "malformed", "modified", "legacy", "removed",
+])
+def test_recheck_changed_evidence_before_using_a_review(tmp_path, monkeypatch, change):
+    from scripts.ops import mirror_report
+
+    summary = CLEAR.copy()
+    log = tmp_path.with_suffix(".log")
+    log.write_text("start")
+    path = tmp_path / "cycle_review.json"
+    initial = review_cycle(tmp_path, summary)
+    if change == "summary":
+        summary["modules_after"] = 9
+    elif change == "ledger":
+        DecisionLedger(tmp_path).record(1, "route", direction="M")
+    elif change == "log":
+        log.write_bytes(b"[ExtremeBattle F5 T1] cols=7 (wave=1/1 game_turn=1)\n")
+    elif change == "heartbeat":
+        write_json(tmp_path / "last_progress.json", {"floor": 5})
+    elif change in {"receipt", "lobby"}:
+        (tmp_path / ("verified_reward.png" if change == "receipt" else "lobby_after.png")).touch()
+    elif change == "malformed":
+        path.write_text("[")
+    elif change == "modified":
+        write_json(path, dict(initial, review=["invalid"]))
+    elif change == "legacy":
+        write_json(path, {k: v for k, v in initial.items() if k != "review_key"})
+    else:
+        log.unlink()
+    calls = []
+    analyze = mirror_report.analyze
+    monkeypatch.setattr(mirror_report, "analyze", lambda *a, **kw: calls.append(1) or analyze(*a, **kw))
+    checked = review_cycle(tmp_path, summary, reuse=True)
+    assert checked == read_json(path) and checked["review"] != ["invalid"]
+    assert checked["resources"]["modules_after"] == summary["modules_after"]
+    assert review_cycle(tmp_path, summary, reuse=True) == checked
+    assert calls == [1]
+    if change == "log":
+        assert checked["turn_evidence"]["5"]["readable"] == 1
+
+
+def test_review_read_during_evidence_change_does_not_seed_reuse(tmp_path, monkeypatch):
+    from scripts.ops import mirror_report
+
+    stamps = iter([[], ["new"], ["new"], ["new"]])
+    monkeypatch.setattr(mirror_report, "_review_sources", lambda _: next(stamps))
+    assert "review_key" not in review_cycle(tmp_path, CLEAR)
+    assert review_cycle(tmp_path, CLEAR, reuse=True)["review_key"]
+
+
 def test_verified_single_edge_skips_shop_ocr_and_scoring(monkeypatch, tmp_path):
     from tasks.mirror import search_road as roads
     from tasks.mirror.mirror import Mirror
