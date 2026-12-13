@@ -1097,6 +1097,38 @@ def test_late_sinner_check_never_clicks_or_waits_indefinitely(monkeypatch, condi
     assert len(sleeps) == reads and sum(sleeps) <= 4.0
 
 
+@pytest.mark.parametrize("start,end,panel,expected,extra", [
+    (1636, 1689, True, True, True), (1636, 1689, False, False, True),
+    (None, 1689, True, False, False), (1636, None, True, False, False),
+    (1636, 1636, True, False, False), (1636, 1, True, False, False),
+])
+def test_late_event_wait_requires_two_advancing_counters(monkeypatch, start, end, panel, expected, extra):
+    import numpy as np
+
+    from tasks.mirror import mirror
+
+    waits = []
+    frames = [np.full((360, 640), level, dtype=np.uint8) for level in (1, 2, 3, 4)]
+    controller = SimpleNamespace(sleep=waits.append, screenshot=frames[0])
+
+    def capture():
+        controller.screenshot = frames[len(waits)]
+        return controller.screenshot
+
+    def find(name, **kw):
+        if name == "event/skip_assets.png":
+            return (566, 324)
+        return panel and len(waits) == 3 and name == "event/perform_the_check_feature_assets.png"
+
+    controller.take_screenshot = capture
+    controller.find_element = find
+    run = mirror.Mirror.__new__(mirror.Mirror)
+    monkeypatch.setattr(mirror, "auto", controller)
+    monkeypatch.setattr(mirror.event_handling, "intro_clock", lambda frame: {1: start, 3: end}[frame[0, 0]])
+    assert run._late_event_transition(.25) is expected
+    assert waits == ([2, 2, 4] if extra else [2, 2])
+
+
 @pytest.mark.parametrize("condition,count", [
     ("frozen", 3), ("reset", 3), ("missing", 3), ("choice", 2), ("sinner", 2),
     ("continue", 2), ("lost_result", 3), ("active_skip", 2), ("moving", 36),
