@@ -2558,6 +2558,49 @@ class Shop:
             position = (position[0] - 307 * cfg.set_win_size / 1440, position[1])
         return self._skill_card_sold(position)
 
+    @staticmethod
+    def _skill_text(box):
+        """Read one field on the current 16:9 skill panel, without taking another frame."""
+        scale = cfg.set_win_size / 1440
+        roi = tuple(round(v * scale) for v in box)
+        if auto.screenshot is None or roi[2] > auto.screenshot.width or roi[3] > auto.screenshot.height:
+            return ""
+        texts = auto.get_text_from_screenshot(roi)
+        return str(texts[0]).replace(" ", "").strip() if texts and len(texts) == 1 else ""
+
+    def _selected_skill_offer(self, coin):
+        # The first checkmark selects an option. Its screenshot still contains
+        # the price of that option, not the price of either adjacent column.
+        scale = cfg.set_win_size / 1440
+        x, y = (int(v) / scale for v in coin)
+        price = self._skill_text((x + 20, y - 34, x + 100, y + 34))
+        if not re.fullmatch(r"[1-9][0-9]{0,3}", price):
+            return None
+        title = self._skill_text((438, 206, 1090, 338))
+        if not re.fullmatch(r"替换[一-鿿·]{1,12}的技能", title):
+            return None
+        return title, int(price)
+
+    def _skill_purchase_matches(self, offer, before):
+        """Verify a distinct purchase prompt and reconcile its two balances."""
+        if not offer:
+            return False
+        title, price = offer
+        prompt = self._skill_text((932, 947, 1623, 1030))
+        if prompt.rstrip("？?") != f"是否消耗{price}经费进行技能替换":
+            return False
+        if self._skill_text((1540, 1041, 1725, 1127)) != "购买":
+            return False
+        if self._skill_text((438, 206, 1090, 338)) != title:
+            return False
+        old = self._skill_text((1935, 225, 2057, 325))
+        new = self._skill_text((2080, 223, 2227, 333))
+        if not re.fullmatch(r"[0-9]{1,5}", old) or not re.fullmatch(r"[0-9]{1,5}", new):
+            return False
+        if before is None and self._decision_floor is None:
+            before = int(old)
+        return type(before) is int and before == int(old) and before - price == int(new)
+
     def _replace_selected_skill(self, *, before=None, slot=0, ordinary=False):
         """Return whether a confirmation was sent, independently of the debit evidence."""
         modes = {3: (1, 0), 4: (0, 1)}.get(self.skill_replacement_mode, (self.skill_replacement_mode,))
@@ -2576,16 +2619,41 @@ class Shop:
             select_mode = 2 - mode
             auto.mouse_click(coins[select_mode][0], coins[select_mode][1])
             auto.sleep(0.5)
-            if not auto.click_element("mirror/shop/skill_replacement_confirm_assets.png", take_screenshot=True):
+            confirm = "mirror/shop/skill_replacement_confirm_assets.png"
+            if not auto.click_element(confirm, model="clam", take_screenshot=True):
                 continue
+            offer = self._selected_skill_offer(coins[select_mode])
             if retry() is False:
                 raise self.RestartGame()
             auto.sleep(0.5)
+            # Both screens use the same checkmark at the same location. Never
+            # infer a purchase prompt from its position, or repeat the first click.
+            buy = auto.find_element(confirm, model="clam", take_screenshot=True)
+            if buy:
+                if not self._skill_purchase_matches(offer, before):
+                    self._record_debit("skill_replacement", before, None)
+                    raise RuntimeError("技能替换报价或画面不符，未提交购买")
+                auto.mouse_action_with_pos(buy, offset=False)
+                if retry() is False:
+                    raise self.RestartGame()
+                auto.sleep(0.5)
+                if auto.find_element(confirm, model="clam", take_screenshot=True):
+                    self._record_debit("skill_replacement", before, None)
+                    raise RuntimeError("技能购买窗口仍在，停止重复提交")
             if self._decision_floor is not None:
-                purchased = self._skill_purchased(slot, ordinary=ordinary, fresh=True)
+                purchased = self._skill_purchased(slot, ordinary=ordinary)
+                after = self._visible_shelf_balance() if purchased else None
+                expected = before - offer[1] if offer and type(before) is int else None
+                # The debit animation can obscure the digits even when the
+                # sold label is visible. Read one new frame without clicking.
+                if buy and (not purchased or after != expected):
+                    purchased = self._skill_purchased(slot, ordinary=ordinary, fresh=True)
+                    after = self._visible_shelf_balance() if purchased else None
                 if purchased:
                     self.replacement = 3 if ordinary else self.replacement + 1
-                self._record_debit("skill_replacement", before, self._visible_shelf_balance() if purchased else None)
+                if offer and after != expected:
+                    after = None
+                self._record_debit("skill_replacement", before, after)
             return True
         return False
 

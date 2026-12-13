@@ -5,6 +5,7 @@ import sys
 from types import ModuleType, SimpleNamespace
 
 import numpy as np
+import pytest
 from PIL import Image
 
 
@@ -1427,6 +1428,83 @@ def test_skill_missing_completion_marker_keeps_delta_unattributed(monkeypatch, t
     visit = compact_decisions(tmp_path)[0]["shops"][0]
     assert "skill_replacement" not in visit
     assert visit["unconfirmed"] == 1 and visit["unattributed_delta"] == -250
+
+
+def _two_skill_panels(shop, auto, monkeypatch, tmp_path):
+    _track_shop(shop, auto, tmp_path, 1764)
+    shop.skill_replacement_mode = 0
+    auto.screenshot = Image.new("L", (2560, 1440))
+    auto.find_map["mirror/shop/skill_replacement_coins.png"] = [[(830, 429), (1483, 429), (2133, 429)]]
+    asset = "mirror/shop/skill_replacement_confirm_assets.png"
+    auto.click_map[asset] = [True]
+    auto.find_map[asset] = [(1510, 1084), None]
+    auto.find_map["mirror/shop/super_shop_skill_replacement_1_assets.png"] = [(1548, 636)]
+    auto.find_map["mirror/shop/ID_skill_replace_0_purchased_assets.png"] = [(1557, 458)]
+    fields = {
+        (2153, 395, 2233, 463): "84",
+        (438, 206, 1090, 338): "替换李箱的技能",
+        (932, 947, 1623, 1030): "是否消耗84经费进行技能替换？",
+        (1540, 1041, 1725, 1127): "购买",
+        (1935, 225, 2057, 325): "1764",
+        (2080, 223, 2227, 333): "1680",
+    }
+    monkeypatch.setattr(auto, "get_text_from_screenshot", lambda box: [fields[box]])
+    return fields, asset
+
+
+def test_skill_purchase_needs_distinct_matching_quote_and_rechecks_animation(monkeypatch, tmp_path):
+    from scripts.ops.mirror_decisions import compact_decisions
+
+    _, shop, auto, clicks, buttons, _ = _load_in_shop(monkeypatch)
+    _, asset = _two_skill_panels(shop, auto, monkeypatch, tmp_path)
+    amounts = iter([89, 1680])
+    monkeypatch.setattr(shop, "_get_cost", lambda **kw: next(amounts))
+    assert shop._replace_selected_skill(before=1764, slot=1)
+    assert buttons == [asset] and clicks == [(2133, 429), (1510, 1084)]
+    visit = compact_decisions(tmp_path)[0]["shops"][0]
+    assert visit["skill_replacement"] == {"count": 1, "spent": 84}
+    assert visit["unconfirmed"] == 0
+
+
+@pytest.mark.parametrize(("box", "value"), [
+    ((2153, 395, 2233, 463), "B4"),
+    ((932, 947, 1623, 1030), "是否消耗84狂气进行技能替换？"),
+    ((932, 947, 1623, 1030), "是否消耗240经费进行技能替换？"),
+    ((1540, 1041, 1725, 1127), "确认"),
+    ((1935, 225, 2057, 325), "1763"),
+    ((2080, 223, 2227, 333), "1600"),
+])
+def test_stale_skill_choice_or_unverified_purchase_never_submits(monkeypatch, tmp_path, box, value):
+    from scripts.ops.mirror_decisions import compact_decisions
+
+    _, shop, auto, clicks, buttons, _ = _load_in_shop(monkeypatch)
+    fields, asset = _two_skill_panels(shop, auto, monkeypatch, tmp_path)
+    fields[box] = value
+    with pytest.raises(RuntimeError, match="未提交购买"):
+        shop._replace_selected_skill(before=1764, slot=1)
+    assert buttons == [asset] and clicks == [(2133, 429)]
+    visit = compact_decisions(tmp_path)[0]["shops"][0]
+    assert visit["unconfirmed"] == 1 and "skill_replacement" not in visit
+
+
+def test_skill_purchase_still_open_never_charges_twice(monkeypatch, tmp_path):
+    _, shop, auto, clicks, buttons, _ = _load_in_shop(monkeypatch)
+    _, asset = _two_skill_panels(shop, auto, monkeypatch, tmp_path)
+    auto.find_map[asset] = [(1510, 1084)]
+    with pytest.raises(RuntimeError, match="停止重复提交"):
+        shop._replace_selected_skill(before=1764, slot=1)
+    assert buttons == [asset] and clicks == [(2133, 429), (1510, 1084)]
+
+
+def test_skill_purchase_cannot_credit_unrelated_final_delta(monkeypatch, tmp_path):
+    from scripts.ops.mirror_decisions import compact_decisions
+
+    _, shop, auto, *_ = _load_in_shop(monkeypatch)
+    _two_skill_panels(shop, auto, monkeypatch, tmp_path)
+    monkeypatch.setattr(shop, "_get_cost", lambda **kw: 1200)
+    assert shop._replace_selected_skill(before=1764, slot=1)
+    visit = compact_decisions(tmp_path)[0]["shops"][0]
+    assert visit["unconfirmed"] == 1 and "skill_replacement" not in visit
 
 
 def test_keyword_refresh_measures_balance_before_skill_selection(monkeypatch, tmp_path):
