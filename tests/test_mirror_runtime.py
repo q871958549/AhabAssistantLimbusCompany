@@ -610,8 +610,13 @@ def test_only_actual_sold_shelf_labels_are_exempt_from_the_purchase_guard(change
 
 
 @pytest.mark.parametrize("issue", [None, "already_landed", "wrong_save", "wrong_team", "no_screen",
-                                   "new_game", "missing", "another_attempt", "started", "second_balance"])
+                                   "new_game", "missing", "another_attempt", "started", "second_balance",
+                                   "no_lobby", "late", "changed", "reduced", "unreadable"])
 def test_15f_already_entered_shop_never_resubmits_continue(tmp_path, monkeypatch, issue):
+    import os
+
+    from PIL import Image
+
     source, prior, target = (tmp_path / name for name in ("run_1", "run_2", "run_3"))
     _full_refusal(source)
     info = recovery.checkpoint(source, "endless_15f", 2, "full_3")
@@ -632,6 +637,15 @@ def test_15f_already_entered_shop_never_resubmits_continue(tmp_path, monkeypatch
     for part in ("menu", "dialog", "after"):
         if part != "after" or issue != "no_screen":
             (prior / f"recover_{part}.png").touch()
+    for stamp, name in enumerate(("lobby_before.png", "recover_lobby.png"), start=515):
+        if issue != "no_lobby" or stamp == 515:
+            Image.new("RGB", (2, 2)).save(prior / name)
+            os.utime(prior / name, (stamp, 600 if issue == "late" else stamp))
+    modules = iter({"changed": [100, 101], "reduced": [9, 9], "unreadable": [None, None]}.get(issue, [100, 100]))
+
+    def read_resources(shot):
+        return next(modules), 5, 134, shot
+
     monkeypatch.setattr(recovery, "current_game_start", lambda: 140 if issue == "new_game" else 30)
     other = _sold_shelf()
     if issue == "second_balance":
@@ -639,13 +653,48 @@ def test_15f_already_entered_shop_never_resubmits_continue(tmp_path, monkeypatch
     monkeypatch.setattr(recovery, "inspect_screen", lambda **kw: (other, 0))
     if issue:
         with pytest.raises(recovery.RecoveryDenied):
-            recovery.verify_in_place_shop(source, target, info, _sold_shelf(), ":2")
+            recovery.verify_in_place_shop(source, target, info, _sold_shelf(), ":2", read_resources=read_resources)
         assert not (target / "recovery.json").exists()
         return
-    recovery.verify_in_place_shop(source, target, info, _sold_shelf(), ":2")
+    recovery.verify_in_place_shop(source, target, info, _sold_shelf(), ":2", read_resources=read_resources)
     verified = read_json(target / "recovery.json")
     assert verified["landing_source"] == prior.name and verified["resumed_scene"] == "shop"
     assert verified["skip_skill_floor"] == 5 and verified["skill_balance"] == 2331
+    assert verified["landing_modules"] == 100 and verified["modules_before"] == info["modules_before"]
+
+
+@pytest.mark.parametrize("issue", [None, "never_visible", "wrong", "modal", "other_owner"])
+def test_restore_15f_waits_only_for_missing_shelf_balance_without_another_click(tmp_path, monkeypatch, issue):
+    _full_refusal(tmp_path)
+    info = recovery.checkpoint(tmp_path, "endless_15f", 2, "full_3")
+    menu = _live("mirror_map", *SAVE)
+    dialog = _live("pause_dialog", *DIALOG)
+    menu["ocr_items"][-1]["text"] = dialog["ocr_items"][-1]["text"] = "1233"
+    fade = _sold_shelf()
+    fade["ocr_items"].pop(-3)
+    if issue == "modal":
+        fade["ocr_items"].append(dict(text="确认", cx=1510, cy=1084, score=1))
+    if issue == "other_owner":
+        fade["processes"]["ops_runners"].append(345)
+    if issue == "wrong":
+        fade["ocr_items"].append(dict(text="2091", cx=1199, cy=273, score=.99))
+    frames = iter([_live("lobby"), _live("lobby"), menu, dialog] +
+                  [fade] * (8 if issue == "never_visible" else 1) + [_sold_shelf()])
+    monkeypatch.setattr(recovery, "inspect_screen", lambda **kw: (next(frames), 0))
+    calls = []
+    auto = SimpleNamespace(
+        take_screenshot=lambda: True, find_element=lambda *a, **kw: False,
+        click_element=lambda t, **kw: calls.append(t) or True,
+        sleep=lambda n: None, mouse_click=lambda *xy: calls.append(xy), mouse_to_blank=lambda: None,
+    )
+    if issue:
+        with pytest.raises(recovery.RecoveryDenied):
+            recovery.enter_save(auto, info, tmp_path, ":2")
+        assert "confirmed_at" not in read_json(tmp_path / "recovery.json")
+    else:
+        recovery.enter_save(auto, info, tmp_path, ":2")
+        assert read_json(tmp_path / "recovery.json")["resumed_scene"] == "shop"
+    assert len(calls) == 4 and calls[-1] == (1281, 796)
 
 
 @pytest.mark.parametrize("issue", [

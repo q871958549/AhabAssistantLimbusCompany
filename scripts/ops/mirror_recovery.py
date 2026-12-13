@@ -372,8 +372,8 @@ def check_empty_entrance(summary, screen):
         raise RecoveryDenied("未能确认空存档和未扣费余额，停止换队")
 
 
-def _returned_to_shelf(info, screen):
-    """Only exempt a sold badge in a shelf slot, never an actual purchase prompt."""
+def _returned_to_shelf(info, screen) -> bool | None:
+    """None means only the balance is missing during the shop fade-in."""
     if (screen.get("scene") != "shop" or screen.get("floor_hint") not in (None, info["floor"])
             or info.get("skip_skill_floor") != info["floor"] or info.get("last_scene") != "shop"
             or not {"离开", "治疗罪人", "合成饰品", "刷新"} <= set(_words(screen))):
@@ -391,11 +391,33 @@ def _returned_to_shelf(info, screen):
             balances.append(int(i["text"]) if (i.get("score") or 0) >= 0.90 else None)
     check_screen(dict(screen, ocr_items=items))
     if info.get("mode") == "endless_15f":
+        if not balances and type(info.get("skill_balance")) is int:
+            return None
         return type(info.get("skill_balance")) is int and balances == [info["skill_balance"]]
     return True
 
 
-def verify_in_place_shop(source, out_dir, info, initial, display):
+def _landing_modules(prior, info, menu_time, read_resources):
+    """A daily run may have converted stamina between the interrupted shop and re-entry."""
+    from PIL import Image
+
+    values = []
+    try:
+        for name in ("lobby_before.png", "recover_lobby.png"):
+            frame = prior / name
+            if not info["interrupted_at"] <= frame.stat().st_mtime <= menu_time:
+                raise RecoveryDenied("续局大厅画面与存档时间不符")
+            with Image.open(frame) as shot:
+                values.append(read_resources(shot)[0])
+    except OSError as exc:
+        raise RecoveryDenied("续局大厅画面缺失或损坏") from exc
+    if (any(type(n) is not int for n in values) or values[0] != values[1]
+            or values[0] < max(10, info["modules_before"])):
+        raise RecoveryDenied("续局大厅两次模块数不符或减少")
+    return values[0]
+
+
+def verify_in_place_shop(source, out_dir, info, initial, display, *, read_resources):
     """Continue a save that already landed on the shelf before the last runner stopped."""
     if (info.get("mode") != "endless_15f" or not _returned_to_shelf(info, initial)
             or not (current_game_start() or math.inf) <= info["started_at"]
@@ -416,10 +438,11 @@ def verify_in_place_shop(source, out_dir, info, initial, display):
             or not info["interrupted_at"] <= previous["menu_verified_at"] <= time.time()
             or not all((prior / f"recover_{name}.png").is_file() for name in ("menu", "dialog", "after"))):
         raise RecoveryDenied("上次继续记录与当前商店不一致")
+    modules = _landing_modules(prior, info, previous["menu_verified_at"], read_resources)
     second, rc = inspect_screen(display=display, save_path=out_dir / "recover_after.png", quiet=False)
     if rc or not _returned_to_shelf(info, second):
         raise RecoveryDenied("原店第二次经费或画面核对失败")
-    info.update(landing_source=prior.name, menu_verified_at=previous["menu_verified_at"])
+    info.update(landing_source=prior.name, menu_verified_at=previous["menu_verified_at"], landing_modules=modules)
     record_resume(info, out_dir, "shop")
 
 
@@ -466,7 +489,12 @@ def enter_save(auto, info, out_dir, display, *, after_loss=False):
     for _ in range(8):
         d, rc = inspect_screen(display=display, save_path=out_dir / "recover_after.png", quiet=False)
         if not rc:
-            if _returned_to_shelf(info, d):
+            shelf = _returned_to_shelf(info, d)
+            if shelf is None:
+                # Already checked the scene and modal guard. Wait without clicking again.
+                auto.sleep(1)
+                continue
+            if shelf:
                 record_resume(info, out_dir, "shop")
                 return
             check_screen(d)

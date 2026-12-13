@@ -627,9 +627,10 @@ def _run_cycle(args: argparse.Namespace) -> int:
         if rc:
             raise recovery.RecoveryDenied("续局前无法读取画面")
         if initial["scene"] == "shop":
-            recovery.verify_in_place_shop(args.recover_from, out_dir, resume, initial, args.display)
+            recovery.verify_in_place_shop(args.recover_from, out_dir, resume, initial, args.display,
+                                          read_resources=read_lobby_resources)
             args.resume_in_place = True
-            modules_before = resume["modules_before"]
+            modules_before = resume["landing_modules"]
         else:
             recovery.check_screen(initial)
             if initial["scene"] != "lobby":
