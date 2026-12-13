@@ -94,6 +94,26 @@ def test_fusion_prompts_stay_with_the_visit_and_never_create_a_debit(tmp_path):
     assert "fusion_prompts" not in b
 
 
+def test_pre_submit_refusal_is_not_an_unverified_charge_even_when_capture_fails(tmp_path):
+    from scripts.ops import mirror_recovery, mirror_report
+
+    book = DecisionLedger(tmp_path)
+    book.record(5, "shop_open", amount=2377)
+    book.record(5, "skill_refusal", reason="购买提示或报价不符", slot=1, before=2377,
+                offer=("替换良秀的技能", 120), choice_frame=object(), quote_frame=None)
+    decisions = compact_decisions(tmp_path)
+    summary = dict(mode="farm_hard", outcome="exception:SkillQuoteRejected", starlight_preset="value",
+                   modules_before=101, modules_after=101, entry_starlight=856, max_floor=5, floor_decisions=decisions)
+    assert mirror_recovery.skipped_skill_quote(summary)
+    report = mirror_report.analyze(summary, decisions)
+    assert report["skill_refusals"] == 1 and report["unconfirmed_debits"] == 0
+    assert any("未提交" in text and "报价不符" in text for text in report["review"])
+    book.record(5, "party_heal", before=2377, after=None)
+    summary["floor_decisions"] = compact_decisions(tmp_path)
+    assert not mirror_recovery.skipped_skill_quote(summary)
+    assert mirror_report.analyze(summary, summary["floor_decisions"])["unconfirmed_debits"] == 1
+
+
 def test_decision_save_failure_is_nonfatal_and_the_next_write_recovers(tmp_path, monkeypatch):
     book = DecisionLedger(tmp_path)
     with monkeypatch.context() as patch:

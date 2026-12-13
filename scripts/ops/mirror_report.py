@@ -69,7 +69,9 @@ def analyze(summary: dict, decisions: list[dict]) -> dict:
     restarts = sum(e.get("battle_restarts") or 0 for e in events)
     shops = [s for row in decisions for s in row["shops"]]
     fallback = sum(row["fallbacks"] for row in decisions)
-    unverified = sum(s["unconfirmed"] for s in shops)
+    refused = [s["skill_refusal"] for s in shops if s["unconfirmed"] and isinstance(s.get("skill_refusal"), dict)
+               and s["skill_refusal"].get("reason")]
+    unverified = sum(s["unconfirmed"] for s in shops) - len(refused)
     telemetry = summary.get("telemetry") or {}
     discrepancies = [
         {"floor": row["floor"], "visit": index, "delta": visit["unattributed_delta"]}
@@ -96,6 +98,8 @@ def analyze(summary: dict, decisions: list[dict]) -> dict:
         notes.append(f"第 {floors} 层选包后未确认离开，复核落点，避免重复刷新。")
     if fallback:
         notes.append(f"有 {fallback} 次未读清路线，复核连线和键盘方向。")
+    for refusal in refused:
+        notes.append(f"技能替换未提交，{refusal['reason']}。")
     if unverified:
         notes.append(f"有 {unverified} 次商店操作未确认扣款，复核价格和离店余额。")
     if discrepancies:
@@ -138,6 +142,7 @@ def analyze(summary: dict, decisions: list[dict]) -> dict:
         },
         "route_fallbacks": fallback if decisions else None,
         "unconfirmed_debits": unverified if shops else None,
+        **({"skill_refusals": len(refused)} if refused else {}),
         "shop_discrepancies": discrepancies,
         "decisions": decisions,
         "review": notes,

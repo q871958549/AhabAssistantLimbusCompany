@@ -2659,25 +2659,29 @@ class Shop:
             return None
         return title, int(price)
 
-    def _skill_purchase_matches(self, offer, before):
-        """Verify a distinct purchase prompt and reconcile its two balances."""
+    def _skill_quote_error(self, offer, before):
+        """Explain the first failed check without repeating OCR or submitting a purchase."""
         if not offer:
-            return False
+            return "技能选项或原价未读清"
         title, price = offer
         prompt = self._shop_field((932, 947, 1623, 1030))
         if prompt.rstrip("？?") != f"是否消耗{price}经费进行技能替换":
-            return False
+            return "购买提示或报价不符"
         if self._shop_field((1540, 1041, 1725, 1127)) != "购买":
-            return False
+            return "未识别到购买按钮"
         if self._shop_field((438, 206, 1090, 338)) != title:
-            return False
+            return "技能替换对象不符"
         old = self._shop_field((1935, 225, 2057, 325))
-        new = self._shop_field((2080, 223, 2227, 333))
-        if not re.fullmatch(r"[0-9]{1,5}", old) or not re.fullmatch(r"[0-9]{1,5}", new):
-            return False
+        if not re.fullmatch(r"[0-9]{1,5}", old):
+            return "当前余额未读清"
         if before is None and self._decision_floor is None:
             before = int(old)
-        return type(before) is int and before == int(old) and before - price == int(new)
+        if type(before) is not int or before != int(old):
+            return "当前余额与货架不符"
+        new = self._shop_field((2080, 223, 2227, 333))
+        if not re.fullmatch(r"[0-9]{1,5}", new) or before - price != int(new):
+            return "预计余额与报价不符"
+        return None
 
     def _replace_selected_skill(self, *, before=None, slot=0, ordinary=False):
         """Return whether a confirmation was sent, independently of the debit evidence."""
@@ -2700,6 +2704,7 @@ class Shop:
             confirm = "mirror/shop/skill_replacement_confirm_assets.png"
             if not auto.click_element(confirm, model="clam", take_screenshot=True):
                 continue
+            choice_frame = auto.screenshot
             offer = self._selected_skill_offer(coins[select_mode])
             if retry() is False:
                 raise self.RestartGame()
@@ -2708,9 +2713,12 @@ class Shop:
             # infer a purchase prompt from its position, or repeat the first click.
             buy = auto.find_element(confirm, model="clam", take_screenshot=True)
             if buy:
-                if not self._skill_purchase_matches(offer, before):
-                    self._record_debit("skill_replacement", before, None)
-                    log.warning(f"技能替换未提交，货架经费={before}，选项={offer}，栏位={slot}")
+                if reason := self._skill_quote_error(offer, before):
+                    ledger = getattr(getattr(self, "expert_advisor", None), "decision_ledger", None)
+                    if ledger is not None and self._decision_floor is not None:
+                        ledger.record(self._decision_floor, "skill_refusal", reason=reason, slot=slot, before=before,
+                                      offer=offer, choice_frame=choice_frame, quote_frame=auto.screenshot)
+                    log.warning(f"技能替换未提交，{reason}，货架经费={before}，选项={offer}，栏位={slot}")
                     raise SkillQuoteRejected("技能替换报价或画面不符，未提交购买")
                 auto.mouse_action_with_pos(buy, offset=False)
                 if retry() is False:

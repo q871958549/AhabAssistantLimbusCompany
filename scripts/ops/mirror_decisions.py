@@ -59,6 +59,22 @@ class DecisionLedger:
                 # A prompt is not a debit or proof that the chosen recipe was produced.
                 prompt = {key: fields.get(key) for key in ("method", "recipe", "gift")}
                 visit.setdefault("fusion_prompts", []).append(prompt)
+            elif action == "skill_refusal":
+                # Preserve the one unresolved operation required by the resume check.
+                # This exception ends the run, so retain at most one pair of frames.
+                visit["unconfirmed"] += 1
+                refusal = {key: fields.get(key) for key in ("reason", "slot", "before", "offer")}
+                visit["skill_refusal"] = refusal
+                for key in ("choice_frame", "quote_frame"):
+                    frame = fields.get(key)
+                    if frame is None:
+                        continue
+                    path = self.path.parent / f"skill_refusal_{key}.png"
+                    try:
+                        frame.save(path)
+                        refusal[key] = path.name
+                    except (OSError, ValueError, TypeError, AttributeError) as exc:
+                        logging.warning("技能报价画面未保存 %s", exc)
             elif action in DEBIT_KINDS:
                 before, after = _balance(fields.get("before")), _balance(fields.get("after"))
                 quote = fields.get("quote") if action in ("normal_refresh", "keyword_refresh", "party_heal") else None
@@ -109,6 +125,8 @@ def _compact(floors: list[dict], *, all_floors: bool = False) -> list[dict]:
                     visit["free_refreshes"] = shop["free_refreshes"]
                 if shop.get("fusion_prompts"):
                     visit["fusion_prompts"] = shop["fusion_prompts"]
+                if shop.get("skill_refusal"):
+                    visit["skill_refusal"] = shop["skill_refusal"]
                 tracked = 0
                 for action in DEBIT_KINDS:
                     charges = [d["cost"] for d in shop["debits"] if d["kind"] == action]

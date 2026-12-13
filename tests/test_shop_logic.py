@@ -1644,6 +1644,47 @@ def test_stale_skill_choice_or_unverified_purchase_never_submits(monkeypatch, tm
     assert visit["unconfirmed"] == 1 and "skill_replacement" not in visit
 
 
+@pytest.mark.parametrize("issue,expected", [
+    ("option", "技能选项或原价未读清"), ("prompt", "购买提示或报价不符"),
+    ("button", "未识别到购买按钮"), ("sinner", "技能替换对象不符"),
+    ("old", "当前余额未读清"), ("shelf", "当前余额与货架不符"), ("new", "预计余额与报价不符"),
+])
+def test_rejected_choice_keeps_both_original_frames_and_first_failure(monkeypatch, tmp_path, issue, expected):
+    from scripts.ops.mirror_decisions import compact_decisions
+
+    mod, shop, auto, clicks, buttons, _ = _load_in_shop(monkeypatch)
+    fields, asset = _two_skill_panels(shop, auto, monkeypatch, tmp_path)
+    choice = Image.new("L", (2560, 1440), 31)
+    quote = Image.new("L", (2560, 1440), 94)
+    auto.screenshots_queue = [choice, choice, quote]
+    if issue == "option":
+        fields[(2153, 395, 2233, 463)] = "?"
+    if issue == "prompt":
+        fields[(932, 947, 1623, 1030)] = "是否消耗84狂气进行技能替换？"
+    if issue == "button":
+        fields[(1540, 1041, 1725, 1127)] = "确认"
+    if issue == "sinner":
+        def read(box):
+            if box == (438, 206, 1090, 338) and auto.screenshot is quote:
+                return ["替换良秀的技能"]
+            return [fields[box]]
+        monkeypatch.setattr(auto, "get_text_from_screenshot", read)
+    if issue == "old":
+        fields[(1935, 225, 2057, 325)] = ""
+    if issue == "new":
+        fields[(2080, 223, 2227, 333)] = "1608"
+    with pytest.raises(mod.SkillQuoteRejected, match="未提交购买"):
+        shop._replace_selected_skill(before=1763 if issue == "shelf" else 1764, slot=1)
+    assert buttons == [asset] and clicks == [(2133, 429)] and not auto.screenshots_queue
+    visit, = compact_decisions(tmp_path)[0]["shops"]
+    note = visit["skill_refusal"]
+    assert note["reason"] == expected and note["slot"] == 1 and visit["unconfirmed"] == 1
+    assert "skill_replacement" not in visit
+    for field, value in [("choice_frame", 31), ("quote_frame", 94)]:
+        with Image.open(tmp_path / note[field]) as shot:
+            assert shot.getpixel((0, 0)) == value
+
+
 def test_skill_quote_recovery_skips_only_affected_floor_including_refresh(monkeypatch):
     _, shop, auto, *_ = _load_in_shop(monkeypatch)
     shop.skip_skill_floor = 3
@@ -1660,12 +1701,16 @@ def test_skill_quote_recovery_skips_only_affected_floor_including_refresh(monkey
 
 
 def test_skill_purchase_still_open_never_charges_twice(monkeypatch, tmp_path):
+    from scripts.ops.mirror_decisions import compact_decisions
+
     _, shop, auto, clicks, buttons, _ = _load_in_shop(monkeypatch)
     _, asset = _two_skill_panels(shop, auto, monkeypatch, tmp_path)
     auto.find_map[asset] = [(1510, 1084)]
     with pytest.raises(RuntimeError, match="停止重复提交"):
         shop._replace_selected_skill(before=1764, slot=1)
     assert buttons == [asset] and clicks == [(2133, 429), (1510, 1084)]
+    assert "skill_refusal" not in compact_decisions(tmp_path)[0]["shops"][0]
+    assert not list(tmp_path.glob("skill_refusal*.png"))
 
 
 def test_skill_purchase_cannot_credit_unrelated_final_delta(monkeypatch, tmp_path):
