@@ -824,6 +824,59 @@ def test_title_retry_needs_same_floor_exit_and_matching_map_pixels(monkeypatch, 
         assert hud.get("pack_observed") == (wide if match and expected != wide else None)
 
 
+@pytest.mark.parametrize("scene,wait,expected,reads,delays", [
+    ("legend_assets.png", True, 12, 1, []),
+    ("enter_assets.png", False, 12, 1, []),
+    ("setting_assets.png", False, None, 0, [0.8]),
+    ("setting_assets.png", True, None, 0, [0.8]),
+    ("loading", True, None, 0, [0.5] * 5 + [0.8]),
+    ("acquire_ego_gift_card.png", True, None, 0, []),
+    ("select_encounter_reward_card_assets.png", True, None, 0, []),
+])
+def test_roster_checks_the_same_frame_and_skips_rewards(monkeypatch, scene, wait, expected, reads, delays):
+    from PIL import Image
+
+    from module.expert import mirror_advisor
+    from tasks.mirror import mirror
+
+    task = mirror.Mirror.__new__(mirror.Mirror)
+    old = Image.new("L", (16, 16), 1)
+    current = Image.new("RGB", (16, 16), (122, 122, 122))
+    task._capture_bar_shot = lambda: current
+    waits, observed = [], []
+    auto = SimpleNamespace(screenshot=old, sleep=waits.append)
+
+    def find(asset, **kw):
+        assert auto.screenshot.mode == "L" and auto.screenshot.getpixel((0, 0)) == 122
+        return asset.endswith("/" + scene)
+
+    auto.find_element = find
+    monkeypatch.setattr(mirror, "auto", auto)
+    monkeypatch.setattr(mirror_advisor, "count_alive_sinners_from_bar", lambda shot, **kw: observed.append(shot) or 12)
+    alive, source = task._read_settled_map_alive(wait_for_map=wait)
+    assert alive == expected and source is current and auto.screenshot is old
+    assert waits == delays and observed == [current] * reads
+
+
+def test_roster_requires_distinct_partial_frames_and_never_reuses_a_stale_capture(monkeypatch):
+    from module.expert import mirror_advisor
+    from tasks.mirror import mirror
+
+    task = mirror.Mirror.__new__(mirror.Mirror)
+    old = object()
+    auto = SimpleNamespace(screenshot=old, sleep=lambda _: None,
+                           find_element=lambda asset, **kw: "legend_assets" in asset)
+    monkeypatch.setattr(mirror, "auto", auto)
+    camera = SimpleNamespace(take_screenshot_x11=lambda **kw: None, take_screenshot=lambda **kw: None)
+    monkeypatch.setattr(mirror, "ScreenShot", camera)
+    assert task._capture_bar_shot() is None
+    frame = object()
+    camera.take_screenshot = lambda **kw: frame
+    monkeypatch.setattr(mirror_advisor, "count_alive_sinners_from_bar", lambda shot, **kw: 10)
+    assert task._read_settled_map_alive(wait_for_map=True) == (None, frame)
+    assert auto.screenshot is old
+
+
 def _starlight_frame(digits):
     import numpy as np
 

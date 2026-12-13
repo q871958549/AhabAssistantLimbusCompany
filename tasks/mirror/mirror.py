@@ -327,56 +327,58 @@ class Mirror:
                 return color_shot
         except Exception:
             pass
-        return getattr(auto, "screenshot", None) or auto.take_screenshot()
+        # Never confirm a new observation with the automation cache from a prior scene.
+        return ScreenShot.take_screenshot(gray=False)
 
     def _read_settled_map_alive(self, *, wait_for_map: bool = False):
-        """采样镜牢底栏存活人数，避免转场/滑入瞬间截到残缺帧误判减员。"""
+        """Only count portraits on a confirmed map and debounce a partial bar."""
         from module.expert.mirror_advisor import count_alive_sinners_from_bar
 
-        def _map_visible() -> bool:
-            return bool(
-                auto.find_element("mirror/road_in_mir/legend_assets.png")
-                or auto.find_element("mirror/road_in_mir/setting_assets.png")
-                or auto.find_element("mirror/infinity_mirror_assets.png")
-            )
+        def sample():
+            shot = self._capture_bar_shot()
+            if shot is None:
+                return "unknown", None, None
+            # find_element uses the automation cache. Match this frame only, then
+            # restore the caller's frame for dispatch. Settings also appear in events and shops.
+            previous = getattr(auto, "screenshot", None)
+            try:
+                auto.screenshot = shot.convert("L") if hasattr(shot, "convert") else shot
+                if auto.find_element("mirror/road_in_mir/legend_assets.png", model="clam") or (
+                    not wait_for_map and auto.find_element("mirror/road_in_mir/enter_assets.png", model="clam")
+                ):
+                    return "map", count_alive_sinners_from_bar(shot, max_slots=12), shot
+                if wait_for_map and (
+                    auto.find_element("mirror/road_in_mir/select_encounter_reward_card_assets.png", model="clam")
+                    or auto.find_element("mirror/road_in_mir/acquire_ego_gift_card.png", model="clam")
+                ):
+                    # The caller must handle the reward before the next map can appear.
+                    return "reward", None, shot
+                if wait_for_map and auto.find_element("mirror/road_in_mir/setting_assets.png", model="clam"):
+                    # The HUD has loaded. Allow one settling check, never count this layout.
+                    return "overlay", None, shot
+                return "unknown", None, shot
+            finally:
+                auto.screenshot = previous
 
-        shot1 = None
-        alive1 = None
+        scene, alive, shot = sample()
         if wait_for_map:
-            for idx_wait in range(6):
-                if idx_wait > 0:
-                    auto.sleep(0.5)
-                shot1 = self._capture_bar_shot()
-                alive1 = count_alive_sinners_from_bar(shot1, max_slots=12)
-                if alive1 == 12:
-                    return 12, shot1
-                if _map_visible():
+            for _ in range(5):
+                if scene != "unknown":
                     break
-        else:
-            shot1 = self._capture_bar_shot()
-            alive1 = count_alive_sinners_from_bar(shot1, max_slots=12)
-            if alive1 == 12:
-                return 12, shot1
+                auto.sleep(0.5)
+                scene, alive, shot = sample()
 
-        auto.sleep(0.8)
-        shot2 = self._capture_bar_shot()
-        alive2 = count_alive_sinners_from_bar(shot2, max_slots=12)
-        if alive2 == 12:
-            return 12, shot2
-        if alive1 is not None and alive2 is not None and alive1 == alive2 < 12:
-            if (not wait_for_map) or _map_visible():
-                return alive2, shot2
-            return None, shot2
-        if alive2 is not None and alive2 != alive1:
+        if scene == "reward" or alive == 12:
+            return alive, shot
+        for _ in range(2):
             auto.sleep(0.8)
-            shot3 = self._capture_bar_shot()
-            alive3 = count_alive_sinners_from_bar(shot3, max_slots=12)
-            if alive3 == 12:
-                return 12, shot3
-            if alive3 == alive2 < 12 and ((not wait_for_map) or _map_visible()):
-                return alive3, shot3
-            return None, shot3
-        return None, shot2
+            previous_alive, previous_shot = alive, shot
+            _, alive, shot = sample()
+            if alive is None:
+                break
+            if alive == 12 or (alive == previous_alive and shot is not previous_shot):
+                return alive, shot
+        return None, shot
 
     def _sample_map_alive_count(self) -> int | None:
         advisor = getattr(self, "expert_advisor", None)
@@ -633,8 +635,8 @@ class Mirror:
             from module.expert.self_audit import save_learned_memory
 
             post_alive, post_shot = self._read_settled_map_alive(wait_for_map=True)
+            self._pre_battle_map_alive = post_alive
             if post_alive is not None:
-                self._pre_battle_map_alive = post_alive
                 if post_alive < 12 and not advisor.watchdog.memory.get("needs_shop_revive"):
                     advisor.watchdog.memory["needs_shop_revive"] = True
                     save_learned_memory(advisor.watchdog.memory, advisor.memory_path)
