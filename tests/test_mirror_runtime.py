@@ -17,6 +17,118 @@ from scripts.ops import relaunch_and_login as login
 from scripts.ops.mirror_state import read_json, write_json
 
 
+def _victory_read(scale=1, offset=0):
+    points = [(195, 258), (188, 330), (2126, 267), (2295 + offset, 1141)]
+    return SimpleNamespace(
+        txts=["优秀员工", "累计造成伤害", "战斗胜利", "确认"],
+        scores=[.99] * 4,
+        boxes=[[(x * scale, y * scale)] * 4 for x, y in points],
+    )
+
+
+@pytest.mark.parametrize("problem", [
+    "放弃探索", "取消", "确认", "购买", "领取奖励", "是否消耗", "探索完成",
+    "score", "nan", "invalid_box", "missing", "elsewhere", "truncated",
+])
+def test_victory_never_accepts_a_modal_or_uncertain_text(monkeypatch, problem):
+    import numpy as np
+
+    from tasks.mirror import mirror
+
+    result = _victory_read(offset=120 if problem == "elsewhere" else 0)
+    if problem == "score":
+        result.scores[3] = .89
+    elif problem == "nan":
+        result.scores[0] = float("nan")
+    elif problem == "invalid_box":
+        result.boxes[1] = "unknown"
+    elif problem == "missing":
+        result.txts[1] = "..."
+    elif problem == "truncated":
+        result.boxes.pop()
+    elif problem != "elsewhere":
+        result.txts.append(problem)
+        result.scores.append(.98)
+        result.boxes.append(result.boxes[-1])
+    monkeypatch.setattr(mirror, "ocr", SimpleNamespace(run=lambda _: result))
+    assert mirror.Mirror._victory_ack_position(np.zeros((1440, 2560), np.uint8)) is None
+
+
+@pytest.mark.parametrize("change", ["stale", "absent", "icon", "button", "modal", "size"])
+def test_victory_requires_a_second_stable_capture_and_bounds_rechecks(monkeypatch, change):
+    import numpy as np
+
+    from tasks.mirror import mirror
+
+    run = object.__new__(mirror.Mirror)
+    first = np.zeros((1440, 2560), np.uint8)
+    second = {"absent": None, "stale": first, "size": first[::2, ::2]}.get(change, first.copy())
+
+    def read(image):
+        result = _victory_read(offset=15 if change == "button" and image is second else 0)
+        if change == "modal" and image is second:
+            result.txts[-1] = "放弃"
+        return result
+
+    monkeypatch.setattr(mirror, "ocr", SimpleNamespace(run=read))
+    monkeypatch.setattr(mirror, "auto", SimpleNamespace(
+        screenshot=first, take_screenshot=lambda: second, find_element=lambda _: change != "icon",
+    ))
+    for _ in range(3):
+        assert run._dismiss_battle_victory()
+    with pytest.raises(mirror.cannotOperateGameError, match="未提交"):
+        run._dismiss_battle_victory()
+
+
+@pytest.mark.parametrize("height", [1440, 1080, 720])
+def test_victory_main_loop_acknowledges_once_and_preserves_dungeon_claim(monkeypatch, height):
+    import numpy as np
+
+    from tasks.mirror import mirror
+
+    class ReachedClaim(Exception):
+        pass
+
+    run = object.__new__(mirror.Mirror)
+    run.LOOP_COUNT = 250
+    clicks, captures = [], []
+    scale = height / 1440
+
+    def capture():
+        assert len(captures) < 4
+        captures.append(np.zeros((height, height * 16 // 9), np.uint8))
+        controller.screenshot = captures[-1]
+        return controller.screenshot
+
+    def find(path, **kw):
+        return path.endswith("battle_statistics_assets.png") or (
+            len(captures) == 4 and path.endswith("claim_rewards_assets.png")
+        )
+
+    def click(path):
+        if path.endswith("claim_rewards_assets.png"):
+            assert len(captures) == 4
+            raise ReachedClaim
+        assert path == "home/drive_assets.png"
+        return False
+
+    controller = SimpleNamespace(
+        take_screenshot=capture, find_element=find, click_element=click,
+        mouse_click=lambda *xy: clicks.append((len(captures), xy)),
+    )
+    monkeypatch.setattr(mirror, "auto", controller)
+    monkeypatch.setattr(mirror, "ocr", SimpleNamespace(run=lambda _: _victory_read(scale)))
+    monkeypatch.setattr(mirror, "ImageUtils", SimpleNamespace(get_bbox=lambda _: (), load_image=lambda _: None))
+    monkeypatch.setattr(mirror, "retry", lambda: None)
+    monkeypatch.setattr(mirror, "cfg", SimpleNamespace(floor_3_exit=False))
+    with pytest.raises(ReachedClaim):
+        run.run()
+    run._victory_ack_at -= 13
+    with pytest.raises(mirror.cannotOperateGameError, match="重复提交"):
+        run._dismiss_battle_victory()
+    assert clicks == [(2, (round(2295 * scale), round(1141 * scale)))]
+
+
 @pytest.mark.parametrize("scene,frame_value,expected,scans", [
     ("unknown", 0, None, 2),
     ("unknown", 1, "theme_pack", 1),

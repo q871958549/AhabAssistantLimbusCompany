@@ -286,6 +286,8 @@ class Mirror:
 
     def _dispatch_fight(self) -> bool:
         """Execute _fight with heartbeat touch and oscillation tracking. Returns True if aborted."""
+        self._victory_ack_at = None
+        self._victory_checks = 0
         scene_name = "extreme_battle" if (self.hard_mode and (self.floor or 0) >= 8) else "battle"
         if self.progress_heartbeat is not None and not getattr(self, "_last_battle_stalled", False):
             self.progress_heartbeat.touch(scene_name, floor=self.floor)
@@ -655,6 +657,72 @@ class Mirror:
         """清理极难战斗全灭(DEFEAT)退回外层后的结算弹窗，避免主循环空识死循环。"""
         return dismiss_battle_defeat_modal()
 
+    @staticmethod
+    def _victory_ack_position(shot):
+        """Match the single-battle MVP screen, never a dungeon reward or purchase."""
+        if shot is None:
+            return None
+        frame = np.asarray(shot)
+        if frame.ndim not in (2, 3) or not frame.size:
+            return None
+        h, w = frame.shape[:2]
+        expected = {
+            "优秀员工": (195, 258), "累计造成伤害": (188, 330),
+            "战斗胜利": (2126, 267), "确认": (2295, 1141),
+        }
+        conflicts = ("放弃", "取消", "确定", "是否", "购买", "消耗", "狂气", "领取", "获得奖励", "退出", "探索完成")
+        result = ocr.run(frame)
+        words = getattr(result, "txts", None)
+        boxes = getattr(result, "boxes", None)
+        scores = getattr(result, "scores", None)
+        if words is None or boxes is None or scores is None or not len(words) == len(boxes) == len(scores):
+            return None
+        found = {}
+        for text, box, score in zip(words, boxes, scores):
+            text = str(text).replace(" ", "")
+            if any(word in text for word in conflicts):
+                return None
+            if text not in expected:
+                continue
+            try:
+                points = np.asarray(box, dtype=float)
+                if text in found or not 0.90 <= float(score) <= 1 or points.shape != (4, 2):
+                    return None
+            except (TypeError, ValueError, OverflowError):
+                return None
+            x, y = points.mean(axis=0)
+            x0, y0 = expected[text]
+            if not (abs(x * 2560 / w - x0) < 70 and abs(y * 1440 / h - y0) < 35):
+                return None
+            found[text] = (round(float(x)), round(float(y)))
+        return found["确认"] if found.keys() == expected.keys() else None
+
+    def _dismiss_battle_victory(self):
+        """After ExtremeBattle exits, acknowledge only the same stable MVP page once."""
+        shot = auto.screenshot
+        pos = self._victory_ack_position(shot)
+        if pos is None:
+            return False
+        submitted = getattr(self, "_victory_ack_at", None)
+        if submitted is not None:
+            if time.monotonic() - submitted >= 12:
+                raise cannotOperateGameError("战斗胜利页确认后仍未离开，停止重复提交")
+            return True
+        self._victory_checks = getattr(self, "_victory_checks", 0) + 1
+        if self._victory_checks > 3:
+            raise cannotOperateGameError("战斗胜利页多次复核不一致，未提交确认")
+        fresh = auto.take_screenshot()
+        if fresh is None or fresh is shot or np.shape(fresh) != np.shape(shot):
+            return True
+        if not auto.find_element("mirror/claim_reward/battle_statistics_assets.png"):
+            return True
+        check = self._victory_ack_position(fresh)
+        if check is not None and max(abs(a - b) for a, b in zip(pos, check)) <= 5:
+            self._victory_ack_at = time.monotonic()
+            auto.mouse_click(*check)
+            log.info("两帧确认战斗胜利页，已提交单场确认，等待后续界面")
+        return True
+
     def _dismiss_battle_detail_drawer_if_present(self) -> bool:
         """检测并关闭误点敌方/角色本体弹出的详情检查抽屉（ESC 关闭），避免主循环空识死锁。"""
         import cv2
@@ -950,7 +1018,8 @@ class Mirror:
             # 镜牢结束领取奖励
             # 注意：battle_statistics 图标在单场战斗胜利页也会出现，不能单靠它判整轮结束；
             # 只有同时满足「领取奖励」或「100% 完成」标记，才视为镜牢通关结算。
-            if auto.find_element("mirror/claim_reward/battle_statistics_assets.png") and (
+            has_statistics = auto.find_element("mirror/claim_reward/battle_statistics_assets.png")
+            if has_statistics and (
                 auto.find_element("mirror/claim_reward/claim_rewards_assets.png")
                 or auto.find_element("mirror/claim_reward/complete_mirror_100%_assets.png")
             ):
@@ -973,6 +1042,9 @@ class Mirror:
                 model="clam",
             ):
                 break
+
+            if has_statistics and self._dismiss_battle_victory():
+                continue
 
             # 离开镜牢的设置页面
             if to_window_position := auto.find_element("mirror/road_in_mir/to_window_assets.png", threshold=0.75):
