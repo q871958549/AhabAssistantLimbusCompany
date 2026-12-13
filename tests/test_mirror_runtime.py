@@ -335,6 +335,114 @@ def _skill_checkpoint(path, **changes):
     return s
 
 
+def _advisor(tmp_path):
+    from module.expert.mirror_advisor import MirrorExpertAdvisor
+
+    return MirrorExpertAdvisor(memory_path=tmp_path / "memory.json")
+
+
+@pytest.mark.parametrize("mode,scene", [("farm_hard", "shop"), ("farm_hard", "mirror_map"), ("endless_15f", "battle")])
+def test_restore_scoring_history_only_after_verified_landing(tmp_path, mode, scene):
+    current, prior = tmp_path / "current", tmp_path / "prior"
+    advisor = _advisor(tmp_path)
+    ledger = dict(advisor.trial_ledger, offense_level=2, max_hp_pct=5, damage_taken_pct=-12)
+    fields = dict(trial_ledger=ledger, owned_gifts=["烟霾与铁丝网", "染血铁钉", "烟霾与铁丝网", "回合开始时，使敌方"],
+                  opening_cost=930, health_gate={"status": "warning"})
+    if scene == "shop":
+        summary = _skill_checkpoint(prior, **fields)
+    else:
+        summary = _checkpoint(prior, mode=mode, **fields)
+    info = recovery.checkpoint(prior, mode, summary["team"], summary["starlight_preset"])
+    assert not recovery.restore_advisor(advisor, prior, current, info)
+    recovery.record_resume(info, current, scene)
+    assert recovery.restore_advisor(advisor, prior, current, info)
+    assert advisor.trial_ledger == ledger and advisor.owned_gifts == ["烟霾与铁丝网", "染血铁钉"]
+    assert advisor.last_health_halt is None
+    assert not recovery.restore_advisor(advisor, prior, current, info)
+    assert advisor.trial_ledger["max_hp_pct"] == 5
+    advisor.trial_ledger["max_hp_pct"] += 15
+    assert read_json(prior / "cycle_summary.json")["trial_ledger"]["max_hp_pct"] == 5
+    assert read_json(current / "recovery.json") == info
+
+
+@pytest.mark.parametrize("change", [
+    "source", "receipt", "wrong_floor", "wrong_team", "paid", "completed", "entry", "scene", "stale",
+    "missing", "extra", "bad_type", "huge", "bad_gifts", "prior_progress", "incomplete",
+])
+def test_resume_drops_mismatched_or_corrupt_scoring_history(tmp_path, change):
+    current, prior = tmp_path / "current", tmp_path / "prior"
+    advisor = _advisor(tmp_path)
+    initial = advisor.trial_ledger.copy()
+    ledger = dict(initial, offense_level=2)
+    summary = _checkpoint(prior, trial_ledger=ledger, owned_gifts=["染血铁钉"])
+    info = recovery.checkpoint(prior, "farm_hard", 1, "value")
+    recovery.record_resume(info, current, "battle")
+    if change == "source":
+        info["source"] = "unrelated"
+    elif change == "wrong_team":
+        summary["team"] = 2
+    elif change == "wrong_floor":
+        summary["max_floor"] = 3
+    elif change == "paid":
+        summary["modules_after"] -= 5
+    elif change == "completed":
+        summary["outcome"] = "completed"
+    elif change == "entry":
+        summary["entry_starlight"] += 1
+    elif change == "scene":
+        info["resumed_scene"] = "lobby"
+    elif change == "stale":
+        info["confirmed_at"] = 55
+    elif change == "prior_progress":
+        info["last_progress_at"] -= 1
+    elif change == "missing":
+        del ledger["coin_power"]
+    elif change == "extra":
+        ledger["fake"] = 25
+    elif change == "bad_type":
+        ledger["offense_level"] = True
+    elif change == "huge":
+        ledger["offense_level"] = 2**32
+    elif change == "bad_gifts":
+        summary["owned_gifts"] = [None]
+    elif change == "incomplete":
+        summary.pop("trial_ledger")
+    write_json(prior / "cycle_summary.json", summary)
+    write_json(current / "recovery.json", {} if change == "receipt" else info)
+    assert not recovery.restore_advisor(advisor, prior, current, info)
+    assert advisor.owned_gifts == [] and advisor.trial_ledger == initial
+
+
+def test_interrupted_child_retains_only_the_latest_advisor_changes(tmp_path, monkeypatch):
+    prior, current = tmp_path / "prior", tmp_path / "current"
+    advisor = _advisor(tmp_path)
+    summary = _checkpoint(prior, outcome="running", modules_after=None, trial_ledger=advisor.trial_ledger.copy(),
+                          owned_gifts=[], opening_cost=30)
+    writes = []
+    monkeypatch.setattr(recovery, "write_json", lambda p, data: writes.append(p) or write_json(p, data))
+    recovery.save_advisor_changes(advisor, summary, prior)
+    assert not writes
+    advisor.trial_ledger["damage_taken_pct"] = -12
+    advisor.record_acquired_gift("染血铁钉")
+    recovery.save_advisor_changes(advisor, summary, prior)
+    for _ in range(100):
+        recovery.save_advisor_changes(advisor, summary, prior)
+    assert len(writes) == 1
+    advisor.record_acquired_gift("烟霾与铁丝网")
+    recovery.save_advisor_changes(advisor, summary, prior)
+    assert len(writes) == 2
+    monkeypatch.setattr(farm.loop.wd, "scan_procs", lambda: ([], []))
+    lost = farm.finished_child(prior, SimpleNamespace(wait=lambda: 1, poll=lambda: 1))
+    assert lost["outcome"] == "game_lost"
+    info = recovery.checkpoint(prior, "farm_hard", 1, "value")
+    recovery.record_resume(info, current, "mirror_map")
+    other = _advisor(tmp_path)
+    assert recovery.restore_advisor(other, prior, current, info)
+    assert other.trial_ledger["damage_taken_pct"] == -12 and other.owned_gifts == advisor.owned_gifts
+    recovery.save_advisor_changes(_advisor(tmp_path), lost, prior)
+    assert read_json(prior / "cycle_summary.json") == lost
+
+
 @pytest.mark.parametrize("bad", [
     dict(error_detail="技能购买窗口仍在，停止重复提交"), dict(error_detail=""),
     dict(starlight_after=600), dict(modules_after=None), dict(modules_after=82), dict(entry_starlight=None),

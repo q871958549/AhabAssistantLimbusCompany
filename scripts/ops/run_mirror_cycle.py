@@ -796,9 +796,13 @@ def _run_cycle(args: argparse.Namespace) -> int:
     m.shop.farm_hard = args.mode == "farm_hard"
     m.shop.endless_rich_shop = args.mode == "endless_15f"
     m.settle_on_hopeless = True
+    advisor_source = None
     if resume:
         m.entry_starlight = resume["entry_starlight"]
         m.shop.skip_skill_floor = resume.get("skip_skill_floor")
+        if recovery.restore_advisor(m.expert_advisor, args.recover_from, out_dir, resume):
+            advisor_source = resume["source"]
+            _emit(f"[RECOVERY] restored advisor history from {advisor_source}")
         # An interrupted late boss should get the monitored clash controller on re-entry.
         if args.start_floor >= 5:
             m._force_extreme_next_battle = True
@@ -822,6 +826,9 @@ def _run_cycle(args: argparse.Namespace) -> int:
 
     provisional_summary = {
         "recovery": resume,
+        "advisor_source": advisor_source,
+        "trial_ledger": dict(m.expert_advisor.trial_ledger),
+        "owned_gifts": list(m.expert_advisor.owned_gifts),
         "entry_starlight": m.entry_starlight,
         "mode": args.mode,
         "team": team_num,
@@ -858,6 +865,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
 
     def guarded_take(*a, **kw):
         nonlocal missing_display_since, missing_shots
+        recovery.save_advisor_changes(m.expert_advisor, provisional_summary, out_dir)
         # Perception fallback handlers can catch a dispatch exception.
         if repeated_stall(battle_events):
             raise RepeatedBattleStall(f"floor={m.floor} consecutive_stalls=2")
@@ -971,6 +979,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
 
     summary = {
         "recovery": resume,
+        "advisor_source": advisor_source,
         "interrupted_at": interrupted_at,
         "start_floor": args.start_floor,
         "mode": args.mode,

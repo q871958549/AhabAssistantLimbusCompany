@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+import math
 import re
 import time
 from pathlib import Path
@@ -82,6 +84,10 @@ def skipped_skill_quote(s):
 def checkpoint(source: Path, mode: str, team: int, preset: str) -> dict:
     s = read_json(source / "cycle_summary.json")
     h = read_json(source / "last_progress.json")
+    return _checkpoint_from(source, mode, team, preset, s, h)
+
+
+def _checkpoint_from(source, mode, team, preset, s, h):
     floor = h.get("floor")
     skip_skill = skipped_skill_quote(s)
     if (
@@ -119,6 +125,53 @@ def checkpoint(source: Path, mode: str, team: int, preset: str) -> dict:
         modules_before=before,
         last_wave_turn=(h.get("battle") or {}).get("last_wave_turn"),
     )
+
+
+def restore_advisor(advisor, source: Path, out_dir: Path, info: dict) -> bool:
+    """Carry the advisor's observations only after an independently verified save landing."""
+    times = [info.get(k) for k in ("started_at", "last_progress_at", "confirmed_at")]
+    if (source == out_dir or source.parent != out_dir.parent or source.name != info.get("source")
+            or info.get("resumed_scene") not in {"shop", "battle", "mirror_map"}
+            or type(info.get("entry_starlight")) is not int or info["entry_starlight"] < 0
+            or not all(type(t) in (int, float) and math.isfinite(t) and t > 0 for t in times)
+            or not times[0] <= times[1] <= times[2]
+            or read_json(out_dir / "recovery.json") != info):
+        return False
+    # The checkpoint must still describe the same interruption, not a later
+    # settlement or a different launch that happened to use the same floor.
+    saved = read_json(source / "cycle_summary.json")
+    heartbeat = read_json(source / "last_progress.json")
+    try:
+        expected = _checkpoint_from(source, info["mode"], info["team"], info["preset"], saved, heartbeat)
+    except (RecoveryDenied, KeyError, TypeError, AttributeError):
+        return False
+    if any(info.get(key) != value for key, value in expected.items()):
+        return False
+    ledger = saved.get("trial_ledger")
+    gifts = saved.get("owned_gifts")
+    if (not isinstance(ledger, dict) or ledger.keys() != advisor.trial_ledger.keys()
+            or any(type(value) is not int or abs(value) > 32767 for value in ledger.values())
+            or not isinstance(gifts, list) or not all(isinstance(g, str) for g in gifts)
+            or any(advisor.trial_ledger.values()) or advisor.owned_gifts):
+        return False
+    # Replace, never add the earlier segment twice. Do not import pending
+    # inputs, purchase attempts, health warnings, or a previous floor's HUD.
+    advisor.trial_ledger.update(ledger)
+    for gift in gifts:
+        advisor.record_acquired_gift(gift, source="resume")
+    return True
+
+
+def save_advisor_changes(advisor, summary: dict, out_dir: Path) -> None:
+    """Preserve scoring history in the running report, without writing on every frame."""
+    if (summary.get("outcome") != "running" or
+            (summary.get("trial_ledger") == advisor.trial_ledger and summary.get("owned_gifts") == advisor.owned_gifts)):
+        return
+    summary.update(trial_ledger=dict(advisor.trial_ledger), owned_gifts=list(advisor.owned_gifts))
+    try:
+        write_json(out_dir / "cycle_summary.json", summary)
+    except OSError as exc:
+        logging.warning("无法保存续局决策记录，保留已有报告，等待下次数据变化 %s", exc)
 
 
 def _words(screen):
@@ -245,7 +298,7 @@ def enter_save(auto, info, out_dir, display, *, after_loss=False):
     click("mirror/road_to_mir/enter_assets.png")
     dialog = frame("dialog")
     pos = check_save(info, dialog, dialog=True)
-    info.update(menu_verified_at=time.time(), continue_position=pos)
+    info.update(menu_verified_at=time.time(), continue_position=list(pos))
     write_json(out_dir / "recovery.json", info)
     auto.mouse_click(*pos)
     auto.mouse_to_blank()
