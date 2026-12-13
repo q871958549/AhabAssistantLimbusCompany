@@ -293,3 +293,98 @@ def test_only_a_confirmed_lost_child_and_game_can_finalize_placeholder(tmp_path,
         assert recovery.checkpoint(tmp_path, "farm_hard", 1, "value")["attempt"] == 1
     else:
         assert report["outcome"] == "running"
+
+
+def _empty_entrance():
+    d = _live("mirror_map", "西西弗之镜", "探索状态", "探索前", "进入")
+    d["floor_hint"] = None
+    d["ocr_items"][-1]["score"] = 0.98
+    return d
+
+
+def _loss(path):
+    return _checkpoint(path, outcome="hopeless_forfeit_failed", battle_events=[dict(floor=5, stalled=True)])
+
+
+@pytest.mark.parametrize(
+    "change", [dict(team=3), dict(max_floor=3), dict(modules_after=82), dict(entry_starlight=1100),
+               dict(entry_starlight=None), dict(outcome="timeout"), dict(starlight_after=500), dict(battle_events=[])]
+)
+def test_unconfirmed_loss_never_enters_next_farm(tmp_path, change):
+    loss = _loss(tmp_path) | change
+    assert not recovery.loss_candidate(loss)
+    with pytest.raises(recovery.RecoveryDenied):
+        recovery.check_empty_entrance(loss, _empty_entrance())
+
+
+@pytest.mark.parametrize("kind", ["clean", "modal", "saved", "balance", "weak", "runner", "floor", "stale"])
+def test_loss_needs_two_agreeing_empty_entrance_frames_without_entering(monkeypatch, tmp_path, kind):
+    loss = _loss(tmp_path)
+    assert recovery.loss_candidate(loss)
+    assert farm.next_launch(loss) is None
+    final = _empty_entrance()
+    if kind == "modal":
+        final["ocr_items"].append(dict(text="确认", cx=10, cy=10))
+    elif kind == "saved":
+        final["ocr_items"].append(dict(text="继续", cx=10, cy=10))
+    elif kind == "balance":
+        final["ocr_items"][-1]["text"] = "550"
+    elif kind == "weak":
+        final["ocr_items"][-1]["score"] = 0.2
+    elif kind == "runner":
+        final["processes"]["ops_runners"] = [123]
+    elif kind == "floor":
+        final["floor_hint"] = 5
+    elif kind == "stale":
+        final["source"] = "image"
+    frames = iter([_live("lobby"), _empty_entrance(), final])
+    monkeypatch.setattr(recovery, "inspect_screen", lambda **kw: (next(frames), 0))
+    clicks = []
+    auto = SimpleNamespace(
+        take_screenshot=lambda: True, find_element=lambda *a, **kw: False, mouse_to_blank=lambda: None,
+        click_element=lambda t, **kw: clicks.append(t) or True, sleep=lambda n: None,
+    )
+    if kind == "clean":
+        recovery.enter_save(auto, loss, tmp_path, ":2", after_loss=True)
+    else:
+        with pytest.raises(recovery.RecoveryDenied):
+            recovery.enter_save(auto, loss, tmp_path, ":2", after_loss=True)
+    assert clicks == ["home/drive_assets.png"]
+    assert list(frames) == []
+
+
+def test_reassignments_only_count_same_floor_wave_and_readable_turn(tmp_path):
+    from scripts.ops.mirror_report import review_cycle
+
+    run = tmp_path / "farm"
+    s = _loss(run)
+    run.with_suffix(".log").write_bytes(
+        b"[ExtremeBattle F5 T1] cols=5 ego=1 def=0 (wave=1/1 game_turn=8)\n"
+        b"[ExtremeBattle F5 T2] cols=5 ego=0 def=0 retry=1 (wave=1/1 game_turn=8)\n"
+        b"[ExtremeBattle F5 T3] cols=5 ego=1 def=0 retry=1 (wave=1/1 game_turn=9)\n"
+        b"[ExtremeBattle F5 T4] cols=5 ego=1 def=0 retry=1 (wave=1/1 game_turn=?)\n"
+        b"[ExtremeBattle F5 T5] cols=5 ego=1 def=0 retry=1 (wave=1/1 game_turn=?)\n"
+        b"[ExtremeBattle F5 T6] cols=5 ego=0 def=0 retry=1 (wave=1/2 game_turn=9)\n"
+        b"[ExtremeBattle F6 T7] cols=5 ego=0 def=0 retry=1 (wave=1/2 game_turn=9)\n"
+    )
+    review = review_cycle(run, s)
+    assert review["turn_evidence"]["5"] == dict(samples=6, readable=4, reassignments=1, after_ego=1)
+    assert review["turn_evidence"]["6"]["reassignments"] == 0
+    assert review["restarts"] is None
+    assert read_json(run / "cycle_review.json") == review
+
+
+def test_manual_submission_uses_one_key_before_confirmed_gear_fallback(monkeypatch):
+    from module.expert import extreme_battle as battle
+
+    keys, inputs = [], []
+    monkeypatch.setattr(battle, "_manual_chain_ready", lambda scale: True)
+    monkeypatch.setattr(battle, "_safe_color_screenshot", lambda **kw: object())
+    monkeypatch.setattr(battle.time, "sleep", lambda t: None)
+    monkeypatch.setattr(battle.auto.input_handler, "key_press", keys.append)
+    monkeypatch.setattr(battle, "_click_winrate_and_start", lambda *args, **kw: inputs.append(kw))
+    states = iter(["select", "departed"])
+    monkeypatch.setattr(battle, "_submission_state", lambda *a, **kw: next(states))
+    assert battle._submit_battle_turn(1.0, preserve_manual_chain=True)
+    assert keys == ["return"]
+    assert inputs == [dict(use_damage=False, click_winrate=False)]

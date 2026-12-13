@@ -132,6 +132,11 @@ def follow(run_dir, stamp):
         _emit(f"{run_dir.name} {report['review']}")
         plan = next_launch(summary)
         resume_args = []
+        if recovery.loss_candidate(summary):
+            # The next child holds the controller lock and checks the actual
+            # entrance twice before initiating a different team.
+            plan = ("farm_hard", 3 - summary["team"])
+            resume_args = ["--check-after-loss", str(run_dir)]
         if summary.get("outcome") in recovery.INTERRUPTED:
             try:
                 info = recovery.checkpoint(run_dir, "farm_hard", summary.get("team"), "value")
@@ -147,7 +152,7 @@ def follow(run_dir, stamp):
             fcntl.flock(lock, fcntl.LOCK_EX)
             if free_lobby(stamp):
                 complete_daily_refills()
-            elif resume_args and still_authorized(stamp) and loop._runner_slot_available():
+            elif summary.get("outcome") in recovery.INTERRUPTED and still_authorized(stamp) and loop._runner_slot_available():
                 screen, rc = inspect_screen(display=":2", no_save=True)
                 if rc or not recovery.same_battle(info, screen, recovery.current_game_start()):
                     _emit("无法核对原战斗，保留现场")
@@ -155,7 +160,7 @@ def follow(run_dir, stamp):
             else:
                 _emit("调度状态已变或未回空闲大厅，保留现场")
                 return 0
-            if not plan:
+            if not plan or not still_authorized(stamp):
                 _emit("未满足下一轮启动条件，停止刷取")
                 return 0
             mode, team = plan
@@ -163,7 +168,7 @@ def follow(run_dir, stamp):
                 return loop.proceed()
             run_dir = OPS / time.strftime("farm_%Y%m%d_%H%M%S")
             run_dir.mkdir(exist_ok=False)
-            label = "原局恢复" if resume_args else "新局"
+            label = "原局恢复" if "--recover-from" in resume_args else "战败后核验入口" if resume_args else "新局"
             _emit(f"{label} {run_dir.name} 队伍 {team}")
             with run_dir.with_suffix(".log").open("x") as log:
                 runner = subprocess.Popen(

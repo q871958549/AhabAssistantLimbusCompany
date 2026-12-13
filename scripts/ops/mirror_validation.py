@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 import subprocess
 import sys
 import time
@@ -14,25 +13,11 @@ import psutil
 from PIL import Image
 
 from scripts.ops.game_runtime import BACKUPS, LOG_BYTES, STATE
+from scripts.ops.mirror_report import turn_evidence
 from scripts.ops.mirror_state import read_json, write_json
 from scripts.ops.watchdog_mirror import ROOT, scan_procs
 
-TURN = re.compile(rb"\[ExtremeBattle F(\d+) T\d+\] cols=.*?\(wave=([\d?/]+) game_turn=([\d?]+)\)")
 SOAK_SEC = 41 * 3600
-
-
-def read_turns(log_path: Path) -> dict[int, list[int]]:
-    """Only count comparable extreme-selection lines. Missing samples are not successful reads."""
-    counts = {}
-    if log_path.is_file():
-        with log_path.open("rb") as stream:
-            for line in stream:
-                if m := TURN.search(line):
-                    floor = int(m[1])
-                    bucket = counts.setdefault(floor, [0, 0])
-                    bucket[0] += int(b"?" not in m[2] + m[3])
-                    bucket[1] += 1
-    return counts
 
 
 def live_start():
@@ -168,6 +153,8 @@ def compare(ops, windows):
                 retry_samples=0,
                 readable=0,
                 sampled=0,
+                reassignments=0,
+                after_ego=0,
                 confirmed_net_starlight=[],
             ),
         )
@@ -178,9 +165,10 @@ def compare(ops, windows):
             if type(event.get("battle_restarts")) is int:
                 b["retries"] += event["battle_restarts"]
                 b["retry_samples"] += 1
-        seen, total = read_turns(run.with_suffix(".log")).get(key[3], (0, 0))
-        b["readable"] += seen
-        b["sampled"] += total
+        turns = turn_evidence(run.with_suffix(".log")).get(key[3], {})
+        b["sampled"] += turns.get("samples", 0)
+        for k in ("readable", "reassignments", "after_ego"):
+            b[k] += turns.get(k, 0)
         if (
             status == "completed"
             and isinstance(s.get("modules_after"), int)
@@ -194,6 +182,8 @@ def compare(ops, windows):
     for b in grouped.values():
         if not b["retry_samples"]:
             b["retries"] = None
+        if not b["sampled"]:
+            b["reassignments"] = b["after_ego"] = None
         b["settlements_per_hour"] = round(3600 * b["settlements"] / b["run_sec"], 3)
         b["turn_read_pct"] = round(100 * b["readable"] / b["sampled"], 1) if b["sampled"] else None
     return list(grouped.values())

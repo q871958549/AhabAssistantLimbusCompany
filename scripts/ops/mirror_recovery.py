@@ -109,8 +109,46 @@ def check_save(info, screen, *, dialog):
     return buttons[0]
 
 
-def enter_save(auto, info, out_dir, display):
-    """Check the entrance and progress separately. Never click a coordinate fallback."""
+def loss_candidate(summary):
+    """A failed run may warrant a read-only check of the entrance, never a presumed clear."""
+    balance = summary.get("entry_starlight")
+    modules = summary.get("modules_after")
+    return (
+        summary.get("mode") == "farm_hard"
+        and summary.get("starlight_preset") == "value"
+        and summary.get("team") in (1, 2)
+        and summary.get("outcome") == "hopeless_forfeit_failed"
+        and not summary.get("error_detail")
+        and summary.get("max_floor") == 5
+        and type(modules) is int and modules >= 10 and modules == summary.get("modules_before")
+        and type(balance) is int and 30 <= balance < 1100
+        and summary.get("starlight_after") is None
+        and any(e.get("floor") == 5 and e.get("stalled") for e in (summary.get("battle_events") or []))
+    )
+
+
+def check_empty_entrance(summary, screen):
+    check_screen(screen)
+    words = _words(screen)
+    width, height = screen["image_size"]
+    balances = [
+        i for i in screen["ocr_items"] if i["text"].isdigit()
+        and i["cx"] > width * 0.86 and 0.11 * height < i["cy"] < 0.20 * height
+    ]
+    if (
+        not loss_candidate(summary)
+        or screen["scene"] != "mirror_map"
+        or screen.get("floor_hint") is not None
+        or not {"西西弗之镜", "探索状态", "探索前", "进入"} <= set(words)
+        or any(t in "".join(words) for t in ("继续", "终止探索", "迷宫进度", "取消", "探索中", "[HARD]", "[EXTREME]"))
+        or len(balances) != 1 or (balances[0].get("score") or 0) < 0.85
+        or balances[0]["text"] != str(summary["entry_starlight"])
+    ):
+        raise RecoveryDenied("未能确认空存档和未扣费余额，停止换队")
+
+
+def enter_save(auto, info, out_dir, display, *, after_loss=False):
+    """After a loss, only verify a fresh entrance. Otherwise require the matching save."""
 
     def frame(stage):
         screen, rc = inspect_screen(display=display, save_path=out_dir / f"recover_{stage}.png", quiet=False)
@@ -130,10 +168,16 @@ def enter_save(auto, info, out_dir, display):
         raise RecoveryDenied("大厅被遮挡")
     if not auto.find_element("home/mirror_dungeons_assets.png", take_screenshot=True):
         click("home/drive_assets.png")
-    if frame("drive")["scene"] != "lobby":
-        raise RecoveryDenied("未到达驾驶席")
-    click("home/mirror_dungeons_assets.png")
-    check_save(info, frame("menu"), dialog=False)
+    menu = frame("drive")
+    if menu["scene"] == "lobby":
+        click("home/mirror_dungeons_assets.png")
+        menu = frame("menu")
+    if after_loss:
+        check_empty_entrance(info, menu)
+        auto.sleep(0.5)
+        check_empty_entrance(info, frame("empty"))
+        return
+    check_save(info, menu, dialog=False)
     click("mirror/road_to_mir/enter_assets.png")
     dialog = frame("dialog")
     pos = check_save(info, dialog, dialog=True)

@@ -2337,7 +2337,9 @@ def _submit_battle_turn(
         return True
 
     allow_winrate = not (preserve_manual_chain and same_turn_streak < 2)
-    if same_turn_streak >= 1:
+    if same_turn_streak >= 1 or preserve_manual_chain:
+        # A rejected manual chain is still on screen. Use the visible gear
+        # directly instead of repeating the same Enter before the fallback.
         _click_winrate_and_start(
             scale,
             use_damage=(same_turn_streak >= 2),

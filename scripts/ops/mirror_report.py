@@ -9,6 +9,31 @@ from pathlib import Path
 from scripts.ops.mirror_decisions import compact_decisions
 from scripts.ops.mirror_state import read_json, write_json
 
+TURN = re.compile(rb"\[ExtremeBattle F(\d+) T(\d+)\] cols=(.*?)\(wave=([\d?/]+) game_turn=([\d?]+)\)")
+
+
+def turn_evidence(path: Path) -> dict[int, dict]:
+    """Separate recorded inputs from HUD readings, repeat assignments and battle restarts."""
+    if not path.is_file():
+        return {}
+    counts = {}
+    prior = None
+    with path.open("rb") as stream:
+        for line in stream:
+            m = TURN.search(line)
+            if not m:
+                continue
+            floor, seq = int(m[1]), int(m[2])
+            bucket = counts.setdefault(floor, dict(samples=0, readable=0, reassignments=0, after_ego=0))
+            readable = b"?" not in m[4] + m[5]
+            bucket["samples"] += 1
+            bucket["readable"] += int(readable)
+            if readable and b" retry=1 " in m[3] and prior and prior[:4] == (floor, seq - 1, m[4], m[5]):
+                bucket["reassignments"] += 1
+                bucket["after_ego"] += int(prior[4])
+            prior = (floor, seq, m[4], m[5], bool(re.search(rb"\bego=[1-9]\d*\b", m[3])))
+    return counts
+
 
 def analyze(summary: dict, decisions: list[dict]) -> dict:
     elapsed = summary.get("elapsed_sec") or 0
@@ -64,7 +89,9 @@ def analyze(summary: dict, decisions: list[dict]) -> dict:
         ),
         "timings": {k: summary.get(k + "_total_time") for k in ("battle", "find_road", "shop", "event")},
         "slowest_battle": {
-            k: slow.get(k) for k in ("floor", "elapsed_sec", "last_wave_turn", "turn_advances", "interrupted_by")
+            k: slow.get(k) for k in (
+                "floor", "elapsed_sec", "last_wave_turn", "turn_advances", "verified_advances", "interrupted_by"
+            )
         },
         "battle_samples": len(events),
         "stalls": stalled if events else None,
@@ -87,6 +114,15 @@ def review_cycle(run_dir: Path, summary: dict) -> dict:
     try:
         data = analyze(summary, compact_decisions(run_dir, all_floors=True))
         report = {"run": run_dir.name, **data}
+        turns = turn_evidence(run_dir.with_suffix(".log"))
+        if turns:
+            report["turn_evidence"] = {str(f): b for f, b in turns.items()}
+            for floor, bucket in turns.items():
+                if bucket["reassignments"]:
+                    report["review"].append(
+                        f"第 {floor} 层同回合重新选牌 {bucket['reassignments']} 次，"
+                        f"其中 {bucket['after_ego']} 次紧跟 E.G.O 操作。"
+                    )
         dest = run_dir / "cycle_review.json"
         if read_json(dest) != report:
             write_json(dest, report)

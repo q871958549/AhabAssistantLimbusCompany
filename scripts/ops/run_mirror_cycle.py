@@ -518,6 +518,7 @@ def main() -> int:
     parser.add_argument("--start-floor", type=int, default=0)
     parser.add_argument("--resume-in-place", action="store_true")
     parser.add_argument("--recover-from", type=Path, help="Require the same saved dungeon after an interruption")
+    parser.add_argument("--check-after-loss", type=Path, help="Require an empty farm entrance after a failed boss")
     parser.add_argument("--min-modules", type=int, default=10)
     parser.add_argument("--max-minutes", type=float, default=55.0)
     parser.add_argument("--display", default=":2", help="Isolated X11 display (default: :2)")
@@ -527,6 +528,11 @@ def main() -> int:
         help="Output telemetry/screenshot directory (default: logs/ops/run_<timestamp>)",
     )
     args = parser.parse_args()
+    if args.check_after_loss and (
+        args.recover_from or args.resume_in_place or args.start_floor
+        or args.mode != "farm_hard" or args.starlight_preset != "value"
+    ):
+        parser.error("A loss check requires a fresh five-floor farm with the value preset")
     if args.recover_from and (args.resume_in_place or args.start_floor):
         parser.error("Recovery resolves its own floor and requires a verified save")
     args.min_modules = max(10, args.min_modules)
@@ -573,6 +579,16 @@ def _run_cycle(args: argparse.Namespace) -> int:
     shot_before = None
 
     resume = None
+    loss = None
+    if args.check_after_loss:
+        from scripts.ops.mirror_state import read_json
+        loss = read_json(args.check_after_loss / "cycle_summary.json")
+        if not recovery.loss_candidate(loss) or args.team != 3 - loss["team"]:
+            raise recovery.RecoveryDenied("上一局记录不支持换队")
+        initial, rc = recovery.inspect_screen(display=args.display, no_save=True, quiet=False)
+        if rc or initial["scene"] != "lobby":
+            raise recovery.RecoveryDenied("未确认战败后已回到大厅")
+        recovery.check_screen(initial)
     if args.recover_from:
         resume = recovery.checkpoint(args.recover_from, args.mode, args.team, args.starlight_preset)
         args.start_floor = resume["floor"]
@@ -701,6 +717,11 @@ def _run_cycle(args: argparse.Namespace) -> int:
     if resume and not args.resume_in_place:
         recovery.enter_save(auto, resume, out_dir, args.display)
         _emit(f"[RECOVERY] source={resume['source']} floor={args.start_floor} team={args.team}")
+    if loss:
+        if modules_before < loss["modules_after"]:
+            raise recovery.RecoveryDenied("战败后模块减少，保留现场")
+        recovery.enter_save(auto, loss, out_dir, args.display, after_loss=True)
+        _emit(f"[LOSS_CHECK] source={args.check_after_loss.name} empty entrance verified, team={args.team}")
 
     # In-memory Mirror configuration (never modify config.yaml)
     cfg.unsaved_set_value("hard_mirror", args.mode != "farm_normal")
