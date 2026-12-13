@@ -99,9 +99,9 @@ def watch_battles(mirror: Any, events: list[dict[str, Any]]) -> None:
             mirror._battle_budget = None
             heartbeat.battle_budget = None
         elapsed = mirror.battle_total_time - before
-        # Older standard battles lack a timeout flag. A full timeout window with
-        # zero verified turn advances is also evidence of a stalled dispatch.
-        turns = mirror.progress_heartbeat.progress_seq - before_seq
+        # Heartbeats measure controller activity. Only the separate battle
+        # budget verifies changes in the game's wave and turn counters.
+        updates = mirror.progress_heartbeat.progress_seq - before_seq
         flagged = bool(getattr(mirror, "_last_battle_stalled", False))
         confirmed = bool(budget.exit_scene) and not budget.expired
         recovered = flagged and confirmed
@@ -109,11 +109,11 @@ def watch_battles(mirror: Any, events: list[dict[str, Any]]) -> None:
             mirror._last_battle_stalled = False
             if hasattr(mirror, "_consecutive_battle_stalls"):
                 mirror._consecutive_battle_stalls = 0
-        stalled = budget.expired or (not interrupted and not confirmed and (flagged or (elapsed >= 1200 and turns == 0)))
+        stalled = budget.expired or (not interrupted and not confirmed and (flagged or (elapsed >= 1200 and updates == 0)))
         events.append({
             "floor": int(mirror.floor or 0),
             "elapsed_sec": round(elapsed, 2),
-            "turn_advances": turns,
+            "progress_updates": updates,
             **budget.evidence(time.time()),
             "recent_wave_turns": budget.recent_markers,
             "wave_resyncs": budget.resyncs,

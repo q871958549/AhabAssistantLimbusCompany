@@ -870,10 +870,11 @@ def test_fallback_reports_observed_turn_separately_from_submission_and_clears_on
         beat.record_turn_progress(scene="extreme_battle", floor=13, turn=37, action="fallback_turn_submit", now=t + 40)
         saved = review.read_json(beat.path)
         assert saved["battle"]["last_wave_turn"] == [2, 4, 28]
+        assert saved["battle"]["unconfirmed_wave_turn"] == [2, 4, 92]
         assert saved["battle"]["last_advance_age_sec"] == 20
         assert saved["battle"]["hard_limit_remaining_sec"] == 1760
         assert saved["battle"]["verified_advances"] == saved["progress_seq"] == 1
-        assert "turn 37" in saved["detail"]
+        assert saved["detail"] == "floor 13 fallback_turn_submit #37"
         assert not beat.record_turn_progress(scene="extreme_battle", floor=13, turn=37, now=t + 41)
         assert beat.snapshot(t + 50)["battle"]["last_advance_age_sec"] == 30
         assert beat.progress_seq == 1
@@ -883,10 +884,55 @@ def test_fallback_reports_observed_turn_separately_from_submission_and_clears_on
     cycle.watch_battles(mirror, events)
     mirror._fight()
     assert events[0]["last_wave_turn"] == (2, 4, 28)
+    assert events[0]["progress_updates"] == 1 and events[0]["unconfirmed_wave_turn"] == (2, 4, 92)
     assert events[0]["deadline_kind"] is None
     assert "battle" not in beat.snapshot()
     beat.mark_progress("shop", floor=13)
     assert "battle" not in review.read_json(beat.path)
+
+
+def test_sparse_f5_observations_do_not_change_time_limits_or_imply_turn_count(tmp_path):
+    # 17 heartbeat updates, four HUD samples and no verified incremental advance.
+    budget = cycle.BattleTimeBudget(0)
+    for at, observed in enumerate((2, 8, 12, 16), start=1):
+        budget.observe("1/1", str(observed), at * 130)
+    event = dict(budget.evidence(718), floor=5, elapsed_sec=717.56, progress_updates=17)
+    report = review.review_cycle(tmp_path, dict(outcome="completed", battle_events=[event]))
+    slow = report["slowest_battle"]
+    assert slow["last_wave_turn"] == [1, 1, 2] and slow["unconfirmed_wave_turn"] == [1, 1, 16]
+    assert slow["progress_updates"] == 17 and slow["verified_advances"] == 0
+    assert "turn_advances" not in slow
+    assert any("未通过连续校验" in note for note in report["review"])
+    assert report["stalls"] == 0
+    with pytest.raises(cycle.BattleDeadlineReached):
+        budget.check(0, 1200, 1200)
+    assert budget.deadline_kind == "stage_timeout"
+
+
+@pytest.mark.parametrize("latest,show", [
+    ([1, 1, 16], True), ((1, 1, 2), False), (None, False), ("1/1", False),
+    ([0, 1, 2], False), ([1, 1, False], False), ([4, 2, 1], False),
+])
+def test_legacy_activity_count_and_turn_readings_remain_distinct(tmp_path, latest, show):
+    event = dict(floor=5, elapsed_sec=718, turn_advances=17, last_wave_turn=(1, 1, 2),
+                 verified_advances=0, recent_wave_turns=[[1, 1, 2], latest])
+    snapshot = json.dumps(event)
+    report = review.review_cycle(tmp_path, dict(outcome="completed", battle_events=[event]))
+    slow = report["slowest_battle"]
+    assert slow["last_wave_turn"] == [1, 1, 2] and slow["progress_updates"] == 17
+    assert ("unconfirmed_wave_turn" in slow) is show
+    assert json.dumps(event) == snapshot
+
+
+def test_unconfirmed_marker_clears_after_two_consistent_reads():
+    budget = cycle.BattleTimeBudget(0)
+    budget.observe("1/1", "2", 10)
+    budget.observe("1/1", "16", 20)
+    assert budget.evidence(21)["unconfirmed_wave_turn"] == (1, 1, 16)
+    budget.observe("1/1", "17", 30)
+    verified = budget.evidence(31)
+    assert "unconfirmed_wave_turn" not in verified
+    assert verified["last_wave_turn"] == (1, 1, 17) and verified["verified_advances"] == 1
 
 
 def test_f11_cumulative_turns_across_waves_keep_a_live_battle_running():

@@ -8,7 +8,7 @@ import re
 import subprocess
 from pathlib import Path
 
-from scripts.ops.mirror_report import review_cycle
+from scripts.ops.mirror_report import review_cycle, valid_marker
 from scripts.ops.mirror_state import read_json, write_json
 from scripts.ops.run_mirror_cycle import repeated_stall
 
@@ -118,19 +118,13 @@ def save_case(run_dir: Path, summary: dict, commit: str | None, previous_issue: 
     review_cycle(run_dir, summary)
 
 
-def _valid_marker(value: object) -> bool:
-    return (isinstance(value, (list, tuple)) and len(value) == 3
-            and all(type(n) is int for n in value)
-            and 1 <= value[0] <= value[1] <= 10 and 1 <= value[2] <= 999)
-
-
 def _valid_wave_rosters(event: dict) -> bool:
     if "wave_rosters" not in event:
         return True
     rows = event["wave_rosters"]
     marker = event.get("last_wave_turn")
     retries = event.get("battle_restarts")
-    if not isinstance(rows, list) or not rows or not _valid_marker(marker) or type(retries) is not int:
+    if not isinstance(rows, list) or not rows or not valid_marker(marker) or type(retries) is not int:
         return False
     previous = (0, 0)
     keys = ("attempt", "wave", "first_turn", "last_turn", "first_visible", "last_visible")
@@ -145,7 +139,7 @@ def _valid_wave_rosters(event: dict) -> bool:
             return False
         if attempt >= retries:
             bound = marker if attempt == retries + 1 else event.get("last_restart_from")
-            if not _valid_marker(bound) or (wave, last) > (bound[0], bound[2]):
+            if not valid_marker(bound) or (wave, last) > (bound[0], bound[2]):
                 return False
         previous = (attempt, wave)
     return True
@@ -170,7 +164,7 @@ def _valid_battle_budget(event: dict) -> bool:
         return False
     advances, age = event.get("verified_advances"), event["last_advance_age_sec"]
     marker = event.get("last_wave_turn")
-    if type(advances) is not int or advances < 0 or (marker is not None and not _valid_marker(marker)):
+    if type(advances) is not int or advances < 0 or (marker is not None and not valid_marker(marker)):
         return False
     if advances:
         if marker is None or type(age) not in (int, float) or age < 0 or not math.isfinite(age):
@@ -185,7 +179,7 @@ def _valid_battle_budget(event: dict) -> bool:
         if type(retries) is not int or type(current) is not int or not 0 <= retries <= advances:
             return False
         if retries:
-            if not (1 <= current <= advances and _valid_marker(prior) and prior[1] == marker[1]):
+            if not (1 <= current <= advances and valid_marker(prior) and prior[1] == marker[1]):
                 return False
         elif prior is not None or current != advances:
             return False

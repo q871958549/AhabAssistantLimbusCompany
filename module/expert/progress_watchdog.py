@@ -197,9 +197,11 @@ class BattleTimeBudget:
         self._pending = None
 
     def evidence(self, now: float) -> dict[str, Any]:
-        """Expose only accepted HUD readings. Never advance a clock from a submission."""
+        """Keep unmatched observations separate from the marker used by the clock."""
+        raw = self.recent_markers[-1] if self.recent_markers else None
         return {
             "last_wave_turn": self.last_marker,
+            **({"unconfirmed_wave_turn": raw} if raw and raw != self.last_marker else {}),
             "verified_advances": self.advances,
             "battle_restarts": self.restarts,
             "last_restart_from": self.last_restart_from,
@@ -433,7 +435,7 @@ class ProgressHeartbeat:
         now: float | None = None,
         max_single_battle_sec: float = BATTLE_HARD_LIMIT_SEC,
     ) -> bool:
-        """Record verified in-combat turn progress.
+        """Record controller activity. The supplied sequence is not a HUD turn number.
 
         Advances progress sequence and refreshes `last_progress_at` ONLY when:
         1. Single-battle elapsed duration has not exceeded `max_single_battle_sec` (anti-infinite cap);
@@ -487,7 +489,7 @@ class ProgressHeartbeat:
         if frame_sig:
             self._last_battle_sig = frame_sig
 
-        detail = f"floor {cur_floor} turn {turn} ({action})"
+        detail = f"floor {cur_floor} {action} #{turn}"
         self.mark_progress(
             scene=scene,
             floor=cur_floor,

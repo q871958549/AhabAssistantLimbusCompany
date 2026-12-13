@@ -35,6 +35,31 @@ def turn_evidence(path: Path) -> dict[int, dict]:
     return counts
 
 
+def valid_marker(value: object) -> bool:
+    return (isinstance(value, (list, tuple)) and len(value) == 3
+            and all(type(n) is int for n in value)
+            and 1 <= value[0] <= value[1] <= 10 and 1 <= value[2] <= 999)
+
+
+def _slow_battle(event: dict, notes: list[str]) -> dict:
+    result = {k: event.get(k) for k in ("floor", "elapsed_sec", "verified_advances", "interrupted_by")}
+    # Older summaries called the heartbeat delta "turn_advances".
+    result["progress_updates"] = event.get("progress_updates", event.get("turn_advances"))
+    accepted = event.get("last_wave_turn")
+    result["last_wave_turn"] = list(accepted) if valid_marker(accepted) else None
+    raw = event.get("unconfirmed_wave_turn")
+    history = event.get("recent_wave_turns")
+    if raw is None and isinstance(history, (tuple, list)) and history:
+        raw = history[-1]
+    if valid_marker(raw) and list(raw) != result["last_wave_turn"]:
+        result["unconfirmed_wave_turn"] = list(raw)
+        notes.append(
+            f"最慢战斗末次识别到第 {raw[0]}/{raw[1]} 波第 {raw[2]} 回合，未通过连续校验。"
+            "进度上报次数不能用于推算回合数。"
+        )
+    return result
+
+
 def analyze(summary: dict, decisions: list[dict]) -> dict:
     elapsed = summary.get("elapsed_sec") or 0
     fighting = summary.get("battle_total_time") or 0
@@ -53,6 +78,7 @@ def analyze(summary: dict, decisions: list[dict]) -> dict:
     ]
     failed_packs = [r["floor"] for r in decisions if (r.get("pack_exit") or {}).get("left_screen") is False]
     notes = []
+    slowest = _slow_battle(slow, notes)
     incomplete_timing = summary.get("outcome") == "timeout" and not events
     partial = events[-1] if events and events[-1].get("interrupted_by") == "cycle_timeout" else None
     if partial:
@@ -99,11 +125,7 @@ def analyze(summary: dict, decisions: list[dict]) -> dict:
             else None
         ),
         "timings": {k: summary.get(k + "_total_time") for k in ("battle", "find_road", "shop", "event")},
-        "slowest_battle": {
-            k: slow.get(k) for k in (
-                "floor", "elapsed_sec", "last_wave_turn", "turn_advances", "verified_advances", "interrupted_by"
-            )
-        },
+        "slowest_battle": slowest,
         "battle_samples": len(events),
         "battle_observations": {
             k: telemetry.get(k) for k in ("defeats", "roster_reads", "roster_samples", "casualty_samples")
