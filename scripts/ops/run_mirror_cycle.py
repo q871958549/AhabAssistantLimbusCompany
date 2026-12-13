@@ -192,37 +192,42 @@ def _detect_in_dungeon_resume_scene() -> str | None:
     rt = _load_runtime()
     shot_fn = rt.get("ScreenShot")
     shot = shot_fn.take_screenshot(gray=False) if shot_fn else None
-    if shot is not None:
-        try:
-            rgb = shot.convert("RGB") if hasattr(shot, "convert") else shot
-            arr = rt["np"].asarray(rgb)
-            if arr.ndim >= 2 and arr.size > 0:
-                bgr = arr[:, :, ::-1].copy()
-                from module.expert.screen_state import classify_mirror_screen
-
-                state = classify_mirror_screen(bgr)
-                _sync_zh_language_from_tokens(getattr(state, "ocr_tokens", ()), rt.get("path_manager"))
-                valid_scenes = {
-                    "ego_gift",
-                    "reward_card",
-                    "theme_pack",
-                    "shop",
-                    "event",
-                    "battle_select",
-                    "battle_detail_drawer",
-                    "map_road",
-                    "challenge_constraints",
-                }
-                if state.scene in valid_scenes:
-                    return state.scene
-        except Exception as exc:
-            _emit(f"[AUTO_RESUME] classify_mirror_screen detection error: {exc}")
+    if shot is None:
+        return None
+    try:
+        rgb = shot.convert("RGB") if hasattr(shot, "convert") else shot
+        arr = rt["np"].asarray(rgb)
+        if arr.ndim != 3 or arr.shape[2] != 3 or not arr.size:
+            return None
+    except (TypeError, ValueError, OSError) as exc:
+        _emit(f"[AUTO_RESUME] invalid capture: {exc}")
+        return None
 
     try:
-        auto_mod = rt.get("auto")
-        if auto_mod and auto_mod.find_element("mirror/theme_pack/feature_theme_pack_assets.png"):
+        from module.expert.screen_state import classify_mirror_screen
+
+        state = classify_mirror_screen(arr[:, :, ::-1].copy())
+        _sync_zh_language_from_tokens(getattr(state, "ocr_tokens", ()), rt.get("path_manager"))
+        if state.scene in {
+            "ego_gift", "reward_card", "theme_pack", "shop", "event", "battle_select",
+            "battle_detail_drawer", "map_road", "challenge_constraints",
+        }:
+            return state.scene
+        if state.scene != "unknown":
+            return None
+    except Exception as exc:
+        _emit(f"[AUTO_RESUME] classify_mirror_screen detection error: {exc}")
+
+    # ScreenShot does not populate the automation cache. Matching against a
+    # prior pack on a live lobby would incorrectly skip the module gate.
+    auto_mod = rt.get("auto")
+    if auto_mod is None:
+        return None
+    try:
+        auto_mod.screenshot = rgb.convert("L") if hasattr(rgb, "convert") else rgb
+        if auto_mod.find_element("mirror/theme_pack/feature_theme_pack_assets.png"):
             return "theme_pack"
-        if auto_mod and auto_mod.find_element("mirror/road_in_mir/acquire_ego_gift_card.png", threshold=0.68):
+        if auto_mod.find_element("mirror/road_in_mir/acquire_ego_gift_card.png", threshold=0.68):
             return "ego_gift"
     except Exception as exc:
         _emit(f"[AUTO_RESUME] template detection error: {exc}")
@@ -562,7 +567,6 @@ def _run_cycle(args: argparse.Namespace) -> int:
 
     rt = _load_runtime()
     auto = rt["auto"]
-    ScreenShot = rt["ScreenShot"]
     cfg = rt["cfg"]
     screen = rt["screen"]
     ocr = rt["ocr"]
@@ -634,35 +638,35 @@ def _run_cycle(args: argparse.Namespace) -> int:
                         _emit(f"[AUTO_RESUME] 读取 floor 提示异常 (将由 Mirror.run 自检): {e}")
 
     if args.resume_in_place:
-        auto.take_screenshot()
+        shot_resume = auto.take_screenshot(gray=False)
+        if shot_resume is None:
+            raise recovery.RecoveryDenied("续局前未取得新画面，保留现场")
+        shot_resume.save(out_dir / "resume_before.png")
         # 主题卡包页（选择N层主题卡包）：游戏停在选包界面，直接交由 Mirror.run() 主循环接管，
         # 不走 _ensure_in_lobby()，避免把副本进度踢回大厅。
         if auto.find_element("mirror/theme_pack/feature_theme_pack_assets.png"):
             _emit("[RESUME_IN_PLACE] Detected theme-pack page; handing over to Mirror.run() without lobby reset")
         else:
-            shot_resume = ScreenShot.take_screenshot(gray=False)
-            if shot_resume is not None:
-                shot_resume.save(out_dir / "resume_before.png")
-                r_res = ocr.run(np.asarray(shot_resume.convert("RGB")))
-                r_txts_raw = getattr(r_res, "txts", None)
-                r_boxes_raw = getattr(r_res, "boxes", None)
-                r_txts = [str(t).strip() for t in r_txts_raw] if r_txts_raw is not None else []
-                r_boxes = list(r_boxes_raw) if r_boxes_raw is not None else []
-                _sync_zh_language_from_tokens(r_txts, path_manager)
-                if any(k in " ".join(r_txts) for k in ("迷宫进度", "Dungeon Progress")):
-                    cont_pos = None
-                    for t_it, b_it in zip(r_txts, r_boxes):
-                        if t_it in {"继续", "Continue"}:
-                            cont_pos = (
-                                int(round(sum(float(p[0]) for p in b_it) / len(b_it))),
-                                int(round(sum(float(p[1]) for p in b_it) / len(b_it))),
-                            )
-                            break
-                    if cont_pos is None:
-                        raise recovery.RecoveryDenied("未读到继续按钮，保留进度页")
-                    auto.mouse_click(cont_pos[0], cont_pos[1])
-                    _emit(f"[RESUME_IN_PLACE] Dismissed pause dialog via 继续 pos={cont_pos}")
-                    time.sleep(0.8)
+            r_res = ocr.run(np.asarray(shot_resume.convert("RGB")))
+            r_txts_raw = getattr(r_res, "txts", None)
+            r_boxes_raw = getattr(r_res, "boxes", None)
+            r_txts = [str(t).strip() for t in r_txts_raw] if r_txts_raw is not None else []
+            r_boxes = list(r_boxes_raw) if r_boxes_raw is not None else []
+            _sync_zh_language_from_tokens(r_txts, path_manager)
+            if any(k in " ".join(r_txts) for k in ("迷宫进度", "Dungeon Progress")):
+                cont_pos = None
+                for t_it, b_it in zip(r_txts, r_boxes):
+                    if t_it in {"继续", "Continue"}:
+                        cont_pos = (
+                            int(round(sum(float(p[0]) for p in b_it) / len(b_it))),
+                            int(round(sum(float(p[1]) for p in b_it) / len(b_it))),
+                        )
+                        break
+                if cont_pos is None:
+                    raise recovery.RecoveryDenied("未读到继续按钮，保留进度页")
+                auto.mouse_click(cont_pos[0], cont_pos[1])
+                _emit(f"[RESUME_IN_PLACE] Dismissed pause dialog via 继续 pos={cont_pos}")
+                time.sleep(0.8)
     if not args.resume_in_place:
         modules_before, stam_cur, stam_max, shot_before = _lobby_snapshot(out_dir, "before")
 

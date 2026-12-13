@@ -17,6 +17,92 @@ from scripts.ops import relaunch_and_login as login
 from scripts.ops.mirror_state import read_json, write_json
 
 
+@pytest.mark.parametrize("scene,frame_value,expected,scans", [
+    ("unknown", 0, None, 2),
+    ("unknown", 1, "theme_pack", 1),
+    ("unknown", 2, "ego_gift", 2),
+    ("exception", 2, "ego_gift", 2),
+    ("settlement", 1, None, 0),
+    ("shop", 1, "shop", 0),
+    ("unknown", None, None, 0),
+    ("unknown", "empty", None, 0),
+])
+def test_resume_templates_use_only_the_captured_frame(monkeypatch, scene, frame_value, expected, scans):
+    import numpy as np
+    from PIL import Image
+
+    from module.expert import screen_state
+    from scripts.ops import run_mirror_cycle as cycle
+
+    captures, matches = [], []
+    stale = Image.new("L", (100, 56), 1 if frame_value != 1 else 0)
+    auto = SimpleNamespace(screenshot=stale)
+
+    def sample(gray):
+        captures.append(gray)
+        if frame_value == "empty":
+            return np.zeros((0, 0, 3), np.uint8)
+        return None if frame_value is None else Image.new("RGB", (100, 56), (frame_value,) * 3)
+
+    def classify(arr):
+        assert arr[0, 0].tolist() == [frame_value] * 3
+        if scene == "exception":
+            raise ValueError("unavailable")
+        return SimpleNamespace(scene=scene)
+
+    def match(path, **kwargs):
+        assert auto.screenshot is not stale
+        value = auto.screenshot.getpixel((0, 0))
+        matches.append(value)
+        return value == (1 if "theme_pack" in path else 2)
+
+    auto.find_element = match
+    monkeypatch.setattr(screen_state, "classify_mirror_screen", classify)
+    monkeypatch.setattr(cycle, "_load_runtime", lambda: dict(
+        auto=auto, np=np, ScreenShot=SimpleNamespace(take_screenshot=sample),
+    ))
+    assert cycle._detect_in_dungeon_resume_scene() == expected
+    assert captures == [False] and matches == [frame_value] * scans
+
+
+@pytest.mark.parametrize("available", [True, False])
+def test_in_place_resume_uses_one_fresh_frame_or_stops(monkeypatch, tmp_path, available):
+    import numpy as np
+    from PIL import Image
+
+    from scripts.ops import run_mirror_cycle as cycle
+
+    monkeypatch.setenv("AALC_ISOLATED_DISPLAY", ":2")
+    captures = []
+    shot = Image.new("RGB", (100, 56), (2, 3, 4))
+
+    def sample(gray):
+        captures.append(gray)
+        return shot if available else None
+
+    class ReadFrame(Exception):
+        pass
+
+    def recognize(frame):
+        assert frame[0, 0].tolist() == [2, 3, 4]
+        raise ReadFrame
+
+    auto = SimpleNamespace(input_handler=SimpleNamespace(prepare=lambda: None), take_screenshot=sample,
+                           find_element=lambda path: False)
+    monkeypatch.setattr(cycle, "_load_runtime", lambda: dict(
+        auto=auto, np=np, cfg=SimpleNamespace(), ocr=SimpleNamespace(run=recognize),
+        screen=SimpleNamespace(init_handle=lambda: None), make_enkephalin_module=None,
+        mirror_module=None, Mirror=None, path_manager=SimpleNamespace(initialize_paths=lambda **kw: None),
+    ))
+    monkeypatch.setattr(cycle, "_attach_stdout_logger", lambda: None)
+    args = SimpleNamespace(display=":2", resume_in_place=True, out_dir=tmp_path, check_after_loss=None,
+                           recover_from=None)
+    with pytest.raises(ReadFrame if available else recovery.RecoveryDenied):
+        cycle._run_cycle(args)
+    assert captures == [False]
+    assert (tmp_path / "resume_before.png").is_file() == available
+
+
 def test_renderer_switch_and_safe_local_log_path(tmp_path):
     target = tmp_path / "x y.pipe"
     forced = runtime.player_args("d3d11", target)
