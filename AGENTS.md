@@ -1,8 +1,13 @@
-# AALC Orca & Local Qwen4 Ops Guide
+# AALC development and operations
 
-Local-first runbook for OpenCode / Qwen4 inside Orca IDE. Keep context lean (`64K` gaming window) and escalate to Cloud only on strict triggers.
+## Cross-client handover
+- For analysis only, report evidence without edits or delivery. Honor a task-specific no-push instruction. A previous task never grants permission to publish a release.
+- Before resuming, verify the branch, working tree, running job and latest cycle report. A live runner keeps ownership. Reuse its results and never start a second run from a stale handover.
+- Record the goal, verified work, evidence, remaining step and restrictions in the private task checkpoint. Never include a transcript or machine-specific state in a commit.
+- Apply the shared safeguards and verification steps below to every client. The local model names, context window and escalation triggers in sections 1 and 5 apply only to the local OpenCode worker.
 
-## 1. Model Discipline (Qwen4 via `cadence-local`)
+## 1. Local worker only (Qwen4 via `cadence-local`)
+Keep the local gaming window lean (`64K`) and escalate only on the triggers in section 5.
 - **Status / logs / probe**: `qwen4-35b-a3b-fast`
 - **Ops runs / single-file edits / tests**: `qwen4-35b-a3b`
 - **Battle stall / OCR root-cause**: `qwen4-35b-a3b-think`
@@ -11,7 +16,7 @@ Local-first runbook for OpenCode / Qwen4 inside Orca IDE. Keep context lean (`64
 
 ## 2. Hard Guardrails
 - **NEVER** modify or commit `config.yaml` or `pyproject.toml`.
-- **Autonomous Delivery (`agent-delivery-kit`)**: After any code or ops fix passes local verification (`ruff`, `pytest`, `cargo test`, `replay_harness`), **automatically stage, commit (conventional commits), and `git push origin linux-support`** without asking the user to manually commit or push.
+- **Autonomous Delivery (`agent-delivery-kit`)**: For authorized routine delivery, after a code or ops fix passes local verification (`ruff`, `pytest`, `cargo test`, `replay_harness`), **automatically stage only the task's files, commit (conventional commits), and `git push origin linux-support`** without asking the user to manually commit or push.
 - **Push Redlines**: **NEVER** force-push; **NEVER** push to `upstream` (`KIYI671`), only to fork `origin` (`q871958549`); **NEVER** modify or commit `config.yaml`, `pyproject.toml`, `scratch/`, `logs/`, or `recordings/`.
 - **Daily stamina**: use at most three Lunacy refills total per game day (26, 52, 78). Count any prior purchases. Verify the quoted price and balance, then convert stamina to modules. Never purchase a fourth refill or use boxes.
 - **NEVER** click `放弃` / `Abandon` manually or blindly accept unknown modals (automated abort is restricted to `ExtremeBattle`'s `hopeless_settle` path).
@@ -45,7 +50,7 @@ Local-first runbook for OpenCode / Qwen4 inside Orca IDE. Keep context lean (`64
 - Dry-run frame overlay calibration: `.venv/bin/python -m module.expert.calibration --dryrun`
 - Digest large logs before reading: `aalc-triage <log_or_dir>`
 
-## 5. Escalation to Cloud (Gemini Ultra Quota Guard)
+## 5. Local worker escalation (Gemini Ultra Quota Guard)
 Stay 100% local unless ANY trigger fires:
 1. **2 consecutive local fix/test attempts fail** on the same issue.
 2. `inspect_screen.py` reports `scene: unknown` or a new UI / missing template needs visual inspection.
@@ -61,6 +66,6 @@ Before escalating, write a `<= 10`-line problem brief (symptom, exact failing te
 ## 7. Closed Loop: Ops (执行官) ↔ Analyst (分析官)
 - **Every Mirror run**: Review `cycle_review.json` for the slowest battles, retries, pack choices, routes, and confirmed shop charges before continuing. Remove redundant work without treating an attempted input as a confirmed outcome.
 - **Execution to Triage**: After each 15F mirror dungeon cycle completes, `执行官` (OpenCode Qwen4) gathers run summaries, metrics, and anomaly logs and hands them over to `分析官` (Antigravity).
-- **Optimization to Deployment**: `分析官` investigates root causes, applies fixes, verifies regression gates (`ruff`, `pytest`, Rust/replay tests), and automatically stages, commits, and pushes to `origin linux-support`.
+- **Optimization to Deployment**: `分析官` investigates root causes, applies fixes, verifies regression gates (`ruff`, `pytest`, Rust/replay tests), and for authorized delivery automatically stages only its own changes, commits, and pushes to `origin linux-support`.
 - **Immediate Re-use**: `执行官` pulls or immediately consumes the latest verified code on `linux-support` for the subsequent 15F run, closing the continuous marathon loop without user intervention.
 
