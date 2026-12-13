@@ -64,7 +64,7 @@ def repeated_stall(events: list[dict[str, Any]]) -> bool:
     )
 
 
-def watch_battles(mirror: Any, events: list[dict[str, Any]]) -> None:
+def watch_battles(mirror: Any, events: list[dict[str, Any]], *, on_record=None) -> None:
     """Count one dispatch including any fallback as a single battle."""
     fight = mirror._fight
 
@@ -123,6 +123,11 @@ def watch_battles(mirror: Any, events: list[dict[str, Any]]) -> None:
             "stalled": stalled,
             **({"interrupted_by": "cycle_timeout"} if interrupted else {}),
         })
+        if on_record is not None:
+            try:
+                on_record()
+            except (OSError, TypeError, ValueError) as exc:
+                logging.warning("未能保存换版前战斗记录，继续保留内存战报 %s", exc)
         if cycle_limit is not None:
             raise cycle_limit
         if repeated_stall(events):
@@ -849,7 +854,6 @@ def _run_cycle(args: argparse.Namespace) -> int:
     m.progress_heartbeat.mark_progress("start", floor=m.floor, detail="Cycle started")
     battle_events: list[dict[str, Any]] = []
     m.expert_advisor.decision_ledger = DecisionLedger(out_dir)
-    watch_battles(m, battle_events)
 
     provisional_summary = {
         "recovery": resume,
@@ -872,6 +876,14 @@ def _run_cycle(args: argparse.Namespace) -> int:
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
     write_json(out_dir / "cycle_summary.json", provisional_summary)
+
+    def persist_fights():
+        # A Linux in-place reload retires the previous runner between scenes,
+        # before its normal terminal report. Save once per dispatch, never per frame.
+        provisional_summary.update(battle_events=battle_events, battle_total_time=round(m.battle_total_time, 2))
+        write_json(out_dir / "cycle_summary.json", provisional_summary)
+
+    watch_battles(m, battle_events, on_record=persist_fights if args.mode == "endless_15f" else None)
     m.check_opening = lambda value: recovery.record_opening(
         provisional_summary, value, out_dir, args.display, resuming=bool(resume or args.resume_in_place or args.start_floor)
     )

@@ -206,10 +206,71 @@ def analyze(summary: dict, decisions: list[dict], *, settlement: dict | None = N
     }
 
 
+def _reload_chain(run: Path, summary: dict) -> list[Path]:
+    """Follow only adjacent, verified in-place handoffs. A save recovery has its own report."""
+    from scripts.ops.mirror_recovery import _previous_run
+
+    chain = []
+    try:
+        while (run.parent.name == "mirror_loop" and re.fullmatch(r"run_\d{8}_\d{6}", run.name)
+               and summary.get("advisor_source") and not summary.get("recovery")
+               and summary.get("mode") == "endless_15f" and summary.get("team") == 2
+               and summary.get("starlight_preset") == "full_3"):
+            prior = _previous_run(run)
+            if not prior or prior.is_symlink() or prior.name != summary["advisor_source"]:
+                break
+            saved = read_json(prior / "cycle_summary.json")
+            beat = read_json(prior / "last_progress.json")
+            floor, modules, stars = summary["start_floor"], summary["modules_before"], summary["entry_starlight"]
+            landing = (run / "resume_before.png").stat().st_mtime
+            end = beat["last_progress_at"]
+            if (saved.get("outcome") != "running" or saved.get("modules_after") is not None
+                    or saved.get("starlight_after") is not None
+                    or any(saved.get(k) != summary[k] for k in (
+                        "mode", "team", "starlight_preset", "modules_before", "entry_starlight"))
+                    or type(modules) is not int or modules < 10 or modules != beat.get("modules_before")
+                    or type(stars) is not int or stars < 1100
+                    or type(floor) is not int or not 1 <= floor <= 15 or beat.get("floor") != floor
+                    or beat.get("scene") not in ("theme_pack", "search_road", "shop")
+                    or beat.get("progress_seq", 0) < 2 or beat.get("last_touch_at") != end
+                    or not 0 < beat["started_at"] <= end <= landing <= end + 30):
+                break
+            chain.append(prior)
+            run, summary = prior, saved
+    except (OSError, TypeError, KeyError, ValueError):
+        pass
+    return chain[::-1]
+
+
+def _reload_segment(run: Path) -> dict:
+    """Keep observations from a retired process separate from this run's settlement."""
+    saved = read_json(run / "cycle_summary.json")
+    beat = read_json(run / "last_progress.json")
+    data = analyze(saved, compact_decisions(run, all_floors=True))
+    segment = dict(run=run.name, through_floor=beat["floor"], **{
+        k: data[k] for k in ("decisions", "route_fallbacks", "shop_discrepancies", "unconfirmed_debits")
+    })
+    if saved.get("battle_events"):
+        segment.update({k: data[k] for k in ("battle_samples", "slowest_battle", "stalls", "restarts")})
+    else:
+        # Legacy heartbeats retain only a suffix. Neither the first visible
+        # fight nor the longest visible one is necessarily the first/longest overall.
+        segment["recent_dispatches"] = [
+            {"floor": t["floor"], "seconds": t["duration_sec"]}
+            for t in beat.get("recent_transitions", [])
+            if t.get("scene") in ("battle", "extreme_battle")
+            and type(t.get("duration_sec")) in (int, float) and 0 < t["duration_sec"] < math.inf
+        ]
+    turns = turn_evidence(run.with_suffix(".log"))
+    if turns:
+        segment["turn_evidence"] = {str(f): bucket for f, bucket in turns.items()}
+    return segment
+
+
 def _review_sources(run_dir: Path) -> list | None:
     """Check the local files that affect decisions, turn evidence and settlement timing."""
     names = ("cycle_summary.json", "floor_decisions.json", "last_progress.json", "reward_offer.png",
-             "reward_pending_total.png", "verified_reward.png", "lobby_after.png")
+             "reward_pending_total.png", "verified_reward.png", "lobby_after.png", "resume_before.png")
     stamps = []
     for path in [run_dir.with_suffix(".log"), *(run_dir / name for name in names)]:
         try:
@@ -219,6 +280,18 @@ def _review_sources(run_dir: Path) -> list | None:
         except OSError:
             return None
         stamps.append((path.name, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns))
+    return stamps
+
+
+def _all_review_sources(run_dir, chain):
+    stamps = _review_sources(run_dir)
+    if stamps is None:
+        return None
+    for prior in chain:
+        earlier = _review_sources(prior)
+        if earlier is None:
+            return None
+        stamps.append((prior.name, earlier))
     return stamps
 
 
@@ -234,7 +307,8 @@ def review_cycle(run_dir: Path, summary: dict, *, reuse: bool = False) -> dict:
         return {}
     try:
         dest = run_dir / "cycle_review.json"
-        sources = _review_sources(run_dir)
+        chain = _reload_chain(run_dir, summary)
+        sources = _all_review_sources(run_dir, chain)
         previous = read_json(dest)
         if reuse and sources is not None and previous.get("run") == run_dir.name:
             key = previous.get("review_key")
@@ -245,6 +319,12 @@ def review_cycle(run_dir: Path, summary: dict, *, reuse: bool = False) -> dict:
         data = analyze(summary, compact_decisions(run_dir, all_floors=True),
                        settlement=settlement_timing(run_dir, summary))
         report = {"run": run_dir.name, **data}
+        if chain:
+            try:
+                report["before_reload"] = [_reload_segment(prior) for prior in chain]
+            except (TypeError, ValueError, OSError, AttributeError, KeyError) as exc:
+                logging.warning("无法核实换版前战报，仅保留当前段 %s", exc)
+                sources = None
         turns = turn_evidence(run_dir.with_suffix(".log"))
         if turns:
             report["turn_evidence"] = {str(f): b for f, b in turns.items()}
@@ -254,7 +334,8 @@ def review_cycle(run_dir: Path, summary: dict, *, reuse: bool = False) -> dict:
                         f"第 {floor} 层同回合重新选牌 {bucket['reassignments']} 次，"
                         f"其中 {bucket['after_ego']} 次紧跟 E.G.O 操作。"
                     )
-        if sources is not None and sources == _review_sources(run_dir):
+        if (sources is not None and chain == _reload_chain(run_dir, summary)
+                and sources == _all_review_sources(run_dir, chain)):
             report["review_key"] = _review_key(summary, sources, report)
         if previous != report:
             write_json(dest, report)

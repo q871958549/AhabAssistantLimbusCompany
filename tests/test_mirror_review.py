@@ -1,6 +1,7 @@
 """Offline replay for a stalled floor, unavailable capacity and review receipts."""
 
 import json
+import os
 from pathlib import Path
 from subprocess import CompletedProcess, TimeoutExpired
 from types import SimpleNamespace
@@ -8,11 +9,128 @@ from types import SimpleNamespace
 import pytest
 
 from scripts.ops import mirror_loop as loop
+from scripts.ops import mirror_report as report
 from scripts.ops import mirror_review as review
 from scripts.ops import run_mirror_cycle as cycle
 
 BASE = "a" * 40
 FIX = "b" * 40
+
+
+def test_in_place_battle_save_runs_only_after_fight_and_never_retries_on_io_error():
+    seen = []
+    events = []
+    mirror = SimpleNamespace(floor=8, battle_total_time=0, progress_heartbeat=SimpleNamespace(progress_seq=0))
+
+    def fight():
+        mirror.progress_heartbeat.progress_seq += 5
+        mirror.battle_total_time += 11
+        return True
+
+    def snapshot():
+        seen.append((len(events), events[-1]["elapsed_sec"], events[-1]["progress_updates"]))
+        raise OSError("disk write failed")
+
+    mirror._fight = fight
+    cycle.watch_battles(mirror, events, on_record=snapshot)
+    assert not seen and mirror._fight() and mirror._fight()
+    assert seen == [(1, 11, 5), (2, 11, 5)]
+
+
+def _reload_fixtures(tmp_path):
+    from scripts.ops.mirror_decisions import DecisionLedger
+
+    first, middle, last = [tmp_path / "mirror_loop" / f"run_20261214_0{k}1000" for k in (3, 4, 5)]
+    shared = dict(team=2, mode="endless_15f", starlight_preset="full_3", modules_before=100, entry_starlight=1233)
+    for index, run in enumerate((first, middle)):
+        saved = dict(shared, outcome="running", start_floor=5 + index, max_floor=5 + index)
+        if index:
+            saved.update(advisor_source=first.name, battle_events=[
+                dict(floor=6, elapsed_sec=221, battle_restarts=2, stalled=True, verified_advances=5),
+                dict(floor=7, elapsed_sec=110, battle_restarts=0),
+            ])
+        review.write_json(run / "cycle_summary.json", saved)
+        review.write_json(run / "last_progress.json", dict(
+            floor=6 + index, started_at=100 + 100 * index, last_progress_at=190 + 100 * index,
+            last_touch_at=190 + 100 * index, modules_before=100, progress_seq=32, scene="search_road",
+            recent_transitions=[dict(scene="battle", floor=6, duration_sec=52),
+                                dict(scene="battle", floor=6, duration_sec=None),
+                                dict(scene="shop", floor=6, duration_sec=43)],
+        ))
+        ledger = DecisionLedger(run)
+        ledger.record(6 + index, "shop_open", amount=3506)
+        ledger.record(6 + index, "shop_close", amount=3506)
+    for run, stamp in ((middle, 192), (last, 292)):
+        run.mkdir(parents=True, exist_ok=True)
+        shot = run / "resume_before.png"
+        shot.touch()
+        os.utime(shot, (stamp, stamp))
+    final = dict(shared, advisor_source=middle.name, outcome="completed", start_floor=7, max_floor=15,
+                 modules_after=95, battle_events=[dict(floor=15, elapsed_sec=190, battle_restarts=0)])
+    review.write_json(last / "cycle_summary.json", final)
+    return first, middle, last, final
+
+
+def test_verified_reloads_retain_earlier_evidence_without_counting_it_as_another_clear(tmp_path, monkeypatch):
+    first, middle, last, summary = _reload_fixtures(tmp_path)
+    current = report.review_cycle(last, summary)
+    older, recent = current["before_reload"]
+    assert [older["run"], recent["run"]] == [first.name, middle.name]
+    assert older["recent_dispatches"] == [dict(floor=6, seconds=52)]
+    assert "battle_samples" not in older and "stalls" not in older and "restarts" not in older
+    assert recent["battle_samples"] == 2 and recent["stalls"] == 1 and recent["restarts"] == 2
+    assert recent["slowest_battle"]["elapsed_sec"] == 221 and recent["decisions"][0]["floor"] == 7
+    assert current["battle_samples"] == 1 and current["slowest_battle"]["floor"] == 15
+    assert current["restarts"] == 0 and current["resources"]["modules_after"] == 95
+    for run in (first, middle):
+        assert review.read_json(run / "cycle_summary.json")["outcome"] == "running"
+        assert not (run / "cycle_review.json").exists()
+    with monkeypatch.context() as patch:
+        patch.setattr(report, "_reload_segment", lambda *a: pytest.fail("duplicate review"))
+        assert report.review_cycle(last, summary, reuse=True) == current
+    (middle / "floor_decisions.json").unlink()
+    updated = report.review_cycle(last, summary, reuse=True)
+    assert updated["before_reload"][-1]["decisions"] == [] and updated["review_key"] != current["review_key"]
+    (middle / "resume_before.png").unlink()
+    assert len(report.review_cycle(last, summary, reuse=True)["before_reload"]) == 1
+
+
+@pytest.mark.parametrize("fault", ["recovery", "floor", "team", "balance", "stars", "source", "settled", "active",
+                                    "unknown", "late", "gap", "another_game", "unreadable", "mismatch"])
+def test_ambiguous_reloads_cannot_contaminate_the_last_battle_report(tmp_path, fault):
+    first, middle, last, summary = _reload_fixtures(tmp_path)
+    src = middle / "cycle_summary.json"
+    beat = middle / "last_progress.json"
+    if fault == "recovery":
+        summary.update(recovery={"source": middle.name})
+    elif fault == "floor":
+        summary.update(start_floor=8)
+    elif fault == "team":
+        summary.update(team=1)
+    elif fault == "balance":
+        summary.update(modules_before=98)
+    elif fault == "stars":
+        summary.update(entry_starlight=1122)
+    elif fault == "source":
+        summary.update(advisor_source=first.name)
+    elif fault == "settled":
+        review.write_json(src, dict(review.read_json(src), outcome="completed"))
+    elif fault == "active":
+        review.write_json(beat, dict(review.read_json(beat), last_touch_at=291))
+    elif fault == "unknown":
+        review.write_json(beat, dict(review.read_json(beat), scene="battle"))
+    elif fault == "late":
+        os.utime(last / "resume_before.png", (350, 350))
+    elif fault == "gap":
+        (middle.parent / "run_20261214_041001").mkdir()
+    elif fault == "another_game":
+        os.utime(last / "resume_before.png", (51, 51))
+    elif fault == "unreadable":
+        beat.write_text("{}")
+    else:
+        review.write_json(src, dict(review.read_json(src), battle_events=["malformed"]))
+    current = report.review_cycle(last, summary)
+    assert "before_reload" not in current and current["battle_samples"] == 1
 
 
 @pytest.fixture
