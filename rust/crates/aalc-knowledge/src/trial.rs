@@ -102,6 +102,21 @@ fn isolate_trial_section(text: &str) -> Option<&str> {
             }
         }
     }
+    // OCR sometimes clips the final character of the rightmost card's
+    // header. Require the next two lines to identify the enemy level row.
+    if let Some((prefix, body)) = text.split_once("追加的苦\n") {
+        let mut rows = body.lines().map(str::trim);
+        if (prefix.is_empty() || prefix.ends_with('\n'))
+            && rows.next() == Some("敌方等级增加")
+            && rows
+                .next()
+                .and_then(|n| n.strip_prefix('+'))
+                .and_then(|n| n.parse::<u8>().ok())
+                .is_some()
+        {
+            return Some(body);
+        }
+    }
     if text.contains("获得E.G.O") || text.contains("已持有") || text.contains("人格专属") {
         return None;
     }
@@ -134,10 +149,28 @@ fn parse_roman_tier(raw: &str) -> u8 {
     1
 }
 
+fn join_wrapped_stats(section: &str) -> String {
+    let mut joined = String::with_capacity(section.len());
+    for row in section.lines().map(str::trim) {
+        // Keep titles and separate effects apart. Join only observed label
+        // continuations, never an unrelated number (e.g. the selection count).
+        let signed =
+            row.starts_with(['+', '-']) && row.as_bytes().get(1).is_some_and(u8::is_ascii_digit);
+        let value = signed && (joined.ends_with("体力上限") || joined.ends_with("防御等级"));
+        let damage = joined.ends_with("造成") && row.starts_with("的伤害");
+        if !joined.is_empty() && !value && !damage {
+            joined.push('\n');
+        }
+        joined.push_str(row);
+    }
+    joined
+}
+
 pub fn parse_trial_effects(text: &str) -> Vec<TrialEffect> {
     let Some(section) = isolate_trial_section(text) else {
         return Vec::new();
     };
+    let section = join_wrapped_stats(section);
     let mut effects = Vec::new();
     for raw_line in section.split(['\n', ';', '；', ',', '，']) {
         let line = raw_line.trim();
@@ -293,4 +326,42 @@ pub fn evaluate_trial_threat(floor: u8, ledger: &TrialLedger, effects: &[TrialEf
     }
 
     score * mult
+}
+
+#[cfg(test)]
+mod ocr_tests {
+    use super::{parse_trial_effects, TrialEffect::*};
+
+    #[test]
+    fn clipped_label_requires_an_enemy_level_row_and_ignores_gift_stats() {
+        let card = "获得E.G.O饰品\n返利礼券\n拼点威力+4\n追加的苦\n敌方等级增加\n+2\n锐利IV\n攻击等级+3，体力上限\n+15%";
+        assert_eq!(parse_trial_effects(card), [OffenseLevel(3), MaxHpPct(15)]);
+        for invalid in [
+            card.replace("敌方等级增加", "描述"),
+            card.replace("+2", "未知"),
+            card.replace("追加的苦", "说明追加的苦"),
+        ] {
+            assert!(parse_trial_effects(&invalid).is_empty());
+        }
+    }
+
+    #[test]
+    fn wrapped_modifier_and_delta_are_each_counted_once() {
+        let defense = "追加的苦难\n肉体强化II\n攻击等级+2，防御等级\n+3，体力上限+10%";
+        assert_eq!(
+            parse_trial_effects(defense),
+            [OffenseLevel(2), DefenseLevel(3), MaxHpPct(10)]
+        );
+        let damage = "追加的苦难\n顽强II\n受到的伤害-25%，造成\n的伤害+25%";
+        assert_eq!(
+            parse_trial_effects(damage),
+            [DamageTakenPct(-25), DamageDealtPct(25)]
+        );
+        assert_eq!(
+            parse_trial_effects("体力上限\n+7.5%"),
+            parse_trial_effects("体力上限+7.5%")
+        );
+        assert!(parse_trial_effects("体力上限\n选择\n+2").is_empty());
+        assert!(parse_trial_effects("获得E.G.O饰品\n饰品\n造成\n的伤害+25%").is_empty());
+    }
 }

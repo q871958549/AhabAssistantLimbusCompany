@@ -39,6 +39,13 @@ pub struct TrialDecisionResult {
     pub ranked: Vec<ScoredTrialChoice>,
 }
 
+fn has_owned_badge(choice: &TrialChoiceOption) -> bool {
+    let mut lines = choice.trial_text.lines().map(str::trim);
+    lines.next() == Some("已持有")
+        && lines.next() == Some("获得E.G.O饰品")
+        && lines.next() == Some(choice.gift_name.trim())
+}
+
 pub fn evaluate_trial_choices(req: &TrialDecisionRequest, kb: &KnowledgeBase) -> TrialDecisionResult {
     let recipes = kb.recipes_for_archetype(req.archetype);
     let owned_lower: Vec<String> = req.owned_gifts.iter().map(|s| s.to_ascii_lowercase()).collect();
@@ -64,7 +71,8 @@ pub fn evaluate_trial_choices(req: &TrialDecisionRequest, kb: &KnowledgeBase) ->
             }
 
             let gift_lower = choice.gift_name.to_ascii_lowercase();
-            let already_owned = !gift_lower.is_empty() && owned_lower.iter().any(|g| g.contains(&gift_lower));
+            let already_owned = !gift_lower.is_empty()
+                && (has_owned_badge(choice) || owned_lower.iter().any(|g| g.contains(&gift_lower)));
             let needed_for_recipe = !already_owned
                 && !gift_lower.is_empty()
                 && recipes.iter().any(|r| {
@@ -112,5 +120,26 @@ pub fn evaluate_trial_choices(req: &TrialDecisionRequest, kb: &KnowledgeBase) ->
     TrialDecisionResult {
         recommended_index,
         ranked,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ownership_requires_the_badge_above_the_matching_gift_name() {
+        let card = |text: &str| TrialChoiceOption {
+            index: 0,
+            gift_name: "金瓮".into(),
+            gift_tier: 2,
+            trial_text: text.into(),
+        };
+        assert!(has_owned_badge(&card(
+            "已持有\n获得E.G.O饰品\n金瓮\n追加的苦难"
+        )));
+        assert!(!has_owned_badge(&card("已持有\n获得E.G.O饰品\n其他")));
+        assert!(!has_owned_badge(&card("获得E.G.O饰品\n金瓮\n已持有")));
+        assert!(!has_owned_badge(&card("已持有\n金瓮")));
     }
 }
