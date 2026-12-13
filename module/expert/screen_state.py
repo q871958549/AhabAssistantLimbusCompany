@@ -341,6 +341,50 @@ def _match_template_presence(
     return False, float(max_val), None
 
 
+def trial_status_layout(frame: np.ndarray | None) -> bool:
+    """Cheap veto for the pink trial icon and two edges of the status button."""
+    if not isinstance(frame, np.ndarray) or frame.ndim != 3 or frame.shape[2] != 3 or frame.dtype != np.uint8:
+        return False
+    h, w = frame.shape[:2]
+    if h < 720 or abs(w / h - 16 / 9) > 0.02:
+        return False
+    scale = h / 1440
+
+    def fraction(box, low, high):
+        x1, y1, x2, y2 = (round(v * scale) for v in box)
+        roi = cv2.cvtColor(frame[y1:y2, x1:x2], cv2.COLOR_BGR2HSV)
+        return cv2.countNonZero(cv2.inRange(roi, low, high)) / ((x2 - x1) * (y2 - y1))
+
+    return (fraction((1066, 951, 1494, 963), (10, 145, 195), (33, 255, 255)) > .5
+            and fraction((1066, 1019, 1494, 1031), (10, 145, 195), (33, 255, 255)) > .5
+            and fraction((842, 468, 933, 565), (145, 113, 140), (178, 255, 255)) > .22)
+
+
+def trial_status_target(
+    frame: np.ndarray | None,
+    ocr_fn: Callable[[np.ndarray], Any] | None = None,
+) -> tuple[int, int] | None:
+    """Only the informational trial status popup, never a generic confirmation."""
+    if not trial_status_layout(frame):
+        return None
+    scale = frame.shape[0] / 1440
+    x, y = round(760 * scale), round(170 * scale)
+    tokens, centers = _safe_ocr(frame[y:round(1080 * scale), x:round(1800 * scale)], ocr_fn=ocr_fn)
+    if len(tokens) != len(centers) or any(k in "".join(tokens) for k in ("放弃", "取消", "是否", "退出", "重试")):
+        return None
+    anchors = {"状态效果": (1280, 245), "追加的苦难": (1042, 485), "层数": (1616, 488), "确认": (1314, 990)}
+    for name, (px, py) in anchors.items():
+        if tokens.count(name) != 1:
+            return None
+        cx, cy = centers[tokens.index(name)]
+        if abs((cx + x) / scale - px) > 32 or abs((cy + y) / scale - py) > 20:
+            return None
+    if [t for t, (_, cy) in zip(tokens, centers) if (y + cy) / scale > 930] != ["确认"]:
+        return None
+    cx, cy = centers[tokens.index("确认")]
+    return x + cx, y + cy
+
+
 def guided_winrate_target(
     frame: np.ndarray | None,
     ocr_fn: Callable[[np.ndarray], Any] | None = None,

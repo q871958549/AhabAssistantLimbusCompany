@@ -2006,8 +2006,13 @@ def _try_activate_morositas(scale: float) -> bool:
 
 
 def _detect_screen_phase(frame: np.ndarray | None, scale: float, *, check_victory_ocr: bool = True) -> str:
+    from module.expert.screen_state import trial_status_layout
+
     if frame is None:
         return "loading"
+    # The dimmed board behind this popup still contains readable 胜率 text.
+    if trial_status_layout(frame):
+        return "trial_status"
     h, w = frame.shape[:2]
 
     # 仅当右下角有齿轮线索时才识读按钮。动画轮询未命中时跳过 OCR。
@@ -2296,7 +2301,9 @@ def _click_winrate_and_start(
 
 def _submission_state(frame: np.ndarray | None, scale: float, *, verify_only: bool = False) -> str:
     """Only report a departure on an unobstructed frame. Never click through a drawer."""
-    if frame is None:
+    from module.expert.screen_state import trial_status_layout
+
+    if frame is None or trial_status_layout(frame):
         return "unverified"
     # The enemy info drawer hides the START gear exactly like playback. Close
     # it, then let the main loop reacquire the board before another input.
@@ -2317,10 +2324,10 @@ def _submission_state(frame: np.ndarray | None, scale: float, *, verify_only: bo
 
 def _manual_chain_ready(scale: float) -> bool:
     """Confirm the controls are back before Enter can act on a manual selection."""
-    from module.expert.screen_state import detect_battle_detail_drawer_bgr
+    from module.expert.screen_state import detect_battle_detail_drawer_bgr, trial_status_layout
 
     frame = _safe_color_screenshot(retries=1)
-    if frame is None:
+    if frame is None or trial_status_layout(frame):
         return False
     dismissed = _dismiss_battle_detail_drawer_if_present(frame, scale)
     if not dismissed and _detect_orange_gear_center(frame, scale) is not None:
@@ -2524,11 +2531,17 @@ def run_extreme_battle(
     aoe_portrait_cxs: list[float] = []
     normal_cooldown = 2 if summary.floor >= 8 else cfg_obj.proactive_heal_cooldown_turns
 
-    from module.expert.screen_state import detect_battle_detail_drawer_bgr, guided_winrate_target
+    from module.expert.screen_state import (
+        detect_battle_detail_drawer_bgr,
+        guided_winrate_target,
+        trial_status_layout,
+        trial_status_target,
+    )
 
     for turn in range(1, cfg_obj.max_turns + 1):
         turn_t0 = time.monotonic()
         guide_clicked = False
+        status_checks = 2
         # 等待选牌界面、胜利或失败（动画期 3/4 轮零 OCR 轮询）
         phase = "loading"
         miss_count = 0
@@ -2562,6 +2575,24 @@ def run_extreme_battle(
             if phase in {"victory", "defeat"}:
                 break
             check_deadline()
+            if phase == "trial_status":
+                # No Enter, P or skill toggles through a dimmed board. Keep
+                # the same deadline and require a new board after one click.
+                target = trial_status_target(frame) if status_checks else None
+                status_checks = max(0, status_checks - 1)
+                if target is not None:
+                    time.sleep(0.2)
+                    fresh = _safe_color_screenshot(retries=1)
+                    confirmed = trial_status_target(fresh)
+                    if (confirmed is not None
+                            and max(abs(a - b) for a, b in zip(target, confirmed)) <= 12 * scale
+                            and not detect_battle_detail_drawer_bgr(fresh)[0] and time.monotonic() < deadline):
+                        check_deadline()
+                        auto.mouse_click(*confirmed)
+                        status_checks = 0
+                        log.info(f"[ExtremeBattle F{summary.floor}] 两帧核实追加苦难状态窗，点击后重新识别")
+                time.sleep(cfg_obj.turn_poll_interval_sec)
+                continue
             if phase == "select":
                 break
             # 残留 E.G.O 轮盘或详情抽屉遮挡时自动收起并立即恢复回合等待
@@ -2648,6 +2679,8 @@ def run_extreme_battle(
                 submit_failed_streak = 0
             continue
 
+        if trial_status_layout(frame):
+            continue
         wave_str, game_turn_str = _read_wave_turn(frame, scale)
         reported_advance = False
         if game_turn_str:

@@ -1203,6 +1203,78 @@ def test_lower_winrate_guide_requires_matching_control_positions_and_arrow(scale
     assert locate() is None
 
 
+@pytest.mark.parametrize("scale", [.5, .75, 1.0])
+def test_trial_status_rejects_missing_anchors_and_unrelated_confirmations(monkeypatch, scale):
+    import numpy as np
+
+    from module.expert import extreme_battle as eb
+    from module.expert import screen_state as ss
+
+    def px(n):
+        return round(n * scale)
+
+    frame = np.zeros((px(1440), px(2560), 3), dtype=np.uint8)
+    for top in (951, 1019):
+        frame[px(top):px(top + 12), px(1066):px(1494)] = (0, 160, 245)
+    assert ss.trial_status_target(frame, lambda _: pytest.fail("skip OCR without the trial icon")) is None
+    frame[px(468):px(565), px(842):px(933)] = (110, 0, 230)
+
+    def locate(*items):
+        reply = {"txts": [name for name, x, y in items],
+                 "boxes": [[[px(x + dx) - px(760), px(y + dy) - px(170)] for dx, dy in
+                            ((-8, -4), (8, -4), (8, 4), (-8, 4))] for name, x, y in items]}
+        return ss.trial_status_target(frame, lambda _: reply)
+
+    labels = [("状态效果", 1280, 245), ("追加的苦难", 1042, 485), ("层数", 1616, 488), ("确认", 1314, 990)]
+    # Use the measured box center. Rounding its two edges at 1080p gives y=743.
+    assert locate(*labels) == ((px(1306) + px(1322)) // 2, (px(986) + px(994)) // 2)
+    for i in range(len(labels)):
+        assert locate(*labels[:i], *labels[i + 1:]) is None
+    assert locate(*labels, labels[-1]) is None
+    assert locate(*labels, ("放弃", 1200, 670)) is None
+    assert locate(*labels, ("另一个选项", 1420, 980)) is None
+    assert locate(*labels[:-1], ("确认", 1190, 990)) is None
+    assert ss.trial_status_target(frame, lambda _: {"txts": ["确认"], "boxes": []}) is None
+    assert eb._detect_screen_phase(frame, scale) == "trial_status"
+    assert eb._submission_state(frame, scale, verify_only=True) == "unverified"
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **kw: frame)
+    monkeypatch.setattr(eb, "auto", SimpleNamespace())
+    assert not eb._submit_battle_turn(scale, preserve_manual_chain=True)
+
+
+@pytest.mark.parametrize("second, drawer, expected", [
+    ((1314, 990), False, [(1314, 990)]),
+    ((1314, 990), True, []),
+    ((1334, 990), False, []),
+    (None, False, []),
+])
+def test_trial_status_cannot_repeat_or_consume_a_turn(monkeypatch, second, drawer, expected):
+    from module.expert import extreme_battle as eb
+    from module.expert import screen_state as ss
+
+    frames = iter(["panel", "second", "persistent", "persistent", "finished", "finished"])
+    actions, checked = [], []
+    monkeypatch.setattr(eb, "auto", SimpleNamespace(
+        input_handler=SimpleNamespace(key_press=actions.append), mouse_click=lambda *xy: actions.append(xy),
+    ))
+    monkeypatch.setattr(eb, "_scale", lambda: 1.0)
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **kw: next(frames))
+    monkeypatch.setattr(eb, "_detect_screen_phase", lambda f, _: "victory" if f == "finished" else "trial_status")
+    monkeypatch.setattr(eb.time, "sleep", lambda _: None)
+    monkeypatch.setattr(ss, "guided_winrate_target", lambda f: None)
+    monkeypatch.setattr(ss, "detect_battle_detail_drawer_bgr", lambda f: (drawer, []))
+
+    def target(f):
+        checked.append(f)
+        return {"panel": (1314, 990), "second": second}.get(f)
+
+    monkeypatch.setattr(ss, "trial_status_target", target)
+    result = eb.run_extreme_battle(11)
+    assert result.outcome == "victory" and result.turns == 0
+    assert actions == expected
+    assert checked == ["panel", "second"] + ([] if expected else ["persistent"])
+
+
 @pytest.mark.parametrize("second, drawer, expected", [
     ((2054, 1335), False, [(2054, 1335)]),
     ((2054, 1335), True, []),
