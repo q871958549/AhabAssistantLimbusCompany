@@ -202,6 +202,8 @@ def compare(ops, windows):
                 retry_samples=0,
                 readable=0,
                 sampled=0,
+                roster_reads=0,
+                roster_samples=0,
                 reassignments=0,
                 after_ego=0,
                 confirmed_net_starlight=[],
@@ -210,6 +212,11 @@ def compare(ops, windows):
         b["segments"] += 1
         b["run_sec"] += duration
         b["timeouts"] += int(status in {"timeout", "stuck_battle_timeout"})
+        telemetry = s.get("telemetry") or {}
+        reads, samples = telemetry.get("roster_reads"), telemetry.get("roster_samples")
+        if type(reads) is int and type(samples) is int and 0 <= reads <= samples:
+            b["roster_reads"] += reads
+            b["roster_samples"] += samples
         for event in s.get("battle_events") or []:
             if type(event.get("battle_restarts")) is int:
                 b["retries"] += event["battle_restarts"]
@@ -242,6 +249,9 @@ def compare(ops, windows):
             round(3600 * sum(net) / b["run_sec"], 2) if net and len(net) == b["settlements"] else None
         )
         b["turn_read_pct"] = round(100 * b["readable"] / b["sampled"], 1) if b["sampled"] else None
+        b["post_battle_roster_read_pct"] = (
+            round(100 * b["roster_reads"] / b["roster_samples"], 1) if b["roster_samples"] else None
+        )
     return list(grouped.values())
 
 

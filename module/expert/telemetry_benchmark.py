@@ -18,6 +18,11 @@ from typing import Any
 
 import numpy as np
 
+if __package__:
+    from .battle_telemetry import iter_battles
+else:
+    from battle_telemetry import iter_battles
+
 logger = logging.getLogger("aalc.telemetry_benchmark")
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -40,6 +45,10 @@ class BenchmarkMetrics:
     floor_stats: dict[int, dict[str, Any]] = field(default_factory=dict)
     pack_stats: dict[str, dict[str, Any]] = field(default_factory=dict)
     health_halts: int = 0
+    unfinished: int = 0
+    guarded_stops: int = 0
+    lobby_failures: int = 0
+    debited_settlements: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         """Convert metrics to JSON-serializable dictionary."""
@@ -47,6 +56,10 @@ class BenchmarkMetrics:
         return {
             "total_runs": self.total_runs,
             "completed_runs": self.completed_runs,
+            "debited_settlements": self.debited_settlements,
+            "unfinished": self.unfinished,
+            "guarded_stops": self.guarded_stops,
+            "lobby_failures": self.lobby_failures,
             "stuck_runs": self.stuck_runs,
             "stuck_rate": round(stuck_rate, 3),
             "max_floor_reached": self.max_floor_reached,
@@ -80,15 +93,16 @@ def collect_benchmark_metrics(
     root_logs = Path(logs_dir) if logs_dir else REPO_ROOT / "logs" / "ops"
     telemetry_file = Path(telemetry_path) if telemetry_path else REPO_ROOT / "recordings" / "telemetry" / "battle_telemetry.jsonl"
 
-    runs: dict[str, dict[str, Any]] = {}
+    runs: dict[Path, dict[str, Any]] = {}
 
     # 1. Collect cycle_summary.json and handoff_packet.json
     if root_logs.is_dir():
         summary_files = list(root_logs.glob("**/cycle_summary.json"))
-        handoff_files = list(root_logs.glob("**/handoff_packet.json")) + list(root_logs.glob("*handoff_packet*.json"))
+        # latest_handoff_packet.json is a copy of the last run, not another attempt.
+        handoff_files = list(root_logs.glob("**/handoff_packet.json"))
 
         for s_path in summary_files:
-            run_key = s_path.parent.name
+            run_key = s_path.parent
             try:
                 data = json.loads(s_path.read_text(encoding="utf-8"))
                 if isinstance(data, dict):
@@ -97,8 +111,8 @@ def collect_benchmark_metrics(
                 logger.debug("Failed reading %s: %s", s_path, exc)
 
         for h_path in handoff_files:
-            run_key = h_path.parent.name if h_path.parent != root_logs else f"handoff_{h_path.stem}"
-            if run_key not in runs or runs[run_key].get("outcome") != "completed":
+            run_key = h_path.parent
+            if runs.get(run_key, {}).get("outcome") in (None, "", "running"):
                 try:
                     data = json.loads(h_path.read_text(encoding="utf-8"))
                     if isinstance(data, dict):
@@ -106,21 +120,34 @@ def collect_benchmark_metrics(
                 except Exception as exc:
                     logger.debug("Failed reading %s: %s", h_path, exc)
 
-    total_runs = len(runs)
+    total_runs = 0
+    unfinished = guarded_stops = lobby_failures = debited_settlements = 0
     completed_runs = 0
     stuck_runs = 0
     health_halts = 0
     max_floors: list[int] = []
 
     for r_data in runs.values():
-        outcome = str(r_data.get("outcome", "")).lower()
+        outcome = str(r_data.get("outcome") or "").lower()
+        if outcome in ("", "running"):
+            unfinished += 1
+            continue
+        if outcome in ("stopped_low_modules", "recovery_denied"):
+            guarded_stops += 1
+            continue
+        total_runs += 1
+        # Keep lobby failures in the reliability gate but expose them separately.
+        lobby_failures += int(outcome == "lobby_ocr_failed")
         if outcome == "completed":
             completed_runs += 1
+            before, after = r_data.get("modules_before"), r_data.get("modules_after")
+            if type(before) is int and type(after) is int and before > after >= 0:
+                debited_settlements += 1
         elif any(k in outcome for k in ("stuck", "stale", "error", "abort", "fail", "timeout")):
             stuck_runs += 1
 
         hg = r_data.get("health_gate", {})
-        if isinstance(hg, dict) and hg.get("status") not in (None, "", "healthy", "ok"):
+        if isinstance(hg, dict) and hg.get("status") == "halt":
             health_halts += 1
 
         floor_val = r_data.get("max_floor")
@@ -148,18 +175,8 @@ def collect_benchmark_metrics(
 
     if telemetry_file.is_file():
         try:
-            with open(telemetry_file, encoding="utf-8") as f:
-                for line in f:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        entry = json.loads(line)
-                    except Exception:
-                        continue
-                    if not isinstance(entry, dict):
-                        continue
-
+            with open(telemetry_file, encoding="utf-8", errors="replace") as f:
+                for entry in iter_battles(f):
                     battles_count += 1
                     fl = int(entry.get("floor") or 0)
                     pack_name = str(entry.get("pack") or "unknown")
@@ -214,6 +231,10 @@ def collect_benchmark_metrics(
     return BenchmarkMetrics(
         total_runs=total_runs,
         completed_runs=completed_runs,
+        debited_settlements=debited_settlements,
+        unfinished=unfinished,
+        guarded_stops=guarded_stops,
+        lobby_failures=lobby_failures,
         stuck_runs=stuck_runs,
         max_floor_reached=max_floor_reached,
         avg_max_floor=avg_max_floor,
@@ -287,8 +308,10 @@ def format_markdown_report(eval_result: dict[str, Any]) -> str:
         "",
         "| Metric | Measured Value | Standard Target | Status |",
         "|---|---|---|---|",
-        f"| Total Runs | {m.get('total_runs', 0)} (Completed: {m.get('completed_runs', 0)}) | N/A | - |",
-        f"| Stuck / Stale Rate | {m.get('stuck_rate', 0.0) * 100:.1f}% ({m.get('stuck_runs', 0)} runs) | <= 20.0% | {'✅' if m.get('stuck_rate', 0.0) <= 0.20 else '❌'} |",
+        f"| Finished attempts | {m.get('total_runs', 0)} | N/A | - |",
+        f"| Reported clears / verified debits | {m.get('completed_runs', 0)} / {m.get('debited_settlements', 0)} | N/A | - |",
+        f"| Unfinished / guarded stops | {m.get('unfinished', 0)} / {m.get('guarded_stops', 0)} | Excluded | - |",
+        f"| Failed or stuck attempts | {m.get('stuck_rate', 0.0) * 100:.1f}% ({m.get('stuck_runs', 0)} including {m.get('lobby_failures', 0)} lobby reads) | <= 20.0% | {'✅' if m.get('stuck_rate', 0.0) <= 0.20 else '❌'} |",
         f"| Max Floor Reached | Floor {m.get('max_floor_reached', 0)} (Avg: {m.get('avg_max_floor', 0.0):.1f}) | Avg >= 5.0 | {'✅' if m.get('avg_max_floor', 0.0) >= 5.0 or m.get('total_runs', 0) == 0 else '❌'} |",
         f"| Avg Battle Duration | {m.get('avg_battle_sec', 0.0):.1f}s (P95: {m.get('p95_battle_sec', 0.0):.1f}s) | <= 240.0s | {'✅' if m.get('avg_battle_sec', 0.0) <= 240.0 else '❌'} |",
         f"| Casualties / Run | {m.get('casualties_per_run', 0.0):.2f} (Total: {m.get('total_casualties', 0)}) | <= 2.0 | {'✅' if m.get('casualties_per_run', 0.0) <= 2.0 else '❌'} |",

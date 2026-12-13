@@ -7,9 +7,11 @@ import os
 import threading
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from module.config import cfg
 from module.expert import DEFAULT_KB_PATH, ExpertEngine
+from module.expert.battle_telemetry import merge_battle
 from module.expert.gemini_coach import GeminiCoach
 from module.expert.health_gate import FloorHealthGate
 from module.expert.recorder import GameplayRecorder
@@ -108,8 +110,7 @@ class MirrorExpertAdvisor:
         self._kb_pack_rules: list[dict[str, Any]] | None = None
         self.last_health_halt: dict[str, Any] | None = None
         self.health_gate = FloorHealthGate()
-        self._pending_extreme_battle_counted: bool = False
-        self._pending_extreme_casualties: int = 0
+        self._pending_extreme: dict[str, Any] | None = None
         self.reset()
 
     def reset(self) -> None:
@@ -117,8 +118,7 @@ class MirrorExpertAdvisor:
         self.owned_gifts: list[str] = []
         self.current_pack_name = ""
         self.last_health_halt = None
-        self._pending_extreme_battle_counted = False
-        self._pending_extreme_casualties = 0
+        self._pending_extreme = None
         if hasattr(self, "health_gate"):
             self.health_gate.reset_floor(1)
         if hasattr(self, "watchdog"):
@@ -636,18 +636,13 @@ class MirrorExpertAdvisor:
             if (pre_alive is not None and post_alive is not None)
             else 0
         )
-        already_counted_extreme = bool(
-            used_extreme_battle
-            and self._pending_extreme_battle_counted
-            and self.health_gate.battles_count > 0
-        )
-        recorded_casualties = (
-            max(0, casualties - self._pending_extreme_casualties)
-            if already_counted_extreme
-            else casualties
-        )
-        self._pending_extreme_battle_counted = False
-        self._pending_extreme_casualties = 0
+        pending, self._pending_extreme = self._pending_extreme, None
+        if not (used_extreme_battle and pending and pending["floor"] == floor_num
+                and pending["pack"] == self.current_pack_name and pending["archetype"] == self.archetype):
+            pending = None
+        already_counted_extreme = pending is not None and self.health_gate.battles_count > 0
+        prior_loss = int(already_counted_extreme and pending["outcome"] == "defeat")
+        recorded_casualties = max(0, casualties - prior_loss)
         bad_clashes = max(0, int(unmitigated_bad_clashes or 0))
         pack_base_danger = self._lookup_pack_base_danger(self.current_pack_name)
         allow_pack_penalty = bool(
@@ -670,6 +665,8 @@ class MirrorExpertAdvisor:
             trial_ledger=self.trial_ledger,
             allow_pack_penalty=allow_pack_penalty,
         )
+        roster_known = pre_alive is not None and post_alive is not None
+        result = "casualty" if casualties else "victory" if roster_known else "unknown"
         telemetry_rec = {
             "source": "extreme_battle_post" if used_extreme_battle else "legacy_battle",
             "floor": floor_num,
@@ -677,17 +674,23 @@ class MirrorExpertAdvisor:
             "archetype": self.archetype,
             "pre_alive": pre_alive,
             "post_alive": post_alive,
-            "casualties": casualties,
+            "casualties": casualties if roster_known else None,
             "used_extreme_battle": bool(used_extreme_battle),
             "unmitigated_bad_clashes": bad_clashes,
             "elapsed_sec": round(float(elapsed_sec), 2),
-            "outcome": "casualty" if casualties > 0 else "victory",
+            "outcome": pending["outcome"] if pending else result,
+            "battle_id": pending["battle_id"] if pending else uuid4().hex,
         }
         self.watchdog.record_battle_telemetry(
             telemetry_rec,
             telemetry_path=self.memory_path.parent / "telemetry" / "battle_telemetry.jsonl",
         )
-        self.watchdog.learn_from_battle_telemetry(telemetry_rec)
+        if not pending:
+            self.watchdog.learn_from_battle_telemetry(telemetry_rec)
+        elif casualties and pending["outcome"] != "defeat":
+            # Only new loss evidence can warrant another update. Retain the
+            # original healing actions so a map read cannot invent a missed heal.
+            self.watchdog.learn_from_battle_telemetry(merge_battle(pending, telemetry_rec))
         if ev is not None or casualties > 0 or bad_clashes > 0:
             self.watchdog.reflect_on_anomaly(
                 event=ev
@@ -758,6 +761,7 @@ class MirrorExpertAdvisor:
         )
         telemetry_rec = {
             "source": "extreme_battle",
+            "battle_id": uuid4().hex,
             "floor": floor_num,
             "pack": self.current_pack_name,
             "archetype": self.archetype,
@@ -768,7 +772,7 @@ class MirrorExpertAdvisor:
             "resonance_toggles": int(summary.get("resonance_toggles", 0) or 0),
             "focused_redirects": int(summary.get("focused_redirects", 0) or 0),
             "min_hp_seen": summary.get("min_hp_seen"),
-            "casualties": 1 if str(summary.get("outcome", "")) == "defeat" else 0,
+            "casualties": None,
             "outcome": str(summary.get("outcome", "unknown")),
         }
         unmitigated = sum(
@@ -787,8 +791,7 @@ class MirrorExpertAdvisor:
             outcome=battle_outcome,
             increment_battle_count=True,
         )
-        self._pending_extreme_battle_counted = True
-        self._pending_extreme_casualties = casualties_cnt
+        self._pending_extreme = telemetry_rec
         self.watchdog.record_battle_telemetry(
             telemetry_rec,
             telemetry_path=self.memory_path.parent / "telemetry" / "battle_telemetry.jsonl",

@@ -45,6 +45,7 @@ def analyze(summary: dict, decisions: list[dict]) -> dict:
     shops = [s for row in decisions for s in row["shops"]]
     fallback = sum(row["fallbacks"] for row in decisions)
     unverified = sum(s["unconfirmed"] for s in shops)
+    telemetry = summary.get("telemetry") or {}
     discrepancies = [
         {"floor": row["floor"], "visit": index, "delta": visit["unattributed_delta"]}
         for row in decisions for index, visit in enumerate(row["shops"], start=1)
@@ -84,6 +85,8 @@ def analyze(summary: dict, decisions: list[dict]) -> dict:
                 notes.append(f"已计时的非战斗环节中{largest}最慢，先排查重复识别和等待。")
     if not events and not incomplete_timing:
         notes.append("缺少逐战记录，不能据此判定未发生重试。")
+    if telemetry.get("defeats"):
+        notes.append(f"战斗控制器记录了 {telemetry['defeats']} 次战败，战后人数读取不改变这一结果。")
     return {
         "outcome": summary.get("outcome"),
         "mode": summary.get("mode"),
@@ -102,6 +105,9 @@ def analyze(summary: dict, decisions: list[dict]) -> dict:
             )
         },
         "battle_samples": len(events),
+        "battle_observations": {
+            k: telemetry.get(k) for k in ("defeats", "roster_reads", "roster_samples", "casualty_samples")
+        },
         "stalls": stalled if events else None,
         "restarts": restarts if events and all("battle_restarts" in e for e in events) else None,
         "resources": {

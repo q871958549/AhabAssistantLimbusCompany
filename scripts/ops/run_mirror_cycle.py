@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from module.expert.battle_telemetry import iter_battles  # noqa: E402
 from module.expert.progress_watchdog import (  # noqa: E402
     BattleDeadlineReached,
     BattleTimeBudget,
@@ -435,6 +436,10 @@ def _summarize_telemetry_slice(telemetry_path: Path, start_offset: int) -> dict[
     metrics: dict[str, Any] = {
         "battles_count": 0,
         "extreme_battles_count": 0,
+        "defeats": 0,
+        "roster_samples": 0,
+        "roster_reads": 0,
+        "casualty_samples": 0,
         "ego_overrides": 0,
         "proactive_heals": 0,
         "proactive_sp_egos": 0,
@@ -455,27 +460,25 @@ def _summarize_telemetry_slice(telemetry_path: Path, start_offset: int) -> dict[
         return metrics
 
     durations: list[float] = []
-    for line in chunk.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            rec = json.loads(line)
-        except json.JSONDecodeError:
-            continue
+    for rec in iter_battles(chunk.splitlines()):
         src = str(rec.get("source") or "")
-        if src == "extreme_battle":
+        metrics["battles_count"] += 1
+        if src in {"extreme_battle", "extreme_battle_post"}:
             metrics["extreme_battles_count"] += 1
             metrics["ego_overrides"] += int(rec.get("ego_overrides", 0) or 0)
             metrics["proactive_heals"] += int(rec.get("proactive_heals", 0) or 0)
             metrics["proactive_sp_egos"] += int(rec.get("proactive_sp_egos", 0) or 0)
             if str(rec.get("outcome") or "").lower() == "hopeless_abort":
                 metrics["hopeless_aborts"] += 1
-        else:
-            metrics["battles_count"] += 1
+        metrics["defeats"] += int(rec.get("outcome") == "defeat")
+        if "post_alive" in rec:
+            metrics["roster_samples"] += 1
+            metrics["roster_reads"] += int(rec["post_alive"] is not None)
+        if rec.get("casualties") is not None:
+            metrics["casualty_samples"] += 1
             metrics["casualties"] += int(rec.get("casualties", 0) or 0)
-            if rec.get("elapsed_sec") is not None:
-                durations.append(float(rec["elapsed_sec"]))
+        if rec.get("elapsed_sec") is not None and float(rec["elapsed_sec"]) > 0:
+            durations.append(float(rec["elapsed_sec"]))
 
     if durations:
         metrics["avg_battle_sec"] = round(sum(durations) / len(durations), 2)

@@ -13,6 +13,7 @@ from typing import Any
 
 import numpy as np
 
+from module.expert.battle_telemetry import iter_battles
 from module.logger import log
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -610,17 +611,9 @@ class SelfAuditWatchdog:
             return summary
 
         elapsed_total = 0.0
+        timed_battles = 0
         floor_casualties: dict[int, int] = {}
-        for raw_line in target.read_text(encoding="utf-8").splitlines():
-            line = raw_line.strip()
-            if not line:
-                continue
-            try:
-                rec = json.loads(line)
-            except Exception:
-                continue
-            if not isinstance(rec, dict):
-                continue
+        for rec in iter_battles(target.read_text(encoding="utf-8", errors="replace").splitlines()):
             summary["total_battles"] += 1
             casualties = max(0, int(rec.get("casualties", 0) or 0))
             summary["total_casualties"] += casualties
@@ -630,13 +623,16 @@ class SelfAuditWatchdog:
             summary["total_proactive_sp_egos"] += max(0, int(rec.get("proactive_sp_egos", 0) or 0))
             summary["total_resonance_toggles"] += max(0, int(rec.get("resonance_toggles", 0) or 0))
             summary["total_focused_redirects"] += max(0, int(rec.get("focused_redirects", 0) or 0))
-            elapsed_total += float(rec.get("elapsed_sec", 0.0) or 0.0)
+            elapsed = float(rec.get("elapsed_sec", 0.0) or 0.0)
+            if elapsed > 0:
+                timed_battles += 1
+                elapsed_total += elapsed
             if casualties > 0 and rec.get("floor") is not None:
                 fl = int(rec["floor"])
                 floor_casualties[fl] = floor_casualties.get(fl, 0) + casualties
 
-        if summary["total_battles"] > 0:
-            summary["avg_elapsed_sec"] = round(elapsed_total / summary["total_battles"], 2)
+        if timed_battles:
+            summary["avg_elapsed_sec"] = round(elapsed_total / timed_battles, 2)
         if floor_casualties:
             summary["worst_floor"] = max(floor_casualties.items(), key=lambda kv: (kv[1], kv[0]))[0]
         return summary
