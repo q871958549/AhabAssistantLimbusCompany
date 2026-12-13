@@ -270,6 +270,16 @@ def _has_zero_corrosion(text: str) -> bool:
     return bool(re.search(r"(?<!\d)0%", text or ""))
 
 
+def _wave_fraction(text: str) -> str:
+    # ENEMY and WAVE alternate in the same box in chain battles. Even an
+    # apparently valid fraction such as 7/10 can be an enemy counter.
+    fractions = re.findall(r"\b([0-9]{1,2}/[0-9]{1,2})\b", text)
+    if len(fractions) != 1 or re.search("ENEMY", text, re.IGNORECASE):
+        return ""
+    current, total = map(int, fractions[0].split("/"))
+    return fractions[0] if 1 <= current <= total <= 10 else ""
+
+
 def _read_dimmed_turn(crop: np.ndarray, wave: str, ocr_fn: Callable[[np.ndarray], Any] | None) -> str:
     """亮色战斗背景会吞掉回合数字。仅接受同一帧两档亮度都能读到的相同标记。"""
     current, total = map(int, wave.split("/"))
@@ -278,7 +288,7 @@ def _read_dimmed_turn(crop: np.ndarray, wave: str, ocr_fn: Callable[[np.ndarray]
     agreed = ""
     for alpha in (0.5, 0.26):
         label = _default_ocr_text(cv2.convertScaleAbs(crop, alpha=alpha), ocr_fn=ocr_fn)
-        if re.findall(r"\b(\d+/\d+)\b", label) != [wave]:
+        if _wave_fraction(label) != wave:
             return ""
         turns = re.findall(r"\bTURN\s*([1-9][0-9]{0,2})\b", label, re.IGNORECASE)
         if len(turns) != 1 or (agreed and agreed != turns[0]):
@@ -301,22 +311,36 @@ def _read_wave_turn(
         max(0, min(w - 1, int(round(15 * scale)))) : max(1, min(w, int(round(235 * scale)))),
     ]
     txt = _default_ocr_text(crop, ocr_fn=ocr_fn)
-    wave_m = re.search(r"\b(\d+/\d+)\b", txt)
+    wave = _wave_fraction(txt)
+    labeled = bool(wave and re.search(r"\bWAVE\b", txt, re.IGNORECASE))
     turn_m = re.search(r"TURN\D*(\d+)", txt, flags=re.IGNORECASE)
+    number = turn_m.group(1) if turn_m else ""
+    if not wave and (re.search(r"\d+/\d+", txt) or re.search("ENEMY", txt, re.IGNORECASE)):
+        # ENEMY can obscure a digit during the HUD transition. Read only the
+        # TURN row, never borrow a wave from another frame or a previous turn.
+        if (not number and not re.search(r"\bWAVE\b", txt, re.IGNORECASE)
+                and re.search(r"\bTURN\b", txt, re.IGNORECASE) and h >= 184 * scale and w >= 211 * scale):
+            row = frame_bgr[round(107 * scale):round(184 * scale), round(20 * scale):round(211 * scale)]
+            match = re.fullmatch(r"TURN\s*([1-9][0-9]{0,2})", _default_ocr_text(row, ocr_fn=ocr_fn).strip(), re.I)
+            number = match.group(1) if match else ""
+        return "", number
     # The tight crop can merge the WAVE digits with the left edge of the HUD.
     # Retry the same frame with its original padding. Never combine conflicting reads.
-    if (wave_m is None) != (turn_m is None) and h >= 190 * scale and w >= 235 * scale:
+    if ((not labeled and number) or (wave and not number)) and h >= 190 * scale and w >= 235 * scale:
         padded = _default_ocr_text(frame_bgr[:round(190 * scale), :round(235 * scale)], ocr_fn=ocr_fn)
-        wave = re.search(r"\b(\d+/\d+)\b", padded)
+        padded_wave = _wave_fraction(padded)
         turn = re.search(r"TURN\D*(\d+)", padded, flags=re.IGNORECASE)
-        if (wave and turn and (not wave_m or wave_m.group(1) == wave.group(1))
-                and (not turn_m or turn_m.group(1) == turn.group(1))):
-            return wave.group(1), turn.group(1)
-        if (wave_m and wave and wave_m.group(1) == wave.group(1) and not turn_m and not turn
+        if re.search("ENEMY", padded, re.IGNORECASE):
+            return "", number
+        if (padded_wave and turn and (not wave or wave == padded_wave)
+                and (labeled or re.search(r"\bWAVE\b", padded, re.IGNORECASE))
+                and (not turn_m or number == turn.group(1))):
+            return padded_wave, turn.group(1)
+        if (labeled and wave == padded_wave and not turn_m and not turn
                 and re.search(r"\bTURN\b", txt, re.IGNORECASE)
                 and re.search(r"\bTURN\b", padded, re.IGNORECASE)):
-            return wave_m.group(1), _read_dimmed_turn(crop, wave_m.group(1), ocr_fn)
-    return (wave_m.group(1) if wave_m else "", turn_m.group(1) if turn_m else "")
+            return wave, _read_dimmed_turn(crop, wave, ocr_fn)
+    return (wave if labeled else "", number)
 
 
 @dataclass

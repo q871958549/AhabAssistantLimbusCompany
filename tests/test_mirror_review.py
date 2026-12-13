@@ -1242,7 +1242,19 @@ def test_glare_requires_matching_wave_and_turn_on_both_dimmed_crops(darkest, exp
     (["1/4 WAVE TURN", "1/4 WAVE TURN 4"], ("1/4", "4")),
     (["1/4 WAVE TURN", "2/4 WAVE TURN"], ("1/4", "")),
     (["1/4 WAVE", "1/4 WAVE TURN"], ("1/4", "")),
-    (["5/4 WAVE TURN", "5/4 WAVE TURN"], ("5/4", "")),
+    (["5/4 WAVE TURN"], ("", "")),
+    (["ENEMY 7/10 TURN 5"], ("", "5")),
+    (["ENEMY 1/2 TURN 5"], ("", "5")),
+    (["0/10 TURN 2"], ("", "2")),
+    (["AWENE 17/24 TURN 11"], ("", "11")),
+    (["13/24 TURN 9"], ("", "9")),
+    (["7/10 TURN 5", "ENEMY 7/10 TURN 5"], ("", "5")),
+    (["7/10 TURN 5", "7/10 TURN 5"], ("", "5")),
+    (["1/1 TURN 10", "WAVE 1/1 TURN 10"], ("1/1", "10")),
+    (["1/1 TURN 10", "WAVE 1/2 TURN 10"], ("", "10")),
+    (["1/1 TURN 10", "WAVE 1/1 TURN 11"], ("", "10")),
+    (["1/1 WAVE TURN", "ENEMY 1/1 TURN 11"], ("", "")),
+    (["ENEMY 7/10 WAVE 1/1 TURN 8"], ("", "8")),
 ])
 def test_no_extra_glare_reads_for_complete_or_ambiguous_labels(labels, expected):
     import numpy as np
@@ -1252,6 +1264,38 @@ def test_no_extra_glare_reads_for_complete_or_ambiguous_labels(labels, expected)
     frame = np.zeros((1440, 2560, 3), dtype=np.uint8)
     reads = iter(labels)
     assert eb._read_wave_turn(frame, ocr_fn=lambda _: next(reads)) == expected
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("TURN 9", "9"), ("TURN9", "9"), ("TURN 0", ""), ("TURN 9 10", ""), ("ENEMY 9", ""),
+])
+def test_enemy_counter_only_recovers_an_unambiguous_turn_row(text, expected):
+    import numpy as np
+
+    import module.expert.extreme_battle as eb
+
+    frame = np.zeros((1440, 2560), dtype=np.uint8)
+    labels = {(180, 220): "AWENE 13/24 TURN", (77, 191): text}
+    wave, turn = eb._read_wave_turn(frame, ocr_fn=lambda crop: labels[crop.shape[:2]])
+    assert (wave, turn) == ("", expected)
+    budget = cycle.BattleTimeBudget(0)
+    budget.observe("1/1", "4", 12)
+    budget.observe(wave, turn, 30)
+    assert budget.last_marker == (1, 1, 4) and budget.advances == 0
+
+
+@pytest.mark.parametrize("value", [
+    "0/10 game_turn=1", "13/24 game_turn=9", "5/4 game_turn=8", "1/1 game_turn=0",
+    "1/1 game_turn=1000", "1//3 game_turn=2", "1/2/3 game_turn=2", "? game_turn=9",
+])
+def test_historical_invalid_turns_are_neither_readable_nor_repeat_submissions(tmp_path, value):
+    from scripts.ops.mirror_report import turn_evidence
+
+    path = tmp_path / "battle.log"
+    path.write_text(f"[ExtremeBattle F5 T1] cols=6 ego=1 (wave={value})\n"
+                    f"[ExtremeBattle F5 T2] cols=6 retry=1 (wave={value})\n"
+                    "[ExtremeBattle F5 T3] cols=6 (wave=1/1 game_turn=10)\n")
+    assert turn_evidence(path)[5] == dict(samples=3, readable=1, reassignments=0, after_ego=0)
 
 
 @pytest.mark.parametrize("scale", [0.5, 0.75, 1.0])

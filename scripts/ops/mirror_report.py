@@ -28,7 +28,9 @@ def turn_evidence(path: Path) -> dict[int, dict]:
                 continue
             floor, seq = int(m[1]), int(m[2])
             bucket = counts.setdefault(floor, dict(samples=0, readable=0, reassignments=0, after_ego=0))
-            readable = b"?" not in m[4] + m[5]
+            # Older traces also logged the alternating ENEMY fraction here.
+            marker = [*m[4].split(b"/"), m[5]]
+            readable = all(1 <= len(n) <= 3 and n.isdigit() for n in marker) and valid_marker(list(map(int, marker)))
             bucket["samples"] += 1
             bucket["readable"] += int(readable)
             if readable and b" retry=1 " in m[3] and prior and prior[:4] == (floor, seq - 1, m[4], m[5]):
