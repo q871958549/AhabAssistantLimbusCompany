@@ -2168,6 +2168,7 @@ class Mirror:
         intro_at = None
         extended_intro = False
         check_selected = False
+        last_idle = -1
         while iteration < max_iterations:
             iteration += 1
             # retry() already takes a fresh screenshot, including after reconnects.
@@ -2328,6 +2329,12 @@ class Mirror:
                 continue
 
             loop_count -= 1
+            # Park only once while consecutive frames offer no action. After
+            # an input the next idle frame can clear a new hover tooltip.
+            if loop_count < 20:
+                if last_idle != iteration - 1 and loop_count >= 0:
+                    auto.mouse_to_blank(move_back=False)
+                last_idle = iteration
             # Two observations near the deadline distinguish a slow intro from a
             # frozen check. Do not spend an entire lobby recovery cycling Escape.
             if not extended_intro and loop_count in (2, -1) and skip_pos and not skip_is_active and not has_first_option:
@@ -2347,17 +2354,23 @@ class Mirror:
                     continue
             if loop_count % 3 == 0:
                 log.debug(f"事件处理识别次数剩余{loop_count}次")
-            if loop_count < 20:
-                auto.model = "normal"
-                auto.mouse_to_blank(move_back=False)
-                log.debug("识别模式切换到正常模式")
-            if loop_count < 10:
-                auto.model = "aggressive"
-                log.debug("识别模式切换到激进模式")
             if loop_count < 0:
+                # The check can arrive on the first frame after the deadline.
+                # Hand it back for normal dispatch without starting lobby recovery.
+                if skip_pos and not skip_is_active and not has_first_option:
+                    auto.model = "clam"
+                    if retry() is False:
+                        return False
+                    if (event_handling.pending_sinner_check(auto) or event_handling.check_continue_visible(auto)
+                            or auto.find_element("mirror/road_in_mir/legend_assets.png")
+                            or auto.find_element("battle/turn_assets.png")):
+                        log.info("事件等待结束时画面已切换，交回镜牢主循环")
+                        break
                 log.error("无法解决事件,尝试回到初始界面")
                 back_init_menu()
                 break
+            if loop_count < 20:
+                auto.model = "aggressive" if loop_count < 10 else "normal"
 
         # 统计事件处理时间
         event_end_time = time.time()

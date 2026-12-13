@@ -763,8 +763,8 @@ def test_event_clock_requires_a_blank_panel_and_unambiguous_time(monkeypatch):
 
 
 @pytest.mark.parametrize("clock,arrives,expected", [
-    ((510, 902), 32, None), ((510, 902), 100, 47), ((510, 510), 100, 31),
-    ((510, None), 100, 31), ((900, 100), 100, 31),
+    ((510, 902), 32, None), ((510, 902), 100, 48), ((510, 510), 100, 32),
+    ((510, None), 100, 32), ((900, 100), 100, 32),
 ])
 def test_moving_event_can_wait_once_without_clicking_skip_or_returning_early(monkeypatch, clock, arrives, expected):
     from tasks.mirror import mirror
@@ -774,7 +774,7 @@ def test_moving_event_can_wait_once_without_clicking_skip_or_returning_early(mon
     run.defense_for_solo = False
     run.event_total_time = run.event_times = 0
     run.progress_heartbeat = None
-    returning, frames, waits = [], [], []
+    returning, frames, waits, moves = [], [], [], []
     readings = iter(clock)
 
     def find(name, **kw):
@@ -790,7 +790,7 @@ def test_moving_event_can_wait_once_without_clicking_skip_or_returning_early(mon
 
     monkeypatch.setattr(mirror, "auto", SimpleNamespace(
         find_element=find, take_screenshot=lambda: frames.append(True) or True, screenshot=object(),
-        click_element=click, mouse_to_blank=lambda **kw: None,
+        click_element=click, mouse_to_blank=lambda **kw: moves.append(len(frames)),
     ))
     monkeypatch.setattr(run, "_is_event_skip_button_active", lambda *a: False)
     monkeypatch.setattr(mirror.event_handling, "intro_clock", lambda image: next(readings))
@@ -800,9 +800,53 @@ def test_moving_event_can_wait_once_without_clicking_skip_or_returning_early(mon
     monkeypatch.setattr(mirror, "back_init_menu", lambda: returning.append(len(frames)))
     run.event_handling()
     assert returning == ([] if expected is None else [expected])
-    assert waits == ([(902, False)] if expected != 31 else [])
+    assert waits == ([(902, False)] if clock == (510, 902) else [])
+    assert moves == [11]
     assert len(frames) == (expected or arrives)
     assert list(readings) == []
+
+
+@pytest.mark.parametrize("stage", ["panel", "map", "battle", "result", "unverified", "missing_skip", "disconnected"])
+def test_event_deadline_checks_a_single_fresh_frame_without_submitting(monkeypatch, stage):
+    from tasks.mirror import mirror
+
+    run = object.__new__(mirror.Mirror)
+    run.floor, run.progress_heartbeat, run.defense_for_solo = 4, None, False
+    run.event_total_time = run.event_times = 0
+    frames, recovery = [], []
+
+    def sample():
+        frames.append(len(frames) + 1)
+        return not (len(frames) == 32 and stage == "disconnected")
+
+    def find(name, **kw):
+        if name == "event/skip_assets.png":
+            return None if len(frames) == 32 and stage in {"missing_skip", "result"} else (2264, 1296)
+        if len(frames) == 32 and name == {
+            "panel": "event/perform_the_check_feature_assets.png",
+            "missing_skip": "event/perform_the_check_feature_assets.png",
+            "map": "mirror/road_in_mir/legend_assets.png",
+            "battle": "battle/turn_assets.png",
+            "result": "event/continue_assets.png",
+            "unverified": "event/continue_assets.png",
+        }.get(stage):
+            return (100, 100)
+        return None
+
+    monkeypatch.setattr(mirror, "auto", SimpleNamespace(
+        find_element=find, screenshot=object(), mouse_to_blank=lambda **kw: None,
+        click_element=lambda *a, **kw: False,
+        get_text_from_screenshot=lambda box: ["判定成功" if stage == "result" and box[0] < 2000 else "继续"],
+    ))
+    monkeypatch.setattr(mirror.cfg, "set_win_size", 1440)
+    monkeypatch.setattr(mirror, "retry", sample)
+    monkeypatch.setattr(mirror, "back_init_menu", lambda: recovery.append(len(frames)))
+    monkeypatch.setattr(run, "_is_event_skip_button_active", lambda *a: False)
+    monkeypatch.setattr(mirror.event_handling, "intro_clock", lambda image: 127)
+    status = run.event_handling()
+    assert (status is False) == (stage == "disconnected")
+    assert len(frames) == 32
+    assert recovery == ([32] if stage in {"unverified", "missing_skip"} else [])
 
 
 @pytest.mark.parametrize("condition,count", [

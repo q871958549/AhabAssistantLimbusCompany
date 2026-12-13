@@ -36,6 +36,12 @@ class EventHandling:
         return now - self.last_action_time >= self.ACTION_RETRY_INTERVAL
 
     @staticmethod
+    def pending_sinner_check(controller) -> bool:
+        """Both the empty portrait and SKIP must be visible before selection."""
+        return bool(controller.find_element("event/perform_the_check_feature_assets.png", threshold=0.90, model="clam")
+                    and controller.find_element("event/skip_assets.png", threshold=0.81, model="clam"))
+
+    @staticmethod
     def intro_clock(screenshot, *, result=False) -> int | None:
         """Read REC during a blank introduction or an explicitly identified result."""
         if screenshot is None:
