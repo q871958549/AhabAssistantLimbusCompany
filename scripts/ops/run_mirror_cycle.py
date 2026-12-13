@@ -256,7 +256,16 @@ def _run_exclusively(args: argparse.Namespace) -> int:
             from scripts.ops.daily_schedule import before_mirror
 
             if args is not None and not before_mirror(args, lock):
-                raise recovery.RecoveryDenied("日常未通过核验，保留当前画面，不开新镜牢")
+                # No dungeon has been opened. Release the slot for the scheduled
+                # retry without turning a delayed daily into a rejected save.
+                detail = "等待日常完成，保留当前画面，不开新镜牢"
+                _emit(f"[DAILY_PENDING] {detail}")
+                if args.out_dir:
+                    write_json(Path(args.out_dir) / "cycle_summary.json", dict(
+                        mode=args.mode, team=args.team, outcome="daily_pending",
+                        error_detail=detail, timestamp=time.strftime("%Y-%m-%d %H:%M:%S"),
+                    ))
+                return os.EX_TEMPFAIL
             return _run_cycle(args)
         except recovery.RecoveryDenied as exc:
             _emit(f"[RECOVERY_STOP] {exc}")

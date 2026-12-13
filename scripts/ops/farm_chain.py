@@ -11,6 +11,7 @@ from pathlib import Path
 
 import psutil
 
+from scripts.ops import daily_schedule
 from scripts.ops import mirror_loop as loop
 from scripts.ops import mirror_recovery as recovery
 from scripts.ops.daily_refill import due, game_day
@@ -128,6 +129,17 @@ def finished_child(run_dir, child):
     return summary
 
 
+def _wait_for_daily(stamp):
+    """Wait without holding either lock or sending any input to the game."""
+    _emit("等待独立日常任务完成，再核对原定新局")
+    while still_authorized(stamp) and daily_schedule.enabled():
+        status = daily_schedule.DailyPlan().status()
+        if status != "pending":
+            return status == "complete"
+        time.sleep(60)
+    return False
+
+
 def follow(run_dir, stamp):
     while True:
         summary = read_json(run_dir / "cycle_summary.json")
@@ -158,7 +170,11 @@ def follow(run_dir, stamp):
         with (loop.LOOP_DIR / "loop.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             if free_lobby(stamp):
-                complete_daily_refills()
+                # A fresh run reconciles interrupted EXP/Thread charges before
+                # converting stamina. A separate top-up would hide that debit.
+                if not (plan and not resume_args and daily_schedule.enabled()
+                        and daily_schedule.DailyPlan().status() == "pending"):
+                    complete_daily_refills()
             elif summary.get("outcome") in recovery.INTERRUPTED and still_authorized(stamp) and loop._runner_slot_available():
                 screen, rc = inspect_screen(display=":2", no_save=True)
                 if rc or not recovery.same_battle(info, screen, recovery.current_game_start()):
@@ -173,6 +189,7 @@ def follow(run_dir, stamp):
             mode, team = plan
             if mode == "endless_15f":
                 return loop.proceed()
+            source = run_dir
             run_dir = OPS / time.strftime("farm_%Y%m%d_%H%M%S")
             run_dir.mkdir(exist_ok=False)
             label = "原局恢复" if "--recover-from" in resume_args else "战败后核验入口" if resume_args else "新局"
@@ -202,6 +219,15 @@ def follow(run_dir, stamp):
                     stderr=subprocess.STDOUT,
                 )
         s = finished_child(run_dir, runner)
+        if s.get("outcome") == "daily_pending":
+            if (resume_args or s.get("mode") != mode or s.get("team") != team
+                    or (run_dir / "last_progress.json").exists() or not _wait_for_daily(stamp)):
+                _emit("无法复核日常让行前的新局计划，保留现场")
+                return 0
+            # Reuse the actual clear. A preflight costs no modules and
+            # must not count as a failed attempt or rotate teams again.
+            run_dir = source
+            continue
         if s.get("outcome") and s["outcome"] != "running":
             with (loop.ROOT / ".agents/mirror_marathon_log.md").open("a") as out:
                 out.write(

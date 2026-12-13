@@ -87,6 +87,14 @@ def recovery_action(summary: dict, previous_issue: str | None, prior_strikes: in
         return "STALLED"
     if summary.get("resume_checked") is False:
         return "STALLED"
+    if outcome == "daily_pending":
+        # This is a preflight, never a lost save or a battle to hand off.
+        if (summary.get("resume_checked") is not None or summary.get("max_floor") is not None
+                or summary.get("battle_events") or summary.get("battles")):
+            return "STALLED"
+        # Allow one fresh preflight, then let the independent timer catch up
+        # during the coordinator's normal cooldown instead of relaunching in a loop.
+        return "COOLDOWN" if previous_issue == issue_key(summary) or prior_strikes else "STARTING"
     if summary.get("resume_checked") is True and outcome in {"game_lost","display_lost","timeout","stuck_battle_timeout"}:
         return "STARTING" if prior_strikes + 1 < MAX_CONSECUTIVE else "STALLED"
     if outcome in {"completed", "timeout", "hopeless_settled", "hopeless_forfeit_failed", "forfeited"}:

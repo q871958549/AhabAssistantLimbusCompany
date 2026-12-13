@@ -163,6 +163,105 @@ def test_resume_rechecks_real_thread_bonus_and_never_repeats_exp(env):
     assert daily.DailyPlan().status() == "pending"
 
 
+def test_15f_daily_failure_releases_lock_and_retries_only_preflight(env, monkeypatch):
+    from scripts.ops import mirror_review
+    from scripts.ops import run_mirror_cycle as runner
+
+    monkeypatch.setattr(runner, "ROOT", daily.ROOT)
+    monkeypatch.setattr(daily, "RUNNER", daily.ROOT / "logs/ops/mirror-runner.lock")
+    args = SimpleNamespace(mode="endless_15f", team=2, out_dir=str(daily.OPS / "fresh"),
+                           display=":2", start_floor=0, recover_from=None, resume_in_place=False,
+                           check_after_loss=None)
+    monkeypatch.setattr(daily.subprocess, "run", lambda *a, **kw: SimpleNamespace(returncode=4))
+    monkeypatch.setattr(runner, "_run_cycle", lambda args: env.calls.append("entered") or 0)
+    assert runner._run_exclusively(args) == daily.DEFER and not env.calls
+    report = read_json(daily.OPS / "fresh/cycle_summary.json")
+    assert report["outcome"] == "daily_pending"
+    assert mirror_review.recovery_action(report, None) == "STARTING"
+    assert mirror_review.recovery_action(report, mirror_review.issue_key(report), 1) == "COOLDOWN"
+    monkeypatch.setattr(mirror_loop, "log", lambda msg: None)
+    monkeypatch.setattr(mirror_loop, "notify_executor", lambda msg: pytest.fail(msg))
+    state = {"run_dir": args.out_dir}
+    assert mirror_loop._handle_runner_dead(state, 1) == "STARTING"
+    assert "recover_from" not in state
+    assert mirror_loop._handle_runner_dead(state, 2) == "COOLDOWN"
+    assert state["cooldown_until"] == 2 + mirror_loop.COOLDOWN_SECONDS
+    assert mirror_review.replay_case(read_json(daily.OPS / "fresh/review-case.json"))
+    monkeypatch.setattr(run_daily_once, "run_daily", lambda args: _finish(args.plan) or 0)
+    assert daily.tick() == 0 and daily.DailyPlan().status() == "complete"
+    args.out_dir = str(daily.OPS / "retry")
+    assert runner._run_exclusively(args) == 0 and env.calls == ["entered"]
+
+
+@pytest.mark.parametrize("change", [
+    dict(outcome="recovery_denied"), dict(outcome="stopped_low_modules"),
+    dict(resume_checked=False), dict(resume_checked=True), dict(max_floor=2),
+    dict(battle_events=[{}]), dict(battles=[{}]),
+])
+def test_daily_retry_cannot_restart_a_blocked_or_started_dungeon(change):
+    from scripts.ops import mirror_review
+
+    assert mirror_review.recovery_action({"outcome": "daily_pending", **change}, None) == "STALLED"
+
+
+@pytest.mark.parametrize("result", ["done", "paused", "disabled", "busy", "wrong_team", "progress"])
+def test_farm_waits_without_lock_and_rechecks_the_same_clear(env, monkeypatch, result):
+    from scripts.ops import farm_chain as farm
+
+    source = daily.OPS / "farm_clear"
+    daily.LOOP.parent.mkdir(parents=True)
+    (daily.ROOT / ".agents").mkdir()
+    monkeypatch.setattr(farm.loop, "ROOT", daily.ROOT)
+    write_json(source / "cycle_summary.json", dict(
+        mode="farm_hard", team=1, outcome="completed", max_floor=5, modules_before=25,
+        modules_after=20, entry_starlight=510, last_map_starlight=530,
+    ))
+    monkeypatch.setattr(farm, "OPS", daily.OPS)
+    monkeypatch.setattr(farm.loop, "LOOP_DIR", daily.LOOP.parent)
+    monkeypatch.setattr(farm, "still_authorized", lambda stamp: stamp == 42 and env.safe)
+    monkeypatch.setattr(farm, "free_lobby", lambda stamp: env.scene == "lobby")
+    monkeypatch.setattr(farm, "complete_daily_refills", lambda: env.calls.append("topup"))
+    waiting = []
+
+    def wake(seconds):
+        assert not waiting and seconds > 0
+        waiting.append(seconds)
+        if result == "paused":
+            env.safe = False
+        elif result == "disabled":
+            env.link.unlink()
+        else:
+            assert daily.tick() == 0
+            if result == "busy":
+                env.scene = "battle"
+
+    def launch(cmd, **kwargs):
+        env.calls.append(cmd[cmd.index("--team") + 1])
+        return object()
+
+    def exited(path, child):
+        if env.calls.count("2") == 2:
+            stop = dict(mode="farm_hard", team=2, outcome="stopped_low_modules", modules_before=9)
+            write_json(path / "cycle_summary.json", stop)
+            return stop
+        if result == "progress":
+            write_json(path / "last_progress.json", dict(floor=1))
+        return dict(mode="farm_hard", team=1 if result == "wrong_team" else 2, outcome="daily_pending")
+
+    names = iter(["farm_wait", "farm_retry", "2026-12-14 05:20"])
+    monkeypatch.setattr(farm, "time", SimpleNamespace(sleep=wake, strftime=lambda _: next(names)))
+    monkeypatch.setattr(farm, "subprocess", SimpleNamespace(Popen=launch, STDOUT=-2))
+    monkeypatch.setattr(farm, "finished_child", exited)
+    monkeypatch.setattr(run_daily_once, "run_daily", lambda args: _finish(args.plan) or 0)
+    assert farm.follow(source, 42) == 0
+    assert env.calls == (["2", "topup", "2"] if result == "done" else ["2"])
+    history = daily.ROOT / ".agents/mirror_marathon_log.md"
+    assert history.exists() == (result == "done")
+    if history.exists():
+        assert "farm_wait" not in history.read_text()
+    assert len(waiting) == int(result not in {"wrong_team", "progress"})
+
+
 @pytest.mark.parametrize("bad", [None, 3, False, 4, -1])
 def test_thread_debit_with_unreadable_or_stale_bonus_never_repeats_batch(env, bad):
     daily.DailyPlan().save(exp=True)
