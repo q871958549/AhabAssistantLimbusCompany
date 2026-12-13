@@ -76,6 +76,33 @@ def test_decision_save_failure_is_nonfatal_and_the_next_write_recovers(tmp_path,
     assert not compact_decisions(tmp_path)
 
 
+def test_shop_counts_only_observed_refreshes_and_preserves_missing_costs(tmp_path):
+    ledger = DecisionLedger(tmp_path)
+    ledger.record(3, "shop_open", amount=1203)
+    ledger.record(3, "keyword_refresh", before=983, after=893, quote=90)
+    ledger.record(3, "normal_refresh", before=893, after=893, quote=0, shelf_changed=True)
+    ledger.record(3, "normal_refresh", before=893, after=848, quote=45, shelf_changed=True)
+    ledger.record(3, "shop_close", amount=848)
+    visit = compact_decisions(tmp_path)[0]["shops"][0]
+    assert visit["keyword_refresh"] == {"count": 1, "spent": 90}
+    assert visit["normal_refresh"] == {"count": 1, "spent": 45}
+    assert visit["free_refreshes"] == 1 and visit["unconfirmed"] == 0
+    assert visit["unattributed_delta"] == -220
+
+
+def test_quote_mismatch_or_missing_shelf_change_cannot_verify_refresh(tmp_path):
+    ledger = DecisionLedger(tmp_path)
+    ledger.record(1, "shop_open", amount=520)
+    ledger.record(1, "normal_refresh", before=520, after=520, quote=0)
+    ledger.record(1, "normal_refresh", before=520, after=None, quote=0, shelf_changed=True)
+    ledger.record(1, "normal_refresh", before=520, after=475, quote=0, shelf_changed=True)
+    ledger.record(1, "keyword_refresh", before=475, after=340, quote=35)
+    ledger.record(1, "shop_close", amount=340)
+    visit = compact_decisions(tmp_path)[0]["shops"][0]
+    assert visit["unconfirmed"] == 4 and visit["unattributed_delta"] == -180
+    assert not {"normal_refresh", "keyword_refresh", "free_refreshes"}.intersection(visit)
+
+
 def test_shop_difference_never_substitutes_for_itemized_costs(tmp_path):
     from scripts.ops.mirror_report import review_cycle
 

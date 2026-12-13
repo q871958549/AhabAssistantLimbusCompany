@@ -215,6 +215,7 @@ def _is_button_unaffordable(
     min_cost: int = 50,
     max_cost: int = 999,
     reserve_after: int = 0,
+    quoted_cost: int | None = None,
 ) -> bool:
     """Return True if button region shows red text, insufficient text, or parsed price > remaining_money."""
     protect_upgrades = reserve_after >= INFINITY_UPGRADE_RESERVE
@@ -239,6 +240,11 @@ def _is_button_unaffordable(
     joined = " ".join(str(t) for t in (texts or [])).lower()
     if any(kw in joined for kw in ("无法", "不可", "上限", "不足", "disabled", "cannot", "insufficient")):
         return True
+    if quoted_cost is not None:
+        # The status crop can clip the leading digit. Use the dedicated price
+        # crop for arithmetic, retaining the red and disabled status checks.
+        return (remaining_money is None or not 0 <= quoted_cost <= max_cost
+                or remaining_money < reserve_after + quoted_cost)
     if protect_upgrades:
         # The old unconditional maximum (999 for an item) rejected even a
         # clearly affordable offer. Use the ceiling only for an ambiguous quote.
@@ -255,6 +261,25 @@ def _is_button_unaffordable(
     return False
 
 
+def _refresh_quote(screenshot, btn_pos, scale: float) -> int | None:
+    """Read the digits below the refresh icon, including zero and prices below 50."""
+    if screenshot is None or not btn_pos or scale <= 0:
+        return None
+    x, y = btn_pos
+    if not (1850 <= x / scale <= 2260 and 205 <= y / scale <= 275):
+        return None
+    box = (round(x + 76 * scale), round(y + 40 * scale), round(x + 189 * scale), round(y + 100 * scale))
+    if box[2] > screenshot.width or box[3] > screenshot.height:
+        return None
+    try:
+        values = auto.get_text_from_screenshot(box)
+    except Exception:
+        return None
+    if values and len(values) == 1 and re.fullmatch(r"0|[1-9][0-9]{0,3}", str(values[0]).strip()):
+        return int(values[0])
+    return None
+
+
 def _is_refresh_button_disabled(
     screenshot,
     btn_pos,
@@ -263,6 +288,7 @@ def _is_refresh_button_disabled(
     *,
     reserve_after: int = MIN_BUY_AFTER_REFRESH,
     max_cost: int = 500,
+    quote: int | None = None,
 ) -> bool:
     """Detect disabled/exhausted/unaffordable shop refresh buttons via dimmed RGB, red Cost, and OCR."""
     if not btn_pos:
@@ -277,6 +303,7 @@ def _is_refresh_button_disabled(
         min_cost=50,
         max_cost=max_cost,
         reserve_after=reserve_after,
+        quoted_cost=quote,
     )
 
 
@@ -518,10 +545,11 @@ class Shop:
         self._decision_floor = None
         self._upgrade_context = None
 
-    def _record_debit(self, kind, before, after, gift=""):
+    def _record_debit(self, kind, before, after, gift="", *, quote=None, shelf_changed=False):
         ledger = getattr(getattr(self, "expert_advisor", None), "decision_ledger", None)
         if ledger is not None and self._decision_floor is not None:
-            ledger.record(self._decision_floor, kind, before=before, after=after, gift=gift,
+            ledger.record(self._decision_floor, kind, before=before, after=after, gift=gift, quote=quote,
+                          shelf_changed=shelf_changed,
                           selection=self._upgrade_context if kind == "enhance" else None)
 
     def _observed_shop_balance(self):
@@ -1046,10 +1074,12 @@ class Shop:
                 )
                 auto.mouse_click_blank(times=1)
                 kw_btn = auto.find_element("mirror/shop/refresh_keyword_assets.png", take_screenshot=True)
+                kw_price = _refresh_quote(auto.screenshot, kw_btn, scale)
                 if not kw_btn or _is_refresh_button_disabled(
                     auto.screenshot,
                     kw_btn,
                     scale,
+                    quote=kw_price,
                     remaining_money=my_remaining_money,
                     reserve_after=refresh_reserve,
                     max_cost=refresh_max_cost,
@@ -1107,7 +1137,7 @@ class Shop:
                         pending = auto.find_element("mirror/shop/refresh_keyword_confirm_assets.png")
                         if self._decision_floor is not None and submitted:
                             after = None if pending else self._visible_shelf_balance()
-                            self._record_debit("keyword_refresh", my_remaining_money, after)
+                            self._record_debit("keyword_refresh", my_remaining_money, after, quote=kw_price)
                         if pending:
                             break
                         if self.skill_replacement and self.replacement < 3:
@@ -1117,10 +1147,12 @@ class Shop:
             if can_norm_refresh:
                 auto.mouse_click_blank(times=1)
                 norm_btn = auto.find_element("mirror/shop/refresh_assets.png", take_screenshot=True)
+                norm_price = _refresh_quote(auto.screenshot, norm_btn, scale)
                 if not norm_btn or _is_refresh_button_disabled(
                     auto.screenshot,
                     norm_btn,
                     scale,
+                    quote=norm_price,
                     remaining_money=my_remaining_money,
                     reserve_after=refresh_reserve,
                     max_cost=refresh_max_cost,
@@ -1141,6 +1173,7 @@ class Shop:
                 auto.mouse_click(norm_btn[0], norm_btn[1])
                 auto.sleep(1.2)
                 after_img = auto.take_screenshot()
+                shelf_changed = False
                 if before_arr is not None and after_img is not None:
                     aw, ah = after_img.size
                     if aw and ah:
@@ -1151,16 +1184,17 @@ class Shop:
                             int(round(0.72 * ah)),
                         )
                         after_arr = np.asarray(after_img.crop(shelf_roi).convert("RGB"), dtype=np.int16)
-                        if float(np.mean(np.abs(after_arr - before_arr))) <= 2.0:
-                            normal_refresh_exhausted = True
-                            self._record_debit("normal_refresh", my_remaining_money, None)
-                            break
+                        shelf_changed = (after_arr.shape == before_arr.shape
+                                         and float(np.mean(np.abs(after_arr - before_arr))) > 2.0)
+                if not shelf_changed:
+                    self._record_debit("normal_refresh", my_remaining_money, None, quote=norm_price)
+                    break
                 normal_refresh_count += 1
                 if retry() is False:
                     raise self.RestartGame()
                 if self._decision_floor is not None:
-                    after = self._visible_shelf_balance() if before_arr is not None and after_img is not None else None
-                    self._record_debit("normal_refresh", my_remaining_money, after)
+                    self._record_debit("normal_refresh", my_remaining_money, self._visible_shelf_balance(),
+                                       quote=norm_price, shelf_changed=True)
                 if self.skill_replacement and self.replacement < 3:
                     self.replacement_skill()
                 continue
@@ -2499,7 +2533,21 @@ class Shop:
         self.fuse_aggressive_switch = False
         log.info("合成四级，切换到非激进模式")
 
-    def _replace_selected_skill(self, *, before=None, slot=0):
+    @staticmethod
+    def _ordinary_skill_sold(position):
+        # The ordinary shop has a different slot layout from the super shop.
+        # Anchor the label to the detected replacement card, never a neighboring gift.
+        if not position:
+            return False
+        x, y = position
+        scale = cfg.set_win_size / 1440
+        box = (round(x - 134 * scale), round(y - 227 * scale), round(x + 134 * scale), round(y - 124 * scale))
+        if box[0] < 0 or box[1] < 0:
+            return False
+        return bool(auto.find_element("mirror/shop/ID_skill_replace_0_purchased_assets.png",
+                                      model="aggressive", my_crop=box, threshold=0.88))
+
+    def _replace_selected_skill(self, *, before=None, slot=0, ordinary=False):
         """Return whether a confirmation was sent, independently of the debit evidence."""
         modes = {3: (1, 0), 4: (0, 1)}.get(self.skill_replacement_mode, (self.skill_replacement_mode,))
         for mode in modes:
@@ -2523,9 +2571,16 @@ class Shop:
                 raise self.RestartGame()
             auto.sleep(0.5)
             if self._decision_floor is not None:
-                purchased = auto.find_element(
-                    f"mirror/shop/ID_skill_replace_{slot}_purchased_assets.png", take_screenshot=True,
-                )
+                if ordinary:
+                    purchased = self._ordinary_skill_sold(auto.find_element(
+                        "mirror/shop/skill_replacement_assets.png", model="clam", take_screenshot=True,
+                    ))
+                    if purchased:
+                        self.replacement = 3
+                else:
+                    purchased = auto.find_element(
+                        f"mirror/shop/ID_skill_replace_{slot}_purchased_assets.png", model="clam", take_screenshot=True,
+                    )
                 self._record_debit("skill_replacement", before, self._visible_shelf_balance() if purchased else None)
             return True
         return False
@@ -2538,7 +2593,10 @@ class Shop:
         参数:
             image_path (str): 代表该技能替换模块的图片路径。
         """
-        if module_position := auto.find_element(image_path):
+        if module_position := auto.find_element(image_path, model="clam"):
+            if slot == 0 and self._ordinary_skill_sold(module_position):
+                self.replacement = 3
+                return
             my_scale = cfg.set_win_size / 1440
             bbox = (
                 module_position[0] - 150 * my_scale,
@@ -2561,7 +2619,7 @@ class Shop:
                 before = self._visible_shelf_balance()
                 auto.mouse_click(module_position[0], module_position[1] - 100 * my_scale)
                 auto.sleep(0.5)
-                self._replace_selected_skill(before=before, slot=slot)
+                self._replace_selected_skill(before=before, slot=slot, ordinary=slot == 0)
 
     def selected_id_skill_replacement(self, image_path):
         """
@@ -2642,10 +2700,7 @@ class Shop:
         # 普通商店流程
         else:
             log.debug("普通商店")
-            if not auto.find_element("mirror/shop/ID_skill_replace_0_purchased_assets.png"):
-                self.id_skill_replacement("mirror/shop/skill_replacement_assets.png")
-            else:
-                self.replacement = 3
+            self.id_skill_replacement("mirror/shop/skill_replacement_assets.png")
 
     # 在商店的处理
     def in_shop(self, layer):

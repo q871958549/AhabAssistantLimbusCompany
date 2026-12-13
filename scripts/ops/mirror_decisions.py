@@ -57,7 +57,12 @@ class DecisionLedger:
                 visit.update(exit=_balance(fields["amount"]), returned=True)
             elif action in DEBIT_KINDS:
                 before, after = _balance(fields.get("before")), _balance(fields.get("after"))
-                if before is not None and after is not None and before > after:
+                quote = fields.get("quote") if action in ("normal_refresh", "keyword_refresh") else None
+                if (action == "normal_refresh" and fields.get("shelf_changed") is True
+                        and _balance(quote) == 0 and before is not None and after == before):
+                    visit["free_refreshes"] = visit.get("free_refreshes", 0) + 1
+                elif (before is not None and after is not None and before > after
+                      and (quote is None or _balance(quote) == before - after)):
                     visit["debits"].append({"kind": action, "before": before, "after": after,
                                             "cost": before - after, "gift": str(fields.get("gift") or "")[:40],
                                             "selection": fields.get("selection")})
@@ -90,6 +95,8 @@ def _compact(floors: list[dict], *, all_floors: bool = False) -> list[dict]:
                      "last_route": routes[-1] if routes else None, "shops": []}
             for shop in row["shops"]:
                 visit = {k: shop[k] for k in ("entry", "exit", "returned", "unconfirmed")}
+                if shop.get("free_refreshes"):
+                    visit["free_refreshes"] = shop["free_refreshes"]
                 tracked = 0
                 for action in DEBIT_KINDS:
                     charges = [d["cost"] for d in shop["debits"] if d["kind"] == action]

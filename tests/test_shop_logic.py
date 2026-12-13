@@ -1500,3 +1500,104 @@ def test_normal_refresh_changed_shelf_and_visible_debit(monkeypatch, tmp_path):
     shop.buy_gifts()
     visit = compact_decisions(tmp_path)[0]["shops"][0]
     assert visit["normal_refresh"] == {"count": 1, "spent": 50}
+
+
+def test_ordinary_skill_uses_its_own_sold_label_without_reopening(monkeypatch):
+    _, shop, auto, clicks, actions, _ = _load_in_shop(monkeypatch)
+    auto.find_map["mirror/shop/skill_replacement_assets.png"] = [(1243, 637)]
+    find = auto.find_element
+    crops = []
+
+    def lookup(path, **kwargs):
+        if path.endswith("ID_skill_replace_0_purchased_assets.png"):
+            x1, y1, x2, y2 = kwargs["my_crop"]
+            crops.append((x1, y1, x2, y2))
+            if x1 <= 1247 < x2 and y1 <= 457 < y2:
+                return (1247, 457)
+            return None
+        return find(path, **kwargs)
+
+    def no_name_lookup(*args, **kwargs):
+        raise AssertionError("sold card must not trigger name recognition")
+
+    monkeypatch.setattr(auto, "find_element", lookup)
+    monkeypatch.setattr(auto, "find_language_text", no_name_lookup)
+    shop.replacement_skill()
+    assert shop.replacement == 3 and not clicks and not actions
+    assert crops == [(1109, 410, 1377, 513)]
+    assert not shop._ordinary_skill_sold((1553, 637))
+
+
+def test_ordinary_skill_requires_fresh_card_and_label_for_debit(monkeypatch, tmp_path):
+    from scripts.ops.mirror_decisions import compact_decisions
+
+    _, shop, auto, _, actions, _ = _load_in_shop(monkeypatch)
+    _track_shop(shop, auto, tmp_path, 520)
+    auto.find_map["mirror/shop/skill_replacement_coins.png"] = [[(40, 50), (80, 50), (120, 50)]]
+    auto.find_map["mirror/shop/skill_replacement_assets.png"] = [None, (1243, 637)]
+    auto.find_map["mirror/shop/ID_skill_replace_0_purchased_assets.png"] = [(1247, 457)]
+    auto.click_map["mirror/shop/skill_replacement_confirm_assets.png"] = [True]
+    monkeypatch.setattr(shop, "_get_cost", lambda **kw: 270)
+    assert shop._replace_selected_skill(before=520, ordinary=True)
+    assert shop._replace_selected_skill(before=520, ordinary=True)
+    visit = compact_decisions(tmp_path)[0]["shops"][0]
+    assert visit["unconfirmed"] == 1
+    assert visit["skill_replacement"] == {"count": 1, "spent": 250}
+    assert shop.replacement == 3
+    assert actions == ["mirror/shop/skill_replacement_confirm_assets.png"] * 2
+
+
+def test_refresh_quote_reads_full_price_and_preserves_disabled_guards(monkeypatch):
+    mod, _, auto, *_ = _load_in_shop(monkeypatch)
+    auto.screenshot = Image.new("RGB", (2560, 1440), (200, 200, 200))
+    pos = (1912, 243)
+    seen = []
+
+    def read(box):
+        seen.append(box)
+        return auto.ocr_texts
+
+    monkeypatch.setattr(auto, "get_text_from_screenshot", read)
+    for words, value in ((["0"], 0), (["45"], 45), (["135"], 135), (["?"], None),
+                         (["1", "35"], None), (["刷新"], None), (["045"], None)):
+        auto.ocr_texts = words
+        assert mod._refresh_quote(auto.screenshot, pos, 1) == value
+        assert seen[-1] == (1988, 283, 2101, 343)
+    assert mod._refresh_quote(auto.screenshot, (900, 240), 1) is None
+
+    def disabled(amount, quote):
+        return mod._is_refresh_button_disabled(auto.screenshot, pos, 1, amount, reserve_after=1500, quote=quote)
+
+    auto.ocr_texts = ["35"]
+    assert disabled(1634, 135) and not disabled(1635, 135)
+    assert disabled(1544, 45) and not disabled(1545, 45)
+    assert disabled(3000, 501) and disabled(None, 0)
+    auto.ocr_texts = ["无法刷新"]
+    assert disabled(2000, 0)
+    auto.ocr_texts = []
+    auto.screenshot.paste((235, 40, 40), (1870, 242, 1950, 280))
+    assert disabled(2000, 0)
+
+
+def test_free_refresh_requires_changed_shelf_and_visible_balance(monkeypatch, tmp_path):
+    from scripts.ops.mirror_decisions import compact_decisions
+
+    _, shop, auto, _, _, _ = _load_in_shop(monkeypatch)
+    _track_shop(shop, auto, tmp_path, 893)
+    shop.max_normal_refresh = 1
+    shop.skill_replacement = False
+    auto.ocr_texts = ["0"]
+    auto.find_map["mirror/shop/refresh_assets.png"] = [(1912, 243)]
+    monkeypatch.setattr(shop, "_get_cost", lambda **kw: 893)
+    for size, fill in (((2560, 1440), 200), ((1280, 720), 180), ((2560, 1440), 180)):
+        auto.screenshot = Image.new("L", (2560, 1440), 200)
+
+        def click(x, y):
+            assert (x, y) == (1912, 243)
+            auto.screenshot = Image.new("L", size, fill)
+
+        monkeypatch.setattr(auto, "mouse_click", click)
+        shop.buy_gifts()
+    visit = compact_decisions(tmp_path)[0]["shops"][0]
+    assert visit["free_refreshes"] == 1 and visit["unconfirmed"] == 2
+    assert "normal_refresh" not in visit
