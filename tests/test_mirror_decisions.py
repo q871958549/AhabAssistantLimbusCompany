@@ -77,6 +77,19 @@ def test_route_rosters_are_ordered_observations_not_inferred_from_clicks_or_shop
     assert fifth["route_rosters"] == [None]
 
 
+def test_fusion_prompts_stay_with_the_visit_and_never_create_a_debit(tmp_path):
+    book = DecisionLedger(tmp_path)
+    book.record(4, "shop_open", amount=535)
+    book.record(4, "fusion_prompt", recipe="bleed_2.png", gift=None)
+    book.record(4, "shop_close", amount=535)
+    book.record(4, "fusion_prompt", recipe=None, gift="血雾")
+    book.record(4, "shop_open", amount=420)
+    a, b = compact_decisions(tmp_path)[0]["shops"]
+    assert a["fusion_prompts"] == [{"recipe": "bleed_2.png", "gift": None}]
+    assert a["unattributed_delta"] == 0 and a["purchase"]["count"] == 0
+    assert "fusion_prompts" not in b
+
+
 def test_decision_save_failure_is_nonfatal_and_the_next_write_recovers(tmp_path, monkeypatch):
     book = DecisionLedger(tmp_path)
     with monkeypatch.context() as patch:

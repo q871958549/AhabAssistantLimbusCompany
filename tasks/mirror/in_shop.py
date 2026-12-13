@@ -1,6 +1,8 @@
 
+import json
 import re
 import time
+from functools import cache
 
 import numpy as np
 from PIL import Image
@@ -20,6 +22,37 @@ try:
     from module.automation.screenshot import ScreenShot
 except ImportError:
     ScreenShot = None  # type: ignore[assignment]
+
+
+@cache
+def _gift_names() -> frozenset[str]:
+    from module.expert import DEFAULT_KB_PATH
+
+    catalog = json.loads(DEFAULT_KB_PATH.read_text(encoding="utf-8"))
+    return frozenset(g["name"] for g in catalog["gifts"] if g.get("name"))
+
+
+def _fusion_receipt_name(shot) -> str | None:
+    """Read the actual reward on the confirmation frame, never infer it from materials."""
+    if shot is None:
+        return None
+    try:
+        arr = np.asarray(shot)
+        h, w = arr.shape[:2]
+
+        def read(left, top, right, bottom):
+            crop = arr[h * top // 1440 : h * bottom // 1440, w * left // 2560 : w * right // 2560]
+            return {str(t).strip() for t in (ocr.run(crop).txts or ()) if str(t).strip()}
+
+        headers = read(990, 251, 1550, 408)
+        if not any(re.sub(r"[\s.!！。]", "", header) == "获得EGO饰品" for header in headers):
+            return None
+        names = read(636, 848, 1129, 956)
+        if len(names) == 1 and names <= _gift_names():
+            return names.pop()
+    except (AttributeError, ImportError, KeyError, OSError, TypeError, ValueError) as exc:
+        log.debug(f"合成回执无法读取: {exc}")
+    return None
 
 
 def detect_revivable_sinner_slots(frame_bgr: np.ndarray) -> list[tuple[int, int, int]]:
@@ -1606,20 +1639,22 @@ class Shop:
 
             dividing_line = points[-1][1]
 
-            fusion = False
-            fusion_gift = None
+            recipe = None
             # 如果找到能合成的公式饰品，则合成
             for gift in system_gifts:
                 if pos := auto.find_element(gift):
                     if pos[1] > dividing_line:
                         continue
                     auto.mouse_click(pos[0], pos[1])
-                    fusion = True
-                    fusion_gift = gift.split("_")[-1]
+                    recipe = gift.rsplit("/", 1)[-1]
                     break
 
             fusion_pos = []
-            if not fusion:
+            if recipe is None:
+                # A pair of system badges in the inventory is not a recipe. In the
+                # unattended modes leave random synthesis to its own material filters.
+                if self.farm_hard or self.endless_rich_shop:
+                    return
                 for target_sys in target_systems:
                     all_system_gift = auto.find_element(
                         f"mirror/shop/enhance_gifts/{target_sys}.png",
@@ -1633,47 +1668,38 @@ class Shop:
                 if len(fusion_pos) < 2:
                     auto.mouse_click_blank(times=1)
                     return
-                else:
-                    fusion = True
-
-            if len(fusion_pos) > 0 and fusion_gift is None:
                 pos = fusion_pos.pop(0)
                 auto.mouse_click(pos[0], pos[1])
 
             chance = 5
-            while fusion:
-                if auto.take_screenshot() is None:
-                    continue
+            while True:
+                # retry() takes the next screenshot and checks connection state.
+                if retry() is False:
+                    raise self.RestartGame()
+                auto.mouse_to_blank()
+                shot = getattr(auto, "screenshot", None)
+                if auto.click_element("mirror/road_in_mir/ego_gift_get_confirm_assets.png"):
+                    name = _fusion_receipt_name(shot)
+                    log.info(f"合成回执：{name or '产物未核实'}")
+                    ledger = getattr(getattr(self, "expert_advisor", None), "decision_ledger", None)
+                    if ledger is not None and self._decision_floor is not None:
+                        ledger.record(self._decision_floor, "fusion_prompt", recipe=recipe, gift=name)
+                    break
 
                 if chance < 0:
                     if len(fusion_pos) > 0:
                         pos = fusion_pos.pop(0)
                         auto.mouse_click(pos[0], pos[1])
                         chance = 5
-                    else:
-                        auto.mouse_click_blank(times=3)
-                        return
-                else:
-                    retry()
-                    chance -= 1
+                        continue
+                    auto.mouse_click_blank(times=3)
+                    return
 
-                auto.mouse_to_blank()
-
-                if auto.click_element("mirror/road_in_mir/ego_gift_get_confirm_assets.png"):
-                    break
-
-                if auto.click_element(
+                chance -= 1
+                auto.click_element(
                     "mirror/shop/enhance_and_fuse_and_sell_confirm_assets.png",
                     model="normal",
-                ):
-                    continue
-
-                if retry() is False:
-                    raise self.RestartGame()
-
-            if fusion:
-                msg = f"成功合成{self.system}体系的公式饰品{fusion_gift if fusion_gift else ''}"
-                log.info(msg)
+                )
         else:
             log.warning(f"体系饰品合成达到最大轮次上限({max_fuse_rounds})，主动退出防止死循环")
             auto.mouse_click_blank(times=1)

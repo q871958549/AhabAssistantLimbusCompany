@@ -55,6 +55,9 @@ class DecisionLedger:
             visit = row["shops"][-1]
             if action == "shop_close":
                 visit.update(exit=_balance(fields["amount"]), returned=True)
+            elif action == "fusion_prompt":
+                # A prompt is not a debit or proof that the chosen recipe was produced.
+                visit.setdefault("fusion_prompts", []).append({"recipe": fields.get("recipe"), "gift": fields.get("gift")})
             elif action in DEBIT_KINDS:
                 before, after = _balance(fields.get("before")), _balance(fields.get("after"))
                 quote = fields.get("quote") if action in ("normal_refresh", "keyword_refresh", "party_heal") else None
@@ -103,6 +106,8 @@ def _compact(floors: list[dict], *, all_floors: bool = False) -> list[dict]:
                 visit = {k: shop[k] for k in ("entry", "exit", "returned", "unconfirmed")}
                 if shop.get("free_refreshes"):
                     visit["free_refreshes"] = shop["free_refreshes"]
+                if shop.get("fusion_prompts"):
+                    visit["fusion_prompts"] = shop["fusion_prompts"]
                 tracked = 0
                 for action in DEBIT_KINDS:
                     charges = [d["cost"] for d in shop["debits"] if d["kind"] == action]

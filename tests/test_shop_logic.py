@@ -500,6 +500,60 @@ def test_fuse_gift_runs_system_fusion_first_and_includes_second_system(monkeypat
     assert (600, 400) in clicks
 
 
+@pytest.mark.parametrize("mode", ["farm_hard", "endless_rich_shop"])
+def test_ops_never_substitutes_inventory_badges_for_recipes(monkeypatch, mode):
+    mod, shop, auto, clicks, confirmations, _ = _load_in_shop(monkeypatch)
+    setattr(shop, mode, True)
+    monkeypatch.setattr(shop, "enter_fuse", lambda: True)
+    monkeypatch.setattr(mod, "fusion_result", ["mirror/shop/fusion_result/bleed_1.png"])
+    auto.find_map["mirror/shop/fuse_label.png"] = [[(100, 200), (200, 500)]]
+    auto.find_map[mod.fusion_result[0]] = [(600, 720)]
+    auto.find_map["mirror/shop/enhance_gifts/bleed.png"] = [[(800, 720), (1000, 720)]]
+    monkeypatch.setattr(mod, "retry", lambda: pytest.fail("no inventory submission without a recipe"))
+    shop.fuse_system_gifts()
+    assert not clicks and not confirmations
+
+
+@pytest.mark.parametrize("header,names,expected", [
+    (["获得E.G.O饰品！"], ["朱红蛾群"], "朱红蛾群"),
+    (["获得EGO饰品"], ["血雾"], "血雾"),
+    (["合成E.G.O饰品"], ["血雾"], None),
+    (["获得E.G.O饰品！"], ["血雾", "朱红蛾群"], None),
+    (["获得E.G.O饰品！"], ["朱红蛾群?"], None),
+    (["获得E.G.O饰品！"], [], None),
+])
+def test_fusion_uses_the_receipt_not_the_selected_recipe(monkeypatch, tmp_path, header, names, expected):
+    from scripts.ops.mirror_decisions import DecisionLedger, compact_decisions
+
+    mod, shop, auto, clicks, _, _ = _load_in_shop(monkeypatch)
+    shop.farm_hard = True
+    shop.expert_advisor = SimpleNamespace(decision_ledger=DecisionLedger(tmp_path))
+    shop._decision_floor = 3
+    shop.expert_advisor.decision_ledger.record(3, "shop_open", amount=535)
+    monkeypatch.setattr(shop, "enter_fuse", lambda: True)
+    monkeypatch.setattr(mod, "fusion_result", ["mirror/shop/fusion_result/bleed_hard_2.png"])
+    monkeypatch.setattr(mod, "_gift_names", lambda: {"朱红蛾群", "血雾"})
+    auto.find_map["mirror/shop/fuse_label.png"] = [[(100, 200), (200, 500)], [(100, 200)]]
+    auto.find_map[mod.fusion_result[0]] = [(600, 400)]
+    auto.click_map["mirror/road_in_mir/ego_gift_get_confirm_assets.png"] = [False, True]
+    frames = []
+
+    def refresh():
+        frames.append(1)
+        auto.screenshot = Image.new("L", (1280, 720), len(frames))
+
+    def read(crop):
+        assert crop[0, 0] == 2
+        return SimpleNamespace(txts=header if crop.shape[1] == 280 else names)
+
+    monkeypatch.setattr(mod, "retry", refresh)
+    monkeypatch.setattr(mod.ocr, "run", read)
+    shop.fuse_system_gifts()
+    assert clicks == [(600, 400)] and len(frames) == 2
+    visit, = compact_decisions(tmp_path)[0]["shops"]
+    assert visit["fusion_prompts"] == [{"recipe": "bleed_hard_2.png", "gift": expected}]
+
+
 def test_get_cost_parses_noisy_ocr_and_falls_back_to_coin_anchor(monkeypatch) -> None:
     """_get_cost extracts digits from noisy OCR strings and falls back to coin-icon anchor."""
     mod, shop, fake_auto, *_ = _load_in_shop(monkeypatch)
