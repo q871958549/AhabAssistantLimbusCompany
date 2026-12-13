@@ -789,6 +789,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
     m.settle_on_hopeless = True
     if resume:
         m.entry_starlight = resume["entry_starlight"]
+        m.shop.skip_skill_floor = resume.get("skip_skill_floor")
         # An interrupted late boss should get the monitored clash controller on re-entry.
         if args.start_floor >= 5:
             m._force_extreme_next_battle = True
@@ -939,7 +940,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
         mirror_module.get_floor = orig_get_floor
         mirror_module.back_init_menu = orig_back_menu
 
-    interrupted_at = time.time() if outcome in recovery.INTERRUPTED else None
+    interrupted_at = time.time() if outcome in recovery.INTERRUPTED or outcome == "exception:SkillQuoteRejected" else None
     max_floor_seen = max(max_floor_seen, int(getattr(m, "floor", 0) or 0))
     if outcome not in {"display_lost", "stuck_repeated_battle", "stuck_battle_timeout"} and socket_path.exists():
         time.sleep(1.0)

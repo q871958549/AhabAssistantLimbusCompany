@@ -129,8 +129,52 @@ def test_invalid_checkpoint_never_becomes_a_new_run(tmp_path, bad):
         recovery.checkpoint(tmp_path, "farm_hard", 1, "value")
 
 
-def test_restore_after_crash_checks_menu_continue_and_landing(monkeypatch, tmp_path):
-    _checkpoint(tmp_path, outcome="display_lost")
+def _skill_checkpoint(path, **changes):
+    d = dict(outcome="exception:RuntimeError", error_detail="技能替换报价或画面不符，未提交购买",
+             floor_decisions=[dict(floor=5, shops=[dict(entry=1091, exit=None, returned=False, unconfirmed=1)])])
+    s = _checkpoint(path, **(d | changes))
+    write_json(path / "last_progress.json", dict(floor=5, scene="shop", last_progress_at=500, started_at=100))
+    return s
+
+
+@pytest.mark.parametrize("bad", [
+    dict(error_detail="技能购买窗口仍在，停止重复提交"), dict(error_detail=""),
+    dict(starlight_after=600), dict(modules_after=None), dict(modules_after=82), dict(entry_starlight=None),
+    dict(floor_decisions=[]), dict(recovery={"floor": 5, "attempt": 1}),
+])
+def test_only_unsubmitted_skill_can_recover_once(tmp_path, bad):
+    _skill_checkpoint(tmp_path, **bad)
+    with pytest.raises(recovery.RecoveryDenied):
+        recovery.checkpoint(tmp_path, "farm_hard", 1, "value")
+
+
+def test_new_skill_stop_requires_shop_heartbeat_and_open_visit(tmp_path):
+    s = _skill_checkpoint(tmp_path, outcome="exception:SkillQuoteRejected")
+    assert recovery.skipped_skill_quote(s) and farm.next_launch(s) is None
+    info = recovery.checkpoint(tmp_path, "farm_hard", 1, "value")
+    assert info["skip_skill_floor"] == 5 and info["attempt"] == 1
+    write_json(tmp_path / "last_progress.json", dict(floor=5, scene="battle", last_progress_at=500))
+    with pytest.raises(recovery.RecoveryDenied):
+        recovery.checkpoint(tmp_path, "farm_hard", 1, "value")
+    s["floor_decisions"][0]["shops"][0]["returned"] = True
+    assert not recovery.skipped_skill_quote(s)
+    _checkpoint(tmp_path, outcome="timeout", recovery=info)
+    assert recovery.checkpoint(tmp_path, "farm_hard", 1, "value")["skip_skill_floor"] == 5
+
+
+@pytest.mark.parametrize("landing", ["mirror_map", "shop", "purchase", "partial"])
+def test_restore_after_crash_checks_menu_continue_and_landing(monkeypatch, tmp_path, landing):
+    if landing == "mirror_map":
+        _checkpoint(tmp_path, outcome="display_lost")
+        target = _live("mirror_map", "正在探索第5层")
+    else:
+        _skill_checkpoint(tmp_path)
+        target = _live("shop", "刷新", "离开", "治疗罪人", "合成饰品")
+        target["floor_hint"] = None
+        if landing == "purchase":
+            target["ocr_items"].append(dict(text="购买", cx=1510, cy=1084))
+        if landing == "partial":
+            target["ocr_items"].pop(0)
     info = recovery.checkpoint(tmp_path, "farm_hard", 1, "value")
     frames = iter(
         [
@@ -139,7 +183,7 @@ def test_restore_after_crash_checks_menu_continue_and_landing(monkeypatch, tmp_p
             _live("mirror_map", *SAVE),
             _live("pause_dialog", *DIALOG),
             _live("loading"),
-            _live("mirror_map", "正在探索第5层"),
+            target,
         ]
     )
     monkeypatch.setattr(recovery, "inspect_screen", lambda **kw: (next(frames), 0))
@@ -152,6 +196,12 @@ def test_restore_after_crash_checks_menu_continue_and_landing(monkeypatch, tmp_p
         mouse_click=lambda *xy: calls.append(xy),
         mouse_to_blank=lambda: None,
     )
+    if landing in ("purchase", "partial"):
+        with pytest.raises(recovery.RecoveryDenied):
+            recovery.enter_save(auto, info, tmp_path, ":2")
+        assert len(calls) == 4 and calls[-1] == (1281, 796)
+        assert "confirmed_at" not in read_json(tmp_path / "recovery.json")
+        return
     recovery.enter_save(auto, info, tmp_path, ":2")
     assert calls == [
         "home/drive_assets.png",
@@ -160,7 +210,7 @@ def test_restore_after_crash_checks_menu_continue_and_landing(monkeypatch, tmp_p
         (1281, 796),
     ]
     receipt = read_json(tmp_path / "recovery.json")
-    assert receipt["attempt"] == 1 and receipt["resumed_scene"] == "mirror_map" and receipt["team"] == 1
+    assert receipt["attempt"] == 1 and receipt["resumed_scene"] == landing and receipt["team"] == 1
 
 
 @pytest.mark.parametrize("change", ["floor", "button", "two_buttons", "modal", "account", "offline", "other_runner"])

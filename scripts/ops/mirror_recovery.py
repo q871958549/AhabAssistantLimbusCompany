@@ -55,12 +55,38 @@ def record_opening(summary, value, out_dir, display, *, resuming):
     write_json(out_dir / "cycle_summary.json", summary)
 
 
+def skipped_skill_quote(s):
+    """Only a pre-submit refusal can resume. A stuck purchase is a different failure."""
+    if s.get("mode") != "farm_hard" or s.get("starlight_preset") != "value":
+        return False
+    if s.get("outcome") != "exception:SkillQuoteRejected" and not (
+        s.get("outcome") == "exception:RuntimeError"
+        and s.get("error_detail") == "技能替换报价或画面不符，未提交购买"
+    ):
+        return False
+    floors = s.get("floor_decisions") or []
+    last = floors[-1] if floors else {}
+    shops = last.get("shops") or []
+    shop = shops[-1] if shops else {}
+    return (
+        type(s.get("modules_before")) is int and s["modules_before"] >= 10
+        and s.get("modules_after") == s["modules_before"]
+        and type(s.get("entry_starlight")) is int and s["entry_starlight"] >= 30
+        and s.get("starlight_after") is None
+        and last.get("floor") == s.get("max_floor")
+        and type(shop.get("entry")) is int and shop["entry"] >= 0
+        and shop.get("returned") is False and shop.get("exit") is None and shop.get("unconfirmed") == 1
+    )
+
+
 def checkpoint(source: Path, mode: str, team: int, preset: str) -> dict:
     s = read_json(source / "cycle_summary.json")
     h = read_json(source / "last_progress.json")
     floor = h.get("floor")
+    skip_skill = skipped_skill_quote(s)
     if (
-        s.get("outcome") not in INTERRUPTED
+        (s.get("outcome") not in INTERRUPTED and not skip_skill)
+        or (skip_skill and h.get("scene") != "shop")
         or mode not in ("farm_hard", "endless_15f")
         or team not in (1, 2)
         or (s.get("mode"), s.get("team"), s.get("starlight_preset")) != (mode, team, preset)
@@ -75,7 +101,7 @@ def checkpoint(source: Path, mode: str, team: int, preset: str) -> dict:
         raise RecoveryDenied("模块不足或已扣除结算费用")
     prior = s.get("recovery") or {}
     count = prior.get("attempt", 0) if prior.get("floor") == floor else 0
-    if count >= MAX_SAME_FLOOR:
+    if count >= MAX_SAME_FLOOR or (skip_skill and count):
         raise RecoveryDenied("同一层续局次数已达上限")
     return dict(
         source=source.name,
@@ -89,6 +115,7 @@ def checkpoint(source: Path, mode: str, team: int, preset: str) -> dict:
         last_progress_at=h["last_progress_at"],
         started_at=h.get("started_at"),
         last_scene=h.get("scene"),
+        skip_skill_floor=floor if skip_skill or prior.get("skip_skill_floor") == floor else None,
         modules_before=before,
         last_wave_turn=(h.get("battle") or {}).get("last_wave_turn"),
     )
@@ -229,6 +256,12 @@ def enter_save(auto, info, out_dir, display, *, after_loss=False):
         if not rc:
             check_screen(d)
             landed = d["scene"] == "mirror_map" and d.get("floor_hint") == info["floor"] and "探索状态" not in _words(d)
+            if info.get("skip_skill_floor") == info["floor"] and info["last_scene"] == "shop":
+                # The save may open directly on the shelf. Never accept an offer overlay.
+                landed |= (
+                    d["scene"] == "shop" and d.get("floor_hint") in (None, info["floor"])
+                    and {"离开", "治疗罪人", "合成饰品", "刷新"} <= set(_words(d))
+                )
             if landed or (d["scene"] == "battle" and d.get("wave_hint")):
                 record_resume(info, out_dir, d["scene"])
                 return

@@ -137,7 +137,7 @@ def follow(run_dir, stamp):
             # entrance twice before initiating a different team.
             plan = ("farm_hard", 3 - summary["team"])
             resume_args = ["--check-after-loss", str(run_dir)]
-        if summary.get("outcome") in recovery.INTERRUPTED:
+        if summary.get("outcome") in recovery.INTERRUPTED or recovery.skipped_skill_quote(summary):
             try:
                 info = recovery.checkpoint(run_dir, "farm_hard", summary.get("team"), "value")
             except recovery.RecoveryDenied as exc:

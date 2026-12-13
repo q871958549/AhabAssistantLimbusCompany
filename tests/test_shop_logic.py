@@ -1537,6 +1537,21 @@ def test_stale_skill_choice_or_unverified_purchase_never_submits(monkeypatch, tm
     assert visit["unconfirmed"] == 1 and "skill_replacement" not in visit
 
 
+def test_skill_quote_recovery_skips_only_affected_floor_including_refresh(monkeypatch):
+    _, shop, auto, *_ = _load_in_shop(monkeypatch)
+    shop.skip_skill_floor = 3
+    shop.do_not_sell = shop.do_not_heal = shop.do_not_enhance = shop.do_not_fuse = True
+    attempts = []
+    monkeypatch.setattr(shop, "replacement_skill", lambda: attempts.append("skill"))
+    monkeypatch.setattr(shop, "buy_gifts", lambda: attempts.append(("refresh", shop.skill_replacement)))
+    auto.find_map["mirror/shop/shop_coins_assets.png"] = [(200, 300)]
+    auto.find_map["mirror/road_in_mir/legend_assets.png"] = [(160, 100)]
+    shop.in_shop(3)
+    assert attempts == [("refresh", False)] and shop.skill_replacement
+    shop.in_shop(4)
+    assert attempts[1:] == ["skill", ("refresh", True)]
+
+
 def test_skill_purchase_still_open_never_charges_twice(monkeypatch, tmp_path):
     _, shop, auto, clicks, buttons, _ = _load_in_shop(monkeypatch)
     _, asset = _two_skill_panels(shop, auto, monkeypatch, tmp_path)

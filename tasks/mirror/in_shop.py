@@ -478,6 +478,10 @@ def _is_selected_gift_maxed() -> bool:
     )
 
 
+class SkillQuoteRejected(RuntimeError):
+    """The selection was made but no purchase was submitted."""
+
+
 class Shop:
     def __init__(self, team_setting: TeamSetting):
         self.system = all_systems[team_setting.team_system]  # 队伍体系
@@ -522,6 +526,7 @@ class Shop:
             self.shop_sell_list.remove(self.second_system_select)
         # 技能替换
         self.skill_replacement = team_setting.skill_replacement
+        self.skip_skill_floor = None
         self.skill_replacement_select = team_setting.skill_replacement_select
         self.skill_replacement_mode = team_setting.skill_replacement_mode
         self.max_keyword_refresh = team_setting.max_keyword_refresh
@@ -2667,7 +2672,8 @@ class Shop:
             if buy:
                 if not self._skill_purchase_matches(offer, before):
                     self._record_debit("skill_replacement", before, None)
-                    raise RuntimeError("技能替换报价或画面不符，未提交购买")
+                    log.warning(f"技能替换未提交，货架经费={before}，选项={offer}，栏位={slot}")
+                    raise SkillQuoteRejected("技能替换报价或画面不符，未提交购买")
                 auto.mouse_action_with_pos(buy, offset=False)
                 if retry() is False:
                     raise self.RestartGame()
@@ -2815,6 +2821,10 @@ class Shop:
         enhance = False
         skill = False
         self._skill_search_checked = False
+        original_skill = self.skill_replacement
+        if layer == self.skip_skill_floor:
+            log.info(f"第 {layer} 层续局跳过未核实的技能替换，刷新后也不重试")
+            self.skill_replacement = False
         try:
             while True:
                 # 忽略楼层商店的情况
@@ -2956,6 +2966,7 @@ class Shop:
             log.error("执行商店操作期间出现错误，尝试重启游戏")
             return
         finally:
+            self.skill_replacement = original_skill
             self._decision_floor = None
 
     def _read_cost_quiet(self, *, in_heal: bool = False, report_health: bool = False) -> int:
