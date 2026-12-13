@@ -873,6 +873,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
 
     def guarded_back_menu(*a, **kw):
         kw["allow_restart"] = False
+        kw["preserve_mirror_checks"] = True
         return orig_back_menu(*a, **kw)
 
     auto.take_screenshot = guarded_take

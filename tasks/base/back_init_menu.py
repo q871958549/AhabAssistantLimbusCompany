@@ -169,8 +169,14 @@ def _dismiss_settings_menu_ocr(shot) -> bool:
     return True
 
 
+def _pending_sinner_check() -> bool:
+    """An empty check portrait and the SKIP frame coexist only before selecting a sinner."""
+    return bool(auto.find_element("event/perform_the_check_feature_assets.png", threshold=0.90, model="clam")
+                and auto.find_element("event/skip_assets.png", threshold=0.81, model="clam"))
+
+
 @begin_and_finish_time_log(task_name="返回主界面")
-def back_init_menu(*, allow_restart: bool = True):
+def back_init_menu(*, allow_restart: bool = True, preserve_mirror_checks: bool = False):
     loop_count = LOOP_COUNT
     recovery_started_at = monotonic()
     recovery_timeout = get_task_stall_timeout()
@@ -211,6 +217,15 @@ def back_init_menu(*, allow_restart: bool = True):
             continue
         if retry() is False:
             return False
+
+        # The mirror controller can re-dispatch this event. Escape would just
+        # toggle the dungeon pause overlay until the lobby recovery deadline.
+        if preserve_mirror_checks and _pending_sinner_check():
+            auto.sleep(0.3)
+            if auto.take_screenshot() is not None and _pending_sinner_check():
+                log.info("[BackInitMenu] 仍在选择判定罪人，交回镜牢事件处理")
+                return False
+            continue
 
         if auto.find_element("home/window_assets.png"):
             if _dismiss_settings_menu_ocr(getattr(auto, "screenshot", None)):

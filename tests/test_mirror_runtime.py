@@ -388,3 +388,41 @@ def test_manual_submission_uses_one_key_before_confirmed_gear_fallback(monkeypat
     assert battle._submit_battle_turn(1.0, preserve_manual_chain=True)
     assert keys == ["return"]
     assert inputs == [dict(use_damage=False, click_winrate=False)]
+
+
+@pytest.mark.parametrize("second", ["check", "missing", "choice", "animation", "disabled"])
+def test_only_stable_sinner_check_stops_mirror_recovery_before_escape(monkeypatch, second):
+    import importlib
+
+    menu = importlib.import_module("tasks.base.back_init_menu")
+    frames = []
+    calls = []
+
+    def find(target, **kwargs):
+        if target == "event/perform_the_check_feature_assets.png":
+            calls.append("check")
+            return not frames or second not in ("choice", "animation")
+        if target == "event/skip_assets.png":
+            return not frames or second != "animation"
+        return False
+
+    def next_frame():
+        frames.append(second)
+        return None if second == "missing" else object()
+
+    retry = iter([True, False])
+    monkeypatch.setattr(menu, "retry", lambda: next(retry))
+    monkeypatch.setattr(menu, "ensure_simulator_game_started", lambda: False)
+    monkeypatch.setattr(menu, "get_task_stall_timeout", lambda: 90)
+    monkeypatch.setattr(menu, "update_model_for_retry", lambda *a, **kw: None)
+    monkeypatch.setattr(menu, "auto", SimpleNamespace(
+        find_element=find, take_screenshot=next_frame, sleep=lambda t: None, check_stop=lambda: None,
+        click_element=lambda *a, **kw: False, key_press=lambda key: calls.append(key), mouse_click_blank=lambda: None,
+    ))
+    monkeypatch.setattr(menu, "dismiss_battle_defeat_modal", lambda: False)
+    assert not menu.back_init_menu(allow_restart=False, preserve_mirror_checks=second != "disabled")
+    if second == "disabled":
+        assert "check" not in calls
+    else:
+        assert frames == [second] and "esc" not in calls
+        assert list(retry) == ([False] if second == "check" else [])
