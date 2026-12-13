@@ -63,6 +63,20 @@ def test_per_run_handoff_survives_interruption_and_never_counts_attempts_as_debi
     assert second["entry"] is None and second["exit"] == 0
 
 
+def test_route_rosters_are_ordered_observations_not_inferred_from_clicks_or_shop_scores(tmp_path):
+    book = DecisionLedger(tmp_path)
+    book.record(4, "route", direction="D", confirmed_alive=11)
+    assert "route_rosters" not in compact_decisions(tmp_path)[0]
+    for n in (12, True, 0, "11", 13, None, 9):
+        book.record(4, "route", direction="M", map_alive=n)
+        book.record(4, "route_click", clicked=False)
+    book.record(5, "route", direction=None, map_alive=None)
+    fourth, fifth = compact_decisions(tmp_path)
+    assert fourth["route_rosters"] == [None, 12, None, None, None, None, None, 9]
+    assert not fourth["last_route"]["enter_clicked"]
+    assert fifth["route_rosters"] == [None]
+
+
 def test_decision_save_failure_is_nonfatal_and_the_next_write_recovers(tmp_path, monkeypatch):
     book = DecisionLedger(tmp_path)
     with monkeypatch.context() as patch:

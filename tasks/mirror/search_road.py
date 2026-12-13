@@ -768,7 +768,8 @@ def plan_keyboard_step(advisor, floor, *, map_alive=None):
         node_id, direction = next(iter(moves.items()))
         if ledger is not None:
             kind = next(n["kind"] for n in nodes if n["id"] == node_id)
-            ledger.record(floor, "route", direction=direction, available={direction: kind}, path=[kind])
+            ledger.record(floor, "route", direction=direction, available={direction: kind}, path=[kind],
+                          map_alive=map_alive)
         return direction
     # Cost is the rightmost field. Never use the adjacent starlight or a previous shop balance.
     cost = None
@@ -797,7 +798,7 @@ def plan_keyboard_step(advisor, floor, *, map_alive=None):
         ledger.record(
             floor, "route", direction=direction, available={d: labels[k] for k, d in moves.items()},
             path=[labels.get(n, "unknown") for n in choice.get("best_path", [])[:2]],
-            confirmed_alive=confirmed_alive, cost=cost,
+            map_alive=map_alive, confirmed_alive=confirmed_alive, cost=cost,
         )
     return direction
 

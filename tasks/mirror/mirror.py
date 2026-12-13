@@ -2021,7 +2021,7 @@ class Mirror:
                         ledger.record(self.floor, "route_click", clicked=bool(clicked))
                     return clicked
                 if ledger is not None:
-                    ledger.record(self.floor, "route", direction=None)
+                    ledger.record(self.floor, "route", direction=None, map_alive=map_alive)
             if search_road_simple_keyboard():
                 return True
             log.debug("简单键盘寻路失败，回退到常规寻路")

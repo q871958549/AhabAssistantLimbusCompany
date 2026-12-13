@@ -85,7 +85,10 @@ def test_floor13_prefers_recognized_pack_over_neutral_tie_and_refreshes_last_off
 
 
 def test_keyboard_route_uses_verified_edges_and_only_sends_first_step(monkeypatch, tmp_path):
+    from scripts.ops.mirror_decisions import DecisionLedger, compact_decisions
+
     advisor = _advisor(monkeypatch, tmp_path)
+    advisor.decision_ledger = DecisionLedger(tmp_path)
     s = Image.new("RGB", (2560, 1440))
     monkeypatch.setattr(roads.cfg, "set_win_size", 1440)
     monkeypatch.setattr(roads.cfg, "mirror_keyboard_simple_pathfinding", True)
@@ -110,10 +113,14 @@ def test_keyboard_route_uses_verified_edges_and_only_sends_first_step(monkeypatc
     assert Mirror.search_road(mirror)
     assert keys == ["right"]  # reachable battle -> shop, not risky -> focused
     edges[:] = [(1, mid, bottom)]
-    assert Mirror.search_road(mirror)
+    assert Mirror.search_road(mirror, map_alive=12)
     assert keys == ["right", "down"]
     edges.clear()
     assert roads.plan_keyboard_step(advisor, 13) is None
+    monkeypatch.setattr("tasks.mirror.mirror.search_road_simple_keyboard", lambda: True)
+    assert Mirror.search_road(mirror, map_alive=10)
+    row, = compact_decisions(tmp_path)
+    assert row["route_rosters"] == [None, 12, 10] and row["fallbacks"] == 1
     assert keys == ["right", "down"]
 
 
@@ -250,6 +257,7 @@ def test_shop_path_needs_matching_map_count_or_high_funds(monkeypatch, tmp_path)
     assert moves == ["U", "U", "U", "M"]
     row, = compact_decisions(tmp_path)
     assert row["routes"] == 4 and row["last_route"]["enter_clicked"]
+    assert row["route_rosters"] == [None, 9, 12, 11]
     assert row["last_route"]["path"] == ["shop"] and row["last_route"]["cost"] == 400
     assert [r["request"]["confirmed_alive"] for r in saved] == [None, None, None, 11]
     money[:] = ["2,500"]

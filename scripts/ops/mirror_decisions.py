@@ -93,6 +93,12 @@ def _compact(floors: list[dict], *, all_floors: bool = False) -> list[dict]:
                      "pack_exit": row.get("pack_exit"), "routes": len(routes),
                      "fallbacks": sum(r["direction"] is None for r in routes),
                      "last_route": routes[-1] if routes else None, "shops": []}
+            # Route order only. A map seen after rewards cannot fill a battle's missing post_alive
+            # or stand in for a shop decision's independent second read.
+            if any("map_alive" in r for r in routes):
+                entry["route_rosters"] = [
+                    n if type(n) is int and 1 <= n <= 12 else None for n in (r.get("map_alive") for r in routes)
+                ]
             for shop in row["shops"]:
                 visit = {k: shop[k] for k in ("entry", "exit", "returned", "unconfirmed")}
                 if shop.get("free_refreshes"):
