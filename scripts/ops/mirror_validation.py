@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import subprocess
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 
 import psutil
 from PIL import Image
 
+from module.expert.battle_telemetry import iter_battles
 from scripts.ops.game_runtime import BACKUPS, LOG_BYTES, STATE
 from scripts.ops.mirror_credit import farm_credit
 from scripts.ops.mirror_report import turn_evidence
@@ -160,12 +163,56 @@ def resolution(folder):
     return "unknown"
 
 
-def compare(ops, windows, *, save_credit=False):
+def _roster_history(path):
+    try:
+        with path.open(encoding="utf-8", errors="replace") as lines:
+            for row in iter_battles(lines):
+                try:
+                    yield datetime.fromisoformat(row["ts"]).timestamp(), row
+                except (KeyError, TypeError, ValueError, OverflowError, OSError):
+                    continue
+    except OSError:
+        return
+
+
+def _prior_rosters(summary, started, history):
+    """Use older telemetry only when the entire recorded fight set reconciles."""
+    metrics = summary["telemetry"]
+    count = metrics.get("battles_count")
+    if (summary.get("mode") != "farm_hard" or summary.get("team") not in (1, 2)
+            or type(summary.get("max_floor")) is not int or not 1 <= summary["max_floor"] <= 5
+            or type(count) is not int or count <= 0
+            or metrics.get("extreme_battles_count") != 0):
+        return None
+    rows = [r for at, r in history if started <= at <= started + summary["elapsed_sec"]]
+    if len(rows) != count:
+        return None
+    for row in rows:
+        alive = row.get("post_alive")
+        if (row.get("source") != "legacy_battle" or "post_alive" not in row
+                or (alive is not None and (type(alive) is not int or not 0 <= alive <= 12))
+                or type(row.get("floor")) is not int or not 1 <= row["floor"] <= summary["max_floor"]
+                or type(row.get("elapsed_sec")) not in (int, float)
+                or not 0 < row["elapsed_sec"] <= summary["elapsed_sec"]):
+            return None
+    times = [r["elapsed_sec"] for r in rows]
+    # Each row is rounded to 0.01s, the original controller total only once.
+    if (type(summary.get("battle_total_time")) not in (float, int)
+            or not math.isfinite(summary["battle_total_time"])
+            or abs(sum(times) - summary["battle_total_time"]) > (count + 1) * .005
+            or round(sum(times) / count, 2) != metrics.get("avg_battle_sec")
+            or max(times) != metrics.get("max_battle_sec")):
+        return None
+    return sum(r["post_alive"] is not None for r in rows), count
+
+
+def compare(ops, windows, *, save_credit=False, history_path=None):
     """Group wall time by renderer, mode, team, floor, and actual captured resolution."""
     for window in windows:
         window.pop("last_mirror_observation", None)
         window.pop("recoveries", None)
     grouped = {}
+    history = None
     paths = sorted(ops.glob("**/cycle_summary.json"))
     for index, path in enumerate(paths):
         run = path.parent
@@ -224,6 +271,13 @@ def compare(ops, windows, *, save_credit=False):
         b["timeouts"] += int(status in {"timeout", "stuck_battle_timeout"})
         telemetry = s.get("telemetry") or {}
         reads, samples = telemetry.get("roster_reads"), telemetry.get("roster_samples")
+        if (history_path and telemetry and "roster_reads" not in telemetry and "roster_samples" not in telemetry
+                and t + duration <= w["end"]):
+            if history is None:
+                history = list(_roster_history(history_path))
+            if recovered := _prior_rosters(s, t, history):
+                reads, samples = recovered
+                b.setdefault("recovered_rosters", {})[run.name] = dict(reads=reads, samples=samples)
         if type(reads) is int and type(samples) is int and 0 <= reads <= samples:
             b["roster_reads"] += reads
             b["roster_samples"] += samples
@@ -288,7 +342,8 @@ def snapshot(*, save_credit=False):
     for w in windows:
         w["crashes_per_hour"] = round(3600 * w["crashes"] / w["seconds"], 5) if w["seconds"] else None
     disk = sum(p.stat().st_size for p in STATE.glob("player.log*") if p.is_file())
-    cohorts = compare(ROOT / "logs/ops", windows, save_credit=save_credit)
+    cohorts = compare(ROOT / "logs/ops", windows, save_credit=save_credit,
+                      history_path=ROOT / "recordings/telemetry/battle_telemetry.jsonl")
     return dict(
         checked_at=now,
         sessions=windows,

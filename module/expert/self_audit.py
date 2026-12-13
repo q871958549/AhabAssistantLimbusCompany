@@ -430,15 +430,15 @@ class SelfAuditWatchdog:
         allow_pack_penalty: bool = True,
     ) -> dict[str, Any] | None:
         """战后记录减员与耗时。单凭耗时无法认定卡死。"""
-        casualties = 0
+        casualties = None
         if pre_alive is not None and post_alive is not None and pre_alive > 0:
             casualties = max(0, pre_alive - post_alive)
 
-        if casualties <= 0 and elapsed_sec <= 240.0:
+        if not casualties and elapsed_sec <= 240.0:
             return None
 
-        severity = "critical" if casualties > 0 else "warning"
-        if casualties > 0:
+        severity = "critical" if casualties else "warning"
+        if casualties:
             stats = self.memory.setdefault("run_stats", {})
             stats["total_casualties"] = int(stats.get("total_casualties", 0)) + casualties
             self.memory["needs_shop_revive"] = True
@@ -450,7 +450,7 @@ class SelfAuditWatchdog:
 
         ev = self._record_anomaly(
             AnomalyEvent(
-                kind="battle_casualty" if casualties > 0 else "battle_slow",
+                kind="battle_casualty" if casualties else "battle_slow",
                 floor=floor,
                 severity=severity,
                 pack_name=pack_name,
@@ -468,9 +468,8 @@ class SelfAuditWatchdog:
         self.anomalies_dir.mkdir(parents=True, exist_ok=True)
         pm_path = self.anomalies_dir / f"postmortem_f{floor}_{time.strftime('%Y%m%d_%H%M%S')}.json"
         pm_path.write_text(json.dumps(ev, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        log.warning(
-            f"第 {floor} 层战后自检触发（减员={casualties}，耗时={elapsed_sec:.1f}s，卡包={pack_name}）：{pm_path}"
-        )
+        loss = "未知" if casualties is None else str(casualties)
+        log.warning(f"第 {floor} 层战后自检触发（减员={loss}，耗时={elapsed_sec:.1f}s，卡包={pack_name}）：{pm_path}")
         return ev
 
     def record_hidden_encounter(
@@ -599,6 +598,7 @@ class SelfAuditWatchdog:
         summary = {
             "total_battles": 0,
             "defeats": 0,
+            "casualty_samples": 0,
             "total_casualties": 0,
             "total_proactive_heals": 0,
             "total_proactive_sp_egos": 0,
@@ -615,6 +615,7 @@ class SelfAuditWatchdog:
         floor_casualties: dict[int, int] = {}
         for rec in iter_battles(target.read_text(encoding="utf-8", errors="replace").splitlines()):
             summary["total_battles"] += 1
+            summary["casualty_samples"] += int(rec.get("casualties") is not None)
             casualties = max(0, int(rec.get("casualties", 0) or 0))
             summary["total_casualties"] += casualties
             if str(rec.get("outcome", "")).lower() == "defeat":
@@ -707,7 +708,7 @@ class SelfAuditWatchdog:
             "kind": kind,
             "root_cause": root_cause,
             "used_extreme_battle": bool(used_extreme_battle),
-            "casualties": casualties,
+            "casualties": casualties if details.get("casualties") is not None else None,
             "unmitigated_bad_clashes": bad_clashes,
             "pack_base_danger": pack_base_danger,
             "actions_taken": actions_taken,
@@ -835,7 +836,8 @@ class SelfAuditWatchdog:
             f"# 镜牢单局因果复盘报告（第 {resolved_floor} 层 / {arch}）",
             "",
             f"- 生成时间: {report['ts']}",
-            f"- 战斗统计: {telemetry['total_battles']} 场，总减员 {telemetry['total_casualties']}，平均耗时 {avg_elapsed:.1f}s，主动奶 {telemetry['total_proactive_heals']}",
+            f"- 共 {telemetry['total_battles']} 场战斗，平均耗时 {avg_elapsed:.1f}s，主动奶 {telemetry['total_proactive_heals']}",
+            f"- 可核实战损的 {telemetry['casualty_samples']} 场中，累计减员 {telemetry['total_casualties']}",
             f"- 已持有饰品 ({len(gifts)}): {', '.join(gifts[:15]) if gifts else '无'}",
             f"- 苦难账本: {json.dumps(ledger, ensure_ascii=False)}",
             "",

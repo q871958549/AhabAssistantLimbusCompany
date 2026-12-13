@@ -1,6 +1,7 @@
 """One battle can have a controller result and a later roster observation."""
 
 import json
+from datetime import datetime
 
 import pytest
 
@@ -31,6 +32,80 @@ def _advisor(tmp_path):
     adv.current_pack_name = "A"
     adv.health_gate.reset_floor(5)
     return adv
+
+
+@pytest.mark.parametrize("before,after,loss", [(12, None, None), (None, 12, None), (12, 12, 0), (12, 10, 2)])
+def test_slow_fight_keeps_missing_roster_distinct_from_zero(tmp_path, before, after, loss):
+    wd = _advisor(tmp_path).watchdog
+    event = wd.audit_battle_outcome(floor=3, pre_alive=before, post_alive=after, pack_name="落泪者们",
+                                    elapsed_sec=343.25, trial_ledger={})
+    assert event["details"]["casualties"] == loss
+    assert event["kind"] == ("battle_casualty" if loss else "battle_slow")
+    saved, = (tmp_path / "anomalies").glob("postmortem*.json")
+    assert json.loads(saved.read_text())["details"]["casualties"] == loss
+    assert wd.reflect_on_anomaly(event=event, used_extreme_battle=False)["casualties"] == loss
+    assert bool(wd.memory.get("needs_shop_revive")) == bool(loss)
+
+
+def test_hidden_roster_does_not_prove_legacy_victory(tmp_path):
+    unknown = dict(source="legacy_battle", pre_alive=12, post_alive=None, casualties=0, outcome="victory")
+    raw = _lines(unknown, dict(unknown, outcome="defeat"), dict(unknown, post_alive=12))
+    records = list(iter_battles(raw))
+    assert [(r["outcome"], r["casualties"]) for r in records] == [
+        ("unknown", None), ("defeat", None), ("victory", 0),
+    ]
+    path = tmp_path / "telemetry.jsonl"
+    path.write_text("".join(raw))
+    stats = _advisor(tmp_path).watchdog.analyze_telemetry_log(path)
+    assert stats["total_battles"] == 3 and stats["casualty_samples"] == 1 and stats["defeats"] == 1
+    assert path.read_text() == "".join(raw)
+
+
+@pytest.mark.parametrize("case", [
+    "match", "missing", "duplicate", "time", "wrong_total", "wrong_max", "wrong_average", "controller",
+    "missing_post", "bad_read", "outside_window", "mixed_floors", "already_recorded",
+])
+def test_legacy_rosters_require_complete_fight_evidence(tmp_path, case):
+    run, log = tmp_path / "farm_1", tmp_path / "telemetry.jsonl"
+    start = datetime(2026, 12, 13, 6, 40).timestamp()
+    window = dict(start=start - 1, end=start + 150, renderer="Direct3D 12")
+    stats = dict(battles_count=2, avg_battle_sec=55, max_battle_sec=60, extreme_battles_count=0)
+    summary = dict(outcome="timeout", mode="farm_hard", team=1, max_floor=1, telemetry=stats,
+                   elapsed_sec=140, battle_total_time=110.01)
+    rows = [dict(source="legacy_battle", floor=1, ts="2026-12-13T06:41:01", elapsed_sec=60, post_alive=12),
+            dict(source="legacy_battle", floor=1, ts="2026-12-13T06:42:02", elapsed_sec=50, post_alive=None)]
+    if case == "missing":
+        rows.pop()
+    elif case == "duplicate":
+        rows.append(rows[-1])
+    elif case == "time":
+        rows[0]["ts"] = "2026-12-13T06:39:59"
+    elif case == "wrong_total":
+        summary["battle_total_time"] = 110.5
+    elif case == "wrong_max":
+        stats["max_battle_sec"] = 80
+    elif case == "wrong_average":
+        stats["avg_battle_sec"] = 50
+    elif case == "controller":
+        rows[0]["source"] = "extreme_battle"
+    elif case == "missing_post":
+        del rows[1]["post_alive"]
+    elif case == "bad_read":
+        rows[1]["post_alive"] = 18
+    elif case == "outside_window":
+        window["end"] = start + 135
+    elif case == "mixed_floors":
+        rows[0]["floor"] = 2
+    elif case == "already_recorded":
+        stats.update(roster_samples=2, roster_reads=2)
+    write_json(run / "last_progress.json", dict(started_at=start))
+    write_json(run / "cycle_summary.json", summary)
+    original = (run / "cycle_summary.json").read_bytes()
+    log.write_text("".join(_lines(*rows)))
+    group, = compare(tmp_path, [window], history_path=log)
+    assert group["post_battle_roster_read_pct"] == {"match": 50, "already_recorded": 100}.get(case)
+    assert ("recovered_rosters" in group) == (case == "match")
+    assert (run / "cycle_summary.json").read_bytes() == original
 
 
 @pytest.mark.parametrize("outcome", ["defeat", "timeout", "max_turns", "stalled", "hopeless_abort", "victory"])

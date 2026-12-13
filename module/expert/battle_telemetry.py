@@ -56,6 +56,13 @@ def iter_battles(lines: Iterable[str]) -> Iterator[dict]:
         if record.get("source") == "extreme_battle":
             pending = record
         else:
+            # Old standard battles inferred victory from zero losses even
+            # when the map was hidden. Preserve explicit controller results.
+            if (record.get("source") == "legacy_battle" and record.get("casualties") == 0
+                    and any(k in record and record[k] is None for k in ("pre_alive", "post_alive"))):
+                record["casualties"] = None
+                if record.get("outcome") == "victory":
+                    record["outcome"] = "unknown"
             yield record
     if pending is not None:
         yield pending
