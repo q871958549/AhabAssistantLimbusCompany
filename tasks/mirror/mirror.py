@@ -2155,6 +2155,30 @@ class Mirror:
                     return
                 clock = new_clock
 
+    def _late_event_transition(self, scale):
+        """Recheck an idle event without sending input or resetting its retry budget."""
+        # Two F5 checks appeared about 3s after the deadline. On a bright
+        # background REC may be unreadable even while the animation is moving.
+        previous = None
+        for sample in range(3):
+            if (event_handling.pending_sinner_check(auto) or event_handling.check_continue_visible(auto)
+                    or auto.find_element("mirror/road_in_mir/legend_assets.png")
+                    or auto.find_element("battle/turn_assets.png")):
+                return True
+            if sample == 2:
+                break
+            timer = event_handling.event_timer_region(auto.screenshot)
+            if timer is None or (previous is not None and np.array_equal(timer, previous)):
+                break
+            skip = auto.find_element("event/skip_assets.png", model="clam", threshold=0.81)
+            if not skip or self._is_event_skip_button_active(auto.screenshot, skip, scale):
+                break
+            previous = timer.copy()
+            auto.sleep(2.0)
+            if auto.take_screenshot() is None:
+                break
+        return False
+
     def event_handling(self):
         # 遇到有SKIP的情况
         event_start_time = time.time()
@@ -2361,9 +2385,7 @@ class Mirror:
                     auto.model = "clam"
                     if retry() is False:
                         return False
-                    if (event_handling.pending_sinner_check(auto) or event_handling.check_continue_visible(auto)
-                            or auto.find_element("mirror/road_in_mir/legend_assets.png")
-                            or auto.find_element("battle/turn_assets.png")):
+                    if self._late_event_transition(scale):
                         log.info("事件等待结束时画面已切换，交回镜牢主循环")
                         break
                 log.error("无法解决事件,尝试回到初始界面")

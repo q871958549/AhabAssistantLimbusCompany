@@ -42,8 +42,8 @@ class EventHandling:
                     and controller.find_element("event/skip_assets.png", threshold=0.81, model="clam"))
 
     @staticmethod
-    def intro_clock(screenshot, *, result=False) -> int | None:
-        """Read REC during a blank introduction or an explicitly identified result."""
+    def event_timer_region(screenshot, *, result=False) -> np.ndarray | None:
+        """Locate REC during a blank introduction or an explicitly identified result."""
         if screenshot is None:
             return None
         image = np.asarray(screenshot)
@@ -56,10 +56,15 @@ class EventHandling:
         panel = image[round(530 * scale):round(1020 * scale), round(1440 * scale):round(2330 * scale)]
         if not panel.size or (not result and np.count_nonzero(panel > 36) > panel.size / 100):
             return None
+        timer = image[round(242 * scale):round(322 * scale), round(153 * scale):round(424 * scale)]
+        return timer if timer.size else None
+
+    @classmethod
+    def intro_clock(cls, screenshot, *, result=False) -> int | None:
         from module.ocr import ocr
 
-        timer = image[round(242 * scale):round(322 * scale), round(153 * scale):round(424 * scale)]
-        if not timer.size:
+        timer = cls.event_timer_region(screenshot, result=result)
+        if timer is None:
             return None
         if timer.ndim == 2:
             timer = cv2.cvtColor(timer, cv2.COLOR_GRAY2RGB)

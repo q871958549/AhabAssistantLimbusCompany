@@ -849,6 +849,45 @@ def test_event_deadline_checks_a_single_fresh_frame_without_submitting(monkeypat
     assert recovery == ([32] if stage in {"unverified", "missing_skip"} else [])
 
 
+@pytest.mark.parametrize("condition,reads,ready", [
+    ("late", 2, True), ("immediate", 0, True), ("next", 1, True),
+    ("moving", 2, False), ("frozen", 1, False), ("unreadable", 1, False),
+    ("visible_panel", 0, False), ("active_skip", 0, False), ("no_skip", 0, False),
+])
+def test_late_sinner_check_never_clicks_or_waits_indefinitely(monkeypatch, condition, reads, ready):
+    import numpy as np
+
+    from tasks.mirror import mirror
+
+    run = mirror.Mirror.__new__(mirror.Mirror)
+    frame = np.zeros((720, 1280), dtype=np.uint8)
+    if condition == "visible_panel":
+        frame[300:470, 800:1050] = 210
+    sleeps = []
+
+    def take():
+        if condition == "unreadable":
+            return None
+        if condition != "frozen":
+            frame[124:150, 130:180] += 1
+        return frame
+
+    def find(name, **kw):
+        if name == "event/skip_assets.png" and condition != "no_skip":
+            return (1132, 648)
+        if name == "event/perform_the_check_feature_assets.png":
+            if len(sleeps) == {"immediate": 0, "next": 1, "late": 2}.get(condition):
+                return (940, 400)
+        return None
+
+    monkeypatch.setattr(mirror, "auto", SimpleNamespace(
+        screenshot=frame, sleep=sleeps.append, take_screenshot=take, find_element=find,
+    ))
+    monkeypatch.setattr(run, "_is_event_skip_button_active", lambda *args: condition == "active_skip")
+    assert run._late_event_transition(.5) is ready
+    assert len(sleeps) == reads and sum(sleeps) <= 4.0
+
+
 @pytest.mark.parametrize("condition,count", [
     ("frozen", 3), ("reset", 3), ("missing", 3), ("choice", 2), ("sinner", 2),
     ("continue", 2), ("lost_result", 3), ("active_skip", 2), ("moving", 36),
