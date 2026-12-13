@@ -12,12 +12,30 @@ from utils.path_manager import path_manager
 
 
 def _pack_title_box(pack, height: int) -> tuple[int, int, int, int]:
-    # The marker is the magnifier. On Infinity cards the upper half is
-    # occupied by the CHAIN BATTLE badge, the title sits just above the loot.
+    # The marker is the magnifier. WARNING and CHAIN BATTLE badges sit above the title.
     x, y = pack
     s = height / 1440
     return (max(0, round(x - 287 * s)), max(0, round(y + 421 * s)),
             min(round(x + 112 * s), round(2560 * s)), min(round(y + 584 * s), height))
+
+
+def _read_zh_farm_pack(pack, crop, weights, unknown_weight):
+    """Retry an unmatched card on its title band, keeping logo clues if both reads miss."""
+    lines = auto.find_text_element("", my_crop=crop, only_text=True) or []
+    # Preserve the configured keyword order and match within one line, as in
+    # find_language_text. Keep the OCR text so a second full-card read isn't needed.
+    normalized = [str(line).replace(" ", "").lower() for line in lines]
+    for key, weight in weights.items():
+        token = key.replace(" ", "").lower()
+        if token and any(token in line for line in normalized):
+            return key, weight
+    try:
+        result = auto.find_language_text(weights, {}, _pack_title_box(pack, cfg.set_win_size))
+        if isinstance(result, TextMatchResult):
+            return result.text, result.value
+    except Exception as exc:
+        log.debug(f"卡包标题补读失败: {exc}")
+    return " ".join(lines)[:24] or "unknown", unknown_weight
 
 
 def _pack_title(lines) -> str:
@@ -210,6 +228,11 @@ def select_theme_pack(
                         min(pack[1] + 390 * scale, cfg.set_win_size),
                     )
                     crop = (top_left[0], top_left[1], bottom_right[0], bottom_right[1])
+                    if hard_mode and 1 <= (floor or 0) <= 5 and path_manager.current_language == "zh_cn":
+                        name, weight = _read_zh_farm_pack(pack, crop, theme_pack_list_zh, unknown_weight)
+                        pack_name.append(name)
+                        weight_list.append(weight)
+                        continue
                     if infinity:
                         crop = _pack_title_box(pack, cfg.set_win_size)
                     result = auto.find_language_text(theme_pack_list_zh, theme_pack_list_en, crop)

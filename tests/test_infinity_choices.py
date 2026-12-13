@@ -14,6 +14,53 @@ def _advisor(monkeypatch, tmp_path):
     return MirrorExpertAdvisor(archetype="bleed", hard_mode=True, memory_path=tmp_path / "memory.json")
 
 
+def test_farm_title_retry_restores_known_danger_without_a_second_full_read(monkeypatch, tmp_path):
+    advisor = _advisor(monkeypatch, tmp_path)
+    advisor.watchdog.memory["pack_danger_overrides"] = {"电闪雷鸣": 16.0}
+    monkeypatch.setattr(packs.cfg, "set_win_size", 1440)
+    full = (1947, 365, 2307, 965)
+    calls = []
+
+    def read(_, my_crop, only_text):
+        calls.append(my_crop)
+        assert only_text
+        return ["O", "ARNING!", "意相"]
+
+    def retry(zh, en, box):
+        calls.append(box)
+        return packs.TextMatchResult(zh["心意相"], "心意相", [25, 50])
+
+    monkeypatch.setattr(packs.auto, "find_text_element", read)
+    monkeypatch.setattr(packs.auto, "find_language_text", retry)
+    name, weight = packs._read_zh_farm_pack((2227, 445), full, {"心意相": -5}, -2)
+    assert calls == [full, (1940, 866, 2339, 1029)]
+    assert (name, weight) == ("心意相", -5)
+    assert advisor._lookup_pack_base_danger(name) == 28.0
+    offers = ["O Spring Cultivation Spr", "号线", "DAWN lpurg Walpurgis Nig", "电闪雷鸣", name]
+    assert advisor.choose_theme_pack(5, True, offers, [-5, -5, -5, 0, weight], 2) == (3, False)
+
+
+def test_farm_known_keywords_keep_configured_order_and_need_one_read(monkeypatch):
+    monkeypatch.setattr(packs.auto, "find_text_element", lambda *a, **kw: ["WAR NING", "LCB定期 体 检"])
+
+    def unexpected_retry(*a, **kw):
+        raise AssertionError("do not read an already identified card again")
+
+    monkeypatch.setattr(packs.auto, "find_language_text", unexpected_retry)
+    assert packs._read_zh_farm_pack((959, 451), (679, 371, 1039, 971),
+                                    {"体检": 0, "LCB": -4}, -9) == ("体检", 0)
+
+
+def test_farm_failed_title_retry_keeps_original_logo_clues_and_unknown_weight(monkeypatch):
+    monkeypatch.setattr(packs.cfg, "set_win_size", 720)
+    monkeypatch.setattr(packs.auto, "find_text_element", lambda *a, **kw: ["DAWN", "Walpurgis Night"])
+    boxes = []
+    monkeypatch.setattr(packs.auto, "find_language_text", lambda zh, en, box: boxes.append(box) or False)
+    assert packs._read_zh_farm_pack((272, 223), (132, 183, 312, 483),
+                                    {"体检": -5}, -7) == ("DAWN Walpurgis Night", -7)
+    assert boxes == [(128, 434, 328, 515)]
+
+
 def test_infinity_title_ignores_chain_badges_and_keeps_railway_number():
     assert packs._pack_title_box((543, 446), 1440) == (256, 867, 655, 1030)
     assert packs._pack_title_box((272, 223), 720) == (128, 434, 328, 515)
