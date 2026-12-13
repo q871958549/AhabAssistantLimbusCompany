@@ -313,6 +313,9 @@ def test_same_cohort_excludes_unverified_settlement_and_resume_duration(tmp_path
     (b,) = val.compare(tmp_path, windows)
     assert b["segments"] == 4 and b["settlements"] == 2 and b["timeouts"] == 1
     assert b["full_clear_sec"] == [30] and b["confirmed_net_starlight"] == [110, 110]
+    assert b["resumed_settlements"] == 1 and b["resumed_net_starlight"] == [110]
+    assert b["run_sec"] == 120 and b["rate_seconds"] == 90
+    assert b["settlements_per_hour"] == 40 and b["net_starlight_per_hour"] == 4400
     assert b["turn_read_pct"] == 50 and b["sampled"] == 8
 
 

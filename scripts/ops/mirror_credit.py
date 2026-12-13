@@ -22,10 +22,10 @@ def capture_offer(run: Path, shot) -> None:
         logging.warning("未能保存领取前的星芒和模块报价 %s", exc)
 
 
-def _frames(run, following, private):
+def _frames(run, following, private, opening):
     offer = run / "reward_offer.png"
     award = run / "reward_pending_total.png"
-    if not offer.exists() and not award.exists():
+    if not offer.exists():
         # Older live controllers can have an independent, read-only observer.
         record = read_json(private / "observation.json")
         if record.get("run") != run.name:
@@ -43,8 +43,10 @@ def _frames(run, following, private):
                 return None
             if _digest(private / row["path"]) != row["sha256"]:
                 return None
-        offer, award = private / price["path"], private / earned["path"]
-    return (run / "starlight_entry.png", offer, award, following / "starlight_entry.png")
+        offer = private / price["path"]
+        if not award.exists():
+            award = private / earned["path"]
+    return (opening / "starlight_entry.png", offer, award, following / "starlight_entry.png")
 
 
 def _digest(path):
@@ -73,14 +75,43 @@ def _opening(screen, balance):
             and _field(screen, 1667, 94, 106, 32) == str(balance))
 
 
-def farm_credit(run, following, window, state, *, save=False):
+def _opening_run(run, summary, earlier, window):
+    """Follow only adjacent, verified saves back to the original bonus screen."""
+    from scripts.ops.mirror_recovery import checkpoint
+
+    while resume := summary.get("recovery"):
+        # Use the directory from the report inventory, never a path from a save.
+        source = next(earlier, None)
+        if not source or source.parent != run.parent or source.name != resume.get("source"):
+            return None
+        expected = checkpoint(source, "farm_hard", summary["team"], "value")
+        if (resume != read_json(run / "recovery.json")
+                or any(resume.get(k) != v for k, v in expected.items())
+                or resume.get("resumed_scene") not in {"mirror_map", "shop", "battle"}
+                or summary.get("start_floor") != expected["floor"]
+                or summary.get("starlight_preset") != "value" or summary.get("opening_cost") != 0
+                or summary.get("entry_starlight") != expected["entry_starlight"]
+                or summary["modules_before"] < expected["modules_before"]):
+            return None
+        finished = (source / "cycle_summary.json").stat().st_mtime
+        resumed = read_json(run / "last_progress.json")["started_at"]
+        if not (window["start"] <= expected["started_at"] <= expected["last_progress_at"]
+                <= finished <= resume["confirmed_at"] <= resumed <= window["end"]):
+            return None
+        run, summary = source, read_json(source / "cycle_summary.json")
+    if summary.get("start_floor") or (run / "resume_before.png").exists():
+        return None
+    return run
+
+
+def farm_credit(run, following, window, state, *, save=False, earlier=()):
     """For reporting only. Never use a map value or adjacent balance alone."""
     if not following or following.parent != run.parent:
         return None
     try:
         prior, nxt = (read_json(p / "cycle_summary.json") for p in (run, following))
-        if any(s.get("mode") != "farm_hard" or s.get("recovery") or s.get("start_floor")
-               or (p / "resume_before.png").exists() for s, p in ((prior, run), (nxt, following))):
+        if (prior.get("mode") != "farm_hard" or nxt.get("mode") != "farm_hard"
+                or nxt.get("recovery") or nxt.get("start_floor") or (following / "resume_before.png").exists()):
             return None
         if (prior.get("outcome") != "completed" or prior.get("max_floor") != 5
                 or prior.get("starlight_after") is not None or prior.get("team") not in (1, 2)
@@ -91,14 +122,19 @@ def farm_credit(run, following, window, state, *, save=False):
         if any(type(v) is not int or v < 0 for v in (start, end, before, after)) or before <= after:
             return None
         private = state / run.name
-        paths = _frames(run, following, private)
+        opening = _opening_run(run, prior, iter(earlier), window)
+        if not opening:
+            return None
+        paths = _frames(run, following, private, opening)
         if not paths or not all(p.is_file() for p in paths):
             return None
         timing = read_json(run / "last_progress.json")
+        origin = timing if opening == run else read_json(opening / "last_progress.json")
         new_start = read_json(following / "last_progress.json")["started_at"]
         finished = (run / "cycle_summary.json").stat().st_mtime
         opened, offered, received, reopened = (p.stat().st_mtime for p in paths)
-        if not (window["start"] <= timing["started_at"] <= opened <= timing["last_progress_at"]
+        if not (window["start"] <= origin["started_at"] <= opened <= origin["last_progress_at"]
+                and origin["started_at"] <= timing["started_at"] <= timing["last_progress_at"]
                 <= offered <= received <= finished < new_start <= reopened <= window["end"]
                 and new_start - finished <= 90):
             return None
@@ -108,6 +144,8 @@ def farm_credit(run, following, window, state, *, save=False):
         cache = private / "verified_credit.json"
         proof = dict(version=1, run=run.name, following=following.name, opening=start, closing=end,
                      cost=cost, delta=delta, hashes=[_digest(p) for p in paths])
+        if opening != run:
+            proof["source"] = opening.name
         if read_json(cache) == proof:
             return delta
         entry, offer, award, next_entry = map(_ocr, paths)

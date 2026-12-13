@@ -126,6 +126,104 @@ def test_observer_files_must_be_bound_to_the_run_and_unchanged(pair):
     assert credit.farm_credit(previous, current, window, state) is None
 
 
+@pytest.fixture
+def shop_resume(pair):
+    from scripts.ops import mirror_recovery as recovery
+
+    run, following, images, window, state = pair
+    source = run.parent / "farm_00"
+    first = source / "cycle_summary.json"
+    write_json(first, dict(mode="farm_hard", team=2, starlight_preset="value", max_floor=3, elapsed_sec=160,
+                           entry_starlight=500, modules_before=112, modules_after=112,
+                           outcome="exception:SkillQuoteRejected", interrupted_at=255,
+                           floor_decisions=[dict(floor=3, shops=[dict(entry=1091, returned=False, unconfirmed=1)])]))
+    os.utime(first, (260, 260))
+    write_json(source / "last_progress.json", dict(started_at=100, last_progress_at=250, floor=3, scene="shop"))
+    opening = (run / "starlight_entry.png").rename(source / "starlight_entry.png")
+    images[opening] = images.pop(run / "starlight_entry.png")
+    info = recovery.checkpoint(source, "farm_hard", 2, "value")
+    info.update(confirmed_at=299, resumed_scene="shop")
+    write_json(run / "recovery.json", info)
+    final = run / "cycle_summary.json"
+    write_json(final, dict(read_json(final), recovery=info, start_floor=3, opening_cost=0,
+                           starlight_preset="value", elapsed_sec=320))
+    os.utime(final, (620, 620))
+    write_json(run / "last_progress.json", dict(started_at=300, last_progress_at=600))
+    return source, run, following, images, window, state
+
+
+def test_shop_recovery_credits_verified_reward_once_and_excludes_tail_from_rates(shop_resume):
+    source, run, following, images, window, state = shop_resume
+    a, b = validation.compare(source.parent, [window], save_credit=True)
+    assert not a["settlements"] and not a["confirmed_net_starlight"]
+    assert b["settlements"] == b["resumed_settlements"] == 1
+    assert b["confirmed_net_starlight"] == b["resumed_net_starlight"] == [100]
+    assert b["full_clear_sec"] == [] and b["rate_seconds"] == 0
+    assert b["net_starlight_per_hour"] is None and b["settlements_per_hour"] is None
+    assert window["recoveries"][0]["recovery_sec"] == 44
+    assert read_json(state / run.name / "verified_credit.json")["source"] == source.name
+    assert credit.farm_credit(run, following, window, state) is None
+    (run / "recovery.json").unlink()
+    assert credit.farm_credit(run, following, window, state, earlier=[source]) is None
+
+
+@pytest.mark.parametrize("issue", [
+    "other_team", "other_balance", "other_session", "other_floor", "missing_link", "another_run",
+    "double_bonus", "stale_opening", "unverified_landing", "post_submit", "overlap", "missing_receipt",
+])
+def test_no_credit_for_a_disconnected_or_conflicting_resume(shop_resume, issue):
+    source, run, following, images, window, state = shop_resume
+    first, final = (p / "cycle_summary.json" for p in (source, run))
+    old, new = read_json(first), read_json(final)
+    if issue == "other_team":
+        old["team"] = 1
+    elif issue == "other_balance":
+        old["entry_starlight"] = 490
+    elif issue == "other_session":
+        window["start"] = 101
+    elif issue == "other_floor":
+        new["start_floor"] = 2
+    elif issue == "missing_link":
+        new["recovery"]["source"] = "../farm_00"
+    elif issue == "another_run":
+        write_json(run.parent / "farm_005" / "cycle_summary.json", dict(outcome="running"))
+    elif issue == "double_bonus":
+        new["opening_cost"] = 30
+    elif issue == "stale_opening":
+        os.utime(source / "starlight_entry.png", (275, 275))
+    elif issue == "unverified_landing":
+        new["recovery"].pop("resumed_scene")
+    elif issue == "post_submit":
+        old.update(outcome="exception:RuntimeError", error_detail="技能购买窗口仍在，停止重复提交")
+    elif issue == "overlap":
+        new["recovery"]["confirmed_at"] = 251
+    elif issue == "missing_receipt":
+        (run / "reward_pending_total.png").unlink()
+    write_json(first, old)
+    write_json(final, new)
+    write_json(run / "recovery.json", new["recovery"])
+    os.utime(first, (260, 260))
+    os.utime(final, (620, 620))
+    result = validation.compare(run.parent, [window])[-1]
+    assert not result["confirmed_net_starlight"] and result["net_starlight_per_hour"] is None
+
+
+def test_observer_offer_can_complement_but_never_replace_the_native_receipt(shop_resume):
+    source, run, following, images, window, state = shop_resume
+    folder = state / run.name
+    folder.mkdir(parents=True)
+    offer = (run / "reward_offer.png").rename(folder / "offer-1.png")
+    images[offer] = images.pop(run / "reward_offer.png")
+    award = folder / "award-1.png"
+    award.write_bytes(b"observer")
+    rows = [dict(path=p.name, at=ts, kind=kind, sha256=credit._digest(p))
+            for p, ts, kind in [(offer, 607, "offer"), (award, 615, "award")]]
+    write_json(folder / "observation.json", dict(run=run.name, observations=rows))
+    assert credit.farm_credit(run, following, window, state, earlier=[source]) == 100
+    images[run / "reward_pending_total.png"] = images[offer]
+    assert credit.farm_credit(run, following, window, state, earlier=[source]) is None
+
+
 def test_offer_observer_uses_the_same_frame_and_no_extra_input(monkeypatch, tmp_path):
     from tasks.mirror import mirror
 

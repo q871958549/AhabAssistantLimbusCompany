@@ -138,7 +138,7 @@ def add_mirror_context(window, run, heartbeat, summary):
     resume = summary.get("recovery") or {}
     confirmed, stopped = resume.get("confirmed_at"), resume.get("interrupted_at")
     if (
-        resume.get("resumed_scene") in {"battle", "mirror_map"}
+        resume.get("resumed_scene") in {"battle", "mirror_map", "shop"}
         and type(confirmed) in (int, float) and type(stopped) in (int, float)
         and 0 < stopped <= confirmed <= start and window["start"] <= confirmed <= cutoff
         and resume.get("team") == summary.get("team") and resume.get("mode") == summary.get("mode")
@@ -196,6 +196,9 @@ def compare(ops, windows, *, save_credit=False):
                 resolution=key[4],
                 segments=0,
                 settlements=0,
+                resumed_settlements=0,
+                resumed_net_starlight=[],
+                rate_seconds=0,
                 full_clears=0,
                 run_sec=0,
                 full_clear_sec=[],
@@ -213,6 +216,11 @@ def compare(ops, windows, *, save_credit=False):
         )
         b["segments"] += 1
         b["run_sec"] += duration
+        # A resumed segment includes only the tail of a dungeon, but its
+        # settlement pays for the entire run. Keep both out of fresh-run rates.
+        resumed = bool(s.get("recovery") or s.get("start_floor") or (run / "resume_before.png").exists())
+        if not resumed:
+            b["rate_seconds"] += duration
         b["timeouts"] += int(status in {"timeout", "stuck_battle_timeout"})
         telemetry = s.get("telemetry") or {}
         reads, samples = telemetry.get("roster_reads"), telemetry.get("roster_samples")
@@ -233,28 +241,38 @@ def compare(ops, windows, *, save_credit=False):
             and (s.get("modules_before") or 0) > s["modules_after"]
         ):
             b["settlements"] += 1
+            b["resumed_settlements"] += int(resumed)
             target = {"farm_hard": 5, "farm_normal": 5, "endless_15f": 15}.get(s.get("mode"))
             if target and s.get("max_floor") == target:
                 b["full_clears"] += 1
-                if not s.get("recovery") and not s.get("start_floor") and not (run / "resume_before.png").exists():
+                if not resumed:
                     b["full_clear_sec"].append(duration)
+            net = None
             if type(s.get("starlight_after")) is int and type(s.get("entry_starlight")) is int:
-                b["confirmed_net_starlight"].append(s["starlight_after"] - s["entry_starlight"])
+                net = s["starlight_after"] - s["entry_starlight"]
             elif s.get("starlight_after") is None and s.get("mode") == "farm_hard" and index + 1 < len(paths):
                 following = paths[index + 1].parent
-                net = farm_credit(run, following, w, STATE, save=save_credit)
+                earlier = (paths[i].parent for i in range(index - 1, -1, -1))
+                net = farm_credit(run, following, w, STATE, save=save_credit, earlier=earlier)
                 if net is not None:
-                    b["confirmed_net_starlight"].append(net)
                     b.setdefault("reconciled_runs", []).append(run.name)
+            if net is not None:
+                b["confirmed_net_starlight"].append(net)
+                if resumed:
+                    b["resumed_net_starlight"].append(net)
     for b in grouped.values():
         if not b["retry_samples"]:
             b["retries"] = None
         if not b["sampled"]:
             b["reassignments"] = b["after_ego"] = None
-        b["settlements_per_hour"] = round(3600 * b["settlements"] / b["run_sec"], 3)
+        seconds = b["rate_seconds"]
+        paid = b["settlements"] - b["resumed_settlements"]
+        b["settlements_per_hour"] = round(3600 * paid / seconds, 3) if seconds else None
         net = b["confirmed_net_starlight"]
+        resumed_net = b["resumed_net_starlight"]
         b["net_starlight_per_hour"] = (
-            round(3600 * sum(net) / b["run_sec"], 2) if net and len(net) == b["settlements"] else None
+            round(3600 * (sum(net) - sum(resumed_net)) / seconds, 2)
+            if paid and seconds and len(net) - len(resumed_net) == paid else None
         )
         b["turn_read_pct"] = round(100 * b["readable"] / b["sampled"], 1) if b["sampled"] else None
         b["post_battle_roster_read_pct"] = (
