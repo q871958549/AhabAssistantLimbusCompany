@@ -1766,6 +1766,43 @@ def test_lobby_recovery_returns_a_completed_check_to_the_mirror_without_esc(monk
     assert menu.back_init_menu(allow_restart=False, preserve_mirror_checks=True) is False
 
 
+@pytest.mark.parametrize("wide,isolated,expected,calls", [
+    (("68", "89"), ("89", "89"), 89, 4),
+    (("66", "66"), ("99", "99"), 99, 4),
+    (("68", "68"), ("89", "89"), None, 4),
+    (("19", "9"), ("9", "9"), 9, 4),
+    (("9", "9"), ("19", "19"), None, 4),
+    (("89", "89"), ("89", "89"), 89, 2),
+    (("68", "69"), ("88", "89"), None, 4),
+    (("68", "89"), ("?", "?"), None, 4),
+    (("?", "?"), ("114", "114"), 114, 4),
+])
+def test_lobby_digits_require_a_unique_corroborated_value_per_frame(monkeypatch, wide, isolated, expected, calls):
+    import numpy as np
+    from PIL import Image
+
+    from scripts.ops import run_mirror_cycle as runner
+
+    observed = []
+
+    def detect(patch):
+        width = patch.shape[1]
+        observed.append(width)
+        if width in (370, 772):
+            large = int(width == 772)
+            x, y = (564, 110) if large else (274, 47)
+            stamina = (280, 236) if large else (132, 110)
+            score = .81 if wide[large] == "66" and large else .99
+            return SimpleNamespace(txts=(wide[large], "1/134"), boxes=([(x, y)], [stamina]), scores=(score, .85))
+        assert width in (180, 392)
+        return SimpleNamespace(txts=(isolated[int(width == 392)],), boxes=())
+
+    rt = dict(auto=None, ScreenShot=None, np=np, ocr=SimpleNamespace(run=detect))
+    monkeypatch.setattr(runner, "_load_runtime", lambda: rt)
+    assert runner.read_lobby_resources(Image.new("RGB", (2560, 1440)))[:3] == (expected, 1, 134)
+    assert len(observed) == calls
+
+
 @pytest.mark.parametrize("readings,expected,takes", [
     ([113, 113], 113, 2), ([9, 9], 9, 2), ([9, 19, 9], None, 3), ([19, 9, 9], 9, 3),
     ([None, 85, 85], 85, 3), ([None, 85, None], None, 3), ([85, None, 85], 85, 3),

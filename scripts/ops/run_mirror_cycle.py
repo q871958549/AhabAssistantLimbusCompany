@@ -365,6 +365,7 @@ def read_lobby_resources(shot_override: Any = None) -> tuple[int | None, int | N
         res = ocr.run(np.array(patch))
         txts_raw = getattr(res, "txts", None)
         boxes_raw = getattr(res, "boxes", None)
+        scores = getattr(res, "scores", None)
         txts = [str(t).strip() for t in txts_raw] if txts_raw is not None else []
         boxes = list(boxes_raw) if boxes_raw is not None else []
         items: list[tuple[float, float, str]] = []
@@ -380,6 +381,11 @@ def read_lobby_resources(shot_override: Any = None) -> tuple[int | None, int | N
             else:
                 cx_1440 = (crop_coords_1440[0] + crop_coords_1440[2]) / 2.0
                 cy_1440 = (crop_coords_1440[1] + crop_coords_1440[3]) / 2.0
+            # A weak rotated 66 in the wide pass must not tie two clear
+            # 99 reads. Leave the independent stamina fraction untouched.
+            if (cy_1440 <= 1320 and "/" not in txt and scores is not None
+                    and (idx >= len(scores) or not float(scores[idx]) >= 0.90)):
+                continue
             items.append((cx_1440, cy_1440, txt))
         return items
 
@@ -410,21 +416,18 @@ def read_lobby_resources(shot_override: Any = None) -> tuple[int | None, int | N
         if not w or not h:
             continue
 
-        found_mod_this_attempt = False
+        # The wide bar can consistently read 89 as 68 even on two live
+        # frames. Check the isolated digits before accepting this frame.
+        votes = []
         for up in (False, True):
             try:
                 items = _run_ocr_items(shot, (650, 1235, 1020, 1390), upscale=up)
             except Exception:
                 items = []
-
-            if not found_mod_this_attempt:
-                for cx, cy, txt in items:
-                    if cx >= 835.0 and cy <= 1320.0:
-                        val = _parse_mod_token(txt)
-                        if val is not None:
-                            modules_vals.append(val)
-                            found_mod_this_attempt = True
-                            break
+            wide = [_parse_mod_token(txt) for cx, cy, txt in items
+                    if cx >= 835.0 and cy <= 1320.0 and "/" not in txt]
+            if len(wide) == 1 and wide[0] is not None:
+                votes.append(wide[0])
 
             if stamina_cur is None:
                 stam_parts = [txt for cx, cy, txt in sorted(items, key=lambda it: it[0]) if cy >= 1300.0]
@@ -434,28 +437,25 @@ def read_lobby_resources(shot_override: Any = None) -> tuple[int | None, int | N
                         stamina_cur = int(sm.group(1))
                         stamina_max = int(sm.group(2))
 
-            if found_mod_this_attempt and stamina_cur is not None:
+            try:
+                isolated = _run_ocr_items(shot, (840, 1240, 1020, 1325), upscale=up)
+            except Exception:
+                isolated = []
+            digits = [int(txt) for _, _, txt in isolated if re.fullmatch(r"[0-9]{1,4}", txt)]
+            if len(digits) == 1:
+                votes.append(digits[0])
+            if len(votes) == 2 and votes[0] == votes[1] and stamina_cur is not None:
                 break
 
-        if not found_mod_this_attempt:
-            for up in (False, True):
-                try:
-                    w_items = _run_ocr_items(shot, (840, 1240, 1020, 1325), upscale=up)
-                except Exception:
-                    w_items = []
-                for _, _, txt in w_items:
-                    val = _parse_mod_token(txt)
-                    if val is not None:
-                        modules_vals.append(val)
-                        found_mod_this_attempt = True
-                        break
-                if found_mod_this_attempt:
-                    break
+        winners = {v for v in votes if votes.count(v) >= 2}
+        if len(winners) != 1:
+            continue
+        modules_vals.append(winners.pop())
 
         # A caller-supplied still image has exactly one sample. Live spending
         # decisions require agreement across frames, not two crops of one frame.
         agreed = len(modules_vals) >= 2 and modules_vals[-1] == modules_vals[-2]
-        if found_mod_this_attempt and (shot_override is not None or agreed):
+        if shot_override is not None or agreed:
             return modules_vals[-1], stamina_cur, stamina_max, last_shot
 
     return None, stamina_cur, stamina_max, last_shot
