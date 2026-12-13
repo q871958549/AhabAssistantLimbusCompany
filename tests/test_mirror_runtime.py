@@ -490,6 +490,109 @@ def test_validation_only_counts_continuous_verified_dx11(monkeypatch):
     assert not any(w["soak_passed"] for w in val.session_windows(short, 171000, 91005))
 
 
+def _settlement_sample(run, *, floor=5, lobby=892):
+    import os
+
+    last = dict(seq=11, scene="extreme_battle" if floor == 15 else "battle", floor=floor,
+                detail=f"floor {floor}", timestamp=100)
+    heartbeat = dict(**last, modules_before=45, progress_seq=11, recent_transitions=[last],
+                     started_at=10, last_progress_at=100, last_touch_at=100)
+    summary = dict(mode="endless_15f" if floor == 15 else "farm_hard", outcome="completed", team=2,
+                   max_floor=floor, modules_before=45, modules_after=40, elapsed_sec=lobby - 8,
+                   battle_events=[dict(floor=floor, elapsed_sec=60, stalled=False)],
+                   shop_total_time=17, battle_total_time=60)
+    write_json(run / "cycle_summary.json", summary)
+    write_json(run / "last_progress.json", heartbeat)
+    for name, at in [("reward_offer.png", lobby - 15), ("reward_pending_total.png", lobby - 9),
+                     ("lobby_after.png", lobby), ("cycle_summary.json", lobby + 1)]:
+        path = run / name
+        path.touch()
+        os.utime(path, (at, at))
+    return summary, heartbeat
+
+
+@pytest.mark.parametrize("floor", [5, 15])
+def test_slow_settlement_is_separate_from_battle_and_shop_and_never_credits_a_balance(tmp_path, floor):
+    from scripts.ops import mirror_report, mirror_validation
+
+    run = tmp_path / "run"
+    summary, _ = _settlement_sample(run, floor=floor)
+    if floor == 15:
+        (run / "reward_offer.png").unlink()
+        (run / "reward_pending_total.png").rename(run / "verified_reward.png")
+    expected = dict(battle_return_to_lobby_sec=792, battle_return_to_receipt_sec=783, receipt_to_lobby_sec=9)
+    if floor == 5:
+        expected.update(battle_return_to_offer_sec=777, offer_to_receipt_sec=6)
+    report = mirror_report.review_cycle(run, summary)
+    assert report["settlement_timing"] == expected and report["timings"]["battle"] == 60
+    assert any("胜利页" in note for note in report["review"])
+    assert not any("商店最慢" in note for note in report["review"])
+    assert report["stalls"] == 0 and report["resources"]["starlight_after"] is None
+    assert mirror_report.review_cycle(run, summary) == report
+    group, = mirror_validation.compare(tmp_path, [dict(start=1, end=990, renderer="Direct3D 11")])
+    assert group["settlement_timings"] == {"run": expected}
+    assert group["net_starlight_per_hour"] is None and group["confirmed_net_starlight"] == []
+
+
+@pytest.mark.parametrize("issue", [
+    "unpaid", "early", "stalled", "turn", "other_floor", "touched", "nonfinite",
+    "timeout", "bad_order", "missing_lobby", "broken_clock", "no_battle",
+])
+def test_post_battle_timing_requires_a_consistent_final_dispatch(tmp_path, issue):
+    from scripts.ops.mirror_report import settlement_timing
+
+    summary, beat = _settlement_sample(tmp_path)
+    if issue == "unpaid":
+        summary["modules_after"] = 45
+    elif issue == "early":
+        summary["max_floor"] = 4
+    elif issue == "stalled":
+        summary["battle_events"][0]["stalled"] = True
+    elif issue == "turn":
+        beat["detail"] = beat["recent_transitions"][-1]["detail"] = "floor 5 turn_submit #5"
+    elif issue == "other_floor":
+        beat["recent_transitions"][-1]["floor"] = 4
+    elif issue == "touched":
+        beat["last_touch_at"] += 1
+    elif issue == "nonfinite":
+        summary["elapsed_sec"] = float("inf")
+    elif issue == "timeout":
+        summary["outcome"] = "timeout"
+    elif issue == "bad_order":
+        beat["started_at"] = 101
+    elif issue == "missing_lobby":
+        (tmp_path / "lobby_after.png").unlink()
+    elif issue == "broken_clock":
+        summary["elapsed_sec"] = 200
+    else:
+        summary["battle_events"] = []
+    assert settlement_timing(tmp_path, summary, beat) == {}
+
+
+@pytest.mark.parametrize("condition", ["no_receipt", "duplicate", "reversed", "stale"])
+def test_missing_or_conflicting_claim_files_never_invent_a_split(tmp_path, condition):
+    import os
+
+    from scripts.ops import mirror_report
+
+    summary, _ = _settlement_sample(tmp_path, lobby=122)
+    receipt = tmp_path / "reward_pending_total.png"
+    if condition == "no_receipt":
+        receipt.unlink()
+    elif condition == "duplicate":
+        (tmp_path / "verified_reward.png").touch()
+    elif condition == "reversed":
+        os.utime(tmp_path / "reward_offer.png", (115, 115))
+    else:
+        os.utime(receipt, (99, 99))
+    report = mirror_report.review_cycle(tmp_path, summary)
+    expected = {"battle_return_to_lobby_sec": 22}
+    if condition == "reversed":
+        expected.update(battle_return_to_receipt_sec=13, receipt_to_lobby_sec=9)
+    assert report["settlement_timing"] == expected
+    assert not any("胜利页" in note for note in report["review"])
+
+
 def test_same_cohort_excludes_unverified_settlement_and_resume_duration(tmp_path):
     from scripts.ops import mirror_validation as val
 

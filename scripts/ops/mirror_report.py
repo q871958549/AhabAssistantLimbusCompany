@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import re
 from pathlib import Path
 
@@ -60,7 +61,53 @@ def _slow_battle(event: dict, notes: list[str]) -> dict:
     return result
 
 
-def analyze(summary: dict, decisions: list[dict]) -> dict:
+def settlement_timing(run: Path, summary: dict, heartbeat: dict | None = None) -> dict:
+    """Measure the interval after the final fight dispatch. File times are observations, not payment proof."""
+    target = {"farm_hard": 5, "farm_normal": 5, "endless_15f": 15}.get(summary.get("mode"))
+    before, after = summary.get("modules_before"), summary.get("modules_after")
+    if (summary.get("outcome") != "completed" or not target or summary.get("max_floor") != target
+            or type(before) is not int or type(after) is not int or not 0 <= after < before):
+        return {}
+    h = heartbeat if heartbeat is not None else read_json(run / "last_progress.json")
+    try:
+        last = h["recent_transitions"][-1]
+        fight = summary["battle_events"][-1]
+        if (h["modules_before"] != before or last["seq"] != h["progress_seq"] or h["floor"] != target
+                or last["scene"] not in ("battle", "extreme_battle") or h["scene"] != last["scene"]
+                or last["detail"] != f"floor {target}" or h["detail"] != last["detail"]
+                or last["floor"] != target or fight["floor"] != target
+                or fight["stalled"] is not False or fight.get("deadline_reached") or fight.get("interrupted_by")):
+            return {}
+        dispatch = last["timestamp"]
+        if dispatch != h["last_progress_at"] or dispatch != h["last_touch_at"]:
+            return {}
+        started, elapsed = h["started_at"], summary["elapsed_sec"]
+        if not all(type(n) in (float, int) and math.isfinite(n) and n > 0 for n in (started, dispatch, elapsed)):
+            return {}
+        lobby = (run / "lobby_after.png").stat().st_mtime
+        finished = (run / "cycle_summary.json").stat().st_mtime
+        # The runner starts its timer before creating the heartbeat.
+        if not started <= dispatch < lobby <= finished <= started + elapsed + 1:
+            return {}
+        timing = {"battle_return_to_lobby_sec": round(lobby - dispatch, 2)}
+        receipts = [p for p in (run / "reward_pending_total.png", run / "verified_reward.png") if p.is_file()]
+        if len(receipts) != 1:
+            return timing
+        receipt = receipts[0].stat().st_mtime
+        if not dispatch < receipt < lobby:
+            return timing
+        timing["battle_return_to_receipt_sec"] = round(receipt - dispatch, 2)
+        timing["receipt_to_lobby_sec"] = round(lobby - receipt, 2)
+        offer = run / "reward_offer.png"
+        if offer.is_file() and dispatch < (quoted := offer.stat().st_mtime) < receipt:
+            timing["battle_return_to_offer_sec"] = round(quoted - dispatch, 2)
+            timing["offer_to_receipt_sec"] = round(receipt - quoted, 2)
+        return timing
+    except (OSError, TypeError, KeyError, IndexError, AttributeError, OverflowError):
+        return {}
+
+
+def analyze(summary: dict, decisions: list[dict], *, settlement: dict | None = None) -> dict:
     elapsed = summary.get("elapsed_sec") or 0
     fighting = summary.get("battle_total_time") or 0
     events = summary.get("battle_events") or []
@@ -105,7 +152,12 @@ def analyze(summary: dict, decisions: list[dict]) -> dict:
     if discrepancies:
         gaps = "、".join(f"第 {g['floor']} 层第 {g['visit']} 次 {g['delta']:+d}" for g in discrepancies)
         notes.append(f"离店余额与已确认扣款有差额（{gaps}），需复核收支和读数。")
-    if elapsed and fighting and not incomplete_timing:
+    gap = (settlement or {}).get("battle_return_to_lobby_sec")
+    if gap and gap > elapsed / 2:
+        offer = settlement.get("battle_return_to_offer_sec")
+        detail = f"其中 {offer} 秒发生在保存领奖报价之前。" if offer is not None else ""
+        notes.append(f"末战流程返回到大厅截图相隔 {gap} 秒，超过本段用时一半。{detail}优先复核胜利页和领奖流程。")
+    elif elapsed and fighting and not incomplete_timing:
         if fighting > elapsed / 2:
             notes.append("战斗占时过半，优先比较最慢战斗的回合数和相同楼层的选包。")
         else:
@@ -129,6 +181,7 @@ def analyze(summary: dict, decisions: list[dict]) -> dict:
             else None
         ),
         "timings": {k: summary.get(k + "_total_time") for k in ("battle", "find_road", "shop", "event")},
+        **({"settlement_timing": settlement} if settlement else {}),
         "slowest_battle": slowest,
         "battle_samples": len(events),
         "battle_observations": {
@@ -154,7 +207,8 @@ def review_cycle(run_dir: Path, summary: dict) -> dict:
     if summary.get("outcome") in (None, "running", "stopped_low_modules", "lobby_ocr_failed"):
         return {}
     try:
-        data = analyze(summary, compact_decisions(run_dir, all_floors=True))
+        data = analyze(summary, compact_decisions(run_dir, all_floors=True),
+                       settlement=settlement_timing(run_dir, summary))
         report = {"run": run_dir.name, **data}
         turns = turn_evidence(run_dir.with_suffix(".log"))
         if turns:

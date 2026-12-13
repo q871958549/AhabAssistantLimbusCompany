@@ -18,7 +18,7 @@ from PIL import Image
 from module.expert.battle_telemetry import iter_battles
 from scripts.ops.game_runtime import BACKUPS, LOG_BYTES, STATE
 from scripts.ops.mirror_credit import farm_credit
-from scripts.ops.mirror_report import turn_evidence
+from scripts.ops.mirror_report import settlement_timing, turn_evidence
 from scripts.ops.mirror_state import read_json, write_json
 from scripts.ops.watchdog_mirror import ROOT, scan_procs
 
@@ -313,6 +313,8 @@ def compare(ops, windows, *, save_credit=False, history_path=None):
         ):
             b["settlements"] += 1
             b["resumed_settlements"] += int(resumed)
+            if timing := settlement_timing(run, s, h):
+                b.setdefault("settlement_timings", {})[run.name] = timing
             target = {"farm_hard": 5, "farm_normal": 5, "endless_15f": 15}.get(s.get("mode"))
             if target and s.get("max_floor") == target:
                 b["full_clears"] += 1
