@@ -2246,10 +2246,10 @@ class Mirror:
         previous = None
         first_frame = auto.screenshot
         last_clock = None
-        # In consecutive F3 events the panels opened near REC 18s and 25s.
-        # Require fresh progress, not a specific starting value. Shorter final
-        # checks keep the recovery menu off the first selectable frame.
-        delays = (2.0, 2.0, 4.0, 4.0, 4.0, 2.0, 2.0, 2.0)
+        # Returning to the lobby at REC 18.42 restarted the same F3 check.
+        # Its panel appeared at REC 27.12. At 0.14x, the last 12.3 REC
+        # seconds took 88s. Require progress on every extension after 4s.
+        delays = (2.0, 2.0, 4.0, 4.0, 4.0) + (2.0,) * 38
         for sample in range(len(delays) + 1):
             if (event_handling.pending_sinner_check(auto) or event_handling.check_continue_visible(auto)
                     or auto.find_element("mirror/road_in_mir/legend_assets.png")
