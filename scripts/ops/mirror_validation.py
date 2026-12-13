@@ -13,6 +13,7 @@ import psutil
 from PIL import Image
 
 from scripts.ops.game_runtime import BACKUPS, LOG_BYTES, STATE
+from scripts.ops.mirror_credit import farm_credit
 from scripts.ops.mirror_report import turn_evidence
 from scripts.ops.mirror_state import read_json, write_json
 from scripts.ops.watchdog_mirror import ROOT, scan_procs
@@ -159,13 +160,14 @@ def resolution(folder):
     return "unknown"
 
 
-def compare(ops, windows):
+def compare(ops, windows, *, save_credit=False):
     """Group wall time by renderer, mode, team, floor, and actual captured resolution."""
     for window in windows:
         window.pop("last_mirror_observation", None)
         window.pop("recoveries", None)
     grouped = {}
-    for path in sorted(ops.glob("**/cycle_summary.json")):
+    paths = sorted(ops.glob("**/cycle_summary.json"))
+    for index, path in enumerate(paths):
         run = path.parent
         s = read_json(path)
         h = read_json(run / "last_progress.json")
@@ -236,8 +238,14 @@ def compare(ops, windows):
                 b["full_clears"] += 1
                 if not s.get("recovery") and not s.get("start_floor") and not (run / "resume_before.png").exists():
                     b["full_clear_sec"].append(duration)
-            if isinstance(s.get("starlight_after"), int) and isinstance(s.get("entry_starlight"), int):
+            if type(s.get("starlight_after")) is int and type(s.get("entry_starlight")) is int:
                 b["confirmed_net_starlight"].append(s["starlight_after"] - s["entry_starlight"])
+            elif s.get("starlight_after") is None and s.get("mode") == "farm_hard" and index + 1 < len(paths):
+                following = paths[index + 1].parent
+                net = farm_credit(run, following, w, STATE, save=save_credit)
+                if net is not None:
+                    b["confirmed_net_starlight"].append(net)
+                    b.setdefault("reconciled_runs", []).append(run.name)
     for b in grouped.values():
         if not b["retry_samples"]:
             b["retries"] = None
@@ -255,14 +263,14 @@ def compare(ops, windows):
     return list(grouped.values())
 
 
-def snapshot():
+def snapshot(*, save_credit=False):
     sessions = read_json(STATE / "sessions.json").get("sessions", [])
     now = time.time()
     windows = session_windows(sessions, now, live_start())
     for w in windows:
         w["crashes_per_hour"] = round(3600 * w["crashes"] / w["seconds"], 5) if w["seconds"] else None
     disk = sum(p.stat().st_size for p in STATE.glob("player.log*") if p.is_file())
-    cohorts = compare(ROOT / "logs/ops", windows)
+    cohorts = compare(ROOT / "logs/ops", windows, save_credit=save_credit)
     return dict(
         checked_at=now,
         sessions=windows,
@@ -276,7 +284,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--save", action="store_true")
     args = parser.parse_args()
-    result = snapshot()
+    result = snapshot(save_credit=args.save)
     if args.save:
         write_json(STATE / "validation.json", result)
     sys.stdout.write(json.dumps(result, ensure_ascii=False) + "\n")

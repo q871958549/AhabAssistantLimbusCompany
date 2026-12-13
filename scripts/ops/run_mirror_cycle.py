@@ -26,6 +26,7 @@ from module.expert.progress_watchdog import (  # noqa: E402
     write_handoff_packet,
 )
 from scripts.ops import mirror_recovery as recovery  # noqa: E402
+from scripts.ops.mirror_credit import capture_offer  # noqa: E402
 from scripts.ops.mirror_decisions import DecisionLedger, compact_decisions  # noqa: E402
 from scripts.ops.mirror_report import capture_receipt, review_cycle  # noqa: E402
 from scripts.ops.mirror_state import read_json, write_json  # noqa: E402
@@ -792,6 +793,8 @@ def _run_cycle(args: argparse.Namespace) -> int:
         if args.start_floor >= 5:
             m._force_extreme_next_battle = True
     m.observe_receipt = lambda shot: capture_receipt(m, out_dir, shot)
+    if args.mode == "farm_hard" and not resume and not args.start_floor:
+        m.observe_offer = lambda shot: capture_offer(out_dir, shot)
     m._entry_starlight_shot_path = str(out_dir / "starlight_entry.png")
     if int(args.start_floor) > 0:
         m.floor = int(args.start_floor)

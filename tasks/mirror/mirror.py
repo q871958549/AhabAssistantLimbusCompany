@@ -1442,14 +1442,11 @@ class Mirror:
                     else:
                         msg = "无法识别通行证经验数量，可能是UI发生变化"
                         log.warning(msg)
-                    if auto.click_element(
-                        "mirror/claim_reward/use_enkephalin_assets.png",
-                        take_screenshot=True,
-                    ):
+                    if self._claim_with_modules(take_screenshot=True):
                         auto.sleep(1)
                     retry()
                     continue
-            if auto.click_element("mirror/claim_reward/use_enkephalin_assets.png", threshold=0.75):  # 降低识别阈值
+            if self._claim_with_modules(threshold=0.75):
                 auto.sleep(1)
                 continue
             # 处理周年活动弹出的窗口
@@ -2758,6 +2755,12 @@ class Mirror:
                     log.error("获取EGO饰品连续异常过多，提前退出循环")
                     break
                 continue
+
+    def _claim_with_modules(self, **kwargs):
+        clicked = auto.click_element("mirror/claim_reward/use_enkephalin_assets.png", **kwargs)
+        if clicked and getattr(self, "observe_offer", None):
+            self.observe_offer(auto.screenshot)
+        return clicked
 
     def _dismiss_reward_receipt(self):
         asset = "mirror/claim_reward/rewards_acquired_assets.png"
