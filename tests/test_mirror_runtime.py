@@ -266,10 +266,17 @@ def test_same_cohort_excludes_unverified_settlement_and_resume_duration(tmp_path
     assert b["turn_read_pct"] == 50 and b["sampled"] == 8
 
 
+def _award_items():
+    return [dict(text=t, cx=x, cy=y, score=.99) for t, x, y in (
+        ("获得奖励", 1281, 503), ("确认", 1311, 944), ("探索完成", 473, 257),
+        ("-518", 2177, 658), ("=500", 2026, 975),
+    )]
+
+
 def test_receipt_only_accepts_matching_signed_totals_and_uses_actual_balance():
     from scripts.ops.mirror_report import receipt_balance
 
-    items = [dict(text=t, cx=1, cy=1, score=0.99) for t in ("获得奖励", "确认", "探索完成")]
+    items = _award_items()[:3]
     items.extend([dict(text="+100", cx=2170, cy=650, score=0.99), dict(text="=1100", cx=2010, cy=970, score=0.86)])
     assert receipt_balance(items, (2560, 1440), 1000) == 1100
     assert receipt_balance(items[1:], (2560, 1440), 1000) is None
@@ -279,6 +286,87 @@ def test_receipt_only_accepts_matching_signed_totals_and_uses_actual_balance():
     complete = dict(mode="farm_hard", team=1, outcome="completed", max_floor=5, modules_before=87, modules_after=82)
     assert farm.next_launch(dict(complete, starlight_after=1100, last_map_starlight=1060)) == ("endless_15f", 2)
     assert farm.next_launch(dict(complete, starlight_after=1030, last_map_starlight=1100)) == ("farm_hard", 2)
+
+
+@pytest.mark.parametrize("change", ["duplicate", "wrong_position", "weak", "cancel", "new_cost", "wrong_balance"])
+def test_unknown_or_inconsistent_dialog_is_not_acknowledged(monkeypatch, tmp_path, change):
+    from PIL import Image
+
+    from scripts.ops import inspect_screen
+    from scripts.ops.mirror_report import capture_receipt
+
+    items = _award_items()
+    if change == "duplicate":
+        items.append(dict(items[1]))
+    elif change == "wrong_position":
+        items[1]["cx"] = 2154
+    elif change == "weak":
+        items[0]["score"] = 0.45
+    elif change == "wrong_balance":
+        items[-1]["text"] = "=510"
+    else:
+        items.append(dict(items[1], text="取消" if change == "cancel" else "需要狂气"))
+    monkeypatch.setattr(inspect_screen, "_run_ocr_on_image", lambda *a, **kw: items)
+    mirror = SimpleNamespace(entry_starlight=1018)
+    assert not capture_receipt(mirror, tmp_path, Image.new("L", (2560, 1440)))
+    assert not hasattr(mirror, "confirmed_starlight") and not (tmp_path / "verified_reward.png").exists()
+
+
+@pytest.mark.parametrize("entry", [1018, None])
+def test_shifted_reward_uses_fresh_receipt_once_before_background_claim(monkeypatch, tmp_path, entry):
+    from PIL import Image
+
+    from scripts.ops import inspect_screen
+    from scripts.ops.mirror_report import capture_receipt
+    from tasks.mirror import mirror
+
+    instance = object.__new__(mirror.Mirror)
+    instance.entry_starlight = entry
+    instance.observe_receipt = lambda shot: capture_receipt(instance, tmp_path, shot)
+    first, fresh = (Image.new("L", (2560, 1440), i) for i in (10, 200))
+    calls = []
+
+    def find(path, **kw):
+        assert path.endswith("/rewards_acquired_assets.png")
+        assert kw["model"] == "normal" and kw["threshold"] >= .90
+        if kw.get("take_screenshot"):
+            fake.screenshot = fresh
+        return (1233, 941)
+
+    def read(shot, **kw):
+        assert shot is fresh
+        return _award_items()
+
+    fake = SimpleNamespace(take_screenshot=lambda: first, screenshot=first, find_element=find,
+                           mouse_action_with_pos=lambda pos, **kw: calls.append(pos) or True)
+    monkeypatch.setattr(mirror, "auto", fake)
+    monkeypatch.setattr(inspect_screen, "_run_ocr_on_image", read)
+    assert instance.get_reward_in_road()
+    with pytest.raises(mirror.cannotOperateGameError, match="重复提交"):
+        instance._dismiss_reward_receipt()
+    assert calls == [(1233, 941)]
+    evidence = tmp_path / "verified_reward.png"
+    if entry is None:
+        assert not evidence.exists() and not hasattr(instance, "confirmed_starlight")
+    else:
+        assert instance.confirmed_starlight == 500
+        with Image.open(evidence) as saved:
+            assert saved.getpixel((1, 1)) == 200
+
+
+@pytest.mark.parametrize("fresh", [None, (1255, 941), (1233, 941)])
+def test_unverified_shifted_receipt_never_clicks_a_background_button(monkeypatch, fresh):
+    from tasks.mirror import mirror
+
+    instance = object.__new__(mirror.Mirror)
+    instance.observe_receipt = lambda shot: False
+    positions = iter([(1233, 941), fresh])
+    fake = SimpleNamespace(screenshot=object(), take_screenshot=lambda: object(),
+                           find_element=lambda *a, **kw: next(positions))
+    monkeypatch.setattr(mirror, "auto", fake)
+    with pytest.raises(mirror.cannotOperateGameError):
+        instance.get_reward_in_road()
+    assert not getattr(instance, "_receipt_submitted", False)
 
 
 @pytest.mark.parametrize("alive,exit_code", [(False, 1), (True, 1), (False, None)])

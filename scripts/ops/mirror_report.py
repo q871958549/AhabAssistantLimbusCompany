@@ -147,12 +147,34 @@ def review_cycle(run_dir: Path, summary: dict) -> dict:
         return {}
 
 
+def _receipt_dialog(items, size):
+    """The award overlay has one central OK button above the background claim button."""
+    w, h = size
+    if w <= 0 or h <= 0:
+        return False
+    required = {
+        "探索完成": (300, 175, 650, 330),
+        "获得奖励": (1100, 400, 1460, 605),
+        "确认": (1190, 860, 1410, 1020),
+    }
+    seen = set()
+    for item in items:
+        text = item["text"].replace(" ", "")
+        if any(token in text for token in ("取消", "放弃", "是否", "狂气", "购买")):
+            return False
+        if text not in required:
+            continue
+        x1, y1, x2, y2 = required[text]
+        x, y = item["cx"] * 2560 / w, item["cy"] * 1440 / h
+        if text in seen or (item.get("score") or 0) < 0.85 or not (x1 <= x <= x2 and y1 <= y <= y2):
+            return False
+        seen.add(text)
+    return seen == required.keys()
+
+
 def receipt_balance(items, size, entry):
     """The confirmed award screen shows both signed net starlight and the resulting balance."""
-    if type(entry) is not int or entry < 0:
-        return None
-    tokens = {i["text"].replace(" ", "") for i in items}
-    if not {"获得奖励", "探索完成", "确认"} <= tokens:
+    if type(entry) is not int or entry < 0 or not _receipt_dialog(items, size):
         return None
     w, h = size
     delta, remaining = [], []
@@ -170,15 +192,26 @@ def receipt_balance(items, size, entry):
     return None
 
 
-def capture_receipt(mirror, run_dir, shot):
-    if shot is None or getattr(mirror, "confirmed_starlight", None) is not None:
-        return
+def capture_receipt(mirror, run_dir, shot) -> bool:
+    """Verify the read-only dialog. Record a balance only after reconciling both figures."""
+    if shot is None:
+        return False
     try:
         from scripts.ops.inspect_screen import _run_ocr_on_image
 
-        amount = receipt_balance(_run_ocr_on_image(shot, quiet=False), shot.size, mirror.entry_starlight)
-        if amount is not None:
-            mirror.confirmed_starlight = amount
-            shot.save(run_dir / "verified_reward.png")
+        items = _run_ocr_on_image(shot, quiet=False)
+        if mirror.entry_starlight is None:
+            # A reward carried over from a previous run has no starting balance.
+            return _receipt_dialog(items, shot.size)
+        amount = receipt_balance(items, shot.size, mirror.entry_starlight)
+        if amount is None:
+            return False
+        existing = getattr(mirror, "confirmed_starlight", None)
+        if existing is not None:
+            return existing == amount
+        shot.save(run_dir / "verified_reward.png")
+        mirror.confirmed_starlight = amount
+        return True
     except Exception as exc:
         logging.warning("本局星芒到账未能存证 %s", exc)
+        return False

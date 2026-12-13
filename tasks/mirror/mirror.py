@@ -1339,9 +1339,7 @@ class Mirror:
                 if getattr(self, "observe_receipt", None):
                     self.observe_receipt(auto.screenshot)
                 continue
-            if auto.click_element("mirror/claim_reward/rewards_acquired_assets.png"):
-                if getattr(self, "observe_receipt", None):
-                    self.observe_receipt(auto.screenshot)
+            if self._dismiss_reward_receipt():
                 continue
             if auto.click_element(
                 "mirror/claim_reward/claim_rewards_confirm_assets.png",
@@ -2761,6 +2759,31 @@ class Mirror:
                     break
                 continue
 
+    def _dismiss_reward_receipt(self):
+        asset = "mirror/claim_reward/rewards_acquired_assets.png"
+        observe = getattr(self, "observe_receipt", None)
+        if not observe:
+            return auto.click_element(asset)
+
+        # The checkmark on the shifted receipt is 33px right of the template.
+        # Its background claim button stays visible and must not be clicked.
+        match = dict(model="normal", threshold=0.90)
+        pos = auto.find_element(asset, **match)
+        if not pos:
+            match = dict(model="clam", threshold=0.80)
+            pos = auto.find_element(asset, **match)
+            if not pos:
+                return False
+        if getattr(self, "_receipt_submitted", False):
+            raise cannotOperateGameError("奖励确认后回执仍在，停止重复提交")
+        fresh = auto.find_element(asset, take_screenshot=True, **match)
+        if not fresh or max(abs(int(a) - int(b)) for a, b in zip(pos, fresh)) > 5:
+            raise cannotOperateGameError("奖励确认位置发生变化，保留当前画面")
+        if not observe(auto.screenshot):
+            raise cannotOperateGameError("无法核实奖励回执，保留当前画面")
+        self._receipt_submitted = True
+        return auto.mouse_action_with_pos(fresh, offset=False)
+
     def get_reward_in_road(self):
         main_loop_count = 20
         auto.model = "clam"
@@ -2769,9 +2792,7 @@ class Mirror:
                 auto.mouse_to_blank()
                 continue
             # 如果回到主界面，退出循环
-            if auto.click_element("mirror/claim_reward/rewards_acquired_assets.png"):
-                if getattr(self, "observe_receipt", None):
-                    self.observe_receipt(auto.screenshot)
+            if self._dismiss_reward_receipt():
                 return True
             if auto.click_element(
                 "mirror/claim_reward/claim_rewards_confirm_assets.png",
