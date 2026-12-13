@@ -2173,12 +2173,13 @@ class Mirror:
         # background REC may be unreadable even while the animation is moving.
         previous = None
         first_frame = auto.screenshot
-        for sample in range(4):
+        last_clock = None
+        for sample in range(6):
             if (event_handling.pending_sinner_check(auto) or event_handling.check_continue_visible(auto)
                     or auto.find_element("mirror/road_in_mir/legend_assets.png")
                     or auto.find_element("battle/turn_assets.png")):
                 return True
-            if sample == 3:
+            if sample == 5:
                 break
             timer = event_handling.event_timer_region(auto.screenshot)
             if timer is None or (previous is not None and np.array_equal(timer, previous)):
@@ -2186,17 +2187,19 @@ class Mirror:
             skip = auto.find_element("event/skip_assets.png", model="clam", threshold=0.81)
             if not skip or self._is_event_skip_button_active(auto.screenshot, skip, scale):
                 break
-            if sample == 2:
-                # The F5 panel appeared 3s after the old deadline. Allow one last
-                # look only if the REC counter itself advanced during these 4s.
-                if first_frame is auto.screenshot:
-                    break
-                start = event_handling.intro_clock(first_frame)
+            if sample >= 2:
+                # At 0.14x the first two teams reached REC 16.95 and 16.70
+                # before the panel opened. Each extra check needs fresh progress.
+                if sample == 2:
+                    if first_frame is auto.screenshot:
+                        break
+                    last_clock = event_handling.intro_clock(first_frame)
                 current = event_handling.intro_clock(auto.screenshot)
-                if start is None or current is None or current <= start:
+                if last_clock is None or current is None or current <= last_clock:
                     break
+                last_clock = current
             previous = timer.copy()
-            auto.sleep(4.0 if sample == 2 else 2.0)
+            auto.sleep(4.0 if sample >= 2 else 2.0)
             if auto.take_screenshot() is None:
                 break
         return False

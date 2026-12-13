@@ -1097,18 +1097,20 @@ def test_late_sinner_check_never_clicks_or_waits_indefinitely(monkeypatch, condi
     assert len(sleeps) == reads and sum(sleeps) <= 4.0
 
 
-@pytest.mark.parametrize("start,end,panel,expected,extra", [
-    (1636, 1689, True, True, True), (1636, 1689, False, False, True),
-    (None, 1689, True, False, False), (1636, None, True, False, False),
-    (1636, 1636, True, False, False), (1636, 1, True, False, False),
+@pytest.mark.parametrize("ticks,panel,expected,extra", [
+    ([1636, 1689], 3, True, 1), ([1556, 1613, 1670], 4, True, 2),
+    ([1556, 1613, 1613], 4, False, 1), ([1556, 1613, None], 4, False, 1),
+    ([1556, 1613, 1670, 10], 5, False, 2), ([100, 150, 200, 250], 6, False, 3),
+    ([None, 1689], 3, False, 0), ([1636, None], 3, False, 0),
+    ([1636, 1636], 3, False, 0), ([1636, 1], 3, False, 0),
 ])
-def test_late_event_wait_requires_two_advancing_counters(monkeypatch, start, end, panel, expected, extra):
+def test_late_event_wait_requires_advancing_counters(monkeypatch, ticks, panel, expected, extra):
     import numpy as np
 
     from tasks.mirror import mirror
 
     waits = []
-    frames = [np.full((360, 640), level, dtype=np.uint8) for level in (1, 2, 3, 4)]
+    frames = [np.full((360, 640), level, dtype=np.uint8) for level in range(6)]
     controller = SimpleNamespace(sleep=waits.append, screenshot=frames[0])
 
     def capture():
@@ -1118,15 +1120,16 @@ def test_late_event_wait_requires_two_advancing_counters(monkeypatch, start, end
     def find(name, **kw):
         if name == "event/skip_assets.png":
             return (566, 324)
-        return panel and len(waits) == 3 and name == "event/perform_the_check_feature_assets.png"
+        return len(waits) == panel and name == "event/perform_the_check_feature_assets.png"
 
     controller.take_screenshot = capture
     controller.find_element = find
     run = mirror.Mirror.__new__(mirror.Mirror)
     monkeypatch.setattr(mirror, "auto", controller)
-    monkeypatch.setattr(mirror.event_handling, "intro_clock", lambda frame: {1: start, 3: end}[frame[0, 0]])
+    readings = dict(zip((0, 2, 3, 4), ticks))
+    monkeypatch.setattr(mirror.event_handling, "intro_clock", lambda frame: readings[frame[0, 0]])
     assert run._late_event_transition(.25) is expected
-    assert waits == ([2, 2, 4] if extra else [2, 2])
+    assert waits == [2, 2] + [4] * extra
 
 
 @pytest.mark.parametrize("condition,count", [
