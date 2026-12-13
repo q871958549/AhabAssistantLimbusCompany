@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from pathlib import Path
 
 from scripts.ops.mirror_decisions import compact_decisions
@@ -93,3 +94,40 @@ def review_cycle(run_dir: Path, summary: dict) -> dict:
     except (TypeError, ValueError, OSError, AttributeError, KeyError) as exc:
         logging.warning("无法生成本局复盘，保留原始战报 %s: %s", run_dir.name, exc)
         return {}
+
+
+def receipt_balance(items, size, entry):
+    """The confirmed award screen shows both signed net starlight and the resulting balance."""
+    if type(entry) is not int or entry < 0:
+        return None
+    tokens = {i["text"].replace(" ", "") for i in items}
+    if not {"获得奖励", "探索完成", "确认"} <= tokens:
+        return None
+    w, h = size
+    delta, remaining = [], []
+    for item in items:
+        if (item.get("score") or 0) < 0.75:
+            continue
+        x, y = item["cx"] * 2560 / w, item["cy"] * 1440 / h
+        text = item["text"].replace(" ", "").replace("−", "-")
+        if 2070 <= x <= 2290 and 565 <= y <= 748 and re.fullmatch(r"[+-]?[0-9]{1,5}", text):
+            delta.append(int(text))
+        if 1860 <= x <= 2210 and 900 <= y <= 1040 and re.fullmatch(r"=[0-9]{1,5}", text):
+            remaining.append(int(text[1:]))
+    if len(delta) == len(remaining) == 1 and entry + delta[0] == remaining[0]:
+        return remaining[0]
+    return None
+
+
+def capture_receipt(mirror, run_dir, shot):
+    if shot is None or getattr(mirror, "confirmed_starlight", None) is not None:
+        return
+    try:
+        from scripts.ops.inspect_screen import _run_ocr_on_image
+
+        amount = receipt_balance(_run_ocr_on_image(shot, quiet=False), shot.size, mirror.entry_starlight)
+        if amount is not None:
+            mirror.confirmed_starlight = amount
+            shot.save(run_dir / "verified_reward.png")
+    except Exception as exc:
+        logging.warning("本局星芒到账未能存证 %s", exc)

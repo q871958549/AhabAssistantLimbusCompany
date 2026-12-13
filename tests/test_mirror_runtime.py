@@ -226,3 +226,70 @@ def test_15f_recovery_can_only_reuse_a_checked_attempt(tmp_path, monkeypatch, ou
     assert loop._handle_runner_dead({"run_dir": str(run)}, 200) == "STALLED"
     assert review.replay_case(read_json(run / "review-case.json"))
     assert review.recovery_action({"outcome": "stopped_low_modules"}, None) == "STALLED"
+
+
+def test_validation_only_counts_continuous_verified_dx11(monkeypatch):
+    from scripts.ops import mirror_validation as val
+
+    monkeypatch.setattr(val, "baseline", lambda s: None)
+    s = {"started_at": 100, "observed": "Direct3D 11"}
+    assert not val.session_windows([s], 100 + val.SOAK_SEC, 103)[0]["soak_passed"]
+    assert val.session_windows([s], 103 + val.SOAK_SEC, 103)[0]["soak_passed"]
+    assert not val.session_windows([dict(s, crash_at=600)], 104 + val.SOAK_SEC, 103)[0]["soak_passed"]
+    assert not val.session_windows([s], 104 + val.SOAK_SEC, None)[0]["soak_passed"]
+    assert not val.session_windows([dict(s, observed="Direct3D 12")], 104 + val.SOAK_SEC, 103)[0]["soak_passed"]
+    short = [dict(s, ended_at=90000), dict(s, started_at=91000)]
+    assert not any(w["soak_passed"] for w in val.session_windows(short, 171000, 91005))
+
+
+def test_same_cohort_excludes_unverified_settlement_and_resume_duration(tmp_path):
+    from scripts.ops import mirror_validation as val
+
+    windows = [dict(start=99, end=500, renderer="Direct3D 11")]
+    for i, kw in enumerate(
+        [{}, dict(recovery={"source": "abc"}), dict(modules_after=87), dict(outcome="running"), dict(outcome="timeout")]
+    ):
+        path = tmp_path / f"farm_{i}"
+        _checkpoint(
+            path,
+            outcome=kw.get("outcome", "completed"),
+            elapsed_sec=30,
+            **(dict(starlight_after=610, modules_after=82) | {k: v for k, v in kw.items() if k != "outcome"}),
+        )
+        path.with_suffix(".log").write_bytes(
+            b"[ExtremeBattle F5 T1] cols=7 (wave=1/1 game_turn=1)\n"
+            b"[ExtremeBattle F5 T2] cols=7 (wave=1/1 game_turn=?)\n"
+        )
+    (b,) = val.compare(tmp_path, windows)
+    assert b["segments"] == 4 and b["settlements"] == 2 and b["timeouts"] == 1
+    assert b["full_clear_sec"] == [30] and b["confirmed_net_starlight"] == [110, 110]
+    assert b["turn_read_pct"] == 50 and b["sampled"] == 8
+
+
+def test_receipt_only_accepts_matching_signed_totals_and_uses_actual_balance():
+    from scripts.ops.mirror_report import receipt_balance
+
+    items = [dict(text=t, cx=1, cy=1, score=0.99) for t in ("获得奖励", "确认", "探索完成")]
+    items.extend([dict(text="+100", cx=2170, cy=650, score=0.99), dict(text="=1100", cx=2010, cy=970, score=0.86)])
+    assert receipt_balance(items, (2560, 1440), 1000) == 1100
+    assert receipt_balance(items[1:], (2560, 1440), 1000) is None
+    assert receipt_balance(items, (2560, 1440), 1010) is None
+    assert receipt_balance(items + [items[-1]], (2560, 1440), 1000) is None
+    assert receipt_balance(items, (2560, 1440), None) is None
+    complete = dict(mode="farm_hard", team=1, outcome="completed", max_floor=5, modules_before=87, modules_after=82)
+    assert farm.next_launch(dict(complete, starlight_after=1100, last_map_starlight=1060)) == ("endless_15f", 2)
+    assert farm.next_launch(dict(complete, starlight_after=1030, last_map_starlight=1100)) == ("farm_hard", 2)
+
+
+@pytest.mark.parametrize("alive,exit_code", [(False, 1), (True, 1), (False, None)])
+def test_only_a_confirmed_lost_child_and_game_can_finalize_placeholder(tmp_path, monkeypatch, alive, exit_code):
+    _checkpoint(tmp_path, outcome="running", max_floor=0, modules_after=None)
+    monkeypatch.setattr(loop.wd, "scan_procs", lambda: ([], [333] if alive else []))
+    child = SimpleNamespace(wait=lambda: exit_code, poll=lambda: exit_code)
+    report = farm.finished_child(tmp_path, child)
+    assert report == read_json(tmp_path / "cycle_summary.json")
+    if not alive and exit_code is not None:
+        assert report["outcome"] == "game_lost" and report["max_floor"] == 5
+        assert recovery.checkpoint(tmp_path, "farm_hard", 1, "value")["attempt"] == 1
+    else:
+        assert report["outcome"] == "running"

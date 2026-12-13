@@ -1336,8 +1336,12 @@ class Mirror:
             if auto.find_element("home/drive_assets.png"):
                 break
             if auto.click_element("battle/battle_finish_confirm_assets.png"):
+                if getattr(self, "observe_receipt", None):
+                    self.observe_receipt(auto.screenshot)
                 continue
             if auto.click_element("mirror/claim_reward/rewards_acquired_assets.png"):
+                if getattr(self, "observe_receipt", None):
+                    self.observe_receipt(auto.screenshot)
                 continue
             if auto.click_element(
                 "mirror/claim_reward/claim_rewards_confirm_assets.png",
@@ -2749,6 +2753,8 @@ class Mirror:
                 continue
             # 如果回到主界面，退出循环
             if auto.click_element("mirror/claim_reward/rewards_acquired_assets.png"):
+                if getattr(self, "observe_receipt", None):
+                    self.observe_receipt(auto.screenshot)
                 return True
             if auto.click_element(
                 "mirror/claim_reward/claim_rewards_confirm_assets.png",

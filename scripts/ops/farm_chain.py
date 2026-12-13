@@ -16,7 +16,7 @@ from scripts.ops import mirror_recovery as recovery
 from scripts.ops.daily_refill import due, game_day
 from scripts.ops.inspect_screen import inspect_screen
 from scripts.ops.mirror_report import review_cycle
-from scripts.ops.mirror_state import read_json
+from scripts.ops.mirror_state import read_json, write_json
 from scripts.ops.run_mirror_cycle import _emit
 
 OPS = loop.ROOT / "logs" / "ops"
@@ -33,6 +33,9 @@ def next_launch(s):
         or (s.get("modules_before") or 0) <= s["modules_after"]
     ):
         return None
+    paid = s.get("starlight_after")
+    if type(paid) is int:
+        return ("endless_15f", 2) if paid >= 1100 else ("farm_hard", 3 - s["team"])
     start, last = s.get("entry_starlight"), s.get("last_map_starlight")
     if isinstance(last, int) and last >= 1100:
         if not isinstance(start, int) or not start - 30 <= last <= start + 250:
@@ -92,6 +95,30 @@ def complete_daily_refills():
         check=True,
         timeout=180,
     )
+
+
+def finished_child(run_dir, child):
+    """Only repair an unfinished report after the specific child has actually exited."""
+    code = child.wait()
+    path = run_dir / "cycle_summary.json"
+    summary = read_json(path)
+    if summary.get("outcome") != "running" or child.poll() is None:
+        return summary
+    runners, games = loop.wd.scan_procs()
+    if runners or games:
+        return summary
+    beat = read_json(run_dir / "last_progress.json")
+    floor = beat.get("floor")
+    if type(floor) is not int or not 1 <= floor <= 5 or not beat.get("last_progress_at"):
+        return summary
+    summary.update(
+        outcome="game_lost",
+        max_floor=floor,
+        elapsed_sec=beat.get("elapsed_sec"),
+        error_detail=f"游戏和控制进程均已退出，退出码 {code}",
+    )
+    write_json(path, summary)
+    return summary
 
 
 def follow(run_dir, stamp):
@@ -162,8 +189,7 @@ def follow(run_dir, stamp):
                     stdout=log,
                     stderr=subprocess.STDOUT,
                 )
-        runner.wait()
-        s = read_json(run_dir / "cycle_summary.json")
+        s = finished_child(run_dir, runner)
         if s.get("outcome") and s["outcome"] != "running":
             with (loop.ROOT / ".agents/mirror_marathon_log.md").open("a") as out:
                 out.write(

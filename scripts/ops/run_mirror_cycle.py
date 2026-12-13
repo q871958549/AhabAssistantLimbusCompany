@@ -26,7 +26,7 @@ from module.expert.progress_watchdog import (  # noqa: E402
 )
 from scripts.ops import mirror_recovery as recovery  # noqa: E402
 from scripts.ops.mirror_decisions import DecisionLedger, compact_decisions  # noqa: E402
-from scripts.ops.mirror_report import review_cycle  # noqa: E402
+from scripts.ops.mirror_report import capture_receipt, review_cycle  # noqa: E402
 
 _STARLIGHT_BONUS_COSTS = (10, 10, 20, 20, 30, 30, 40, 40, 50, 60)
 _STARLIGHT_PRESETS: dict[str, list[int]] = {
@@ -764,6 +764,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
         # An interrupted late boss should get the monitored clash controller on re-entry.
         if args.start_floor >= 5:
             m._force_extreme_next_battle = True
+    m.observe_receipt = lambda shot: capture_receipt(m, out_dir, shot)
     m._entry_starlight_shot_path = str(out_dir / "starlight_entry.png")
     if int(args.start_floor) > 0:
         m.floor = int(args.start_floor)
@@ -940,6 +941,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
         "stamina_before": f"{stam_cur}/{stam_max}" if stam_cur is not None else None,
         "stamina_after": f"{stam_after_cur}/{stam_after_max}" if stam_after_cur is not None else None,
         "entry_starlight": entry_sl,
+        "starlight_after": getattr(m, "confirmed_starlight", None),
         "floor1_starlight": f1_sl,
         "last_map_starlight": last_sl,
         "net_starlight_est": net_sl,
