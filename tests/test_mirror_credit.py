@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 from PIL import Image
 
+from scripts.ops import farm_chain as farm
 from scripts.ops import mirror_credit as credit
 from scripts.ops import mirror_validation as validation
 from scripts.ops.mirror_state import read_json, write_json
@@ -252,6 +253,97 @@ def test_shop_recovery_credits_verified_reward_once_and_excludes_tail_from_rates
     assert credit.farm_credit(run, following, window, state) is None
     (run / "recovery.json").unlink()
     assert credit.farm_credit(run, following, window, state, earlier=[source]) is None
+
+
+def _threshold_receipts(run, opening, images, *, start=1010, delta=117):
+    path = run / "cycle_summary.json"
+    summary = dict(read_json(path), starlight_preset="value", last_map_starlight=1059, entry_starlight=start)
+    if opening != run:
+        first = opening / "cycle_summary.json"
+        write_json(first, dict(read_json(first), entry_starlight=start))
+        os.utime(first, (260, 260))
+        summary["recovery"]["entry_starlight"] = start
+        write_json(run / "recovery.json", summary["recovery"])
+    write_json(path, summary)
+    os.utime(path, (620, 620))
+    images[opening / "starlight_entry.png"] = _start(start)
+    images[run / "reward_offer.png"][0][1]["text"] = str(delta)
+    images[run / "reward_pending_total.png"][0].extend(_screen([
+        ("星芒奖励", 2175, 357), (str(delta), 2175, 659),
+    ])[0])
+    return summary
+
+
+@pytest.mark.parametrize("resume", [True, False])
+@pytest.mark.parametrize("delta,endless", [(89, False), (90, True), (117, True)])
+def test_threshold_crossing_can_only_request_live_opening_checks(request, monkeypatch, resume, delta, endless):
+    if resume:
+        opening, run, following, images, _, state = request.getfixturevalue("shop_resume")
+    else:
+        run, following, images, _, state = request.getfixturevalue("pair")
+        opening = run
+    summary = _threshold_receipts(run, opening, images, delta=delta)
+    monkeypatch.setattr(farm.recovery, "current_game_start", lambda: 50)
+    path = run / "cycle_summary.json"
+    before = path.read_bytes()
+    assert farm.next_launch(summary) == ("farm_hard", 1)
+    assert farm.next_launch(summary, run_dir=run) == (("endless_15f", 2) if endless else ("farm_hard", 1))
+    assert not state.exists() and before == path.read_bytes() and summary == read_json(path)
+    assert summary.get("starlight_after") is None
+    assert not (following / "verified_opening.png").exists()
+    if endless:
+        with pytest.raises(farm.recovery.RecoveryDenied):
+            farm.recovery.record_opening(dict(starlight_preset="full_3"), 1099, following, ":2", resuming=False)
+
+
+@pytest.mark.parametrize("problem", [
+    "earlier_game", "menu_only", "price", "wrong_amount", "uncertain", "duplicate", "late_offer", "different_day",
+    "missing", "unpaid", "partial", "different_team", "changed_image", "conflict", "wrong_entry", "too_large",
+])
+def test_reward_handoff_rejects_conflicting_or_old_receipts(shop_resume, problem, monkeypatch):
+    opening, run, _, images, _, state = shop_resume
+    summary = _threshold_receipts(run, opening, images)
+    award = run / "reward_pending_total.png"
+    offer = run / "reward_offer.png"
+    if problem == "menu_only":
+        images[award][0].pop()
+    elif problem == "price":
+        images[offer][0][-1]["text"] = "-4"
+    elif problem == "wrong_amount":
+        images[offer][0][1]["text"] = "119"
+    elif problem == "uncertain":
+        images[award][0][-1]["score"] = .3
+    elif problem == "duplicate":
+        images[award][0].append(images[award][0][-1])
+    elif problem == "late_offer":
+        os.utime(offer, (615, 615))
+    elif problem == "different_day":
+        os.utime(award, (20, 20))
+    elif problem == "missing":
+        (run / "recovery.json").unlink()
+    elif problem == "unpaid":
+        summary["modules_after"] = summary["modules_before"]
+    elif problem == "partial":
+        images[award][0][4]["text"] = "85%"
+    elif problem == "different_team":
+        summary["team"] = 1
+    elif problem == "changed_image":
+        def read(path):
+            if path == offer:
+                award.write_bytes(b"changed")
+            return images[path]
+        monkeypatch.setattr(credit, "_ocr", read)
+    elif problem == "conflict":
+        images[award][0].append(dict(text="=1080", cx=2130, cy=965, score=.97))
+    elif problem == "wrong_entry":
+        images[opening / "starlight_entry.png"] = _start(1064)
+    elif problem == "too_large":
+        images[award][0][-1]["text"] = images[offer][0][1]["text"] = "251"
+    write_json(run / "cycle_summary.json", summary)
+    os.utime(run / "cycle_summary.json", (620, 620))
+    start = 200 if problem == "earlier_game" else 50
+    assert not credit.check_full_boost_candidate(run, summary, start)
+    assert not state.exists()
 
 
 @pytest.mark.parametrize("issue", [

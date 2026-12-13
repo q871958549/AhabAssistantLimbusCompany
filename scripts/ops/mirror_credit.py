@@ -104,6 +104,56 @@ def _opening_run(run, summary, earlier, window):
     return run
 
 
+def check_full_boost_candidate(run, summary, session_start):
+    """Route a paid clear to the live opening checks, never certify a balance here."""
+    try:
+        start = summary.get("entry_starlight")
+        last = summary.get("last_map_starlight")
+        before, after = summary.get("modules_before"), summary.get("modules_after")
+        if (summary.get("mode") != "farm_hard" or summary.get("starlight_preset") != "value"
+                or summary.get("outcome") != "completed" or summary.get("max_floor") != 5
+                or summary.get("starlight_after") is not None or summary.get("team") not in (1, 2)
+                or type(before) is not int or type(after) is not int or after < 10 or before - after != 5
+                or type(start) is not int or start + 250 < 1100 or type(last) is not int
+                or not start - 30 <= last < 1100 or not session_start):
+            return False
+        path = run / "cycle_summary.json"
+        if read_json(path) != summary:
+            return False
+        end = path.stat().st_mtime
+        earlier = sorted((p.parent for p in run.parent.glob("farm_*/cycle_summary.json")
+                          if p.parent.name < run.name), reverse=True)
+        opening = _opening_run(run, summary, iter(earlier), {"start": session_start, "end": end})
+        if not opening:
+            return False
+        paths = (opening / "starlight_entry.png", run / "reward_offer.png", run / "reward_pending_total.png")
+        opened, offered, awarded = (p.stat().st_mtime for p in paths)
+        beat = read_json(run / "last_progress.json")
+        origin = beat if run == opening else read_json(opening / "last_progress.json")
+        if not (session_start <= origin["started_at"] <= opened <= origin["last_progress_at"]
+                and origin["started_at"] <= beat["started_at"] <= beat["last_progress_at"]
+                <= offered < awarded <= end):
+            return False
+        stamps = [_digest(p) for p in paths]
+        award = _ocr(paths[2])
+        delta = _field(award, 2175, 659, 105, 70) or ""
+        if (not _receipt_dialog(*award, pending_total=True)
+                or _field(award, 2175, 357, 105, 38) != "星芒奖励"
+                or not re.fullmatch(r"\+?[1-9][0-9]{0,2}", delta)
+                or not 1100 <= start + int(delta) <= start + 250):
+            return False
+        offer = _ocr(paths[1])
+        return (_field(offer, 994, 872, 90, 30) == "星芒"
+                and _field(offer, 994, 940, 90, 28) in (str(int(delta)), f"{int(delta):+d}")
+                and _field(offer, 1723, 1090, 90, 40) == "领取"
+                and _field(offer, 1938, 1090, 50, 40) == "-5"
+                and _opening(_ocr(paths[0]), start)
+                and stamps == [_digest(p) for p in paths] and read_json(path) == summary)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError) as exc:
+        logging.warning("无法核对本轮星芒奖励，保留原开局策略 %s", exc)
+        return False
+
+
 def farm_credit(run, following, window, state, *, save=False, earlier=()):
     """For reporting only. Never use a map value or adjacent balance alone."""
     if not following:

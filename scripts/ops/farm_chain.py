@@ -15,6 +15,7 @@ from scripts.ops import mirror_loop as loop
 from scripts.ops import mirror_recovery as recovery
 from scripts.ops.daily_refill import due, game_day
 from scripts.ops.inspect_screen import inspect_screen
+from scripts.ops.mirror_credit import check_full_boost_candidate
 from scripts.ops.mirror_report import review_cycle
 from scripts.ops.mirror_state import read_json, write_json
 from scripts.ops.run_mirror_cycle import _emit
@@ -22,7 +23,7 @@ from scripts.ops.run_mirror_cycle import _emit
 OPS = loop.ROOT / "logs" / "ops"
 
 
-def next_launch(s):
+def next_launch(s, *, run_dir=None):
     """A timeout, missing debit, or low module balance is not a clean farm completion."""
     if (
         s.get("mode") != "farm_hard"
@@ -40,6 +41,12 @@ def next_launch(s):
     if isinstance(last, int) and last >= 1100:
         if not isinstance(start, int) or not start - 30 <= last <= start + 250:
             return None
+        return "endless_15f", 2
+    # The map precedes the boss reward. A matching offer and 100% receipt
+    # can warrant a 15F preflight, but only record_opening can approve full_3.
+    if (run_dir is not None and type(start) is int and start + 250 >= 1100
+            and check_full_boost_candidate(run_dir, s, recovery.current_game_start())):
+        _emit("已核对开局、五层报价和领取回执，转十五层入口复核实际余额")
         return "endless_15f", 2
     return "farm_hard", 3 - s["team"]
 
@@ -130,7 +137,7 @@ def follow(run_dir, stamp):
         if summary.get("mode") != "farm_hard" or not (report := review_cycle(run_dir, summary, reuse=True)):
             raise RuntimeError(f"未确认本局已结束，保留现场 {run_dir.name}")
         _emit(f"{run_dir.name} {report['review']}")
-        plan = next_launch(summary)
+        plan = next_launch(summary, run_dir=run_dir)
         resume_args = []
         if recovery.loss_candidate(summary):
             # The next child holds the controller lock and checks the actual
