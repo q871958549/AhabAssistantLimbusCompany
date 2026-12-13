@@ -505,6 +505,99 @@ def test_full_refusal_requires_unsubmitted_quote_and_consistent_resources(tmp_pa
         recovery.checkpoint(tmp_path, "endless_15f", 2, "full_3")
 
 
+def _sold_shelf():
+    screen = _live("shop", "特殊商店", "离开", "治疗罪人", "合成饰品", "刷新")
+    screen["floor_hint"] = None
+    screen["ocr_items"] += [dict(text="2331", cx=1199, cy=273, score=.99),
+                            dict(text="已购买", cx=1558, cy=459, score=.99),
+                            dict(text="已购买", cx=1866, cy=459, score=.99)]
+    return screen
+
+
+@pytest.mark.parametrize("change", [
+    None, "purchase", "other_confirmation", "ambiguous", "low_score", "wrong_slot", "other_runner",
+    "wrong_floor", "bad_balance", "partial", "other_display", "exited", "unknown", "low_balance_score",
+])
+def test_only_actual_sold_shelf_labels_are_exempt_from_the_purchase_guard(change):
+    info = dict(mode="endless_15f", floor=4, last_scene="shop", skip_skill_floor=4, skill_balance=2331)
+    screen = _sold_shelf()
+    before = _sold_shelf()
+    with pytest.raises(recovery.RecoveryDenied):
+        recovery.check_screen(screen)
+    items = screen["ocr_items"]
+    if change is None:
+        assert recovery._returned_to_shelf(info, screen)
+        assert screen == before
+        return
+    if change in ("purchase", "other_confirmation"):
+        items.append(dict(text="购买" if change == "purchase" else "确认", cx=1510, cy=1084, score=1))
+    elif change == "ambiguous":
+        items.append(items[-3])
+    elif change == "low_score":
+        items[-1]["score"] = .40
+    elif change == "wrong_slot":
+        items[-1]["cy"] = 1084
+    elif change == "other_runner":
+        screen["processes"]["ops_runners"].append(12)
+    elif change == "wrong_floor":
+        screen["floor_hint"] = 1
+    elif change == "bad_balance":
+        items[-3]["text"] = "2091"
+    elif change == "partial":
+        items.pop(1)
+    elif change == "other_display":
+        screen["source"] = "offline_image"
+    elif change == "exited":
+        screen["processes"]["limbus"] = []
+    elif change == "low_balance_score":
+        items[-3]["score"] = .65
+    else:
+        screen["danger_flags"] = ["unknown"]
+    try:
+        assert not recovery._returned_to_shelf(info, screen)
+    except recovery.RecoveryDenied:
+        pass
+
+
+@pytest.mark.parametrize("issue", [None, "already_landed", "wrong_save", "wrong_team", "no_screen",
+                                   "new_game", "missing", "another_attempt", "started", "second_balance"])
+def test_15f_already_entered_shop_never_resubmits_continue(tmp_path, monkeypatch, issue):
+    source, prior, target = (tmp_path / name for name in ("run_1", "run_2", "run_3"))
+    _full_refusal(source)
+    info = recovery.checkpoint(source, "endless_15f", 2, "full_3")
+    previous = dict(info, menu_verified_at=520, continue_position=[1281, 796])
+    previous.pop("skill_balance")
+    if issue == "already_landed":
+        previous["confirmed_at"] = 528
+    if issue == "wrong_save":
+        previous["entry_starlight"] = 100
+    if issue == "another_attempt":
+        (tmp_path / "run_25").mkdir()
+    write_json(prior / "cycle_summary.json", dict(mode="endless_15f", team=1 if issue == "wrong_team" else 2,
+                                                 outcome="recovery_denied"))
+    if issue != "missing":
+        write_json(prior / "recovery.json", previous)
+    if issue == "started":
+        (prior / "last_progress.json").touch()
+    for part in ("menu", "dialog", "after"):
+        if part != "after" or issue != "no_screen":
+            (prior / f"recover_{part}.png").touch()
+    monkeypatch.setattr(recovery, "current_game_start", lambda: 140 if issue == "new_game" else 30)
+    other = _sold_shelf()
+    if issue == "second_balance":
+        other["ocr_items"][-3]["text"] = "2091"
+    monkeypatch.setattr(recovery, "inspect_screen", lambda **kw: (other, 0))
+    if issue:
+        with pytest.raises(recovery.RecoveryDenied):
+            recovery.verify_in_place_shop(source, target, info, _sold_shelf(), ":2")
+        assert not (target / "recovery.json").exists()
+        return
+    recovery.verify_in_place_shop(source, target, info, _sold_shelf(), ":2")
+    verified = read_json(target / "recovery.json")
+    assert verified["landing_source"] == prior.name and verified["resumed_scene"] == "shop"
+    assert verified["skip_skill_floor"] == 5 and verified["skill_balance"] == 2331
+
+
 @pytest.mark.parametrize("issue", [
     None, "late", "different_game", "unrelated", "floor", "another_team", "still_shopping",
     "conflicting_modules", "missing_image", "balance", "intervening", "repeated", "settled",

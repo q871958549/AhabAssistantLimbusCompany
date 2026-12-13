@@ -165,6 +165,8 @@ def _checkpoint_from(source, mode, team, preset, s, h):
     return dict(
         source=source.name,
         **({"opening_source": origin["opening_source"]} if origin else {}),
+        **({"skill_balance": s["floor_decisions"][-1]["shops"][-1]["skill_refusal"]["before"]}
+           if skip_skill and mode == "endless_15f" else {}),
         mode=mode,
         team=team,
         preset=preset,
@@ -318,6 +320,57 @@ def check_empty_entrance(summary, screen):
         raise RecoveryDenied("未能确认空存档和未扣费余额，停止换队")
 
 
+def _returned_to_shelf(info, screen):
+    """Only exempt a sold badge in a shelf slot, never an actual purchase prompt."""
+    if (screen.get("scene") != "shop" or screen.get("floor_hint") not in (None, info["floor"])
+            or info.get("skip_skill_floor") != info["floor"] or info.get("last_scene") != "shop"
+            or not {"离开", "治疗罪人", "合成饰品", "刷新"} <= set(_words(screen))):
+        return False
+    width, height = screen["image_size"]
+    items = []
+    balances = []
+    for i in screen["ocr_items"]:
+        x, y = i["cx"] * 2560 / width, i["cy"] * 1440 / height
+        if (i["text"] == "已购买" and 1000 <= x <= 2310 and 400 <= y <= 520
+                and (i.get("score") or 0) >= 0.90):
+            continue
+        items.append(i)
+        if 1080 <= x <= 1300 and 212 <= y <= 325 and re.fullmatch(r"[0-9]{1,5}", i["text"]):
+            balances.append(int(i["text"]) if (i.get("score") or 0) >= 0.90 else None)
+    check_screen(dict(screen, ocr_items=items))
+    if info.get("mode") == "endless_15f":
+        return type(info.get("skill_balance")) is int and balances == [info["skill_balance"]]
+    return True
+
+
+def verify_in_place_shop(source, out_dir, info, initial, display):
+    """Continue a save that already landed on the shelf before the last runner stopped."""
+    if (info.get("mode") != "endless_15f" or not _returned_to_shelf(info, initial)
+            or not (current_game_start() or math.inf) <= info["started_at"]
+            or source.parent != out_dir.parent):
+        raise RecoveryDenied("未核实原商店和经费")
+    prior = max((d for d in out_dir.parent.glob("run_*") if d.is_dir() and source.name < d.name < out_dir.name),
+                default=None)
+    if not prior:
+        raise RecoveryDenied("缺少上次续局记录")
+    previous = read_json(prior / "recovery.json")
+    stopped = read_json(prior / "cycle_summary.json")
+    if (stopped.get("outcome") != "recovery_denied" or stopped.get("team") != info["team"]
+            or stopped.get("mode") != info["mode"] or (prior / "last_progress.json").exists()
+            or any(previous.get(k) != v for k, v in info.items() if k != "skill_balance")
+            or previous.get("skill_balance", info["skill_balance"]) != info["skill_balance"]
+            or previous.get("confirmed_at") or not previous.get("continue_position")
+            or type(previous.get("menu_verified_at")) not in (int, float)
+            or not info["interrupted_at"] <= previous["menu_verified_at"] <= time.time()
+            or not all((prior / f"recover_{name}.png").is_file() for name in ("menu", "dialog", "after"))):
+        raise RecoveryDenied("上次继续记录与当前商店不一致")
+    second, rc = inspect_screen(display=display, save_path=out_dir / "recover_after.png", quiet=False)
+    if rc or not _returned_to_shelf(info, second):
+        raise RecoveryDenied("原店第二次经费或画面核对失败")
+    info.update(landing_source=prior.name, menu_verified_at=previous["menu_verified_at"])
+    record_resume(info, out_dir, "shop")
+
+
 def enter_save(auto, info, out_dir, display, *, after_loss=False):
     """After a loss, only verify a fresh entrance. Otherwise require the matching save."""
 
@@ -361,14 +414,11 @@ def enter_save(auto, info, out_dir, display, *, after_loss=False):
     for _ in range(8):
         d, rc = inspect_screen(display=display, save_path=out_dir / "recover_after.png", quiet=False)
         if not rc:
+            if _returned_to_shelf(info, d):
+                record_resume(info, out_dir, "shop")
+                return
             check_screen(d)
             landed = d["scene"] == "mirror_map" and d.get("floor_hint") == info["floor"] and "探索状态" not in _words(d)
-            if info.get("skip_skill_floor") == info["floor"] and info["last_scene"] == "shop":
-                # The save may open directly on the shelf. Never accept an offer overlay.
-                landed |= (
-                    d["scene"] == "shop" and d.get("floor_hint") in (None, info["floor"])
-                    and {"离开", "治疗罪人", "合成饰品", "刷新"} <= set(_words(d))
-                )
             if landed or (d["scene"] == "battle" and d.get("wave_hint")):
                 record_resume(info, out_dir, d["scene"])
                 return

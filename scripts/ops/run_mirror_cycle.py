@@ -625,13 +625,18 @@ def _run_cycle(args: argparse.Namespace) -> int:
         initial, rc = recovery.inspect_screen(display=args.display, no_save=True, quiet=False)
         if rc:
             raise recovery.RecoveryDenied("续局前无法读取画面")
-        recovery.check_screen(initial)
-        if initial["scene"] != "lobby":
-            if not recovery.same_battle(resume, initial, recovery.current_game_start()):
-                raise recovery.RecoveryDenied("未确认同一局战斗或空闲大厅")
+        if initial["scene"] == "shop":
+            recovery.verify_in_place_shop(args.recover_from, out_dir, resume, initial, args.display)
             args.resume_in_place = True
             modules_before = resume["modules_before"]
-            recovery.record_resume(resume, out_dir, "battle")
+        else:
+            recovery.check_screen(initial)
+            if initial["scene"] != "lobby":
+                if not recovery.same_battle(resume, initial, recovery.current_game_start()):
+                    raise recovery.RecoveryDenied("未确认同一局战斗或空闲大厅")
+                args.resume_in_place = True
+                modules_before = resume["modules_before"]
+                recovery.record_resume(resume, out_dir, "battle")
     if not args.resume_in_place and not resume:
         auto_scene = _detect_in_dungeon_resume_scene()
         if auto_scene is not None:
