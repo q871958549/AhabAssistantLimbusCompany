@@ -785,6 +785,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
     m.expert_advisor.hard_mode = m.hard_mode
     m.expert_advisor.health_gate.use_starlight = False
     m.shop.expert_advisor = m.expert_advisor
+    m.shop.farm_hard = args.mode == "farm_hard"
     m.shop.endless_rich_shop = args.mode == "endless_15f"
     m.settle_on_hopeless = True
     if resume:

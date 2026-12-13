@@ -1591,6 +1591,51 @@ def test_keyword_refresh_measures_balance_before_skill_selection(monkeypatch, tm
     assert visit["keyword_refresh"] == {"count": 1, "spent": 100}
 
 
+@pytest.mark.parametrize("start,mode,keywords,ordinary", [
+    (1577, "farm_hard", 1, [0, 45]),
+    (1577, "default", 1, [0, 45, 60, 75]),
+    (1577, "endless_15f", 1, [0, 45, 60, 75]),
+    (1800, "farm_hard", 1, [0, 45, 60, 75]),
+    (1890, "farm_hard", 2, [0, 45, 60, 75]),
+    (1634, "farm_hard", 1, [0, 45]),
+    (1635, "farm_hard", 1, [0, 45, 60]),
+])
+def test_farm_rechecks_current_budget_for_bonus_refreshes(monkeypatch, tmp_path, start, mode, keywords, ordinary):
+    from scripts.ops.mirror_decisions import compact_decisions
+
+    mod, shop, auto, *_ = _load_in_shop(monkeypatch)
+    _track_shop(shop, auto, tmp_path, start)
+    shop.max_keyword_refresh, shop.max_normal_refresh = 1, 2
+    shop.farm_hard = mode == "farm_hard"
+    shop.endless_rich_shop = mode == "endless_15f"
+    shop.skill_replacement = shop.second_system = False
+    auto.screenshot = _make_shelf_img(draw_arrow=False, fill=200)
+    auto.find_map["mirror/shop/refresh_keyword_assets.png"] = [(800, 100)]
+    auto.find_map["mirror/shop/keyword/keyword_burn.png"] = [(500, 250)]
+    auto.click_map["mirror/shop/refresh_keyword_confirm_assets.png"] = [True]
+    auto.find_map["mirror/shop/refresh_assets.png"] = [(700, 100)]
+    clicks, prices = [], []
+
+    def quote(shot, pos, scale):
+        return 90 if pos == (800, 100) else [0, 45, 60, 75][len(prices)]
+
+    def click(x, y):
+        price = quote(None, (x, y), 1)
+        clicks.append(price)
+        if x == 700:
+            prices.append(price)
+        auto.screenshot = _make_shelf_img(draw_arrow=False, fill=200 + 10 * (len(clicks) % 2))
+
+    monkeypatch.setattr(mod, "_refresh_quote", quote)
+    monkeypatch.setattr(auto, "mouse_click", click)
+    monkeypatch.setattr(shop, "_get_cost", lambda **kw: start - sum(clicks))
+    shop.buy_gifts()
+    assert clicks == [90] * keywords + ordinary
+    visit = compact_decisions(tmp_path)[0]["shops"][0]
+    assert visit["free_refreshes"] == 1 and visit["unconfirmed"] == 0
+    assert visit["normal_refresh"]["spent"] == sum(ordinary)
+
+
 def test_normal_refresh_unchanged_shelf_has_no_confirmed_charge(monkeypatch, tmp_path):
     from scripts.ops.mirror_decisions import compact_decisions
 

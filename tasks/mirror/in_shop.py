@@ -531,6 +531,7 @@ class Shop:
         self.skill_replacement_mode = team_setting.skill_replacement_mode
         self.max_keyword_refresh = team_setting.max_keyword_refresh
         self.max_normal_refresh = team_setting.max_normal_refresh
+        self.farm_hard = False
         self.ignore_shop = team_setting.ignore_shop  # 忽略的商店楼层
 
         self.aggressive_also_enhance = team_setting.aggressive_also_enhance  # 激进合成期间也升级饰品
@@ -1045,6 +1046,11 @@ class Shop:
                 if my_remaining_money >= 0:
                     log.info(f"购买后剩余经费不足 ({my_remaining_money})，跳过后续刷新")
                 break
+            if self.farm_hard:
+                # A rich opening balance must not unlock extra rolls for
+                # the whole visit once another purchase drops us below budget.
+                eff_kw_max = self.max_keyword_refresh
+                eff_norm_max = self.max_normal_refresh
             if self.max_keyword_refresh > 0 and my_remaining_money >= 1800:
                 eff_kw_max = max(eff_kw_max, 4)
             if self.max_normal_refresh > 0 and my_remaining_money >= 1500:
