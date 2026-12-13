@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "description": "仓内非代码资产抗膨胀棘轮基线（只减不增；存量迁移归档后可刷新收紧）",
+  "docsRootLegacyAdhoc": [],
+  "legacyRestrictedBinaries": [],
+  "scriptsTopLevelLegacyNonStandard": [
+    "scripts/build.py",
+    "scripts/build_image_resource_manifest.py",
+    "scripts/build_rust_core.py",
+    "scripts/check_quality.py",
+    "scripts/ci_version.py",
+    "scripts/gemini_coach_run.py",
+    "scripts/image_similarity.py",
+    "scripts/launch_isolated_limbus.py",
+    "scripts/match_steam_image.py",
+    "scripts/prerelease_cleanup.py",
+    "scripts/sync_image_resource_repo.py",
+    "scripts/translation_files_build.py",
+    "scripts/translation_files_compile.py"
+  ]
+}
