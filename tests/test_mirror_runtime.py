@@ -824,6 +824,76 @@ def test_title_retry_needs_same_floor_exit_and_matching_map_pixels(monkeypatch, 
         assert hud.get("pack_observed") == (wide if match and expected != wide else None)
 
 
+def _starlight_frame(digits):
+    import numpy as np
+
+    frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+    frame[34:53, 998:1018] = 70  # fading cost popup
+    for i in range(digits):
+        frame[35:58, 1045 - 11 * i : 1052 - 11 * i] = 184
+    return frame
+
+
+@pytest.mark.parametrize("read,expected", [
+    (["771"], 771), (["1"], None), (["771", "1"], None), (["15771"], None),
+    (["LL 1"], None), (["77I"], None), (["71%"], None), ([], None),
+])
+def test_map_starlight_rejects_overlay_or_incomplete_digits(monkeypatch, read, expected):
+    from tasks.mirror import mirror
+
+    def recognize(crop):
+        assert crop.shape == (81, 123, 3)
+        assert set(crop.ravel()) == {0, 184}
+        return SimpleNamespace(txts=read)
+
+    shot = _starlight_frame(3)
+    monkeypatch.setattr(mirror, "ocr", SimpleNamespace(run=recognize))
+    assert mirror.Mirror._map_starlight(shot) == expected
+    assert shot[34, 998, 0] == 70
+    shot[34:50, 998] = 184
+    assert mirror.Mirror._map_starlight(shot) is None
+
+
+@pytest.mark.parametrize("first,recheck,expected", [
+    ("771", None, 771), ("1,100", None, 1100), ("1", "1", 1), ("0", "0", 0),
+    ("710", "710", 710), ("710", "711", None), ("710", "771", None),
+    ("710", "missing", None), ("710", "stale", None), ("710", "resized", None),
+])
+def test_map_starlight_only_reports_a_confirmed_drop(monkeypatch, first, recheck, expected):
+    from module.expert.health_gate import FloorHealthGate
+    from tasks.mirror import mirror
+
+    gate = FloorHealthGate()
+    gate.reset_floor(2, starlight=771)
+    task = mirror.Mirror.__new__(mirror.Mirror)
+    task.expert_advisor = SimpleNamespace(
+        is_enabled=True, health_gate=gate, evaluate_floor_health=lambda floor: gate.evaluate_floor(floor).to_dict(),
+    )
+    task.floor = 2
+    task.last_map_starlight = task.floor1_starlight = 771
+    shot = _starlight_frame(len(first.replace(",", "")))
+    task._capture_bar_shot = lambda: shot
+    reads = iter([first, recheck])
+    captures = []
+
+    def capture(*, gray):
+        captures.append(gray)
+        return {"missing": None, "stale": shot, "resized": shot[::2]}.get(recheck, shot.copy())
+
+    def recognize(crop):
+        return SimpleNamespace(txts=[next(reads)] if crop.shape == (81, 123, 3) else [])
+
+    monkeypatch.setattr(mirror, "ocr", SimpleNamespace(run=recognize))
+    monkeypatch.setattr(mirror, "ScreenShot", SimpleNamespace(take_screenshot=capture))
+    monkeypatch.setattr(mirror, "auto", SimpleNamespace(sleep=lambda _: None))
+    hud = task._read_map_hud_telemetry()
+    assert hud.get("starlight") == expected
+    assert captures == ([] if recheck is None else [False])
+    assert task.last_map_starlight == gate.starlight_latest == (771 if expected is None else expected)
+    assert task.floor1_starlight == 771
+    assert hasattr(task.expert_advisor, "last_health_halt") == (expected is not None and expected < 771)
+
+
 def test_event_clock_requires_a_blank_panel_and_unambiguous_time(monkeypatch):
     import numpy as np
 

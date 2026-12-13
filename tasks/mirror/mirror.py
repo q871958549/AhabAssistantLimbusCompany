@@ -407,6 +407,36 @@ class Mirror:
         val = int(max(valid, key=len).replace(",", ""))
         return val if 0 <= val <= 99999 else None
 
+    @staticmethod
+    def _map_starlight(frame: np.ndarray) -> int | None:
+        """Read only the bright balance between the two HUD icons, not the fading cost popup."""
+        h, w = frame.shape[:2]
+        patch = frame[h * 51 // 1440 : h * 132 // 1440, w * 1996 // 2560 : w * 2119 // 2560]
+        if not patch.size:
+            return None
+        if patch.shape[:2] != (81, 123):
+            import cv2
+
+            # Keep the reference glyph size for orientation detection on smaller displays.
+            patch = cv2.resize(patch, (123, 81), interpolation=cv2.INTER_NEAREST)
+        light = patch[..., :3].mean(axis=2) if patch.ndim == 3 else patch
+        visible = light >= 105
+        # A lone recognized "1" is ambiguous when several digit shapes are still visible.
+        columns = visible.mean(axis=0) > 0.05
+        if not columns.any() or columns[0] or columns[-1]:
+            return None
+        groups = np.count_nonzero(columns[1:] & ~columns[:-1])
+        clean = patch.copy()
+        clean[~visible] = 0
+        texts = getattr(ocr.run(clean), "txts", None)
+        if texts is None or len(texts) != 1:
+            return None
+        raw = str(texts[0]).strip()
+        if not re.fullmatch(r"[0-9]{1,5}|[0-9]{1,2},[0-9]{3}", raw):
+            return None
+        digits = raw.replace(",", "")
+        return int(digits) if groups in (len(digits), len(raw)) else None
+
     def _read_map_hud_telemetry(self) -> dict[str, int | str]:
         """节流读取大地图右上角星芒/经费与左上角卡包标题，做实时门禁校验。"""
         advisor = getattr(self, "expert_advisor", None)
@@ -435,39 +465,19 @@ class Mirror:
             txts = getattr(res, "txts", None)
             return " ".join(str(t).strip() for t in txts if str(t).strip()) if txts is not None else ""
 
-        star_roi = (int(w * 1945 / 2560), int(h * 38 / 1440), int(w * 2180 / 2560), int(h * 142 / 1440))
-        star_wide_roi = (int(w * 1925 / 2560), int(h * 32 / 1440), int(w * 2185 / 2560), int(h * 148 / 1440))
         cost_roi = (int(w * 2175 / 2560), int(h * 38 / 1440), int(w * 2345 / 2560), int(h * 142 / 1440))
         pack_roi = (int(w * 70 / 2560), int(h * 240 / 1440), int(w * 480 / 2560), int(h * 300 / 1440))
 
         hud: dict[str, int | str] = {}
-        star_val = self._parse_hud_int(_ocr_crop_str(star_roi))
+        star_val = self._map_starlight(arr)
         if star_val is not None:
-            # 星芒异常减少需二次截图复核，避免单帧 OCR 闪错误触发熔断
             baseline = advisor.health_gate.starlight_baseline
             if baseline is not None and not advisor.health_gate.use_starlight and star_val < baseline:
+                # Require the same decrease on a new capture. A cached frame cannot confirm it.
                 auto.sleep(0.6)
-                shot2 = self._capture_bar_shot()
-                if shot2 is not None:
-                    arr2 = np.asarray(shot2)
-                    if arr2.ndim >= 2 and arr2.shape[:2] == (h, w):
-                        rechecks: list[int] = []
-                        for rx1, ry1, rx2, ry2 in (star_roi, star_wide_roi):
-                            p2 = arr2[max(0, ry1) : min(h, ry2), max(0, rx1) : min(w, rx2)]
-                            r2 = ocr.run(p2) if p2.size else None
-                            txts2 = getattr(r2, "txts", None)
-                            t2 = (
-                                " ".join(str(t).strip() for t in txts2 if str(t).strip())
-                                if txts2 is not None
-                                else ""
-                            )
-                            v2 = self._parse_hud_int(t2)
-                            if v2 is not None:
-                                rechecks.append(v2)
-                        star_val = max(rechecks) if rechecks else None
-                    else:
-                        star_val = None
-                else:
+                shot2 = ScreenShot.take_screenshot(gray=False)
+                arr2 = np.asarray(shot2)
+                if shot2 is shot or arr2.shape[:2] != (h, w) or self._map_starlight(arr2) != star_val:
                     star_val = None
         if star_val is not None:
             hud["starlight"] = star_val
