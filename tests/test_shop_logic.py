@@ -1969,6 +1969,8 @@ def _two_skill_panels(shop, auto, monkeypatch, tmp_path):
     fields = {
         (1210, 250, 1378, 318): "SKILL1x2",
         (2153, 395, 2233, 463): "84",
+        (2162, 394, 2233, 464): "",
+        (2165, 395, 2227, 463): "",
         (438, 206, 1090, 338): "替换李箱的技能",
         (932, 947, 1623, 1030): "是否消耗84经费进行技能替换？",
         (1540, 1041, 1725, 1127): "购买",
@@ -2044,6 +2046,28 @@ def test_skill_balance_excludes_separator_and_still_requires_one_exact_amount(mo
     error = shop._skill_quote_error((title, 120), 1064)
     assert error == (None if valid else "预计余额与报价不符")
     assert reads == [(2104, 223, 2227, 333)] and not clicks and not buttons
+
+
+@pytest.mark.parametrize("first,second,quote,valid", [
+    ("84", "84", "84", True), ("84", "B4", "84", False), ("84", "34", "84", False),
+    ("34", "34", "84", False), ("89", "89", "84", False), ("84", "84", "89", False),
+])
+def test_skill_price_needs_two_numeric_reads_and_the_separate_quote(
+        monkeypatch, tmp_path, first, second, quote, valid):
+    mod, shop, auto, clicks, buttons, _ = _load_in_shop(monkeypatch)
+    fields, asset = _two_skill_panels(shop, auto, monkeypatch, tmp_path)
+    fields[(2153, 395, 2233, 463)] = "B4"
+    fields[(2162, 394, 2233, 464)] = first
+    fields[(2165, 395, 2227, 463)] = second
+    fields[(932, 947, 1623, 1030)] = f"是否消耗{quote}经费进行技能替换？"
+    monkeypatch.setattr(shop, "_get_cost", lambda **kw: 1680)
+    if valid:
+        assert shop._replace_selected_skill(before=1764, slot=1)
+    else:
+        with pytest.raises(mod.SkillQuoteRejected):
+            shop._replace_selected_skill(before=1764, slot=1)
+    assert buttons == [asset]
+    assert clicks == [(2133, 429)] + ([(1510, 1084)] if valid else [])
 
 
 def test_skill_purchase_needs_distinct_matching_quote_and_rechecks_animation(monkeypatch, tmp_path):

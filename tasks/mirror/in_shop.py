@@ -2811,6 +2811,14 @@ class Shop:
         scale = cfg.set_win_size / 1440
         x, y = (int(v) / scale for v in coin)
         price = self._shop_field((x + 20, y - 34, x + 100, y + 34))
+        # With the coin rim visible, a two-digit 8 can look like B. Require
+        # two numeric crops on this choice frame, then verify the separate quote.
+        if re.fullmatch(r"B[0-9]", price):
+            inner = self._shop_field((x + 29, y - 35, x + 100, y + 35))
+            if (inner != "8" + price[1] or
+                    self._shop_field((x + 32, y - 34, x + 94, y + 34)) != inner):
+                return None
+            price = inner
         if not re.fullmatch(r"[1-9][0-9]{0,3}", price):
             return None
         title = self._shop_field((438, 206, 1090, 338))
