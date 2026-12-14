@@ -2171,12 +2171,14 @@ def _unlit_battle_gear(frame: np.ndarray, scale: float) -> tuple[int, int] | Non
         return None
     # Skip template matching on playback frames without the two gold labels.
     left, top = round(1820 * scale), round(1020 * scale)
-    panel = frame[top:round(1240 * scale), left:round(2200 * scale)]
+    panel = frame[top:round(1240 * scale), left:round(2250 * scale)]
     gold = cv2.inRange(panel, (50, 135, 207), (181, 232, 255))
     min_ink = 320 * scale**2
     if cv2.countNonZero(gold) < 2 * min_ink:
         return None
-    roi = (round(1670 * scale), round(1000 * scale), round(1990 * scale), round(1200 * scale))
+    # With nine actions the dim gear is centred at 1982. The template
+    # extends past 2000, and its two labels move to about 2166.
+    roi = (round(1670 * scale), round(1000 * scale), round(2048 * scale), round(1200 * scale))
     _, _, gear = _match_template_presence(
         frame, "assets/images/default/share/battle/gear_right.png", threshold=0.90, roi=roi,
     )
@@ -2222,6 +2224,8 @@ def _assignment_target(
     if card:
         # The card template straddles the left edge of both controls.
         return round(card[0] + 50 * scale), round(card[1] + (42 if use_damage else -50) * scale)
+    if gear and 1960 < gear[0] / scale <= 2000 and 1070 <= gear[1] / scale <= 1120:
+        return gear[0] + round(184 * scale), gear[1] + round((74 if use_damage else -6) * scale)
     if gear and 1700 <= gear[0] / scale <= 1960 and 1040 <= gear[1] / scale <= 1160:
         # Both controls move with the matched gear. Fixed X=2048 is outside
         # the six-slot button, which ends at X=2030.
@@ -2232,7 +2236,7 @@ def _assignment_target(
     from module.expert.screen_state import _safe_ocr
 
     x, y = round(1900 * scale), round(1000 * scale)
-    tokens, centers = _safe_ocr(frame[y:, x:round(2200 * scale)])
+    tokens, centers = _safe_ocr(frame[y:, x:round(2260 * scale)])
     if len(tokens) != len(centers):
         return None
     label = "伤害" if use_damage else "胜率"
@@ -2240,6 +2244,18 @@ def _assignment_target(
     matches = [(x + cx, y + cy) for token, (cx, cy) in zip(tokens, centers)
                if token == label and 1970 <= (x + cx) / scale <= 2095
                and any(lo <= (y + cy) / scale <= hi for lo, hi in bands)]
+    # The illuminated animation can hide the gear template. On the wide
+    # board require both unique labels stacked in their observed positions.
+    wide = [(token, x + cx, y + cy) for token, (cx, cy) in zip(tokens, centers)
+            if token in ("胜率", "伤害") and 2130 <= (x + cx) / scale <= 2200]
+    if wide:
+        if matches or len(wide) != 2 or {row[0] for row in wide} != {"胜率", "伤害"}:
+            return None
+        top, bottom = sorted(wide, key=lambda row: row[2])
+        if (top[0] != "胜率" or abs(top[1] - bottom[1]) > 15 * scale
+                or not 1070 <= top[2] / scale <= 1110 or not 1150 <= bottom[2] / scale <= 1190):
+            return None
+        return bottom[1:] if use_damage else top[1:]
     return matches[0] if len(matches) == 1 else None
 
 

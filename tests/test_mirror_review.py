@@ -1489,19 +1489,20 @@ def test_historical_invalid_turns_are_neither_readable_nor_repeat_submissions(tm
 
 
 @pytest.mark.parametrize("scale", [0.5, 0.75, 1.0])
-def test_six_slot_board_requires_both_labels_when_orange_is_missing(monkeypatch, scale):
+@pytest.mark.parametrize("gear_x", [1754, 1982])
+def test_shifted_board_requires_both_labels_when_orange_is_missing(monkeypatch, scale, gear_x):
     import cv2
     import numpy as np
 
     import module.expert.extreme_battle as eb
     from module.expert import screen_state as ss
 
-    # F13 wave 2 TURN 25. One portrait, six actions. The entire button
-    # stack shifted left and the unlit gear fell below the orange threshold.
+    # The six- and nine-action boards move the entire stack left and right.
+    # Both can show the gear before it turns orange.
     template = ss._get_template("assets/images/default/share/battle/gear_right.png")
     h, w = template.shape[:2]
     base = np.zeros((1440, 2560, 3), dtype=np.uint8)
-    base[1096-h//2:1096-h//2+h, 1754-w//2:1754-w//2+w] = template
+    base[1096-h//2:1096-h//2+h, gear_x-w//2:gear_x-w//2+w] = template
 
     def resized():
         return cv2.resize(base, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
@@ -1512,9 +1513,9 @@ def test_six_slot_board_requires_both_labels_when_orange_is_missing(monkeypatch,
     clicks = []
     monkeypatch.setattr(eb, "auto", SimpleNamespace(mouse_click=lambda *xy: clicks.append(xy)))
     assert eb._detect_orange_gear_center(resized(), scale) is None
-    base[1081:1101, 1900:1976] = (100, 193, 254)
+    base[1081:1101, gear_x+146:gear_x+222] = (100, 193, 254)
     assert eb._detect_orange_gear_center(resized(), scale) is None
-    base[1160:1180, 1900:1976] = (100, 193, 254)
+    base[1160:1180, gear_x+146:gear_x+222] = (100, 193, 254)
     board = resized()
     monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **kw: board)
     assert eb._manual_chain_ready(scale)
@@ -1523,15 +1524,48 @@ def test_six_slot_board_requires_both_labels_when_orange_is_missing(monkeypatch,
     for damage, y in [(False, 1091), (True, 1170)]:
         assert eb._click_winrate_and_start(scale, use_damage=damage, press_start=False)
         x_hit, y_hit = clicks[-1]
-        assert 1890 < x_hit / scale < 1990 and abs(y_hit / scale - y) < 13
+        assert 136 < x_hit / scale - gear_x < 236 and abs(y_hit / scale - y) < 13
 
     # Labels alone never authorize the fallback, nor does an old gear after playback.
-    base[:, :1880] = 0
+    base[:, :gear_x+126] = 0
     assert eb._detect_orange_gear_center(resized(), scale) is None
     frames = iter([board, board, np.zeros_like(board)])
     monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **kw: next(frames))
     assert eb._click_winrate_and_start(scale)
-    assert abs(clicks[-1][0] / scale - 1754) <= 2
+    assert abs(clicks[-1][0] / scale - gear_x) <= 2
+
+
+@pytest.mark.parametrize("scale", [0.5, 0.75, 1.0])
+@pytest.mark.parametrize("case", ["ok", "single", "extra", "reversed", "shift", "low"])
+def test_wide_lit_board_requires_both_labels_at_the_same_column(monkeypatch, scale, case):
+    import numpy as np
+
+    import module.expert.extreme_battle as eb
+    from module.expert import screen_state as ss
+
+    tokens = ["胜率", "伤害"]
+    positions = [(265, 91), (268, 169)]
+    if case == "single":
+        tokens.pop()
+        positions.pop()
+    if case == "extra":
+        tokens.append("胜率")
+        positions.append((267, 93))
+    if case == "reversed":
+        tokens.reverse()
+    if case == "shift":
+        positions[1] = (292, 169)
+    if case == "low":
+        positions[1] = (265, 212)
+    coords = [(round(x * scale), round(y * scale)) for x, y in positions]
+    monkeypatch.setattr(ss, "_safe_ocr", lambda _: (tokens, coords))
+    frame = np.zeros((round(1440 * scale), round(2560 * scale), 3), dtype=np.uint8)
+    for damage in (False, True):
+        result = eb._assignment_target(frame, scale, use_damage=damage, card=None, gear=None)
+        if case == "ok":
+            assert result == (round(1900 * scale) + coords[damage][0], round(1000 * scale) + coords[damage][1])
+        else:
+            assert result is None
 
 
 @pytest.mark.parametrize(("assigned", "ready"), [(True, True), (False, True), (True, False)])
