@@ -2078,6 +2078,37 @@ def test_intro_question_requires_clear_margin_known_header_and_clock(monkeypatch
 
 
 @pytest.mark.parametrize("height", [720, 1080, 1440])
+@pytest.mark.parametrize("case", ["ok", "no_arrow", "rectangle", "side", "margin", "partial", "confirm", "weak", "clock"])
+def test_narration_requires_triangle_empty_side_and_finished_text(monkeypatch, height, case):
+    import cv2
+    import numpy as np
+
+    from module.ocr import ocr
+    from tasks.event import event_handling
+
+    image = np.zeros((1440, 2560), dtype=np.uint8)
+    if case != "no_arrow":
+        cv2.fillConvexPoly(image, np.array([[1216, 996], [1243, 996], [1229, 1019]]), 212)
+    if case == "rectangle":
+        image[996:1020, 1216:1244] = 212
+    if case == "side":
+        image[240:320, 1600:1700] = 100
+    if case == "margin":
+        image[300:324, 30:49] = 65
+    text = "骑士伸出手来，在她冰冷的触摸之下，难以忍受的悲伤如潮水般涌来。"
+    if case == "partial":
+        text = text[:-1]
+    if case == "confirm":
+        text = "是否确认放弃当前探索并退出。"
+    results = iter([SimpleNamespace(txts=None, scores=None),
+                    SimpleNamespace(txts=[text], scores=[.80 if case == "weak" else .98])])
+    monkeypatch.setattr(ocr, "run", lambda _: next(results))
+    monkeypatch.setattr(type(event_handling), "intro_clock", staticmethod(lambda _: None if case == "clock" else 556))
+    got = event_handling.check_question(cv2.resize(image, (height * 16 // 9, height)))
+    assert got == ((text, "narration", 556) if case == "ok" else None)
+
+
+@pytest.mark.parametrize("height", [720, 1080, 1440])
 @pytest.mark.parametrize("case", ["ok", "other", "rec", "weak", "seconds", "partial", "extra", "range", "missing"])
 def test_gift_question_needs_rec_and_all_changing_digits(monkeypatch, height, case):
     import numpy as np

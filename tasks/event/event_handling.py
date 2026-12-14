@@ -82,7 +82,7 @@ class EventHandling:
 
     @classmethod
     def check_question(cls, screenshot):
-        """Identify a pre-selection question while the side panel and click margin are empty."""
+        """Identify an idle question or completed narration before the selection panel opens."""
         from module.ocr import ocr
 
         if cls.event_timer_region(screenshot) is None:
@@ -102,7 +102,9 @@ class EventHandling:
             result = ocr.run(heading)
             words = getattr(result, "txts", None)
             scores = getattr(result, "scores", None)
-            if words is None or scores is None or not 2 <= len(words) == len(scores) <= 5:
+            if words is None or len(words) == 0:
+                return cls._finished_narration(screenshot, frame, scale)
+            if scores is None or not 2 <= len(words) == len(scores) <= 5:
                 return None
             question = str(words[-1]).strip().replace("?", "？")
             if (any(k in "".join(map(str, words)) for k in ("确认", "是否", "取消", "放弃", "购买", "退出"))
@@ -120,6 +122,40 @@ class EventHandling:
         if clock is None:
             return None
         return question, str(words[-2]).strip(), clock
+
+    @classmethod
+    def _finished_narration(cls, screenshot, frame, scale):
+        """The blinking triangle is a cue to advance text, not a choice or a purchase."""
+        from module.ocr import ocr
+
+        def crop(x1, y1, x2, y2):
+            return frame[round(y1 * scale):round(y2 * scale), round(x1 * scale):round(x2 * scale)]
+
+        if crop(1400, 185, 2390, 1100).max() >= 20:
+            return None
+        arrow = crop(1210, 990, 1250, 1026)
+        if arrow.ndim == 3:
+            arrow = cv2.cvtColor(arrow, cv2.COLOR_RGB2GRAY)
+        mask = cv2.resize(arrow, (40, 36)) > 150
+        y, x = np.indices(mask.shape)
+        expected = (y >= 6) & (y < 30) & (np.abs(x - 19.5) <= (30 - y) * .6)
+        # Pixel rounding at 1080p can move the cue vertically by one row.
+        if min(np.count_nonzero(mask ^ np.roll(expected, dy, axis=0)) for dy in (0, -1, 1)) > 70:
+            return None
+        panel = crop(139, 642, 1196, 1010)
+        if panel.ndim == 2:
+            panel = cv2.cvtColor(panel, cv2.COLOR_GRAY2RGB)
+        result = ocr.run(panel)
+        words, scores = getattr(result, "txts", None), getattr(result, "scores", None)
+        if (words is None or scores is None or not 1 <= len(words) == len(scores) <= 6
+                or not all(.90 <= float(score) <= 1 for score in scores)):
+            return None
+        text = "".join(str(word).strip() for word in words)
+        if (not re.fullmatch(r"[一-鿿，。、“”…！]{10,160}[。！”]", text)
+                or any(k in text for k in ("是否", "确认", "取消", "放弃", "购买", "消耗", "退出", "选择"))):
+            return None
+        clock = cls.intro_clock(screenshot)
+        return (text, "narration", clock) if clock is not None else None
 
     @staticmethod
     def _gift_clock(frame, scale):
