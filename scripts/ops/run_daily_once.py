@@ -32,6 +32,23 @@ def _save_lobby_shot(auto_obj: Any, out_png: Path) -> None:
         _emit(f"SAVED_LOBBY: {img.size} -> {out_png}")
 
 
+def _final_lobby(display: str) -> bool:
+    """Allow a brief rendering transition, without repeating any daily action."""
+    from scripts.ops.inspect_screen import inspect_screen
+
+    for attempt in range(3):
+        if attempt:
+            time.sleep(0.55)
+        end, rc = inspect_screen(display=display, no_save=True)
+        if not end.get("display_alive") or end.get("danger_flags") or not end.get("processes", {}).get("limbus"):
+            return False
+        if not rc and end.get("scene") == "lobby" and not end.get("capture_error"):
+            return True
+        if end.get("scene") not in ("unknown", "loading", None) and not end.get("capture_error"):
+            return False
+    return False
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run daily tasks on an isolated display.")
     parser.add_argument("--display", default=":2", help="Isolated X11 display (default: :2)")
@@ -200,13 +217,11 @@ def run_daily(args) -> int:
                 if not back_init_menu(allow_restart=False):
                     return 4
 
-        end, rc = inspect_screen(display=args.display, no_save=True)
-        ok_end = not rc and end["scene"] == "lobby" and not end["danger_flags"]
+        ok_end = _final_lobby(args.display)
         if ok_end:
-            modules, stamina, _, _ = (read_lobby_resources() if plan
-                                       else read_lobby_resources(auto.take_screenshot(gray=False)))
+            modules, stamina, _, _ = read_lobby_resources()
             _emit(f"FINAL modules={modules} stamina={stamina}")
-            ok_end = stamina is not None and stamina < 20
+            ok_end = type(modules) is int and modules >= 0 and type(stamina) is int and 0 <= stamina < 20
         _save_lobby_shot(auto, out_png)
         if plan and ok_end:
             plan.finish(modules, stamina)

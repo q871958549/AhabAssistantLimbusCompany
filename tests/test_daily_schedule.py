@@ -46,6 +46,32 @@ def env(tmp_path, monkeypatch):
     return game
 
 
+@pytest.mark.parametrize("issue,expected,n", [
+    ("ok", True, 1), ("transition", True, 3), ("capture", True, 2), ("menu", False, 1),
+    ("danger", False, 1), ("absent", False, 1), ("lost", False, 1), ("unknown", False, 3),
+])
+def test_final_lobby_rechecks_only_delayed_rendering(monkeypatch, issue, expected, n):
+    reads = []
+
+    def inspect(**kw):
+        assert kw == {"display": ":2", "no_save": True}
+        reads.append(kw)
+        screen = dict(display_alive=issue != "lost", danger_flags=["modal"] if issue == "danger" else [],
+                      processes={"limbus": [] if issue == "absent" else [10]}, scene="lobby")
+        if issue == "capture" and len(reads) == 1:
+            return dict(screen, capture_error="empty"), 1
+        if issue == "transition" and len(reads) < 3:
+            screen["scene"] = "loading"
+        if issue in ("unknown", "menu"):
+            screen["scene"] = issue
+        return screen, 0
+
+    monkeypatch.setattr(inspect_screen, "inspect_screen", inspect)
+    monkeypatch.setattr(run_daily_once.time, "sleep", lambda _: None)
+    assert run_daily_once._final_lobby(":2") is expected
+    assert len(reads) == n
+
+
 def _finish(plan):
     write_json(ref.STATE, dict(day=plan.day, total=3, verified=True, spent=156))
     plan.save(exp=True, thread_remaining=0, rewards=True)

@@ -355,7 +355,8 @@ def read_lobby_resources(shot_override: Any = None) -> tuple[int | None, int | N
     last_shot = None
     digit_trans = str.maketrans({"G": "6", "O": "0", "o": "0", "I": "1", "l": "1", "S": "5", "B": "8"})
 
-    def _run_ocr_items(shot_img: Any, crop_coords_1440: tuple[int, int, int, int], *, upscale: bool = False):
+    def _run_ocr_items(shot_img: Any, crop_coords_1440: tuple[int, int, int, int], *,
+                       upscale: bool = False, threshold: int | None = None):
         w, h = shot_img.size
         scale = h / 1440.0
         bx0 = max(0, int(round(crop_coords_1440[0] * scale)))
@@ -363,10 +364,14 @@ def read_lobby_resources(shot_override: Any = None) -> tuple[int | None, int | N
         bx1 = min(w, int(round(crop_coords_1440[2] * scale)))
         by1 = min(h, int(round(crop_coords_1440[3] * scale)))
         patch = shot_img.crop((bx0, by0, bx1, by1)).convert("RGB")
+        if threshold is not None:
+            patch = patch.convert("L").point(lambda pixel: 255 if pixel > threshold else 0)
         factor = 2.0 if upscale else 1.0
         pad = 16.0 if upscale else 0.0
         if upscale:
-            patch = ImageOps.expand(patch.resize((patch.width * 2, patch.height * 2)), border=16, fill=(0, 0, 0))
+            patch = ImageOps.expand(patch.resize((patch.width * 2, patch.height * 2)), border=16, fill=0)
+        if threshold is not None:
+            patch = patch.convert("RGB")
         res = ocr.run(np.array(patch))
         txts_raw = getattr(res, "txts", None)
         boxes_raw = getattr(res, "boxes", None)
@@ -424,6 +429,7 @@ def read_lobby_resources(shot_override: Any = None) -> tuple[int | None, int | N
         # The wide bar can consistently read 89 as 68 even on two live
         # frames. Check the isolated digits before accepting this frame.
         votes = []
+        ambiguous = set()
         for up in (False, True):
             try:
                 items = _run_ocr_items(shot, (650, 1235, 1020, 1390), upscale=up)
@@ -449,10 +455,27 @@ def read_lobby_resources(shot_override: Any = None) -> tuple[int | None, int | N
             digits = [int(txt) for _, _, txt in isolated if re.fullmatch(r"[0-9]{1,4}", txt)]
             if len(digits) == 1:
                 votes.append(digits[0])
+            elif not digits and len(isolated) == 1 and re.fullmatch(r"[1-9][0-9]{0,2}G", isolated[0][2]):
+                ambiguous.add(isolated[0][2][:-1])
             if len(votes) == 2 and votes[0] == votes[1] and stamina_cur is not None:
                 break
 
         winners = {v for v in votes if votes.count(v) >= 2}
+        if not winners and len(ambiguous) == 1 and len(set(votes)) <= 1:
+            # A dim trailing 6 can read as G (106 after compression). The
+            # letter is not a vote. Require two clean, differently cropped
+            # binary reads, with no conflicting number or change of prefix.
+            candidate = ambiguous.pop() + "6"
+            if not votes or votes[0] == int(candidate):
+                for bounds, cutoff in (((840, 1240, 1020, 1325), 90), ((854, 1245, 976, 1315), 135)):
+                    try:
+                        clean = _run_ocr_items(shot, bounds, upscale=True, threshold=cutoff)
+                    except Exception:
+                        break
+                    if [txt for _, _, txt in clean] != [candidate]:
+                        break
+                else:
+                    winners.add(int(candidate))
         if len(winners) != 1:
             continue
         modules_vals.append(winners.pop())
