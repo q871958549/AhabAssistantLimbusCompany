@@ -1930,6 +1930,13 @@ def test_late_sinner_check_never_clicks_or_waits_indefinitely(monkeypatch, condi
     ([1500, 1556, 1613, 1670, 1725, 1750, 1779, 1842, None], 10, False, 7),
     ([1400 + 28 * i for i in range(42)], 43, True, 41),
     ([1400 + 28 * i for i in range(42)], 44, False, 41),
+    ([1710 + 28 * i for i in range(43)], 44, True, 42),
+    ([1710 + 28 * i for i in range(48)], 49, True, 47),
+    ([1710 + 28 * i for i in range(48)], 50, False, 47),
+    ([1710 + 28 * i for i in range(42)] + [2858], 44, False, 41),
+    ([1710 + 28 * i for i in range(42)] + [None], 44, False, 41),
+    ([1710 + 28 * i for i in range(42)] + [11], 44, False, 41),
+    ([1924 + 28 * i for i in range(43)], 44, False, 41),
     ([1530, 1589, 1648, 1708, 1765, 1765], 7, False, 4),
     ([1530, 1589, 1648, 1708, 1765, None], 7, False, 4),
     ([1530, 1589, 1648, 1708, 1765, 100], 7, False, 4),
@@ -1946,7 +1953,7 @@ def test_late_event_wait_requires_advancing_counters(monkeypatch, ticks, panel, 
     from tasks.mirror import mirror
 
     waits = []
-    frames = [np.zeros((360, 640), dtype=np.uint8) for _ in range(44)]
+    frames = [np.zeros((360, 640), dtype=np.uint8) for _ in range(50)]
     for level, frame in enumerate(frames):
         frame[0, 0] = frame[61:80, 40:105] = level
     controller = SimpleNamespace(sleep=waits.append, screenshot=frames[0])
@@ -1964,11 +1971,11 @@ def test_late_event_wait_requires_advancing_counters(monkeypatch, ticks, panel, 
     controller.find_element = find
     run = mirror.Mirror.__new__(mirror.Mirror)
     monkeypatch.setattr(mirror, "auto", controller)
-    readings = dict(zip((0, *range(2, 43)), ticks))
+    readings = dict(zip((0, *range(2, 49)), ticks))
     monkeypatch.setattr(mirror.event_handling, "intro_clock", lambda frame: readings[frame[0, 0]])
     assert run._late_event_transition(.25) is expected
     assert waits == [2, 2] + [4] * min(extra, 3) + [2] * max(0, extra - 3)
-    assert sum(waits) <= 92
+    assert sum(waits) <= (104 if extra > 41 else 92)
 
 
 @pytest.mark.parametrize("condition,count", [

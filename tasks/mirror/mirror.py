@@ -2250,12 +2250,19 @@ class Mirror:
         # Its panel appeared at REC 27.12. At 0.14x, the last 12.3 REC
         # seconds took 88s. Require progress on every extension after 4s.
         delays = (2.0, 2.0, 4.0, 4.0, 4.0) + (2.0,) * 38
+        # On F1 the panel appeared between REC 29.11 and 29.22, just as
+        # Escape covered it. F7 was selectable at 30.54. Only a moving
+        # intro near that window may use the final six read-only samples.
+        normal_end = len(delays)
+        delays += (2.0,) * 6
         for sample in range(len(delays) + 1):
             if (event_handling.pending_sinner_check(auto) or event_handling.check_continue_visible(auto)
                     or auto.find_element("mirror/road_in_mir/legend_assets.png")
                     or auto.find_element("battle/turn_assets.png")):
                 return True
             if sample == len(delays):
+                break
+            if sample >= normal_end and (last_clock is None or not 2600 <= last_clock < 3100):
                 break
             timer = event_handling.event_timer_region(auto.screenshot)
             if timer is None or (previous is not None and np.array_equal(timer, previous)):
@@ -2272,6 +2279,8 @@ class Mirror:
                     last_clock = event_handling.intro_clock(first_frame)
                 current = event_handling.intro_clock(auto.screenshot)
                 if last_clock is None or current is None or current <= last_clock:
+                    break
+                if sample >= normal_end and current >= 3100:
                     break
                 last_clock = current
             previous = timer.copy()
