@@ -720,6 +720,7 @@ def _launch_runner(state: dict, *, resume_floor: int | None = None) -> bool:
     active = _run(["systemctl", "--user", "is-active", RUNNER_UNIT], timeout=30).stdout.strip()
     commit = _run([*GIT, "rev-parse", "HEAD"]).stdout.strip()
     state.pop("recover_from", None)
+    state.pop("wait_reason", None)
     state["run_dir"] = str(out_dir)
     state["run_started_at"] = time.time()
     state["commit_at_launch"] = commit
@@ -777,7 +778,9 @@ def _handle_runner_dead(state: dict, now: float, *, game_lost: bool = False) -> 
         state["infra_strikes"] = prior + 1
         if action == "STALLED":
             if summary.get("outcome") in {"stopped_low_modules", "recovery_denied"} or summary.get("resume_checked") is False:
-                reason = state.get("wait_reason") or summary.get("error_detail") or key
+                # An old analyst wait must not mask this runner's stop reason.
+                rejection = state.get("wait_reason") if summary.get("resume_checked") is False else None
+                reason = rejection or summary.get("error_detail") or key
                 state["wait_reason"] = str(reason)[:200]
                 notify_executor(f"[AALC 镜牢] 已暂停，{state['wait_reason']}")
             else:

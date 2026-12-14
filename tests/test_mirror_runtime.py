@@ -1027,6 +1027,14 @@ def test_battle_hud_requires_unambiguous_labeled_rows(monkeypatch, tmp_path):
     assert recovery._battle_hud(shot) == ("ENEMY", 10)
     items[0]["text"] = "ENEM"
     assert recovery._battle_hud(shot) == ("ENEMY", 10)
+    items[0]["text"] = "NHM"
+    assert recovery._battle_hud(shot) is None
+    red = Image.new("RGB", (2560, 1440))
+    red.paste((160, 10, 20), (20, 55, 80, 88))
+    red.save(shot)
+    assert recovery._battle_hud(shot) == ("ENEMY", 10)
+    items[0]["text"] = "WAVE"
+    assert recovery._battle_hud(shot) is None
     first = items.pop(0)
     assert recovery._battle_hud(shot) == ("ENEMY", 10)
     items.insert(0, first)
@@ -1038,7 +1046,30 @@ def test_battle_hud_requires_unambiguous_labeled_rows(monkeypatch, tmp_path):
     assert recovery._battle_hud(shot) is None
 
 
+@pytest.mark.parametrize("case", ["dim", "visible", "turn", "conflict"])
+def test_dim_wave_row_never_confirms_or_overrides_a_readable_fraction(monkeypatch, tmp_path, case):
+    from PIL import Image
+
+    from scripts.ops import inspect_screen
+
+    path = tmp_path / "fade.png"
+    image = Image.new("L", (2560, 1440), 30)
+    image.paste(210, (100, 122, 165, 170))
+    if case == "visible":
+        image.paste(190, (100, 58, 165, 90))
+    image.save(path)
+    items = [dict(text=t, score=s) for t, s in [("MAW", .62), ("8/3", .74), ("TURN", .99), ("16", .99)]]
+    if case == "conflict":
+        items[1]["score"] = .99
+    if case == "turn":
+        items[-1]["score"] = .7
+    monkeypatch.setattr(inspect_screen, "_run_ocr_on_image", lambda *args, **kwargs: items)
+    assert recovery._battle_hud(path) == (("FADE", 16) if case == "dim" else None)
+
+
 @pytest.mark.parametrize("labels,valid", [
+    (["FADE", "WAVE 1/1", "ENEMY", "FADE", "WAVE 1/1"], True),
+    (["FADE"] * 6, False),
     (["ENEMY", "WAVE 1/1", "ENEMY", "WAVE 1/1"], True),
     (["ENEMY"] * 6, False),
     (["WAVE 1/1"] + ["ENEMY"] * 5, False),
@@ -1243,6 +1274,19 @@ def test_reviewed_live_recovery_does_not_consume_an_extra_timer_tick(tmp_path, m
     assert launches == ([str(source)] if case in ("battle", "skill", "busy") else [])
     assert saves[-1]["phase"] == ("RUNNING" if case in ("battle", "skill") else
                                   "STALLED" if case == "wrong_team" else "STARTING")
+
+
+@pytest.mark.parametrize("outcome", ["recovery_denied", "stopped_low_modules"])
+def test_current_stop_replaces_stale_analyst_wait(tmp_path, monkeypatch, outcome):
+    source = tmp_path / "run"
+    write_json(source / "cycle_summary.json", dict(outcome=outcome, mode="endless_15f", error_detail="当前原因"))
+    messages = []
+    monkeypatch.setattr(loop, "log", lambda *a: None)
+    monkeypatch.setattr(loop, "notify_executor", messages.append)
+    state = dict(run_dir=str(source), wait_reason="上一局原因")
+    assert loop._handle_runner_dead(state, 560) == "STALLED"
+    assert state["wait_reason"] == "当前原因"
+    assert len(messages) == 1 and "当前原因" in messages[0] and "上一局原因" not in messages[0]
 
 
 @pytest.mark.parametrize("outcome", ["timeout", "game_lost", "display_lost"])

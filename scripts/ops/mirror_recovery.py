@@ -798,18 +798,33 @@ def _battle_hud(path):
                 return None
             crop = image.crop((0, 0, round(236 * h / 1440), round(195 * h / 1440)))
             items = _run_ocr_on_image(crop, quiet=False)
+            # The top row fades out between WAVE and ENEMY, while TURN
+            # stays bright. A fade is a reason to wait, never wave evidence.
+            header = crop.convert("L").resize((236, 195))
+            if (2 <= len(items) <= 4 and header.crop((20, 40, 210, 102)).getextrema()[1] < 135
+                    and header.crop((20, 118, 210, 176)).getextrema()[1] >= 175
+                    and all((item.get("score") or 0) < .90 for item in items[:-2])
+                    and all(.9 <= (item.get("score") or 0) <= 1 for item in items[-2:])
+                    and items[-2]["text"].strip() == "TURN"
+                    and re.fullmatch(r"[1-9][0-9]{0,2}", items[-1]["text"].strip())):
+                return "FADE", int(items[-1]["text"].strip())
     except (OSError, RuntimeError, ValueError):
         return None
-    if len(items) not in (3, 4) or any(not .90 <= (item.get("score") or 0) <= 1 for item in items):
+    if len(items) not in (3, 4) or any(not .90 <= (item.get("score") or 0) <= 1 for item in items[-3:]):
         return None
     *labels, fraction, turn, number = (item["text"].strip() for item in items)
     if turn != "TURN" or not re.fullmatch(r"[1-9][0-9]{0,2}", number):
         return None
     # ENEMY alternates with WAVE at the same coordinates. During the fade
     # the red caption can vanish. A two-digit denominator is never a wave.
-    if labels in ([], ["ENEM"], ["ENEMY"]) and re.fullmatch(r"[0-9]{1,2}/[1-9][0-9]", fraction):
-        return "ENEMY", int(number)
-    if labels != ["WAVE"] or not re.fullmatch(r"[1-9]/[1-9]", fraction):
+    if labels != ["WAVE"] and re.fullmatch(r"[0-9]{1,2}/[1-9][0-9]", fraction):
+        # The red ENEMY text can be misread even while the count is clear.
+        badge = crop.convert("RGB").resize((236, 195)).crop((16, 52, 94, 99))
+        red = sum(r > 100 and g < 50 and b < 50 for r, g, b in badge.getdata())
+        if labels in ([], ["ENEM"], ["ENEMY"]) or red >= 180:
+            return "ENEMY", int(number)
+    if (labels != ["WAVE"] or not .90 <= (items[0].get("score") or 0) <= 1
+            or not re.fullmatch(r"[1-9]/[1-9]", fraction)):
         return None
     return f"WAVE {fraction}", int(number)
 
@@ -844,7 +859,7 @@ def verify_surviving_battle(info, initial, out_dir, display):
                 or (seen_turn is not None and hud[1] != seen_turn)):
             return False
         seen_turn = hud[1]
-        if hud[0] == "ENEMY" and screen.get("wave_hint") is None:
+        if hud[0] in ("ENEMY", "FADE") and screen.get("wave_hint") is None:
             time.sleep(.35)
             continue
         if ((previous and previous != hud) or initial.get("wave_hint") not in (None, hud[0])
