@@ -1502,49 +1502,11 @@ class Mirror:
                                 position = bonuses.pop(-1)
                                 auto.mouse_click(position[0], position[1])
 
-                    auto.take_screenshot()
-                    coins_bbox = ImageUtils.get_bbox(ImageUtils.load_image("mirror/claim_reward/coins_bbox.png"))
-                    for _ in range(5):
-                        try:
-                            sc = ImageUtils.crop(np.array(auto.screenshot), coins_bbox)
-                            result = ocr.run(sc)
-                            ocr_result = [result.txts[i] for i in range(len(result.txts))]
-                            ocr_result = "".join(ocr_result)
-                            ocr_result = ocr_result.lower()
-                            if "x" in ocr_result:
-                                ocr_result = ocr_result.split("x")
-                                self.pass_coins = int(ocr_result[-1])
-                                break
-                        except Exception:
-                            continue
-                    if self.pass_coins is None:
-                        for _ in range(5):
-                            try:
-                                scale = cfg.set_win_size / 1440
-                                if coins_pos := auto.find_element("mirror/claim_reward/coins.png"):
-                                    coins_bbox = [
-                                        coins_pos[0],
-                                        coins_pos[1] - 40 * scale,
-                                        coins_pos[0] + 100 * scale,
-                                        coins_pos[1] + 40 * scale,
-                                    ]
-                                    sc = ImageUtils.crop(np.array(auto.screenshot), coins_bbox)
-                                    result = ocr.run(sc)
-                                    ocr_result = [result.txts[i] for i in range(len(result.txts))]
-                                    ocr_result = "".join(ocr_result)
-                                    ocr_result = ocr_result.lower()
-                                    if "x" in ocr_result:
-                                        ocr_result = ocr_result.split("x")
-                                        self.pass_coins = int(ocr_result[-1])
-                                        break
-                            except Exception:
-                                continue
-                    if self.pass_coins:
-                        msg = f"本次镜牢领取{self.pass_coins}个通行证经验"
-                        log.info(msg)
+                    self.pass_coins = self._read_pass_offer()
+                    if self.pass_coins is not None:
+                        log.info(f"镜牢奖励页显示通行证经验 {self.pass_coins}")
                     else:
-                        msg = "无法识别通行证经验数量，可能是UI发生变化"
-                        log.warning(msg)
+                        log.warning("本次奖励页未读到通行证经验")
                     if self._claim_with_modules(take_screenshot=True):
                         auto.sleep(1)
                     retry()
@@ -2978,6 +2940,40 @@ class Mirror:
                     log.error("获取EGO饰品连续异常过多，提前退出循环")
                     break
                 continue
+
+    @staticmethod
+    def _read_pass_offer() -> int | None:
+        """Read the quoted pass experience, independently of the later payment and receipt."""
+        shot = auto.take_screenshot()
+        if shot is None:
+            return None
+        frame = np.asarray(shot)
+
+        def read(box):
+            try:
+                tokens = ocr.run(ImageUtils.crop(frame, box)).txts
+                if tokens is None:
+                    return None
+                text = "".join(str(t).strip() for t in tokens)
+                # OCR often joins the orange icon to the multiplier (Ox30).
+                match = re.fullmatch(r"[oO0]?[xX×]([1-9][0-9]{0,3})", text)
+                return int(match[1]) if match else None
+            except (AttributeError, ValueError, TypeError, RuntimeError, IndexError):
+                return None
+
+        # Matching the icon does not refresh the screen. Retry only with a
+        # different crop, never run the same OCR five times on a frozen image.
+        fixed = ImageUtils.get_bbox(ImageUtils.load_image("mirror/claim_reward/coins_bbox.png"))
+        amount = read(fixed)
+        if amount is not None:
+            return amount
+        pos = auto.find_element("mirror/claim_reward/coins.png", take_screenshot=False)
+        if not pos:
+            return None
+        x, y = pos
+        scale = cfg.set_win_size / 1440
+        fallback = tuple(round(v) for v in (x, y - 40 * scale, x + 100 * scale, y + 40 * scale))
+        return read(fallback) if fallback != tuple(fixed) else None
 
     def _claim_with_modules(self, **kwargs):
         clicked = auto.click_element("mirror/claim_reward/use_enkephalin_assets.png", **kwargs)

@@ -17,6 +17,57 @@ from scripts.ops import relaunch_and_login as login
 from scripts.ops.mirror_state import read_json, write_json
 
 
+@pytest.mark.parametrize("first, icon, second, expected, scans", [
+    (["Ox30"], None, None, 30, 1),
+    (["×", " 120 "], None, None, 120, 1),
+    (["120"], (250, 90), ["x30"], 30, 2),
+    (None, (250, 90), ["x30"], 30, 2),
+    (RuntimeError(), (250, 90), ["x30"], 30, 2),
+    (["x30x50"], (250, 90), ["120"], None, 2),
+    (["x0"], (250, 90), ["x-5"], None, 2),
+    ([], (100, 90), None, None, 1),
+    ([], None, None, None, 1),
+])
+def test_pass_offer_reads_each_distinct_crop_once(monkeypatch, first, icon, second, expected, scans):
+    import numpy as np
+
+    from tasks.mirror import mirror
+
+    fixed = (100, 50, 200, 130)
+    frame = np.zeros((180, 400), dtype=np.uint8)
+    frame[:, 250:] = 100
+    reads, lookups, shots = [], [], []
+
+    def recognize(crop):
+        reads.append(int(crop[0, 0]))
+        value = first if len(reads) == 1 else second
+        if isinstance(value, Exception):
+            raise value
+        return SimpleNamespace(txts=value)
+
+    def find(asset, **kwargs):
+        assert asset == "mirror/claim_reward/coins.png" and kwargs == {"take_screenshot": False}
+        lookups.append(asset)
+        return icon
+
+    monkeypatch.setattr(mirror, "cfg", SimpleNamespace(set_win_size=1440))
+    monkeypatch.setattr(mirror, "auto", SimpleNamespace(
+        take_screenshot=lambda: shots.append(True) or frame, find_element=find))
+    monkeypatch.setattr(mirror.ImageUtils, "load_image", lambda path: None)
+    monkeypatch.setattr(mirror.ImageUtils, "get_bbox", lambda image: fixed)
+    monkeypatch.setattr(mirror, "ocr", SimpleNamespace(run=recognize))
+    assert mirror.Mirror._read_pass_offer() == expected
+    assert shots == [True] and reads == [0, 100][:scans]
+    assert len(lookups) == int(not (scans == 1 and expected))
+
+
+def test_pass_offer_does_not_read_previous_frame_when_capture_fails(monkeypatch):
+    from tasks.mirror import mirror
+
+    monkeypatch.setattr(mirror, "auto", SimpleNamespace(take_screenshot=lambda: None, screenshot=object()))
+    assert mirror.Mirror._read_pass_offer() is None
+
+
 def _victory_read(scale=1, offset=0):
     points = [(195, 258), (188, 330), (2126, 267), (2295 + offset, 1141)]
     return SimpleNamespace(
