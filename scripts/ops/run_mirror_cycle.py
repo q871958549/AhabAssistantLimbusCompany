@@ -27,7 +27,7 @@ from module.expert.progress_watchdog import (  # noqa: E402
 )
 from scripts.ops import mirror_recovery as recovery  # noqa: E402
 from scripts.ops.mirror_credit import capture_offer  # noqa: E402
-from scripts.ops.mirror_decisions import DecisionLedger, compact_decisions  # noqa: E402
+from scripts.ops.mirror_decisions import DecisionLedger, compact_decisions, recent_mass_revives  # noqa: E402
 from scripts.ops.mirror_report import capture_receipt, review_cycle  # noqa: E402
 from scripts.ops.mirror_state import read_json, write_json  # noqa: E402
 
@@ -896,6 +896,8 @@ def _run_cycle(args: argparse.Namespace) -> int:
     m.progress_heartbeat.mark_progress("start", floor=m.floor, detail="Cycle started")
     battle_events: list[dict[str, Any]] = []
     m.expert_advisor.decision_ledger = DecisionLedger(out_dir)
+    if args.mode == "endless_15f" and args.starlight_preset == "full_3":
+        m.expert_advisor.mass_revives = recent_mass_revives(out_dir, args.team)
 
     provisional_summary = {
         "recovery": resume,

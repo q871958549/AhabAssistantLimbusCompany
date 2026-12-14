@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from pathlib import Path
 
 from scripts.ops.mirror_state import read_json, write_json
@@ -111,6 +112,43 @@ def compact_decisions(run_dir: Path, *, all_floors: bool = False) -> list[dict]:
     if raw.get("run") != run_dir.name or raw.get("version") != 1 or not isinstance(raw.get("floors"), list):
         return []
     return _compact(raw["floors"], all_floors=all_floors)
+
+
+def recent_mass_revives(run_dir: Path, team: int) -> dict[tuple[int, str], int]:
+    """A costly win is still a win. Use only same-team, same-floor shop evidence."""
+    if run_dir.parent.name != "mirror_loop" or team not in (1, 2):
+        return {}
+    try:
+        runs = sorted(p for p in run_dir.parent.glob("run_*") if p.name < run_dir.name
+                      and re.fullmatch(r"run_\d{8}_\d{6}", p.name) and not p.is_symlink())
+    except OSError:
+        return {}
+    costs = {}
+    for prior in runs[-48:]:
+        summary = read_json(prior / "cycle_summary.json")
+        if (summary.get("mode") != "endless_15f" or summary.get("team") != team
+                or summary.get("starlight_preset") != "full_3"):
+            continue
+        for row in compact_decisions(prior, all_floors=True):
+            choice, exited = row.get("last_pack"), row.get("pack_exit")
+            if (row["floor"] < 11 or not isinstance(choice, dict) or not isinstance(exited, dict)
+                    or choice.get("refresh") is not False or exited.get("left_screen") is not True):
+                continue
+            title = exited.get("title")
+            counts = row.get("route_rosters") or []
+            shops = row["shops"]
+            if (not isinstance(title, str) or title.lower() in ("", "unknown") or title != choice.get("candidate")
+                    or len(counts) < 3 or counts[0] != 12 or counts[-1] != 12 or None in counts
+                    or len(shops) != 1 or shops[0].get("returned") is not True):
+                continue
+            key = row["floor"], title
+            receipt = shops[0].get("single_revive")
+            lost = 12 - min(counts)
+            if lost >= 9 and receipt == {"count": lost, "spent": lost * 100}:
+                costs[key] = receipt["spent"]
+            elif lost == 0 and not receipt and not shops[0].get("unconfirmed"):
+                costs.pop(key, None)
+    return costs
 
 
 def _compact(floors: list[dict], *, all_floors: bool = False) -> list[dict]:

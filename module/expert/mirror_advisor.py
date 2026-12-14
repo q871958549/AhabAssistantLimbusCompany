@@ -107,6 +107,7 @@ class MirrorExpertAdvisor:
         self._engine_failed = False
         self._recorder = recorder
         self.decision_ledger = None
+        self.mass_revives: dict[tuple[int, str], int] = {}
         self.memory_path = Path(memory_path) if memory_path else DEFAULT_LEARNED_MEMORY_PATH
         self.watchdog = SelfAuditWatchdog(
             hard_mode=self.hard_mode,
@@ -387,14 +388,32 @@ class MirrorExpertAdvisor:
         combined.sort(key=rank_key)
 
         best_score, best_idx = combined[0]
+        # A neutral legacy weight must not veto a refresh after a near wipe.
+        # Never promote a lower-scoring pack or override a positive preference.
+        initial_weight = legacy_weights[best_idx]
+        revive_cost = self.mass_revives.get((resolved_floor, pack_names[best_idx]), 0) if hard_mode else 0
+        retry_risk = False
+        if resolved_floor >= 11 and revive_cost and initial_weight in (-5, 0):
+            peers = [i for score, i in combined if score == best_score and legacy_weights[i] in (-5, 0)
+                     and (resolved_floor, pack_names[i]) not in self.mass_revives
+                     and recent.get(_battle_pack_title(pack_names[i])) != "defeat"
+                     and str(pack_names[i]).strip().lower() not in ("", "unknown")]
+            proven = [i for i in peers if recent.get(_battle_pack_title(pack_names[i])) == "victory"]
+            if proven:
+                best_idx = proven[0]
+            elif refreshes_left > 0 and decision.get("should_refresh") is True:
+                retry_risk = True
+            elif peers:
+                best_idx = peers[0]
+            log.info(f"第 {resolved_floor} 层原首选上次复活花费 {revive_cost}，复核同分卡包和刷新次数")
         max_legacy = max(legacy_weights) if legacy_weights else -99
         if hard_mode and resolved_floor >= 6:
             floor_mult = 1.0 + 0.16 * max(0, resolved_floor - 5)
             best_base = self._lookup_pack_base_danger(pack_names[best_idx]) if 0 <= best_idx < len(pack_names) else None
             should_refresh = bool(
                 refreshes_left > 0
-                and ((best_base is not None and best_base >= 22.0)
-                     or (legacy_weights[best_idx] < preferred_threshold and best_score < -(21.0 * floor_mult)))
+                and (retry_risk or (best_base is not None and best_base >= 22.0)
+                     or (initial_weight < preferred_threshold and best_score < -(21.0 * floor_mult)))
             )
         else:
             should_refresh = bool(decision.get("should_refresh", False)) and max_legacy < preferred_threshold
@@ -423,6 +442,7 @@ class MirrorExpertAdvisor:
                 "reward_emblems": pack_rewards or [],
                 "secondary_reward_system": secondary_reward_system,
                 "new_team_rewards": priority,
+                "initial_revive_cost": revive_cost,
                 "decision": decision,
                 "best_index": best_idx,
                 "should_refresh": should_refresh,

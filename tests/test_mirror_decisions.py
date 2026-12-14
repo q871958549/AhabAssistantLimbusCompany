@@ -2,11 +2,78 @@
 
 from pathlib import Path
 from subprocess import CompletedProcess
+from types import SimpleNamespace
 
 from module.expert.mirror_advisor import MirrorExpertAdvisor
 from scripts.ops import mirror_loop as loop
 from scripts.ops import mirror_review
-from scripts.ops.mirror_decisions import FILE, DecisionLedger, compact_decisions
+from scripts.ops.mirror_decisions import FILE, DecisionLedger, compact_decisions, recent_mass_revives
+from scripts.ops.mirror_state import write_json
+
+
+def test_same_floor_revive_cost_requires_chosen_pack_map_and_matching_receipts(tmp_path):
+    loop_dir = tmp_path / "mirror_loop"
+    current = loop_dir / "run_20261215_045959"
+    costly = {(12, "去海边激蟹"): 1100}
+
+    def visit(stamp, *, alive=1, paid=11, chosen=True, returned=True):
+        path = loop_dir / f"run_20261214_{stamp}"
+        write_json(path / "cycle_summary.json", dict(mode="endless_15f", team=2, starlight_preset="full_3"))
+        book = DecisionLedger(path)
+        book.record(12, "pack", candidate="去海边激蟹", refresh=False)
+        book.record(12, "pack_exit", title="去海边激蟹", left_screen=chosen)
+        for n in (12, alive):
+            book.record(12, "route", direction="U", map_alive=n)
+        book.record(12, "shop_open", amount=4693)
+        for i in range(paid):
+            book.record(12, "single_revive", before=4693-100*i, after=4593-100*i, quote=100)
+        if returned:
+            book.record(12, "shop_close", amount=4693-100*paid)
+        book.record(12, "route", direction="M", map_alive=12)
+
+    visit("105024", chosen=False)
+    visit("105125", alive=None)
+    visit("105226", paid=10)
+    visit("105327", returned=False)
+    assert recent_mass_revives(current, 2) == {}
+    visit("203943")
+    assert recent_mass_revives(current, 2) == costly
+    assert recent_mass_revives(current, 1) == {}
+    assert recent_mass_revives(loop_dir / "run_20261214_203943", 2) == {}
+    visit("213944", alive=None)
+    assert recent_mass_revives(current, 2) == costly
+    visit("223945", alive=12, paid=0)
+    assert recent_mass_revives(current, 2) == {}
+
+
+def test_expensive_win_does_not_override_floor_team_or_promote_a_worse_offer(monkeypatch, tmp_path):
+    monkeypatch.setattr(MirrorExpertAdvisor, "record_stage", lambda *a, **kw: None)
+    monkeypatch.setattr(MirrorExpertAdvisor, "_lookup_pack_base_danger", lambda *a: None)
+    engine = SimpleNamespace(rank_theme_packs=lambda req: {
+        "should_refresh": True,
+        "ranked": [{"index": i, "score": score, "danger_penalty": -score}
+                   for i, score in enumerate((-50, -50, -185))],
+    })
+    actor = MirrorExpertAdvisor(archetype="bleed", hard_mode=True, engine=engine, memory_path=tmp_path / "state.json")
+    names = ["去海边激蟹", "仲春夜之梦2", "4号线-第3区段"]
+
+    def pick(floor=12, left=5, weight=0):
+        return actor.choose_theme_pack(floor, True, names, [weight, -5, -5], left)
+
+    assert pick() == (0, False)
+    actor.mass_revives = {(12, names[0]): 1100}
+    assert pick() == (0, True)
+    assert pick(floor=11) == (0, False)
+    assert pick(weight=1) == (0, False)
+    assert pick(left=0) == (1, False)
+    history = [dict(pack_name=names[2], archetype="bleed", floor=12, outcome="victory")]
+    actor.watchdog.memory["extreme_battles"] = history
+    assert pick() == (0, True)
+    history.append(dict(pack_name=names[1], archetype="bleed", floor=12, outcome="victory"))
+    assert pick() == (1, False)
+    history.append(dict(pack_name=names[1], archetype="bleed", floor=12, outcome="defeat"))
+    assert pick() == (0, True)
+    assert pick(left=0) == (0, False)
 
 
 def test_decisions_record_pack_evidence_without_treating_a_refresh_as_execution(monkeypatch, tmp_path):
