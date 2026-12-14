@@ -21,6 +21,59 @@ def _start(amount):
                     ("可用", 1885, 96), ("65", 2019, 93)])
 
 
+@pytest.mark.parametrize("issue", [
+    "ok", "paid", "total_conflict", "old_game", "prior_award", "prior_lobby", "partial", "wrong_floor",
+    "low_score", "modal", "wrong_debit", "wrong_lobby", "low_modules", "wrong_team", "failed", "changed",
+    "missing", "symlink", "wrong_beat", "wrong_report", "no_session",
+])
+def test_push_clear_requires_own_full_receipt_and_debit(tmp_path, monkeypatch, issue):
+    paid = issue in {"paid", "total_conflict"}
+    summary = dict(mode="endless_15f", team=2, max_floor=15, outcome="completed", starlight_preset="full_3",
+                   modules_before=109, modules_after=104, entry_starlight=1233, starlight_after=500 if paid else None)
+    summary.update({
+        "wrong_debit": dict(modules_before=108), "low_modules": dict(modules_before=14, modules_after=9),
+        "wrong_team": dict(team=1), "failed": dict(outcome="stuck_repeated_battle"),
+    }.get(issue, {}))
+    progress, report = tmp_path / "last_progress.json", tmp_path / "cycle_summary.json"
+    award = tmp_path / ("verified_reward.png" if paid else "reward_pending_total.png")
+    lobby = tmp_path / "lobby_after.png"
+    write_json(progress, dict(started_at=100, last_progress_at=550, floor=14 if issue == "wrong_beat" else 15,
+                              modules_before=summary["modules_before"]))
+    write_json(report, summary if issue != "wrong_report" else dict(summary, team=1))
+    images = {
+        award: _screen([("探索完成", 474, 257), ("获得奖励", 1281, 503), ("确认", 1311, 944),
+                        ("总进度", 474, 974), ("99%" if issue == "partial" else "100%", 470, 1076),
+                        ("14层[EXTREME]" if issue == "wrong_floor" else "15层[EXTREME]", 471, 843)]),
+        lobby: _screen([("103" if issue == "wrong_lobby" else str(summary["modules_after"]), 922, 1282),
+                        ("驾驶席", 1963, 1311)]),
+    }
+    if paid:
+        images[award][0].extend(_screen([("-733", 2175, 659),
+                                         ("=499" if issue == "total_conflict" else "=500", 2040, 967)])[0])
+    if issue == "modal":
+        images[award][0].append(dict(text="取消", cx=1280, cy=920))
+    if issue == "low_score":
+        images[award][0][-1]["score"] = .5
+    for p in images:
+        p.write_bytes(p.name.encode())
+    for p, t in ((progress, 551), (award, 540 if issue == "prior_award" else 560),
+                 (lobby, 555 if issue == "prior_lobby" else 570), (report, 580)):
+        os.utime(p, (t, t))
+    if issue in ("missing", "symlink"):
+        saved = award.rename(tmp_path / "outside.png")
+        if issue == "symlink":
+            award.symlink_to(saved)
+
+    def recognize(path):
+        if issue == "changed" and path == lobby:
+            award.write_bytes(b"changed")
+        return images[path]
+
+    monkeypatch.setattr(credit, "_ocr", recognize)
+    session = {"old_game": 101, "no_session": None}.get(issue, 80)
+    assert credit.confirmed_push_clear(tmp_path, summary, session) == (issue in {"ok", "paid"})
+
+
 @pytest.fixture
 def pair(tmp_path, monkeypatch):
     previous, current = (tmp_path / name for name in ("farm_01", "farm_02"))

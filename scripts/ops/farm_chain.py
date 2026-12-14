@@ -16,7 +16,7 @@ from scripts.ops import mirror_loop as loop
 from scripts.ops import mirror_recovery as recovery
 from scripts.ops.daily_refill import due, game_day
 from scripts.ops.inspect_screen import inspect_screen
-from scripts.ops.mirror_credit import check_full_boost_candidate
+from scripts.ops.mirror_credit import check_full_boost_candidate, confirmed_push_clear, push_clear_candidate
 from scripts.ops.mirror_report import review_cycle
 from scripts.ops.mirror_state import read_json, write_json
 from scripts.ops.run_mirror_cycle import _emit
@@ -151,7 +151,10 @@ def start_after_push(state, bundle):
     if source.parent != loop.LOOP_DIR or not source.name.startswith("run_"):
         return False
     summary = read_json(source / "cycle_summary.json")
-    if summary.get("mode") != "endless_15f" or not recovery.loss_candidate(recovery.recheck_exit_balance(source, summary)):
+    if summary.get("mode") != "endless_15f":
+        return False
+    if (not recovery.loss_candidate(recovery.recheck_exit_balance(source, summary))
+            and not confirmed_push_clear(source, summary, recovery.current_game_start())):
         return False
     local = read_json(bundle.with_name("local-review.json"))
     if (loop._triage_digest(local, source.name) != state["triage_digest"]
@@ -183,13 +186,17 @@ def start_after_push(state, bundle):
         loop.save_state(state)
         loop.log("五层交接启动失败，保留本轮复盘")
         return False
-    loop.log(f"已完成本机复盘，交给五层轮换核实战败后入口 {source.name}")
+    loop.log(f"已完成本机复盘，交给五层轮换核实局后入口 {source.name}")
     return True
 
 
-def _return_to_push(summary, stamp, *, verified_by_child=False):
+def _return_to_push(summary, stamp, *, verified_by_child=False, clear_balance=None):
     """A separate, locked check for an already empty entrance. Never resume a save here."""
-    if (summary.get("mode") != "endless_15f" or not recovery.loss_candidate(summary)
+    after_clear = clear_balance is not None
+    if after_clear and (not verified_by_child or type(clear_balance) is not int or clear_balance < 1100
+                        or not push_clear_candidate(summary)):
+        return 0
+    if (summary.get("mode") != "endless_15f" or not (after_clear or recovery.loss_candidate(summary))
             or not still_authorized(stamp) or not loop._runner_slot_available()):
         return 0
     runners, games = loop.wd.scan_procs()
@@ -202,15 +209,15 @@ def _return_to_push(summary, stamp, *, verified_by_child=False):
         if rc:
             return 0
         try:
-            balance = recovery.check_empty_entrance(summary, screen)
+            balance = recovery.check_empty_entrance(summary, screen, after_clear=after_clear)
         except recovery.RecoveryDenied:
             return 0
-        if balance != summary["entry_starlight"]:
+        if balance != (clear_balance if after_clear else summary["entry_starlight"]):
             return 0
     if (not still_authorized(stamp) or loop.wd.scan_procs() != ([], games)
             or (daily_schedule.enabled() and daily_schedule.DailyPlan().status() == "pending")):
         return 0
-    _emit(f"两次核实空入口与原有 {balance} 星芒，交还十五层重新核对模块和加护")
+    _emit(f"已核实空入口与当前 {balance} 星芒，交还十五层重新核对模块和加护")
     return loop.proceed()
 
 
@@ -221,7 +228,9 @@ def follow(run_dir, stamp):
         if summary.get("outcome") in {"stopped_low_modules", "lobby_ocr_failed", "recovery_denied"}:
             _emit(f"保留现场 {run_dir.name} {summary.get('outcome')} {summary.get('error_detail') or ''}")
             return 0
-        after_push = summary.get("mode") == "endless_15f" and recovery.loss_candidate(summary)
+        after_clear = (push_clear_candidate(summary)
+                       and confirmed_push_clear(run_dir, summary, recovery.current_game_start()))
+        after_push = summary.get("mode") == "endless_15f" and (after_clear or recovery.loss_candidate(summary))
         if after_push:
             state = loop.load_state()
             if (state.get("phase") != "PAUSED" or state.get("paused_phase") != "WAIT_RESOURCES"
@@ -234,11 +243,11 @@ def follow(run_dir, stamp):
         _emit(f"{run_dir.name} {report['review']}")
         plan = next_launch(summary, run_dir=run_dir)
         resume_args = []
-        if recovery.loss_candidate(summary):
+        if after_clear or recovery.loss_candidate(summary):
             # The next child holds the controller lock and checks the actual
             # entrance twice before initiating a different team.
             plan = ("farm_hard", 3 - summary["team"])
-            resume_args = ["--check-after-loss", str(run_dir)]
+            resume_args = ["--check-after-clear" if after_clear else "--check-after-loss", str(run_dir)]
         if summary.get("outcome") in recovery.INTERRUPTED or recovery.skipped_skill_quote(summary):
             try:
                 info = recovery.checkpoint(run_dir, "farm_hard", summary.get("team"), "value")
@@ -255,7 +264,7 @@ def follow(run_dir, stamp):
             if free_lobby(stamp):
                 # A fresh run reconciles interrupted EXP/Thread charges before
                 # converting stamina. A separate top-up would hide that debit.
-                if not (plan and not resume_args and daily_schedule.enabled()
+                if not (plan and (not resume_args or after_clear) and daily_schedule.enabled()
                         and daily_schedule.DailyPlan().status() == "pending"):
                     complete_daily_refills()
             elif after_push:
@@ -277,7 +286,7 @@ def follow(run_dir, stamp):
             source = run_dir
             run_dir = OPS / time.strftime("farm_%Y%m%d_%H%M%S")
             run_dir.mkdir(exist_ok=False)
-            label = "原局恢复" if "--recover-from" in resume_args else "战败后核验入口" if resume_args else "新局"
+            label = "原局恢复" if "--recover-from" in resume_args else "局后核验入口" if resume_args else "新局"
             _emit(f"{label} {run_dir.name} 队伍 {team}")
             with run_dir.with_suffix(".log").open("x") as log:
                 runner = subprocess.Popen(
@@ -306,15 +315,19 @@ def follow(run_dir, stamp):
         s = finished_child(run_dir, runner)
         if after_push and not s:
             ready = read_json(run_dir / "push_ready.json")
-            if (runner.returncode != 0 or ready != {"source": source.name, "balance": summary["entry_starlight"]}
+            expected = ready.get("balance") if after_clear else summary["entry_starlight"]
+            if (runner.returncode != 0 or type(expected) is not int or expected < 1100
+                    or ready != {"source": source.name, "balance": expected}
                     or (run_dir / "last_progress.json").exists()):
-                _emit("未核实战败后的入口交接，保留现场")
+                _emit("未核实局后的入口交接，保留现场")
                 return 0
             with (loop.LOOP_DIR / "loop.lock").open("a") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
+                if after_clear:
+                    return _return_to_push(summary, stamp, verified_by_child=True, clear_balance=expected)
                 return _return_to_push(summary, stamp, verified_by_child=True)
         if s.get("outcome") == "daily_pending":
-            if (resume_args or s.get("mode") != mode or s.get("team") != team
+            if ((resume_args and not after_clear) or s.get("mode") != mode or s.get("team") != team
                     or (run_dir / "last_progress.json").exists() or not _wait_for_daily(stamp)):
                 _emit("无法复核日常让行前的新局计划，保留现场")
                 return 0
@@ -333,7 +346,7 @@ def follow(run_dir, stamp):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--after", type=Path, required=True, help="Farm or failed push directory to review")
+    parser.add_argument("--after", type=Path, required=True, help="Farm or push directory to review")
     parser.add_argument("--wait-pid", type=int, help="Wait for the previous supervisor to release control")
     args = parser.parse_args()
     run_dir = args.after.resolve()

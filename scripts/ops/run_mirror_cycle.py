@@ -26,7 +26,7 @@ from module.expert.progress_watchdog import (  # noqa: E402
     write_handoff_packet,
 )
 from scripts.ops import mirror_recovery as recovery  # noqa: E402
-from scripts.ops.mirror_credit import capture_offer  # noqa: E402
+from scripts.ops.mirror_credit import capture_offer, confirmed_push_clear  # noqa: E402
 from scripts.ops.mirror_decisions import DecisionLedger, compact_decisions, recent_mass_revives  # noqa: E402
 from scripts.ops.mirror_report import capture_receipt, review_cycle  # noqa: E402
 from scripts.ops.mirror_state import read_json, write_json  # noqa: E402
@@ -578,7 +578,9 @@ def main() -> int:
     parser.add_argument("--start-floor", type=int, default=0)
     parser.add_argument("--resume-in-place", action="store_true")
     parser.add_argument("--recover-from", type=Path, help="Require the same saved dungeon after an interruption")
-    parser.add_argument("--check-after-loss", type=Path, help="Require an empty farm entrance after a failed boss")
+    probe = parser.add_mutually_exclusive_group()
+    probe.add_argument("--check-after-loss", type=Path, help="Require an empty farm entrance after a failed boss")
+    probe.add_argument("--check-after-clear", type=Path, help="Recheck the 15F receipt and an empty entrance")
     parser.add_argument("--min-modules", type=int, default=10)
     parser.add_argument("--max-minutes", type=float, default=55.0)
     parser.add_argument("--display", default=":2", help="Isolated X11 display (default: :2)")
@@ -588,11 +590,11 @@ def main() -> int:
         help="Output telemetry/screenshot directory (default: logs/ops/run_<timestamp>)",
     )
     args = parser.parse_args()
-    if args.check_after_loss and (
+    if (args.check_after_loss or args.check_after_clear) and (
         args.recover_from or args.resume_in_place or args.start_floor
         or args.mode != "farm_hard" or args.starlight_preset != "value"
     ):
-        parser.error("A loss check requires a fresh five-floor farm with the value preset")
+        parser.error("An entrance check requires a fresh five-floor farm with the value preset")
     if args.recover_from and (args.resume_in_place or args.start_floor):
         parser.error("Recovery resolves its own floor and requires a verified save")
     args.min_modules = max(10, args.min_modules)
@@ -639,15 +641,20 @@ def _run_cycle(args: argparse.Namespace) -> int:
 
     resume = None
     reload_requested = args.resume_in_place and not args.recover_from
-    loss = None
-    if args.check_after_loss:
-        loss = read_json(args.check_after_loss / "cycle_summary.json")
-        loss = recovery.recheck_exit_balance(args.check_after_loss, loss)
-        if not recovery.loss_candidate(loss) or args.team != 3 - loss["team"]:
+    check_clear = getattr(args, "check_after_clear", None)
+    previous_dir = check_clear or args.check_after_loss
+    if previous_dir:
+        previous = read_json(previous_dir / "cycle_summary.json")
+        if check_clear:
+            valid = confirmed_push_clear(previous_dir, previous, recovery.current_game_start())
+        else:
+            previous = recovery.recheck_exit_balance(previous_dir, previous)
+            valid = recovery.loss_candidate(previous)
+        if not valid or args.team != 3 - previous["team"]:
             raise recovery.RecoveryDenied("上一局记录不支持换队")
         initial, rc = recovery.inspect_screen(display=args.display, no_save=True, quiet=False)
         if rc or initial["scene"] != "lobby":
-            raise recovery.RecoveryDenied("未确认战败后已回到大厅")
+            raise recovery.RecoveryDenied("未确认上一局已回到大厅")
         recovery.check_screen(initial)
     if args.recover_from:
         resume = recovery.checkpoint(args.recover_from, args.mode, args.team, args.starlight_preset)
@@ -813,17 +820,18 @@ def _run_cycle(args: argparse.Namespace) -> int:
             raise recovery.RecoveryDenied("技能未提交后模块减少，停止续局")
         recovery.enter_save(auto, resume, out_dir, args.display)
         _emit(f"[RECOVERY] source={resume['source']} floor={args.start_floor} team={args.team}")
-    if loss:
-        if modules_before < loss["modules_after"]:
-            raise recovery.RecoveryDenied("战败后模块减少，保留现场")
-        balance = recovery.enter_save(auto, loss, out_dir, args.display, after_loss=True)
-        if loss["mode"] == "endless_15f" and balance == loss["entry_starlight"]:
+    if previous_dir:
+        if modules_before < previous["modules_after"]:
+            raise recovery.RecoveryDenied("上局结束后模块减少，保留现场")
+        balance = recovery.enter_save(auto, previous, out_dir, args.display,
+                                      after_loss=not check_clear, after_clear=bool(check_clear))
+        if previous["mode"] == "endless_15f" and balance >= 1100:
             # No farm was started. The coordinator alone can start a fresh
             # push, including the lobby module check and two opening reads.
-            write_json(out_dir / "push_ready.json", dict(source=args.check_after_loss.name, balance=balance))
-            _emit(f"[LOSS_CHECK] empty entrance still has {balance}, returning to 15F preflight")
+            write_json(out_dir / "push_ready.json", dict(source=previous_dir.name, balance=balance))
+            _emit(f"[ENTRANCE_CHECK] empty entrance has {balance}, returning to 15F preflight")
             return 0
-        _emit(f"[LOSS_CHECK] source={args.check_after_loss.name} empty entrance verified, team={args.team}")
+        _emit(f"[ENTRANCE_CHECK] source={previous_dir.name} empty entrance verified, team={args.team}")
 
     # In-memory Mirror configuration (never modify config.yaml)
     cfg.unsaved_set_value("hard_mirror", args.mode != "farm_normal")

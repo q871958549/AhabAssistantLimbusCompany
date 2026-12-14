@@ -1931,6 +1931,66 @@ def _failed_push(path):
                        entry_starlight=1233, telemetry={"defeats": 1}, battle_events=[dict(floor=11, stalled=True)])
 
 
+def _cleared_push(path):
+    return _checkpoint(path, mode="endless_15f", outcome="completed", max_floor=15, modules_after=82,
+                       entry_starlight=1233, starlight_after=None)
+
+
+@pytest.mark.parametrize("case", [
+    "low", "high", "changed", "below", "saved", "wrong_team", "debit", "no_receipt", "conflict",
+])
+def test_clear_child_only_probes_verified_empty_entrance(tmp_path, monkeypatch, case):
+    from scripts.ops import run_mirror_cycle as cycle
+
+    source, new = tmp_path / "run_clear", tmp_path / "farm_probe"
+    source.mkdir()
+    previous = _cleared_push(source)
+    if case == "conflict":
+        write_json(source / "cycle_summary.json", dict(previous, starlight_after=1240))
+    first, other = _empty_entrance(), _empty_entrance()
+    amount = {"below": "302", "low": "450"}.get(case, "1100")
+    first["ocr_items"][-1]["text"] = amount
+    other["ocr_items"][-1]["text"] = "1101" if case == "changed" else amount
+    if case == "saved":
+        other["ocr_items"].append(dict(text="继续", cx=1280, cy=830))
+    frames = iter([_live("lobby"), _live("lobby"), _live("lobby", "镜像迷宫"), first, other])
+    monkeypatch.setattr(recovery, "inspect_screen", lambda **kw: (next(frames), 0))
+    monkeypatch.setattr(recovery, "current_game_start", lambda: 1)
+    monkeypatch.setattr(cycle, "confirmed_push_clear", lambda p, s, t: p == source and t == 1 and case != "no_receipt")
+    monkeypatch.setattr(cycle, "_lobby_snapshot", lambda *a: (81 if case == "debit" else 83, 9, 134, None))
+    monkeypatch.setattr(cycle, "_attach_stdout_logger", lambda: None)
+    monkeypatch.setenv("AALC_ISOLATED_DISPLAY", ":2")
+    actions = []
+
+    class StartFarm(Exception):
+        pass
+
+    def on_configure(*args):
+        raise StartFarm
+
+    auto = SimpleNamespace(input_handler=SimpleNamespace(prepare=lambda: None), take_screenshot=lambda: True,
+                           find_element=lambda *a, **kw: False, mouse_to_blank=lambda: None, sleep=lambda n: None,
+                           click_element=lambda target, **kw: actions.append(target) or True)
+    monkeypatch.setattr(cycle, "_load_runtime", lambda: dict(
+        auto=auto, np=None, ocr=None, cfg=SimpleNamespace(unsaved_set_value=on_configure),
+        screen=SimpleNamespace(init_handle=lambda: None), make_enkephalin_module=None, mirror_module=None,
+        Mirror=None, path_manager=SimpleNamespace(initialize_paths=lambda **kw: None),
+    ))
+    args = SimpleNamespace(display=":2", resume_in_place=False, out_dir=new, check_after_loss=None,
+                           check_after_clear=source, recover_from=None, min_modules=10, mode="farm_hard",
+                           team=2 if case == "wrong_team" else 1)
+    if case == "high":
+        assert cycle._run_cycle(args) == 0
+        assert read_json(new / "push_ready.json") == {"source": source.name, "balance": 1100}
+    else:
+        with pytest.raises(StartFarm if case == "low" else recovery.RecoveryDenied):
+            cycle._run_cycle(args)
+        assert not (new / "push_ready.json").exists()
+    assert actions == ([] if case in {"debit", "no_receipt", "wrong_team"}
+                       else ["home/drive_assets.png", "home/mirror_dungeons_assets.png"])
+    assert not (new / "last_progress.json").exists()
+
+
 @pytest.mark.parametrize("change", [
     dict(max_floor=10), dict(team=1), dict(telemetry={}), dict(telemetry={"defeats": 0}),
     dict(starlight_preset="value"), dict(modules_after=82), dict(entry_starlight=1099),
@@ -2003,15 +2063,16 @@ def test_failed_push_rechecks_low_balance_before_farming(tmp_path, monkeypatch, 
     assert actions == ["home/drive_assets.png", "home/mirror_dungeons_assets.png"]
 
 
+@pytest.mark.parametrize("clear", [True, False])
 @pytest.mark.parametrize("second", ["1233", "1100", "1234", "450", "conflict", "paused", "runner", "pending"])
-def test_high_balance_entrance_must_be_empty_and_match_before_fresh_push(tmp_path, monkeypatch, second):
-    loss = _failed_push(tmp_path)
+def test_high_balance_entrance_must_be_empty_and_match_before_fresh_push(tmp_path, monkeypatch, second, clear):
+    loss = _cleared_push(tmp_path) if clear else _failed_push(tmp_path)
     first, final = _empty_entrance(), _empty_entrance()
     first["ocr_items"][-1]["text"] = "1233"
     final["ocr_items"][-1]["text"] = second if second.isdigit() else "1233"
     if second == "conflict":
         final["ocr_items"].append(dict(text="终止探索", cx=1280, cy=860))
-    frames = iter([first, final])
+    frames = iter([final] if clear else [first, final])
     procs = iter([([], [123]), ([99] if second == "runner" else [], [123])])
     allowed = iter([True, second != "paused"])
     monkeypatch.setattr(farm, "inspect_screen", lambda **kw: (next(frames), 0))
@@ -2023,15 +2084,19 @@ def test_high_balance_entrance_must_be_empty_and_match_before_fresh_push(tmp_pat
     monkeypatch.setattr(farm.daily_schedule, "DailyPlan", lambda: SimpleNamespace(status=lambda: "pending"))
     launches = []
     monkeypatch.setattr(loop, "proceed", lambda: launches.append(True) or 0)
-    assert farm._return_to_push(loss, 1) == 0
-    assert launches == ([True] if second == "1233" else [])
+    kwargs = dict(verified_by_child=True, clear_balance=1100) if clear else {}
+    assert farm._return_to_push(loss, 1, **kwargs) == 0
+    assert launches == ([True] if second == ("1100" if clear else "1233") else [])
 
 
+@pytest.mark.parametrize("clear", [True, False])
 @pytest.mark.parametrize("issue", ["ready", "wrong_source", "changed", "started", "failed"])
-def test_verified_high_balance_probe_is_not_a_farm_attempt(monkeypatch, tmp_path, issue):
+def test_verified_high_balance_probe_is_not_a_farm_attempt(monkeypatch, tmp_path, issue, clear):
     source = tmp_path / "run_prior"
     source.mkdir()
-    _failed_push(source)
+    (_cleared_push if clear else _failed_push)(source)
+    monkeypatch.setattr(farm, "confirmed_push_clear", lambda p, s, t: clear and p == source)
+    monkeypatch.setattr(recovery, "current_game_start", lambda: 1)
     monkeypatch.setattr(farm, "OPS", tmp_path)
     monkeypatch.setattr(loop, "LOOP_DIR", tmp_path)
     monkeypatch.setattr(loop, "STATE_PATH", tmp_path / "state.json")
@@ -2042,12 +2107,12 @@ def test_verified_high_balance_probe_is_not_a_farm_attempt(monkeypatch, tmp_path
     monkeypatch.setattr(farm, "_return_to_push", lambda s, stamp, **kw: handoffs.append(kw) or 0)
 
     def child(argv, **kwargs):
-        assert argv[argv.index("--check-after-loss") + 1] == str(source)
+        assert argv[argv.index("--check-after-clear" if clear else "--check-after-loss") + 1] == str(source)
         assert argv[argv.index("--team") + 1] == "1"
         directory = tmp_path / str(argv[argv.index("--out-dir") + 1])
         write_json(directory / "push_ready.json",
                    dict(source="old" if issue == "wrong_source" else source.name,
-                        balance=1232 if issue == "changed" else 1233))
+                        balance=(1099 if clear else 1232) if issue == "changed" else (1140 if clear else 1233)))
         if issue == "started":
             write_json(directory / "last_progress.json", {"floor": 1})
         code = int(issue == "failed")
@@ -2055,21 +2120,25 @@ def test_verified_high_balance_probe_is_not_a_farm_attempt(monkeypatch, tmp_path
 
     monkeypatch.setattr(farm.subprocess, "Popen", child)
     assert farm.follow(source, loop.STATE_PATH.stat().st_mtime_ns) == 0
-    assert handoffs == ([{"verified_by_child": True}] if issue == "ready" else [])
+    expected = dict(verified_by_child=True, clear_balance=1140) if clear else dict(verified_by_child=True)
+    assert handoffs == ([expected] if issue == "ready" else [])
     assert not list(tmp_path.glob("farm_*/cycle_summary.json"))
 
 
+@pytest.mark.parametrize("clear", [True, False])
 @pytest.mark.parametrize("condition", [
     "ok", "changed", "remote", "busy", "wrong_game", "pending", "modal", "no_unit", "rejected", "timeout",
 ])
-def test_reviewed_loss_handoff_is_exclusive_and_pauses_before_launch(tmp_path, monkeypatch, condition):
+def test_reviewed_push_handoff_is_exclusive_and_pauses_before_launch(tmp_path, monkeypatch, condition, clear):
     import subprocess
 
     run, bundle = tmp_path / "run_one", tmp_path / "ticket" / "bundle.md"
     run.mkdir()
     bundle.parent.mkdir()
     bundle.touch()
-    _failed_push(run)
+    (_cleared_push if clear else _failed_push)(run)
+    monkeypatch.setattr(farm, "confirmed_push_clear", lambda p, s, t: clear and p == run)
+    monkeypatch.setattr(recovery, "current_game_start", lambda: 1)
     local = dict(run=run.name, mode="local", analysis="review")
     write_json(bundle.with_name("local-review.json"), local)
     state = dict(phase="WAIT_RESOURCES", ticket="ticket", run_dir=str(run), wait_reason="no route",

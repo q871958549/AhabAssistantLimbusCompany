@@ -9,7 +9,7 @@ from pathlib import Path
 
 from PIL import Image
 
-from scripts.ops.mirror_report import _receipt_dialog
+from scripts.ops.mirror_report import _receipt_dialog, receipt_balance
 from scripts.ops.mirror_state import read_json, write_json
 
 
@@ -102,6 +102,54 @@ def _opening_run(run, summary, earlier, window):
     if summary.get("start_floor") or (run / "resume_before.png").exists():
         return None
     return run
+
+
+def push_clear_candidate(summary):
+    """A paid final floor may be checked against a receipt, never treated as a balance."""
+    before, after = summary.get("modules_before"), summary.get("modules_after")
+    entry, paid = summary.get("entry_starlight"), summary.get("starlight_after")
+    return (summary.get("mode") == "endless_15f" and summary.get("team") == 2
+            and summary.get("starlight_preset") == "full_3" and summary.get("max_floor") == 15
+            and summary.get("outcome") == "completed" and not summary.get("error_detail")
+            and type(before) is int and type(after) is int and after >= 10 and before - after == 5
+            and type(entry) is int and entry >= 1100
+            and (paid is None or (type(paid) is int and paid >= max(30, entry - 930))))
+
+
+def confirmed_push_clear(run, summary, session_start):
+    """Require the same session's 15F receipt and lobby debit before probing an empty entrance."""
+    if not session_start or not push_clear_candidate(summary):
+        return False
+    try:
+        paid = summary.get("starlight_after")
+        report, progress = run / "cycle_summary.json", run / "last_progress.json"
+        receipt = run / ("reward_pending_total.png" if paid is None else "verified_reward.png")
+        lobby = run / "lobby_after.png"
+        paths = (progress, receipt, lobby, report)
+        if run.is_symlink() or any(p.is_symlink() or not p.is_file() for p in paths):
+            return False
+        fingerprints = [_digest(p) for p in paths]
+        beat = read_json(progress)
+        if (read_json(report) != summary or beat.get("floor") != 15
+                or beat.get("modules_before") != summary["modules_before"]
+                or not (session_start <= beat["started_at"] <= beat["last_progress_at"]
+                        <= progress.stat().st_mtime <= receipt.stat().st_mtime
+                        < lobby.stat().st_mtime <= report.stat().st_mtime)):
+            return False
+        award = _ocr(receipt)
+        if (not _receipt_dialog(*award, pending_total=paid is None)
+                or _field(award, 471, 843, 125, 33) != "15层[EXTREME]"
+                or _field(award, 474, 974, 90, 40) != "总进度"
+                or _field(award, 470, 1075, 90, 40) != "100%"
+                or (paid is not None and receipt_balance(*award, summary["entry_starlight"]) != paid)):
+            return False
+        home = _ocr(lobby)
+        return (_field(home, 922, 1282, 80, 36) == str(summary["modules_after"])
+                and _field(home, 1963, 1311, 70, 35) == "驾驶席"
+                and fingerprints == [_digest(p) for p in paths])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError) as exc:
+        logging.warning("十五层通关与扣款无法核对，保留现场 %s", exc)
+        return False
 
 
 def check_full_boost_candidate(run, summary, session_start):

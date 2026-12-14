@@ -851,7 +851,9 @@ def loss_candidate(summary):
     )
 
 
-def check_empty_entrance(summary, screen):
+def check_empty_entrance(summary, screen, *, after_clear=False):
+    from scripts.ops.mirror_credit import push_clear_candidate
+
     check_screen(screen)
     words = _words(screen)
     width, height = screen["image_size"]
@@ -860,7 +862,7 @@ def check_empty_entrance(summary, screen):
         and i["cx"] > width * 0.86 and 0.11 * height < i["cy"] < 0.20 * height
     ]
     if (
-        not loss_candidate(summary)
+        not (push_clear_candidate(summary) if after_clear else loss_candidate(summary))
         or screen["scene"] != "mirror_map"
         or screen.get("floor_hint") is not None
         or not {"西西弗之镜", "探索状态", "探索前", "进入"} <= set(words)
@@ -871,7 +873,11 @@ def check_empty_entrance(summary, screen):
     ):
         raise RecoveryDenied("未能确认空存档和余额，停止换队")
     amount = int(balances[0]["text"])
-    if summary["mode"] == "endless_15f":
+    if after_clear:
+        if (amount < max(30, summary["entry_starlight"] - 930)
+                or summary.get("starlight_after") not in (None, amount)):
+            raise RecoveryDenied("十五层通关后入口余额与回执不符，停止换队")
+    elif summary["mode"] == "endless_15f":
         # A defeat can leave the original opening balance intact. A low
         # balance allows farming, an unchanged one requires a new 15F preflight.
         opening = summary["entry_starlight"]
@@ -1008,8 +1014,8 @@ def _verify_prior_menu(source, out_dir, info, read_resources):
     info.update(landing_source=prior.name, landing_modules=modules, infinity_menu=True)
 
 
-def enter_save(auto, info, out_dir, display, *, after_loss=False):
-    """After a loss, only verify a fresh entrance. Otherwise require the matching save."""
+def enter_save(auto, info, out_dir, display, *, after_loss=False, after_clear=False):
+    """After a terminal run only verify a fresh entrance. Otherwise require the matching save."""
 
     def frame(stage):
         screen, rc = inspect_screen(display=display, save_path=out_dir / f"recover_{stage}.png", quiet=False)
@@ -1024,7 +1030,7 @@ def enter_save(auto, info, out_dir, display, *, after_loss=False):
         auto.mouse_to_blank()
         auto.sleep(2)
 
-    if not after_loss and info.get("infinity_menu"):
+    if not (after_loss or after_clear) and info.get("infinity_menu"):
         menu = frame("menu")
     else:
         lobby = frame("lobby")
@@ -1036,11 +1042,11 @@ def enter_save(auto, info, out_dir, display, *, after_loss=False):
         if menu["scene"] == "lobby":
             click("home/mirror_dungeons_assets.png")
             menu = frame("menu")
-    if after_loss:
-        balance = check_empty_entrance(info, menu)
+    if after_loss or after_clear:
+        balance = check_empty_entrance(info, menu, after_clear=after_clear)
         auto.sleep(0.5)
-        if check_empty_entrance(info, frame("empty")) != balance:
-            raise RecoveryDenied("战败后两次入口余额不一致，停止换队")
+        if check_empty_entrance(info, frame("empty"), after_clear=after_clear) != balance:
+            raise RecoveryDenied("两次入口余额不一致，停止换队")
         return balance
     check_save(info, menu, dialog=False)
     if _infinity_save(info, menu):
