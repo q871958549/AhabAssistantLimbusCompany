@@ -108,14 +108,15 @@ class EventHandling:
                 return None
             question = str(words[-1]).strip().replace("?", "？")
             affinity = str(words[-2]).strip()
+            mansion = question == "应该让谁完成？"
             if (any(k in "".join(map(str, words)) for k in ("确认", "是否", "取消", "放弃", "购买", "退出"))
-                    or question not in {"应该让谁去呢？", "让谁去交谈？", "让哪位罪人靠近？", "让哪位罪人带上礼物？"}
+                    or (not mansion and question not in {"应该让谁去呢？", "让谁去交谈？", "让哪位罪人靠近？", "让哪位罪人带上礼物？"})
                     or not affinity.endswith("有利") or not .90 <= float(scores[-1]) <= 1):
                 return None
-            if not .90 <= float(scores[-2]) <= 1:
+            if mansion or not .90 <= float(scores[-2]) <= 1:
                 # The icon before the pair can join the first word. Read
                 # only the printed names, never infer them from the icon.
-                if not .80 <= float(scores[-2]) < .90 or "/" not in affinity:
+                if not .80 <= float(scores[-2]) <= 1 or "/" not in affinity:
                     return None
                 strip = frame[round(245 * scale):round(349 * scale), round(1785 * scale):round(2120 * scale)]
                 if strip.ndim == 2:
@@ -125,6 +126,8 @@ class EventHandling:
                         or not .90 <= float(pair.scores[0]) <= 1):
                     return None
                 clean = str(pair.txts[0]).replace(" ", "")
+                if mansion and (clean != "色欲/暴食有利" or not affinity.replace(" ", "").endswith(clean)):
+                    return None
                 sin = r"(?:暴怒|色欲|怠惰|暴食|忧郁|傲慢|嫉妒)"
                 if (not re.fullmatch(f"{sin}/{sin}有利", clean)
                         or clean.partition("/")[2] != affinity.replace(" ", "").partition("/")[2]):

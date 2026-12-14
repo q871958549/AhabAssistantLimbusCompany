@@ -1499,8 +1499,9 @@ def test_event_watchdog_can_rejoin_only_a_live_unobstructed_narration(monkeypatc
         assert recovery.pending_event_ready(info, ":2", initial=first) is (change == "ok")
 
 
+@pytest.mark.parametrize("mansion", [True, False])
 @pytest.mark.parametrize("change", ["ok", "replaced", "moved", "unknown", "still", "weak", "choice", "question"])
-def test_moving_preselection_requires_matching_question_and_affinity(monkeypatch, tmp_path, change):
+def test_moving_preselection_requires_matching_question_and_affinity(monkeypatch, tmp_path, change, mansion):
     _stale_check_fixture(tmp_path)
     monkeypatch.setattr(recovery, "current_game_start", lambda: 30)
     info = recovery.checkpoint(tmp_path, "endless_15f", 2, "full_3")
@@ -1509,6 +1510,12 @@ def test_moving_preselection_requires_matching_question_and_affinity(monkeypatch
         ("00:00:07:08", 272, 284, .98), ("REC", 1220, 282, .99),
         ("必嫉妒/暴食有利", 1885, 298, .88), ("应该让谁去呢？", 1873, 390, .99), ("SKIP", 2271, 1295, .99),
     ]]
+    if mansion:
+        first["ocr_items"][2].update(text="馨必色欲/暴食有利", score=.8198)
+        first["ocr_items"][3]["text"] = "应该让谁完成？"
+        other = [dict(i) for i in first["ocr_items"]]
+        other[3]["text"] = "应该让谁去呢？"
+        assert recovery._moving_intro(dict(first, ocr_items=other)) is None
     items = [dict(item) for item in first["ocr_items"]]
     if change != "still":
         items[0]["text"] = "00:00:07:25"
@@ -2654,6 +2661,29 @@ def test_intro_question_requires_clear_margin_known_header_and_clock(monkeypatch
         txts=labels, scores=[.89 if case == "low_score" else .98] * len(labels)))
     monkeypatch.setattr(type(event_handling), "intro_clock", staticmethod(lambda _: None if case == "frozen" else 5215))
     assert event_handling.check_question(image) == (("应该让谁去呢？", "忧郁/嫉妒有利", 5215) if case == "ok" else None)
+
+
+@pytest.mark.parametrize("heading,score,crop,valid", [
+    ("茗必色欲/暴食有利", .84, "色欲/暴食有利", True),
+    ("基必色欲/暴食有利", .84, "色欲/暴食有利", True),
+    ("色欲/暴食有利", .98, "色欲/暴食有利", True),
+    ("色欲/暴食有利", .98, "嫉妒/暴食有利", False),
+    ("嫉妒/暴食有利", .88, "色欲/暴食有利", False),
+    ("茗必色欲/暴食有利", .79, "色欲/暴食有利", False),
+    ("确认色欲/暴食有利", .91, "色欲/暴食有利", False),
+])
+def test_mansion_check_needs_matching_printed_pair(monkeypatch, heading, score, crop, valid):
+    import numpy as np
+
+    from module.ocr import ocr
+    from tasks.event import event_handling
+
+    reads = iter([SimpleNamespace(txts=[heading, "应该让谁完成?"], scores=[score, .99]),
+                  SimpleNamespace(txts=[crop], scores=[.97])])
+    monkeypatch.setattr(ocr, "run", lambda _: next(reads))
+    monkeypatch.setattr(type(event_handling), "intro_clock", staticmethod(lambda _: 1484))
+    result = event_handling.check_question(np.zeros((1440, 2560), dtype=np.uint8))
+    assert result == (("应该让谁完成？", "色欲/暴食有利", 1484) if valid else None)
 
 
 @pytest.mark.parametrize("value,score,valid", [

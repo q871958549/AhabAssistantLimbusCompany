@@ -521,6 +521,7 @@ def _moving_intro(screen):
     clock = None
     lines = []
     affinity = question = None
+    mansion_icons = False
     for item in screen["ocr_items"]:
         label = item["text"].replace(" ", "")
         x, y = item["cx"] * 2560 / w, item["cy"] * 1440 / h
@@ -530,6 +531,13 @@ def _moving_intro(screen):
         # This only permits a second observation and resuming the controller.
         # The action path independently crops the names on fresh frames.
         if 1680 < x < 2050 and 252 < y < 335 and affinity is None:
+            # The mansion's two icons joined both names in the full-screen read.
+            # Only this prompt can use that observation. The action path checks
+            # the printed names independently on two new frames.
+            if label == "馨必色欲/暴食有利" and .80 <= (item.get("score") or 0) <= 1:
+                mansion_icons = True
+                affinity = "色欲/暴食有利"
+                continue
             sin = r"(?:暴怒|色欲|怠惰|暴食|忧郁|傲慢|嫉妒)"
             pair = re.fullmatch(rf"[一-鿿]?({sin}/{sin}有利)", label)
             if not pair or not .85 <= (item.get("score") or 0) <= 1:
@@ -556,7 +564,11 @@ def _moving_intro(screen):
     if rec != 1 or skip != 1 or clock is None:
         return None
     if question is not None or affinity is not None:
-        if (lines or not affinity or question not in {"应该让谁去呢？", "让谁去交谈？", "让哪位罪人靠近？", "让哪位罪人带上礼物？"}):
+        if lines or not affinity:
+            return None
+        if question == "应该让谁完成？":
+            return ((question, affinity), clock) if affinity == "色欲/暴食有利" else None
+        if mansion_icons or question not in {"应该让谁去呢？", "让谁去交谈？", "让哪位罪人靠近？", "让哪位罪人带上礼物？"}:
             return None
         return (question, affinity), clock
     text = "".join(lines)
