@@ -639,7 +639,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
         else:
             recovery.check_screen(initial)
             if initial["scene"] != "lobby":
-                if not recovery.same_battle(resume, initial, recovery.current_game_start()):
+                if not recovery.verify_surviving_battle(resume, initial, out_dir, args.display):
                     raise recovery.RecoveryDenied("未确认同一局战斗或空闲大厅")
                 args.resume_in_place = True
                 modules_before = resume["modules_before"]

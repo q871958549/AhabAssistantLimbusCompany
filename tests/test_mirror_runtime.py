@@ -823,6 +823,63 @@ def test_in_place_continuation_requires_same_session_and_wave(tmp_path):
     assert not recovery.same_battle(info, dict(screen, scene="unknown"), 90)
 
 
+@pytest.mark.parametrize("issue", ["ok", "conflict", "expired", "new", "turn", "wave", "changed", "missing", "danger"])
+def test_recheck_missing_wave_requires_two_matching_live_reads(monkeypatch, tmp_path, issue):
+    _checkpoint(tmp_path, outcome="stuck_battle_timeout")
+    info = recovery.checkpoint(tmp_path, "farm_hard", 1, "value")
+    screen = _live("battle", "WAVE", "TURN", "胜率")
+    if issue == "conflict":
+        screen["wave_hint"] = "WAVE 2/2"
+    starts = iter([110 if issue == "new" else 90, 101 if issue == "expired" else 90])
+    monkeypatch.setattr(recovery, "current_game_start", lambda: next(starts))
+    captures = []
+
+    def inspect(*, save_path, **kw):
+        captures.append(save_path)
+        return dict(screen, saved_path=str(save_path), danger_flags=["modal"] if issue == "danger" else []), 0
+
+    first = ("WAVE 1/1", 31)
+    other = {"turn": ("WAVE 1/1", 32), "wave": ("WAVE 1/2", 31),
+             "changed": ("WAVE 1/1", 30), "missing": None}.get(issue, first)
+    reads = iter([first, other])
+    monkeypatch.setattr(recovery, "inspect_screen", inspect)
+    monkeypatch.setattr(recovery, "_battle_hud", lambda path: next(reads))
+    if issue == "danger":
+        with pytest.raises(recovery.RecoveryDenied):
+            recovery.verify_surviving_battle(info, screen, tmp_path, ":2")
+        return
+    assert recovery.verify_surviving_battle(info, screen, tmp_path, ":2") == (issue == "ok")
+    assert info.get("verified_hud") == (list(first) if issue == "ok" else None)
+    if issue == "ok":
+        assert len(set(captures)) == 2
+    if issue in ("conflict", "new"):
+        assert not captures
+
+
+def test_battle_hud_requires_unambiguous_labeled_rows(monkeypatch, tmp_path):
+    from PIL import Image
+
+    from scripts.ops import inspect_screen
+
+    shot = tmp_path / "battle.png"
+    Image.new("RGB", (2560, 1440)).save(shot)
+    items = [dict(text=t, score=.99) for t in ("WAVE", "1/1", "TURN", "10")]
+
+    def recognize(crop, **kw):
+        assert crop.size == (236, 195)
+        return items
+
+    monkeypatch.setattr(inspect_screen, "_run_ocr_on_image", recognize)
+    assert recovery._battle_hud(shot) == ("WAVE 1/1", 10)
+    items[0]["text"] = "ENEMY"
+    assert recovery._battle_hud(shot) is None
+    items[0].update(text="WAVE", score=.89)
+    assert recovery._battle_hud(shot) is None
+    items[0]["score"] = .99
+    items.append(dict(text="9", score=.99))
+    assert recovery._battle_hud(shot) is None
+
+
 def test_reload_after_loss_respects_pause_and_never_relaunches_existing_game(monkeypatch, tmp_path):
     calls = []
     monkeypatch.setattr(loop, "STATE_PATH", tmp_path / "coordinator.json")

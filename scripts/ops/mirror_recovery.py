@@ -536,6 +536,62 @@ def same_battle(info, screen, game_start):
     return screen.get("wave_hint") == f"WAVE {marker[0]}/{marker[1]}"
 
 
+def _battle_hud(path):
+    """The full-screen OCR can keep WAVE and TURN but drop the fraction between them."""
+    from PIL import Image
+
+    from scripts.ops.inspect_screen import _run_ocr_on_image
+
+    try:
+        with Image.open(path) as image:
+            w, h = image.size
+            if h < 720 or abs(w / h - 16 / 9) > .02:
+                return None
+            crop = image.crop((0, 0, round(236 * h / 1440), round(195 * h / 1440)))
+            items = _run_ocr_on_image(crop, quiet=False)
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if len(items) != 4 or any(not .90 <= (item.get("score") or 0) <= 1 for item in items):
+        return None
+    wave, fraction, turn, number = (item["text"].strip() for item in items)
+    if (wave != "WAVE" or turn != "TURN" or not re.fullmatch(r"[1-9]/[1-9]", fraction)
+            or not re.fullmatch(r"[1-9][0-9]{0,2}", number)):
+        return None
+    return f"WAVE {fraction}", int(number)
+
+
+def verify_surviving_battle(info, initial, out_dir, display):
+    """Recheck a missing wave only. Never override conflicting or unsafe evidence."""
+    start = current_game_start()
+    if same_battle(info, initial, start):
+        return True
+    marker = info.get("last_wave_turn")
+    if (not start or start > (info.get("started_at") or 0) or (info.get("modules_before") or 0) < 10
+            or info.get("last_scene") not in {"battle", "extreme_battle"}
+            or initial.get("wave_hint") is not None or initial["scene"] != "battle"
+            or initial.get("floor_hint") not in (None, info["floor"])
+            or not isinstance(marker, (list, tuple)) or len(marker) != 3
+            or not all(type(n) is int and n >= 1 for n in marker) or marker[0] > marker[1]):
+        return False
+    previous = None
+    for i in (1, 2):
+        path = out_dir / f"recover_battle_{i}.png"
+        screen, rc = inspect_screen(display=display, save_path=path, quiet=False)
+        if rc or screen.get("saved_path") != str(path):
+            return False
+        check_screen(screen)
+        hud = _battle_hud(path)
+        if (not hud or (previous and previous != hud) or hud[1] not in (marker[2], marker[2] + 1)
+                or screen.get("wave_hint") not in (None, hud[0])
+                or not same_battle(info, dict(screen, wave_hint=hud[0]), start)):
+            return False
+        previous = hud
+    if current_game_start() != start:
+        return False
+    info["verified_hud"] = list(previous)
+    return True
+
+
 def current_game_start():
     from scripts.ops.watchdog_mirror import scan_procs
 
