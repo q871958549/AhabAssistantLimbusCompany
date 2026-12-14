@@ -785,7 +785,25 @@ def verify_in_place_shop(source, out_dir, info, initial, display, *, read_resour
             or not info["interrupted_at"] <= previous["menu_verified_at"] <= time.time()
             or not all((prior / f"recover_{name}.png").is_file() for name in ("menu", "dialog", "after"))):
         raise RecoveryDenied("上次继续记录与当前商店不一致")
-    modules = _landing_modules(prior, info, previous["menu_verified_at"], read_resources)
+    if previous.get("landing_source"):
+        # The immediately preceding attempt confirmed the menu but never went
+        # through the lobby. Its own predecessor holds the two module readings.
+        lobby = _previous_run(prior)
+        if (not lobby or lobby.name != previous["landing_source"] or _previous_run(lobby) != source
+                or previous.get("infinity_menu") is not True
+                or stopped.get("error_detail") != "继续后未确认原局落点"):
+            raise RecoveryDenied("原店续局入口记录不连续")
+        saved, rc = inspect_screen(image_path=prior / "recover_menu.png", no_save=True)
+        if rc or saved.get("source") != "offline_image" or saved.get("danger_flags"):
+            raise RecoveryDenied("未确认上次入口画面")
+        checked = dict(info)
+        _save_fields(checked, saved, dialog=False)
+        _verify_prior_menu(source, prior, checked, read_resources)
+        modules = checked["landing_modules"]
+        if modules != previous.get("landing_modules"):
+            raise RecoveryDenied("上次入口模块数与大厅不符")
+    else:
+        modules = _landing_modules(prior, info, previous["menu_verified_at"], read_resources)
     second, rc = inspect_screen(display=display, save_path=out_dir / "recover_after.png", quiet=False)
     if rc or not _returned_to_shelf(info, second):
         raise RecoveryDenied("原店第二次经费或画面核对失败")
@@ -796,8 +814,14 @@ def verify_in_place_shop(source, out_dir, info, initial, display, *, read_resour
 def verify_in_place_menu(source, out_dir, info, initial, *, read_resources):
     """A previous build could stop at the Infinity entrance before opening the dialog."""
     check_save(info, initial, dialog=False)
+    if not _infinity_save(info, initial):
+        raise RecoveryDenied("未核实无限镜牢当前主题")
+    _verify_prior_menu(source, out_dir, info, read_resources)
+
+
+def _verify_prior_menu(source, out_dir, info, read_resources):
     prior = _previous_run(out_dir)
-    if (not _infinity_save(info, initial) or not prior or _previous_run(prior) != source
+    if (not prior or _previous_run(prior) != source
             or not (current_game_start() or math.inf) <= (info.get("started_at") or 0)
             or info.get("last_scene") != "shop" or info.get("skip_skill_floor") != info["floor"]
             or type(info.get("interrupted_at")) not in (float, int) or type(info.get("modules_before")) is not int):
@@ -882,6 +906,12 @@ def enter_save(auto, info, out_dir, display, *, after_loss=False):
                 record_resume(info, out_dir, "shop")
                 return
             check_screen(d)
+            # A battle tip about passive skills can match the detail drawer.
+            # Wait for the landing without clicking or closing anything.
+            text = "".join(_words(d)).replace(" ", "")
+            if d["scene"] == "battle_detail_drawer" and "战斗小贴士" in text and "NOWLOADING" in text.upper():
+                auto.sleep(1)
+                continue
             landed = d["scene"] == "mirror_map" and d.get("floor_hint") == info["floor"] and "探索状态" not in _words(d)
             if landed or (d["scene"] == "battle" and d.get("wave_hint")):
                 record_resume(info, out_dir, d["scene"])

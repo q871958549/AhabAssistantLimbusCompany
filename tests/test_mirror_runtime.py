@@ -745,7 +745,7 @@ def test_15f_already_entered_shop_never_resubmits_continue(tmp_path, monkeypatch
     assert verified["landing_modules"] == 100 and verified["modules_before"] == info["modules_before"]
 
 
-@pytest.mark.parametrize("issue", [None, "never_visible", "wrong", "modal", "other_owner"])
+@pytest.mark.parametrize("issue", [None, "never_visible", "wrong", "modal", "other_owner", "loading_tip", "drawer"])
 def test_restore_15f_waits_only_for_missing_shelf_balance_without_another_click(tmp_path, monkeypatch, issue):
     _full_refusal(tmp_path)
     info = recovery.checkpoint(tmp_path, "endless_15f", 2, "full_3")
@@ -760,6 +760,9 @@ def test_restore_15f_waits_only_for_missing_shelf_balance_without_another_click(
         fade["processes"]["ops_runners"].append(345)
     if issue == "wrong":
         fade["ocr_items"].append(dict(text="2091", cx=1199, cy=273, score=.99))
+    if issue in ("loading_tip", "drawer"):
+        fade = _live("battle_detail_drawer", "被动技能", "战斗小贴士",
+                     "NOW LOADING..." if issue == "loading_tip" else "浏览图鉴")
     frames = iter([_live("lobby"), _live("lobby"), menu, dialog] +
                   [fade] * (8 if issue == "never_visible" else 1) + [_sold_shelf()])
     monkeypatch.setattr(recovery, "inspect_screen", lambda **kw: (next(frames), 0))
@@ -769,7 +772,7 @@ def test_restore_15f_waits_only_for_missing_shelf_balance_without_another_click(
         click_element=lambda t, **kw: calls.append(t) or True,
         sleep=lambda n: None, mouse_click=lambda *xy: calls.append(xy), mouse_to_blank=lambda: None,
     )
-    if issue:
+    if issue not in (None, "loading_tip"):
         with pytest.raises(recovery.RecoveryDenied):
             recovery.enter_save(auto, info, tmp_path, ":2")
         assert "confirmed_at" not in read_json(tmp_path / "recovery.json")
@@ -1037,6 +1040,59 @@ def test_rejected_infinity_entrance_checks_the_adjacent_attempt_before_entering(
     recovery.enter_save(auto, info, target, ":2")
     assert calls == ["mirror/road_to_mir/enter_assets.png", (1281, 796)]
     assert info["resumed_scene"] == "shop"
+
+
+@pytest.mark.parametrize("case", ["ok", "other_attempt", "wrong_amount", "chained", "different_store", "no_lobby"])
+def test_loaded_shop_uses_original_lobby_receipts_without_another_continue(tmp_path, monkeypatch, case):
+    from PIL import Image
+
+    source, lobby, prior, target = (tmp_path / f"run_20261214_{suffix}" for suffix in
+                                   ("230817", "231415", "231835", "232106"))
+    info = dict(mode="endless_15f", team=2, floor=8, entry_starlight=500, confirmed_pack="20区的奇迹复刻",
+                last_scene="shop", skip_skill_floor=8, started_at=80, last_progress_at=90, interrupted_at=100,
+                modules_before=107, skill_balance=2331)
+    for path in (source, lobby, prior, target):
+        path.mkdir()
+    write_json(lobby / "cycle_summary.json", dict(mode=info["mode"], team=2, outcome="recovery_denied",
+                                                 error_detail="无法核实同一困难镜牢存档"))
+    for name in ("lobby_before", "recover_lobby", "recover_menu"):
+        if name != "recover_lobby" or case != "no_lobby":
+            Image.new("L", (3, 3)).save(lobby / f"{name}.png")
+    write_json(prior / "cycle_summary.json", dict(mode=info["mode"], team=2, outcome="recovery_denied",
+                                                 error_detail="继续后未确认原局落点"))
+    write_json(prior / "recovery.json", dict(info, menu_verified_at=520, continue_position=[1281, 796],
+                                             landing_modules=110 if case == "wrong_amount" else 109,
+                                             infinity_menu=True, landing_source=lobby.name if case != "chained" else "x"))
+    for part in ("menu", "dialog", "after"):
+        (prior / f"recover_{part}.png").touch()
+    if case == "other_attempt":
+        (tmp_path / "run_20261214_231500").mkdir()
+    monkeypatch.setattr(recovery, "current_game_start", lambda: 10)
+    frames = []
+
+    def read(**kwargs):
+        if "image_path" in kwargs:
+            return _infinity_screen() | {"source": "offline_image"}, 0
+        frames.append(kwargs["save_path"])
+        shelf = _sold_shelf()
+        if case == "different_store":
+            shelf["ocr_items"][-3]["text"] = "1220"
+        return shelf, 0
+
+    monkeypatch.setattr(recovery, "inspect_screen", read)
+
+    def verify():
+        recovery.verify_in_place_shop(source, target, info, _sold_shelf(), ":2",
+                                      read_resources=lambda _: (109, 5, 134, None))
+
+    if case == "ok":
+        verify()
+        assert info["landing_modules"] == 109 and info["resumed_scene"] == "shop"
+        assert frames == [target / "recover_after.png"]
+    else:
+        with pytest.raises(recovery.RecoveryDenied):
+            verify()
+        assert not (target / "recovery.json").exists()
 
 
 def test_in_place_continuation_requires_same_session_and_wave(tmp_path):

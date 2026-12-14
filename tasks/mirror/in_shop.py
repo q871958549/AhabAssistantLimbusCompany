@@ -738,13 +738,16 @@ class Shop:
         return self._observed_shop_balance()
 
     @staticmethod
-    def _shop_field(box):
+    def _shop_field(box, *, skill_stock=False):
         """Read a single field on the existing shop frame, without another capture."""
         scale = cfg.set_win_size / 1440
         roi = tuple(round(v * scale) for v in box)
         if auto.screenshot is None or roi[2] > auto.screenshot.width or roi[3] > auto.screenshot.height:
             return ""
         texts = auto.get_text_from_screenshot(roi)
+        # Only a stock read may discard this exact ornament, never a price.
+        if skill_stock and texts and len(texts) == 2 and texts[0] == "口":
+            texts = texts[1:]
         return str(texts[0]).replace(" ", "").strip() if texts and len(texts) == 1 else ""
 
     class RestartGame(Exception):
@@ -2856,13 +2859,13 @@ class Shop:
         """An unavailable S1 cannot produce a 1→3 quote. Leave only a known, unchanged choice page."""
         # The left ornament can be read as a separate 口 beside SKILL1x0.
         stock = (1210, 250, 1378, 318)
-        if self._shop_field(stock).upper() not in {"SKILL1X0", "SKILL1×0"}:
+        if self._shop_field(stock, skill_stock=True).upper() not in {"SKILL1X0", "SKILL1×0"}:
             return False
         title_box = (438, 206, 1090, 338)
         title = self._shop_field(title_box)
         if (not re.fullmatch(r"替换[一-鿿·]{1,12}的技能", title) or auto.take_screenshot() is None
                 or self._shop_field(title_box) != title
-                or self._shop_field(stock).upper() not in {"SKILL1X0", "SKILL1×0"}
+                or self._shop_field(stock, skill_stock=True).upper() not in {"SKILL1X0", "SKILL1×0"}
                 or self._shop_field((1540, 1041, 1725, 1127)) != "确认"
                 or self._shop_field((947, 1040, 1187, 1127)) != "取消"):
             return True

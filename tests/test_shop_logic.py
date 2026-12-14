@@ -2014,6 +2014,23 @@ def test_empty_s1_never_opens_the_disabled_quote(monkeypatch, tmp_path, issue, s
     assert shop.replacement == 0
 
 
+@pytest.mark.parametrize("tokens,skip", [
+    (["口", "SKILL 1x0"], True), (["0", "SKILL1x0"], False), (["口", "SKILL1x2"], False),
+    (["口", "SKILL1x0", "SKILL2x2"], False), (["SKILL 1x0", "口"], False),
+])
+def test_only_s1_stock_can_ignore_a_leading_square(monkeypatch, tmp_path, tokens, skip):
+    _, shop, auto, clicks, _, _ = _load_in_shop(monkeypatch)
+    fields, _ = _two_skill_panels(shop, auto, monkeypatch, tmp_path)
+    fields[(1540, 1041, 1725, 1127)] = "确认"
+    fields[(947, 1040, 1187, 1127)] = "取消"
+    stock = (1210, 250, 1378, 318)
+    monkeypatch.setattr(auto, "get_text_from_screenshot", lambda box: tokens if box == stock else [fields[box]])
+    auto.screenshots_queue = [auto.screenshot]
+    assert shop._shop_field(stock) == ""
+    assert shop._skip_exhausted_skill() is skip
+    assert clicks == ([(1067, 1084)] if skip else [])
+
+
 def test_available_s1_search_keeps_the_verified_purchase_path(monkeypatch, tmp_path):
     _, shop, auto, clicks, buttons, _ = _load_in_shop(monkeypatch)
     fields, asset = _two_skill_panels(shop, auto, monkeypatch, tmp_path)
