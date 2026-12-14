@@ -1098,6 +1098,49 @@ def test_reload_after_loss_respects_pause_and_never_relaunches_existing_game(mon
     assert calls == ["login"]
 
 
+@pytest.mark.parametrize("case", [
+    "battle", "skill", "busy", "changed", "other_controller", "foreign", "multiple", "no_game", "wrong_team",
+    "daily", "ordinary_timeout",
+])
+def test_reviewed_live_recovery_does_not_consume_an_extra_timer_tick(tmp_path, monkeypatch, case):
+    source = tmp_path / "run_1"
+    if case == "skill":
+        _full_refusal(source)
+    elif case == "daily":
+        write_json(source / "cycle_summary.json", dict(mode="endless_15f", outcome="daily_pending"))
+    else:
+        _checkpoint(source, mode="endless_15f", team=1 if case == "wrong_team" else 2,
+                    outcome="timeout" if case == "ordinary_timeout" else "stuck_battle_timeout")
+    state = dict(phase="RUNNING", run_dir=str(source))
+    saves, launches = [], []
+    monkeypatch.setattr(loop, "LOOP_DIR", tmp_path)
+    monkeypatch.setattr(loop, "load_state", lambda: state)
+    monkeypatch.setattr(loop, "save_state", lambda current: saves.append(current.copy()))
+    monkeypatch.setattr(loop, "log", lambda *a: None)
+    monkeypatch.setattr(loop, "notify_executor", lambda *a: None)
+    monkeypatch.setattr(loop, "game_in_loop_scope", lambda games: case != "foreign")
+    games = {"no_game": [], "multiple": [888, 889]}.get(case, [888])
+    probes = iter([([], games), ([11] if case == "other_controller" else [], [887] if case == "changed" else games)])
+    monkeypatch.setattr(loop.wd, "scan_procs", lambda: next(probes))
+
+    def launch(current):
+        assert (source / "review-case.json").is_file()
+        assert saves[-1]["phase"] == "STARTING" and saves[-1]["recover_from"] == str(source)
+        launches.append(current["recover_from"])
+        if case == "busy":
+            return False
+        current.update(phase="RUNNING", run_dir=str(tmp_path / "run_2"))
+        current.pop("recover_from")
+        loop.save_state(current)
+        return True
+
+    monkeypatch.setattr(loop, "_launch_runner", launch)
+    assert loop.tick() == 0
+    assert launches == ([str(source)] if case in ("battle", "skill", "busy") else [])
+    assert saves[-1]["phase"] == ("RUNNING" if case in ("battle", "skill") else
+                                  "STALLED" if case == "wrong_team" else "STARTING")
+
+
 @pytest.mark.parametrize("outcome", ["timeout", "game_lost", "display_lost"])
 def test_15f_recovery_can_only_reuse_a_checked_attempt(tmp_path, monkeypatch, outcome):
     run = tmp_path / "run_a"

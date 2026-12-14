@@ -1096,6 +1096,15 @@ def tick() -> int:
         save_state(state)
         if new_phase == "HANDOFF":
             handoff(state, now)
+        elif (new_phase == "STARTING" and not runners and len(games) == 1
+              and state.get("recover_from") and state["recover_from"] == state.get("run_dir")
+              and str(state.get("previous_issue", "")).startswith(("stuck_battle_timeout:F",
+                                                                  "exception:SkillQuoteRejected:F"))
+              and game_in_loop_scope(games) and wd.scan_procs() == ([], games)):
+            # The checkpoint and its review were just saved under loop.lock.
+            # Keep STARTING on contention. The child still verifies the live
+            # HUD or save and takes the normal exclusive controller lock.
+            _launch_runner(state)
         return 0
 
     if phase == "COOLDOWN":
