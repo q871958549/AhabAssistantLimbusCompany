@@ -157,7 +157,28 @@ class EventHandling:
             return False
         scale = cfg.set_win_size / 1440
         box = tuple(round(v * scale) for v in (2090, 1196, 2446, 1383))
-        return cls.check_result_visible(controller) and controller.get_text_from_screenshot(box) == ["继续"]
+        if controller.get_text_from_screenshot(box) != ["继续"]:
+            return False
+        return cls.check_result_visible(controller) or cls._gift_result_visible(controller, scale)
+
+    @staticmethod
+    def _gift_result_visible(controller, scale):
+        # A direct gift has no sinner check. The pause overlay can leave the
+        # Continue button visible, but dims the title and covers the receipt.
+        image = getattr(controller, "screenshot", None)
+        if not isinstance(image, Image.Image) or image.size != (round(2560 * scale), round(1440 * scale)):
+            return False
+        title = tuple(round(v * scale) for v in (1396, 185, 1679, 316))
+        ink = np.asarray(image.crop(title).convert("L"))
+        if np.count_nonzero(ink > 180) < .02 * ink.size or controller.get_text_from_screenshot(title) != ["结果"]:
+            return False
+        box = tuple(round(v * scale) for v in (1371, 578, 2328, 735))
+        lines = controller.get_text_from_screenshot(box)
+        if not lines or len(lines) != 1:
+            return False
+        text = str(lines[0]).replace(" ", "")
+        return bool(re.fullmatch(r"获得E\.G\.O饰品[一-鿿·]{2,18}[！!]", text)
+                    and not any(k in text for k in ("确认", "是否", "购买", "消耗", "放弃", "取消")))
 
     def decision_event_handling(self) -> bool:
         """选择成功率最高的罪人；模板和 OCR 都失败时仍能安全轮换兜底。"""

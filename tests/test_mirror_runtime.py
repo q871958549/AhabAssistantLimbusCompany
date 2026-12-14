@@ -2334,6 +2334,32 @@ def test_only_finished_event_and_continue_together_allow_redispatch(monkeypatch,
     assert event_handling.check_continue_visible(controller) is expected
 
 
+@pytest.mark.parametrize("height", [720, 1080, 1440])
+@pytest.mark.parametrize("case", ["gift", "button", "title", "template", "empty", "extra", "purchase", "dim", "size"])
+def test_direct_gift_requires_lit_result_heading_receipt_and_continue(monkeypatch, height, case):
+    from PIL import Image
+
+    from tasks.event import event_handling
+    from tasks.mirror import mirror
+
+    monkeypatch.setattr(mirror.cfg, "set_win_size", height)
+    scale = height / 1440
+    gift = ["获得E.G.O饰品 锐利的针与线！"]
+    values = {
+        round(2090 * scale): ["继续" if case != "button" else "取消"],
+        round(1396 * scale): ["结果" if case != "title" else "选择"],
+        round(1371 * scale): {"empty": [], "extra": gift + ["取消"],
+                              "purchase": ["获得E.G.O饰品确认购买！"]}.get(case, gift),
+    }
+    size = (round(2560 * scale), height + int(case == "size"))
+    controller = SimpleNamespace(
+        screenshot=Image.new("L", size, 70 if case == "dim" else 210),
+        find_element=lambda name, **kw: (2262, 1294) if case != "template" else None,
+        get_text_from_screenshot=lambda box: values.get(box[0], []),
+    )
+    assert event_handling.check_continue_visible(controller) is (case == "gift")
+
+
 def test_lobby_recovery_returns_a_completed_check_to_the_mirror_without_esc(monkeypatch):
     import importlib
 
