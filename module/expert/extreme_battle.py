@@ -2961,7 +2961,9 @@ def run_extreme_battle(
             consec_hopeless_turns=consec_hopeless_turns,
             prev_turn_all_unmitigated=prev_turn_all_unmitigated,
         )
-        if hopeless_reason is not None:
+        # On the final floor, one obstructed board can look like a collapse.
+        # Keep playing to a real result under the existing battle deadlines.
+        if hopeless_reason is not None and summary.floor != 15:
             log.warning(
                 f"[ExtremeBattle F{summary.floor} T{turn}] 判定毫无胜率({hopeless_reason})，"
                 "禁止使用E.G.O垂死挣扎，直接放弃并结算"
@@ -3437,7 +3439,7 @@ def run_extreme_battle(
                     forensic_frame,
                     anom_dir / f"unmitigated_clash_f{summary.floor}_t{turn}_{int(time.time())}.jpg",
                 )
-            if len(bad_cols) == len(cols) and len(bad_cols) >= 4 and ego_failed_streak >= 2:
+            if summary.floor != 15 and len(bad_cols) == len(cols) and len(bad_cols) >= 4 and ego_failed_streak >= 2:
                 log.warning(
                     f"[ExtremeBattle F{summary.floor} T{turn}] 全槽劣势且连续{ego_failed_streak}次E.G.O无法逆转，"
                     "中止垂死挣扎，直接放弃并结算"

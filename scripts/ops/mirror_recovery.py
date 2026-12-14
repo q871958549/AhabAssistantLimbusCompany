@@ -530,6 +530,47 @@ def _save_fields(info, screen, *, dialog):
     return buttons[0]
 
 
+def recheck_exit_balance(run_dir, summary):
+    """Re-read a late lobby transition without rewriting the report or inferring any rewards."""
+    from PIL import Image
+
+    from scripts.ops.inspect_screen import _run_ocr_on_image
+
+    if (summary.get("mode") != "endless_15f" or summary.get("outcome") != "hopeless_forfeit_failed"
+            or summary.get("modules_after") is not None or summary.get("starlight_after") is not None
+            or summary.get("modules_consumed") is not None or summary.get("error_detail")):
+        return summary
+    frame = run_dir / "unverified_after.png"
+    try:
+        ended = time.mktime(time.strptime(summary["timestamp"], "%Y-%m-%d %H:%M:%S"))
+        if frame.is_symlink() or abs(frame.stat().st_mtime - ended) > 3:
+            return summary
+        screen, rc = inspect_screen(image_path=frame, no_save=True)
+        if (rc or screen.get("source") != "offline_image" or screen.get("scene") != "lobby"
+                or screen.get("danger_flags") or screen.get("capture_error")
+                or not {"驾驶席", "玻璃窗", "背包", "LUNACY"} <= set(_words(screen))
+                or any(t in "".join(_words(screen)) for t in ("购买", "退出游戏", "取消", "确认", "放弃"))):
+            return summary
+        with Image.open(frame) as image:
+            w, h = image.size
+            if h < 720 or abs(w / h - 16 / 9) > .02:
+                return summary
+            region = tuple(round(v * h / 1440) for v in (840, 1240, 1020, 1325))
+            digits = _run_ocr_on_image(image.convert("RGB").crop(region))
+        values = [i for i in screen["ocr_items"] if region[0] <= i["cx"] <= region[2]
+                  and region[1] <= i["cy"] <= region[3]]
+        narrow = [i for i in digits if re.search(r"[0-9]", i["text"])]
+        if (len(values) != 1 or len(narrow) != 1
+                or not all(.90 <= (i.get("score") or 0) <= 1 for i in values + narrow)
+                or not re.fullmatch(r"[0-9]{1,4}", values[0]["text"])
+                or values[0]["text"] != narrow[0]["text"]):
+            return summary
+        checked = dict(summary, modules_after=int(values[0]["text"]))
+        return checked if loss_candidate(checked) else summary
+    except (OSError, KeyError, ValueError, TypeError, RuntimeError, OverflowError):
+        return summary
+
+
 def loss_candidate(summary):
     """A failed run may warrant a read-only check of the entrance, never a presumed clear."""
     balance = summary.get("entry_starlight")
@@ -541,9 +582,15 @@ def loss_candidate(summary):
     if summary.get("mode") == "endless_15f":
         floor = summary.get("max_floor")
         stats = summary.get("telemetry")
+        if not isinstance(stats, dict) or type(stats.get("defeats")) is not int:
+            return False
+        # A controller-requested stop is not a recorded defeat. Both may
+        # check the entrance, but neither may assume that the save is empty.
+        stopped = (stats["defeats"] == 0 and type(stats.get("hopeless_aborts")) is int
+                   and stats["hopeless_aborts"] == 1)
         return (summary.get("team") == 2 and summary.get("starlight_preset") == "full_3"
                 and balance >= 1100 and type(floor) is int and 11 <= floor <= 15
-                and isinstance(stats, dict) and type(stats.get("defeats")) is int and stats["defeats"] > 0
+                and (stats["defeats"] > 0 or stopped)
                 and any(isinstance(e, dict) and e.get("floor") == floor and e.get("stalled") is True
                         for e in (summary.get("battle_events") or [])))
     return (

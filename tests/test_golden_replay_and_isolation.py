@@ -1690,6 +1690,18 @@ def test_hopeless_battle_rules_forbid_ego_and_trigger_give_up(monkeypatch) -> No
     assert state["equip_calls"] == 2
     assert state["give_up_calls"] == 1
 
+    # On the last floor neither the portrait count nor two unsuccessful
+    # attempts may end the run before an actual result is visible.
+    monkeypatch.setattr(extreme_battle, "_submit_battle_turn", lambda *a, **kw: True)
+    monkeypatch.setattr(extreme_battle, "_read_wave_turn", lambda *_: ("1/1", ""))
+    for size in (2, 5):
+        state.update(cols=size, equip_calls=0, give_up_calls=0)
+        phases = iter(["select", "victory"])
+        monkeypatch.setattr(extreme_battle, "_detect_screen_phase", lambda *_a, **_kw: next(phases))
+        final = extreme_battle.run_extreme_battle(15, advisor=None, config=cfg_test)
+        assert final.outcome == "victory"
+        assert state["give_up_calls"] == 0
+
 
 def test_mirror_fight_sets_forfeit_settle_on_hopeless_abort(monkeypatch) -> None:
     import tasks.mirror.mirror as mirror_mod

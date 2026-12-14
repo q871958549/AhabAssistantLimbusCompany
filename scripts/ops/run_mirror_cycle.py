@@ -619,6 +619,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
     loss = None
     if args.check_after_loss:
         loss = read_json(args.check_after_loss / "cycle_summary.json")
+        loss = recovery.recheck_exit_balance(args.check_after_loss, loss)
         if not recovery.loss_candidate(loss) or args.team != 3 - loss["team"]:
             raise recovery.RecoveryDenied("上一局记录不支持换队")
         initial, rc = recovery.inspect_screen(display=args.display, no_save=True, quiet=False)

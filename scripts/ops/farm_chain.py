@@ -151,7 +151,7 @@ def start_after_push(state, bundle):
     if source.parent != loop.LOOP_DIR or not source.name.startswith("run_"):
         return False
     summary = read_json(source / "cycle_summary.json")
-    if summary.get("mode") != "endless_15f" or not recovery.loss_candidate(summary):
+    if summary.get("mode") != "endless_15f" or not recovery.loss_candidate(recovery.recheck_exit_balance(source, summary)):
         return False
     local = read_json(bundle.with_name("local-review.json"))
     if (loop._triage_digest(local, source.name) != state["triage_digest"]
@@ -216,7 +216,8 @@ def _return_to_push(summary, stamp, *, verified_by_child=False):
 
 def follow(run_dir, stamp):
     while True:
-        summary = read_json(run_dir / "cycle_summary.json")
+        original = read_json(run_dir / "cycle_summary.json")
+        summary = recovery.recheck_exit_balance(run_dir, original)
         if summary.get("outcome") in {"stopped_low_modules", "lobby_ocr_failed", "recovery_denied"}:
             _emit(f"保留现场 {run_dir.name} {summary.get('outcome')} {summary.get('error_detail') or ''}")
             return 0
@@ -228,7 +229,7 @@ def follow(run_dir, stamp):
                 _emit("十五层交接状态已变化，保留现场")
                 return 0
         if ((summary.get("mode") != "farm_hard" and not after_push)
-                or not (report := review_cycle(run_dir, summary, reuse=True))):
+                or not (report := review_cycle(run_dir, original, reuse=True))):
             raise RuntimeError(f"未确认本局已结束，保留现场 {run_dir.name}")
         _emit(f"{run_dir.name} {report['review']}")
         plan = next_launch(summary, run_dir=run_dir)

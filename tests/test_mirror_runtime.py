@@ -1619,6 +1619,46 @@ def test_push_loss_requires_defeat_and_unspent_modules(tmp_path, change):
     assert not recovery.loss_candidate(_failed_push(tmp_path) | change)
 
 
+@pytest.mark.parametrize("case", ["ok", "prior", "weak", "different", "debit", "modal", "scene", "stale",
+                                  "missing", "second", "low", "no_abort", "bool"])
+def test_late_lobby_after_controller_exit_requires_two_matching_digit_reads(tmp_path, monkeypatch, case):
+    import time
+
+    from PIL import Image
+
+    from scripts.ops import inspect_screen
+
+    frame = tmp_path / "unverified_after.png"
+    Image.new("L", (2560, 1440)).save(frame)
+    when = frame.stat().st_mtime - (10 if case == "stale" else 0)
+    abort = {"no_abort": 0, "bool": True}.get(case, 1)
+    value = "86" if case == "debit" else "87"
+    summary = _failed_push(tmp_path) | dict(
+        max_floor=15, modules_after=86 if case == "prior" else None,
+        timestamp=time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(when)),
+        telemetry=dict(defeats=0, hopeless_aborts=abort), battle_events=[dict(floor=15, stalled=True)])
+    screen = _live("lobby", "驾驶席", "玻璃窗", "背包", "LUNACY") | dict(source="offline_image")
+    screen["ocr_items"].append(dict(text=value, cx=922, cy=1282, score=.73 if case == "weak" else .99))
+    if case == "scene":
+        screen["scene"] = "mirror_map"
+    if case == "modal":
+        screen["ocr_items"].append(dict(text="确认购买", cx=1200, cy=780))
+    narrow = [dict(text="85" if case == "different" else value, score=.77 if case == "low" else .99)]
+    if case == "missing":
+        narrow.clear()
+    if case == "second":
+        narrow.append(dict(text="88", score=.99))
+    monkeypatch.setattr(recovery, "inspect_screen", lambda **kw: (screen, 0))
+    monkeypatch.setattr(inspect_screen, "_run_ocr_on_image", lambda _: narrow)
+    checked = recovery.recheck_exit_balance(tmp_path, summary)
+    assert summary["modules_after"] == (86 if case == "prior" else None)
+    assert recovery.loss_candidate(checked) == (case == "ok")
+    if case == "ok":
+        assert checked == summary | dict(modules_after=87)
+    else:
+        assert checked == summary
+
+
 @pytest.mark.parametrize("second", ["450", "451", "302", "1100", "saved"])
 def test_failed_push_rechecks_low_balance_before_farming(tmp_path, monkeypatch, second):
     loss = _failed_push(tmp_path)
