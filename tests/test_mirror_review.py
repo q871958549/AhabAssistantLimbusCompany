@@ -1304,6 +1304,87 @@ def test_guided_winrate_only_clicks_a_confirmed_pair_once(monkeypatch, second, d
     assert actions == expected
 
 
+@pytest.mark.parametrize("scale", [0.5, 0.75, 1])
+def test_pending_aim_requires_tip_tail_and_two_skill_panels(monkeypatch, scale):
+    import cv2
+    import numpy as np
+
+    from module.expert import extreme_battle as eb
+
+    frame = np.zeros((1440, 2560, 3), dtype=np.uint8)
+    frame[175:204, 737:783] = [0, 210, 255]
+
+    def scaled():
+        return cv2.resize(frame, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+
+    assert not eb._aim_at_probe(scaled(), scale)
+    frame[271:389, 767:781] = [0, 98, 249]
+    assert eb._aim_at_probe(scaled(), scale)
+    frame[175:204] = 0
+    assert not eb._aim_at_probe(scaled(), scale)
+    for title, panels, ok in [
+        ("绝对优势", "绝对优势 技能效果 技能效果", True), ("优势", "绝对优势 技能效果 技能效果", False),
+        ("绝对优势", "绝对优势 技能效果", False), ("绝对优势", "绝对劣势 技能效果 技能效果", False),
+    ]:
+        monkeypatch.setattr(eb, "_default_ocr_text", lambda box: title if len(box) == 82 else panels)
+        assert eb._dominant_clash_preview(scaled()) is ok
+
+
+@pytest.mark.parametrize("case", [
+    "ok", "guide", "no_pointer", "changed_slot", "drawer", "status", "missing_frame", "bad_preview",
+    "tooltip", "still_lowered", "no_portraits", "not_select",
+])
+def test_targeting_pointer_cannot_submit_an_unverified_chain(monkeypatch, case):
+    import numpy as np
+
+    from module.expert import extreme_battle as eb
+    from module.expert import screen_state as ss
+
+    frames = [np.full((2, 2, 3), i, np.uint8) for i in range(7)]
+    if case == "missing_frame":
+        frames[2] = None
+    shots = iter(frames[1:])
+    moves, clicks = [], []
+    monkeypatch.setattr(eb, "auto", SimpleNamespace(input_handler=SimpleNamespace(mouse_to_blank=moves.append),
+                                                   mouse_click=lambda *p: clicks.append(p)))
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **_: next(shots))
+    monkeypatch.setattr(eb.time, "sleep", lambda _: None)
+    monkeypatch.setattr(ss, "trial_status_layout", lambda f: f is frames[3] and case == "status")
+    monkeypatch.setattr(ss, "detect_battle_detail_drawer_bgr", lambda f: (f is frames[2] and case == "drawer", []))
+    monkeypatch.setattr(ss, "guided_winrate_target", lambda f: (2050, 1332) if case == "guide" else None)
+    monkeypatch.setattr(eb, "_aim_at_probe", lambda f, _: case not in ("guide", "no_pointer") and f is not frames[0])
+    monkeypatch.setattr(eb, "_detect_orange_gear_center", lambda f, _:
+                        (1879, 1253) if f[0, 0, 0] < 5 or case == "still_lowered" else (1850, 1132))
+    monkeypatch.setattr(eb, "_detect_focused_enemy_slots_bgr", lambda f, _:
+                        [(1440 if case == "changed_slot" and f is frames[2] else 1418, 495)])
+    monkeypatch.setattr(eb, "_dominant_clash_preview", lambda f:
+                        case != "tooltip" and (case != "bad_preview" or f is frames[3]))
+    monkeypatch.setattr(eb, "count_fielded_portraits", lambda f: None if case == "no_portraits" else 7)
+    monkeypatch.setattr(eb, "_detect_screen_phase", lambda *a, **kw: "loading" if case == "not_select" else "select")
+    result = eb._resolve_lower_pointer(frames[0], (2053, 1333), 1, lambda: None)
+    assert result == {"ok": "linked", "guide": "guide"}.get(case, "uncertain")
+    assert moves[0] == (740, 153)
+    assert clicks == ([(1418, 495)] if case in ("ok", "still_lowered", "no_portraits", "not_select") else [])
+
+
+def test_verified_pending_aim_submits_once_without_reassigning(monkeypatch):
+    from module.expert import extreme_battle as eb
+    from module.expert import screen_state as ss
+
+    actions = []
+    shots = iter(["guide", "check", "finished", "finished"])
+    monkeypatch.setattr(eb, "auto", SimpleNamespace(
+        input_handler=SimpleNamespace(key_press=actions.append), mouse_click=lambda *xy: actions.append(xy)))
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **kw: next(shots))
+    monkeypatch.setattr(eb, "_detect_screen_phase", lambda frame, _: "victory" if frame == "finished" else "select")
+    monkeypatch.setattr(eb, "_resolve_lower_pointer", lambda *a: "linked")
+    monkeypatch.setattr(eb.time, "sleep", lambda _: None)
+    monkeypatch.setattr(ss, "guided_winrate_target", lambda f: (2054, 1335) if f != "finished" else None)
+    monkeypatch.setattr(ss, "detect_battle_detail_drawer_bgr", lambda f: (False, []))
+    result = eb.run_extreme_battle(12)
+    assert result.outcome == "victory" and actions == ["return"]
+
+
 @pytest.fixture
 def tracked_extreme(tmp_path, monkeypatch):
     import time

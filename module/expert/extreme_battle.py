@@ -2360,6 +2360,98 @@ def _submission_state(frame: np.ndarray | None, scale: float, *, verify_only: bo
     return "select" if _detect_screen_phase(frame, scale) == "select" else "departed"
 
 
+def _aim_at_probe(frame: np.ndarray, scale: float) -> bool:
+    """The targeting cursor has a yellow tip and a dashed orange tail extending back to a skill."""
+    def area(left, top, right, bottom, low, high):
+        part = frame[round(top * scale):round(bottom * scale), round(left * scale):round(right * scale)]
+        if not part.size:
+            return 0
+        return cv2.countNonZero(cv2.inRange(cv2.cvtColor(part, cv2.COLOR_BGR2HSV), low, high)) / scale**2
+
+    return (area(698, 146, 822, 251, (17, 178, 222), (37, 255, 255)) >= 650
+            and area(715, 250, 888, 417, (7, 188, 185), (16, 255, 255)) >= 850)
+
+
+def _dominant_clash_preview(frame: np.ndarray) -> bool:
+    """Both skill panels and the center prediction must be visible on the hover, before a click."""
+    top = frame[:round(frame.shape[0] * 207 / 1440)]
+    if not top.size:
+        return False
+    if top.shape[:2] != (207, 2560):
+        top = cv2.resize(top, (2560, 207))
+    if _default_ocr_text(top[:82, 1148:1410]).strip() != "绝对优势":
+        return False
+    panels = _default_ocr_text(top[:, 460:2100])
+    return "绝对优势" in panels and panels.count("技能效果") == 2 and "劣势" not in panels
+
+
+def _lowered_controls(frame, scale):
+    gear = _detect_orange_gear_center(frame, scale)
+    return bool(gear and 1790 <= gear[0] / scale <= 1950 and 1190 <= gear[1] / scale <= 1310)
+
+
+def _resolve_lower_pointer(frame, target, scale, check_deadline):
+    """Distinguish a fixed guide from a pending skill aimed at the win-rate control."""
+    from module.expert.screen_state import detect_battle_detail_drawer_bgr, guided_winrate_target, trial_status_layout
+
+    move = getattr(auto.input_handler, "mouse_to_blank", None)
+    if not callable(move) or not isinstance(frame, np.ndarray):
+        return "guide"
+    if _aim_at_probe(frame, scale) or trial_status_layout(frame):
+        return "uncertain"
+
+    def capture():
+        check_deadline()
+        fresh = _safe_color_screenshot(retries=1)
+        if (fresh is None or fresh.shape != frame.shape or trial_status_layout(fresh)
+                or detect_battle_detail_drawer_bgr(fresh)[0]):
+            return None
+        return fresh
+
+    # Moving the cursor sends no click. A fixed guide must stay on the button.
+    move((round(740 * scale), round(153 * scale)))
+    time.sleep(.45)
+    first = capture()
+    if first is None or not _lowered_controls(first, scale):
+        return "uncertain"
+    if not _aim_at_probe(first, scale):
+        still = guided_winrate_target(first)
+        if still and max(abs(a - b) for a, b in zip(still, target)) <= 16 * scale:
+            return "guide"
+        return "uncertain"
+    slots = _detect_focused_enemy_slots_bgr(first, scale)
+    time.sleep(.25)
+    second = capture()
+    if second is None or not _lowered_controls(second, scale) or not _aim_at_probe(second, scale):
+        return "uncertain"
+    stable = [(x, y) for x, y in _detect_focused_enemy_slots_bgr(second, scale)
+              if any(max(abs(x - a), abs(y - b)) <= 8 * scale for a, b in slots)]
+    for point in stable[:3]:
+        check_deadline()
+        move(point)
+        time.sleep(.5)
+        for _ in range(2):
+            peek = capture()
+            if peek is None or not _lowered_controls(peek, scale):
+                return "uncertain"
+            if not _dominant_clash_preview(peek):
+                break
+            time.sleep(.15)
+        else:
+            check_deadline()
+            auto.mouse_click(*point)
+            time.sleep(.8)
+            for _ in range(2):
+                board = capture()
+                if board is None or _lowered_controls(board, scale) or count_fielded_portraits(board) is None:
+                    return "uncertain"
+                if _detect_screen_phase(board, scale, check_victory_ocr=False) != "select":
+                    return "uncertain"
+                time.sleep(.15)
+            return "linked"
+    return "uncertain"
+
+
 def _manual_chain_ready(scale: float) -> bool:
     """Confirm the controls are back before Enter can act on a manual selection."""
     from module.expert.screen_state import detect_battle_detail_drawer_bgr, trial_status_layout
@@ -2579,6 +2671,7 @@ def run_extreme_battle(
     for turn in range(1, cfg_obj.max_turns + 1):
         turn_t0 = time.monotonic()
         guide_clicked = False
+        aim_unresolved = False
         status_checks = 2
         # 等待选牌界面、胜利或失败（动画期 3/4 轮零 OCR 轮询）
         phase = "loading"
@@ -2588,8 +2681,12 @@ def run_extreme_battle(
             frame = _safe_color_screenshot(retries=2)
             if frame is not None:
                 last_frame = frame
-            # A mandatory pointer obscures 胜率 on a dimmed board. Handle it
-            # before ordinary selection. Never send P/Enter through the prompt.
+            # A pending attack dragged over 胜率 can look like a mandatory guide.
+            # Never send P/Enter through the lowered controls.
+            if aim_unresolved and _lowered_controls(frame, scale):
+                check_deadline()
+                time.sleep(cfg_obj.turn_poll_interval_sec)
+                continue
             target = guided_winrate_target(frame)
             if target is not None:
                 check_deadline()
@@ -2601,9 +2698,23 @@ def run_extreme_battle(
                             and max(abs(a - b) for a, b in zip(target, confirmed)) <= 16 * scale
                             and not detect_battle_detail_drawer_bgr(fresh)[0]):
                         check_deadline()
-                        auto.mouse_click(*confirmed)
                         guide_clicked = True
-                        log.info(f"[ExtremeBattle F{summary.floor}] 已确认两帧胜率引导，点击后重新识别")
+                        resolution = _resolve_lower_pointer(fresh, confirmed, scale, check_deadline)
+                        check_deadline()
+                        if time.monotonic() >= deadline:
+                            break
+                        if resolution == "guide":
+                            auto.mouse_click(*confirmed)
+                            log.info(f"[ExtremeBattle F{summary.floor}] 已确认固定胜率引导，点击后重新识别")
+                        elif resolution == "linked":
+                            # Preserve the verified manual target. Only a fresh
+                            # board or the actual battle outcome proves progress.
+                            auto.input_handler.key_press("return")
+                            log.info(f"[ExtremeBattle F{summary.floor}] 已核实绝对优势和选牌栏复位，提交原连线")
+                            time.sleep(1.8)
+                        else:
+                            aim_unresolved = True
+                            log.warning(f"[ExtremeBattle F{summary.floor}] 未核实连线目标，暂不提交")
                 time.sleep(cfg_obj.turn_poll_interval_sec)
                 continue
             if _detect_screen_phase is _ORIG_DETECT_SCREEN_PHASE:
