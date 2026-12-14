@@ -108,9 +108,20 @@ class EventHandling:
                 return None
             question = str(words[-1]).strip().replace("?", "？")
             affinity = str(words[-2]).strip()
+            if any(k in "".join(map(str, words)) for k in ("确认", "是否", "取消", "放弃", "购买", "退出")):
+                return None
+            if question in ("让哪位罪人上前？", "让哪位罪人止前？"):
+                if (len(words) != 2 or not .90 <= float(scores[-1]) <= 1
+                        or not re.fullmatch("[一-鿿]?色[欲饮]有利", affinity.replace(" ", ""))):
+                    return None
+                # The single icon shifts the name. Both the title and the
+                # printed affinity must be legible away from the icon.
+                if not cls._step_forward_heading(frame, scale):
+                    return None
+                clock = cls.intro_clock(screenshot)
+                return ("让哪位罪人上前？", "色欲有利", clock) if clock is not None else None
             mansion = question == "应该让谁完成？"
-            if (any(k in "".join(map(str, words)) for k in ("确认", "是否", "取消", "放弃", "购买", "退出"))
-                    or (not mansion and question not in {"应该让谁去呢？", "让谁去交谈？", "让哪位罪人靠近？", "让哪位罪人带上礼物？"})
+            if ((not mansion and question not in {"应该让谁去呢？", "让谁去交谈？", "让哪位罪人靠近？", "让哪位罪人带上礼物？"})
                     or not affinity.endswith("有利") or not .90 <= float(scores[-1]) <= 1):
                 return None
             if mansion or not .90 <= float(scores[-2]) <= 1:
@@ -143,6 +154,18 @@ class EventHandling:
         if clock is None:
             return None
         return question, affinity, clock
+
+    @staticmethod
+    def _step_forward_heading(frame, scale):
+        from module.ocr import ocr
+
+        for box, expected in (((1630, 325, 2150, 460), "让哪位罪人上前？"), ((1810, 245, 2055, 349), "色欲有利")):
+            x1, y1, x2, y2 = (round(x*scale) for x in box)
+            read = ocr.run(frame[y1:y2, x1:x2])
+            if (read.txts is None or read.scores is None or len(read.txts) != 1 or len(read.scores) != 1
+                    or not .95 <= float(read.scores[0]) <= 1 or str(read.txts[0]).strip().replace("?", "？") != expected):
+                return False
+        return True
 
     @classmethod
     def _finished_narration(cls, screenshot, frame, scale):

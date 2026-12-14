@@ -87,7 +87,8 @@ def _opening_run(run, summary, earlier, window):
         expected = checkpoint(source, "farm_hard", summary["team"], "value")
         if (resume != read_json(run / "recovery.json")
                 or any(resume.get(k) != v for k, v in expected.items())
-                or resume.get("resumed_scene") not in {"mirror_map", "shop", "battle"}
+                or (resume.get("resumed_scene") not in {"mirror_map", "shop", "battle"}
+                    and not (expected.get("event_stop") and resume.get("resumed_scene") == "event"))
                 or summary.get("start_floor") != expected["floor"]
                 or summary.get("starlight_preset") != "value" or summary.get("opening_cost") != 0
                 or summary.get("entry_starlight") != expected["entry_starlight"]

@@ -2534,6 +2534,67 @@ def test_manual_submission_uses_one_key_before_confirmed_gear_fallback(monkeypat
     assert inputs == [dict(use_damage=False, click_winrate=False)]
 
 
+@pytest.mark.parametrize("case", ["ok", "stale", "missing", "paid", "count", "team", "clock", "wrong", "lobby"])
+def test_farm_event_timeout_needs_matching_handoff_and_live_check(tmp_path, monkeypatch, case):
+    s = _checkpoint(tmp_path, modules_after=87 if case == "paid" else None, interrupted_at=7300,
+                    error_detail="max_minutes=120.0 reached")
+    h = dict(floor=5, scene="event", started_at=100, last_progress_at=7000, last_touch_at=7180,
+             modules_before=87, progress_seq=149)
+    write_json(tmp_path / "last_progress.json", h)
+    packet = dict(outcome="timeout", mode="farm_hard", timestamp=7400, max_floor=5, last_progress=dict(h))
+    if case == "clock":
+        packet["timestamp"] = 7299
+    if case == "count":
+        packet["last_progress"]["progress_seq"] = 148
+    if case != "missing":
+        write_json(tmp_path / "handoff_packet.json", packet)
+    if case == "team":
+        write_json(tmp_path / "cycle_summary.json", s | dict(team=2))
+        with pytest.raises(recovery.RecoveryDenied):
+            recovery.checkpoint(tmp_path, "farm_hard", 1, "value")
+        return
+    info = recovery.checkpoint(tmp_path, "farm_hard", 1, "value")
+    monkeypatch.setattr(recovery, "current_game_start", lambda: 101 if case == "stale" else 1)
+    screen = _live("event_choice") | dict(display=":2", floor_hint=None)
+    screen["ocr_items"] = [dict(text=t, cx=x, cy=y, score=.99) for t, x, y in [
+        ("让哪位罪人上前？", 1873, 390), ("选择一位罪人来进行判定：", 1932, 637),
+        ("预计数值", 2133, 753), ("SKIP", 2270, 1297),
+    ]]
+    second = dict(screen, ocr_items=[dict(t) for t in screen["ocr_items"]])
+    if case == "wrong":
+        second["ocr_items"][0]["text"] = "应该让谁完成？"
+    if case == "lobby":
+        second["scene"] = "lobby"
+    monkeypatch.setattr(recovery, "inspect_screen", lambda **kw: (second, 0))
+    assert recovery.pending_event_ready(info, ":2", initial=screen) == (case == "ok")
+
+
+def test_blank_revealing_sinner_check_never_followed_by_escape(monkeypatch):
+    import importlib
+
+    menu = importlib.import_module("tasks.base.back_init_menu")
+    clicks = []
+    frames = []
+
+    def find(target, **kwargs):
+        return (target == "event/skip_assets.png"
+                or (target == "event/perform_the_check_feature_assets.png" and len(frames) > 0))
+
+    retries = iter([True, True, False])
+    monkeypatch.setattr(menu, "retry", lambda: next(retries))
+    monkeypatch.setattr(menu, "ensure_simulator_game_started", lambda: False)
+    monkeypatch.setattr(menu, "get_task_stall_timeout", lambda: 90)
+    monkeypatch.setattr(menu, "update_model_for_retry", lambda *a, **kw: None)
+    monkeypatch.setattr(menu, "dismiss_battle_defeat_modal", lambda: False)
+    monkeypatch.setattr(menu, "auto", SimpleNamespace(
+        find_element=find, take_screenshot=lambda: frames.append(True) or object(),
+        sleep=lambda t: None, check_stop=lambda: None, click_element=lambda *a, **kw: False,
+        key_press=lambda key: clicks.append(key), mouse_click_blank=lambda: clicks.append("blank"),
+    ))
+    assert not menu.back_init_menu(allow_restart=False, preserve_mirror_checks=True)
+    assert clicks == ["blank"] and len(frames) == 2
+
+
 @pytest.mark.parametrize("second", ["check", "missing", "choice", "animation", "disabled"])
 def test_only_stable_sinner_check_stops_mirror_recovery_before_escape(monkeypatch, second):
     import importlib
@@ -2951,6 +3012,29 @@ def test_mansion_check_needs_matching_printed_pair(monkeypatch, heading, score, 
     monkeypatch.setattr(type(event_handling), "intro_clock", staticmethod(lambda _: 1484))
     result = event_handling.check_question(np.zeros((1440, 2560), dtype=np.uint8))
     assert result == (("应该让谁完成？", "色欲/暴食有利", 1484) if valid else None)
+
+
+@pytest.mark.parametrize("case", ["ok", "typo", "bad_title", "wrong", "weak", "no_clock", "unknown", "occupied"])
+def test_single_affinity_question_needs_separate_title_and_affinity(monkeypatch, case):
+    import numpy as np
+
+    from module.ocr import ocr
+    from tasks.event import event_handling
+
+    words = ["茗色饮有利", "让哪位罪人止前？" if case == "typo" else "让哪位罪人上前？"]
+    if case == "unknown":
+        words.insert(0, "确认")
+    reads = iter([SimpleNamespace(txts=words, scores=[.98]*len(words)),
+                  SimpleNamespace(txts=["让哪位罪人止前？" if case == "bad_title" else "让哪位罪人上前？"], scores=[.98]),
+                  SimpleNamespace(txts=["暴食有利" if case == "wrong" else "色欲有利"],
+                                  scores=[.94 if case == "weak" else .99])])
+    monkeypatch.setattr(ocr, "run", lambda _: next(reads))
+    monkeypatch.setattr(type(event_handling), "intro_clock", staticmethod(lambda _: None if case == "no_clock" else 3812))
+    frame = np.zeros((1440, 2560), dtype=np.uint8)
+    if case == "occupied":
+        frame[540:920, 1530:2200] = 100
+    found = event_handling.check_question(frame)
+    assert found == (("让哪位罪人上前？", "色欲有利", 3812) if case in {"ok", "typo"} else None)
 
 
 @pytest.mark.parametrize("value,score,valid", [

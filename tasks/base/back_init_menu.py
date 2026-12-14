@@ -366,5 +366,14 @@ def back_init_menu(*, allow_restart: bool = True, preserve_mirror_checks: bool =
             auto.mouse_click_blank()
             continue
 
+        was_event = preserve_mirror_checks and auto.find_element("event/skip_assets.png", threshold=.81, model="clam")
         auto.mouse_click_blank()
+        if was_event:
+            # The existing blank click can reveal the check. Do not cover it
+            # with Escape before the next iteration confirms it a second time.
+            auto.sleep(.45)
+            if auto.take_screenshot() is None:
+                continue
+            if event_handling.pending_sinner_check(auto) or event_handling.check_continue_visible(auto):
+                continue
         auto.key_press("esc")

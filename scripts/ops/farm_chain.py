@@ -292,12 +292,14 @@ def follow(run_dir, stamp):
             elif summary.get("outcome") in recovery.INTERRUPTED and still_authorized(stamp) and loop._runner_slot_available():
                 screen, rc = inspect_screen(display=":2", no_save=True)
                 try:
-                    ready = not rc and (recovery.pending_farm_extension(run_dir, info, screen)
+                    ready = not rc and (recovery.pending_event_ready(info, ":2", initial=screen)
+                                        if info.get("event_stop") else
+                                        recovery.pending_farm_extension(run_dir, info, screen)
                                         or recovery.same_battle(info, screen, recovery.current_game_start()))
                 except recovery.RecoveryDenied:
                     ready = False
                 if not ready:
-                    _emit("无法核对原战斗或五层提示，保留现场")
+                    _emit("无法核对原战斗、事件或五层提示，保留现场")
                     return 0
             else:
                 _emit("调度状态已变或未回空闲大厅，保留现场")

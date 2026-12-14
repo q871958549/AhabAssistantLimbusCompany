@@ -237,12 +237,35 @@ def _final_floor_interruption(source, s, h):
     return dict(s, interrupted_at=stop), "aim_stop", marker
 
 
+def _farm_event_timeout(source, s, h):
+    """A cycle timeout may leave an unselected event intact. Require the original handoff."""
+    if (s.get("mode") != "farm_hard" or s.get("starlight_preset") != "value" or s.get("outcome") != "timeout"
+            or s.get("error_detail") != "max_minutes=120.0 reached" or h.get("scene") != "event"
+            or s.get("modules_after") is not None or s.get("starlight_after") is not None
+            or type(s.get("modules_before")) is not int or s["modules_before"] < 10
+            or h.get("modules_before") != s["modules_before"] or type(s.get("entry_starlight")) is not int
+            or s["entry_starlight"] < 30 or not h.get("progress_seq")):
+        return False
+    packet = read_json(source / "handoff_packet.json")
+    last = packet.get("last_progress")
+    times = (h.get("started_at"), h.get("last_progress_at"), h.get("last_touch_at"),
+             s.get("interrupted_at"), packet.get("timestamp"))
+    return (packet.get("mode") == "farm_hard" and packet.get("outcome") == "timeout"
+            and packet.get("max_floor") == h.get("floor") and isinstance(last, dict)
+            and all(last.get(k) == h.get(k) for k in ("floor", "scene", "progress_seq", "modules_before",
+                                                      "started_at", "last_progress_at", "last_touch_at"))
+            and all(type(x) in (int, float) and math.isfinite(x) and x > 0 for x in times)
+            and list(times) == sorted(times) and times[3] - times[0] >= 7190 and times[4] - times[3] <= 180)
+
+
 def _checkpoint_from(source, mode, team, preset, s, h):
     floor = h.get("floor")
     origin = {}
     event_stop = s.get("outcome") == "stuck_stale_heartbeat"
     if event_stop:
         s, origin = _event_interruption(source, s, h)
+    elif mode == "farm_hard":
+        event_stop = _farm_event_timeout(source, s, h)
     panel = None
     marker = (h.get("battle") or {}).get("last_wave_turn")
     if s.get("outcome") == "stuck_repeated_battle":
@@ -689,7 +712,12 @@ def pending_event_ready(info, display, *, initial=None, out_dir=None):
                 return False
         # _event_panel always checks ownership, live display and modal guards.
         # The runner independently checks the advance cue on fresh frames.
-        prompt = _event_panel(info, screen) or _moving_intro(screen)
+        prompt = _event_panel(info, screen)
+        if info.get("mode") == "farm_hard":
+            if display != ":2" or screen.get("display") != display or not prompt:
+                return False
+        else:
+            prompt = prompt or _moving_intro(screen)
         if not prompt or (first and type(first) is not type(prompt)):
             return False
         if first:
