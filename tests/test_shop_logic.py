@@ -1967,7 +1967,7 @@ def _two_skill_panels(shop, auto, monkeypatch, tmp_path):
     auto.find_map["mirror/shop/super_shop_skill_replacement_1_assets.png"] = [(1548, 636)]
     auto.find_map["mirror/shop/ID_skill_replace_0_purchased_assets.png"] = [(1557, 458)]
     fields = {
-        (1192, 248, 1392, 325): "SKILL1x2",
+        (1210, 250, 1378, 318): "SKILL1x2",
         (2153, 395, 2233, 463): "84",
         (438, 206, 1090, 338): "替换李箱的技能",
         (932, 947, 1623, 1030): "是否消耗84经费进行技能替换？",
@@ -1993,6 +1993,8 @@ def test_empty_s1_never_opens_the_disabled_quote(monkeypatch, tmp_path, issue, s
 
     def read(box):
         if box == (1192, 248, 1392, 325):
+            return ["口", "SKILL1X0"]
+        if box == (1210, 250, 1378, 318):
             return [next(counts)]
         if box == (438, 206, 1090, 338):
             return [next(titles)]
@@ -2013,7 +2015,7 @@ def test_empty_s1_never_opens_the_disabled_quote(monkeypatch, tmp_path, issue, s
 def test_available_s1_search_keeps_the_verified_purchase_path(monkeypatch, tmp_path):
     _, shop, auto, clicks, buttons, _ = _load_in_shop(monkeypatch)
     fields, asset = _two_skill_panels(shop, auto, monkeypatch, tmp_path)
-    fields[(1192, 248, 1392, 325)] = "SKILL1x2"
+    fields[(1210, 250, 1378, 318)] = "SKILL1x2"
     shop._skill_search_checked = True
     monkeypatch.setattr(shop, "_get_cost", lambda **kw: 1680)
     assert shop._replace_selected_skill(before=1764)

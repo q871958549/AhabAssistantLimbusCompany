@@ -2846,7 +2846,8 @@ class Shop:
 
     def _skip_exhausted_skill(self, *, refresh_shelf=False):
         """An unavailable S1 cannot produce a 1→3 quote. Leave only a known, unchanged choice page."""
-        stock = (1192, 248, 1392, 325)
+        # The left ornament can be read as a separate 口 beside SKILL1x0.
+        stock = (1210, 250, 1378, 318)
         if self._shop_field(stock).upper() not in {"SKILL1X0", "SKILL1×0"}:
             return False
         title_box = (438, 206, 1090, 338)
