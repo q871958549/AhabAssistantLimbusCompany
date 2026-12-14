@@ -549,6 +549,11 @@ def handoff(state: dict, now: float) -> None:
             if not (run_dir / "review-case.json").exists():
                 review.save_case(run_dir, summary, state.get("commit_at_launch"))
 
+    if state.get("phase") == "WAIT_RESOURCES" and state.get("wait_reason"):
+        from scripts.ops.farm_chain import start_after_push
+
+        if start_after_push(state, bundle):
+            return
     if dispatch_analyst(state, bundle):
         state["phase"] = "ANALYZING"
         state.setdefault("analyst_dispatched_at", now)

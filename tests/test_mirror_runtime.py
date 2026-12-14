@@ -1211,6 +1211,89 @@ def _loss(path):
     return _checkpoint(path, outcome="hopeless_forfeit_failed", battle_events=[dict(floor=5, stalled=True)])
 
 
+def _failed_push(path):
+    return _checkpoint(path, mode="endless_15f", outcome="hopeless_forfeit_failed", max_floor=11,
+                       entry_starlight=1233, telemetry={"defeats": 1}, battle_events=[dict(floor=11, stalled=True)])
+
+
+@pytest.mark.parametrize("change", [
+    dict(max_floor=10), dict(team=1), dict(telemetry={}), dict(telemetry={"defeats": 0}),
+    dict(starlight_preset="value"), dict(modules_after=82), dict(entry_starlight=1099),
+    dict(modules_after=9, modules_before=9), dict(battle_events=[dict(floor=10, stalled=True)]),
+    dict(outcome="stuck_battle_timeout"), dict(error_detail="unknown"), dict(starlight_after=450),
+])
+def test_push_loss_requires_defeat_and_unspent_modules(tmp_path, change):
+    assert not recovery.loss_candidate(_failed_push(tmp_path) | change)
+
+
+@pytest.mark.parametrize("second", ["450", "451", "302", "1100", "saved"])
+def test_failed_push_rechecks_low_balance_before_farming(tmp_path, monkeypatch, second):
+    loss = _failed_push(tmp_path)
+    first, other = _empty_entrance(), _empty_entrance()
+    first["ocr_items"][-1]["text"] = "450"
+    other["ocr_items"][-1]["text"] = second if second != "saved" else "450"
+    if second == "saved":
+        other["ocr_items"].append(dict(text="继续", cx=1280, cy=830))
+    frames = iter([_live("lobby"), _live("lobby", "镜像迷宫"), first, other])
+    monkeypatch.setattr(recovery, "inspect_screen", lambda **kw: (next(frames), 0))
+    actions = []
+    auto = SimpleNamespace(take_screenshot=lambda: True, find_element=lambda *a, **kw: False,
+                           mouse_to_blank=lambda: None, sleep=lambda n: None,
+                           click_element=lambda target, **kw: actions.append(target) or True)
+    if second == "450":
+        recovery.enter_save(auto, loss, tmp_path, ":2", after_loss=True)
+    else:
+        with pytest.raises(recovery.RecoveryDenied):
+            recovery.enter_save(auto, loss, tmp_path, ":2", after_loss=True)
+    assert actions == ["home/drive_assets.png", "home/mirror_dungeons_assets.png"]
+
+
+@pytest.mark.parametrize("condition", [
+    "ok", "changed", "remote", "busy", "wrong_game", "pending", "modal", "no_unit", "rejected", "timeout",
+])
+def test_reviewed_loss_handoff_is_exclusive_and_pauses_before_launch(tmp_path, monkeypatch, condition):
+    import subprocess
+
+    run, bundle = tmp_path / "run_one", tmp_path / "ticket" / "bundle.md"
+    run.mkdir()
+    bundle.parent.mkdir()
+    bundle.touch()
+    _failed_push(run)
+    local = dict(run=run.name, mode="local", analysis="review")
+    write_json(bundle.with_name("local-review.json"), local)
+    state = dict(phase="WAIT_RESOURCES", ticket="ticket", run_dir=str(run), wait_reason="no route",
+                 triage_digest=loop._triage_digest(local, run.name), last_bundle=str(bundle))
+    if condition == "changed":
+        state["triage_digest"] = "old"
+    if condition == "remote":
+        state["dispatch_id"] = "not-ours"
+    monkeypatch.setattr(loop, "LOOP_DIR", tmp_path)
+    monkeypatch.setattr(loop, "STATE_PATH", tmp_path / "state.json")
+    loop.save_state(state)
+    monkeypatch.setattr(loop, "log", lambda msg: None)
+    monkeypatch.setattr(loop.wd, "scan_procs", lambda: ([21] if condition == "busy" else [], [123]))
+    monkeypatch.setattr(loop, "game_in_loop_scope", lambda p: condition != "wrong_game")
+    monkeypatch.setattr(loop, "_runner_slot_available", lambda: condition != "no_unit")
+    monkeypatch.setattr(farm.daily_schedule, "enabled", lambda: condition == "pending")
+    monkeypatch.setattr(farm.daily_schedule, "DailyPlan", lambda: SimpleNamespace(status=lambda: "pending"))
+    lobby = _live("lobby", "确认购买" if condition == "modal" else "驾驶席")
+    monkeypatch.setattr(farm, "inspect_screen", lambda **kw: (lobby, 0))
+    calls = []
+
+    def launch(cmd, **kw):
+        assert loop.load_state()["phase"] == "PAUSED"
+        calls.append(cmd)
+        if condition == "timeout":
+            raise subprocess.TimeoutExpired(cmd, 30)
+        return SimpleNamespace(returncode=int(condition == "rejected"))
+
+    monkeypatch.setattr(loop, "_run", launch)
+    launched = farm.start_after_push(state, bundle)
+    assert launched == (condition in ("ok", "timeout"))
+    assert loop.load_state()["phase"] == ("PAUSED" if launched else "WAIT_RESOURCES")
+    assert [c[-2:] for c in calls] == ([["--after", str(run)]] if condition in ("ok", "timeout", "rejected") else [])
+
+
 @pytest.mark.parametrize(
     "change", [dict(team=3), dict(max_floor=3), dict(modules_after=82), dict(entry_starlight=1100),
                dict(entry_starlight=None), dict(outcome="timeout"), dict(starlight_after=500), dict(battle_events=[])]

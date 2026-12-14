@@ -140,13 +140,68 @@ def _wait_for_daily(stamp):
     return False
 
 
+def start_after_push(state, bundle):
+    """Called under the coordinator lock only after a local review, before any remote dispatch."""
+    if (state.get("phase") != "WAIT_RESOURCES" or not state.get("wait_reason")
+            or state.get("ticket") != bundle.parent.name or not state.get("triage_digest")
+            or any(state.get(k) for k in ("request_id", "dispatch_id", "accepted_at", "analyst_dispatched_at"))
+            or bundle.with_name("review.json").exists()):
+        return False
+    source = Path(state.get("run_dir") or "").resolve()
+    if source.parent != loop.LOOP_DIR or not source.name.startswith("run_"):
+        return False
+    summary = read_json(source / "cycle_summary.json")
+    if summary.get("mode") != "endless_15f" or not recovery.loss_candidate(summary):
+        return False
+    local = read_json(bundle.with_name("local-review.json"))
+    if (loop._triage_digest(local, source.name) != state["triage_digest"]
+            or not review_cycle(source, summary, reuse=True)):
+        return False
+    runners, games = loop.wd.scan_procs()
+    if (runners or len(games) != 1 or not loop.game_in_loop_scope(games) or not loop._runner_slot_available()
+            or (daily_schedule.enabled() and daily_schedule.DailyPlan().status() == "pending")):
+        return False
+    lobby, rc = inspect_screen(display=":2", no_save=True)
+    if rc or lobby.get("scene") != "lobby":
+        return False
+    try:
+        recovery.check_screen(lobby)
+    except recovery.RecoveryDenied:
+        return False
+    # The child verifies the empty entrance twice while owning the runner lock.
+    # Pause first so it observes a stable stamp and no second timer can race it.
+    loop.save_state(dict(state, phase="PAUSED", paused_phase="WAIT_RESOURCES"))
+    cmd = ["systemd-run", "--user", "--collect", "--quiet", "--unit=aalc-mirror-review-farm",
+           f"--working-directory={loop.ROOT}", "--setenv=AALC_ISOLATED_DISPLAY=:2",
+           str(loop.wd.PY), "-u", "-m", "scripts.ops.farm_chain", "--after", str(source)]
+    try:
+        proc = loop._run(cmd, timeout=30)
+    except subprocess.TimeoutExpired:
+        loop.log("五层交接启动结果不明，保留暂停状态，避免重复启动")
+        return True
+    if proc.returncode:
+        loop.save_state(state)
+        loop.log("五层交接启动失败，保留本轮复盘")
+        return False
+    loop.log(f"已完成本机复盘，交给五层轮换核实战败后入口 {source.name}")
+    return True
+
+
 def follow(run_dir, stamp):
     while True:
         summary = read_json(run_dir / "cycle_summary.json")
         if summary.get("outcome") in {"stopped_low_modules", "lobby_ocr_failed", "recovery_denied"}:
             _emit(f"保留现场 {run_dir.name} {summary.get('outcome')} {summary.get('error_detail') or ''}")
             return 0
-        if summary.get("mode") != "farm_hard" or not (report := review_cycle(run_dir, summary, reuse=True)):
+        after_push = summary.get("mode") == "endless_15f" and recovery.loss_candidate(summary)
+        if after_push:
+            state = loop.load_state()
+            if (state.get("phase") != "PAUSED" or state.get("paused_phase") != "WAIT_RESOURCES"
+                    or state.get("run_dir") != str(run_dir) or not still_authorized(stamp)):
+                _emit("十五层交接状态已变化，保留现场")
+                return 0
+        if ((summary.get("mode") != "farm_hard" and not after_push)
+                or not (report := review_cycle(run_dir, summary, reuse=True))):
             raise RuntimeError(f"未确认本局已结束，保留现场 {run_dir.name}")
         _emit(f"{run_dir.name} {report['review']}")
         plan = next_launch(summary, run_dir=run_dir)
@@ -239,12 +294,14 @@ def follow(run_dir, stamp):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--after", type=Path, required=True, help="Farm directory to review before proceeding")
+    parser.add_argument("--after", type=Path, required=True, help="Farm or failed push directory to review")
     parser.add_argument("--wait-pid", type=int, help="Wait for the previous supervisor to release control")
     args = parser.parse_args()
     run_dir = args.after.resolve()
-    if run_dir.parent != OPS or not run_dir.name.startswith("farm_"):
-        parser.error("--after must be a farm directory under logs/ops")
+    if not ((run_dir.parent == OPS and run_dir.name.startswith("farm_"))
+            or (run_dir.parent == loop.LOOP_DIR and run_dir.name.startswith("run_")
+                and read_json(run_dir / "cycle_summary.json").get("mode") == "endless_15f")):
+        parser.error("--after must be a farm or push directory under logs/ops")
     stamp = loop.STATE_PATH.stat().st_mtime_ns
     if args.wait_pid:
         owner = psutil.Process(args.wait_pid)

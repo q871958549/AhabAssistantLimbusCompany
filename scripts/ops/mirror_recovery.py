@@ -338,16 +338,24 @@ def loss_candidate(summary):
     """A failed run may warrant a read-only check of the entrance, never a presumed clear."""
     balance = summary.get("entry_starlight")
     modules = summary.get("modules_after")
+    if (summary.get("outcome") != "hopeless_forfeit_failed" or summary.get("error_detail")
+            or type(modules) is not int or modules < 10 or modules != summary.get("modules_before")
+            or type(balance) is not int or summary.get("starlight_after") is not None):
+        return False
+    if summary.get("mode") == "endless_15f":
+        floor = summary.get("max_floor")
+        stats = summary.get("telemetry")
+        return (summary.get("team") == 2 and summary.get("starlight_preset") == "full_3"
+                and balance >= 1100 and type(floor) is int and 11 <= floor <= 15
+                and isinstance(stats, dict) and type(stats.get("defeats")) is int and stats["defeats"] > 0
+                and any(isinstance(e, dict) and e.get("floor") == floor and e.get("stalled") is True
+                        for e in (summary.get("battle_events") or [])))
     return (
         summary.get("mode") == "farm_hard"
         and summary.get("starlight_preset") == "value"
         and summary.get("team") in (1, 2)
-        and summary.get("outcome") == "hopeless_forfeit_failed"
-        and not summary.get("error_detail")
         and summary.get("max_floor") == 5
-        and type(modules) is int and modules >= 10 and modules == summary.get("modules_before")
-        and type(balance) is int and 30 <= balance < 1100
-        and summary.get("starlight_after") is None
+        and 30 <= balance < 1100
         and any(e.get("floor") == 5 and e.get("stalled") for e in (summary.get("battle_events") or []))
     )
 
@@ -367,9 +375,18 @@ def check_empty_entrance(summary, screen):
         or not {"西西弗之镜", "探索状态", "探索前", "进入"} <= set(words)
         or any(t in "".join(words) for t in ("继续", "终止探索", "迷宫进度", "取消", "探索中", "[HARD]", "[EXTREME]"))
         or len(balances) != 1 or (balances[0].get("score") or 0) < 0.85
-        or balances[0]["text"] != str(summary["entry_starlight"])
+        or not re.fullmatch(r"[0-9]{1,5}", balances[0]["text"])
     ):
-        raise RecoveryDenied("未能确认空存档和未扣费余额，停止换队")
+        raise RecoveryDenied("未能确认空存档和余额，停止换队")
+    amount = int(balances[0]["text"])
+    if summary["mode"] == "endless_15f":
+        # The boost was already paid. Only a fresh, low-balance entrance
+        # permits farming. The last map is not a settlement receipt.
+        if not max(30, summary["entry_starlight"] - 930) <= amount < 1100:
+            raise RecoveryDenied("十五层战败后未核实低星芒入口，停止换队")
+    elif balances[0]["text"] != str(summary["entry_starlight"]):
+        raise RecoveryDenied("未能确认未扣费余额，停止换队")
+    return amount
 
 
 def _returned_to_shelf(info, screen) -> bool | None:
@@ -472,9 +489,10 @@ def enter_save(auto, info, out_dir, display, *, after_loss=False):
         click("home/mirror_dungeons_assets.png")
         menu = frame("menu")
     if after_loss:
-        check_empty_entrance(info, menu)
+        balance = check_empty_entrance(info, menu)
         auto.sleep(0.5)
-        check_empty_entrance(info, frame("empty"))
+        if check_empty_entrance(info, frame("empty")) != balance:
+            raise RecoveryDenied("战败后两次入口余额不一致，停止换队")
         return
     check_save(info, menu, dialog=False)
     click("mirror/road_to_mir/enter_assets.png")
