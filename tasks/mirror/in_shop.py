@@ -435,11 +435,22 @@ def _upgrade_header(shot) -> tuple[int, int | None]:
         return -1, None
     left, right = arrows[0]
     amounts = read(1830, 2248)
+    balance_start = left - 156
     if any(not t.isdecimal() for t in amounts):
         # The border or the triangular separator can introduce a spurious
         # punctuation token. Re-read the strip without the verified arrow.
         visible_numbers = [t for t in amounts if t.isdecimal()]
         start = min(1918, (left + right) // 2 - 164)
+        # With two three-digit fields the currency icon moves into the
+        # strip. Only crop it out at a verified gap before the first digit.
+        # OCR can also label the arrow itself as a trailing "1".
+        short_pair = (len(amounts) in (3, 4) and amounts[0] == "?" and amounts[3:] in ([], ["1"])
+                      and all(re.fullmatch(r"[1-9][0-9]{2}", t) for t in amounts[1:3]))
+        if short_pair:
+            gap = shot.crop(tuple(round(v * scale) for v in (left - 104, 178, left - 96, 233)))
+            if gap.convert("L").getextrema()[1] >= 60:
+                return -1, None
+            start = balance_start = left - 104
         strip = shot.crop(tuple(round(v * scale) for v in (start, 160, 2240, 250))).convert("L")
         edges = (round((left - start - 3) * scale), 0, round((right - start + 8) * scale), strip.height)
         strip.paste(int(np.median(np.asarray(strip)[:max(1, round(8 * scale))])), edges)
@@ -451,10 +462,12 @@ def _upgrade_header(shot) -> tuple[int, int | None]:
             pair = [str(t).strip().replace(",", "") for t in (brighter.txts or ())]
             if pair == visible_numbers and pair[1:] == amounts:
                 amounts = pair
+        if short_pair and amounts != visible_numbers[:2]:
+            return -1, None
     if len(amounts) != 2 or not all(re.fullmatch(r"[0-9]{1,5}", t) for t in amounts):
         return -1, None
     # Retry only a missing field. A conflicting number still vetoes the spend.
-    balance = read(left - 156, left - 5) or read(left - 171, left - 7, pad=10)
+    balance = read(balance_start, left - 5) or read(left - 171, left - 7, pad=10)
     if balance != amounts[:1] or read(right + 6, 2240) != amounts[1:]:
         return -1, None
     current, preview = map(int, amounts)
