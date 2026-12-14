@@ -510,6 +510,39 @@ def dispatch_analyst(state: dict, bundle: Path) -> bool:
     return True
 
 
+def _resume_pending_event(state, bundle):
+    """Let an event that finished loading after the watchdog resume under the normal runner lock."""
+    from scripts.ops import mirror_recovery as recovery
+
+    source = Path(state.get("run_dir") or "").resolve()
+    if (state.get("phase") != "WAIT_RESOURCES" or source.parent != LOOP_DIR
+            or state.get("ticket") != bundle.parent.name or not state.get("triage_digest")
+            or any(state.get(k) for k in ("request_id", "accepted_at", "dispatch_id", "analyst_dispatched_at"))
+            or bundle.with_name("review.json").exists()
+            or (latest_summary(state) or {}).get("outcome") != "stuck_stale_heartbeat"
+            or _triage_digest(review.read_json(bundle.with_name("local-review.json")), source.name)
+            != state["triage_digest"]):
+        return False
+    runners, games = wd.scan_procs()
+    if runners or len(games) != 1 or not game_in_loop_scope(games) or not _runner_slot_available():
+        return False
+    try:
+        info = recovery.checkpoint(source, "endless_15f", 2, "full_3")
+        if (not info.get("event_stop") or not recovery.pending_event_ready(info, ":2")
+                or wd.scan_procs() != ([], games)):
+            return False
+    except recovery.RecoveryDenied:
+        return False
+    state["recover_from"] = str(source)
+    if _launch_runner(state):
+        state.pop("wait_reason", None)
+        save_state(state)
+        log(f"事件判定面板已出现，交回同局第 {info['floor']} 层，启动后再次核实")
+        return True
+    state.pop("recover_from", None)
+    return False
+
+
 def handoff(state: dict, now: float) -> None:
     if state["phase"] == "WAIT_RESOURCES":
         bundle = Path(state["last_bundle"])
@@ -552,7 +585,7 @@ def handoff(state: dict, now: float) -> None:
     if state.get("phase") == "WAIT_RESOURCES" and state.get("wait_reason"):
         from scripts.ops.farm_chain import start_after_push
 
-        if start_after_push(state, bundle):
+        if _resume_pending_event(state, bundle) or start_after_push(state, bundle):
             return
     if dispatch_analyst(state, bundle):
         state["phase"] = "ANALYZING"
@@ -946,7 +979,18 @@ def tick() -> int:
                             except Exception:
                                 existing_summary = {}
 
-                        modules_before_val = existing_summary.get("modules_before") or hb_info.get("modules_before")
+                        # The screenshot can take seconds. Do not stop a runner that already moved
+                        # or overwrite a completed receipt. Staleness is not the run duration.
+                        heartbeat = review.read_json(hb_file)
+                        if (not isinstance(existing_summary, dict) or existing_summary.get("outcome") not in (None, "running")
+                                or any(heartbeat.get(k) != hb_info.get(k) for k in
+                                       ("scene", "floor", "progress_seq", "last_progress_at"))):
+                            log("取证期间状态已变化，留待下一次核实")
+                            return 0
+                        started = heartbeat.get("started_at")
+                        elapsed = (round(now - started, 2) if type(started) in (int, float)
+                                   and 0 < started <= hb_info["last_progress_at"] <= now else None)
+                        modules_before_val = existing_summary.get("modules_before", hb_info.get("modules_before"))
                         if modules_before_val is None:
                             log_file = LOOP_DIR / f"{run_path.name}.log"
                             if log_file.is_file():
@@ -965,7 +1009,7 @@ def tick() -> int:
                             outcome="stuck_stale_heartbeat",
                             reason=stuck_reason,
                             max_floor=hb_info.get("floor", 0),
-                            elapsed_sec=hb_info.get("stale_sec", 0.0),
+                            elapsed_sec=elapsed or 0.0,
                             battle_total_time=existing_summary.get("battle_total_time", 0.0),
                             telemetry={"modules_before": modules_before_val},
                             health_gate={},
@@ -981,6 +1025,10 @@ def tick() -> int:
                         )
 
                         stuck_summary = {
+                            **existing_summary,
+                            "stalled_scene": hb_info["scene"],
+                            "stale_sec": hb_info["stale_sec"],
+                            "interrupted_at": now,
                             "floor_decisions": compact_decisions(run_path),
                             "mode": existing_summary.get("mode") or state.get("mode", "endless_15f"),
                             "team": existing_summary.get("team"),
@@ -988,7 +1036,7 @@ def tick() -> int:
                             "max_floor": hb_info.get("floor", 0),
                             "outcome": "stuck_stale_heartbeat",
                             "error_detail": stuck_reason,
-                            "elapsed_sec": hb_info.get("stale_sec", 0.0),
+                            "elapsed_sec": elapsed,
                             "battle_total_time": existing_summary.get("battle_total_time", 0.0),
                             "starlight_before": existing_summary.get("starlight_before"),
                             "starlight_after": existing_summary.get("starlight_after"),
@@ -998,10 +1046,7 @@ def tick() -> int:
                             "modules_consumed": existing_summary.get("modules_consumed"),
                             "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
                         }
-                        summary_file.write_text(
-                            json.dumps(stuck_summary, ensure_ascii=False, indent=2) + "\n",
-                            encoding="utf-8",
-                        )
+                        review.write_json(summary_file, stuck_summary)
 
                         subprocess.run(
                             ["systemctl", "--user", "stop", RUNNER_UNIT],

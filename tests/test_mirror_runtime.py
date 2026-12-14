@@ -907,6 +907,85 @@ def test_battle_hud_requires_unambiguous_labeled_rows(monkeypatch, tmp_path):
     assert recovery._battle_hud(shot) is None
 
 
+def _stale_check_fixture(tmp_path):
+    _checkpoint(tmp_path, mode="endless_15f", outcome="stuck_stale_heartbeat",
+                modules_after=None, entry_starlight=1233, interrupted_at=1000)
+    beat = dict(scene="event", floor=5, progress_seq=41, started_at=100,
+                last_progress_at=500, modules_before=87)
+    write_json(tmp_path / "last_progress.json", beat)
+    write_json(tmp_path / "handoff_packet.json",
+               dict(mode="endless_15f", outcome="stuck_stale_heartbeat", timestamp=1000,
+                    max_floor=5, last_progress=dict(beat, is_stale=True)))
+
+
+@pytest.mark.parametrize("change", ["scene", "timer", "wave", "floor", "module", "retries", "new_game", "missing"])
+def test_watchdog_recovery_only_accepts_the_same_event(monkeypatch, tmp_path, change):
+    _stale_check_fixture(tmp_path)
+    monkeypatch.setattr(recovery, "current_game_start", lambda: 101 if change == "new_game" else 50)
+    path = tmp_path / "handoff_packet.json"
+    pkt = read_json(path)
+    if change == "scene":
+        pkt["last_progress"]["scene"] = "shop"
+    if change == "timer":
+        pkt["timestamp"] = 950
+    if change == "wave":
+        pkt["last_progress"]["progress_seq"] = 39
+    if change == "floor":
+        pkt["max_floor"] = 3
+    if change == "module":
+        pkt["last_progress"]["modules_before"] = 99
+    if change == "retries":
+        summary = tmp_path / "cycle_summary.json"
+        write_json(summary, dict(read_json(summary), recovery={"floor": 5, "attempt": 2}))
+    write_json(path, {} if change == "missing" else pkt)
+    with pytest.raises(recovery.RecoveryDenied):
+        recovery.checkpoint(tmp_path, "endless_15f", 2, "full_3")
+
+
+@pytest.mark.parametrize("change", ["ok", "other", "no_label", "shift", "weak", "menu", "changed", "modal"])
+def test_pending_event_needs_two_matching_fresh_panels(monkeypatch, tmp_path, change):
+    _stale_check_fixture(tmp_path)
+    starts = iter([50, 50, 95 if change == "changed" else 50])
+    monkeypatch.setattr(recovery, "current_game_start", lambda: next(starts))
+    info = recovery.checkpoint(tmp_path, "endless_15f", 2, "full_3")
+    assert info["event_stop"] and info["attempt"] == 1 and info["modules_before"] == 87
+    screen = _live("event_choice")
+    screen["ocr_items"] = [dict(text=t, cx=x, cy=y, score=.99) for t, x, y in [
+        ("应该让谁去呢？", 1873, 388), ("选择一位罪人来进行判定：", 1932, 637),
+        ("预计数值", 2133, 753), ("SKIP", 2270, 1297),
+    ]]
+    second = dict(screen, ocr_items=[dict(item) for item in screen["ocr_items"]])
+    if change == "other":
+        second["ocr_items"][0]["text"] = "让谁去交谈？"
+    if change == "no_label":
+        second["ocr_items"].pop()
+    if change == "shift":
+        second["ocr_items"][1]["cx"] = 900
+    if change == "weak":
+        second["ocr_items"][2]["score"] = .72
+    if change == "menu":
+        second["scene"] = "mirror_map"
+    if change == "modal":
+        second["ocr_items"].append(dict(text="确认", cx=850, cy=460, score=1))
+    monkeypatch.setattr(recovery, "inspect_screen", lambda **kw: (second, 0))
+    if change == "modal":
+        with pytest.raises(recovery.RecoveryDenied):
+            recovery.pending_event_ready(info, ":2", initial=screen)
+    else:
+        assert recovery.pending_event_ready(info, ":2", initial=screen) == (change == "ok")
+
+
+def test_legacy_event_watchdog_does_not_report_a_battle_timeout():
+    from scripts.ops.mirror_report import analyze
+
+    report = analyze(dict(outcome="stuck_stale_heartbeat", max_floor=5,
+                          error_detail="stale_heartbeat: scene=event stale_sec=492.38 >= threshold=480.0",
+                          elapsed_sec=492.38, battle_total_time=362.72), [])
+    assert report["battle_percent"] is None
+    assert any("事件超时" in note for note in report["review"])
+    assert not any("选牌" in note for note in report["review"])
+
+
 def test_reload_after_loss_respects_pause_and_never_relaunches_existing_game(monkeypatch, tmp_path):
     calls = []
     monkeypatch.setattr(loop, "STATE_PATH", tmp_path / "coordinator.json")

@@ -113,6 +113,10 @@ def settlement_timing(run: Path, summary: dict, heartbeat: dict | None = None) -
 
 def analyze(summary: dict, decisions: list[dict], *, settlement: dict | None = None) -> dict:
     elapsed = summary.get("elapsed_sec") or 0
+    stale = summary.get("outcome") == "stuck_stale_heartbeat"
+    stale_scene = summary.get("stalled_scene")
+    if stale and not stale_scene and str(summary.get("error_detail", "")).startswith("stale_heartbeat: scene=event "):
+        stale_scene = "event"
     fighting = summary.get("battle_total_time") or 0
     events = summary.get("battle_events") or []
     slow = max(events, key=lambda e: e.get("elapsed_sec") or 0, default={})
@@ -132,15 +136,20 @@ def analyze(summary: dict, decisions: list[dict], *, settlement: dict | None = N
     failed_packs = [r["floor"] for r in decisions if (r.get("pack_exit") or {}).get("left_screen") is False]
     notes = []
     slowest = _slow_battle(slow, notes)
-    incomplete_timing = summary.get("outcome") == "timeout" and not events
+    incomplete_timing = (summary.get("outcome") == "timeout" and not events) or (stale and not summary.get("interrupted_at"))
     partial = events[-1] if events and events[-1].get("interrupted_by") == "cycle_timeout" else None
     if partial:
         notes.append(
             f"全局时限在第 {partial['floor']} 层战斗中到达，已用 {partial['elapsed_sec']} 秒，尚未确认战斗结束。"
         )
+    elif stale and incomplete_timing:
+        notes.append("旧记录只保留了停滞时间，不能用它计算全程战斗占比。")
     elif incomplete_timing:
         notes.append("旧战报缺少逐战记录，全局超时可能漏计最后一战，暂不按耗时占比排序。")
-    if stalled or restarts or str(summary.get("outcome")).startswith("stuck_"):
+    if stale and stale_scene == "event":
+        notes.append(f"第 {summary.get('max_floor')} 层事件超时，核查判定面板是否迟到、是否重复返回大厅。")
+    if stalled or restarts or (str(summary.get("outcome")).startswith("stuck_")
+                               and (not stale or stale_scene in {"battle", "extreme_battle"})):
         notes.append(
             f"核查战斗停滞和重试，先检查第 {slow.get('floor') or summary.get('max_floor')} 层的末次回合及选牌。"
         )

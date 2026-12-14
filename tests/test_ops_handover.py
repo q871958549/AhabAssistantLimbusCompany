@@ -196,6 +196,11 @@ def test_watchdog_stuck_summary_preserves_modules_before(tmp_path: Path, monkeyp
         "max_floor": 7,
         "outcome": "running",
         "modules_before": 72,
+        "entry_starlight": 1233,
+        "starlight_preset": "full_3",
+        "owned_gifts": ["四叶草"],
+        "battle_events": [{"floor": 7, "elapsed_sec": 200}],
+        "trial_ledger": {"offense_level": 3},
     }
     (run_dir / "cycle_summary.json").write_text(json.dumps(provisional_summary), encoding="utf-8")
 
@@ -203,6 +208,7 @@ def test_watchdog_stuck_summary_preserves_modules_before(tmp_path: Path, monkeyp
         "scene": "battle",
         "floor": 7,
         "progress_seq": 3,
+        "started_at": 100,
         "last_progress_at": 1000.0,
         "last_touch_at": 1000.0,
         "modules_before": 72,
@@ -238,6 +244,11 @@ def test_watchdog_stuck_summary_preserves_modules_before(tmp_path: Path, monkeyp
     assert summary_after["outcome"] == "stuck_stale_heartbeat"
     assert summary_after["modules_before"] == 72
     assert summary_after["max_floor"] == 7
+    assert summary_after["elapsed_sec"] == 1500
+    assert summary_after["stale_sec"] == 600 and summary_after["interrupted_at"] == 1600
+    assert summary_after["stalled_scene"] == "battle"
+    for k in ("entry_starlight", "starlight_preset", "owned_gifts", "battle_events", "trial_ledger"):
+        assert summary_after[k] == provisional_summary[k]
 
 
 def test_daily_task_wrapper_converts_post_levelup_stamina_with_skip_false(monkeypatch) -> None:

@@ -631,7 +631,13 @@ def _run_cycle(args: argparse.Namespace) -> int:
         initial, rc = recovery.inspect_screen(display=args.display, no_save=True, quiet=False)
         if rc:
             raise recovery.RecoveryDenied("续局前无法读取画面")
-        if initial["scene"] == "shop":
+        if resume.get("event_stop"):
+            if not recovery.pending_event_ready(resume, args.display, initial=initial, out_dir=out_dir):
+                raise recovery.RecoveryDenied("未确认原局判定面板，停止续局")
+            args.resume_in_place = True
+            modules_before = resume["modules_before"]
+            recovery.record_resume(resume, out_dir, "event")
+        elif initial["scene"] == "shop":
             recovery.verify_in_place_shop(args.recover_from, out_dir, resume, initial, args.display,
                                           read_resources=read_lobby_resources)
             args.resume_in_place = True
@@ -833,7 +839,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
             advisor_source = resume["source"]
             _emit(f"[RECOVERY] restored advisor history from {advisor_source}")
         # An interrupted late boss should get the monitored clash controller on re-entry.
-        if args.start_floor >= 5:
+        if args.start_floor >= 5 and not resume.get("event_stop"):
             m._force_extreme_next_battle = True
     elif (reload_requested and args.mode == "endless_15f" and team_num == 2 and args.starlight_preset == "full_3"
           and out_dir.parent.resolve() == (ROOT / "logs/ops/mirror_loop").resolve()):

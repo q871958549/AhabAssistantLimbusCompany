@@ -95,14 +95,16 @@ def _previous_run(source):
                 and re.fullmatch(r"run_[0-9]{8}_[0-9]{6}", p.name)), default=None)
 
 
-def _reload_origin(source: Path, s, h):
+def _reload_origin(source: Path, s, h, *, watchdog=False):
     """Bind a legacy in-place reload to its adjacent, still-running opening segment."""
     from scripts.ops.mirror_credit import _ocr, _opening
 
     try:
-        if (s.get("mode") != "endless_15f" or s.get("team") != 2 or s.get("starlight_preset") != "full_3"
-                or s.get("entry_starlight") is not None or s.get("modules_before") is not None
-                or s.get("recovery") or s.get("opening_cost") != 0 or not s.get("start_floor")
+        if (s.get("mode") != "endless_15f" or s.get("team") != 2
+                or (s.get("starlight_preset") != "full_3" and not (watchdog and "starlight_preset" not in s))
+                or s.get("entry_starlight") is not None or (not watchdog and s.get("modules_before") is not None)
+                or s.get("recovery") or (s.get("opening_cost") != 0 and not (watchdog and "opening_cost" not in s))
+                or not s.get("start_floor")
                 or not re.fullmatch(r"run_[0-9]{8}_[0-9]{6}", source.name)):
             return None
         prior = _previous_run(source)
@@ -115,7 +117,8 @@ def _reload_origin(source: Path, s, h):
         game = current_game_start()
         if (not game or prev.get("outcome") != "running" or prev.get("start_floor") != 0
                 or prev.get("recovery") or prev.get("modules_after") is not None
-                or any(s.get(k) != prev.get(k) for k in ("mode", "team", "starlight_preset"))
+                or (prev.get("mode"), prev.get("team"), prev.get("starlight_preset")) != ("endless_15f", 2, "full_3")
+                or (watchdog and before != s.get("modules_before"))
                 or type(before) is not int or before < 10 or before != beat.get("modules_before")
                 or type(balance) is not int or balance < 1100
                 or beat.get("scene") not in {"shop", "theme_pack", "search_road"}
@@ -140,15 +143,51 @@ def checkpoint(source: Path, mode: str, team: int, preset: str) -> dict:
     return _checkpoint_from(source, mode, team, preset, s, h)
 
 
+def _event_interruption(source, s, h):
+    """Only a reported event timeout in this still-live game can resume on a check panel."""
+    packet = read_json(source / "handoff_packet.json")
+    last = packet.get("last_progress") or {}
+    stop = packet.get("timestamp")
+    start = current_game_start()
+    before = s.get("modules_before")
+    if (not start or not isinstance(last, dict) or last.get("is_stale") is not True
+            or h.get("scene") != "event" or not h.get("progress_seq")
+            or (s.get("mode"), s.get("team")) != ("endless_15f", 2)
+            or packet.get("outcome") != s.get("outcome") or packet.get("max_floor") != h.get("floor")
+            or packet.get("mode") != s.get("mode") or s.get("modules_after") is not None
+            or s.get("starlight_after") is not None or type(before) is not int or before < 10
+            or h.get("modules_before") != before
+            or any(last.get(k) != h.get(k) for k in ("scene", "floor", "progress_seq", "last_progress_at", "modules_before"))
+            or not all(type(t) in (int, float) for t in (stop, h.get("started_at"), h.get("last_progress_at")))
+            or not start <= h["started_at"] <= h["last_progress_at"] <= stop - 480
+            or s.get("interrupted_at", stop) != stop):
+        raise RecoveryDenied("未核实当前游戏中的事件超时记录")
+    origin = {}
+    if "starlight_preset" not in s and "entry_starlight" not in s:
+        # Older watchdogs dropped the opening. Only recover it from two
+        # original screenshots tied to the adjacent in-place handover.
+        origin = _reload_origin(source, dict(s, interrupted_at=stop), h, watchdog=True)
+        if not origin:
+            raise RecoveryDenied("无法核实被旧看门狗截断的开局记录")
+        s = dict(s, **origin, starlight_preset="full_3")
+    if (s.get("starlight_preset") != "full_3" or type(s.get("entry_starlight")) is not int
+            or s["entry_starlight"] < 1100):
+        raise RecoveryDenied("事件续局缺少开局星芒或加护记录")
+    return dict(s, interrupted_at=stop), origin
+
+
 def _checkpoint_from(source, mode, team, preset, s, h):
     floor = h.get("floor")
     origin = {}
+    event_stop = s.get("outcome") == "stuck_stale_heartbeat"
+    if event_stop:
+        s, origin = _event_interruption(source, s, h)
     if s.get("outcome") == SKILL_REFUSAL and mode == "endless_15f":
         origin = _reload_origin(source, s, h) or {}
         s = s | origin
     skip_skill = skipped_skill_quote(s)
     if (
-        (not skip_skill and (s.get("outcome") == SKILL_REFUSAL or s.get("outcome") not in INTERRUPTED))
+        (not skip_skill and not event_stop and (s.get("outcome") == SKILL_REFUSAL or s.get("outcome") not in INTERRUPTED))
         or (skip_skill and h.get("scene") != "shop")
         or mode not in ("farm_hard", "endless_15f")
         or team not in (1, 2)
@@ -168,6 +207,7 @@ def _checkpoint_from(source, mode, team, preset, s, h):
         raise RecoveryDenied("同一层续局次数已达上限")
     return dict(
         source=source.name,
+        **({"event_stop": True} if event_stop else {}),
         **({"opening_source": origin["opening_source"]} if origin else {}),
         **({"skill_balance": s["floor_decisions"][-1]["shops"][-1]["skill_refusal"]["before"]}
            if skip_skill and mode == "endless_15f" else {}),
@@ -191,7 +231,7 @@ def restore_advisor(advisor, source: Path, out_dir: Path, info: dict) -> bool:
     """Carry the advisor's observations only after an independently verified save landing."""
     times = [info.get(k) for k in ("started_at", "last_progress_at", "confirmed_at")]
     if (source == out_dir or source.parent != out_dir.parent or source.name != info.get("source")
-            or info.get("resumed_scene") not in {"shop", "battle", "mirror_map"}
+            or info.get("resumed_scene") not in {"shop", "battle", "mirror_map", "event"}
             or type(info.get("entry_starlight")) is not int or info["entry_starlight"] < 0
             or not all(type(t) in (int, float) and math.isfinite(t) and t > 0 for t in times)
             or not times[0] <= times[1] <= times[2]
@@ -308,6 +348,54 @@ def save_advisor_changes(advisor, summary: dict, out_dir: Path) -> None:
 
 def _words(screen):
     return [item["text"].replace(" ", "") for item in screen["ocr_items"]]
+
+
+def _event_panel(info, screen):
+    check_screen(screen)
+    if (screen.get("scene") != "event_choice" or screen.get("floor_hint") not in (None, info["floor"])
+            or screen.get("wave_hint") or not screen.get("image_size")):
+        return None
+    w, h = screen["image_size"]
+    if h < 720 or abs(w / h - 16 / 9) > .02:
+        return None
+    anchors = {"选择一位罪人来进行判定": (1932, 637), "预计数值": (2133, 753), "SKIP": (2270, 1297)}
+    found = set()
+    prompts = []
+    for item in screen["ocr_items"]:
+        label = item["text"].replace(" ", "").rstrip("：:")
+        x, y = item["cx"] * 2560 / w, item["cy"] * 1440 / h
+        if not .9 <= (item.get("score") or 0) <= 1:
+            continue
+        if label in anchors:
+            px, py = anchors[label]
+            if label in found or abs(x - px) > 75 or abs(y - py) > 40:
+                return None
+            found.add(label)
+        if 1450 < x < 2280 and 345 < y < 432 and label.endswith(("?", "？")):
+            prompts.append(label)
+    return prompts[0] if found == anchors.keys() and len(prompts) == 1 else None
+
+
+def pending_event_ready(info, display, *, initial=None, out_dir=None):
+    """A passive pair of fresh check panels is required both before launch and in the locked child."""
+    start = current_game_start()
+    if (not info.get("event_stop") or info.get("last_scene") != "event"
+            or not start or start > (info.get("started_at") or 0)):
+        return False
+    first = None
+    for i in (1, 2):
+        if i == 1 and initial is not None:
+            screen = initial
+        else:
+            path = out_dir / f"recover_event_{i}.png" if out_dir else None
+            screen, rc = inspect_screen(display=display, no_save=path is None, save_path=path, quiet=False)
+            if rc:
+                return False
+        prompt = _event_panel(info, screen)
+        if not prompt or (first and first != prompt):
+            return False
+        first = prompt
+    return start == current_game_start()
 
 
 def check_screen(screen):
