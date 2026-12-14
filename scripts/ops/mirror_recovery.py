@@ -177,11 +177,11 @@ def _event_interruption(source, s, h):
     return dict(s, interrupted_at=stop), origin
 
 
-def _sapling_interruption(source, s, h):
-    """A disabled ability can stall two dispatches without ever leaving turn one."""
+def _final_floor_interruption(source, s, h):
+    """Require the stopped battle and its last capture to agree before any final-floor recovery."""
     import cv2
 
-    from module.expert.extreme_battle import disabled_sapling_cancel
+    from module.expert import extreme_battle as battle
 
     packet = read_json(source / "handoff_packet.json")
     last = packet.get("last_progress")
@@ -194,7 +194,7 @@ def _sapling_interruption(source, s, h):
             or s.get("modules_after") is not None or s.get("starlight_after") is not None
             or type(s.get("modules_before")) is not int or s["modules_before"] < 10
             or type(s.get("entry_starlight")) is not int or s["entry_starlight"] < 1100
-            or s["modules_before"] != h.get("modules_before") or not _selected_pack(source, 15)
+            or s["modules_before"] != h.get("modules_before")
             or not isinstance(stats, dict) or stats.get("defeats") != 0 or stats.get("hopeless_aborts") != 0
             or not isinstance(last, dict) or packet.get("outcome") != s["outcome"] or packet.get("max_floor") != 15
             or any(last.get(k) != h.get(k) for k in ("floor", "scene", "progress_seq", "last_progress_at", "started_at"))
@@ -202,17 +202,39 @@ def _sapling_interruption(source, s, h):
             or not game <= h["started_at"] <= h["last_progress_at"] <= stop <= time.time()
             or not isinstance(events, list) or len(events) < 2
             or any(not isinstance(e, dict) or e.get("floor") != 15 or e.get("stalled") is not True
-                   or e.get("verified_advances") != 0 or e.get("battle_restarts") != 0
+                   or e.get("battle_restarts") != 0
                    or e.get("deadline_reached") is not False for e in events[-2:])
-            or events[-2].get("last_wave_turn") != [1, 3, 1] or events[-1].get("last_wave_turn") is not None
-            or (s.get("recovery") or {}).get("floor") == 15):
-        raise RecoveryDenied("未核实十五层首回合停滞")
+            or events[-1].get("verified_advances") != 0):
+        raise RecoveryDenied("未核实十五层停滞记录")
     shot = Path(str(packet.get("forensic_image_path") or ""))
     if (shot.parent != source or not re.fullmatch(r"stuck_oscillation_f15_\d+\.jpg", shot.name)
-            or shot.is_symlink() or not shot.is_file() or not h["last_progress_at"] <= shot.stat().st_mtime <= stop
-            or not disabled_sapling_cancel(cv2.imread(str(shot)))):
-        raise RecoveryDenied("未核实停滞时的光之树苗界面")
-    return dict(s, interrupted_at=stop)
+            or shot.is_symlink() or not shot.is_file() or not h["last_progress_at"] <= shot.stat().st_mtime <= stop):
+        raise RecoveryDenied("未核实十五层停滞图")
+    frame = cv2.imread(str(shot))
+    prior = s.get("recovery") or {}
+    first, second = events[-2:]
+    marker = first.get("last_wave_turn")
+    if (marker == [1, 3, 1] and first.get("verified_advances") == 0 and second.get("last_wave_turn") is None
+            and prior.get("floor") != 15 and _selected_pack(source, 15)
+            and battle.disabled_sapling_cancel(frame)):
+        return dict(s, interrupted_at=stop), "sapling_stop", marker
+    # A targeting arrow can stall a later turn after a successful sapling
+    # recovery. It may only be rejoined on the same, already relinked board.
+    if (not isinstance(marker, list) or len(marker) != 3 or marker[:2] != [1, 3]
+            or type(marker[2]) is not int or marker[2] < 3 or marker != second.get("last_wave_turn")
+            or type(first.get("verified_advances")) is not int or first["verified_advances"] < 2
+            or prior.get("sapling_stop") is not True or prior.get("attempt") != 1
+            or prior.get("floor") != 15 or prior.get("resumed_scene") != "battle"
+            or not prior.get("confirmed_pack") or prior != read_json(source / "recovery.json")
+            or prior.get("entry_starlight") != s["entry_starlight"] or prior.get("modules_before") != s["modules_before"]
+            or frame is None):
+        raise RecoveryDenied("未核实十五层选目标中断记录")
+    scale = frame.shape[0] / 1440
+    if (not battle._lowered_controls(frame, scale) or not battle._aim_at_probe(frame, scale)
+            or not battle._detect_focused_enemy_slots_bgr(frame, scale)
+            or battle._read_wave_turn(frame, scale) != ("1/3", str(marker[2]))):
+        raise RecoveryDenied("未核实十五层目标槽和回合")
+    return dict(s, interrupted_at=stop), "aim_stop", marker
 
 
 def _checkpoint_from(source, mode, team, preset, s, h):
@@ -221,15 +243,16 @@ def _checkpoint_from(source, mode, team, preset, s, h):
     event_stop = s.get("outcome") == "stuck_stale_heartbeat"
     if event_stop:
         s, origin = _event_interruption(source, s, h)
-    sapling = s.get("outcome") == "stuck_repeated_battle"
-    if sapling:
-        s = _sapling_interruption(source, s, h)
+    panel = None
+    marker = (h.get("battle") or {}).get("last_wave_turn")
+    if s.get("outcome") == "stuck_repeated_battle":
+        s, panel, marker = _final_floor_interruption(source, s, h)
     if s.get("outcome") == SKILL_REFUSAL and mode == "endless_15f":
         origin = _reload_origin(source, s, h) or {}
         s = s | origin
     skip_skill = skipped_skill_quote(s)
     if (
-        (not skip_skill and not event_stop and not sapling
+        (not skip_skill and not event_stop and not panel
          and (s.get("outcome") == SKILL_REFUSAL or s.get("outcome") not in INTERRUPTED))
         or (skip_skill and h.get("scene") != "shop")
         or mode not in ("farm_hard", "endless_15f")
@@ -249,11 +272,12 @@ def _checkpoint_from(source, mode, team, preset, s, h):
     if count >= MAX_SAME_FLOOR or (skip_skill and count):
         raise RecoveryDenied("同一层续局次数已达上限")
     pack = _selected_pack(source, floor) if floor > 5 else None
+    if panel == "aim_stop":
+        pack = prior["confirmed_pack"]
     # A cycle cutoff can land during playback, after the last recorded
     # selection. Only the interrupted battle itself may support a new wave.
     events = s.get("battle_events")
     last = events[-1] if isinstance(events, list) and events and isinstance(events[-1], dict) else {}
-    marker = [1, 3, 1] if sapling else (h.get("battle") or {}).get("last_wave_turn")
     transition = (mode == "endless_15f" and s.get("outcome") == "timeout" and h.get("scene") == "extreme_battle"
                   and last.get("floor") == floor and last.get("interrupted_by") == "cycle_timeout"
                   and last.get("deadline_reached") is False and last.get("last_wave_turn") == marker
@@ -265,7 +289,7 @@ def _checkpoint_from(source, mode, team, preset, s, h):
         **({"cycle_playback": True} if transition else {}),
         **({"confirmed_pack": pack} if pack else {}),
         **({"event_stop": True} if event_stop else {}),
-        **({"sapling_stop": True} if sapling else {}),
+        **({panel: True} if panel else {}),
         **({"opening_source": origin["opening_source"]} if origin else {}),
         **({"skill_balance": s["floor_decisions"][-1]["shops"][-1]["skill_refusal"]["before"]}
            if skip_skill and mode == "endless_15f" else {}),
@@ -308,6 +332,9 @@ def restore_advisor(advisor, source: Path, out_dir: Path, info: dict) -> bool:
     if not _restore_history(advisor, saved):
         return False
     _restore_selected_pack(advisor, source, info["floor"])
+    if info.get("aim_stop") and not advisor.current_pack_name:
+        advisor.current_pack_name = info["confirmed_pack"]
+        advisor.confirmed_pack = (info["floor"], info["confirmed_pack"])
     return True
 
 
@@ -567,14 +594,17 @@ def pending_sapling_ready(info, display, *, initial=None):
 
 
 def verify_sapling_board(source, out_dir, info, display, *, already_closed=False):
-    """Validate the exact first turn after a cancel. A rejected landing must also match its own screenshot."""
+    """Validate the exact turn after menu cancellation or restoration of a pending target."""
     import cv2
 
-    from module.expert.extreme_battle import _read_wave_turn, count_fielded_portraits
+    from module.expert.extreme_battle import _lowered_controls, _read_wave_turn, count_fielded_portraits
 
     start = current_game_start()
-    if (not start or start > info["started_at"] or display != ":2" or not info.get("sapling_stop")
-            or info["source"] != source.name or info["last_wave_turn"] != [1, 3, 1]):
+    marker = info["last_wave_turn"]
+    relinked = info.get("aim_stop") is True
+    if (not start or start > info["started_at"] or display != ":2" or info["source"] != source.name
+            or (relinked and (already_closed or marker[:2] != [1, 3] or marker[2] < 3))
+            or (not relinked and (not info.get("sapling_stop") or marker != [1, 3, 1]))):
         return False
     prior = _previous_run(out_dir)
     reference = None
@@ -599,6 +629,7 @@ def verify_sapling_board(source, out_dir, info, display, *, already_closed=False
         return image[round(.867 * h):round(.98 * h), round(.25 * w):round(.70 * w)]
 
     matches = 0
+    visible = None
     for i in range(1, 7):
         path = out_dir / f"recover_battle_{i}.png"
         screen, rc = inspect_screen(display=display, save_path=path, quiet=False)
@@ -608,16 +639,21 @@ def verify_sapling_board(source, out_dir, info, display, *, already_closed=False
         if screen.get("wave_hint") not in (None, "WAVE 1/3") or screen.get("floor_hint") not in (None, 15):
             return False
         image = cv2.imread(str(path))
-        if count_fielded_portraits(image) != 7:
+        now_visible = count_fielded_portraits(image)
+        if not now_visible or (not relinked and now_visible != 7) or (visible and now_visible != visible):
+            return False
+        visible = now_visible
+        if relinked and (_lowered_controls(image, image.shape[0] / 1440)
+                         or not {"胜率", "伤害", "START"} <= set(_words(screen))):
             return False
         if reference is not None and (image.shape != reference.shape
                                       or cv2.absdiff(roster(reference), roster(image)).mean() > 10):
             return False
         reference = image
         wave, turn = _read_wave_turn(image, image.shape[0] / 1440)
-        if wave not in ("", "1/3") or turn not in ("", "1"):
+        if wave not in ("", "1/3") or turn not in ("", str(marker[2])):
             return False
-        matches += int((wave, turn) == ("1/3", "1"))
+        matches += int((wave, turn) == ("1/3", str(marker[2])))
         if matches == 2:
             return current_game_start() == start
         time.sleep(.3)

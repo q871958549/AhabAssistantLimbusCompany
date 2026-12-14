@@ -1510,7 +1510,10 @@ def _detect_focused_enemy_slots_bgr(frame_bgr: np.ndarray | None, scale: float =
         return []
     # 留出槽顶图标。F13 第一波的技能槽中心接近旧裁剪上沿，截断后容易错选角色本体。
     x0, y0 = round(960 * scale), round(140 * scale)
-    roi = frame_bgr[y0:round(674 * scale), x0:round(2296 * scale), :3]
+    # In manual targeting the controls drop and the F15 row can reach y=626.
+    # Keep the normal drag bounds on unshifted boards.
+    bottom = 650 if _lowered_controls(frame_bgr, scale) else 595
+    roi = frame_bgr[y0:round((bottom + 79) * scale), x0:round(2296 * scale), :3]
     if not roi.size:
         return []
     b, g, r = cv2.split(roi)
@@ -1537,7 +1540,7 @@ def _detect_focused_enemy_slots_bgr(frame_bgr: np.ndarray | None, scale: float =
             continue
         for top, left in np.argwhere(maxima).tolist():
             x, y = left + radius, top + radius
-            if y < 3.25 * radius or not 299 * scale <= y + y0 <= 595 * scale:
+            if y < 3.25 * radius or not 299 * scale <= y + y0 <= bottom * scale:
                 continue
             if _has_focused_slot_label(gold, x, y, radius):
                 candidates.append((float(scores[top, left]), x + x0, y + y0))
@@ -2867,6 +2870,16 @@ def run_extreme_battle(
 
         summary.turns = turn
         eff_pre_streak = max(same_game_turn_streak, submit_failed_streak)
+        preserved = getattr(advisor, "resume_assigned_turn", None)
+        if preserved and summary.floor == 15:
+            advisor.resume_assigned_turn = None
+            if (turn == 1 and not _lowered_controls(frame, scale) and _read_wave_turn(frame, scale) == preserved
+                    and count_fielded_portraits(frame) and _manual_chain_ready(scale)):
+                check_deadline()
+                auto.input_handler.key_press("return")
+                log.info("核实原回合已完成目标指派，直接提交一次，不重排胜率")
+                time.sleep(1.8)
+                continue
         assigned = False
         if eff_pre_streak == 0:
             auto.input_handler.key_press("p")

@@ -1365,7 +1365,8 @@ def test_pending_sapling_needs_two_live_readings(monkeypatch, issue):
 
 
 @pytest.mark.parametrize("case", ["ok", "closed", "stale", "new_game", "prior_started", "wrong_team",
-                                  "unknown", "wave", "turn", "missing", "bad_roster", "other_job"])
+                                  "unknown", "wave", "turn", "missing", "bad_roster", "other_job",
+                                  "linked", "aiming", "wrong_turn", "no_start"])
 def test_sapling_board_verifies_both_turns_and_adjacent_rejected_landing(tmp_path, monkeypatch, case):
     import cv2
     import numpy as np
@@ -1379,7 +1380,10 @@ def test_sapling_board_verifies_both_turns_and_adjacent_rejected_landing(tmp_pat
                 last_wave_turn=[1, 3, 1], source=source.name)
     frames = []
     img = np.zeros((90, 160, 3), np.uint8)
-    if case != "ok":
+    aim = case in ("linked", "aiming", "wrong_turn", "no_start")
+    if aim:
+        info.update(aim_stop=True, sapling_stop=False, last_wave_turn=[1, 3, 14])
+    if case != "ok" and not aim:
         write_json(prior / "cycle_summary.json", dict(outcome="recovery_denied", mode=info["mode"],
                                                       team=1 if case == "wrong_team" else 2,
                                                       error_detail="关闭光之树苗后未核实同一战斗"))
@@ -1394,22 +1398,26 @@ def test_sapling_board_verifies_both_turns_and_adjacent_rejected_landing(tmp_pat
     def inspect(*, save_path, **kw):
         frames.append(save_path)
         cv2.imwrite(str(save_path), img + (100 if case == "bad_roster" else 0))
-        return _live("unknown" if case == "unknown" else "battle") | dict(
+        return _live("unknown" if case == "unknown" else "battle",
+                     "胜率", "伤害", "" if case == "no_start" else "START") | dict(
             floor_hint=None, saved_path=str(save_path)), 0
 
     def hud(*args):
         if len(frames) == 1 or case == "missing":
             return "", ""
+        if aim:
+            return "1/3", "15" if case == "wrong_turn" else "14"
         return ("2/3" if case == "wave" else "1/3", "2" if case == "turn" else "1")
 
     monkeypatch.setattr(recovery, "inspect_screen", inspect)
     monkeypatch.setattr(recovery.time, "sleep", lambda _: None)
     monkeypatch.setattr(eb, "_read_wave_turn", hud)
-    monkeypatch.setattr(eb, "count_fielded_portraits", lambda _: 7)
+    monkeypatch.setattr(eb, "count_fielded_portraits", lambda _: 5 if aim else 7)
+    monkeypatch.setattr(eb, "_lowered_controls", lambda *a: case == "aiming")
     starts = iter([80, 200 if case == "new_game" else 80])
     monkeypatch.setattr(recovery, "current_game_start", lambda: next(starts))
-    ok = recovery.verify_sapling_board(source, target, info, ":2", already_closed=case != "ok")
-    assert ok == (case in ("ok", "closed"))
+    ok = recovery.verify_sapling_board(source, target, info, ":2", already_closed=case != "ok" and not aim)
+    assert ok == (case in ("ok", "closed", "linked"))
     if ok:
         assert len(frames) == 3
 

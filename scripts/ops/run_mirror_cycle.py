@@ -655,7 +655,16 @@ def _run_cycle(args: argparse.Namespace) -> int:
         initial, rc = recovery.inspect_screen(display=args.display, no_save=True, quiet=False)
         if rc:
             raise recovery.RecoveryDenied("续局前无法读取画面")
-        if resume.get("sapling_stop"):
+        if resume.get("aim_stop"):
+            recovery.check_screen(initial)
+            if initial["scene"] != "battle" or not recovery.verify_sapling_board(
+                args.recover_from, out_dir, resume, args.display
+            ):
+                raise recovery.RecoveryDenied("未核实恢复连线后的同一波次和回合")
+            args.resume_in_place = True
+            modules_before = resume["modules_before"]
+            recovery.record_resume(resume, out_dir, "battle")
+        elif resume.get("sapling_stop"):
             from module.expert.extreme_battle import _safe_color_screenshot, close_disabled_sapling
 
             panel = recovery.pending_sapling_ready(resume, args.display, initial=initial)
@@ -877,7 +886,9 @@ def _run_cycle(args: argparse.Namespace) -> int:
     advisor_source = None
     if resume:
         m.entry_starlight = resume["entry_starlight"]
-        if resume.get("sapling_stop"):
+        if resume.get("aim_stop"):
+            m.expert_advisor.resume_assigned_turn = ("1/3", str(resume["last_wave_turn"][2]))
+        if resume.get("sapling_stop") or resume.get("aim_stop"):
             m.expert_advisor.skip_morositas_floor = resume["floor"]
         m.shop.skip_skill_floor = resume.get("skip_skill_floor")
         if recovery.restore_advisor(m.expert_advisor, args.recover_from, out_dir, resume):

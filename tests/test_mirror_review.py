@@ -1470,6 +1470,41 @@ def tracked_extreme(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("scale", [0.5, 1.0])
+def test_focused_target_scan_only_extends_for_lowered_controls(monkeypatch, scale):
+    import cv2
+    import numpy as np
+
+    from module.expert import extreme_battle as eb
+
+    image = np.zeros((1440, 2560, 3), dtype=np.uint8)
+    rim = np.array([[4, -49], [23, -49], [49, -14], [37, 29], [12, 42]], dtype=np.int32)
+    cv2.polylines(image, [rim + [1022, 626]], False, (45, 55, 155), 10)
+    image[469:498, 1003:1041] = (160, 190, 220)
+    image[525:555, 1018:1025] = (160, 190, 220)
+    scaled = cv2.resize(image, None, fx=scale, fy=scale)
+    monkeypatch.setattr(eb, "_lowered_controls", lambda *a: False)
+    assert not eb._detect_focused_enemy_slots_bgr(scaled, scale)
+    monkeypatch.setattr(eb, "_lowered_controls", lambda *a: True)
+    point, = eb._detect_focused_enemy_slots_bgr(scaled, scale)
+    assert abs(point[0] / scale - 1022) < 8 and abs(point[1] / scale - 626) < 8
+
+
+def test_first_turn_preserves_verified_target_and_consumes_the_resume_marker(monkeypatch, tracked_extreme):
+    record = tracked_extreme
+    eb = record.eb
+    phases = iter(["select", "victory"])
+    monkeypatch.setattr(eb, "_detect_screen_phase", lambda *a, **kw: next(phases))
+    monkeypatch.setattr(eb, "_lowered_controls", lambda *a: False)
+    monkeypatch.setattr(eb, "_read_wave_turn", lambda *a: ("1/3", "14"))
+    monkeypatch.setattr(eb, "count_fielded_portraits", lambda f: 5)
+    advisor = record.mirror.expert_advisor
+    advisor.resume_assigned_turn = ("1/3", "14")
+    outcome = eb.run_extreme_battle(15, advisor=advisor)
+    assert outcome.outcome == "victory" and advisor.resume_assigned_turn is None
+    assert record.actions == ["return"]
+
+
+@pytest.mark.parametrize("scale", [0.5, 1.0])
 def test_assignment_uses_real_controls_over_shifted_orange_centroid(monkeypatch, scale):
     import numpy as np
 
