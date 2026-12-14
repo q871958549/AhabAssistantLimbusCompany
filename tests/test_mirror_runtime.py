@@ -979,6 +979,33 @@ def test_recheck_missing_wave_requires_two_matching_live_reads(monkeypatch, tmp_
         assert not captures
 
 
+@pytest.mark.parametrize("case", ["ok", "missing", "turn", "back", "total", "changed", "stale", "few",
+                                  "battle_timeout", "other_floor", "marker", "different", "hidden"])
+def test_cycle_cutoff_can_observe_one_new_wave_without_overwriting_the_last_turn(monkeypatch, tmp_path, case):
+    marker = [2, 3, 14]
+    event = dict(floor=12 if case == "other_floor" else 13, last_wave_turn=[2, 3, 12] if case == "marker" else marker,
+                 interrupted_by="cycle_timeout", deadline_reached=False, attempt_advances=1 if case == "few" else 5)
+    _checkpoint(tmp_path, mode="endless_15f", max_floor=13, modules_after=None, battle_events=[event],
+                interrupted_at=699 if case == "stale" else 582,
+                outcome="stuck_battle_timeout" if case == "battle_timeout" else "timeout")
+    write_json(tmp_path / "last_progress.json", dict(floor=13, scene="extreme_battle", started_at=100,
+                                                     last_progress_at=500, battle={"last_wave_turn": marker}))
+    info = recovery.checkpoint(tmp_path, "endless_15f", 2, "full_3")
+    screen = _live("battle") | dict(floor_hint=None, wave_hint=None if case == "missing" else "WAVE 3/3")
+    if case == "different":
+        screen["wave_hint"] = "WAVE 1/3"
+    monkeypatch.setattr(recovery, "current_game_start", lambda: 80)
+    monkeypatch.setattr(recovery, "inspect_screen", lambda save_path, **kw: (
+        dict(screen, saved_path=str(save_path), scene="unknown" if case == "hidden" else "battle"), 0))
+    new = {"turn": ("WAVE 3/3", 18), "back": ("WAVE 3/3", 13), "total": ("WAVE 3/4", 16)}.get(case, ("WAVE 3/3", 16))
+    reads = iter([new, ("WAVE 3/3", 17) if case == "changed" else new])
+    monkeypatch.setattr(recovery, "_battle_hud", lambda _: next(reads))
+    ok = case in ("ok", "missing")
+    assert recovery.verify_surviving_battle(info, screen, tmp_path, ":2") is ok
+    assert info.get("verified_hud") == (list(new) if ok else None)
+    assert info["last_wave_turn"] == [2, 3, 14]
+
+
 def test_battle_hud_requires_unambiguous_labeled_rows(monkeypatch, tmp_path):
     from PIL import Image
 
@@ -996,11 +1023,44 @@ def test_battle_hud_requires_unambiguous_labeled_rows(monkeypatch, tmp_path):
     assert recovery._battle_hud(shot) == ("WAVE 1/1", 10)
     items[0]["text"] = "ENEMY"
     assert recovery._battle_hud(shot) is None
+    items[1]["text"] = "2/12"
+    assert recovery._battle_hud(shot) == ("ENEMY", 10)
+    items[0]["text"] = "ENEM"
+    assert recovery._battle_hud(shot) == ("ENEMY", 10)
+    first = items.pop(0)
+    assert recovery._battle_hud(shot) == ("ENEMY", 10)
+    items.insert(0, first)
+    items[1]["text"] = "1/1"
     items[0].update(text="WAVE", score=.89)
     assert recovery._battle_hud(shot) is None
     items[0]["score"] = .99
     items.append(dict(text="9", score=.99))
     assert recovery._battle_hud(shot) is None
+
+
+@pytest.mark.parametrize("labels,valid", [
+    (["ENEMY", "WAVE 1/1", "ENEMY", "WAVE 1/1"], True),
+    (["ENEMY"] * 6, False),
+    (["WAVE 1/1"] + ["ENEMY"] * 5, False),
+    (["WAVE 1/1", "WAVE 2/2", "WAVE 1/1"], False),
+    (["WAVE 1/1", "changed", "WAVE 1/1"], False),
+])
+def test_enemy_counter_is_never_used_as_evidence_of_a_wave(monkeypatch, tmp_path, labels, valid):
+    _checkpoint(tmp_path, outcome="stuck_battle_timeout")
+    info = recovery.checkpoint(tmp_path, "farm_hard", 1, "value")
+    screen = _live("battle", "TURN", "胜率")
+    captures = iter(labels)
+    monkeypatch.setattr(recovery, "current_game_start", lambda: 90)
+    monkeypatch.setattr(recovery.time, "sleep", lambda _: None)
+    monkeypatch.setattr(recovery, "inspect_screen", lambda save_path, **kw: (dict(screen, saved_path=str(save_path)), 0))
+
+    def hud(_):
+        label = next(captures)
+        return ("ENEMY", 30) if label == "changed" else (label, 31)
+
+    monkeypatch.setattr(recovery, "_battle_hud", hud)
+    assert recovery.verify_surviving_battle(info, screen, tmp_path, ":2") is valid
+    assert info.get("verified_hud") == (["WAVE 1/1", 31] if valid else None)
 
 
 def _stale_check_fixture(tmp_path):

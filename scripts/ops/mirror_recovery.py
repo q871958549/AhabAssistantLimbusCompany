@@ -206,8 +206,20 @@ def _checkpoint_from(source, mode, team, preset, s, h):
     if count >= MAX_SAME_FLOOR or (skip_skill and count):
         raise RecoveryDenied("同一层续局次数已达上限")
     pack = _selected_pack(source, floor) if floor > 5 else None
+    # A cycle cutoff can land during playback, after the last recorded
+    # selection. Only the interrupted battle itself may support a new wave.
+    events = s.get("battle_events")
+    last = events[-1] if isinstance(events, list) and events and isinstance(events[-1], dict) else {}
+    marker = (h.get("battle") or {}).get("last_wave_turn")
+    transition = (mode == "endless_15f" and s.get("outcome") == "timeout" and h.get("scene") == "extreme_battle"
+                  and last.get("floor") == floor and last.get("interrupted_by") == "cycle_timeout"
+                  and last.get("deadline_reached") is False and last.get("last_wave_turn") == marker
+                  and type(last.get("attempt_advances")) is int and last["attempt_advances"] >= 2
+                  and type(s.get("interrupted_at")) in (float, int)
+                  and 0 <= s["interrupted_at"] - h["last_progress_at"] <= 180)
     return dict(
         source=source.name,
+        **({"cycle_playback": True} if transition else {}),
         **({"confirmed_pack": pack} if pack else {}),
         **({"event_stop": True} if event_stop else {}),
         **({"opening_source": origin["opening_source"]} if origin else {}),
@@ -225,7 +237,7 @@ def _checkpoint_from(source, mode, team, preset, s, h):
         last_scene=h.get("scene"),
         skip_skill_floor=floor if skip_skill or prior.get("skip_skill_floor") == floor else None,
         modules_before=before,
-        last_wave_turn=(h.get("battle") or {}).get("last_wave_turn"),
+        last_wave_turn=marker,
     )
 
 
@@ -788,41 +800,70 @@ def _battle_hud(path):
             items = _run_ocr_on_image(crop, quiet=False)
     except (OSError, RuntimeError, ValueError):
         return None
-    if len(items) != 4 or any(not .90 <= (item.get("score") or 0) <= 1 for item in items):
+    if len(items) not in (3, 4) or any(not .90 <= (item.get("score") or 0) <= 1 for item in items):
         return None
-    wave, fraction, turn, number = (item["text"].strip() for item in items)
-    if (wave != "WAVE" or turn != "TURN" or not re.fullmatch(r"[1-9]/[1-9]", fraction)
-            or not re.fullmatch(r"[1-9][0-9]{0,2}", number)):
+    *labels, fraction, turn, number = (item["text"].strip() for item in items)
+    if turn != "TURN" or not re.fullmatch(r"[1-9][0-9]{0,2}", number):
+        return None
+    # ENEMY alternates with WAVE at the same coordinates. During the fade
+    # the red caption can vanish. A two-digit denominator is never a wave.
+    if labels in ([], ["ENEM"], ["ENEMY"]) and re.fullmatch(r"[0-9]{1,2}/[1-9][0-9]", fraction):
+        return "ENEMY", int(number)
+    if labels != ["WAVE"] or not re.fullmatch(r"[1-9]/[1-9]", fraction):
         return None
     return f"WAVE {fraction}", int(number)
 
 
 def verify_surviving_battle(info, initial, out_dir, display):
-    """Recheck a missing wave only. Never override conflicting or unsafe evidence."""
+    """Confirm missing HUD fields or a single adjacent wave after a cycle cutoff."""
     start = current_game_start()
     if same_battle(info, initial, start):
         return True
     marker = info.get("last_wave_turn")
     if (not start or start > (info.get("started_at") or 0) or (info.get("modules_before") or 0) < 10
             or info.get("last_scene") not in {"battle", "extreme_battle"}
-            or initial.get("wave_hint") is not None or initial["scene"] != "battle"
+            or initial["scene"] != "battle"
             or initial.get("floor_hint") not in (None, info["floor"])
             or not isinstance(marker, (list, tuple)) or len(marker) != 3
             or not all(type(n) is int and n >= 1 for n in marker) or marker[0] > marker[1]):
         return False
-    previous = None
-    for i in (1, 2):
+    next_wave = None
+    if info.get("cycle_playback") is True and marker[0] < marker[1]:
+        next_wave = f"WAVE {marker[0] + 1}/{marker[1]}"
+    if initial.get("wave_hint") not in (None, next_wave):
+        return False
+    previous = seen_turn = None
+    for i in range(1, 7):
         path = out_dir / f"recover_battle_{i}.png"
         screen, rc = inspect_screen(display=display, save_path=path, quiet=False)
         if rc or screen.get("saved_path") != str(path):
             return False
         check_screen(screen)
         hud = _battle_hud(path)
-        if (not hud or (previous and previous != hud) or hud[1] not in (marker[2], marker[2] + 1)
-                or screen.get("wave_hint") not in (None, hud[0])
-                or not same_battle(info, dict(screen, wave_hint=hud[0]), start)):
+        if (not hud or screen["scene"] != "battle" or screen.get("floor_hint") not in (None, info["floor"])
+                or (seen_turn is not None and hud[1] != seen_turn)):
             return False
+        seen_turn = hud[1]
+        if hud[0] == "ENEMY" and screen.get("wave_hint") is None:
+            time.sleep(.35)
+            continue
+        if ((previous and previous != hud) or initial.get("wave_hint") not in (None, hud[0])
+                or screen.get("wave_hint") not in (None, hud[0])):
+            return False
+        expected = info
+        if next_wave and hud[0] == next_wave:
+            if not 1 <= hud[1] - marker[2] <= 3:
+                return False
+            expected = dict(info, last_wave_turn=[marker[0] + 1, marker[1], hud[1]])
+        elif hud[1] not in (marker[2], marker[2] + 1):
+            return False
+        if not same_battle(expected, dict(screen, wave_hint=hud[0]), start):
+            return False
+        if previous:
+            break
         previous = hud
+    else:
+        return False
     if current_game_start() != start:
         return False
     info["verified_hud"] = list(previous)
