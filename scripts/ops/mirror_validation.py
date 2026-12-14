@@ -340,7 +340,12 @@ def compare(ops, windows, *, save_credit=False, history_path=None):
             b[k] += turns.get(k, 0)
         debit = None
         if farm_debit_candidate(s) and path in pairs:
-            debit = verified_debit_interval(run, paths[pairs[path] + 1].parent, w, STATE, save=save_credit)
+            following = paths[pairs[path] + 1]
+            refused = None
+            if following in pairs and read_json(following).get("outcome") == "recovery_denied":
+                refused = following.parent
+                following = paths[pairs[following] + 1]
+            debit = verified_debit_interval(run, following.parent, w, STATE, save=save_credit, refused=refused)
         if (
             (status == "completed" or debit)
             and isinstance(s.get("modules_after"), int)

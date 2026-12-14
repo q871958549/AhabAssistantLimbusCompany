@@ -2092,6 +2092,43 @@ def _empty_entrance():
     return d
 
 
+@pytest.mark.parametrize("case", ["match", "wrong", "weak", "split", "other", "moved", "saved", "missing"])
+def test_menu_prediction_cannot_replace_independent_digit_reads(tmp_path, monkeypatch, case):
+    from PIL import Image
+
+    from module.ocr import ocr
+
+    menu = _empty_entrance()
+    menu["ocr_items"][-1]["text"] = "566"
+    path = tmp_path / "recover_menu.png"
+    if case != "missing":
+        Image.new("RGB", (2560, 1440)).save(path)
+    if case == "moved":
+        menu["ocr_items"][-1]["cx"] = 2260
+    if case == "saved":
+        menu["ocr_items"].append(dict(text="继续", cx=2100, cy=980))
+    calls = []
+
+    def read(crop, *, use_cls):
+        assert not use_cls
+        calls.append(crop.shape)
+        if case == "split":
+            return SimpleNamespace(txts=("99", "5"), scores=(.99, .99))
+        value = "566" if case == "wrong" or (case == "other" and len(calls) == 2) else "995"
+        return SimpleNamespace(txts=(value,), scores=(.93 if case == "weak" else .99,))
+
+    monkeypatch.setattr(ocr, "engine", read)
+    if case == "saved":
+        with pytest.raises(recovery.RecoveryDenied):
+            recovery.empty_menu_value(menu, expected=995, image=path)
+        assert not calls
+    else:
+        assert recovery.empty_menu_value(menu) == 566 and not calls
+        assert recovery.empty_menu_value(menu, expected=995, image=path) == (995 if case == "match" else 566)
+        if case == "match":
+            assert len(set(calls)) == 2
+
+
 @pytest.mark.parametrize("case", ["ok", "wrong", "not_paid", "weak", "conflict", "high", "extra", "old"])
 def test_failed_receipt_never_reopens_the_paid_save(monkeypatch, tmp_path, case):
     prior = _checkpoint(tmp_path, team=2, start_floor=0, opening_cost=30, entry_starlight=875,

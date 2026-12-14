@@ -184,7 +184,7 @@ def farm_debit_balance(run, summary, session_start):
     return None
 
 
-def verified_debit_interval(run, following, window, state, *, save=False):
+def verified_debit_interval(run, following, window, state, *, save=False, refused=None):
     """Reconcile a failed receipt only after two empty menus and the next actual opening."""
     from scripts.ops.inspect_screen import classify_screen
     from scripts.ops.mirror_recovery import RecoveryDenied, empty_menu_value
@@ -204,7 +204,24 @@ def verified_debit_interval(run, following, window, state, *, save=False):
         files = tuple(run / name for name in ("starlight_entry.png", "reward_offer.png", "lobby_before.png",
                                               "lobby_after.png", "last_progress.json", "cycle_summary.json"))
         menu, empty, opening = (following / f for f in ("recover_menu.png", "recover_empty.png", "starlight_entry.png"))
-        paths = (*files, menu, empty, opening)
+        menus = (menu, empty)
+        if refused is not None:
+            # A rejected preflight is not another run. Keep it in the chain
+            # only if its own empty menu also corroborates the same balance.
+            rejection = read_json(refused / "cycle_summary.json")
+            if (refused.parent != run.parent or refused.is_symlink() or not run.name < refused.name < following.name
+                    or rejection.get("mode") != "farm_hard" or rejection.get("team") != nxt["team"]
+                    or rejection.get("outcome") != "recovery_denied"
+                    or rejection.get("error_detail") != "五层入口余额与扣款前报价不符，停止换队"
+                    or any((refused / f).exists() for f in ("last_progress.json", "starlight_entry.png",
+                                                           "reward_offer.png", "recover_empty.png"))):
+                return None
+            attempt = refused / "recover_menu.png"
+            if not (files[-1].stat().st_mtime < attempt.stat().st_mtime
+                    <= (refused / "cycle_summary.json").stat().st_mtime < menu.stat().st_mtime):
+                return None
+            menus = (attempt, *menus)
+        paths = (*files, *menus, opening)
         if any(p.is_symlink() or not p.is_file() for p in paths):
             return None
         first, final = files[0].stat().st_mtime, opening.stat().st_mtime
@@ -214,15 +231,16 @@ def verified_debit_interval(run, following, window, state, *, save=False):
             return None
         cache = state / run.name / "debit_credit.json"
         hashes = [_digest(p) for p in paths]
-        proof = dict(version=1, run=run.name, following=following.name, opening=start, closing=end,
+        proof = dict(version=2, run=run.name, following=following.name, opening=start, closing=end,
                      hashes=hashes, times=[p.stat().st_mtime_ns for p in paths])
         if read_json(cache) != proof:
             if farm_debit_balance(run, prior, window["start"]) != end or not _opening(_ocr(opening), end):
                 return None
-            for p in (menu, empty):
+            for p in menus:
                 items, size = _ocr(p)
                 panel = classify_screen(items)
-                if (panel.get("danger_flags") or empty_menu_value(dict(panel, ocr_items=items, image_size=size)) != end):
+                frame = dict(panel, ocr_items=items, image_size=size)
+                if panel.get("danger_flags") or empty_menu_value(frame, expected=end, image=p) != end:
                     return None
             if hashes != [_digest(p) for p in paths]:
                 return None

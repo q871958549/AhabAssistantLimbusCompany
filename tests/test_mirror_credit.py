@@ -111,6 +111,32 @@ def test_paid_exit_is_credited_only_after_two_empty_menus_and_next_opening(faile
     assert prior.read_bytes() == raw
 
 
+@pytest.mark.parametrize("case", ["ok", "different", "entered", "wrong_team", "wrong_error", "late", "two"])
+def test_only_an_empty_rejected_preflight_can_bridge_a_debit(failed_receipt, monkeypatch, case):
+    paid, nxt, images, window = failed_receipt
+    stopped = paid.parent / "farm_015"
+    state = paid.parent / "runtime"
+    monkeypatch.setattr(validation, "STATE", state)
+    diagnostic = stopped / "cycle_summary.json"
+    write_json(diagnostic, dict(mode="farm_hard", team=2 if case == "wrong_team" else 1,
+                                outcome="recovery_denied", error_detail="unrelated" if case == "wrong_error" else
+                                "五层入口余额与扣款前报价不符，停止换队"))
+    os.utime(diagnostic, (860, 860))
+    check = stopped / "recover_menu.png"
+    check.write_bytes(b"stopped")
+    os.utime(check, (1105, 1105) if case == "late" else (830, 830))
+    images[check] = images[nxt / "recover_menu.png"]
+    if case == "different":
+        images[check] = _screen([("星芒", 1800, 326), ("777", 2317, 230)])
+    if case == "entered":
+        (stopped / "starlight_entry.png").touch()
+    if case == "two":
+        write_json(paid.parent / "farm_016/cycle_summary.json", read_json(diagnostic))
+    rows = validation.compare(paid.parent, [window], save_credit=True)
+    assert rows[0]["settlements"] == int(case == "ok")
+    assert rows[0].get("reconciled_debits", []) == ([paid.name] if case == "ok" else [])
+
+
 @pytest.mark.parametrize("issue", [
     "ok", "paid", "total_conflict", "old_game", "prior_award", "prior_lobby", "partial", "wrong_floor",
     "low_score", "modal", "wrong_debit", "wrong_lobby", "low_modules", "wrong_team", "failed", "changed",

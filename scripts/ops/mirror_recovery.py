@@ -974,12 +974,35 @@ def loss_candidate(summary):
     )
 
 
-def _empty_entrance_balance(screen):
-    check_screen(screen)
-    return empty_menu_value(screen)
+def _menu_digits(path, size):
+    """Independently read the upright balance twice when full-frame OCR inverted the digits."""
+    import numpy as np
+    from PIL import Image
+
+    from module.ocr import ocr
+
+    if not path or Path(path).is_symlink():
+        return None
+    try:
+        with Image.open(path) as shot:
+            if shot.size != tuple(size) or shot.height < 720 or abs(shot.width / shot.height - 16/9) > .02:
+                return None
+            scale = shot.height / 1440
+            values = []
+            for box in ((2255, 182, 2366, 270), (2238, 184, 2381, 267)):
+                crop = shot.crop(tuple(round(v*scale) for v in box)).convert("RGB")
+                result = ocr.engine(np.asarray(crop), use_cls=False)
+                if (result.txts is None or result.scores is None or len(result.txts) != 1
+                        or len(result.scores) != 1 or not .95 <= result.scores[0] <= 1
+                        or not re.fullmatch("[1-9][0-9]{2}", result.txts[0])):
+                    return None
+                values.append(int(result.txts[0]))
+            return values[0] if values[0] == values[1] else None
+    except (OSError, ValueError, TypeError, AttributeError, RuntimeError):
+        return None
 
 
-def empty_menu_value(screen):
+def empty_menu_value(screen, *, expected=None, image=None):
     """Parse a menu for live or archival use. Only the live path can authorize input."""
     words = _words(screen)
     width, height = screen["image_size"]
@@ -1000,13 +1023,22 @@ def empty_menu_value(screen):
     text = balances[0]["text"]
     if str(int(text)) != text:
         raise RecoveryDenied("入口余额含前导零，停止换队")
+    if type(expected) is int and 100 <= expected <= 999 and int(text) != expected:
+        # Never reverse a number based on the prediction. Two independently
+        # segmented upright crops must agree with the paid offer, on this frame.
+        x = balances[0]["cx"] * 2560 / width
+        y = balances[0]["cy"] * 1440 / height
+        if (len(text) == 3 and abs(x-2317) < 24 and abs(y-230) < 20
+                and _menu_digits(image, screen["image_size"]) == expected):
+            return expected
     return int(text)
 
 
 def check_empty_entrance(summary, screen, *, after_clear=False, debit_balance=None):
     from scripts.ops.mirror_credit import farm_debit_candidate, push_clear_candidate
 
-    amount = _empty_entrance_balance(screen)
+    check_screen(screen)
+    amount = empty_menu_value(screen, expected=debit_balance, image=screen.get("saved_path"))
     if debit_balance is not None:
         if (after_clear or not farm_debit_candidate(summary) or type(debit_balance) is not int
                 or not summary["entry_starlight"] < amount <= summary["entry_starlight"] + 250
