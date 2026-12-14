@@ -106,16 +106,42 @@ class EventHandling:
                 return None
             question = str(words[-1]).strip().replace("?", "？")
             if (any(k in "".join(map(str, words)) for k in ("确认", "是否", "取消", "放弃", "购买", "退出"))
-                    or question not in {"应该让谁去呢？", "让谁去交谈？", "让哪位罪人靠近？"}
+                    or question not in {"应该让谁去呢？", "让谁去交谈？", "让哪位罪人靠近？", "让哪位罪人带上礼物？"}
                     or not str(words[-2]).strip().endswith("有利")
                     or not all(.90 <= float(v) <= 1 for v in scores[-2:])):
                 return None
         except (TypeError, ValueError, RuntimeError, cv2.error):
             return None
         clock = cls.intro_clock(screenshot)
+        if clock is None and question == "让哪位罪人带上礼物？":
+            # Snow behind the fixed zero prefix can obscure it. Only on this
+            # known prompt, require REC and a complete SS.hh in separate crops.
+            clock = cls._gift_clock(frame, scale)
         if clock is None:
             return None
         return question, str(words[-2]).strip(), clock
+
+    @staticmethod
+    def _gift_clock(frame, scale):
+        from module.ocr import ocr
+
+        def token(left, top, right, bottom, minimum):
+            patch = frame[round(top * scale):round(bottom * scale), round(left * scale):round(right * scale)]
+            if patch.ndim == 2:
+                patch = cv2.cvtColor(patch, cv2.COLOR_GRAY2RGB)
+            result = ocr.run(patch)
+            if (result.txts is not None and result.scores is not None and len(result.txts) == len(result.scores) == 1
+                    and minimum <= float(result.scores[0]) <= 1):
+                return str(result.txts[0]).strip()
+            return ""
+
+        try:
+            if token(1160, 244, 1270, 319, .95) != "REC":
+                return None
+            stamp = re.fullmatch(r"([0-5][0-9])\.([0-9]{2})", token(270, 243, 408, 322, .80))
+            return int(stamp[1]) * 100 + int(stamp[2]) if stamp else None
+        except (AttributeError, TypeError, ValueError, RuntimeError, cv2.error):
+            return None
 
     @staticmethod
     def check_result_visible(controller) -> bool:

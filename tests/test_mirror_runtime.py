@@ -2034,6 +2034,29 @@ def test_intro_question_requires_clear_margin_known_header_and_clock(monkeypatch
     assert event_handling.check_question(image) == (("应该让谁去呢？", "忧郁/嫉妒有利", 5215) if case == "ok" else None)
 
 
+@pytest.mark.parametrize("height", [720, 1080, 1440])
+@pytest.mark.parametrize("case", ["ok", "other", "rec", "weak", "seconds", "partial", "extra", "range", "missing"])
+def test_gift_question_needs_rec_and_all_changing_digits(monkeypatch, height, case):
+    import numpy as np
+
+    from module.ocr import ocr
+    from tasks.event import event_handling
+
+    frame = np.zeros((height, height * 16 // 9), dtype=np.uint8)
+    label = "让哪位罪人带上礼物？"
+    heading = "让谁去交谈？" if case == "other" else label
+    reads = iter([
+        SimpleNamespace(txts=["怠惰/暴食有利", heading], scores=[.94, .98]),
+        SimpleNamespace(txts=["RE" if case == "rec" else "REC"], scores=[.93 if case == "weak" else .99]),
+        SimpleNamespace(txts={"partial": ["4.87"], "extra": ["04.87", "1"], "range": ["60.00"],
+                              "missing": None}.get(case, ["04.87"]), scores=[.78 if case == "seconds" else .86]),
+    ])
+    monkeypatch.setattr(type(event_handling), "intro_clock", staticmethod(lambda _: None))
+    monkeypatch.setattr(ocr, "run", lambda patch: next(reads))
+    got = event_handling.check_question(frame)
+    assert got == ((label, "怠惰/暴食有利", 487) if case == "ok" else None)
+
+
 @pytest.mark.parametrize("case", ["ok", "late", "frozen", "changed", "backward", "missing", "choices", "unverified"])
 def test_event_advances_one_verified_question_without_escape_or_repeating(monkeypatch, case):
     from tasks.mirror import mirror
