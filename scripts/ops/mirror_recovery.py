@@ -974,10 +974,13 @@ def loss_candidate(summary):
     )
 
 
-def check_empty_entrance(summary, screen, *, after_clear=False):
-    from scripts.ops.mirror_credit import push_clear_candidate
-
+def _empty_entrance_balance(screen):
     check_screen(screen)
+    return empty_menu_value(screen)
+
+
+def empty_menu_value(screen):
+    """Parse a menu for live or archival use. Only the live path can authorize input."""
     words = _words(screen)
     width, height = screen["image_size"]
     balances = [
@@ -985,8 +988,7 @@ def check_empty_entrance(summary, screen, *, after_clear=False):
         and i["cx"] > width * 0.86 and 0.11 * height < i["cy"] < 0.20 * height
     ]
     if (
-        not (push_clear_candidate(summary) if after_clear else loss_candidate(summary))
-        or screen["scene"] != "mirror_map"
+        screen["scene"] != "mirror_map"
         or screen.get("floor_hint") is not None
         or not {"西西弗之镜", "探索状态", "探索前", "进入"} <= set(words)
         or any(t in "".join(words) for t in ("继续", "终止探索", "迷宫进度", "取消", "探索中",
@@ -995,7 +997,24 @@ def check_empty_entrance(summary, screen, *, after_clear=False):
         or not re.fullmatch(r"[0-9]{1,5}", balances[0]["text"])
     ):
         raise RecoveryDenied("未能确认空存档和余额，停止换队")
-    amount = int(balances[0]["text"])
+    text = balances[0]["text"]
+    if str(int(text)) != text:
+        raise RecoveryDenied("入口余额含前导零，停止换队")
+    return int(text)
+
+
+def check_empty_entrance(summary, screen, *, after_clear=False, debit_balance=None):
+    from scripts.ops.mirror_credit import farm_debit_candidate, push_clear_candidate
+
+    amount = _empty_entrance_balance(screen)
+    if debit_balance is not None:
+        if (after_clear or not farm_debit_candidate(summary) or type(debit_balance) is not int
+                or not summary["entry_starlight"] < amount <= summary["entry_starlight"] + 250
+                or amount != debit_balance):
+            raise RecoveryDenied("五层入口余额与扣款前报价不符，停止换队")
+        return amount
+    if not (push_clear_candidate(summary) if after_clear else loss_candidate(summary)):
+        raise RecoveryDenied("上局结果不支持入口交接")
     if after_clear:
         if (amount < max(30, summary["entry_starlight"] - 930)
                 or summary.get("starlight_after") not in (None, amount)):
@@ -1006,7 +1025,7 @@ def check_empty_entrance(summary, screen, *, after_clear=False):
         opening = summary["entry_starlight"]
         if amount != opening and not max(30, opening - 930) <= amount < 1100:
             raise RecoveryDenied("十五层战败后入口余额无法核对，停止换队")
-    elif balances[0]["text"] != str(summary["entry_starlight"]):
+    elif amount != summary["entry_starlight"]:
         raise RecoveryDenied("未能确认未扣费余额，停止换队")
     return amount
 
@@ -1137,7 +1156,7 @@ def _verify_prior_menu(source, out_dir, info, read_resources):
     info.update(landing_source=prior.name, landing_modules=modules, infinity_menu=True)
 
 
-def enter_save(auto, info, out_dir, display, *, after_loss=False, after_clear=False):
+def enter_save(auto, info, out_dir, display, *, after_loss=False, after_clear=False, debit_balance=None):
     """After a terminal run only verify a fresh entrance. Otherwise require the matching save."""
 
     def frame(stage):
@@ -1153,7 +1172,8 @@ def enter_save(auto, info, out_dir, display, *, after_loss=False, after_clear=Fa
         auto.mouse_to_blank()
         auto.sleep(2)
 
-    if not (after_loss or after_clear) and info.get("infinity_menu"):
+    check_empty = after_loss or after_clear or debit_balance is not None
+    if not check_empty and info.get("infinity_menu"):
         menu = frame("menu")
     else:
         lobby = frame("lobby")
@@ -1165,10 +1185,11 @@ def enter_save(auto, info, out_dir, display, *, after_loss=False, after_clear=Fa
         if menu["scene"] == "lobby":
             click("home/mirror_dungeons_assets.png")
             menu = frame("menu")
-    if after_loss or after_clear:
-        balance = check_empty_entrance(info, menu, after_clear=after_clear)
+    if check_empty:
+        options = dict(after_clear=after_clear, debit_balance=debit_balance)
+        balance = check_empty_entrance(info, menu, **options)
         auto.sleep(0.5)
-        if check_empty_entrance(info, frame("empty"), after_clear=after_clear) != balance:
+        if check_empty_entrance(info, frame("empty"), **options) != balance:
             raise RecoveryDenied("两次入口余额不一致，停止换队")
         return balance
     check_save(info, menu, dialog=False)

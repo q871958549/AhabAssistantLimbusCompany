@@ -68,6 +68,22 @@ def test_pass_offer_does_not_read_previous_frame_when_capture_fails(monkeypatch)
     assert mirror.Mirror._read_pass_offer() is None
 
 
+def test_receipt_preserves_quote_and_prevents_any_second_debit(monkeypatch):
+    from tasks.mirror import mirror
+
+    instance = object.__new__(mirror.Mirror)
+    quotes = iter([30, None])
+    instance._read_pass_offer = lambda: next(quotes)
+    instance._remember_pass_offer()
+    instance._remember_pass_offer()
+    assert instance.pass_coins == 30
+    instance._receipt_submitted = True
+    instance._remember_pass_offer()
+    monkeypatch.setattr(mirror, "auto", SimpleNamespace())
+    assert instance._claim_with_modules(take_screenshot=True) is False
+    assert instance.pass_coins == 30
+
+
 def _victory_read(scale=1, offset=0):
     points = [(195, 258), (188, 330), (2126, 267), (2295 + offset, 1141)]
     return SimpleNamespace(
@@ -2076,6 +2092,37 @@ def _empty_entrance():
     return d
 
 
+@pytest.mark.parametrize("case", ["ok", "wrong", "not_paid", "weak", "conflict", "high", "extra", "old"])
+def test_failed_receipt_never_reopens_the_paid_save(monkeypatch, tmp_path, case):
+    prior = _checkpoint(tmp_path, team=2, start_floor=0, opening_cost=30, entry_starlight=875,
+                        modules_after=87 if case == "not_paid" else 82, outcome="exception:cannotOperateGameError",
+                        error_detail="无法核实奖励回执，保留当前画面")
+    expected = 1100 if case == "high" else 995
+    first, second = _empty_entrance(), _empty_entrance()
+    first["ocr_items"][-1]["text"] = str(expected)
+    second["ocr_items"][-1]["text"] = "994" if case == "wrong" else str(expected)
+    if case == "weak":
+        second["ocr_items"][-1]["score"] = .71
+    if case == "conflict":
+        second["ocr_items"].append(dict(text="继续", cx=1280, cy=820))
+    if case == "extra":
+        first["ocr_items"].append(dict(first["ocr_items"][-1]))
+    if case == "old":
+        first["source"] = "offline_image"
+    frames = iter([_live("lobby"), _live("lobby", "镜像迷宫"), first, second])
+    monkeypatch.setattr(recovery, "inspect_screen", lambda **kw: (next(frames), 0))
+    clicks = []
+    auto = SimpleNamespace(take_screenshot=lambda: True, find_element=lambda *a, **kw: False,
+                           mouse_to_blank=lambda: None, sleep=lambda n: None,
+                           click_element=lambda target, **kw: clicks.append(target) or True)
+    if case in {"ok", "high"}:
+        assert recovery.enter_save(auto, prior, tmp_path, ":2", debit_balance=expected) == expected
+    else:
+        with pytest.raises(recovery.RecoveryDenied):
+            recovery.enter_save(auto, prior, tmp_path, ":2", debit_balance=expected)
+    assert clicks == ["home/drive_assets.png", "home/mirror_dungeons_assets.png"]
+
+
 def _loss(path):
     return _checkpoint(path, outcome="hopeless_forfeit_failed", battle_events=[dict(floor=5, stalled=True)])
 
@@ -2088,6 +2135,42 @@ def _failed_push(path):
 def _cleared_push(path):
     return _checkpoint(path, mode="endless_15f", outcome="completed", max_floor=15, modules_after=82,
                        entry_starlight=1233, starlight_after=None)
+
+
+@pytest.mark.parametrize("case", ["verified", "missing", "wrong", "high"])
+def test_paid_farm_handoff_verifies_before_switching_teams(tmp_path, monkeypatch, case):
+    source = tmp_path / "farm_prior"
+    source.mkdir()
+    _checkpoint(source, team=2, start_floor=0, opening_cost=30, entry_starlight=875, modules_after=82,
+                outcome="exception:cannotOperateGameError", error_detail="无法核实奖励回执，保留当前画面")
+    monkeypatch.setattr(farm, "OPS", tmp_path)
+    monkeypatch.setattr(loop, "LOOP_DIR", tmp_path)
+    monkeypatch.setattr(loop, "STATE_PATH", tmp_path / "state.json")
+    loop.save_state(dict(phase="PAUSED"))
+    monkeypatch.setattr(farm, "free_lobby", lambda stamp: True)
+    monkeypatch.setattr(farm, "complete_daily_refills", lambda: None)
+    monkeypatch.setattr(farm.daily_schedule, "enabled", lambda: False)
+    monkeypatch.setattr(recovery, "current_game_start", lambda: 1)
+    balance = {"verified": 995, "wrong": 1101, "high": 1100}.get(case)
+    monkeypatch.setattr(farm, "farm_debit_balance", lambda p, s, t: balance)
+    probes, pushes = [], []
+    monkeypatch.setattr(farm, "_return_to_push", lambda s, stamp, **kw: pushes.append(kw) or 0)
+
+    def child(argv, **kwargs):
+        assert argv[argv.index("--check-after-debit")+1] == str(source)
+        assert argv[argv.index("--team")+1] == "1"
+        probes.append(True)
+        if case == "verified":
+            # Stop before opening any dungeon.
+            return SimpleNamespace(wait=lambda: 1, returncode=1)
+        folder = tmp_path / argv[argv.index("--out-dir")+1]
+        write_json(folder / "push_ready.json", dict(source=source.name, balance=1100))
+        return SimpleNamespace(wait=lambda: 0, returncode=0)
+
+    monkeypatch.setattr(farm.subprocess, "Popen", child)
+    assert farm.follow(source, loop.STATE_PATH.stat().st_mtime_ns) == 0
+    assert probes == ([] if case == "missing" else [True])
+    assert pushes == ([dict(verified_by_child=True, debit_balance=1100)] if case == "high" else [])
 
 
 @pytest.mark.parametrize("case", [

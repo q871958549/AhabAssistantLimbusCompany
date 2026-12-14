@@ -21,6 +21,96 @@ def _start(amount):
                     ("可用", 1885, 96), ("65", 2019, 93)])
 
 
+@pytest.fixture
+def failed_receipt(tmp_path, monkeypatch):
+    paid, nxt = tmp_path / "farm_01", tmp_path / "farm_02"
+    summary = dict(mode="farm_hard", team=2, max_floor=5, starlight_preset="value", opening_cost=30,
+                   modules_before=101, modules_after=96, entry_starlight=875, start_floor=0, elapsed_sec=505,
+                   outcome="exception:cannotOperateGameError", error_detail="无法核实奖励回执，保留当前画面")
+    write_json(paid / "cycle_summary.json", summary)
+    write_json(nxt / "cycle_summary.json", dict(mode="farm_hard", team=1, start_floor=0, starlight_preset="value",
+                                                entry_starlight=995, modules_before=108, outcome="running"))
+    write_json(paid / "last_progress.json", dict(floor=5, started_at=100, last_progress_at=580, modules_before=101))
+    write_json(nxt / "last_progress.json", dict(floor=1, started_at=1100, last_progress_at=1150))
+    os.utime(paid / "cycle_summary.json", (605, 605))
+    os.utime(paid / "last_progress.json", (581, 581))
+    menu = [("西西弗之镜", 1348, 271), ("探索状态", 2243, 220), ("探索前", 2214, 315),
+            ("进入", 2200, 990), ("星芒", 1800, 326), ("995", 2317, 230)]
+    images = {
+        paid / "lobby_before.png": _screen([("101", 922, 1282), ("驾驶席", 1963, 1311)]),
+        paid / "starlight_entry.png": _start(875),
+        paid / "reward_offer.png": _screen([("探索结束奖励", 1280, 244), ("星芒", 995, 874),
+                                            ("120", 994, 940), ("领取", 1723, 1090)]),
+        paid / "lobby_after.png": _screen([("96", 922, 1282), ("驾驶席", 1963, 1311)]),
+        nxt / "recover_menu.png": _screen(menu), nxt / "recover_empty.png": _screen(menu),
+        nxt / "starlight_entry.png": _start(995),
+    }
+    for n, (p, t) in enumerate(zip(images, (99, 105, 585, 604, 1090, 1093, 1111), strict=True)):
+        Image.new("L", (32, 18), n).save(p)
+        os.utime(p, (t, t))
+    monkeypatch.setattr(credit, "_ocr", images.__getitem__)
+    monkeypatch.setattr(credit, "_offer_region", lambda p, b: (
+        ["-5", "领取"] if b[0] > 1000 else ["CLEAR", "5层", "[HARD]", "4/4"]))
+    return paid, nxt, images, dict(start=80, end=1200, renderer="Direct3D 11")
+
+
+@pytest.mark.parametrize("case", [
+    "ok", "other_error", "wrong_debit", "missing_frame", "bad_lobby", "stale", "offer", "charge", "floor",
+    "overlap", "lost_menu", "saved", "wrong_menu", "other_team", "wrong_opening", "repeated", "symlink",
+])
+def test_paid_exit_is_credited_only_after_two_empty_menus_and_next_opening(failed_receipt, monkeypatch, case):
+    paid, nxt, images, window = failed_receipt
+    prior = paid / "cycle_summary.json"
+    if case in {"other_error", "wrong_debit"}:
+        change = {"other_error": dict(error_detail="unknown"), "wrong_debit": dict(modules_before=100)}[case]
+        write_json(prior, read_json(prior) | change)
+        os.utime(prior, (605, 605))
+    if case == "missing_frame":
+        (paid / "reward_offer.png").unlink()
+    if case == "bad_lobby":
+        images[paid / "lobby_after.png"][0][0]["text"] = "97"
+    if case == "stale":
+        window["start"] = 100
+    if case == "offer":
+        images[paid / "reward_offer.png"][0][2]["text"] = "119"
+    if case in {"charge", "floor"}:
+        original = credit._offer_region
+        monkeypatch.setattr(credit, "_offer_region", lambda p, b: [] if (b[0] > 1000) == (case == "charge")
+                            else original(p, b))
+    if case == "overlap":
+        os.utime(nxt / "recover_menu.png", (602, 602))
+    if case == "lost_menu":
+        (nxt / "recover_empty.png").unlink()
+    if case == "saved":
+        images[nxt / "recover_empty.png"][0][2]["text"] = "继续"
+    if case == "wrong_menu":
+        images[nxt / "recover_menu.png"][0][-1]["text"] = "996"
+    if case == "wrong_opening":
+        images[nxt / "starlight_entry.png"] = _start(994)
+    if case == "other_team":
+        target = nxt / "cycle_summary.json"
+        write_json(target, read_json(target) | dict(team=2))
+    if case == "symlink":
+        menu = nxt / "recover_menu.png"
+        menu.symlink_to(menu.rename(nxt / "borrowed.png"))
+    if case == "repeated":
+        (paid / "verified_reward.png").touch()
+    state = paid.parent / "runtime"
+    raw = prior.read_bytes()
+    result = credit.verified_debit_interval(paid, nxt, window, state, save=True)
+    assert bool(result) == (case == "ok")
+    if result:
+        assert result["delta"] == 120 and result["cost"] == 5
+        monkeypatch.setattr(validation, "STATE", state)
+        monkeypatch.setattr(credit, "_ocr", lambda p: pytest.fail(f"Repeated OCR on {p.name}"))
+        rows = validation.compare(paid.parent, [window])
+        assert rows[0]["settlements"] == 1 and rows[0]["reconciled_debits"] == [paid.name]
+        assert window["verified_farm_sequences"][0]["elapsed_sec"] == 1006
+        os.utime(nxt / "recover_menu.png", (590, 590))
+        assert credit.verified_debit_interval(paid, nxt, window, state) is None
+    assert prior.read_bytes() == raw
+
+
 @pytest.mark.parametrize("issue", [
     "ok", "paid", "total_conflict", "old_game", "prior_award", "prior_lobby", "partial", "wrong_floor",
     "low_score", "modal", "wrong_debit", "wrong_lobby", "low_modules", "wrong_team", "failed", "changed",

@@ -16,7 +16,13 @@ from scripts.ops import mirror_loop as loop
 from scripts.ops import mirror_recovery as recovery
 from scripts.ops.daily_refill import due, game_day
 from scripts.ops.inspect_screen import inspect_screen
-from scripts.ops.mirror_credit import check_full_boost_candidate, confirmed_push_clear, push_clear_candidate
+from scripts.ops.mirror_credit import (
+    check_full_boost_candidate,
+    confirmed_push_clear,
+    farm_debit_balance,
+    farm_debit_candidate,
+    push_clear_candidate,
+)
 from scripts.ops.mirror_report import review_cycle
 from scripts.ops.mirror_state import read_json, write_json
 from scripts.ops.run_mirror_cycle import _emit
@@ -190,14 +196,19 @@ def start_after_push(state, bundle):
     return True
 
 
-def _return_to_push(summary, stamp, *, verified_by_child=False, clear_balance=None):
+def _return_to_push(summary, stamp, *, verified_by_child=False, clear_balance=None, debit_balance=None):
     """A separate, locked check for an already empty entrance. Never resume a save here."""
     after_clear = clear_balance is not None
     if after_clear and (not verified_by_child or type(clear_balance) is not int or clear_balance < 1100
                         or not push_clear_candidate(summary)):
         return 0
-    if (summary.get("mode") != "endless_15f" or not (after_clear or recovery.loss_candidate(summary))
-            or not still_authorized(stamp) or not loop._runner_slot_available()):
+    if debit_balance is not None:
+        if (after_clear or not verified_by_child or type(debit_balance) is not int or debit_balance < 1100
+                or not farm_debit_candidate(summary)):
+            return 0
+    elif summary.get("mode") != "endless_15f" or not (after_clear or recovery.loss_candidate(summary)):
+        return 0
+    if not still_authorized(stamp) or not loop._runner_slot_available():
         return 0
     runners, games = loop.wd.scan_procs()
     if runners or len(games) != 1 or not loop.game_in_loop_scope(games):
@@ -209,10 +220,11 @@ def _return_to_push(summary, stamp, *, verified_by_child=False, clear_balance=No
         if rc:
             return 0
         try:
-            balance = recovery.check_empty_entrance(summary, screen, after_clear=after_clear)
+            balance = recovery.check_empty_entrance(summary, screen, after_clear=after_clear,
+                                                    debit_balance=debit_balance)
         except recovery.RecoveryDenied:
             return 0
-        if balance != (clear_balance if after_clear else summary["entry_starlight"]):
+        if balance != (debit_balance or clear_balance or summary["entry_starlight"]):
             return 0
     if (not still_authorized(stamp) or loop.wd.scan_procs() != ([], games)
             or (daily_schedule.enabled() and daily_schedule.DailyPlan().status() == "pending")):
@@ -243,6 +255,14 @@ def follow(run_dir, stamp):
         _emit(f"{run_dir.name} {report['review']}")
         plan = next_launch(summary, run_dir=run_dir)
         resume_args = []
+        debit_balance = None
+        if farm_debit_candidate(summary):
+            debit_balance = farm_debit_balance(run_dir, summary, recovery.current_game_start())
+            if debit_balance is None:
+                _emit("五层回执缺失且扣款证据不完整，保留现场")
+                return 0
+            plan = ("farm_hard", 3 - summary["team"])
+            resume_args = ["--check-after-debit", str(run_dir)]
         if after_clear or recovery.loss_candidate(summary):
             # The next child holds the controller lock and checks the actual
             # entrance twice before initiating a different team.
@@ -259,13 +279,13 @@ def follow(run_dir, stamp):
             if not recover_game_if_lost(stamp):
                 _emit("已暂停、游戏未就绪或已有其他控制程序")
                 return 0
+        fresh = not resume_args or after_clear or debit_balance is not None
         with (loop.LOOP_DIR / "loop.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             if free_lobby(stamp):
                 # A fresh run reconciles interrupted EXP/Thread charges before
                 # converting stamina. A separate top-up would hide that debit.
-                if not (plan and (not resume_args or after_clear) and daily_schedule.enabled()
-                        and daily_schedule.DailyPlan().status() == "pending"):
+                if not (fresh and daily_schedule.enabled() and daily_schedule.DailyPlan().status() == "pending"):
                     complete_daily_refills()
             elif after_push:
                 return _return_to_push(summary, stamp)
@@ -318,9 +338,9 @@ def follow(run_dir, stamp):
                     stderr=subprocess.STDOUT,
                 )
         s = finished_child(run_dir, runner)
-        if after_push and not s:
+        if (after_push or debit_balance is not None) and not s:
             ready = read_json(run_dir / "push_ready.json")
-            expected = ready.get("balance") if after_clear else summary["entry_starlight"]
+            expected = ready.get("balance") if after_clear else (debit_balance or summary["entry_starlight"])
             if (runner.returncode != 0 or type(expected) is not int or expected < 1100
                     or ready != {"source": source.name, "balance": expected}
                     or (run_dir / "last_progress.json").exists()):
@@ -330,9 +350,11 @@ def follow(run_dir, stamp):
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 if after_clear:
                     return _return_to_push(summary, stamp, verified_by_child=True, clear_balance=expected)
+                if debit_balance is not None:
+                    return _return_to_push(summary, stamp, verified_by_child=True, debit_balance=expected)
                 return _return_to_push(summary, stamp, verified_by_child=True)
         if s.get("outcome") == "daily_pending":
-            if ((resume_args and not after_clear) or s.get("mode") != mode or s.get("team") != team
+            if (not fresh or s.get("mode") != mode or s.get("team") != team
                     or (run_dir / "last_progress.json").exists() or not _wait_for_daily(stamp)):
                 _emit("无法复核日常让行前的新局计划，保留现场")
                 return 0

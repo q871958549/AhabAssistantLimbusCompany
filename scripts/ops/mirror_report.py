@@ -422,6 +422,10 @@ def capture_receipt(mirror, run_dir, shot) -> bool:
             # the right panel is still counting up. Keep the frame for review,
             # without treating the animated number as an actual payment.
             if not _receipt_dialog(items, shot.size, pending_total=True):
+                # Keep the disputed frame for review. It is never consumed
+                # by the credit or recovery readers as a valid receipt.
+                if not (run_dir / "unverified_receipt.png").exists():
+                    shot.save(run_dir / "unverified_receipt.png")
                 return False
             shot.save(run_dir / "reward_pending_total.png")
             return True

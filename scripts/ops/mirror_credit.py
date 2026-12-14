@@ -116,6 +116,126 @@ def push_clear_candidate(summary):
             and (paid is None or (type(paid) is int and paid >= max(30, entry - 930))))
 
 
+def farm_debit_candidate(summary):
+    """A missing receipt may warrant a balance check, never another claim."""
+    before, after = summary.get("modules_before"), summary.get("modules_after")
+    start = summary.get("entry_starlight")
+    return (summary.get("mode") == "farm_hard" and summary.get("team") in (1, 2)
+            and summary.get("starlight_preset") == "value" and summary.get("max_floor") == 5
+            and summary.get("outcome") == "exception:cannotOperateGameError"
+            and summary.get("error_detail") == "无法核实奖励回执，保留当前画面"
+            and not summary.get("recovery") and summary.get("start_floor") == 0
+            and summary.get("opening_cost") == 30 and type(start) is int and 30 <= start < 1100
+            and summary.get("starlight_after") is None and type(before) is int and type(after) is int
+            and before - after == 5 and after >= 10)
+
+
+def _offer_region(path, box):
+    from scripts.ops.inspect_screen import _run_ocr_on_image
+
+    with Image.open(path) as image:
+        scale = image.height / 1440
+        if image.height < 720 or abs(image.width / image.height - 16/9) > .02:
+            return []
+        region = image.crop(tuple(round(v * scale) for v in box))
+        return [i["text"].replace(" ", "").replace("−", "-")
+                for i in _run_ocr_on_image(region, quiet=False) if .90 <= (i.get("score") or 0) <= 1]
+
+
+def farm_debit_balance(run, summary, session_start):
+    """Re-read both lobbies and the actual offer. The predicted balance is for comparison only."""
+    if not session_start or not farm_debit_candidate(summary):
+        return None
+    try:
+        files = tuple(run / name for name in ("lobby_before.png", "starlight_entry.png", "last_progress.json",
+                                              "reward_offer.png", "lobby_after.png", "cycle_summary.json"))
+        if (run.is_symlink() or any(p.is_symlink() or not p.is_file() for p in files)
+                or any((run / f).exists() for f in ("verified_reward.png", "reward_pending_total.png", "resume_before.png"))):
+            return None
+        before, opening, progress, offer, after, report = files
+        beat = read_json(progress)
+        if (read_json(report) != summary or beat.get("floor") != 5
+                or beat.get("modules_before") != summary["modules_before"]
+                or not (session_start <= before.stat().st_mtime <= beat["started_at"]
+                        <= opening.stat().st_mtime <= beat["last_progress_at"] <= progress.stat().st_mtime
+                        <= offer.stat().st_mtime < after.stat().st_mtime <= report.stat().st_mtime)):
+            return None
+        fingerprints = [_digest(p) for p in files]
+        page = _ocr(offer)
+        delta = _field(page, 994, 940, 85, 30) or ""
+        if (not re.fullmatch(r"[+]?[1-9][0-9]{0,2}", delta) or int(delta) > 250
+                or _field(page, 1280, 244, 100, 32) != "探索结束奖励"
+                or _field(page, 995, 874, 85, 30) != "星芒"
+                or _field(page, 1723, 1090, 80, 38) != "领取"
+                or _field(page, 1938, 1090, 50, 38) not in (None, "-5")
+                or sorted(_offer_region(offer, (1530, 1030, 2010, 1150))) != ["-5", "领取"]
+                or _offer_region(offer, (626, 673, 802, 988))[:3] != ["CLEAR", "5层", "[HARD]"]
+                or not _opening(_ocr(opening), summary["entry_starlight"])):
+            return None
+        for shot, key in ((before, "modules_before"), (after, "modules_after")):
+            home = _ocr(shot)
+            if (_field(home, 922, 1282, 80, 36) != str(summary[key])
+                    or _field(home, 1963, 1311, 70, 35) != "驾驶席"):
+                return None
+        if fingerprints == [_digest(p) for p in files]:
+            return summary["entry_starlight"] + int(delta)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError) as exc:
+        logging.warning("无法核对五层报价和扣款，停止交接 %s", exc)
+    return None
+
+
+def verified_debit_interval(run, following, window, state, *, save=False):
+    """Reconcile a failed receipt only after two empty menus and the next actual opening."""
+    from scripts.ops.inspect_screen import classify_screen
+    from scripts.ops.mirror_recovery import RecoveryDenied, empty_menu_value
+
+    try:
+        prior, nxt = (read_json(p / "cycle_summary.json") for p in (run, following))
+        if (not farm_debit_candidate(prior) or following.parent != run.parent or following.is_symlink()
+                or not run.name < following.name or not following.name.startswith("farm_")
+                or nxt.get("mode") != "farm_hard" or nxt.get("team") != 3 - prior["team"]
+                or nxt.get("start_floor") != 0 or nxt.get("recovery") or nxt.get("starlight_preset") != "value"
+                or (following / "resume_before.png").exists() or type(nxt.get("modules_before")) is not int
+                or nxt["modules_before"] < prior["modules_after"]):
+            return None
+        start, end = prior["entry_starlight"], nxt.get("entry_starlight")
+        if type(end) is not int or not start < end < 1100:
+            return None
+        files = tuple(run / name for name in ("starlight_entry.png", "reward_offer.png", "lobby_before.png",
+                                              "lobby_after.png", "last_progress.json", "cycle_summary.json"))
+        menu, empty, opening = (following / f for f in ("recover_menu.png", "recover_empty.png", "starlight_entry.png"))
+        paths = (*files, menu, empty, opening)
+        if any(p.is_symlink() or not p.is_file() for p in paths):
+            return None
+        first, final = files[0].stat().st_mtime, opening.stat().st_mtime
+        new_start = read_json(following / "last_progress.json")["started_at"]
+        if not (window["start"] <= first < files[-1].stat().st_mtime < menu.stat().st_mtime
+                < empty.stat().st_mtime <= new_start <= final <= window["end"]):
+            return None
+        cache = state / run.name / "debit_credit.json"
+        hashes = [_digest(p) for p in paths]
+        proof = dict(version=1, run=run.name, following=following.name, opening=start, closing=end,
+                     hashes=hashes, times=[p.stat().st_mtime_ns for p in paths])
+        if read_json(cache) != proof:
+            if farm_debit_balance(run, prior, window["start"]) != end or not _opening(_ocr(opening), end):
+                return None
+            for p in (menu, empty):
+                items, size = _ocr(p)
+                panel = classify_screen(items)
+                if (panel.get("danger_flags") or empty_menu_value(dict(panel, ocr_items=items, image_size=size)) != end):
+                    return None
+            if hashes != [_digest(p) for p in paths]:
+                return None
+            if save:
+                write_json(cache, proof)
+        return dict(source=run.name, run=run.name, following=following.name, team=prior["team"], cost=5,
+                    opened=first, reopened=final, opening=start, closing=end, delta=end-start,
+                    first_hash=hashes[0], next_hash=hashes[-1])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError, RecoveryDenied) as exc:
+        logging.warning("未核实回执缺失的五层结算 %s %s", run.name, exc)
+        return None
+
+
 def confirmed_push_clear(run, summary, session_start):
     """Require the same session's 15F receipt and lobby debit before probing an empty entrance."""
     if not session_start or not push_clear_candidate(summary):

@@ -1447,8 +1447,8 @@ class Mirror:
             if auto.find_element("home/drive_assets.png"):
                 break
             if auto.click_element("battle/battle_finish_confirm_assets.png"):
-                if getattr(self, "observe_receipt", None):
-                    self.observe_receipt(auto.screenshot)
+                if getattr(self, "observe_receipt", None) and self.observe_receipt(auto.screenshot):
+                    self._receipt_submitted = True
                 continue
             if self._dismiss_reward_receipt():
                 continue
@@ -1484,8 +1484,14 @@ class Mirror:
                         auto.mouse_click(pos[0] - 300 * (cfg.set_win_size / 1440), pos[1])
                         auto.sleep(1)
                     continue
-                elif auto.click_element("mirror/claim_reward/claim_rewards_assets.png"):
+                elif (not getattr(self, "_receipt_exit_attempted", False)
+                      and auto.click_element("mirror/claim_reward/claim_rewards_assets.png")):
                     auto.sleep(1)
+                    # The same lower-right control can still match on exit.
+                    # Never re-run bonus selection or the debit after a receipt.
+                    if getattr(self, "_receipt_submitted", False):
+                        self._receipt_exit_attempted = True
+                        continue
                     if cfg.no_weekly_bonuses:
                         bonuses = auto.find_element(
                             "mirror/claim_reward/weekly_bonuses.png",
@@ -1510,11 +1516,7 @@ class Mirror:
                                 position = bonuses.pop(-1)
                                 auto.mouse_click(position[0], position[1])
 
-                    self.pass_coins = self._read_pass_offer()
-                    if self.pass_coins is not None:
-                        log.info(f"镜牢奖励页显示通行证经验 {self.pass_coins}")
-                    else:
-                        log.warning("本次奖励页未读到通行证经验")
+                    self._remember_pass_offer()
                     if self._claim_with_modules(take_screenshot=True):
                         auto.sleep(1)
                     retry()
@@ -2983,7 +2985,19 @@ class Mirror:
         fallback = tuple(round(v) for v in (x, y - 40 * scale, x + 100 * scale, y + 40 * scale))
         return read(fallback) if fallback != tuple(fixed) else None
 
+    def _remember_pass_offer(self):
+        if getattr(self, "_receipt_submitted", False):
+            return
+        amount = self._read_pass_offer()
+        if amount is not None:
+            self.pass_coins = amount
+            log.info(f"镜牢奖励页显示通行证经验 {amount}")
+        else:
+            log.warning("本次奖励页未读到通行证经验")
+
     def _claim_with_modules(self, **kwargs):
+        if getattr(self, "_receipt_submitted", False):
+            return False
         clicked = auto.click_element("mirror/claim_reward/use_enkephalin_assets.png", **kwargs)
         if clicked and getattr(self, "observe_offer", None):
             self.observe_offer(auto.screenshot)

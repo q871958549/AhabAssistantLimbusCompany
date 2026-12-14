@@ -26,7 +26,7 @@ from module.expert.progress_watchdog import (  # noqa: E402
     write_handoff_packet,
 )
 from scripts.ops import mirror_recovery as recovery  # noqa: E402
-from scripts.ops.mirror_credit import capture_offer, confirmed_push_clear  # noqa: E402
+from scripts.ops.mirror_credit import capture_offer, confirmed_push_clear, farm_debit_balance  # noqa: E402
 from scripts.ops.mirror_decisions import DecisionLedger, compact_decisions, recent_mass_revives  # noqa: E402
 from scripts.ops.mirror_report import capture_receipt, review_cycle  # noqa: E402
 from scripts.ops.mirror_state import read_json, write_json  # noqa: E402
@@ -581,6 +581,7 @@ def main() -> int:
     probe = parser.add_mutually_exclusive_group()
     probe.add_argument("--check-after-loss", type=Path, help="Require an empty farm entrance after a failed boss")
     probe.add_argument("--check-after-clear", type=Path, help="Recheck the 15F receipt and an empty entrance")
+    probe.add_argument("--check-after-debit", type=Path, help="Reconcile a paid farm with a missing final receipt")
     parser.add_argument("--min-modules", type=int, default=10)
     parser.add_argument("--max-minutes", type=float, default=55.0)
     parser.add_argument("--display", default=":2", help="Isolated X11 display (default: :2)")
@@ -590,7 +591,7 @@ def main() -> int:
         help="Output telemetry/screenshot directory (default: logs/ops/run_<timestamp>)",
     )
     args = parser.parse_args()
-    if (args.check_after_loss or args.check_after_clear) and (
+    if (args.check_after_loss or args.check_after_clear or args.check_after_debit) and (
         args.recover_from or args.resume_in_place or args.start_floor
         or args.mode != "farm_hard" or args.starlight_preset != "value"
     ):
@@ -643,11 +644,16 @@ def _run_cycle(args: argparse.Namespace) -> int:
     farm_prompt = None
     reload_requested = args.resume_in_place and not args.recover_from
     check_clear = getattr(args, "check_after_clear", None)
-    previous_dir = check_clear or args.check_after_loss
+    check_debit = getattr(args, "check_after_debit", None)
+    debit_balance = None
+    previous_dir = check_clear or check_debit or args.check_after_loss
     if previous_dir:
         previous = read_json(previous_dir / "cycle_summary.json")
         if check_clear:
             valid = confirmed_push_clear(previous_dir, previous, recovery.current_game_start())
+        elif check_debit:
+            debit_balance = farm_debit_balance(previous_dir, previous, recovery.current_game_start())
+            valid = debit_balance is not None
         else:
             previous = recovery.recheck_exit_balance(previous_dir, previous)
             valid = recovery.loss_candidate(previous)
@@ -829,9 +835,9 @@ def _run_cycle(args: argparse.Namespace) -> int:
     if previous_dir:
         if modules_before < previous["modules_after"]:
             raise recovery.RecoveryDenied("上局结束后模块减少，保留现场")
-        balance = recovery.enter_save(auto, previous, out_dir, args.display,
-                                      after_loss=not check_clear, after_clear=bool(check_clear))
-        if previous["mode"] == "endless_15f" and balance >= 1100:
+        balance = recovery.enter_save(auto, previous, out_dir, args.display, after_loss=bool(args.check_after_loss),
+                                      after_clear=bool(check_clear), debit_balance=debit_balance)
+        if (previous["mode"] == "endless_15f" or check_debit) and balance >= 1100:
             # No farm was started. The coordinator alone can start a fresh
             # push, including the lobby module check and two opening reads.
             write_json(out_dir / "push_ready.json", dict(source=previous_dir.name, balance=balance))
@@ -970,9 +976,15 @@ def _run_cycle(args: argparse.Namespace) -> int:
         write_json(out_dir / "cycle_summary.json", provisional_summary)
 
     watch_battles(m, battle_events, on_record=persist_fights if args.mode == "endless_15f" else None)
-    m.check_opening = lambda value: recovery.record_opening(
-        provisional_summary, value, out_dir, args.display, resuming=bool(resume or args.resume_in_place or args.start_floor)
-    )
+    def check_opening(value):
+        if debit_balance is not None and value != debit_balance:
+            raise recovery.RecoveryDenied("加护页与五层入口星芒不一致，停止选择加成")
+        return recovery.record_opening(
+            provisional_summary, value, out_dir, args.display,
+            resuming=bool(resume or args.resume_in_place or args.start_floor),
+        )
+
+    m.check_opening = check_opening
 
     telemetry_path = m.expert_advisor.memory_path.parent / "telemetry" / "battle_telemetry.jsonl"
     telemetry_start_offset = telemetry_path.stat().st_size if telemetry_path.is_file() else 0

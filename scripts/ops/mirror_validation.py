@@ -17,7 +17,7 @@ from PIL import Image
 
 from module.expert.battle_telemetry import iter_battles
 from scripts.ops.game_runtime import BACKUPS, LOG_BYTES, STATE
-from scripts.ops.mirror_credit import verified_farm_interval
+from scripts.ops.mirror_credit import farm_debit_candidate, verified_debit_interval, verified_farm_interval
 from scripts.ops.mirror_report import settlement_timing, turn_evidence
 from scripts.ops.mirror_state import read_json, write_json
 from scripts.ops.watchdog_mirror import ROOT, scan_procs
@@ -338,8 +338,11 @@ def compare(ops, windows, *, save_credit=False, history_path=None):
         b["sampled"] += turns.get("samples", 0)
         for k in ("readable", "reassignments", "after_ego"):
             b[k] += turns.get(k, 0)
+        debit = None
+        if farm_debit_candidate(s) and path in pairs:
+            debit = verified_debit_interval(run, paths[pairs[path] + 1].parent, w, STATE, save=save_credit)
         if (
-            status == "completed"
+            (status == "completed" or debit)
             and isinstance(s.get("modules_after"), int)
             and (s.get("modules_before") or 0) > s["modules_after"]
         ):
@@ -353,7 +356,11 @@ def compare(ops, windows, *, save_credit=False, history_path=None):
                 if not resumed:
                     b["full_clear_sec"].append(duration)
             net = None
-            if type(s.get("starlight_after")) is int and type(s.get("entry_starlight")) is int:
+            if debit:
+                net = debit["delta"]
+                intervals[id(w)].append(debit)
+                b.setdefault("reconciled_debits", []).append(run.name)
+            elif type(s.get("starlight_after")) is int and type(s.get("entry_starlight")) is int:
                 net = s["starlight_after"] - s["entry_starlight"]
             elif s.get("starlight_after") is None and s.get("mode") == "farm_hard" and path in pairs:
                 index = pairs[path]
