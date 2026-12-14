@@ -566,6 +566,64 @@ def pending_sapling_ready(info, display, *, initial=None):
     return current_game_start() == start
 
 
+def verify_sapling_board(source, out_dir, info, display, *, already_closed=False):
+    """Validate the exact first turn after a cancel. A rejected landing must also match its own screenshot."""
+    import cv2
+
+    from module.expert.extreme_battle import _read_wave_turn, count_fielded_portraits
+
+    start = current_game_start()
+    if (not start or start > info["started_at"] or display != ":2" or not info.get("sapling_stop")
+            or info["source"] != source.name or info["last_wave_turn"] != [1, 3, 1]):
+        return False
+    prior = _previous_run(out_dir)
+    reference = None
+    if already_closed:
+        if not prior or _previous_run(prior) != source:
+            return False
+        failed = read_json(prior / "cycle_summary.json")
+        shot = prior / "recover_battle_1.png"
+        if (failed.get("outcome") != "recovery_denied" or failed.get("team") != info["team"]
+                or failed.get("mode") != info["mode"] or failed.get("error_detail") != "关闭光之树苗后未核实同一战斗"
+                or (prior / "last_progress.json").exists() or (prior / "recovery.json").exists()
+                or not shot.is_file() or not info["interrupted_at"] <= shot.stat().st_mtime <= time.time()):
+            return False
+        reference = cv2.imread(str(shot))
+        if count_fielded_portraits(reference) != 7:
+            return False
+    elif prior != source:
+        return False
+
+    def roster(image):
+        h, w = image.shape[:2]
+        return image[round(.867 * h):round(.98 * h), round(.25 * w):round(.70 * w)]
+
+    matches = 0
+    for i in range(1, 7):
+        path = out_dir / f"recover_battle_{i}.png"
+        screen, rc = inspect_screen(display=display, save_path=path, quiet=False)
+        if rc or screen.get("saved_path") != str(path) or screen.get("scene") != "battle":
+            return False
+        check_screen(screen)
+        if screen.get("wave_hint") not in (None, "WAVE 1/3") or screen.get("floor_hint") not in (None, 15):
+            return False
+        image = cv2.imread(str(path))
+        if count_fielded_portraits(image) != 7:
+            return False
+        if reference is not None and (image.shape != reference.shape
+                                      or cv2.absdiff(roster(reference), roster(image)).mean() > 10):
+            return False
+        reference = image
+        wave, turn = _read_wave_turn(image, image.shape[0] / 1440)
+        if wave not in ("", "1/3") or turn not in ("", "1"):
+            return False
+        matches += int((wave, turn) == ("1/3", "1"))
+        if matches == 2:
+            return current_game_start() == start
+        time.sleep(.3)
+    return False
+
+
 def pending_event_ready(info, display, *, initial=None, out_dir=None):
     """Verify a check panel or moving narration twice before launch and again in the locked child."""
     start = current_game_start()

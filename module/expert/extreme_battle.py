@@ -1992,6 +1992,11 @@ def close_disabled_sapling(frame, *, check_deadline=lambda: None):
     check_deadline()
     auto.mouse_click(*target)
     time.sleep(.7)
+    # Cancel is above a skill. Leaving the cursor there opens a tooltip
+    # that hides the wave and turn even when the board has fully returned.
+    scale = frame.shape[0] / 1440
+    auto.input_handler.mouse_to_blank((round(340 * scale), round(110 * scale)))
+    time.sleep(.35)
     log.info("两帧确认光之树苗未启用，已点取消，重新核对选牌界面")
     return True
 

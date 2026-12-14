@@ -1320,12 +1320,15 @@ def test_sapling_never_confirms_a_disabled_or_changed_panel(monkeypatch, scale, 
     words = iter(["请选择" if case == "title" else "选择光之树苗能力",
                   "购买" if case == "cancel" else "取消", "发动"] * 2)
     clicks = []
+    moves = []
     monkeypatch.setattr(eb, "_default_ocr_text", lambda _: next(words))
     monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **kw: None if case == "none" else after)
     monkeypatch.setattr(eb.time, "sleep", lambda _: None)
-    monkeypatch.setattr(eb, "auto", SimpleNamespace(mouse_click=lambda *p: clicks.append(p)))
+    monkeypatch.setattr(eb, "auto", SimpleNamespace(mouse_click=lambda *p: clicks.append(p),
+                                                   input_handler=SimpleNamespace(mouse_to_blank=moves.append)))
     assert eb.close_disabled_sapling(frame) == (case == "disabled")
     assert clicks == ([(round(1461*scale), round(1052*scale))] if case == "disabled" else [])
+    assert moves == ([(round(340*scale), round(110*scale))] if case == "disabled" else [])
 
 
 @pytest.mark.parametrize("requested", [True, False])

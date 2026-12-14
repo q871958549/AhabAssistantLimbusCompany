@@ -658,11 +658,12 @@ def _run_cycle(args: argparse.Namespace) -> int:
         if resume.get("sapling_stop"):
             from module.expert.extreme_battle import _safe_color_screenshot, close_disabled_sapling
 
-            if (not recovery.pending_sapling_ready(resume, args.display, initial=initial)
-                    or not close_disabled_sapling(_safe_color_screenshot(retries=2))):
+            panel = recovery.pending_sapling_ready(resume, args.display, initial=initial)
+            if panel and not close_disabled_sapling(_safe_color_screenshot(retries=2)):
                 raise recovery.RecoveryDenied("光之树苗状态变化，保留现场")
-            board, rc = recovery.inspect_screen(display=args.display, no_save=True, quiet=False)
-            if rc or not recovery.verify_surviving_battle(resume, board, out_dir, args.display):
+            if (not panel and initial["scene"] != "battle") or not recovery.verify_sapling_board(
+                args.recover_from, out_dir, resume, args.display, already_closed=not panel
+            ):
                 raise recovery.RecoveryDenied("关闭光之树苗后未核实同一战斗")
             args.resume_in_place = True
             modules_before = resume["modules_before"]

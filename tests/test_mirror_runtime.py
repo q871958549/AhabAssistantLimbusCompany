@@ -1364,6 +1364,56 @@ def test_pending_sapling_needs_two_live_readings(monkeypatch, issue):
         assert recovery.pending_sapling_ready(info, ":2", initial=screen) == (issue == "ok")
 
 
+@pytest.mark.parametrize("case", ["ok", "closed", "stale", "new_game", "prior_started", "wrong_team",
+                                  "unknown", "wave", "turn", "missing", "bad_roster", "other_job"])
+def test_sapling_board_verifies_both_turns_and_adjacent_rejected_landing(tmp_path, monkeypatch, case):
+    import cv2
+    import numpy as np
+
+    from module.expert import extreme_battle as eb
+
+    source, prior, target = (tmp_path / f"run_20261215_{suffix}" for suffix in ("002000", "003445", "004030"))
+    source.mkdir()
+    target.mkdir()
+    info = dict(started_at=110, interrupted_at=250, mode="endless_15f", team=2, sapling_stop=True,
+                last_wave_turn=[1, 3, 1], source=source.name)
+    frames = []
+    img = np.zeros((90, 160, 3), np.uint8)
+    if case != "ok":
+        write_json(prior / "cycle_summary.json", dict(outcome="recovery_denied", mode=info["mode"],
+                                                      team=1 if case == "wrong_team" else 2,
+                                                      error_detail="关闭光之树苗后未核实同一战斗"))
+        cv2.imwrite(str(prior / "recover_battle_1.png"), img)
+    if case == "stale":
+        info["interrupted_at"] = (prior / "recover_battle_1.png").stat().st_mtime + 1
+    if case == "prior_started":
+        (prior / "last_progress.json").touch()
+    if case == "other_job":
+        (tmp_path / "run_20261215_003500").mkdir()
+
+    def inspect(*, save_path, **kw):
+        frames.append(save_path)
+        cv2.imwrite(str(save_path), img + (100 if case == "bad_roster" else 0))
+        return _live("unknown" if case == "unknown" else "battle") | dict(
+            floor_hint=None, saved_path=str(save_path)), 0
+
+    def hud(*args):
+        if len(frames) == 1 or case == "missing":
+            return "", ""
+        return ("2/3" if case == "wave" else "1/3", "2" if case == "turn" else "1")
+
+    monkeypatch.setattr(recovery, "inspect_screen", inspect)
+    monkeypatch.setattr(recovery.time, "sleep", lambda _: None)
+    monkeypatch.setattr(eb, "_read_wave_turn", hud)
+    monkeypatch.setattr(eb, "count_fielded_portraits", lambda _: 7)
+    starts = iter([80, 200 if case == "new_game" else 80])
+    monkeypatch.setattr(recovery, "current_game_start", lambda: next(starts))
+    ok = recovery.verify_sapling_board(source, target, info, ":2", already_closed=case != "ok")
+    assert ok == (case in ("ok", "closed"))
+    if ok:
+        assert len(frames) == 3
+
+
 @pytest.mark.parametrize("change", ["ok", "other", "no_label", "shift", "weak", "menu", "changed", "modal"])
 def test_pending_event_needs_two_matching_fresh_panels(monkeypatch, tmp_path, change):
     _stale_check_fixture(tmp_path)
