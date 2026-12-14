@@ -107,12 +107,30 @@ class EventHandling:
             if scores is None or not 2 <= len(words) == len(scores) <= 5:
                 return None
             question = str(words[-1]).strip().replace("?", "？")
+            affinity = str(words[-2]).strip()
             if (any(k in "".join(map(str, words)) for k in ("确认", "是否", "取消", "放弃", "购买", "退出"))
                     or question not in {"应该让谁去呢？", "让谁去交谈？", "让哪位罪人靠近？", "让哪位罪人带上礼物？"}
-                    or not str(words[-2]).strip().endswith("有利")
-                    or not all(.90 <= float(v) <= 1 for v in scores[-2:])):
+                    or not affinity.endswith("有利") or not .90 <= float(scores[-1]) <= 1):
                 return None
-        except (TypeError, ValueError, RuntimeError, cv2.error):
+            if not .90 <= float(scores[-2]) <= 1:
+                # The icon before the pair can join the first word. Read
+                # only the printed names, never infer them from the icon.
+                if not .80 <= float(scores[-2]) < .90 or "/" not in affinity:
+                    return None
+                strip = frame[round(245 * scale):round(349 * scale), round(1785 * scale):round(2120 * scale)]
+                if strip.ndim == 2:
+                    strip = cv2.cvtColor(strip, cv2.COLOR_GRAY2RGB)
+                pair = ocr.run(strip)
+                if (pair.txts is None or pair.scores is None or len(pair.txts) != 1 or len(pair.scores) != 1
+                        or not .90 <= float(pair.scores[0]) <= 1):
+                    return None
+                clean = str(pair.txts[0]).replace(" ", "")
+                sin = r"(?:暴怒|色欲|怠惰|暴食|忧郁|傲慢|嫉妒)"
+                if (not re.fullmatch(f"{sin}/{sin}有利", clean)
+                        or clean.partition("/")[2] != affinity.replace(" ", "").partition("/")[2]):
+                    return None
+                affinity = clean
+        except (AttributeError, TypeError, ValueError, RuntimeError, cv2.error):
             return None
         clock = cls.intro_clock(screenshot)
         if clock is None and question == "让哪位罪人带上礼物？":
@@ -121,7 +139,7 @@ class EventHandling:
             clock = cls._gift_clock(frame, scale)
         if clock is None:
             return None
-        return question, str(words[-2]).strip(), clock
+        return question, affinity, clock
 
     @classmethod
     def _finished_narration(cls, screenshot, frame, scale):

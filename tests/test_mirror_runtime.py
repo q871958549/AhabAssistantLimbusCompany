@@ -1206,6 +1206,35 @@ def test_event_watchdog_can_rejoin_only_a_live_unobstructed_narration(monkeypatc
         assert recovery.pending_event_ready(info, ":2", initial=first) is (change == "ok")
 
 
+@pytest.mark.parametrize("change", ["ok", "replaced", "moved", "unknown", "still", "weak", "choice", "question"])
+def test_moving_preselection_requires_matching_question_and_affinity(monkeypatch, tmp_path, change):
+    _stale_check_fixture(tmp_path)
+    monkeypatch.setattr(recovery, "current_game_start", lambda: 30)
+    info = recovery.checkpoint(tmp_path, "endless_15f", 2, "full_3")
+    first = _live("unknown") | dict(floor_hint=None)
+    first["ocr_items"] = [dict(text=t, cx=x, cy=y, score=score) for t, x, y, score in [
+        ("00:00:07:08", 272, 284, .98), ("REC", 1220, 282, .99),
+        ("必嫉妒/暴食有利", 1885, 298, .88), ("应该让谁去呢？", 1873, 390, .99), ("SKIP", 2271, 1295, .99),
+    ]]
+    items = [dict(item) for item in first["ocr_items"]]
+    if change != "still":
+        items[0]["text"] = "00:00:07:25"
+    if change == "replaced":
+        items[2]["text"] = "暴怒/暴食有利"
+    if change == "moved":
+        items[2]["cy"] += 100
+    if change == "unknown":
+        items[2]["text"] = "未读清/暴食有利"
+    if change == "weak":
+        items[2]["score"] = .78
+    if change == "choice":
+        items.append(dict(text="预计数值", cx=2133, cy=753, score=.99))
+    if change == "question":
+        items[3]["text"] = "怎么处理？"
+    monkeypatch.setattr(recovery, "inspect_screen", lambda **kw: (dict(first, ocr_items=items), 0))
+    assert recovery.pending_event_ready(info, ":2", initial=first) == (change == "ok")
+
+
 def test_legacy_event_watchdog_does_not_report_a_battle_timeout():
     from scripts.ops.mirror_report import analyze
 
@@ -2263,6 +2292,24 @@ def test_intro_question_requires_clear_margin_known_header_and_clock(monkeypatch
         txts=labels, scores=[.89 if case == "low_score" else .98] * len(labels)))
     monkeypatch.setattr(type(event_handling), "intro_clock", staticmethod(lambda _: None if case == "frozen" else 5215))
     assert event_handling.check_question(image) == (("应该让谁去呢？", "忧郁/嫉妒有利", 5215) if case == "ok" else None)
+
+
+@pytest.mark.parametrize("value,score,valid", [
+    ("嫉妒/暴食有利", .94, True), ("嫉妒/暴食有利", .86, False),
+    ("嫉妒/色欲有利", .99, False), ("嫉炉/暴食有利", .99, False), ("有利", .99, False),
+])
+def test_weak_icon_row_must_be_corroborated_without_the_symbol(monkeypatch, value, score, valid):
+    import numpy as np
+
+    from module.ocr import ocr
+    from tasks.event import event_handling
+
+    reads = iter([SimpleNamespace(txts=["必嫉炉/暴食有利", "应该让谁去呢？"], scores=[.86, .99]),
+                  SimpleNamespace(txts=[value], scores=[score])])
+    monkeypatch.setattr(ocr, "run", lambda _: next(reads))
+    monkeypatch.setattr(type(event_handling), "intro_clock", staticmethod(lambda _: 725))
+    result = event_handling.check_question(np.zeros((1440, 2560), dtype=np.uint8))
+    assert result == (("应该让谁去呢？", value, 725) if valid else None)
 
 
 @pytest.mark.parametrize("height", [720, 1080, 1440])
