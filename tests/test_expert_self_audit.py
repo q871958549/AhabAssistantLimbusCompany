@@ -8,6 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
 from module.expert import ExpertEngine
 from module.expert.extreme_battle import (
@@ -461,6 +462,41 @@ def test_unknown_pack_penalized_on_high_hard_floor(tmp_path: Path) -> None:
     )
     assert choice is not None
     assert choice[0] == 1
+
+
+@pytest.mark.parametrize("card,route,matched", [
+    ("Customers", "Difficult Customers", True),
+    ("去海边激蟹", "去·海·边·激·蟹", True),
+    ("Customers", "Other Customers", False),
+    ("Customer", "Difficult Customers", False),
+    ("去海边激蟹", "去·海·边·激·蟹复刻", False),
+])
+def test_confirmed_card_and_route_spellings_share_only_exact_battle_results(
+        tmp_path, monkeypatch, card, route, matched):
+    monkeypatch.setattr(MirrorExpertAdvisor, "record_stage", lambda *a, **kw: None)
+    monkeypatch.setattr(MirrorExpertAdvisor, "_lookup_pack_base_danger", lambda *a: None)
+    engine = SimpleNamespace(rank_theme_packs=lambda req: {
+        "ranked": [{"index": i, "score": -64, "reason": "test"} for i in range(2)]
+    })
+    memory = tmp_path / "memory.json"
+
+    def fresh():
+        return MirrorExpertAdvisor(archetype="bleed", hard_mode=True, engine=engine, memory_path=memory)
+
+    def pick(advisor, name=card):
+        return advisor.choose_theme_pack(14, True, [name, "其他主题"], [-5, -5], 0)
+
+    advisor = fresh()
+    assert pick(advisor) == (0, False)
+    advisor.record_action_verification(floor=14, stage="theme_pack", action=card, verified=True)
+    advisor.current_pack_name = route
+    for floor in (13, 14):
+        entry = advisor.on_extreme_battle_finished(floor=floor, summary={"outcome": "defeat"})
+        assert entry["pack_name"] == (route if floor == 14 and matched else "")
+    for label in (card, route):
+        assert pick(fresh(), label) == (int(matched), False)
+    advisor.on_extreme_battle_finished(floor=14, summary={"outcome": "victory"})
+    assert pick(fresh()) == (0, False)
 
 
 def test_confirmed_defeat_breaks_only_same_floor_and_archetype_ties(tmp_path, monkeypatch):

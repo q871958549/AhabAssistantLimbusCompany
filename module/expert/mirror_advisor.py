@@ -60,6 +60,11 @@ def _normalize_archetype(raw: str | None) -> str:
     return val if val in _VALID_ARCHETYPES else "universal"
 
 
+def _battle_pack_title(name: str) -> str:
+    """Only reconcile literal card/route pairs observed on the same floor."""
+    return {"Customers": "Difficult Customers", "去海边激蟹": "去·海·边·激·蟹"}.get(name, name)
+
+
 def _is_valid_gift_name(name: str) -> bool:
     """校验传入账本的 E.G.O 饰品名是否为有效名称，过滤效果描述 OCR 片段。"""
     cleaned = str(name or "").strip()
@@ -370,13 +375,13 @@ class MirrorExpertAdvisor:
                 if (isinstance(result, dict) and result.get("floor") == resolved_floor
                         and result.get("archetype") == self.archetype and isinstance(result.get("pack_name"), str)
                         and result.get("outcome") in ("defeat", "victory")):
-                    recent[result["pack_name"]] = result["outcome"]
+                    recent[_battle_pack_title(result["pack_name"])] = result["outcome"]
 
         def rank_key(pair):
             score, idx = pair
             primary, secondary = priority[idx]
             known = hard_mode and resolved_floor >= 6 and self._lookup_pack_base_danger(pack_names[idx]) is not None
-            lost = recent.get(pack_names[idx]) == "defeat"
+            lost = recent.get(_battle_pack_title(pack_names[idx])) == "defeat"
             return -score, -legacy_weights[idx], not known, lost, -primary, -secondary, idx
 
         combined.sort(key=rank_key)
@@ -771,8 +776,11 @@ class MirrorExpertAdvisor:
         screenshot: Any = None,
     ) -> dict[str, Any] | None:
         floor_num = max(1, int(floor or 11))
-        verified_name = (self.current_pack_name if self.hard_mode
-                         and self.confirmed_pack == (floor_num, self.current_pack_name) else "")
+        verified_name = ""
+        if self.hard_mode and self.confirmed_pack and self.confirmed_pack[0] == floor_num:
+            name = _battle_pack_title(self.confirmed_pack[1])
+            if name == _battle_pack_title(self.current_pack_name):
+                verified_name = name
         ev = self.watchdog.record_extreme_battle_summary(
             floor=floor_num,
             summary=dict(summary, pack_name=verified_name, archetype=self.archetype),
