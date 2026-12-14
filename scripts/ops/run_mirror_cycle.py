@@ -28,7 +28,7 @@ from module.expert.progress_watchdog import (  # noqa: E402
 from scripts.ops import mirror_recovery as recovery  # noqa: E402
 from scripts.ops.mirror_credit import capture_offer, confirmed_push_clear, farm_debit_balance  # noqa: E402
 from scripts.ops.mirror_decisions import DecisionLedger, compact_decisions, recent_mass_revives  # noqa: E402
-from scripts.ops.mirror_report import capture_receipt, review_cycle  # noqa: E402
+from scripts.ops.mirror_report import capture_delayed_total, capture_receipt, review_cycle  # noqa: E402
 from scripts.ops.mirror_state import read_json, write_json  # noqa: E402
 
 _STARLIGHT_BONUS_COSTS = (10, 10, 20, 20, 30, 30, 40, 40, 50, 60)
@@ -1017,6 +1017,8 @@ def _run_cycle(args: argparse.Namespace) -> int:
             if missing_shots >= 3 or (time.monotonic() - missing_display_since) >= 30.0:
                 raise _DisplayLostError(f"isolated display {args.display} vanished")
         shot = orig_take(*a, **kw)
+        if getattr(m, "_awaiting_farm_total", False):
+            capture_delayed_total(m, out_dir, shot)
         if not socket_path.exists():
             missing_shots += 1
             if missing_display_since is None:

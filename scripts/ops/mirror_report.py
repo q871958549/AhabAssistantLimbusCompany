@@ -398,8 +398,8 @@ def receipt_balance(items, size, entry):
         text = item["text"].replace(" ", "").replace("−", "-")
         if 2070 <= x <= 2290 and 565 <= y <= 748 and re.fullmatch(r"[+-]?[0-9]{1,5}", text):
             delta.append(int(text))
-        if 1860 <= x <= 2210 and 900 <= y <= 1040 and re.fullmatch(r"=[0-9]{1,5}", text):
-            remaining.append(int(text[1:]))
+        if 1860 <= x <= 2210 and 900 <= y <= 1040 and re.fullmatch(r"=(?:[0-9]{1,5}|[1-9][0-9]?,[0-9]{3})", text):
+            remaining.append(int(text[1:].replace(",", "")))
     if len(delta) == len(remaining) == 1 and entry + delta[0] == remaining[0]:
         return remaining[0]
     return None
@@ -428,6 +428,12 @@ def capture_receipt(mirror, run_dir, shot) -> bool:
                     shot.save(run_dir / "unverified_receipt.png")
                 return False
             shot.save(run_dir / "reward_pending_total.png")
+            # In a farm the star counter may still read zero. The next
+            # ordinary screenshot can contain the finished total behind the
+            # pass level-up panel. Never request another click or screenshot.
+            if (getattr(mirror, "observe_offer", None) and type(mirror.entry_starlight) is int
+                    and 850 <= mirror.entry_starlight < 1100):
+                mirror._awaiting_farm_total = True
             return True
         existing = getattr(mirror, "confirmed_starlight", None)
         if existing is not None:
@@ -438,3 +444,13 @@ def capture_receipt(mirror, run_dir, shot) -> bool:
     except Exception as exc:
         logging.warning("本局星芒到账未能存证 %s", exc)
         return False
+
+
+def capture_delayed_total(mirror, run_dir, shot):
+    if shot is None or not getattr(mirror, "_awaiting_farm_total", False):
+        return
+    mirror._awaiting_farm_total = False
+    try:
+        shot.save(run_dir / "reward_after_receipt.png")
+    except (AttributeError, OSError, ValueError) as exc:
+        logging.warning("无法保留奖励后的星芒画面 %s", exc)

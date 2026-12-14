@@ -524,6 +524,72 @@ def test_threshold_crossing_can_only_request_live_opening_checks(request, monkey
             farm.recovery.record_opening(dict(starlight_preset="full_3"), 1099, following, ":2", resuming=False)
 
 
+@pytest.mark.parametrize("case", [
+    "ok", "zero", "plain", "wrong_total", "partial", "different_offer", "conflict", "weak_delta",
+    "wrong_floor", "modal", "duplicate", "comma", "old", "late", "weak", "missing", "changed", "unpaid",
+])
+def test_level_up_can_corroborate_only_a_matching_completed_farm(pair, case, monkeypatch):
+    run, _, images, _, state = pair
+    summary = _threshold_receipts(run, run, images, start=995, delta=106)
+    original = images[run / "reward_pending_total.png"][0]
+    original.pop()
+    if case in {"zero", "conflict", "weak_delta"}:
+        original.append(dict(text="0" if case == "zero" else "105", cx=2175, cy=659,
+                             score=.7 if case == "weak_delta" else .99))
+    if case == "unpaid":
+        summary["modules_after"] = summary["modules_before"]
+    if case == "different_offer":
+        images[run / "reward_offer.png"][0][1]["text"] = "105"
+    late = run / "reward_after_receipt.png"
+    late.write_bytes(b"second frame")
+    t = {"old": 613, "late": 620}.get(case, 615)
+    os.utime(late, (t, t))
+    total = {"plain": "=1101", "wrong_total": "=1,102", "comma": "=11,01"}.get(case, "=1,101")
+    images[late] = _screen([
+        ("探索完成", 474, 257), ("通行证等级提升", 1280, 503), ("通行证经验", 1171, 654),
+        ("确认", 1311, 944), ("4层[HARD]" if case == "wrong_floor" else "5层[HARD]", 471, 843),
+        ("总进度", 474, 974), ("98%" if case == "partial" else "100%", 470, 1075),
+        ("星芒奖励", 2175, 357), ("总拥有量", 2141, 886), ("106", 2176, 659), (total, 2059, 971),
+    ])
+    if case == "weak":
+        images[late][0][-1]["score"] = .70
+    if case == "modal":
+        images[late][0].append(dict(text="取消", cx=650, cy=600, score=.99))
+    if case == "missing":
+        late.unlink()
+    if case == "duplicate":
+        images[late][0].append(dict(images[late][0][-1]))
+    if case == "changed":
+        def read(path):
+            if path == late:
+                late.write_bytes(b"different")
+            return images[path]
+        monkeypatch.setattr(credit, "_ocr", read)
+    assert credit.check_full_boost_candidate(run, summary, 50) == (case in {"ok", "zero", "plain"})
+    assert not state.exists() and summary.get("starlight_after") is None
+
+
+def test_followup_saves_only_one_existing_frame_after_an_eligible_receipt(pair, monkeypatch):
+    from scripts.ops import inspect_screen
+    from scripts.ops.mirror_report import capture_delayed_total, capture_receipt, receipt_balance
+
+    run, _, images, _, _ = pair
+    items, size = images[run / "reward_pending_total.png"]
+    monkeypatch.setattr(inspect_screen, "_run_ocr_on_image", lambda *a, **kw: items)
+    mirror = SimpleNamespace(entry_starlight=995, observe_offer=lambda _: None)
+    assert capture_receipt(mirror, run, Image.new("L", size))
+    assert mirror._awaiting_farm_total
+    capture_delayed_total(mirror, run, None)
+    capture_delayed_total(mirror, run, Image.new("L", size, 67))
+    capture_delayed_total(mirror, run, Image.new("L", size, 92))
+    with Image.open(run / "reward_after_receipt.png") as image:
+        assert image.getpixel((0, 0)) == 67
+    assert not mirror._awaiting_farm_total and not hasattr(mirror, "confirmed_starlight")
+    for total, expected in (("=1,101", 1101), ("=11,01", None), ("=1,102", None)):
+        extra = _screen([("106", 2176, 659), (total, 2059, 971)])[0]
+        assert receipt_balance(items + extra, size, 995) == expected
+
+
 @pytest.mark.parametrize("problem", [
     "earlier_game", "menu_only", "price", "wrong_amount", "uncertain", "duplicate", "late_offer", "different_day",
     "missing", "unpaid", "partial", "different_team", "changed_image", "conflict", "wrong_entry", "too_large",

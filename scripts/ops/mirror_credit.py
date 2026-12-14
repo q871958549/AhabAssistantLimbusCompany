@@ -291,6 +291,27 @@ def confirmed_push_clear(run, summary, session_start):
         return False
 
 
+def _delayed_delta(frame, start):
+    """This pass overlay can corroborate a receipt, never authorize a payment."""
+    if any(token in item["text"] for item in frame[0] for token in ("取消", "放弃", "是否", "狂气", "购买")):
+        return None
+    fields = (
+        ("探索完成", 474, 257), ("通行证等级提升", 1280, 503), ("通行证经验", 1171, 654),
+        ("确认", 1311, 944), ("5层[HARD]", 471, 843), ("总进度", 474, 974), ("100%", 470, 1075),
+        ("星芒奖励", 2175, 357), ("总拥有量", 2141, 886),
+    )
+    if any(_field(frame, x, y, 98, 32) != text for text, x, y in fields):
+        return None
+    amount = _field(frame, 2175, 659, 105, 70) or ""
+    total = _field(frame, 2035, 970, 175, 56)
+    if not re.fullmatch(r"[+]?[1-9][0-9]{0,2}", amount):
+        return None
+    expected = start + int(amount)
+    if total not in (f"={expected}", f"={expected:,}"):
+        return None
+    return amount
+
+
 def check_full_boost_candidate(run, summary, session_start):
     """Route a paid clear to the live opening checks, never certify a balance here."""
     try:
@@ -325,8 +346,21 @@ def check_full_boost_candidate(run, summary, session_start):
         award = _ocr(paths[2])
         delta = _field(award, 2175, 659, 105, 70) or ""
         if (not _receipt_dialog(*award, pending_total=True)
-                or _field(award, 2175, 357, 105, 38) != "星芒奖励"
-                or not re.fullmatch(r"\+?[1-9][0-9]{0,2}", delta)
+                or _field(award, 2175, 357, 105, 38) != "星芒奖励"):
+            return False
+        if delta in ("", "0"):
+            # Do not replace a conflicting nonzero amount or a second reading.
+            items, (w, h) = award
+            region = [i["text"] for i in items if abs(i["cx"] * 2560 / w - 2175) < 105
+                      and abs(i["cy"] * 1440 / h - 659) < 70]
+            late = run / "reward_after_receipt.png"
+            if (region not in ([], ["0"]) or late.is_symlink() or not late.is_file()
+                    or not awarded < late.stat().st_mtime <= min(awarded + 5, end)):
+                return False
+            paths = (*paths, late)
+            stamps.append(_digest(late))
+            delta = _delayed_delta(_ocr(late), start) or ""
+        if (not re.fullmatch(r"\+?[1-9][0-9]{0,2}", delta)
                 or not 1100 <= start + int(delta) <= start + 250):
             return False
         offer = _ocr(paths[1])
