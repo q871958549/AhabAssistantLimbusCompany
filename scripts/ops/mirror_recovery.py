@@ -552,15 +552,35 @@ def _infinity_save(info, screen):
             or not pack or type(info.get("entry_starlight")) is not int):
         return False
     width, height = screen["image_size"]
-    row = [i["text"].replace(" ", "") for i in screen["ocr_items"]
+    row = [i for i in screen["ocr_items"]
            if .73 * width < i["cx"] < .96 * width and .242 * height < i["cy"] < .32 * height]
-    return ("".join(row) == pack.replace(" ", "") + "[INFINITY]"
-            and f'西西弗之镜第{info["floor"]}层' in _words(screen))
+    title = f'西西弗之镜第{info["floor"]}层'
+    if title not in _words(screen):
+        return False
+    if "".join(i["text"].replace(" ", "") for i in row) == pack.replace(" ", "") + "[INFINITY]":
+        return True
+    # Some 11+ saves display only the title. Never use the OFF/ON switch,
+    # the list of cleared floors, or an unverified recommendation as the pack.
+    if (info["floor"] < 11 or info.get("team") != 2 or info.get("preset") != "full_3"
+            or info["entry_starlight"] < 1100 or info.get("last_scene") != "shop"
+            or info.get("skip_skill_floor") != info["floor"] or type(info.get("skill_balance")) is not int
+            or len(row) != 1 or row[0]["text"] != pack or (row[0].get("score") or 0) < .90):
+        return False
+    headers = [i for i in screen["ocr_items"] if .79 * width < i["cx"] < .94 * width
+               and .19 * height < i["cy"] < .24 * height and "西西弗之镜" in i["text"]]
+    if len(headers) != 1 or headers[0]["text"] != title or (headers[0].get("score") or 0) < .90:
+        return False
+    if screen["scene"] == "pause_dialog":
+        return any(i["text"] == "[HARD]" and .34 * width < i["cx"] < .66 * width
+                   and .43 * height < i["cy"] < .49 * height and (i.get("score") or 0) >= .9
+                   for i in screen["ocr_items"])
+    return True
 
 
 def _save_fields(info, screen, *, dialog):
     tokens = _words(screen)
-    infinity = "[INFINITY]" in "".join(tokens) or info.get("infinity_menu")
+    infinity = ("[INFINITY]" in "".join(tokens) or info.get("infinity_menu")
+                or (info.get("mode") == "endless_15f" and info["floor"] >= 11))
     verified = (_infinity_save(info, screen) if infinity
                 else any("[HARD]" in t or "[EXTREME]" in t for t in tokens))
     if (
@@ -836,8 +856,11 @@ def enter_save(auto, info, out_dir, display, *, after_loss=False):
             raise RecoveryDenied("战败后两次入口余额不一致，停止换队")
         return balance
     check_save(info, menu, dialog=False)
-    if "[INFINITY]" in "".join(_words(menu)):
+    if _infinity_save(info, menu):
         info["infinity_menu"] = True
+        if "[INFINITY]" not in "".join(_words(menu)):
+            auto.sleep(.35)
+            check_save(info, frame("menu_check"), dialog=False)
     click("mirror/road_to_mir/enter_assets.png")
     dialog = frame("dialog")
     pos = check_save(info, dialog, dialog=True)

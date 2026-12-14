@@ -934,6 +934,54 @@ def test_infinity_requires_the_active_pack_and_saved_balance(dialog, change):
     assert recovery.check_save(info, screen, dialog=dialog) == ((1281, 796) if dialog else None)
 
 
+@pytest.mark.parametrize("dialog", [False, True])
+@pytest.mark.parametrize("issue", [
+    None, "star", "title", "header", "dim", "not_chosen", "misplaced", "wrong_team", "earlier",
+    "no_quote", "wrong_mode", "switch", "missing_hard",
+])
+def test_late_untagged_shop_is_bound_to_the_actual_title_and_header(dialog, issue):
+    screen = _infinity_screen(dialog)
+    floor = 8 if issue == "earlier" else 13
+    screen["floor_hint"] = floor
+    items = screen["ocr_items"]
+    items[1].update(text=f"西西弗之镜第{floor}层", cx=2215, cy=314, score=.99)
+    items[3].update(text="1233", score=.99)
+    items[4].update(text="仲春夜之梦2", score=.99)
+    items.append(dict(text="平行叠加模式：OFF", cx=2110, cy=690))
+    if dialog and issue != "missing_hard":
+        items.append(dict(text="[HARD]", cx=1105, cy=657, score=.98))
+    info = dict(mode="endless_15f", preset="full_3", team=2, floor=floor, entry_starlight=1233,
+                last_scene="shop", skip_skill_floor=floor, skill_balance=2995, confirmed_pack="仲春夜之梦2")
+    if issue == "star":
+        items[3]["text"] = "1232"
+    if issue == "title":
+        items[4]["text"] = "仲春夜之梦"
+    if issue == "header":
+        items[1]["score"] = .84
+    if issue == "dim":
+        items[4]["score"] = .72
+    if issue == "not_chosen":
+        del info["confirmed_pack"]
+    if issue == "misplaced":
+        items[4]["cy"] = 690
+    if issue == "wrong_team":
+        info["team"] = 1
+    if issue == "no_quote":
+        del info["skill_balance"]
+    if issue == "wrong_mode":
+        info["preset"] = "value"
+    if issue == "switch":
+        items[4]["text"] = "INFINITY MIRROR"
+    if issue is None or (issue == "missing_hard" and not dialog):
+        assert recovery.check_save(info, screen, dialog=dialog) == ((1281, 796) if dialog else None)
+    else:
+        # Before floor 11 this unlabelled layout has no proof of difficulty.
+        if issue == "earlier":
+            info["infinity_menu"] = True
+        with pytest.raises(recovery.RecoveryDenied):
+            recovery.check_save(info, screen, dialog=dialog)
+
+
 @pytest.mark.parametrize("change", [None, "game", "old", "another", "clicked", "balance", "entry", "saved", "live"])
 def test_rejected_infinity_entrance_checks_the_adjacent_attempt_before_entering(monkeypatch, tmp_path, change):
     from PIL import Image
