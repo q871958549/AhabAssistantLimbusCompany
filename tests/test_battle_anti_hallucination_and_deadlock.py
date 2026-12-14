@@ -196,6 +196,57 @@ def test_extreme_battle_default_disables_fake_focused_redirect() -> None:
     assert eb.ExtremeBattleConfig().enable_focused_redirect is False
 
 
+def test_final_injured_portrait_needs_one_wheel_and_others_still_get_group_priority() -> None:
+    def probes(positions, injured):
+        return [(px, keywords) for keywords, slots in eb._heal_probes(positions, injured) for px in slots]
+
+    assert probes([882.2], 882.2) == [(882.2, eb._HEAL_EGO_KEYWORDS)]
+    assert probes([720.1, 882.2], 882.2) == [
+        (720.1, eb._TEAM_HEAL_EGO_KEYWORDS), (882.2, eb._HEAL_EGO_KEYWORDS)]
+    assert probes([720.1, 882.2], 720.1) == [
+        (720.1, eb._TEAM_HEAL_EGO_KEYWORDS), (882.2, eb._TEAM_HEAL_EGO_KEYWORDS),
+        (720.1, eb._SELF_HEAL_EGO_KEYWORDS)]
+    assert probes([882.2], 720.1) == [
+        (882.2, eb._TEAM_HEAL_EGO_KEYWORDS), (720.1, eb._SELF_HEAL_EGO_KEYWORDS)]
+
+
+def test_heal_wheel_checks_group_then_self_once_and_keeps_corrosion_filter(monkeypatch) -> None:
+    frame = np.zeros((1440, 2560, 3), dtype=np.uint8)
+    frame[:, 1600:] = 180
+    scans, presses, clicks = [], [], []
+    texts = ["低泣", "迫近之日", "提灯", "42 + 25"]
+    banners = {False: "0%", True: "0%"}
+
+    def wheel(crop):
+        scans.append(crop.shape)
+        boxes = [[[cx - 20, 0], [cx + 20, 0], [cx + 20, 40], [cx - 20, 40]]
+                 for cx in [550, 1100, 1654, 1654]]
+        return SimpleNamespace(txts=texts, boxes=boxes)
+
+    monkeypatch.setattr(eb, "ocr", SimpleNamespace(run=wheel))
+    monkeypatch.setattr(eb, "_default_ocr_text", lambda crop: banners[bool(crop[0, 0, 0])])
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **kw: frame)
+    monkeypatch.setattr(eb, "_is_ego_wheel_open", lambda *a, **kw: ("ocr_fn" in kw, "更多信息"))
+    monkeypatch.setattr(eb, "_long_press_portrait", lambda x, *_: presses.append(x))
+    monkeypatch.setattr(eb, "_dismiss_battle_detail_drawer_if_present", lambda *a: False)
+    monkeypatch.setattr(eb, "_dismiss_ego_wheel_if_open", lambda *a, **kw: True)
+    monkeypatch.setattr(eb.time, "sleep", lambda n: None)
+    monkeypatch.setattr(eb.auto, "mouse_click", lambda x, y: clicks.append((x, y)))
+
+    def select():
+        return any(eb._equip_ego_on_slot(px, 1., eb.ExtremeBattleConfig(), keywords, True)
+                   for keywords, slots in eb._heal_probes([882.2], 882.2) for px in slots)
+
+    assert select() and clicks == [(1807, 420)]
+    texts[0] = "我出剪刀"
+    assert select() and clicks[-1] == (703, 420)
+    banners[False] = "40%"
+    assert select() and clicks[-1] == (1807, 420)
+    banners[True] = "40%"
+    assert not select()
+    assert len(presses) == len(scans) == 4 and len(clicks) == 3
+
+
 def test_proactive_ego_caches_non_heal_slots_across_turns(monkeypatch) -> None:
     """同场战斗内已展开确认不含治疗 EGO 的罪人槽位必须缓存跳过，绝不每回合重复盲扫全队。"""
     probed: list[tuple[int, float]] = []

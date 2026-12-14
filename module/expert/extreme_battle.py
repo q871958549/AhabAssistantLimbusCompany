@@ -1312,11 +1312,13 @@ def _inspect_ego_wheel_once(
     def _is_excluded(cx_val: int) -> bool:
         return any(abs(cx_val - ex) <= exclude_radius for ex in exclude_x_centers)
 
-    def _candidate_score(matched_kw: str, kw_idx: int, local_power: int = 0) -> float:
+    def _candidate_score(matched_kw: str, kw_idx: int, local_power: int = 0) -> tuple[bool, float]:
         kw_priority = float(max(0, len(preferred_keywords) - kw_idx)) * 2.0
         tier_bonus = _EGO_CLASH_TIER_BONUS.get(matched_kw, 0.0) if use_clash_tier_rank else 0.0
         power_bonus = float(min(max(local_power, 0), 50)) * (0.6 if use_clash_tier_rank else 0.1)
-        return tier_bonus + kw_priority + power_bonus
+        # A personal heal is a fallback even when it has a higher roll than a party heal.
+        personal = preferred_keywords == _HEAL_EGO_KEYWORDS and matched_kw in _SELF_HEAL_EGO_KEYWORDS
+        return not personal, tier_bonus + kw_priority + power_bonus
 
     def _parse_local_power(texts_with_x: list[tuple[str, int]], target_cx: int) -> int:
         best_base = 0
@@ -1338,7 +1340,7 @@ def _inspect_ego_wheel_once(
     def _pick_preferred(x_fracs: tuple[float, ...]) -> tuple[int, int] | None:
         if not preferred_keywords:
             return None
-        best_choice: tuple[float, tuple[int, int]] | None = None
+        best_choice: tuple[tuple[bool, float], tuple[int, int]] | None = None
         for frac in x_fracs:
             cx = int(round(frac * w))
             if _is_excluded(cx):
@@ -1391,7 +1393,7 @@ def _inspect_ego_wheel_once(
             except Exception:
                 continue
 
-        best_choice: tuple[float, tuple[int, int]] | None = None
+        best_choice: tuple[tuple[bool, float], tuple[int, int]] | None = None
         for txt_s, abs_cx in texts_with_x:
             if _is_excluded(abs_cx):
                 continue
@@ -1702,6 +1704,13 @@ def _dismiss_ego_wheel_if_open(frame: Any, scale: float, *, known_open: bool = F
         f"[ExtremeBattle EGO] 多次点击安全空白边缘后 E.G.O 轮盘仍未完全收起 (hdr={header_txt[:36]!r})"
     )
     return True
+
+
+def _heal_probes(candidates: list[float], injured: float):
+    """Keep the group search order. Reuse the last open wheel only for its injured owner."""
+    if candidates and candidates[-1] == injured:
+        return ((_TEAM_HEAL_EGO_KEYWORDS, candidates[:-1]), (_HEAL_EGO_KEYWORDS, [injured]))
+    return ((_TEAM_HEAL_EGO_KEYWORDS, candidates), (_SELF_HEAL_EGO_KEYWORDS, [injured]))
 
 
 def _equip_ego_on_slot(
@@ -3239,15 +3248,13 @@ def run_extreme_battle(
                 return
 
             # 若已缓存过治疗 EGO 槽位，优先单点探测；否则高层最多扫 6 位、常规最多 2 位
-            if counter_attr == "proactive_heals" and last_heal_portrait_x is not None:
+            if (counter_attr == "proactive_heals" and last_heal_portrait_x is not None
+                    and any(abs(px - last_heal_portrait_x) < 45.0 for px in cand_portraits)):
                 max_probes = 1
             else:
                 max_probes = min(len(cand_portraits), 6) if tier == "extreme" else 2
             if counter_attr == "proactive_heals" and keywords == _HEAL_EGO_KEYWORDS and tier == "extreme":
-                probe_passes = (
-                    (_TEAM_HEAL_EGO_KEYWORDS, cand_portraits[:max_probes]),
-                    (_SELF_HEAL_EGO_KEYWORDS, [float(start_portrait_x)] if _slot_key(float(start_portrait_x)) not in skip_set else []),
-                )
+                probe_passes = _heal_probes(cand_portraits[:max_probes], float(start_portrait_x))
             else:
                 probe_passes = ((keywords, cand_portraits[:max_probes]),)
 
@@ -3288,7 +3295,8 @@ def run_extreme_battle(
                         setattr(summary, counter_attr, getattr(summary, counter_attr) + 1)
                         ego_equipped.append(px_try)
                         found_ego = True
-                        if counter_attr == "proactive_heals":
+                        # Only a group-only match can identify a healer for other portraits.
+                        if counter_attr == "proactive_heals" and (tier != "extreme" or pass_kw == _TEAM_HEAL_EGO_KEYWORDS):
                             last_heal_portrait_x = px_try
                         break
                     # 缓存未命中结果，防止后续回合对同一非治疗/仅带基础 ZAYIN/不可开轮盘罪人反复长按空扫
