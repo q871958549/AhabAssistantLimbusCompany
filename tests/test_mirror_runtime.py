@@ -1911,6 +1911,69 @@ def test_moving_event_can_wait_once_without_clicking_skip_or_returning_early(mon
     assert list(readings) == []
 
 
+@pytest.mark.parametrize("case", ["ok", "panel", "margin", "low_score", "other", "weak", "confirm", "frozen"])
+def test_intro_question_requires_clear_margin_known_header_and_clock(monkeypatch, case):
+    import numpy as np
+
+    from module.ocr import ocr
+    from tasks.event import event_handling
+
+    image = np.zeros((720, 1280), dtype=np.uint8)
+    if case == "margin":
+        image[160, 20] = 90
+    if case == "panel":
+        image[300:431, 800:1100] = 90
+    labels = ["忧郁/嫉妒有利", "应该让谁去呢？"]
+    if case == "confirm":
+        labels.insert(0, "确认购买")
+    if case == "other":
+        labels[-1] = "要继续吗？"
+    if case == "weak":
+        labels[0] = "未知"
+    monkeypatch.setattr(ocr, "run", lambda crop: SimpleNamespace(
+        txts=labels, scores=[.89 if case == "low_score" else .98] * len(labels)))
+    monkeypatch.setattr(type(event_handling), "intro_clock", staticmethod(lambda _: None if case == "frozen" else 5215))
+    assert event_handling.check_question(image) == (("应该让谁去呢？", "忧郁/嫉妒有利", 5215) if case == "ok" else None)
+
+
+@pytest.mark.parametrize("case", ["ok", "late", "frozen", "changed", "backward", "missing", "choices", "unverified"])
+def test_event_advances_one_verified_question_without_escape_or_repeating(monkeypatch, case):
+    from tasks.mirror import mirror
+
+    run = object.__new__(mirror.Mirror)
+    run.floor, run.progress_heartbeat, run.defense_for_solo = 5, None, False
+    run.event_total_time = run.event_times = 0
+    shots, clicks = [], []
+
+    def find(name, **kw):
+        if name == "mirror/road_in_mir/legend_assets.png" and len(shots) == 27:
+            return (10, 12)
+        if name == "event/choices_assets.png" and case == "choices":
+            return (22, 12)
+        if name == "event/skip_assets.png" and not (case == "unverified" and "threshold" in kw):
+            return (2264, 1296)
+        return None
+
+    def question(_):
+        i = len(shots)
+        if case == "missing" or (case == "late" and i < 20):
+            return None
+        heading = "让谁去交谈？" if case == "changed" and i % 2 else "应该让谁去呢？"
+        return heading, "忧郁/嫉妒有利", 1000 + (0 if case == "frozen" else -i if case == "backward" else i)
+
+    monkeypatch.setattr(mirror, "auto", SimpleNamespace(
+        screenshot=object(), find_element=find, click_element=lambda *a, **kw: False, mouse_to_blank=lambda **kw: None,
+        mouse_click_blank=lambda **kw: clicks.append((len(shots), kw))))
+    monkeypatch.setattr(mirror, "retry", lambda: shots.append(True))
+    monkeypatch.setattr(mirror, "back_init_menu", lambda: pytest.fail("do not open the pause menu"))
+    monkeypatch.setattr(mirror.cfg, "set_win_size", 1440)
+    monkeypatch.setattr(mirror.event_handling, "check_question", question)
+    monkeypatch.setattr(run, "_is_event_skip_button_active", lambda *a: False)
+    run.event_handling()
+    expected = {"ok": 8, "late": 25}.get(case)
+    assert clicks == ([(expected, {"coordinate": (35, 315), "times": 1})] if expected else [])
+
+
 @pytest.mark.parametrize("stage", ["panel", "map", "battle", "result", "unverified", "missing_skip", "disconnected"])
 def test_event_deadline_checks_a_single_fresh_frame_without_submitting(monkeypatch, stage):
     from tasks.mirror import mirror

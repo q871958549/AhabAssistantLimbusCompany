@@ -80,6 +80,43 @@ class EventHandling:
         stamp = re.fullmatch(r"0[0Oo]:{0,2}00:?([0-5][0-9])[:.]([0-9]{2})", text)
         return int(stamp[1]) * 100 + int(stamp[2]) if stamp else None
 
+    @classmethod
+    def check_question(cls, screenshot):
+        """Identify a pre-selection question while the side panel and click margin are empty."""
+        from module.ocr import ocr
+
+        if cls.event_timer_region(screenshot) is None:
+            return None
+        frame = np.asarray(screenshot)
+        h = frame.shape[0]
+        if h < 720:
+            return None
+        scale = h / 1440
+        margin = frame[round(298 * scale):round(348 * scale), round(22 * scale):round(71 * scale)]
+        if not margin.size or margin.max() >= 20:
+            return None
+        heading = frame[round(207 * scale):round(504 * scale), round(1450 * scale):round(2310 * scale)]
+        if heading.ndim == 2:
+            heading = cv2.cvtColor(heading, cv2.COLOR_GRAY2RGB)
+        try:
+            result = ocr.run(heading)
+            words = getattr(result, "txts", None)
+            scores = getattr(result, "scores", None)
+            if words is None or scores is None or not 2 <= len(words) == len(scores) <= 5:
+                return None
+            question = str(words[-1]).strip().replace("?", "？")
+            if (any(k in "".join(map(str, words)) for k in ("确认", "是否", "取消", "放弃", "购买", "退出"))
+                    or question not in {"应该让谁去呢？", "让谁去交谈？", "让哪位罪人靠近？"}
+                    or not str(words[-2]).strip().endswith("有利")
+                    or not all(.90 <= float(v) <= 1 for v in scores[-2:])):
+                return None
+        except (TypeError, ValueError, RuntimeError, cv2.error):
+            return None
+        clock = cls.intro_clock(screenshot)
+        if clock is None:
+            return None
+        return question, str(words[-2]).strip(), clock
+
     @staticmethod
     def check_result_visible(controller) -> bool:
         scale = cfg.set_win_size / 1440
