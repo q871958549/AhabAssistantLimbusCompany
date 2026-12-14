@@ -187,6 +187,33 @@ def start_after_push(state, bundle):
     return True
 
 
+def _return_to_push(summary, stamp, *, verified_by_child=False):
+    """A separate, locked check for an already empty entrance. Never resume a save here."""
+    if (summary.get("mode") != "endless_15f" or not recovery.loss_candidate(summary)
+            or not still_authorized(stamp) or not loop._runner_slot_available()):
+        return 0
+    runners, games = loop.wd.scan_procs()
+    if runners or len(games) != 1 or not loop.game_in_loop_scope(games):
+        return 0
+    # A child receipt already has two agreeing frames. Only check freshness
+    # after that handoff. An interrupted probe needs both reads here.
+    for _ in range(1 if verified_by_child else 2):
+        screen, rc = inspect_screen(display=":2", no_save=True)
+        if rc:
+            return 0
+        try:
+            balance = recovery.check_empty_entrance(summary, screen)
+        except recovery.RecoveryDenied:
+            return 0
+        if balance != summary["entry_starlight"]:
+            return 0
+    if (not still_authorized(stamp) or loop.wd.scan_procs() != ([], games)
+            or (daily_schedule.enabled() and daily_schedule.DailyPlan().status() == "pending")):
+        return 0
+    _emit(f"两次核实空入口与原有 {balance} 星芒，交还十五层重新核对模块和加护")
+    return loop.proceed()
+
+
 def follow(run_dir, stamp):
     while True:
         summary = read_json(run_dir / "cycle_summary.json")
@@ -230,6 +257,8 @@ def follow(run_dir, stamp):
                 if not (plan and not resume_args and daily_schedule.enabled()
                         and daily_schedule.DailyPlan().status() == "pending"):
                     complete_daily_refills()
+            elif after_push:
+                return _return_to_push(summary, stamp)
             elif summary.get("outcome") in recovery.INTERRUPTED and still_authorized(stamp) and loop._runner_slot_available():
                 screen, rc = inspect_screen(display=":2", no_save=True)
                 if rc or not recovery.same_battle(info, screen, recovery.current_game_start()):
@@ -274,6 +303,15 @@ def follow(run_dir, stamp):
                     stderr=subprocess.STDOUT,
                 )
         s = finished_child(run_dir, runner)
+        if after_push and not s:
+            ready = read_json(run_dir / "push_ready.json")
+            if (runner.returncode != 0 or ready != {"source": source.name, "balance": summary["entry_starlight"]}
+                    or (run_dir / "last_progress.json").exists()):
+                _emit("未核实战败后的入口交接，保留现场")
+                return 0
+            with (loop.LOOP_DIR / "loop.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                return _return_to_push(summary, stamp, verified_by_child=True)
         if s.get("outcome") == "daily_pending":
             if (resume_args or s.get("mode") != mode or s.get("team") != team
                     or (run_dir / "last_progress.json").exists() or not _wait_for_daily(stamp)):

@@ -758,7 +758,13 @@ def _run_cycle(args: argparse.Namespace) -> int:
     if loss:
         if modules_before < loss["modules_after"]:
             raise recovery.RecoveryDenied("战败后模块减少，保留现场")
-        recovery.enter_save(auto, loss, out_dir, args.display, after_loss=True)
+        balance = recovery.enter_save(auto, loss, out_dir, args.display, after_loss=True)
+        if loss["mode"] == "endless_15f" and balance == loss["entry_starlight"]:
+            # No farm was started. The coordinator alone can start a fresh
+            # push, including the lobby module check and two opening reads.
+            write_json(out_dir / "push_ready.json", dict(source=args.check_after_loss.name, balance=balance))
+            _emit(f"[LOSS_CHECK] empty entrance still has {balance}, returning to 15F preflight")
+            return 0
         _emit(f"[LOSS_CHECK] source={args.check_after_loss.name} empty entrance verified, team={args.team}")
 
     # In-memory Mirror configuration (never modify config.yaml)

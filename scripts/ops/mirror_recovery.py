@@ -380,10 +380,11 @@ def check_empty_entrance(summary, screen):
         raise RecoveryDenied("未能确认空存档和余额，停止换队")
     amount = int(balances[0]["text"])
     if summary["mode"] == "endless_15f":
-        # The boost was already paid. Only a fresh, low-balance entrance
-        # permits farming. The last map is not a settlement receipt.
-        if not max(30, summary["entry_starlight"] - 930) <= amount < 1100:
-            raise RecoveryDenied("十五层战败后未核实低星芒入口，停止换队")
+        # A defeat can leave the original opening balance intact. A low
+        # balance allows farming, an unchanged one requires a new 15F preflight.
+        opening = summary["entry_starlight"]
+        if amount != opening and not max(30, opening - 930) <= amount < 1100:
+            raise RecoveryDenied("十五层战败后入口余额无法核对，停止换队")
     elif balances[0]["text"] != str(summary["entry_starlight"]):
         raise RecoveryDenied("未能确认未扣费余额，停止换队")
     return amount
@@ -493,7 +494,7 @@ def enter_save(auto, info, out_dir, display, *, after_loss=False):
         auto.sleep(0.5)
         if check_empty_entrance(info, frame("empty")) != balance:
             raise RecoveryDenied("战败后两次入口余额不一致，停止换队")
-        return
+        return balance
     check_save(info, menu, dialog=False)
     click("mirror/road_to_mir/enter_assets.png")
     dialog = frame("dialog")
