@@ -120,6 +120,7 @@ class MirrorExpertAdvisor:
         self.trial_ledger = _empty_trial_ledger()
         self.owned_gifts: list[str] = []
         self.current_pack_name = ""
+        self.confirmed_pack: tuple[int, str] | None = None
         self.last_health_halt = None
         self._pending_extreme = None
         if hasattr(self, "health_gate"):
@@ -361,11 +362,22 @@ class MirrorExpertAdvisor:
                 primary = missing.count(self.archetype)
                 secondary = missing.count(secondary_reward_system) if secondary_reward_system != self.archetype else 0
                 priority[idx] = (primary, secondary)
+        # Break score ties only. A defeat on another floor or another
+        # archetype, or a controller timeout, says nothing about this offer.
+        recent: dict[str, str] = {}
+        if hard_mode and resolved_floor >= 11:
+            for result in (getattr(self.watchdog, "memory", {}).get("extreme_battles") or []):
+                if (isinstance(result, dict) and result.get("floor") == resolved_floor
+                        and result.get("archetype") == self.archetype and isinstance(result.get("pack_name"), str)
+                        and result.get("outcome") in ("defeat", "victory")):
+                    recent[result["pack_name"]] = result["outcome"]
+
         def rank_key(pair):
             score, idx = pair
             primary, secondary = priority[idx]
             known = hard_mode and resolved_floor >= 6 and self._lookup_pack_base_danger(pack_names[idx]) is not None
-            return -score, -legacy_weights[idx], not known, -primary, -secondary, idx
+            lost = recent.get(pack_names[idx]) == "defeat"
+            return -score, -legacy_weights[idx], not known, lost, -primary, -secondary, idx
 
         combined.sort(key=rank_key)
 
@@ -390,6 +402,7 @@ class MirrorExpertAdvisor:
                 candidate=str(pack_names[best_idx])[:48], missing=list(priority[best_idx]),
                 alternatives=[str(name)[:48] for name in pack_names[:5]],
             )
+        self.confirmed_pack = None
         if not should_refresh and 0 <= best_idx < len(pack_names):
             self.current_pack_name = str(pack_names[best_idx])
 
@@ -758,9 +771,11 @@ class MirrorExpertAdvisor:
         screenshot: Any = None,
     ) -> dict[str, Any] | None:
         floor_num = max(1, int(floor or 11))
+        verified_name = (self.current_pack_name if self.hard_mode
+                         and self.confirmed_pack == (floor_num, self.current_pack_name) else "")
         ev = self.watchdog.record_extreme_battle_summary(
             floor=floor_num,
-            summary=summary,
+            summary=dict(summary, pack_name=verified_name, archetype=self.archetype),
         )
         telemetry_rec = {
             "source": "extreme_battle",
@@ -839,8 +854,13 @@ class MirrorExpertAdvisor:
     ) -> dict[str, Any] | None:
         """记录关键 UI 动作的落盘后效验；连续失败时取证并触发健康门禁停机。"""
         floor_num = max(1, int(floor or 1))
-        if stage == "theme_pack" and self.decision_ledger is not None:
-            self.decision_ledger.record(floor_num, "pack_exit", title=str(action)[:48], left_screen=bool(verified))
+        if stage == "theme_pack":
+            self.confirmed_pack = None
+            if (verified is True and action == self.current_pack_name and 1 < len(action) < 48
+                    and action.strip().lower() not in ("", "unknown", "未知")):
+                self.confirmed_pack = (floor_num, action)
+            if self.decision_ledger is not None:
+                self.decision_ledger.record(floor_num, "pack_exit", title=str(action)[:48], left_screen=bool(verified))
         msg = self.health_gate.record_action_outcome(stage, action, bool(verified), detail)
         if not verified and screenshot is not None:
             self.record_stage(

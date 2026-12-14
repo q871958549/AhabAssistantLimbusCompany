@@ -463,6 +463,41 @@ def test_unknown_pack_penalized_on_high_hard_floor(tmp_path: Path) -> None:
     assert choice[0] == 1
 
 
+def test_confirmed_defeat_breaks_only_same_floor_and_archetype_ties(tmp_path, monkeypatch):
+    memory = tmp_path / "memory.json"
+    monkeypatch.setattr(MirrorExpertAdvisor, "record_stage", lambda *args, **kwargs: None)
+    monkeypatch.setattr(MirrorExpertAdvisor, "_lookup_pack_base_danger", lambda *a: None)
+    names = ["充满祝福的嘉年华", "新主题"]
+    engine = SimpleNamespace(rank_theme_packs=lambda req: {
+        "ranked": [{"index": i, "score": -43, "reason": "test"} for i in range(2)]
+    })
+
+    def new(archetype="bleed"):
+        return MirrorExpertAdvisor(archetype=archetype, hard_mode=True, engine=engine, memory_path=memory)
+
+    def choose(advisor, floor=11, weights=(0, 0)):
+        return advisor.choose_theme_pack(floor, True, names, list(weights), 0)
+
+    a = new()
+    assert choose(a) == (0, False)
+    a.record_action_verification(floor=11, stage="theme_pack", action=names[0], verified=False)
+    missing = a.on_extreme_battle_finished(floor=11, summary={"outcome": "defeat"})
+    assert not missing["pack_name"]
+    assert choose(a) == (0, False)
+    a.record_action_verification(floor=11, stage="theme_pack", action=names[0], verified=True)
+    event = a.on_extreme_battle_finished(floor=11, summary={"outcome": "defeat"})
+    assert event["pack_name"] == names[0]
+    assert load_learned_memory(memory)["reflections"][-1]["pack"] == names[0]
+    assert choose(new()) == (1, False)
+    assert choose(new("burn")) == (0, False)
+    assert choose(new(), floor=12) == (0, False)
+    assert choose(new(), weights=(1, 0)) == (0, False)
+    a.on_extreme_battle_finished(floor=11, summary={"outcome": "timeout"})
+    assert choose(new()) == (1, False)
+    a.on_extreme_battle_finished(floor=11, summary={"outcome": "victory"})
+    assert choose(new()) == (0, False)
+
+
 def test_pure_gift_ocr_includes_the_title_and_stops_before_the_refusal_button(monkeypatch):
     from tasks.mirror import mirror
 

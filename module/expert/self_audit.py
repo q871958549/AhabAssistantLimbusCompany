@@ -514,6 +514,8 @@ class SelfAuditWatchdog:
             "morositas_used": bool(summary.get("morositas_used", False)),
             "outcome": str(summary.get("outcome", "unknown")),
         }
+        if summary.get("pack_name") and summary.get("archetype"):
+            entry.update(pack_name=summary["pack_name"], archetype=summary["archetype"])
         entries.append(entry)
         self.memory["extreme_battles"] = entries[-30:]
         save_learned_memory(self.memory, self.memory_path)
@@ -524,6 +526,7 @@ class SelfAuditWatchdog:
             AnomalyEvent(
                 kind="extreme_battle_defeat",
                 floor=floor,
+                pack_name=entry.get("pack_name", ""),
                 severity="critical",
                 details=entry,
             )

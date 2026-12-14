@@ -207,7 +207,30 @@ def restore_advisor(advisor, source: Path, out_dir: Path, info: dict) -> bool:
         return False
     if any(info.get(key) != value for key, value in expected.items()):
         return False
-    return _restore_history(advisor, saved)
+    if not _restore_history(advisor, saved):
+        return False
+    _restore_selected_pack(advisor, source, info["floor"])
+    return True
+
+
+def _restore_selected_pack(advisor, source, floor):
+    """Restore only the source's own confirmed selection for the resumed floor."""
+    from scripts.ops.mirror_decisions import compact_decisions
+
+    if getattr(advisor, "current_pack_name", ""):
+        return
+    rows = compact_decisions(source)
+    if not rows or rows[-1]["floor"] != floor:
+        return
+    pick, exit_record = rows[-1].get("last_pack"), rows[-1].get("pack_exit")
+    if not isinstance(pick, dict) or not isinstance(exit_record, dict):
+        return
+    name = exit_record.get("title")
+    if (exit_record.get("left_screen") is True and pick.get("refresh") is False
+            and isinstance(name, str) and name == pick.get("candidate") and name == name.strip()
+            and 1 < len(name) < 48 and name.lower() not in ("unknown", "未知")):
+        advisor.current_pack_name = name
+        advisor.confirmed_pack = (floor, name)
 
 
 def _restore_history(advisor, saved):
@@ -264,6 +287,7 @@ def restore_reload(advisor, out_dir, floor):
             return None
         if not _restore_history(advisor, saved):
             return None
+        _restore_selected_pack(advisor, prior, floor)
         return dict(source=prior.name, entry_starlight=balance, modules_before=before,
                     skip_skill_floor=floor if recovery.get("skip_skill_floor") == floor else None)
     except (OSError, TypeError, ValueError, KeyError, AttributeError):

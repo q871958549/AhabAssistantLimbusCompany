@@ -391,6 +391,33 @@ def test_only_the_adjacent_completed_dispatch_can_transfer_history_on_reload(tmp
         assert not info and not adj.owned_gifts and not any(adj.trial_ledger.values())
 
 
+@pytest.mark.parametrize("issue", ["ok", "different_floor", "missing_exit", "failed", "refresh", "conflict", "unknown"])
+def test_battle_resume_carries_the_actual_pack_without_recording_another_pick(tmp_path, issue):
+    from scripts.ops.mirror_decisions import DecisionLedger
+
+    prior, current = tmp_path / "prior", tmp_path / "current"
+    advisor = _advisor(tmp_path)
+    advisor.decision_ledger = DecisionLedger(current)
+    book = DecisionLedger(prior)
+    name = "unknown" if issue == "unknown" else "充满祝福的嘉年华"
+    floor = 4 if issue == "different_floor" else 5
+    book.record(floor, "pack", candidate=name, refresh=issue == "refresh")
+    if issue != "missing_exit":
+        book.record(floor, "pack_exit", title="不同" if issue == "conflict" else name, left_screen=issue != "failed")
+    _checkpoint(prior, mode="endless_15f", outcome="stuck_battle_timeout",
+                trial_ledger=advisor.trial_ledger, owned_gifts=["染血铁钉"])
+    info = recovery.checkpoint(prior, "endless_15f", 2, "full_3")
+    assert not recovery.restore_advisor(advisor, prior, current, info)
+    assert not advisor.current_pack_name
+    recovery.record_resume(info, current, "battle")
+    assert recovery.restore_advisor(advisor, prior, current, info)
+    assert advisor.current_pack_name == (name if issue == "ok" else "")
+    assert advisor.confirmed_pack == ((5, name) if issue == "ok" else None)
+    assert not advisor.decision_ledger.floors
+    advisor.reset()
+    assert not advisor.current_pack_name and not advisor.confirmed_pack
+
+
 @pytest.mark.parametrize("mode,scene", [("farm_hard", "shop"), ("farm_hard", "mirror_map"), ("endless_15f", "battle")])
 def test_restore_scoring_history_only_after_verified_landing(tmp_path, mode, scene):
     current, prior = tmp_path / "current", tmp_path / "prior"
