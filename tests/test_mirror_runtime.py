@@ -840,6 +840,102 @@ def test_mismatched_or_unknown_dialog_is_never_confirmed(tmp_path, change):
         recovery.check_save(info, d, dialog=True)
 
 
+def _infinity_screen(dialog=False):
+    screen = _live("pause_dialog" if dialog else "mirror_map", "探索状态", "西西弗之镜第8层", "进入")
+    screen["floor_hint"] = 8
+    screen["ocr_items"].append(dict(text="20区的奇迹 复刻 [INFINITY]", cx=2102, cy=400))
+    if dialog:
+        screen["ocr_items"].extend(dict(text=t, cx=1281, cy=796)
+                                   for t in ("迷宫进度", "继续", "终止探索", "取消", "[HARD]"))
+    return screen
+
+
+@pytest.mark.parametrize("dialog", [False, True])
+@pytest.mark.parametrize("change", [None, "mode", "pack", "unknown", "position", "starlight", "floor", "switch"])
+def test_infinity_requires_the_active_pack_and_saved_balance(dialog, change):
+    info = dict(mode="endless_15f", floor=8, entry_starlight=500, confirmed_pack="20区的奇迹复刻")
+    screen = _infinity_screen(dialog)
+    row = screen["ocr_items"][4]
+    if change == "mode":
+        info["mode"] = "farm_hard"
+    if change == "pack":
+        info["confirmed_pack"] = "深夜清扫复刻"
+    if change == "unknown":
+        info.pop("confirmed_pack")
+    if change == "position":
+        row["cy"] = 722
+    if change == "starlight":
+        info["entry_starlight"] = 550
+    if change == "floor":
+        info["floor"] = screen["floor_hint"] = 5
+        screen["ocr_items"][1]["text"] = "西西弗之镜第5层"
+    if change == "switch":
+        info["infinity_menu"] = True
+        row["text"] = "INFINITY MIRROR"
+    if change:
+        with pytest.raises(recovery.RecoveryDenied):
+            recovery.check_save(info, screen, dialog=dialog)
+        return
+    assert recovery.check_save(info, screen, dialog=dialog) == ((1281, 796) if dialog else None)
+
+
+@pytest.mark.parametrize("change", [None, "game", "old", "another", "clicked", "balance", "entry", "saved", "live"])
+def test_rejected_infinity_entrance_checks_the_adjacent_attempt_before_entering(monkeypatch, tmp_path, change):
+    from PIL import Image
+
+    source, prior, target = (tmp_path / f"run_20261214_{stamp}" for stamp in ("095758", "104929", "105913"))
+    for d in (source, prior, target):
+        d.mkdir()
+    info = dict(mode="endless_15f", team=2, floor=8, entry_starlight=500, confirmed_pack="20区的奇迹复刻",
+                last_scene="shop", skip_skill_floor=8, started_at=80, last_progress_at=90, interrupted_at=100,
+                modules_before=101, skill_balance=2331)
+    write_json(prior / "cycle_summary.json", dict(outcome="recovery_denied", mode="endless_15f", team=2,
+                                                 error_detail="无法核实同一困难镜牢存档"))
+    for name in ("lobby_before", "recover_lobby", "recover_menu"):
+        Image.new("L", (3, 3)).save(prior / f"{name}.png")
+    if change == "old":
+        info["interrupted_at"] = (prior / "recover_menu.png").stat().st_mtime + 1
+    if change == "another":
+        (tmp_path / "run_20261214_100000").mkdir()
+    if change == "clicked":
+        (prior / "recover_dialog.png").touch()
+    monkeypatch.setattr(recovery, "current_game_start", lambda: 110 if change == "game" else 30)
+    saved = _infinity_screen() | {"source": "offline_image"}
+    if change == "saved":
+        saved["ocr_items"][4]["text"] = "其他[INFINITY]"
+    menu = _infinity_screen()
+    if change == "entry":
+        menu["ocr_items"][3]["text"] = "501"
+    monkeypatch.setattr(recovery, "inspect_screen", lambda **kw: (saved, 0))
+    balances = iter([103, 102 if change == "balance" else 103])
+
+    def verify():
+        recovery.verify_in_place_menu(source, target, info, menu, read_resources=lambda _: (next(balances),))
+
+    if change not in (None, "live"):
+        with pytest.raises(recovery.RecoveryDenied):
+            verify()
+        assert "infinity_menu" not in info
+        return
+    verify()
+    assert info["landing_modules"] == 103 and info["landing_source"] == prior.name
+    if change == "live":
+        menu["ocr_items"][4]["text"] = "其他[INFINITY]"
+    screens = iter([menu, _infinity_screen(dialog=True), _sold_shelf()])
+    monkeypatch.setattr(recovery, "inspect_screen", lambda **kw: (next(screens), 0))
+    calls = []
+    auto = SimpleNamespace(take_screenshot=lambda: True, click_element=lambda t, **kw: calls.append(t) or True,
+                           sleep=lambda n: None, mouse_click=lambda *xy: calls.append(xy), mouse_to_blank=lambda: None)
+    if change == "live":
+        with pytest.raises(recovery.RecoveryDenied):
+            recovery.enter_save(auto, info, target, ":2")
+        assert not calls
+        return
+    recovery.enter_save(auto, info, target, ":2")
+    assert calls == ["mirror/road_to_mir/enter_assets.png", (1281, 796)]
+    assert info["resumed_scene"] == "shop"
+
+
 def test_in_place_continuation_requires_same_session_and_wave(tmp_path):
     _checkpoint(tmp_path, outcome="stuck_battle_timeout")
     info = recovery.checkpoint(tmp_path, "farm_hard", 1, "value")
@@ -1467,7 +1563,7 @@ def test_unconfirmed_loss_never_enters_next_farm(tmp_path, change):
         recovery.check_empty_entrance(loss, _empty_entrance())
 
 
-@pytest.mark.parametrize("kind", ["clean", "modal", "saved", "balance", "weak", "runner", "floor", "stale"])
+@pytest.mark.parametrize("kind", ["clean", "modal", "saved", "infinity", "balance", "weak", "runner", "floor", "stale"])
 def test_loss_needs_two_agreeing_empty_entrance_frames_without_entering(monkeypatch, tmp_path, kind):
     loss = _loss(tmp_path)
     assert recovery.loss_candidate(loss)
@@ -1477,6 +1573,8 @@ def test_loss_needs_two_agreeing_empty_entrance_frames_without_entering(monkeypa
         final["ocr_items"].append(dict(text="确认", cx=10, cy=10))
     elif kind == "saved":
         final["ocr_items"].append(dict(text="继续", cx=10, cy=10))
+    elif kind == "infinity":
+        final["ocr_items"].append(dict(text="20区的奇迹复刻 [INFINITY]", cx=2102, cy=400))
     elif kind == "balance":
         final["ocr_items"][-1]["text"] = "550"
     elif kind == "weak":

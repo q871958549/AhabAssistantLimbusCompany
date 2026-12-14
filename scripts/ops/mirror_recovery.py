@@ -205,8 +205,10 @@ def _checkpoint_from(source, mode, team, preset, s, h):
     count = prior.get("attempt", 0) if prior.get("floor") == floor else 0
     if count >= MAX_SAME_FLOOR or (skip_skill and count):
         raise RecoveryDenied("同一层续局次数已达上限")
+    pack = _selected_pack(source, floor) if floor > 5 else None
     return dict(
         source=source.name,
+        **({"confirmed_pack": pack} if pack else {}),
         **({"event_stop": True} if event_stop else {}),
         **({"opening_source": origin["opening_source"]} if origin else {}),
         **({"skill_balance": s["floor_decisions"][-1]["shops"][-1]["skill_refusal"]["before"]}
@@ -255,10 +257,14 @@ def restore_advisor(advisor, source: Path, out_dir: Path, info: dict) -> bool:
 
 def _restore_selected_pack(advisor, source, floor):
     """Restore only the source's own confirmed selection for the resumed floor."""
+    if not getattr(advisor, "current_pack_name", "") and (name := _selected_pack(source, floor)):
+        advisor.current_pack_name = name
+        advisor.confirmed_pack = (floor, name)
+
+
+def _selected_pack(source, floor):
     from scripts.ops.mirror_decisions import compact_decisions
 
-    if getattr(advisor, "current_pack_name", ""):
-        return
     rows = compact_decisions(source)
     if not rows or rows[-1]["floor"] != floor:
         return
@@ -269,8 +275,7 @@ def _restore_selected_pack(advisor, source, floor):
     if (exit_record.get("left_screen") is True and pick.get("refresh") is False
             and isinstance(name, str) and name == pick.get("candidate") and name == name.strip()
             and 1 < len(name) < 48 and name.lower() not in ("unknown", "未知")):
-        advisor.current_pack_name = name
-        advisor.confirmed_pack = (floor, name)
+        return name
 
 
 def _restore_history(advisor, saved):
@@ -413,13 +418,33 @@ def check_screen(screen):
 
 def check_save(info, screen, *, dialog):
     check_screen(screen)
+    return _save_fields(info, screen, dialog=dialog)
+
+
+def _infinity_save(info, screen):
+    """Use the active pack row, never the Infinity switch or the history of cleared floors."""
+    pack = info.get("confirmed_pack")
+    if (info.get("mode") != "endless_15f" or not 6 <= info["floor"] <= 15
+            or not pack or type(info.get("entry_starlight")) is not int):
+        return False
+    width, height = screen["image_size"]
+    row = [i["text"].replace(" ", "") for i in screen["ocr_items"]
+           if .73 * width < i["cx"] < .96 * width and .242 * height < i["cy"] < .32 * height]
+    return ("".join(row) == pack.replace(" ", "") + "[INFINITY]"
+            and f'西西弗之镜第{info["floor"]}层' in _words(screen))
+
+
+def _save_fields(info, screen, *, dialog):
     tokens = _words(screen)
+    infinity = "[INFINITY]" in "".join(tokens) or info.get("infinity_menu")
+    verified = (_infinity_save(info, screen) if infinity
+                else any("[HARD]" in t or "[EXTREME]" in t for t in tokens))
     if (
         screen["scene"] != ("pause_dialog" if dialog else "mirror_map")
         or screen["floor_hint"] != info["floor"]
         or "探索状态" not in tokens
         or not any("西西弗之镜" in t for t in tokens)
-        or not any("[HARD]" in t or "[EXTREME]" in t for t in tokens)
+        or not verified
         or not any(re.search(r"第\d+层", t) for t in tokens)
     ):
         raise RecoveryDenied("无法核实同一困难镜牢存档")
@@ -485,7 +510,8 @@ def check_empty_entrance(summary, screen):
         or screen["scene"] != "mirror_map"
         or screen.get("floor_hint") is not None
         or not {"西西弗之镜", "探索状态", "探索前", "进入"} <= set(words)
-        or any(t in "".join(words) for t in ("继续", "终止探索", "迷宫进度", "取消", "探索中", "[HARD]", "[EXTREME]"))
+        or any(t in "".join(words) for t in ("继续", "终止探索", "迷宫进度", "取消", "探索中",
+                                            "[HARD]", "[EXTREME]", "[INFINITY]"))
         or len(balances) != 1 or (balances[0].get("score") or 0) < 0.85
         or not re.fullmatch(r"[0-9]{1,5}", balances[0]["text"])
     ):
@@ -576,6 +602,34 @@ def verify_in_place_shop(source, out_dir, info, initial, display, *, read_resour
     record_resume(info, out_dir, "shop")
 
 
+def verify_in_place_menu(source, out_dir, info, initial, *, read_resources):
+    """A previous build could stop at the Infinity entrance before opening the dialog."""
+    check_save(info, initial, dialog=False)
+    prior = _previous_run(out_dir)
+    if (not _infinity_save(info, initial) or not prior or _previous_run(prior) != source
+            or not (current_game_start() or math.inf) <= (info.get("started_at") or 0)
+            or info.get("last_scene") != "shop" or info.get("skip_skill_floor") != info["floor"]
+            or type(info.get("interrupted_at")) not in (float, int) or type(info.get("modules_before")) is not int):
+        raise RecoveryDenied("无法关联上次暂停的无限镜牢入口")
+    stopped = read_json(prior / "cycle_summary.json")
+    if (stopped.get("mode") != info["mode"] or stopped.get("team") != info["team"]
+            or stopped.get("outcome") != "recovery_denied"
+            or stopped.get("error_detail") != "无法核实同一困难镜牢存档"
+            or any((prior / name).exists() for name in ("last_progress.json", "recovery.json", "recover_dialog.png",
+                                                        "recover_after.png"))):
+        raise RecoveryDenied("上次续局并非停在未进入的入口")
+    menu = prior / "recover_menu.png"
+    if not menu.is_file() or not info["interrupted_at"] <= menu.stat().st_mtime <= time.time():
+        raise RecoveryDenied("上次入口时间不符")
+    saved, rc = inspect_screen(image_path=menu, no_save=True)
+    if (rc or saved.get("source") != "offline_image" or saved.get("danger_flags")
+            or not _infinity_save(info, saved)):
+        raise RecoveryDenied("上次入口画面与本局不匹配")
+    _save_fields(info, saved, dialog=False)
+    modules = _landing_modules(prior, info, menu.stat().st_mtime, read_resources)
+    info.update(landing_source=prior.name, landing_modules=modules, infinity_menu=True)
+
+
 def enter_save(auto, info, out_dir, display, *, after_loss=False):
     """After a loss, only verify a fresh entrance. Otherwise require the matching save."""
 
@@ -592,15 +646,18 @@ def enter_save(auto, info, out_dir, display, *, after_loss=False):
         auto.mouse_to_blank()
         auto.sleep(2)
 
-    lobby = frame("lobby")
-    if lobby["scene"] != "lobby":
-        raise RecoveryDenied("大厅被遮挡")
-    if not auto.find_element("home/mirror_dungeons_assets.png", take_screenshot=True):
-        click("home/drive_assets.png")
-    menu = frame("drive")
-    if menu["scene"] == "lobby":
-        click("home/mirror_dungeons_assets.png")
+    if not after_loss and info.get("infinity_menu"):
         menu = frame("menu")
+    else:
+        lobby = frame("lobby")
+        if lobby["scene"] != "lobby":
+            raise RecoveryDenied("大厅被遮挡")
+        if not auto.find_element("home/mirror_dungeons_assets.png", take_screenshot=True):
+            click("home/drive_assets.png")
+        menu = frame("drive")
+        if menu["scene"] == "lobby":
+            click("home/mirror_dungeons_assets.png")
+            menu = frame("menu")
     if after_loss:
         balance = check_empty_entrance(info, menu)
         auto.sleep(0.5)
@@ -608,6 +665,8 @@ def enter_save(auto, info, out_dir, display, *, after_loss=False):
             raise RecoveryDenied("战败后两次入口余额不一致，停止换队")
         return balance
     check_save(info, menu, dialog=False)
+    if "[INFINITY]" in "".join(_words(menu)):
+        info["infinity_menu"] = True
     click("mirror/road_to_mir/enter_assets.png")
     dialog = frame("dialog")
     pos = check_save(info, dialog, dialog=True)

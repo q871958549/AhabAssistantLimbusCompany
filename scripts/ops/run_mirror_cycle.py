@@ -642,6 +642,12 @@ def _run_cycle(args: argparse.Namespace) -> int:
                                           read_resources=read_lobby_resources)
             args.resume_in_place = True
             modules_before = resume["landing_modules"]
+        elif initial["scene"] == "mirror_map":
+            recovery.verify_in_place_menu(args.recover_from, out_dir, resume, initial,
+                                          read_resources=read_lobby_resources)
+            modules_before = resume["landing_modules"]
+            if modules_before < args.min_modules:
+                raise recovery.RecoveryDenied("无限镜牢入口模块不足")
         else:
             recovery.check_screen(initial)
             if initial["scene"] != "lobby":
@@ -698,7 +704,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
                 auto.mouse_click(cont_pos[0], cont_pos[1])
                 _emit(f"[RESUME_IN_PLACE] Dismissed pause dialog via 继续 pos={cont_pos}")
                 time.sleep(0.8)
-    if not args.resume_in_place:
+    if not args.resume_in_place and not (resume and resume.get("infinity_menu")):
         modules_before, stam_cur, stam_max, shot_before = _lobby_snapshot(out_dir, "before")
 
         if modules_before is not None and modules_before >= args.min_modules and stam_cur is not None and stam_cur >= 20:
