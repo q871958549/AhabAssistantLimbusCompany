@@ -1963,6 +1963,7 @@ def _two_skill_panels(shop, auto, monkeypatch, tmp_path):
     auto.find_map["mirror/shop/super_shop_skill_replacement_1_assets.png"] = [(1548, 636)]
     auto.find_map["mirror/shop/ID_skill_replace_0_purchased_assets.png"] = [(1557, 458)]
     fields = {
+        (1192, 248, 1392, 325): "SKILL1x2",
         (2153, 395, 2233, 463): "84",
         (438, 206, 1090, 338): "替换李箱的技能",
         (932, 947, 1623, 1030): "是否消耗84经费进行技能替换？",
@@ -1974,11 +1975,12 @@ def _two_skill_panels(shop, auto, monkeypatch, tmp_path):
     return fields, asset
 
 
+@pytest.mark.parametrize("slot,ordinary", [(0, False), (0, True), (1, False), (2, False)])
 @pytest.mark.parametrize("issue", [None, "quantity", "different", "purchase", "cancel", "frame", "missing_title"])
-def test_empty_s1_search_never_opens_the_disabled_quote(monkeypatch, tmp_path, issue):
+def test_empty_s1_never_opens_the_disabled_quote(monkeypatch, tmp_path, issue, slot, ordinary):
     _, shop, auto, clicks, buttons, _ = _load_in_shop(monkeypatch)
     fields, _ = _two_skill_panels(shop, auto, monkeypatch, tmp_path)
-    shop._skill_search_checked = True
+    shop._skill_search_checked = slot == 0 and not ordinary
     fields[(1540, 1041, 1725, 1127)] = "购买" if issue == "purchase" else "确认"
     fields[(947, 1040, 1187, 1127)] = "未知" if issue == "cancel" else "取消"
     counts = iter(["SKILL1x0", "SKILL1x2" if issue == "quantity" else "SKILL1X0"])
@@ -1995,9 +1997,13 @@ def test_empty_s1_search_never_opens_the_disabled_quote(monkeypatch, tmp_path, i
     monkeypatch.setattr(auto, "get_text_from_screenshot", read)
     if issue == "frame":
         monkeypatch.setattr(auto, "take_screenshot", lambda: None)
-    assert not shop._replace_selected_skill(before=2331)
+    shelf = Image.new("L", (2560, 1440), 88)
+    auto.screenshots_queue = [auto.screenshot, auto.screenshot, shelf]
+    assert not shop._replace_selected_skill(before=2331, slot=slot, ordinary=ordinary)
     assert not buttons
     assert clicks == ([(1067, 1084)] if issue is None else [])
+    assert (auto.screenshot is shelf) == (issue is None and slot in (1, 2))
+    assert shop.replacement == 0
 
 
 def test_available_s1_search_keeps_the_verified_purchase_path(monkeypatch, tmp_path):

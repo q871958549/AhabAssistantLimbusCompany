@@ -2837,7 +2837,7 @@ class Shop:
             return "预计余额与报价不符"
         return None
 
-    def _skip_exhausted_skill_search(self):
+    def _skip_exhausted_skill(self, *, refresh_shelf=False):
         """An unavailable S1 cannot produce a 1→3 quote. Leave only a known, unchanged choice page."""
         stock = (1192, 248, 1392, 325)
         if self._shop_field(stock).upper() not in {"SKILL1X0", "SKILL1×0"}:
@@ -2853,6 +2853,10 @@ class Shop:
         scale = cfg.set_win_size / 1440
         auto.mouse_click(round(1067 * scale), round(1084 * scale))
         auto.sleep(0.5)
+        if refresh_shelf:
+            # The next fixed slot is located on the current frame. Portrait
+            # search and the outer shop loop already refresh their own frames.
+            auto.take_screenshot()
         log.info("当前人格一技能数量为零，取消本次替换选择")
         return True
 
@@ -2870,8 +2874,7 @@ class Shop:
             # 购买成功关闭界面或识别不完整时停止，不猜测选项位置。
             if not coins or len(coins) != 3:
                 return False
-            if (self._skill_search_checked and not ordinary and slot == 0 and self.skill_replacement_mode == 0
-                    and self._skip_exhausted_skill_search()):
+            if self.skill_replacement_mode == 0 and self._skip_exhausted_skill(refresh_shelf=slot in (1, 2)):
                 return False
             coins = sorted(coins, key=lambda x: x[0])
             select_mode = 2 - mode
