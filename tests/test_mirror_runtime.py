@@ -341,6 +341,61 @@ def _advisor(tmp_path):
     return MirrorExpertAdvisor(memory_path=tmp_path / "memory.json")
 
 
+@pytest.mark.parametrize("case", [
+    "same_wave", "wrong_floor", "wrong_display", "new_game", "old", "future", "unknown_pack",
+    "different_wave", "enemy_only", "no_progress", "stall_changed", "changed_turn", "modal", "bad_scene",
+])
+def test_battle_history_only_after_two_fresh_matching_later_turns(monkeypatch, tmp_path, case):
+    import os
+
+    monkeypatch.setenv("AALC_ISOLATED_DISPLAY", ":3" if case == "wrong_display" else ":2")
+    source = tmp_path / "mirror_loop/run_20261214_203943"
+    target = tmp_path / "mirror_loop/run_20261214_230700"
+    adj = _advisor(tmp_path)
+    event = dict(floor=11 if case == "wrong_floor" else 12, last_wave_turn=[1, 1, 5],
+                 stalled=case != "stall_changed", deadline_reached=False, verified_advances=3, battle_restarts=0)
+    write_json(source / "cycle_summary.json", dict(
+        mode="endless_15f", team=2, starlight_preset="full_3", outcome="running", modules_before=107,
+        entry_starlight=1233, owned_gifts=["染血铁钉"], trial_ledger=adj.trial_ledger, battle_events=[event]))
+    beat = dict(floor=12, scene="extreme_battle", progress_seq=178, started_at=100,
+                last_progress_at=500, last_touch_at=500, modules_before=107, recent_transitions=[
+                    dict(seq=177, floor=12, scene="extreme_battle", detail="floor 12 observed wave=1/1 game_turn=5 #6"),
+                    dict(seq=178, floor=12, scene="extreme_battle", timestamp=500)])
+    write_json(source / "last_progress.json", beat)
+    write_json(tmp_path / "latest_progress.json", beat)
+    target.mkdir()
+    shot = target / "resume_before.png"
+    shot.touch()
+    os.utime(shot, (1000, 1000))
+    monkeypatch.setattr(recovery, "_selected_pack", lambda *a: None if case == "unknown_pack" else "去海边激蟹")
+    monkeypatch.setattr(recovery, "time", SimpleNamespace(time=lambda: 1500 if case == "old" else 1002,
+                                                          sleep=lambda _: None))
+    starts = iter([75, 800 if case == "new_game" else 75])
+    monkeypatch.setattr(recovery, "current_game_start", lambda: next(starts))
+    captures = []
+
+    def screen(*, save_path, **kwargs):
+        captures.append(save_path)
+        return dict(scene="shop" if case == "bad_scene" else "battle", saved_path=str(save_path),
+                    danger_flags=["unknown"] if case == "modal" else []), 0
+
+    def hud(path):
+        turn = {"no_progress": 5, "future": 8}.get(case, 7)
+        if case == "enemy_only" or len(captures) == 1:
+            return "ENEMY", turn
+        return "WAVE 2/2" if case == "different_wave" else "WAVE 1/1", (
+            6 if case == "changed_turn" and len(captures) == 3 else turn)
+
+    monkeypatch.setattr(recovery, "inspect_screen", screen)
+    monkeypatch.setattr(recovery, "_battle_hud", hud)
+    info = recovery.restore_reload(adj, target, 12)
+    if case == "same_wave":
+        assert info["modules_before"] == 107 and info["entry_starlight"] == 1233
+        assert len(captures) == 3 and adj.owned_gifts == ["染血铁钉"]
+    else:
+        assert info is None and not adj.owned_gifts
+
+
 @pytest.mark.parametrize("condition", [
     "clean", "recovery", "missing_record", "stale", "later_job", "wrong_floor", "wrong_preset", "new_game",
     "settled", "in_shop", "same_time_battle", "different_resource", "bad_ledger", "old_capture", "already_active",

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import re
 import time
 from pathlib import Path
@@ -306,6 +307,47 @@ def _restore_history(advisor, saved):
     return True
 
 
+def _advanced_battle_history(prior, saved, beat, target, floor):
+    """A stopped dispatch may have been unblocked in place. Prove a later turn, not another fight."""
+    events = saved.get("battle_events")
+    transitions = beat.get("recent_transitions")
+    if (os.environ.get("AALC_ISOLATED_DISPLAY") != ":2"
+            or not isinstance(events, list) or not events or not isinstance(transitions, list)
+            or len(transitions) < 2 or floor < 11 or not _selected_pack(prior, floor)):
+        return False
+    event, observed, end = events[-1], transitions[-2], transitions[-1]
+    marker = event.get("last_wave_turn")
+    if (not isinstance(marker, list) or len(marker) != 3 or not all(type(n) is int and n > 0 for n in marker)
+            or marker[0] > marker[1] or event.get("floor") != floor or event.get("stalled") is not True
+            or event.get("deadline_reached") is not False or event.get("verified_advances", 0) < 1
+            or event.get("battle_restarts") != 0 or end.get("seq") != beat["progress_seq"]
+            or observed.get("seq") != end["seq"] - 1 or end.get("timestamp") != beat["last_progress_at"]
+            or not all(t.get("scene") == "extreme_battle" and t.get("floor") == floor for t in (observed, end))
+            or not observed.get("detail", "").startswith(
+                f"floor {floor} observed wave={marker[0]}/{marker[1]} game_turn={marker[2]} #")):
+        return False
+    wave = f"WAVE {marker[0]}/{marker[1]}"
+    seen = None
+    matches = 0
+    for i in range(8):
+        path = target / f"reload_battle_{i}.png"
+        screen, rc = inspect_screen(display=":2", save_path=path, quiet=False)
+        if (rc or screen.get("scene") != "battle" or screen.get("danger_flags") != []
+                or screen.get("floor_hint") not in (None, floor) or screen.get("wave_hint") not in (None, wave)
+                or screen.get("saved_path") != str(path)):
+            return False
+        hud = _battle_hud(path)
+        if (not hud or hud[0] not in (wave, "ENEMY", "FADE") or not 1 <= hud[1] - marker[2] <= 2
+                or (seen is not None and seen != hud[1])):
+            return False
+        seen = hud[1]
+        matches += int(hud[0] == wave)
+        if matches == 2:
+            return True
+        time.sleep(.25)
+    return False
+
+
 def restore_reload(advisor, out_dir, floor):
     """Read an adjacent 15F handover before the new runner publishes its first heartbeat.
 
@@ -326,19 +368,23 @@ def restore_reload(advisor, out_dir, floor):
                 or saved.get("team") != 2 or saved.get("starlight_preset") != "full_3"
                 or saved.get("modules_after") is not None or saved.get("starlight_after") is not None
                 or not beat or beat != read_json(latest) or beat.get("floor") != floor
-                or beat.get("scene") not in {"shop", "theme_pack", "search_road"}
+                or beat.get("scene") not in {"shop", "theme_pack", "search_road", "extreme_battle"}
                 or beat.get("progress_seq", 0) < 2 or beat.get("last_touch_at") != beat.get("last_progress_at")):
             return None
         before, balance = saved.get("modules_before"), saved.get("entry_starlight")
         game, stop = current_game_start(), beat["last_progress_at"]
         landing = (out_dir / "resume_before.png").stat().st_mtime
+        battle = beat["scene"] == "extreme_battle"
         if (type(before) is not int or before < 10 or before != beat.get("modules_before")
                 or type(balance) is not int or balance < 1100 or not game
-                or not game <= beat["started_at"] <= stop <= landing <= time.time() <= stop + 30):
+                or not game <= beat["started_at"] <= stop <= landing <= time.time() <= stop + (900 if battle else 30)):
             return None
         recovery = saved.get("recovery") or {}
         if recovery and (recovery != read_json(prior / "recovery.json") or not recovery.get("confirmed_at")
                          or recovery.get("entry_starlight") != balance):
+            return None
+        if battle and (time.time() > landing + 30 or not _advanced_battle_history(prior, saved, beat, out_dir, floor)
+                       or current_game_start() != game or time.time() > landing + 30):
             return None
         if saved != read_json(prior / "cycle_summary.json") or beat != read_json(latest):
             return None
@@ -347,7 +393,7 @@ def restore_reload(advisor, out_dir, floor):
         _restore_selected_pack(advisor, prior, floor)
         return dict(source=prior.name, entry_starlight=balance, modules_before=before,
                     skip_skill_floor=floor if recovery.get("skip_skill_floor") == floor else None)
-    except (OSError, TypeError, ValueError, KeyError, AttributeError):
+    except (OSError, TypeError, ValueError, KeyError, AttributeError, RuntimeError):
         return None
 
 
