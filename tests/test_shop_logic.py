@@ -296,46 +296,50 @@ def test_upgrade_arrow_ocr_noise_only_retries_the_read_and_checks_each_side(monk
 
 
 @pytest.mark.parametrize("height", [1440, 1080, 720])
-def test_three_digit_upgrade_excludes_icon_without_discarding_a_digit(monkeypatch, height):
+@pytest.mark.parametrize("wide", [False, True])
+def test_three_digit_upgrade_excludes_icon_without_discarding_a_digit(monkeypatch, height, wide):
     mod, _, auto, *_ = _load_in_shop(monkeypatch)
     pixels = np.full((1440, 2560), 24, dtype=np.uint8)
-    pixels[174:236, 1894:1965] = 205
-    pixels[180:230, 1982:1995] = 110
+    shift = 9 if wide else 0
+    pixels[174:236, 1894 - shift:1965 - shift] = 205
+    pixels[180:230, 1982 - shift:1995] = 110
+    pixels[180:230, 2004:2025] = 110
+    pixels[180:230, 2034:2055] = 110
     for y in range(-9, 10):
         pixels[205 + y, 2074:2092 - 2 * abs(y)] = 221
     scale = height / 1440
     size = (round(2560 * scale), height)
     auto.screenshot = Image.fromarray(pixels).resize(size)
-    whole = ["?", "190", "140", "1"]
-    balance = ["190"]
-    preview = ["140"]
-    pair = ["190", "140"]
+    pair = ["256", "106"] if wide else ["190", "140"]
+    whole = ["?", *pair, "1"]
+    balance, preview = pair[:1], pair[1:]
+    expected = (256, 150) if wide else (190, 50)
 
     def read(box):
         if box[0] == round(1830 * scale):
             return whole
         if box[2] < 2080 * scale:
-            assert abs(box[0] - 1970 * scale) <= 2
+            assert abs(box[0] - (1970 - shift) * scale) <= 2
             return balance
         return preview
 
     def masked(strip):
-        assert abs(strip.width - 270 * scale) <= 2
+        assert abs(strip.width - (270 + shift) * scale) <= 2
         assert np.asarray(strip).max() < 145
         return SimpleNamespace(txts=pair)
 
     monkeypatch.setattr(auto, "get_text_from_screenshot", read)
     monkeypatch.setattr(mod.ocr, "run", masked)
-    assert mod._upgrade_header(auto.screenshot) == (190, 50)
+    assert mod._upgrade_header(auto.screenshot) == expected
     whole.pop()
-    assert mod._upgrade_header(auto.screenshot) == (190, 50)
+    assert mod._upgrade_header(auto.screenshot) == expected
     for field in (balance, preview, pair, whole):
         old = field[-1]
         field[-1] = "150"
         assert mod._upgrade_header(auto.screenshot) == (-1, None)
         field[-1] = old
 
-    pixels[180:230, 1969:1976] = 110
+    pixels[180:230, 1969 - shift:1976 - shift] = 110
     auto.screenshot = Image.fromarray(pixels).resize(size)
     monkeypatch.setattr(mod.ocr, "run", lambda _: pytest.fail("no clear gap before digits"))
     assert mod._upgrade_header(auto.screenshot) == (-1, None)

@@ -447,10 +447,17 @@ def _upgrade_header(shot) -> tuple[int, int | None]:
         short_pair = (len(amounts) in (3, 4) and amounts[0] == "?" and amounts[3:] in ([], ["1"])
                       and all(re.fullmatch(r"[1-9][0-9]{2}", t) for t in amounts[1:3]))
         if short_pair:
-            gap = shot.crop(tuple(round(v * scale) for v in (left - 104, 178, left - 96, 233)))
-            if gap.convert("L").getextrema()[1] >= 60:
+            # The balance gets wider when the narrow "1" disappears (331 → 256).
+            # Locate the icon and all three glyphs before trimming anything.
+            field = tuple(round(v * scale) for v in (left - 205, 160, left - 8, 250))
+            ink = np.asarray(shot.crop(field).convert("L").resize((197, 90))) >= 60
+            boundaries = np.diff(np.r_[0, ink.any(axis=0).astype(int), 0])
+            starts, ends = np.flatnonzero(boundaries == 1), np.flatnonzero(boundaries == -1)
+            if (len(starts) != 4 or not 64 <= ends[0] - starts[0] <= 78
+                    or not all(11 <= width <= 28 for width in (ends - starts)[1:])
+                    or not 12 <= starts[1] - ends[0] <= 22):
                 return -1, None
-            start = balance_start = left - 104
+            start = balance_start = left - 205 + int(ends[0]) + 5
         strip = shot.crop(tuple(round(v * scale) for v in (start, 160, 2240, 250))).convert("L")
         edges = (round((left - start - 3) * scale), 0, round((right - start + 8) * scale), strip.height)
         strip.paste(int(np.median(np.asarray(strip)[:max(1, round(8 * scale))])), edges)
