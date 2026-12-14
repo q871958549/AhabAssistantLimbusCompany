@@ -1702,6 +1702,23 @@ def test_hopeless_battle_rules_forbid_ego_and_trigger_give_up(monkeypatch) -> No
         assert final.outcome == "victory"
         assert state["give_up_calls"] == 0
 
+    # F12: one surviving portrait controls five actions. They aren't
+    # five separate losses even when all five show a bad prediction.
+    def solo(*args):
+        return [dict(c, is_portrait=i == 0, owner_portrait_cx=800.0, solo_chain=True)
+                for i, c in enumerate(_fake_cols(*args))]
+
+    monkeypatch.setattr(extreme_battle, "detect_battle_columns_bgr", solo)
+    for verdict in ("favorable", "绝对劣势"):
+        state.update(cols=5, equip_calls=0, give_up_calls=0)
+        phases = iter(["select", "victory"])
+        monkeypatch.setattr(extreme_battle, "_read_wave_turn", lambda *_: ("1/1", "9"))
+        monkeypatch.setattr(extreme_battle, "_classify_ribbon_at_cx_bgr", lambda *a, **kw: verdict)
+        result = extreme_battle.run_extreme_battle(12, advisor=None, config=cfg_test)
+        assert result.outcome == "victory" and state["give_up_calls"] == 0
+        assert state["equip_calls"] == (0 if verdict == "favorable" else 1)
+        assert result.turn_logs[0]["cols"] == 5
+
 
 def test_mirror_fight_sets_forfeit_settle_on_hopeless_abort(monkeypatch) -> None:
     import tasks.mirror.mirror as mirror_mod

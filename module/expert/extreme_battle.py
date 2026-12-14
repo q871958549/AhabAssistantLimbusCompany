@@ -613,6 +613,12 @@ def classify_slot_ribbon_bgr(
 
 def count_fielded_portraits(frame: np.ndarray | None) -> int | None:
     """Count visible combatants, never reserves or bonus actions. Read-only telemetry."""
+    bar = _fielded_bar(frame)
+    return bar[0] if bar else None
+
+
+def _fielded_bar(frame: np.ndarray | None) -> tuple[int, int] | None:
+    """Return (portraits, actions) only for an unambiguous bar with both posts."""
     if not isinstance(frame, np.ndarray) or frame.ndim not in (2, 3) or frame.dtype != np.uint8:
         return None
     h, w = frame.shape[:2]
@@ -652,7 +658,7 @@ def count_fielded_portraits(frame: np.ndarray | None) -> int | None:
         elif i == 0 or not (12 <= strength <= 24):
             # An obscured badge or incomplete bar cannot establish a count.
             return None
-    return count or None
+    return (count, width) if count else None
 
 
 def _paired_hp_digits(frame: np.ndarray, cx: float, scale: float) -> np.ndarray | None:
@@ -881,9 +887,24 @@ def detect_battle_columns_bgr(frame_bgr: np.ndarray | None, scale: float = 1.0) 
         ):
             hi = sp_indices[-1]
 
+    selected = active[lo : hi + 1]
+    # A single survivor can own an entire row. The dark repeat icons do
+    # not meet the portrait variance cutoff. Require both end posts, one
+    # matching leftmost portrait and an actual skill in every column.
+    solo = False
+    if len(sp_indices) == 1 and (bar := _fielded_bar(frame_bgr)) and bar[0] == 1:
+        width = bar[1]
+        first = _LATTICE_CENTER_1440 - (width - 1) * _LATTICE_PITCH_1440 / 2
+        if width >= 3 and abs(first - selected[0][0]) < 1:
+            centers = [first + i * _LATTICE_PITCH_1440 for i in range(width)]
+            if all(frame_bgr[round(1110 * scale):round(1185 * scale),
+                             round((x - 40) * scale):round((x + 40) * scale)].std() >= 38
+                   for x in centers):
+                selected = [(x, i == 0) for i, x in enumerate(centers)]
+                solo = True
     cols: list[dict[str, Any]] = []
     owner_cx: float | None = None
-    for idx_out, (cx, has_sp) in enumerate(active[lo : hi + 1]):
+    for idx_out, (cx, has_sp) in enumerate(selected):
         if has_sp:
             owner_cx = cx
         resolved_owner = owner_cx if owner_cx is not None else cx
@@ -895,6 +916,7 @@ def detect_battle_columns_bgr(frame_bgr: np.ndarray | None, scale: float = 1.0) 
                 "hp_cx": round(cx - hp_offset, 1),
                 "sp_cx": round(cx + sp_offset, 1),
                 "is_portrait": has_sp,
+                "solo_chain": solo,
                 "paired_hp_only": cx in paired_only,
                 "owner_portrait_cx": round(resolved_owner, 1),
             }
@@ -2963,7 +2985,10 @@ def run_extreme_battle(
         )
         # On the final floor, one obstructed board can look like a collapse.
         # Keep playing to a real result under the existing battle deadlines.
-        if hopeless_reason is not None and summary.floor != 15:
+        # Several poor actions from one survivor aren't independent evidence
+        # of a lost fight. Keep the real result and existing timeout guards.
+        allow_prediction = summary.floor != 15 and not any(c.get("solo_chain") for c in cols)
+        if hopeless_reason is not None and allow_prediction:
             log.warning(
                 f"[ExtremeBattle F{summary.floor} T{turn}] 判定毫无胜率({hopeless_reason})，"
                 "禁止使用E.G.O垂死挣扎，直接放弃并结算"
@@ -3439,7 +3464,7 @@ def run_extreme_battle(
                     forensic_frame,
                     anom_dir / f"unmitigated_clash_f{summary.floor}_t{turn}_{int(time.time())}.jpg",
                 )
-            if summary.floor != 15 and len(bad_cols) == len(cols) and len(bad_cols) >= 4 and ego_failed_streak >= 2:
+            if allow_prediction and len(bad_cols) == len(cols) and len(bad_cols) >= 4 and ego_failed_streak >= 2:
                 log.warning(
                     f"[ExtremeBattle F{summary.floor} T{turn}] 全槽劣势且连续{ego_failed_streak}次E.G.O无法逆转，"
                     "中止垂死挣扎，直接放弃并结算"

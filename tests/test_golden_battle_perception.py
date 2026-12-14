@@ -128,6 +128,37 @@ def test_fielded_portraits_ignore_extra_actions_and_hidden_bars(scale):
     assert count_fielded_portraits(cv2.resize(frame, None, fx=scale, fy=scale)) is None
 
 
+@pytest.mark.parametrize("scale", [0.5, 0.75, 1.0])
+@pytest.mark.parametrize("issue", ["none", "missing_post", "missing_skill", "covered_badge"])
+def test_solo_five_action_bar_needs_both_posts_and_all_skills(scale, issue):
+    from module.expert.extreme_battle import count_fielded_portraits
+
+    frame = np.zeros((1440, 2560, 3), np.uint8)
+    for post in (788, 1636):
+        frame[1235:1397, post-4:post+4] = 165
+    for x in (882, 1044, 1206, 1369, 1531):
+        frame[1364:1405, x-67:x-36] = 42
+        frame[1110:1185, x-40:x] = 135
+    frame[1364:1405, 815:846] = 95
+    frame[1360:1409, 901:947] = (220, 150, 30)
+    frame[1360:1409, 901:926] = (170, 60, 10)
+    if issue == "missing_post":
+        frame[:, 1632:1640] = 0
+    elif issue == "missing_skill":
+        frame[1110:1185, 1150:1250] = 0
+    elif issue == "covered_badge":
+        frame[1360:, 1110:1300] = 0
+    image = cv2.resize(frame, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    cols = detect_battle_columns_bgr(image, scale)
+    if issue != "none":
+        assert not any(c["solo_chain"] for c in cols)
+        return
+    assert count_fielded_portraits(image) == 1
+    assert [c["is_portrait"] for c in cols] == [True, False, False, False, False]
+    assert all(c["solo_chain"] and round(c["owner_portrait_cx"]) == 882 for c in cols)
+    assert all(read_column_vitals_bgr(image, c, scale) == (None, None) for c in cols[1:])
+
+
 def test_golden_battle_vitals_classic_and_season8() -> None:
     """True-RGB Classic and Season-8 screenshots decode low HP and SP accurately."""
     s8_img = cv2.imread(str(GOLDEN_DIR / "live_s8_unopposed.png"))
