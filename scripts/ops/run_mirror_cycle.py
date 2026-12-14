@@ -640,6 +640,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
     shot_before = None
 
     resume = None
+    farm_prompt = None
     reload_requested = args.resume_in_place and not args.recover_from
     check_clear = getattr(args, "check_after_clear", None)
     previous_dir = check_clear or args.check_after_loss
@@ -695,6 +696,11 @@ def _run_cycle(args: argparse.Namespace) -> int:
                                           read_resources=read_lobby_resources)
             args.resume_in_place = True
             modules_before = resume["landing_modules"]
+        elif args.display == ":2" and recovery.pending_farm_extension(args.recover_from, resume, initial):
+            farm_prompt = recovery._farm_extension(initial)[:2]
+            args.resume_in_place = True
+            modules_before = resume["modules_before"]
+            recovery.record_resume(resume, out_dir, "mirror_map")
         elif initial["scene"] == "mirror_map":
             recovery.verify_in_place_menu(args.recover_from, out_dir, resume, initial,
                                           read_resources=read_lobby_resources)
@@ -917,6 +923,8 @@ def _run_cycle(args: argparse.Namespace) -> int:
     m.observe_receipt = lambda shot: capture_receipt(m, out_dir, shot)
     if args.mode == "farm_hard" and (resume or not args.start_floor):
         m.observe_offer = lambda shot: capture_offer(out_dir, shot)
+        if args.display == ":2":
+            m.decline_extension = lambda: recovery.decline_farm_extension(m, auto, expected=farm_prompt)
     m._entry_starlight_shot_path = str(out_dir / "starlight_entry.png")
     if int(args.start_floor) > 0:
         m.floor = int(args.start_floor)

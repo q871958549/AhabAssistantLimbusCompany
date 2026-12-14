@@ -1973,6 +1973,102 @@ def test_only_a_confirmed_lost_child_and_game_can_finalize_placeholder(tmp_path,
         assert report["outcome"] == "running"
 
 
+def _extension_panel(scale=1):
+    screen = _live("mirror_map") | dict(display=":2", image_size=(2560*scale, 1440*scale))
+    rows = [
+        ("807", 2079, 93), ("正在探索第5层", 280, 210), ("经验记忆", 142, 269),
+        ("平行叠加模式", 1282, 403), ("平行叠加模式当前可用。", 1268, 640),
+        ("要应用平行叠加模式并进入下一层吗？", 1272, 724), ("取消", 1106, 943), ("确认", 1512, 940),
+    ]
+    screen["ocr_items"] = [dict(text=t, cx=x*scale, cy=y*scale, score=.98) for t, x, y in rows]
+    return screen | dict(ocr_total=len(rows))
+
+
+@pytest.mark.parametrize("case", [
+    "ok", "team", "game", "missing_pack", "balance", "battle", "wrong_pack", "debit", "floor", "stale",
+    "moved", "unknown", "swap", "duplicate", "weak", "busy", "modal", "clock", "truncated", "different_game",
+])
+def test_farm_timeout_recovers_only_original_optional_floor_prompt(tmp_path, monkeypatch, case):
+    source = tmp_path / "farm_prior"
+    source.mkdir()
+    last = dict(floor=5, exit_scene="mirror_map", stalled=case == "battle")
+    _checkpoint(source, modules_after=82 if case == "debit" else None, entry_starlight=752,
+                last_map_starlight=806 if case == "balance" else 807, battle_events=[last])
+    info = dict(source=source.name, mode="farm_hard", team=1, floor=5, preset="value", last_scene="search_road",
+                modules_before=87, entry_starlight=752, attempt=1, started_at=100)
+    screen = _extension_panel()
+    items = screen["ocr_items"]
+    monkeypatch.setattr(recovery, "_selected_pack", lambda p, n: None if case == "missing_pack" else "经验")
+    monkeypatch.setattr(recovery, "current_game_start", lambda: 101 if case == "game" else 1)
+    if case == "team":
+        info["team"] = 2
+    if case == "wrong_pack":
+        items[2]["text"] = "绞丝结线"
+    if case == "floor":
+        screen["floor_hint"] = 6
+    if case == "stale":
+        screen["source"] = "offline_image"
+    if case == "moved":
+        items[-2]["cy"] -= 75
+    if case == "unknown":
+        items[-3]["text"] = "要结算放弃探索吗？"
+    if case == "swap":
+        items[-2]["text"], items[-1]["text"] = "确认", "取消"
+    if case == "weak":
+        items[-2]["score"] = .82
+    if case == "duplicate":
+        items.append(dict(items[-2]))
+        screen["ocr_total"] += 1
+    if case == "truncated":
+        screen["ocr_total"] += 1
+    if case == "clock":
+        info["last_scene"] = "shop"
+    if case == "different_game":
+        info["mode"] = "endless_15f"
+    if case == "busy":
+        screen["processes"]["ops_runners"] = [{"pid": 9}]
+    if case == "modal":
+        screen["danger_flags"] = ["confirm"]
+    if case in {"busy", "modal"}:
+        with pytest.raises(recovery.RecoveryDenied):
+            recovery.pending_farm_extension(source, info, screen)
+    else:
+        assert recovery.pending_farm_extension(source, info, screen) == (case == "ok")
+
+
+@pytest.mark.parametrize("scale", [1, .75, .5])
+@pytest.mark.parametrize("case", ["ok", "fresh", "changed", "gone", "unknown", "session", "repeat", "endless", "blank"])
+def test_farm_prompt_only_cancels_once_after_matching_frames(monkeypatch, scale, case):
+    import numpy as np
+
+    frame = np.zeros((int(1440*scale), int(2560*scale)), np.uint8)
+    if case != "blank":
+        frame[round(367*scale):round(437*scale), round(1150*scale):round(1400*scale)] = 190
+        frame[round(910*scale):round(974*scale), round(990*scale):round(1510*scale)] = 190
+    mirror = SimpleNamespace(floor=5, hard_mode=True, endless_mode=case == "endless",
+                             _extension_declined=case == "repeat")
+    clicks = []
+    auto = SimpleNamespace(screenshot=frame, mouse_click=lambda *xy: clicks.append(xy), sleep=lambda t: None)
+    first, second = _extension_panel(scale), _extension_panel(scale)
+    if case == "changed":
+        second["ocr_items"][0]["text"] = "808"
+    if case == "gone":
+        second["scene"] = "lobby"
+    if case == "unknown":
+        first["ocr_items"][-3]["text"] = "要购买吗？"
+    screens = iter([first, second])
+    starts = iter([1, 2 if case == "session" else 1])
+    monkeypatch.setattr(recovery, "inspect_screen", lambda **kw: (next(screens), 0))
+    monkeypatch.setattr(recovery, "current_game_start", lambda: next(starts))
+    expected = None if case in {"fresh", "blank"} else ("经验记忆", 807)
+    if case in {"ok", "fresh", "endless", "blank"}:
+        assert recovery.decline_farm_extension(mirror, auto, expected=expected) == (case in {"ok", "fresh"})
+    else:
+        with pytest.raises(recovery.RecoveryDenied):
+            recovery.decline_farm_extension(mirror, auto, expected=expected)
+    assert clicks == ([(round(1106*scale), round(943*scale))] if case in {"ok", "fresh"} else [])
+
+
 def _empty_entrance():
     d = _live("mirror_map", "西西弗之镜", "探索状态", "探索前", "进入")
     d["floor_hint"] = None

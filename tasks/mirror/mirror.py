@@ -1104,11 +1104,19 @@ class Mirror:
                 auto.click_element("mirror/road_in_mir/select_event_effect_confirm.png")
                 continue
 
+            # The optional extension prompt leaves the map visible behind it.
+            # Resolve only a verified five-floor stop before dispatching routes.
+            if getattr(self, "decline_extension", None) and self.decline_extension():
+                log.info("已对五层加层提示点一次取消，等待结算画面")
+                continue
+
             # 无尽模式 / 取消十层弹窗须优先于地图寻路检测，避免半透明遮罩下误点地图节点触发「取消」
             if auto.find_element("mirror/infinity_mirror_assets.png"):
                 if getattr(self, "endless_mode", False):
                     if self._confirm_endless_modal_if_present(confirmed_present=True):
                         continue
+                elif getattr(self, "decline_extension", None):
+                    raise cannotOperateGameError("五层加层提示未核实，保留现场")
                 else:
                     auto.click_element("mirror/infinity_mirror_close_assets.png")
                     continue

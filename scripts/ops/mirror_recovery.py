@@ -702,6 +702,117 @@ def pending_event_ready(info, display, *, initial=None, out_dir=None):
     return start == current_game_start()
 
 
+def _farm_extension(screen):
+    """Identify only the optional sixth floor. Return the left Cancel label, never Confirm."""
+    if (screen.get("source") != "live_display" or screen.get("display") != ":2"
+            or screen.get("scene") != "mirror_map" or screen.get("floor_hint") != 5
+            or screen.get("wave_hint") or not screen.get("image_size")
+            or screen.get("ocr_total") != len(screen.get("ocr_items", []))):
+        return None
+    w, h = screen["image_size"]
+    if h < 720 or abs(w / h - 16 / 9) > .02:
+        return None
+    targets = {
+        "正在探索第5层": (280, 210), "平行叠加模式": (1282, 403),
+        "平行叠加模式当前可用。": (1268, 640), "要应用平行叠加模式并进入下一层吗？": (1272, 724),
+        "取消": (1106, 943), "确认": (1512, 940),
+    }
+    seen = {}
+    pack = stars = None
+    for item, text in zip(screen["ocr_items"], _words(screen)):
+        x, y = item["cx"] * 2560 / w, item["cy"] * 1440 / h
+        text = text.replace("?", "？")
+        if text in targets:
+            px, py = targets[text]
+            if (text in seen or abs(x - px) > 55 or abs(y - py) > 28
+                    or not .90 <= (item.get("score") or 0) <= 1):
+                return None
+            seen[text] = (round(item["cx"]), round(item["cy"]))
+        elif 60 < x < 385 and 242 < y < 300:
+            if pack or not re.fullmatch("[一-鿿]{2,12}", text) or not .90 <= (item.get("score") or 0) <= 1:
+                return None
+            pack = text
+        elif 2015 < x < 2135 and 52 < y < 125:
+            if stars is not None or not re.fullmatch("[0-9]{1,5}", text) or not .90 <= (item.get("score") or 0) <= 1:
+                return None
+            stars = int(text)
+        elif (720 < x < 1840 and 350 < y < 1040) or "取消" in text or "平行叠加" in text:
+            return None
+    if seen.keys() != targets.keys() or not pack or stars is None:
+        return None
+    # Keep all normal ownership and hazard checks. Only the verified right
+    # button is expected here and it must never be the click target.
+    check_screen(dict(screen, ocr_items=[i for i in screen["ocr_items"] if i["text"].replace(" ", "") != "确认"]))
+    return pack, stars, seen["取消"]
+
+
+def pending_farm_extension(source, info, screen):
+    """Bind a timed-out fifth-floor prompt to its pack, map balance and live game."""
+    if (info.get("mode") != "farm_hard" or info.get("floor") != 5 or info.get("preset") != "value"
+            or info.get("last_scene") != "search_road" or info.get("source") != source.name
+            or info.get("attempt") != 1 or not (prompt := _farm_extension(screen))):
+        return False
+    saved = read_json(source / "cycle_summary.json")
+    pack = _selected_pack(source, 5)
+    fights = saved.get("battle_events") or []
+    last = fights[-1] if fights and isinstance(fights[-1], dict) else {}
+    start = current_game_start()
+    return bool(start and start <= (info.get("started_at") or 0)
+                and saved.get("team") == info.get("team") and saved.get("mode") == info["mode"]
+                and saved.get("modules_before") == info.get("modules_before")
+                and saved.get("entry_starlight") == info.get("entry_starlight")
+                and saved.get("outcome") == "timeout" and saved.get("modules_after") is None
+                and saved.get("starlight_after") is None and type(info.get("modules_before")) is int
+                and info["modules_before"] >= 10 and type(info.get("entry_starlight")) is int
+                and info["entry_starlight"] >= 30 and last.get("floor") == 5
+                and last.get("exit_scene") == "mirror_map" and last.get("stalled") is False
+                and not last.get("deadline_reached") and not last.get("interrupted_by")
+                and pack and pack in prompt[0] and saved.get("last_map_starlight") == prompt[1])
+
+
+def _extension_controls(shot):
+    """Cheap check for the bright cross, tick and title before reading any text."""
+    import numpy as np
+
+    frame = np.asarray(shot)
+    if frame.ndim not in (2, 3) or frame.shape[0] < 720:
+        return False
+    scale = frame.shape[0] / 1440
+    for x, y, radius, minimum in ((1030, 942, 27, .25), (1435, 940, 32, .06), (1280, 402, 112, .15)):
+        region = frame[round((y-25)*scale):round((y+25)*scale), round((x-radius)*scale):round((x+radius)*scale)]
+        if not region.size or (region > 165).mean() < minimum:
+            return False
+    return True
+
+
+def decline_farm_extension(mirror, auto, *, expected=None):
+    """One cancellation under the runner lock. Let the ordinary reward path prove the result."""
+    if mirror.floor != 5 or not mirror.hard_mode or mirror.endless_mode:
+        return False
+    required = expected and not getattr(mirror, "_extension_declined", False)
+    if not required and not _extension_controls(auto.screenshot):
+        return False
+    start = current_game_start()
+    first = None
+    for _ in range(2):
+        screen, rc = inspect_screen(display=":2", no_save=True, quiet=False)
+        prompt = None if rc else _farm_extension(screen)
+        if not prompt:
+            if required or first or any("平行叠加" in word for word in _words(screen)):
+                raise RecoveryDenied("五层加层提示未通过复核，保留现场")
+            return False
+        if (not start or (expected and prompt[:2] != expected)
+                or (first and (first[:2] != prompt[:2] or math.dist(first[2], prompt[2]) > 5))):
+            raise RecoveryDenied("五层加层提示或原局已变化，保留现场")
+        first = prompt
+    if getattr(mirror, "_extension_declined", False) or start != current_game_start():
+        raise RecoveryDenied("五层加层提示已处理或游戏已切换，不重复操作")
+    mirror._extension_declined = True
+    auto.mouse_click(*first[2])
+    auto.sleep(1.5)
+    return True
+
+
 def check_screen(screen):
     if (
         screen.get("source") != "live_display"
