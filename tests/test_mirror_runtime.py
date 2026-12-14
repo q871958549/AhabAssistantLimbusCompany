@@ -1288,6 +1288,82 @@ def test_watchdog_recovery_only_accepts_the_same_event(monkeypatch, tmp_path, ch
         recovery.checkpoint(tmp_path, "endless_15f", 2, "full_3")
 
 
+@pytest.mark.parametrize("issue", ["ok", "mark", "moved", "defeat", "older", "another", "repeated",
+                                   "gift", "no_capture", "active", "other_game", "balance", "bad_packet"])
+def test_only_verified_sapling_stalls_can_reenter_once(tmp_path, monkeypatch, issue):
+    import os
+
+    import cv2
+    import numpy as np
+
+    from module.expert import extreme_battle as eb
+
+    shot = tmp_path / "stuck_oscillation_f15_490.jpg"
+    cv2.imwrite(str(shot), np.zeros((8, 8, 3), np.uint8))
+    os.utime(shot, (490, 490) if issue != "older" else (50, 50))
+    monkeypatch.setattr(recovery, "current_game_start", lambda: 230 if issue == "other_game" else 40)
+    monkeypatch.setattr(recovery, "_selected_pack", lambda *args: None if issue == "gift" else "嘉年华")
+    monkeypatch.setattr(eb, "disabled_sapling_cancel", lambda f: None if issue == "active" else (1461, 1052))
+    first = dict(floor=15, stalled=True, last_wave_turn=[1, 3, 1], deadline_reached=False,
+                 verified_advances=0, battle_restarts=0)
+    last = dict(first, last_wave_turn=None)
+    if issue == "mark":
+        first["last_wave_turn"] = [1, 3, 2]
+    if issue == "moved":
+        last["verified_advances"] = 1
+    s = dict(mode="endless_15f", team=2, starlight_preset="full_3", outcome="stuck_repeated_battle",
+             telemetry=dict(defeats=int(issue == "defeat"), hopeless_aborts=0), max_floor=15, modules_before=109,
+             entry_starlight=1233, battle_events=[first, last], recovery=dict(floor=15 if issue == "repeated" else 13))
+    h = dict(scene="extreme_battle", started_at=110, last_progress_at=320, floor=15,
+             progress_seq=68, modules_before=107 if issue == "balance" else 109)
+    packet = dict(outcome=s["outcome"], max_floor=15, timestamp=500, last_progress=dict(h),
+                  forensic_image_path=str(shot))
+    if issue == "no_capture":
+        shot.unlink()
+    if issue == "another":
+        packet["forensic_image_path"] = str(tmp_path.parent / shot.name)
+    if issue == "bad_packet":
+        packet["last_progress"]["progress_seq"] = 60
+    write_json(tmp_path / "handoff_packet.json", packet)
+    write_json(tmp_path / "cycle_summary.json", s)
+    write_json(tmp_path / "last_progress.json", h)
+    if issue == "ok":
+        info = recovery.checkpoint(tmp_path, "endless_15f", 2, "full_3")
+        assert info["sapling_stop"] and info["last_wave_turn"] == [1, 3, 1] and info["attempt"] == 1
+    else:
+        with pytest.raises(recovery.RecoveryDenied):
+            recovery.checkpoint(tmp_path, "endless_15f", 2, "full_3")
+
+
+@pytest.mark.parametrize("issue", ["ok", "shift", "modal", "runner", "game", "wrong", "weak", "missing"])
+def test_pending_sapling_needs_two_live_readings(monkeypatch, issue):
+    screen = _live("unknown")
+    screen.update(floor_hint=None, ocr_items=[dict(text=t, cx=x, cy=y, score=.92) for t, x, y in [
+        ("选择光之树苗能力", 1280, 274), ("MOROSITAS", 1341, 464), ("×取消", 1439, 1054), ("发动", 1922, 1053)]])
+    new = dict(screen, ocr_items=[dict(i) for i in screen["ocr_items"]])
+    if issue == "shift":
+        new["ocr_items"][2]["cy"] -= 300
+    if issue == "weak":
+        new["ocr_items"][0]["score"] = .5
+    if issue == "wrong":
+        new["ocr_items"][1]["text"] = "IRA"
+    if issue == "missing":
+        new["ocr_items"].pop()
+    if issue == "modal":
+        new["ocr_items"].append(dict(text="购买", cx=0, cy=0))
+    if issue == "runner":
+        new["processes"] = dict(screen["processes"], ops_runners=[1])
+    starts = iter([50, 90 if issue == "game" else 50])
+    monkeypatch.setattr(recovery, "current_game_start", lambda: next(starts))
+    monkeypatch.setattr(recovery, "inspect_screen", lambda **kw: (new, 0))
+    info = dict(sapling_stop=True, floor=15, started_at=100)
+    if issue in ("runner", "modal"):
+        with pytest.raises(recovery.RecoveryDenied):
+            recovery.pending_sapling_ready(info, ":2", initial=screen)
+    else:
+        assert recovery.pending_sapling_ready(info, ":2", initial=screen) == (issue == "ok")
+
+
 @pytest.mark.parametrize("change", ["ok", "other", "no_label", "shift", "weak", "menu", "changed", "modal"])
 def test_pending_event_needs_two_matching_fresh_panels(monkeypatch, tmp_path, change):
     _stale_check_fixture(tmp_path)

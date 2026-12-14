@@ -519,7 +519,7 @@ def _resume_pending_event(state, bundle):
             or state.get("ticket") != bundle.parent.name or not state.get("triage_digest")
             or any(state.get(k) for k in ("request_id", "accepted_at", "dispatch_id", "analyst_dispatched_at"))
             or bundle.with_name("review.json").exists()
-            or (latest_summary(state) or {}).get("outcome") != "stuck_stale_heartbeat"
+            or (latest_summary(state) or {}).get("outcome") not in {"stuck_stale_heartbeat", "stuck_repeated_battle"}
             or _triage_digest(review.read_json(bundle.with_name("local-review.json")), source.name)
             != state["triage_digest"]):
         return False
@@ -528,8 +528,9 @@ def _resume_pending_event(state, bundle):
         return False
     try:
         info = recovery.checkpoint(source, "endless_15f", 2, "full_3")
-        if (not info.get("event_stop") or not recovery.pending_event_ready(info, ":2")
-                or wd.scan_procs() != ([], games)):
+        ready = (recovery.pending_sapling_ready(info, ":2") if info.get("sapling_stop")
+                 else info.get("event_stop") and recovery.pending_event_ready(info, ":2"))
+        if not ready or wd.scan_procs() != ([], games):
             return False
     except recovery.RecoveryDenied:
         return False
@@ -537,7 +538,8 @@ def _resume_pending_event(state, bundle):
     if _launch_runner(state):
         state.pop("wait_reason", None)
         save_state(state)
-        log(f"事件判定面板已出现，交回同局第 {info['floor']} 层，启动后再次核实")
+        label = "光之树苗" if info.get("sapling_stop") else "事件判定"
+        log(f"{label}面板已出现，交回同局第 {info['floor']} 层，启动后再次核实")
         return True
     state.pop("recover_from", None)
     return False

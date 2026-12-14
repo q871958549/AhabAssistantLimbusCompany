@@ -177,18 +177,60 @@ def _event_interruption(source, s, h):
     return dict(s, interrupted_at=stop), origin
 
 
+def _sapling_interruption(source, s, h):
+    """A disabled ability can stall two dispatches without ever leaving turn one."""
+    import cv2
+
+    from module.expert.extreme_battle import disabled_sapling_cancel
+
+    packet = read_json(source / "handoff_packet.json")
+    last = packet.get("last_progress")
+    stop = packet.get("timestamp")
+    game = current_game_start()
+    events = s.get("battle_events")
+    stats = s.get("telemetry")
+    if (not game or (s.get("mode"), s.get("team"), s.get("starlight_preset")) != ("endless_15f", 2, "full_3")
+            or s.get("max_floor") != 15 or h.get("floor") != 15 or h.get("scene") != "extreme_battle"
+            or s.get("modules_after") is not None or s.get("starlight_after") is not None
+            or type(s.get("modules_before")) is not int or s["modules_before"] < 10
+            or type(s.get("entry_starlight")) is not int or s["entry_starlight"] < 1100
+            or s["modules_before"] != h.get("modules_before") or not _selected_pack(source, 15)
+            or not isinstance(stats, dict) or stats.get("defeats") != 0 or stats.get("hopeless_aborts") != 0
+            or not isinstance(last, dict) or packet.get("outcome") != s["outcome"] or packet.get("max_floor") != 15
+            or any(last.get(k) != h.get(k) for k in ("floor", "scene", "progress_seq", "last_progress_at", "started_at"))
+            or not all(type(t) in (int, float) for t in (stop, h.get("started_at"), h.get("last_progress_at")))
+            or not game <= h["started_at"] <= h["last_progress_at"] <= stop <= time.time()
+            or not isinstance(events, list) or len(events) < 2
+            or any(not isinstance(e, dict) or e.get("floor") != 15 or e.get("stalled") is not True
+                   or e.get("verified_advances") != 0 or e.get("battle_restarts") != 0
+                   or e.get("deadline_reached") is not False for e in events[-2:])
+            or events[-2].get("last_wave_turn") != [1, 3, 1] or events[-1].get("last_wave_turn") is not None
+            or (s.get("recovery") or {}).get("floor") == 15):
+        raise RecoveryDenied("未核实十五层首回合停滞")
+    shot = Path(str(packet.get("forensic_image_path") or ""))
+    if (shot.parent != source or not re.fullmatch(r"stuck_oscillation_f15_\d+\.jpg", shot.name)
+            or shot.is_symlink() or not shot.is_file() or not h["last_progress_at"] <= shot.stat().st_mtime <= stop
+            or not disabled_sapling_cancel(cv2.imread(str(shot)))):
+        raise RecoveryDenied("未核实停滞时的光之树苗界面")
+    return dict(s, interrupted_at=stop)
+
+
 def _checkpoint_from(source, mode, team, preset, s, h):
     floor = h.get("floor")
     origin = {}
     event_stop = s.get("outcome") == "stuck_stale_heartbeat"
     if event_stop:
         s, origin = _event_interruption(source, s, h)
+    sapling = s.get("outcome") == "stuck_repeated_battle"
+    if sapling:
+        s = _sapling_interruption(source, s, h)
     if s.get("outcome") == SKILL_REFUSAL and mode == "endless_15f":
         origin = _reload_origin(source, s, h) or {}
         s = s | origin
     skip_skill = skipped_skill_quote(s)
     if (
-        (not skip_skill and not event_stop and (s.get("outcome") == SKILL_REFUSAL or s.get("outcome") not in INTERRUPTED))
+        (not skip_skill and not event_stop and not sapling
+         and (s.get("outcome") == SKILL_REFUSAL or s.get("outcome") not in INTERRUPTED))
         or (skip_skill and h.get("scene") != "shop")
         or mode not in ("farm_hard", "endless_15f")
         or team not in (1, 2)
@@ -211,7 +253,7 @@ def _checkpoint_from(source, mode, team, preset, s, h):
     # selection. Only the interrupted battle itself may support a new wave.
     events = s.get("battle_events")
     last = events[-1] if isinstance(events, list) and events and isinstance(events[-1], dict) else {}
-    marker = (h.get("battle") or {}).get("last_wave_turn")
+    marker = [1, 3, 1] if sapling else (h.get("battle") or {}).get("last_wave_turn")
     transition = (mode == "endless_15f" and s.get("outcome") == "timeout" and h.get("scene") == "extreme_battle"
                   and last.get("floor") == floor and last.get("interrupted_by") == "cycle_timeout"
                   and last.get("deadline_reached") is False and last.get("last_wave_turn") == marker
@@ -223,6 +265,7 @@ def _checkpoint_from(source, mode, team, preset, s, h):
         **({"cycle_playback": True} if transition else {}),
         **({"confirmed_pack": pack} if pack else {}),
         **({"event_stop": True} if event_stop else {}),
+        **({"sapling_stop": True} if sapling else {}),
         **({"opening_source": origin["opening_source"]} if origin else {}),
         **({"skill_balance": s["floor_decisions"][-1]["shops"][-1]["skill_refusal"]["before"]}
            if skip_skill and mode == "endless_15f" else {}),
@@ -495,6 +538,32 @@ def _moving_intro(screen):
             or any(k in text for k in ("取消", "消耗", "退出", "选择"))):
         return None
     return text, clock
+
+
+def pending_sapling_ready(info, display, *, initial=None):
+    """Verify the exact panel twice without input. The runner verifies disabled colors before cancelling."""
+    start = current_game_start()
+    if (not info.get("sapling_stop") or display != ":2" or info.get("floor") != 15
+            or not start or start > (info.get("started_at") or 0)):
+        return False
+    for i in range(2):
+        if not i and initial is not None:
+            screen = initial
+        else:
+            screen, rc = inspect_screen(display=display, no_save=True)
+            if rc:
+                return False
+        check_screen(screen)
+        if screen.get("scene") not in ("unknown", "battle") or screen.get("floor_hint") not in (None, 15):
+            return False
+        w, h = screen["image_size"]
+        for label, x, y in (("选择光之树苗能力", 1280, 274), ("MOROSITAS", 1341, 464),
+                            ("取消", 1440, 1054), ("发动", 1922, 1053)):
+            matches = [item for item in screen["ocr_items"] if item["text"].strip().lstrip("×") == label]
+            if (len(matches) != 1 or abs(matches[0]["cx"] * 2560 / w - x) > 45
+                    or abs(matches[0]["cy"] * 1440 / h - y) > 30 or (matches[0].get("score") or 0) < .80):
+                return False
+    return current_game_start() == start
 
 
 def pending_event_ready(info, display, *, initial=None, out_dir=None):

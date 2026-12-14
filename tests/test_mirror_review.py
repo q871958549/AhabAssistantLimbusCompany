@@ -1305,6 +1305,47 @@ def test_guided_winrate_only_clicks_a_confirmed_pair_once(monkeypatch, second, d
 
 
 @pytest.mark.parametrize("scale", [0.5, 0.75, 1])
+@pytest.mark.parametrize("case", ["disabled", "active", "faded", "title", "cancel", "different", "none"])
+def test_sapling_never_confirms_a_disabled_or_changed_panel(monkeypatch, scale, case):
+    import numpy as np
+
+    from module.expert import extreme_battle as eb
+
+    frame = np.zeros((round(1440 * scale), round(2560 * scale), 3), np.uint8)
+    frame[round(1027*scale):round(1076*scale), round(1867*scale):round(1970*scale)] = 230 if case == "active" else 68
+    frame[round(1027*scale):round(1076*scale), round(1410*scale):round(1518*scale)] = 75 if case == "faded" else 239
+    after = frame.copy()
+    if case == "different":
+        after[:] = 0
+    words = iter(["请选择" if case == "title" else "选择光之树苗能力",
+                  "购买" if case == "cancel" else "取消", "发动"] * 2)
+    clicks = []
+    monkeypatch.setattr(eb, "_default_ocr_text", lambda _: next(words))
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **kw: None if case == "none" else after)
+    monkeypatch.setattr(eb.time, "sleep", lambda _: None)
+    monkeypatch.setattr(eb, "auto", SimpleNamespace(mouse_click=lambda *p: clicks.append(p)))
+    assert eb.close_disabled_sapling(frame) == (case == "disabled")
+    assert clicks == ([(round(1461*scale), round(1052*scale))] if case == "disabled" else [])
+
+
+@pytest.mark.parametrize("requested", [True, False])
+def test_sapling_selection_must_return_to_the_board_after_activation(monkeypatch, requested):
+    from module.expert import extreme_battle as eb
+
+    frames = iter(["panel", "wait", "board"])
+    calls = []
+    monkeypatch.setattr(eb, "_request_morositas", lambda _: requested)
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **kw: next(frames))
+    monkeypatch.setattr(eb, "disabled_sapling_cancel", lambda f: (1461, 1052) if f == "panel" else None)
+    monkeypatch.setattr(eb, "close_disabled_sapling", calls.append)
+    monkeypatch.setattr(eb, "_detect_screen_phase", lambda f, _: "select" if f == "board" else "loading")
+    assert eb._try_activate_morositas(1) is None
+    assert eb._try_activate_morositas(1) is None
+    assert eb._try_activate_morositas(1) is requested
+    assert calls == ["panel"]
+
+
+@pytest.mark.parametrize("scale", [0.5, 0.75, 1])
 def test_pending_aim_requires_tip_tail_and_two_skill_panels(monkeypatch, scale):
     import cv2
     import numpy as np

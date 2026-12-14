@@ -1954,7 +1954,61 @@ def plan_focused_redirection(
         return []
 
 
-def _try_activate_morositas(scale: float) -> bool:
+def disabled_sapling_cancel(frame: np.ndarray | None) -> tuple[int, int] | None:
+    """Locate Cancel on the sapling selector only when Activate is visibly disabled."""
+    if not isinstance(frame, np.ndarray) or frame.ndim != 3 or frame.shape[2] != 3:
+        return None
+    h, w = frame.shape[:2]
+    if h < 720 or abs(w / h - 16 / 9) > .02:
+        return None
+    scale = h / 1440
+    # Ordinary battles have bright controls here. Avoid OCR in the polling loop.
+    button = frame[round(1027 * scale):round(1076 * scale), round(1867 * scale):round(1970 * scale)]
+    if not 35 <= int(button[:, :, 2].max()) <= 110:
+        return None
+    cancel = frame[round(1027 * scale):round(1076 * scale), round(1410 * scale):round(1518 * scale)]
+    if int(cancel[:, :, 2].max()) < 190:
+        return None
+    img = frame if h == 1440 else cv2.resize(frame, (2560, 1440))
+    for left, top, right, bottom, label in (
+        (991, 216, 1569, 320, "选择光之树苗能力"),
+        (1399, 1013, 1535, 1095, "取消"),
+        (1843, 1000, 1993, 1104, "发动"),
+    ):
+        if _default_ocr_text(img[top:bottom, left:right]).replace(" ", "") != label:
+            return None
+    return round(1461 * scale), round(1052 * scale)
+
+
+def close_disabled_sapling(frame, *, check_deadline=lambda: None):
+    """Only cancel once. Never interpret an attempted cancel as a successful activation."""
+    target = disabled_sapling_cancel(frame)
+    if target is None:
+        return False
+    time.sleep(.25)
+    fresh = _safe_color_screenshot(retries=1)
+    if disabled_sapling_cancel(fresh) != target:
+        return False
+    check_deadline()
+    auto.mouse_click(*target)
+    time.sleep(.7)
+    log.info("两帧确认光之树苗未启用，已点取消，重新核对选牌界面")
+    return True
+
+
+def _try_activate_morositas(scale: float) -> bool | None:
+    """None requires reacquiring the board. Do not use the pre-menu selection in that case."""
+    requested = _request_morositas(scale)
+    after = _safe_color_screenshot(retries=2)
+    if disabled_sapling_cancel(after):
+        close_disabled_sapling(after)
+        return None
+    if after is None or _detect_screen_phase(after, scale) != "select":
+        return None
+    return requested
+
+
+def _request_morositas(scale: float) -> bool:
     """在 13 层+ 高压首回合尝试发动 Chesed (MOROSITAS) 拉平攻防等级。"""
     auto.mouse_click(int(round(2405 * scale)), int(round(195 * scale)))
     time.sleep(0.75)
@@ -2019,7 +2073,7 @@ def _try_activate_morositas(scale: float) -> bool:
     if max_r > 180 and "攻击等级" in txt2 and "生成1次无需消耗" not in txt2:
         auto.mouse_click(*act_pt)
         time.sleep(3.0)
-        log.info("极难战斗触发 MOROSITAS 攻防等级均等成功")
+        log.info("已点击 MOROSITAS 发动，等待核对选牌界面")
         return True
 
     auto.input_handler.key_press("escape")
@@ -2586,7 +2640,7 @@ def run_extreme_battle(
     cfg_obj = config or ExtremeBattleConfig()
     scale = _scale()
     summary = ExtremeBattleSummary(floor=max(1, int(floor or 11)))
-    morositas_attempted = False
+    morositas_attempted = getattr(advisor, "skip_morositas_floor", None) == summary.floor
     consec_hopeless_turns = 0
     prev_turn_all_unmitigated = False
     last_game_turn_sig: tuple[str, str] | None = None
@@ -3073,7 +3127,11 @@ def run_extreme_battle(
             and len(bad_cols) >= cfg_obj.morositas_min_hopeless
         ):
             morositas_attempted = True
-            if _try_activate_morositas(scale):
+            requested = _try_activate_morositas(scale)
+            check_deadline()
+            if requested is None:
+                continue
+            if requested:
                 summary.morositas_used = True
                 auto.input_handler.key_press("p")
                 time.sleep(0.85)

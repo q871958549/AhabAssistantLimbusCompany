@@ -655,7 +655,19 @@ def _run_cycle(args: argparse.Namespace) -> int:
         initial, rc = recovery.inspect_screen(display=args.display, no_save=True, quiet=False)
         if rc:
             raise recovery.RecoveryDenied("续局前无法读取画面")
-        if resume.get("event_stop"):
+        if resume.get("sapling_stop"):
+            from module.expert.extreme_battle import _safe_color_screenshot, close_disabled_sapling
+
+            if (not recovery.pending_sapling_ready(resume, args.display, initial=initial)
+                    or not close_disabled_sapling(_safe_color_screenshot(retries=2))):
+                raise recovery.RecoveryDenied("光之树苗状态变化，保留现场")
+            board, rc = recovery.inspect_screen(display=args.display, no_save=True, quiet=False)
+            if rc or not recovery.verify_surviving_battle(resume, board, out_dir, args.display):
+                raise recovery.RecoveryDenied("关闭光之树苗后未核实同一战斗")
+            args.resume_in_place = True
+            modules_before = resume["modules_before"]
+            recovery.record_resume(resume, out_dir, "battle")
+        elif resume.get("event_stop"):
             if not recovery.pending_event_ready(resume, args.display, initial=initial, out_dir=out_dir):
                 raise recovery.RecoveryDenied("未确认原局判定面板，停止续局")
             args.resume_in_place = True
@@ -864,6 +876,8 @@ def _run_cycle(args: argparse.Namespace) -> int:
     advisor_source = None
     if resume:
         m.entry_starlight = resume["entry_starlight"]
+        if resume.get("sapling_stop"):
+            m.expert_advisor.skip_morositas_floor = resume["floor"]
         m.shop.skip_skill_floor = resume.get("skip_skill_floor")
         if recovery.restore_advisor(m.expert_advisor, args.recover_from, out_dir, resume):
             advisor_source = resume["source"]
