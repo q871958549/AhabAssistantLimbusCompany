@@ -1071,6 +1071,50 @@ def test_pending_event_needs_two_matching_fresh_panels(monkeypatch, tmp_path, ch
         assert recovery.pending_event_ready(info, ":2", initial=screen) == (change == "ok")
 
 
+@pytest.mark.parametrize("change", ["ok", "frozen", "jump", "back", "text", "other", "menu", "skip",
+                                    "weak", "button", "wave", "partial", "old", "process"])
+def test_event_watchdog_can_rejoin_only_a_live_unobstructed_narration(monkeypatch, tmp_path, change):
+    _stale_check_fixture(tmp_path)
+    monkeypatch.setattr(recovery, "current_game_start", lambda: 30)
+    info = recovery.checkpoint(tmp_path, "endless_15f", 2, "full_3")
+    first = _live("unknown") | {"floor_hint": None}
+    first["ocr_items"] = [dict(text=t, cx=x, cy=y, score=.99) for t, x, y in [
+        (".G.OIGIF", 149, 103), ("00:00:14:09", 261, 273), ("REC", 1198, 273),
+        ("骑士伸出手来，在她冰冷的触摸之下，难以忍受的悲伤如潮水般涌", 648, 695),
+        ("来。", 180, 744), ("SKIP", 2271, 1296), ("CUSTOM LANGUAGE", 2468, 1421),
+    ]]
+    second = dict(first, ocr_items=[dict(item) for item in first["ocr_items"]])
+    items = second["ocr_items"]
+    items[1]["text"] = {"frozen": "00:00:14:09", "back": "00:00:14:08",
+                        "jump": "00:00:18:20"}.get(change, "00:00:14:23")
+    if change == "text":
+        items[4]["text"] = "去。"
+    if change == "other":
+        items.append(dict(text="待选项", cx=1660, cy=600, score=.97))
+    if change == "menu":
+        second["scene"] = "pause_dialog"
+    if change == "skip":
+        items.pop(5)
+    if change == "weak":
+        items[2]["score"] = .7
+    if change == "button":
+        items[5]["cx"] = 1550
+    if change == "wave":
+        second["wave_hint"] = "WAVE 1/2"
+    if change == "partial":
+        items[4]["text"] = "来"
+    if change == "old":
+        second["source"] = "offline_image"
+    if change == "process":
+        second["processes"] = {"limbus": [{"pid": 123}], "ops_runners": [{"pid": 777}]}
+    monkeypatch.setattr(recovery, "inspect_screen", lambda **kw: (second, 0))
+    if change in ("old", "process"):
+        with pytest.raises(recovery.RecoveryDenied):
+            recovery.pending_event_ready(info, ":2", initial=first)
+    else:
+        assert recovery.pending_event_ready(info, ":2", initial=first) is (change == "ok")
+
+
 def test_legacy_event_watchdog_does_not_report_a_battle_timeout():
     from scripts.ops.mirror_report import analyze
 

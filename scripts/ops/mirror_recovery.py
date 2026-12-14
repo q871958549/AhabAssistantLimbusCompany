@@ -381,8 +381,47 @@ def _event_panel(info, screen):
     return prompts[0] if found == anchors.keys() and len(prompts) == 1 else None
 
 
+def _event_narration(screen):
+    """An event can stop before any portraits appear. No input is issued by this check."""
+    if (screen.get("scene") != "unknown" or screen.get("floor_hint") is not None
+            or screen.get("wave_hint") or not screen.get("image_size")):
+        return None
+    w, h = screen["image_size"]
+    if h < 720 or abs(w / h - 16 / 9) > .02:
+        return None
+    rec = skip = 0
+    clock = None
+    lines = []
+    for item in screen["ocr_items"]:
+        label = item["text"].replace(" ", "")
+        x, y = item["cx"] * 2560 / w, item["cy"] * 1440 / h
+        if (x < 260 and y < 160) or (label == "CUSTOMLANGUAGE" and x > 2300 and y > 1390):
+            continue
+        if not .9 <= (item.get("score") or 0) <= 1:
+            return None
+        if label == "REC" and 1130 < x < 1280 and 235 < y < 330:
+            rec += 1
+        elif label == "SKIP" and 2180 < x < 2350 and 1240 < y < 1350:
+            skip += 1
+        elif 160 < x < 365 and 235 < y < 330 and clock is None:
+            stamp = re.fullmatch(r"00:00:([0-5][0-9])[:.]([0-9]{2})", label)
+            if not stamp:
+                return None
+            clock = int(stamp[1]) * 100 + int(stamp[2])
+        elif 135 < x < 1220 and 655 < y < 1010:
+            lines.append(label)
+        else:
+            return None
+    text = "".join(lines)
+    if (rec != 1 or skip != 1 or clock is None or not 1 <= len(lines) <= 6
+            or not re.fullmatch(r"[一-鿿，。、“”…！]{10,160}[。！”]", text)
+            or any(k in text for k in ("取消", "消耗", "退出", "选择"))):
+        return None
+    return text, clock
+
+
 def pending_event_ready(info, display, *, initial=None, out_dir=None):
-    """A passive pair of fresh check panels is required both before launch and in the locked child."""
+    """Verify a check panel or moving narration twice before launch and again in the locked child."""
     start = current_game_start()
     if (not info.get("event_stop") or info.get("last_scene") != "event"
             or not start or start > (info.get("started_at") or 0)):
@@ -396,9 +435,17 @@ def pending_event_ready(info, display, *, initial=None, out_dir=None):
             screen, rc = inspect_screen(display=display, no_save=path is None, save_path=path, quiet=False)
             if rc:
                 return False
-        prompt = _event_panel(info, screen)
-        if not prompt or (first and first != prompt):
+        # _event_panel always checks ownership, live display and modal guards.
+        # The runner independently checks the advance cue on fresh frames.
+        prompt = _event_panel(info, screen) or _event_narration(screen)
+        if not prompt or (first and type(first) is not type(prompt)):
             return False
+        if first:
+            if isinstance(prompt, tuple):
+                if first[0] != prompt[0] or not 0 < prompt[1] - first[1] <= 300:
+                    return False
+            elif first != prompt:
+                return False
         first = prompt
     return start == current_game_start()
 
