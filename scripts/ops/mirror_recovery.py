@@ -1752,6 +1752,92 @@ def verify_in_place_shop(source, out_dir, info, initial, display, *, read_resour
     record_resume(info, out_dir, "shop")
 
 
+def _shop_map_values(info, screen):
+    """Match active map labels and both counters. The save menu also reports mirror_map."""
+    if (screen.get("scene") != "mirror_map" or screen.get("floor_hint") != info["floor"]
+            or screen.get("danger_flags") or screen.get("capture_error")
+            or any(t in "".join(_words(screen)).upper() for t in
+                   ("探索状态", "CONNECTING", "服务器", "重试", "取消", "继续", "商店", "放弃", "确认", "购买"))):
+        raise RecoveryDenied("未确认商店结束后的清晰地图")
+    width, height = screen["image_size"]
+
+    def value(x1, x2, y1, y2):
+        matches = [i for i in screen["ocr_items"] if x1 <= i["cx"] * 2560 / width <= x2
+                   and y1 <= i["cy"] * 1440 / height <= y2]
+        if len(matches) != 1 or (matches[0].get("score") or 0) < .9:
+            raise RecoveryDenied("地图标题或资源读数不唯一")
+        return matches[0]["text"].replace(" ", "")
+
+    stars, coins = value(2010, 2130, 60, 120), value(2190, 2310, 60, 120)
+    if (value(90, 510, 175, 235) != f'正在探索第{info["floor"]}层'
+            or value(75, 535, 243, 293) != info["confirmed_pack"].replace(" ", "")
+            or not all(re.fullmatch("[0-9]{1,5}", v) for v in (stars, coins))
+            or int(coins) > info["skill_balance"]):
+        raise RecoveryDenied("商店续局的主题或地图资源不符")
+    return int(stars), int(coins)
+
+
+def _confirm_shop_map(info, initial, reference, out_dir, display):
+    import cv2
+
+    check_screen(initial)
+    expected = _shop_map_values(info, initial)
+    path = out_dir / "recover_map.png"
+    current, rc = inspect_screen(display=display, save_path=path, quiet=False)
+    if rc or current.get("saved_path") != str(path) or _shop_map_values(info, current) != expected:
+        raise RecoveryDenied("续局地图两次读数不一致")
+    check_screen(current)
+    before, after = (cv2.imread(str(p)) for p in (reference, path))
+    if before is None or after is None or before.shape != after.shape or before.shape[:2] != (1440, 2560):
+        raise RecoveryDenied("缺少原局落点队列画面")
+    for slot in range(12):
+        x = 430 + slot * 155
+        a, b = (img[1270:1360, x-43:x+43] for img in (before, after))
+        if a.std() < 15 or cv2.absdiff(a, b).mean() > 8:
+            raise RecoveryDenied("原局落点的罪人队列发生变化")
+    # A lower balance could include a delayed purchase. Do not attribute the difference to healing.
+    info.update(map_starlight=expected[0], map_coins=expected[1])
+    record_resume(info, out_dir, "mirror_map")
+
+
+def verify_in_place_shop_map(source, out_dir, info, initial, display, *, read_resources):
+    """An earlier entrance check can land beyond the shop. Never open the save twice."""
+    prior = _previous_run(out_dir)
+    if (display != ":2" or not info.get("timeout_shop_slots") or not prior or _previous_run(prior) != source
+            or (prior / "last_progress.json").exists() or not (current_game_start() or math.inf) <= info["started_at"]):
+        raise RecoveryDenied("没有相邻的商店断线续局记录")
+    check_screen(initial)
+    stopped = read_json(prior / "cycle_summary.json")
+    prev = read_json(prior / "recovery.json")
+    when = prev.get("menu_verified_at")
+    if (stopped.get("outcome") != "recovery_denied" or stopped.get("error_detail") != "继续后未确认原局落点"
+            or stopped.get("team") != info["team"] or stopped.get("mode") != info["mode"]
+            or prev.get("confirmed_at") or prev.get("infinity_menu") is not True
+            or any(prev.get(k) != v for k, v in info.items()) or type(when) not in (int, float)
+            or not info["interrupted_at"] <= when <= time.time()):
+        raise RecoveryDenied("上次商店落点核验记录不一致")
+    modules = _landing_modules(prior, info, when, read_resources)
+    if modules != prev.get("landing_modules"):
+        raise RecoveryDenied("上次大厅模块与记录不符")
+    for tag in ("menu", "dialog", "after"):
+        path = prior / f"recover_{tag}.png"
+        low, high = (when, when + 90) if tag == "after" else (info["interrupted_at"], when)
+        if not path.is_file() or not low <= path.stat().st_mtime <= min(high, time.time()):
+            raise RecoveryDenied("上次商店续局截图时间不符")
+        shot, rc = inspect_screen(image_path=path, no_save=True, quiet=False)
+        if rc or shot.get("source") != "offline_image" or shot.get("danger_flags"):
+            raise RecoveryDenied("无法核对上次商店续局截图")
+        if tag == "after":
+            if _shop_map_values(info, shot) != _shop_map_values(info, initial):
+                raise RecoveryDenied("地图与上次续局的落点不一致")
+        else:
+            pos = _save_fields(info, shot, dialog=tag == "dialog")
+            if tag == "dialog" and list(pos) != prev.get("continue_position"):
+                raise RecoveryDenied("原局继续位置不符")
+    info.update(landing_source=prior.name, landing_modules=modules, menu_verified_at=when)
+    _confirm_shop_map(info, initial, prior / "recover_after.png", out_dir, display)
+
+
 def verify_in_place_menu(source, out_dir, info, initial, *, read_resources):
     """A previous build could stop at the Infinity entrance before opening the dialog."""
     check_save(info, initial, dialog=False)
@@ -1872,6 +1958,9 @@ def enter_save(auto, info, out_dir, display, *, after_loss=False, after_clear=Fa
                 auto.sleep(1)
                 continue
             landed = d["scene"] == "mirror_map" and d.get("floor_hint") == info["floor"] and "探索状态" not in _words(d)
+            if slots and landed:
+                _confirm_shop_map(info, d, out_dir / "recover_after.png", out_dir, display)
+                return
             if not slots and (landed or (d["scene"] == "battle" and d.get("wave_hint"))):
                 record_resume(info, out_dir, d["scene"])
                 return

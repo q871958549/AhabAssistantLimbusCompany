@@ -721,8 +721,13 @@ def _run_cycle(args: argparse.Namespace) -> int:
         if rc:
             raise recovery.RecoveryDenied("续局前无法读取画面")
         if resume.get("timeout_shop_slots") and (initial["scene"] != "lobby" or args.display != ":2"):
-            raise recovery.RecoveryDenied("商店断线需从空闲大厅核实模块和原存档")
-        if resume.get("paused_quote"):
+            recovery.verify_in_place_shop_map(args.recover_from, out_dir, resume, initial, args.display,
+                                              read_resources=read_lobby_resources)
+            modules_before = resume["landing_modules"]
+            if modules_before < args.min_modules:
+                raise recovery.RecoveryDenied("原局地图模块不足")
+            args.resume_in_place = True
+        elif resume.get("paused_quote"):
             recovery.return_from_paused_skill(auto, args.recover_from, out_dir, resume, initial, args.display)
             args.resume_in_place = True
             modules_before = resume["modules_before"]
@@ -964,6 +969,9 @@ def _run_cycle(args: argparse.Namespace) -> int:
         if resume.get("sapling_stop") or resume.get("aim_stop"):
             m.expert_advisor.skip_morositas_floor = resume["floor"]
         m.shop.skip_skill_floor = resume.get("skip_skill_floor")
+        if resume.get("timeout_shop_slots") and resume.get("resumed_scene") == "mirror_map":
+            m.shop.paid_shop_floor = resume["floor"]
+            _emit(f"[RECOVERY] 商店已返回地图，经费 {resume['map_coins']}，不推断治疗结果，不重复交易")
         if resume.get("resumed_scene") == "shop" and type(resume.get("paid_shop_balance")) is int:
             m.shop.paid_shop_floor = resume["floor"]
             if resume.get("heal_unconfirmed"):

@@ -1783,6 +1783,83 @@ def test_timed_out_shop_requires_unchanged_special_shelf_and_never_credits_heal(
     assert clicks == ["mirror/road_to_mir/enter_assets.png", (1281, 796)][:len(clicks)]
 
 
+@pytest.mark.parametrize("change", [None, "coins", "title", "floor", "low", "team", "modal", "slot", "other",
+                                    "restarted", "menu", "missing", "prior", "lobby", "moved", "new_run"])
+def test_shop_map_reentry_rechecks_menu_and_each_portrait(tmp_path, monkeypatch, change):
+    from PIL import Image, ImageDraw
+
+    source, prior, target = (tmp_path / f"run_20261215_22000{i}" for i in (1, 2, 3))
+    for path in (source, prior, target):
+        path.mkdir()
+    info = dict(source=source.name, mode="endless_15f", floor=8, team=2, confirmed_pack="20区的奇迹复刻",
+                entry_starlight=500, timeout_shop_slots=[0, 2], skill_balance=1508, modules_before=87,
+                last_progress_at=400, started_at=200, interrupted_at=1000, heal_unconfirmed=True)
+    frames = {"menu": _infinity_screen(), "dialog": _infinity_screen(dialog=True)}
+    if change == "menu":
+        frames["menu"]["ocr_items"][4]["text"] = "其他[INFINITY]"
+    for name in ("recover_menu", "recover_dialog", "lobby_before", "recover_lobby"):
+        Image.new("RGB", (2, 2)).save(prior / f"{name}.png")
+    when = recovery.time.time()
+    write_json(prior / "recovery.json", dict(info, menu_verified_at=when, continue_position=[1281, 796],
+               landing_modules=88 if change == "lobby" else 87, infinity_menu=True))
+    write_json(prior / "cycle_summary.json", dict(mode="endless_15f", team=1 if change == "team" else 2,
+               outcome="recovery_denied", error_detail="继续后未确认原局落点"))
+    if change == "new_run":
+        (prior / "last_progress.json").touch()
+    image = Image.new("RGB", (2560, 1440))
+    ImageDraw.Draw(image).rectangle((0, 1290, 2559, 1330), fill="white")
+    if change != "missing":
+        image.save(prior / "recover_after.png")
+    if change == "slot":
+        ImageDraw.Draw(image).rectangle((850, 1270, 894, 1360), fill="red")
+
+    def board():
+        result = _live("mirror_map") | dict(floor_hint=8, display=":2")
+        result["ocr_items"] = [dict(text=t, cx=x, cy=y, score=.98) for t, x, y in (
+            ("正在探索第8层", 282, 210), ("20区的奇迹复刻", 214, 269), ("397", 2078, 94), ("1320", 2242, 93))]
+        return result
+
+    frames["after"] = board()
+    live = board()
+    if change == "coins":
+        live["ocr_items"][-1]["text"] = "2500"
+    if change == "title":
+        live["ocr_items"][1]["text"] = "地狱鸡"
+    if change == "low":
+        live["ocr_items"][0]["score"] = .71
+    if change == "floor":
+        live["floor_hint"] = 6
+    if change == "prior":
+        frames["after"]["ocr_items"][-1]["text"] = "1255"
+
+    def inspect(**kwargs):
+        if "image_path" in kwargs:
+            return frames[kwargs["image_path"].stem.split("_")[-1]] | {"source": "offline_image"}, 0
+        image.save(kwargs["save_path"])
+        second = board() | dict(saved_path=str(kwargs["save_path"]))
+        if change == "other":
+            second["processes"]["ops_runners"].append(200)
+        if change == "modal":
+            second["ocr_items"].append(dict(text="确认", cx=1000, cy=700))
+        if change == "moved":
+            second["ocr_items"][-1]["text"] = "1200"
+        return second, 0
+
+    monkeypatch.setattr(recovery, "inspect_screen", inspect)
+    monkeypatch.setattr(recovery, "current_game_start", lambda: 299 if change == "restarted" else 100)
+    def verify():
+        recovery.verify_in_place_shop_map(source, target, info, live, ":2", read_resources=lambda image: (87,))
+    if change:
+        with pytest.raises(recovery.RecoveryDenied):
+            verify()
+        assert not (target / "recovery.json").exists()
+    else:
+        verify()
+        assert info["map_coins"] == 1320 and info["map_starlight"] == 397
+        assert info["resumed_scene"] == "mirror_map" and info["heal_unconfirmed"]
+        assert "paid_shop_balance" not in info and read_json(target / "recovery.json") == info
+
+
 def _stale_check_fixture(tmp_path):
     _checkpoint(tmp_path, mode="endless_15f", outcome="stuck_stale_heartbeat",
                 modules_after=None, entry_starlight=1233, interrupted_at=1000)
