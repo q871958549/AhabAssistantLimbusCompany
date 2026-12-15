@@ -1096,7 +1096,9 @@ def test_fusion_uses_the_receipt_not_the_selected_recipe(monkeypatch, tmp_path, 
 
     mod, shop, auto, clicks, _, _ = _load_in_shop(monkeypatch)
     shop.farm_hard = True
-    shop.expert_advisor = SimpleNamespace(decision_ledger=DecisionLedger(tmp_path))
+    acquired = []
+    shop.expert_advisor = SimpleNamespace(decision_ledger=DecisionLedger(tmp_path),
+                                         record_acquired_gift=lambda name, source: acquired.append((name, source)))
     shop._decision_floor = 3
     shop.expert_advisor.decision_ledger.record(3, "shop_open", amount=535)
     monkeypatch.setattr(shop, "enter_fuse", lambda: True)
@@ -1121,6 +1123,8 @@ def test_fusion_uses_the_receipt_not_the_selected_recipe(monkeypatch, tmp_path, 
     assert clicks == [(600, 400)] and len(frames) == 2
     visit, = compact_decisions(tmp_path)[0]["shops"]
     assert visit["fusion_prompts"] == [{"method": "system", "recipe": "bleed_hard_2.png", "gift": expected}]
+    assert acquired == ([(expected, "fusion")] if expected else [])
+    assert visit["purchase"]["spent"] == 0
 
 
 @pytest.mark.parametrize("method,high_tier", [("normal", False), ("normal", True), ("aggressive", True)])
@@ -1128,7 +1132,9 @@ def test_random_fusion_records_only_the_displayed_result_once(monkeypatch, tmp_p
     from scripts.ops.mirror_decisions import DecisionLedger, compact_decisions
 
     mod, shop, auto, clicks, buttons, _ = _load_in_shop(monkeypatch)
-    shop.expert_advisor = SimpleNamespace(decision_ledger=DecisionLedger(tmp_path))
+    acquired = []
+    shop.expert_advisor = SimpleNamespace(decision_ledger=DecisionLedger(tmp_path),
+                                         record_acquired_gift=lambda name, source: acquired.append((name, source)))
     shop._decision_floor = 4
     shop.expert_advisor.decision_ledger.record(4, "shop_open", amount=1676)
     shop.fuse_aggressive_switch = method == "aggressive"
@@ -1159,6 +1165,7 @@ def test_random_fusion_records_only_the_displayed_result_once(monkeypatch, tmp_p
     assert clicks.count((1204, 1063)) == 1 and buttons.count(receipt) == 1
     visit, = compact_decisions(tmp_path)[0]["shops"]
     assert visit["fusion_prompts"] == [{"method": method, "recipe": None, "gift": "骄慢残片"}]
+    assert acquired == [("骄慢残片", "fusion")]
     assert visit["purchase"]["spent"] == 0 and not shop.fuse_IV
 
 

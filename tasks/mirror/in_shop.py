@@ -787,13 +787,19 @@ class Shop:
 
     def _record_fusion_prompt(self, shot, method, *, recipe=None):
         """Retain one observation per prompt, not one per dismissal attempt."""
-        ledger = getattr(getattr(self, "expert_advisor", None), "decision_ledger", None)
-        if method != "system" and (ledger is None or self._decision_floor is None):
+        advisor = getattr(self, "expert_advisor", None)
+        ledger = getattr(advisor, "decision_ledger", None)
+        remember = getattr(advisor, "record_acquired_gift", None)
+        if method != "system" and not callable(remember) and (ledger is None or self._decision_floor is None):
             return None
         name = _fusion_receipt_name(shot)
         log.info(f"合成回执：{name or '产物未核实'}")
         if ledger is not None and self._decision_floor is not None:
             ledger.record(self._decision_floor, "fusion_prompt", method=method, recipe=recipe, gift=name)
+        if name and callable(remember):
+            # The acquisition header and exact catalogue name are checked
+            # on the same frame. A recipe selection alone grants nothing.
+            remember(name, source="fusion")
         return name
 
     def _fragment_receipt(self, method):

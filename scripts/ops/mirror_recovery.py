@@ -492,6 +492,7 @@ def restore_advisor(advisor, source: Path, out_dir: Path, info: dict) -> bool:
         return False
     if not _restore_history(advisor, saved):
         return False
+    _restore_fusion_history(advisor, source, info["floor"])
     _restore_selected_pack(advisor, source, info["floor"])
     if (info.get("aim_stop") or info.get("paused_quote") or (
             info.get("event_stop") and info.get("confirmed_pack"))) and not advisor.current_pack_name:
@@ -544,6 +545,39 @@ def _restore_history(advisor, saved):
     for gift in gifts:
         advisor.record_acquired_gift(gift, source="resume")
     return True
+
+
+def _restore_fusion_history(advisor, source, floor):
+    """Older runners recorded receipts only in the shop log. Call after verifying the handoff."""
+    from scripts.ops.mirror_decisions import compact_decisions
+
+    if source.is_symlink() or (source / "floor_decisions.json").is_symlink():
+        return
+    try:
+        # These are scoring observations, never proof that a recipe is
+        # ready to click. Skip pending visits and never infer a recipe result.
+        observed = []
+        for row in compact_decisions(source, all_floors=True):
+            if row["floor"] > floor:
+                continue
+            for visit in row["shops"]:
+                if visit.get("returned") is not True:
+                    continue
+                for receipt in visit.get("fusion_prompts", []):
+                    if not isinstance(receipt, dict) or receipt.get("method") not in ("normal", "aggressive", "system"):
+                        continue
+                    name = receipt.get("gift")
+                    if isinstance(name, str) and name and name not in advisor.owned_gifts:
+                        observed.append(name)
+        if observed:
+            from tasks.mirror.in_shop import _gift_names
+
+            catalogue = _gift_names()
+            for name in dict.fromkeys(observed):
+                if name in catalogue:
+                    advisor.record_acquired_gift(name, source="fusion_resume")
+    except (AttributeError, ImportError, KeyError, OSError, TypeError, ValueError) as exc:
+        logging.warning("无法补全合成回执，保留已核实的饰品记录 %s", exc)
 
 
 def _advanced_battle_history(prior, saved, beat, target, floor):
@@ -687,6 +721,7 @@ def restore_reload(advisor, out_dir, floor):
             return None
         if not _restore_history(advisor, saved):
             return None
+        _restore_fusion_history(advisor, prior, floor)
         _restore_selected_pack(advisor, prior, floor)
         return dict(source=prior.name, entry_starlight=balance, modules_before=before,
                     skip_skill_floor=floor if recovery.get("skip_skill_floor") == floor else None)

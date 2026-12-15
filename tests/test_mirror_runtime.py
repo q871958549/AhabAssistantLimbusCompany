@@ -522,6 +522,8 @@ def test_history_from_replaying_chicken_event_needs_three_returns_and_live_proof
 def test_only_the_adjacent_completed_dispatch_can_transfer_history_on_reload(tmp_path, monkeypatch, condition):
     import os
 
+    from scripts.ops.mirror_decisions import DecisionLedger
+
     root = tmp_path / "mirror_loop"
     source = root / "run_20261214_032450"
     target = root / "run_20261214_033758"
@@ -541,6 +543,10 @@ def test_only_the_adjacent_completed_dispatch_can_transfer_history_on_reload(tmp
     if condition == "bad_ledger":
         header["trial_ledger"] = dict(ledger, max_hp_pct="34")
     write_json(source / "cycle_summary.json", header)
+    book = DecisionLedger(source)
+    book.record(3, "shop_open", amount=1439)
+    book.record(3, "fusion_prompt", method="aggressive", gift="红染棉花")
+    book.record(3, "shop_close", amount=878)
     beat = dict(floor=4, scene="battle" if condition == "same_time_battle" else "shop", progress_seq=21,
                 started_at=100, last_progress_at=210, last_touch_at=211 if condition == "in_shop" else 210,
                 modules_before=80 if condition == "different_resource" else 88)
@@ -559,7 +565,7 @@ def test_only_the_adjacent_completed_dispatch_can_transfer_history_on_reload(tmp
     if condition in ("clean", "recovery"):
         assert info == dict(source=source.name, modules_before=88, entry_starlight=1233,
                             skip_skill_floor=4 if condition == "recovery" else None)
-        assert adj.owned_gifts == ["染血铁钉"] and adj.trial_ledger == ledger
+        assert adj.owned_gifts == ["染血铁钉", "红染棉花"] and adj.trial_ledger == ledger
         assert recovery.restore_reload(adj, target, 4) is None
     else:
         assert not info and not adj.owned_gifts and not any(adj.trial_ledger.values())
@@ -590,6 +596,37 @@ def test_battle_resume_carries_the_actual_pack_without_recording_another_pick(tm
     assert not advisor.decision_ledger.floors
     advisor.reset()
     assert not advisor.current_pack_name and not advisor.confirmed_pack
+
+
+@pytest.mark.parametrize("case", ["ok", "wrong run", "pending", "future", "unknown method", "unreadable", "not listed",
+                                  "symlink", "duplicate", "malformed"])
+def test_legacy_fusion_history_uses_only_exact_closed_receipts(tmp_path, case):
+    from scripts.ops.mirror_decisions import DecisionLedger
+
+    source = tmp_path / "source"
+    book = DecisionLedger(source)
+    floor = 6 if case == "future" else 3
+    book.record(floor, "shop_open", amount=1439)
+    name = {"unreadable": None, "not listed": "尚未获得"}.get(case, "红染棉花")
+    for _ in range(2 if case == "duplicate" else 1):
+        book.record(floor, "fusion_prompt", method="preview" if case == "unknown method" else "system",
+                    recipe="血雾", gift=name)
+    if case != "pending":
+        book.record(floor, "shop_close", amount=878)
+    data = read_json(book.path)
+    if case == "symlink":
+        saved = book.path.rename(tmp_path / "other.json")
+        book.path.symlink_to(saved)
+    elif case == "wrong run":
+        write_json(book.path, dict(data, run="other"))
+    elif case == "malformed":
+        data["floors"][0]["shops"][0]["fusion_prompts"] = [None, {"gift": ["血雾"], "method": "system"}]
+        write_json(book.path, data)
+    advisor = _advisor(tmp_path)
+    advisor.record_acquired_gift("染血铁钉")
+    for _ in range(2):
+        recovery._restore_fusion_history(advisor, source, 4)
+    assert advisor.owned_gifts == (["染血铁钉", "红染棉花"] if case in ("ok", "duplicate") else ["染血铁钉"])
 
 
 @pytest.mark.parametrize("mode,scene", [("farm_hard", "shop"), ("farm_hard", "mirror_map"), ("endless_15f", "battle")])
