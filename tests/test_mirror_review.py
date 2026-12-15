@@ -82,6 +82,13 @@ def test_verified_reloads_retain_earlier_evidence_without_counting_it_as_another
     assert recent["slowest_battle"]["elapsed_sec"] == 221 and recent["decisions"][0]["floor"] == 7
     assert current["battle_samples"] == 1 and current["slowest_battle"]["floor"] == 15
     assert current["restarts"] == 0 and current["resources"]["modules_after"] == 95
+    linked = current["linked_evidence"]
+    assert linked["segments"] == 3 and linked["battle_samples"] == 3
+    assert linked["without_battle_samples"] == [first.name]
+    assert linked["restarts"] is None and linked["stalls"] is None
+    assert linked["slowest_battle"]["run"] == middle.name
+    assert linked["slowest_battle"]["elapsed_sec"] == 221
+    assert "resources" not in linked and "outcome" not in linked
     for run in (first, middle):
         assert review.read_json(run / "cycle_summary.json")["outcome"] == "running"
         assert not (run / "cycle_review.json").exists()
@@ -93,6 +100,64 @@ def test_verified_reloads_retain_earlier_evidence_without_counting_it_as_another
     assert updated["before_reload"][-1]["decisions"] == [] and updated["review_key"] != current["review_key"]
     (middle / "resume_before.png").unlink()
     assert len(report.review_cycle(last, summary, reuse=True)["before_reload"]) == 1
+
+
+@pytest.mark.parametrize("title,refresh,left,expected", [
+    ("地狱鸡", False, True, "地狱鸡"),
+    ("地狱鸡", True, True, None),
+    ("地狱鸡", False, False, None),
+    ("不同标题", False, True, None),
+])
+def test_cross_segment_review_links_observed_pack_and_keeps_debits_separate(tmp_path, title, refresh, left, expected):
+    from scripts.ops.mirror_decisions import DecisionLedger
+
+    first, middle, last, summary = _reload_fixtures(tmp_path)
+    path = first / "cycle_summary.json"
+    review.write_json(path, dict(review.read_json(path), battle_events=[
+        dict(floor=5, elapsed_sec=33, battle_restarts=1),
+    ]))
+    start = DecisionLedger(first)
+    start.record(6, "pack", refresh=refresh, candidate="地狱鸡")
+    start.record(6, "pack_exit", left_screen=left, title=title)
+    start.record(6, "route", direction="U")
+    start.record(6, "shop_open", amount=1100)
+    start.record(6, "party_heal", before=1100, after=1000, quote=100)
+    start.record(6, "purchase", before=1000, after=800)
+    start.record(6, "shop_close", amount=800)
+    end = DecisionLedger(last)
+    end.record(15, "route", direction=None)
+    end.record(15, "shop_open", amount=800)
+    end.record(15, "normal_refresh", before=800, after=800, quote=0, shelf_changed=True)
+    end.record(15, "keyword_refresh", before=800, after=None, quote=0)
+    end.record(15, "enhance", before=800, after=716, quote=84)
+    end.record(15, "shop_close", amount=709)
+    data = report.review_cycle(last, summary)
+    linked = data["linked_evidence"]
+    assert linked["slowest_battle"]["pack_title"] == expected
+    assert linked["battle_samples"] == 4 and linked["restarts"] == 3 and linked["stalls"] == 1
+    assert linked["pack_screens"] == 1 and linked["refresh_recommendations"] == int(refresh)
+    assert linked["routes"] == 2 and linked["route_fallbacks"] == 1
+    assert linked["confirmed_debits"] == {"count": 3, "spent": 384}
+    assert linked["unconfirmed_debits"] == 1
+    assert linked["shop_discrepancies"] == [dict(run=last.name, floor=15, visit=1, delta=-7)]
+    assert data["battle_samples"] == 1 and data["restarts"] == 0
+
+    # Changing the upstream selection must invalidate the cached attribution.
+    start.record(6, "pack_exit", left_screen=False, title="地狱鸡")
+    rebuilt = report.review_cycle(last, summary, reuse=True)
+    assert rebuilt["linked_evidence"]["slowest_battle"]["pack_title"] is None
+    assert rebuilt["linked_evidence"]["confirmed_debits"] == linked["confirmed_debits"]
+
+
+def test_linked_review_without_decisions_does_not_invent_zero_spend_or_attempts(tmp_path):
+    first, middle, last, summary = _reload_fixtures(tmp_path)
+    for prior in (first, middle):
+        (prior / "floor_decisions.json").unlink()
+    linked = report.review_cycle(last, summary)["linked_evidence"]
+    assert all(linked[name] is None for name in (
+        "pack_screens", "refresh_recommendations", "routes", "route_fallbacks",
+        "confirmed_debits", "unconfirmed_debits",
+    ))
 
 
 @pytest.mark.parametrize("fault", ["recovery", "floor", "team", "balance", "stars", "source", "settled", "active",
@@ -131,6 +196,7 @@ def test_ambiguous_reloads_cannot_contaminate_the_last_battle_report(tmp_path, f
         review.write_json(src, dict(review.read_json(src), battle_events=["malformed"]))
     current = report.review_cycle(last, summary)
     assert "before_reload" not in current and current["battle_samples"] == 1
+    assert "linked_evidence" not in current
 
 
 def _event_resume(source, target, floor, start, base):
@@ -181,6 +247,9 @@ def test_two_event_stops_between_reloads_are_linked_once_without_changing_settle
     assert earlier[-1]["restarts"] == 1 and data["restarts"] == 0
     assert data["elapsed_sec"] == 80 and data["resources"]["modules_after"] == 95
     assert data["battle_samples"] == 1 and data["slowest_battle"]["floor"] == 15
+    linked = data["linked_evidence"]
+    assert linked["segments"] == 6 and linked["battle_samples"] == 6
+    assert linked["slowest_battle"]["run"] == second.name
     assert any("980.00" in note and "64.00" in note for note in data["review"])
     with monkeypatch.context() as patch:
         patch.setattr(report, "turn_evidence", lambda *_: pytest.fail("duplicate log scan"))

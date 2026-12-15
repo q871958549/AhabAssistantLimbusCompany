@@ -9,7 +9,7 @@ import math
 import re
 from pathlib import Path
 
-from scripts.ops.mirror_decisions import compact_decisions
+from scripts.ops.mirror_decisions import DEBIT_KINDS, compact_decisions
 from scripts.ops.mirror_state import read_json, write_json
 
 TURN = re.compile(rb"\[ExtremeBattle F(\d+) T(\d+)\] cols=(.*?)\(wave=([\d?/]+) game_turn=([\d?]+)\)")
@@ -382,6 +382,53 @@ def _review_key(summary, sources, report):
     return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+def _linked_evidence(parts: list[dict]) -> dict:
+    """Summarize verified handoffs once. Only the final segment owns settlement and resources."""
+    rows = [row for part in parts for row in part["decisions"]]
+    shops = [shop for row in rows for shop in row["shops"]]
+    charges = [shop[k] for shop in shops for k in DEBIT_KINDS if k in shop]
+    missing = [p["run"] for p in parts if not p.get("battle_samples")]
+    result = {
+        "segments": len(parts),
+        "battle_samples": sum(p.get("battle_samples", 0) for p in parts),
+        "without_battle_samples": missing,
+        "pack_screens": sum(r["pack_screens"] for r in rows) if rows else None,
+        "refresh_recommendations": sum(r["refresh_recommendations"] for r in rows) if rows else None,
+        "routes": sum(r["routes"] for r in rows) if rows else None,
+        "route_fallbacks": sum(r["fallbacks"] for r in rows) if rows else None,
+        "confirmed_debits": ({"count": sum(c["count"] for c in charges),
+                              "spent": sum(c["spent"] for c in charges)} if shops else None),
+        "unconfirmed_debits": sum(p.get("unconfirmed_debits") or 0 for p in parts) if shops else None,
+        "shop_discrepancies": [dict(gap, run=p["run"]) for p in parts for gap in p["shop_discrepancies"]],
+    }
+    for key in ("stalls", "restarts"):
+        values = [p.get(key) for p in parts]
+        result[key] = sum(values) if not missing and all(type(v) is int and v >= 0 for v in values) else None
+
+    # A legacy heartbeat may only contain the tail of a battle. Do not
+    # count it as a separate fight, or let it displace timed dispatches.
+    slowest = {}
+    titles = {}
+    for part in parts:
+        for row in part["decisions"]:
+            pick, exit_info = row.get("last_pack"), row.get("pack_exit")
+            if not pick and not exit_info:
+                continue
+            title = exit_info.get("title") if isinstance(exit_info, dict) else None
+            verified = (isinstance(title, str) and title.strip().lower() not in ("", "unknown")
+                        and exit_info.get("left_screen") is True and isinstance(pick, dict)
+                        and pick.get("refresh") is False and pick.get("candidate") == title)
+            titles[row["floor"]] = title if verified else None
+        fight = part.get("slowest_battle") or {}
+        seconds = fight.get("elapsed_sec")
+        floor = fight.get("floor")
+        if (type(seconds) in (int, float) and slowest.get("elapsed_sec", 0) < seconds < math.inf
+                and type(floor) is int and 1 <= floor <= 15):
+            slowest = dict(fight, run=part["run"], pack_title=titles.get(floor))
+    result["slowest_battle"] = slowest or None
+    return result
+
+
 def review_cycle(run_dir: Path, summary: dict, *, reuse: bool = False) -> dict:
     """A supervisor may predate its child. Keep the child's review when the evidence still matches."""
     if summary.get("outcome") in (None, "running", "stopped_low_modules", "lobby_ocr_failed"):
@@ -395,7 +442,8 @@ def review_cycle(run_dir: Path, summary: dict, *, reuse: bool = False) -> dict:
         if reuse and sources is not None and previous.get("run") == run_dir.name:
             key = previous.get("review_key")
             body = {k: v for k, v in previous.items() if k != "review_key"}
-            if (key and isinstance(body.get("review"), list) and body.get("outcome") == summary["outcome"]
+            if (key and (not evidence or "linked_evidence" in body)
+                    and isinstance(body.get("review"), list) and body.get("outcome") == summary["outcome"]
                     and key == _review_key(summary, sources, body)):
                 return previous
         data = analyze(summary, compact_decisions(run_dir, all_floors=True),
@@ -433,6 +481,15 @@ def review_cycle(run_dir: Path, summary: dict, *, reuse: bool = False) -> dict:
                     )
         if (sources is not None and (earlier, chain) == _review_history(run_dir, summary)
                 and sources == _all_review_sources(run_dir, evidence)):
+            if evidence:
+                parts = [*report.get("before_recovery", []), *report.get("before_reload", []), report]
+                linked = report["linked_evidence"] = _linked_evidence(parts)
+                slow = linked["slowest_battle"]
+                if slow:
+                    notes = f"接续共 {len(parts)} 段，已记录的战斗中第 {slow['floor']} 层最慢，用时 {slow['elapsed_sec']} 秒。"
+                    if linked["without_battle_samples"]:
+                        notes += "部分时段缺少逐战记录，未计入比较。"
+                    report["review"].append(notes)
             report["review_key"] = _review_key(summary, sources, report)
         if previous != report:
             write_json(dest, report)
