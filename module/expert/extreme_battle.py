@@ -1919,6 +1919,25 @@ def _portrait_moves(previous: dict[float, np.ndarray], current: dict[float, np.n
             if plausible[i].sum() == 1 and plausible[:, j].sum() == 1}
 
 
+def _remember_liquid_sac(cache: dict[float, np.ndarray], faces: dict[float, np.ndarray],
+                         x: float, names: list[str]) -> None:
+    """Keep one local portrait hint. Never retain a slot number without its image."""
+    if x in faces and any(name.strip() in ("液囊", "水袋") for name in names):
+        cache.clear()
+        cache[x] = faces[x].copy()
+
+
+def _support_wheel_order(cache: dict[float, np.ndarray], faces: dict[float, np.ndarray],
+                         keywords: tuple[str, ...], candidates: list[float]) -> list[float]:
+    """Liquid Sac can be requested for either SP or HP. Still verify its wheel on every use."""
+    if not cache or keywords not in (_SP_EGO_KEYWORDS, _TEAM_HEAL_EGO_KEYWORDS, _HEAL_EGO_KEYWORDS):
+        return candidates
+    owner = next(iter(_portrait_moves(cache, faces).values()), None)
+    if owner not in candidates:
+        return candidates
+    return sorted(candidates, key=lambda x: x != owner)
+
+
 def read_rouge_formation(shot):
     """Bind the four supported Rouge titles to the 12-person strip on the same deployment frame."""
     try:
@@ -2729,7 +2748,7 @@ def _submission_state(frame: np.ndarray | None, scale: float, *, verify_only: bo
     """Only report a departure on an unobstructed frame. Never click through a drawer."""
     from module.expert.screen_state import trial_status_layout
 
-    if frame is None or trial_status_layout(frame):
+    if frame is None or trial_status_layout(frame) or lowered_six_targets(frame, scale):
         return "unverified"
     # The enemy info drawer hides the START gear exactly like playback. Close
     # it, then let the main loop reacquire the board before another input.
@@ -2798,14 +2817,32 @@ def _unlit_retry_board(frame, scale):
                     for (x, y), expected in zip(centers, (80, 160))))
 
 
+def lowered_six_targets(frame: np.ndarray, scale: float) -> list[tuple[int, int]]:
+    """Six compact part slots on the 1440p lowered board. Only return candidates for a hover."""
+    if (not isinstance(frame, np.ndarray) or frame.shape != (1440, 2560, 3) or scale != 1
+            or not _aim_at_probe(frame, scale) or not _lowered_controls(frame, scale)):
+        return []
+    # The normal detector ends at y=650. This row is lower and smaller, with arrows
+    # partly covering the last label. Require icon, numeral and right rim in all six lanes.
+    centers = (1069, 1149, 1228, 1307, 1387, 1466)
+    for x in centers:
+        b, g, r = cv2.split(frame[660:808, x-36:x+37])
+        gold = (r > 110) & (g > 84) & (b > 42) & (r > g) & (r < 1.45 * g) & (g > 1.08 * b)
+        red = (r > 90) & (r < 218) & (r > 1.75 * g) & (r > 1.85 * b) & (g > 22) & (g < 101)
+        if (gold[15:33, 26:46].mean() < .32 or not .015 <= gold[45:73, 23:49].mean() <= .24
+                or not .12 <= red[78:140, 46:72].mean() <= .5):
+            return []
+    return [(x, 771) for x in centers]
+
+
 def _resolve_lower_pointer(frame, target, scale, check_deadline):
     """Distinguish a fixed guide from a pending skill aimed at the win-rate control."""
     from module.expert.screen_state import detect_battle_detail_drawer_bgr, guided_winrate_target, trial_status_layout
 
     move = getattr(auto.input_handler, "mouse_to_blank", None)
     if not callable(move) or not isinstance(frame, np.ndarray):
-        return "guide"
-    if _aim_at_probe(frame, scale) or trial_status_layout(frame):
+        return "guide" if target else "uncertain"
+    if trial_status_layout(frame):
         return "uncertain"
 
     def capture():
@@ -2816,25 +2853,37 @@ def _resolve_lower_pointer(frame, target, scale, check_deadline):
             return None
         return fresh
 
-    # Moving the cursor sends no click. A fixed guide must stay on the button.
-    move((round(740 * scale), round(153 * scale)))
-    time.sleep(.45)
-    first = capture()
+    if target is None:
+        # A previous probe may have left the pending skill at the neutral position.
+        if not _aim_at_probe(frame, scale) or detect_battle_detail_drawer_bgr(frame)[0]:
+            return "uncertain"
+        first = frame
+    else:
+        if _aim_at_probe(frame, scale):
+            return "uncertain"
+        # Moving the cursor sends no click. A fixed guide must stay on the button.
+        move((round(740 * scale), round(153 * scale)))
+        time.sleep(.45)
+        first = capture()
     if first is None or not _lowered_controls(first, scale):
         return "uncertain"
     if not _aim_at_probe(first, scale):
         still = guided_winrate_target(first)
-        if still and max(abs(a - b) for a, b in zip(still, target)) <= 16 * scale:
+        if target and still and max(abs(a - b) for a, b in zip(still, target)) <= 16 * scale:
             return "guide"
         return "uncertain"
-    slots = _detect_focused_enemy_slots_bgr(first, scale)
+    compact = lowered_six_targets(first, scale)
+    if target is None and not compact:
+        return "uncertain"
+    detect = lowered_six_targets if compact else _detect_focused_enemy_slots_bgr
+    slots = compact or detect(first, scale)
     time.sleep(.25)
     second = capture()
     if second is None or not _lowered_controls(second, scale) or not _aim_at_probe(second, scale):
         return "uncertain"
-    stable = [(x, y) for x, y in _detect_focused_enemy_slots_bgr(second, scale)
+    stable = [(x, y) for x, y in detect(second, scale)
               if any(max(abs(x - a), abs(y - b)) <= 8 * scale for a, b in slots)]
-    for point in stable[:3]:
+    for point in (stable if compact else stable[:3]):
         check_deadline()
         move(point)
         time.sleep(.5)
@@ -2881,7 +2930,7 @@ def _manual_chain_ready(scale: float) -> bool:
     from module.expert.screen_state import detect_battle_detail_drawer_bgr, trial_status_layout
 
     frame = _safe_color_screenshot(retries=1)
-    if frame is None or trial_status_layout(frame):
+    if frame is None or trial_status_layout(frame) or lowered_six_targets(frame, scale):
         return False
     dismissed = _dismiss_battle_detail_drawer_if_present(frame, scale)
     if not dismissed and _detect_orange_gear_center(frame, scale) is not None:
@@ -3074,6 +3123,7 @@ def run_extreme_battle(
     last_proactive_turn = -99
     last_heal_portrait_x: float | None = None
     previous_faces: dict[float, np.ndarray] = {}
+    liquid_sac_face: dict[float, np.ndarray] = {}
 
     def _slot_key(px_val: float) -> int:
         return int(round(px_val / 50.0))
@@ -3115,6 +3165,21 @@ def run_extreme_battle(
             if aim_unresolved and _lowered_controls(frame, scale):
                 check_deadline()
                 time.sleep(cfg_obj.turn_poll_interval_sec)
+                continue
+            if (summary.floor == 9 and not guide_clicked and not awaiting_retry_board
+                    and lowered_six_targets(frame, scale)):
+                check_deadline()
+                guide_clicked = True
+                linked = _resolve_lower_pointer(frame, None, scale, check_deadline) == "linked"
+                check_deadline()
+                if time.monotonic() >= deadline:
+                    break
+                if linked:
+                    auto.input_handler.key_press("return")
+                    log.info("[ExtremeBattle F9] 已核实低位目标的两次拼点预览和选牌栏复位，提交原连线")
+                    time.sleep(1.8)
+                else:
+                    aim_unresolved = True
                 continue
             target = None if awaiting_retry_board else guided_winrate_target(frame)
             if target is not None:
@@ -3213,7 +3278,8 @@ def run_extreme_battle(
                 same_game_turn_streak = submit_failed_streak = consec_hopeless_turns = 0
                 prev_turn_all_unmitigated = False
                 last_proactive_turn = -99
-                for cache in (previous_faces, no_heal_slot_keys, no_sp_slot_keys, no_clash_ego_slot_keys, unopenable_slot_fails,
+                for cache in (previous_faces, liquid_sac_face, no_heal_slot_keys, no_sp_slot_keys,
+                              no_clash_ego_slot_keys, unopenable_slot_fails,
                               last_valid_col_hp, low_hp_confirm_streak, last_streak_turn, aoe_portrait_cxs):
                     cache.clear()
             check_deadline()
@@ -3712,6 +3778,8 @@ def run_extreme_battle(
                 return
 
             cand_portraits.sort(key=lambda px: (px != cached, px != start_portrait_x))
+            if cached not in cand_portraits:
+                cand_portraits = _support_wheel_order(liquid_sac_face, previous_faces, keywords, cand_portraits)
             max_probes = 1 if cached in cand_portraits else (7 if tier == "extreme" else 2)
             candidates = cand_portraits[:max_probes]
             if healing and keywords == _HEAL_EGO_KEYWORDS:
@@ -3756,6 +3824,7 @@ def run_extreme_battle(
                             require_preferred_match=True,
                         )
                     if ok_eq:
+                        _remember_liquid_sac(liquid_sac_face, previous_faces, px_try, diag.get("wheel_txts") or [])
                         matching_row = None
                         for s in slot_states:
                             c = col_lookup.get(int(s["slot_idx"]))

@@ -1,4 +1,6 @@
 import logging
+import os
+import sys
 
 import cv2
 import numpy as np
@@ -10,11 +12,21 @@ from rapidocr.utils.output import RapidOCROutput
 from utils.singletonmeta import SingletonMeta
 
 
+def _isolated_options(platform: str, display: str | None, cpus: int | None) -> dict[str, int]:
+    """Bound each ONNX pool on the isolated Linux display, keeping the calibrated image size."""
+    if platform != "linux" or display != ":2" or (cpus or 0) <= 8:
+        return {}
+    # The Windows config path falls back to the library defaults on Linux. In replay
+    # eight threads gave the lowest batch latency among 2, 4, 6, 8 and automatic.
+    return {"EngineConfig.onnxruntime.intra_op_num_threads": 8, "EngineConfig.onnxruntime.inter_op_num_threads": 8}
+
+
 class OCR(metaclass=SingletonMeta):
     def __init__(self, logger: logging.Logger):
         self.logger = logger
         self.engine = RapidOCR(
             params={
+                **_isolated_options(sys.platform, os.environ.get("AALC_ISOLATED_DISPLAY"), os.cpu_count()),
                 "Det.engine_type": EngineType.ONNXRUNTIME,
                 "Det.lang_type": LangDet.CH,
                 "Det.model_type": ModelType.MOBILE,

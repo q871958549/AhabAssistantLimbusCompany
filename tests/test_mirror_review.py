@@ -2928,3 +2928,104 @@ def test_legacy_farm_timeout_cannot_blame_shop_for_missing_battle_time(tmp_path)
     assert report["battle_percent"] is None
     assert "漏计最后一战" in report["review"][0]
     assert not any("商店最慢" in note for note in report["review"])
+
+
+@pytest.mark.parametrize("missing", [None, "label", "speed", "rim", "pointer", "gear", "row", "brightness"])
+def test_lowered_six_attack_row_requires_all_observed_markers(monkeypatch, missing):
+    import cv2
+    import numpy as np
+
+    from module.expert import extreme_battle as eb
+
+    frame = np.zeros((1440, 2560, 3), np.uint8)
+    centers = (1069, 1149, 1228, 1307, 1387, 1466)
+    for x in centers:
+        frame[673:695, x-11:x+11] = (140, 183, 211)
+        frame[709:727, x-2:x+2] = (101, 145, 165)
+        rim = np.array([[2, -31], [14, -31], [33, -6], [27, 22], [8, 30]], dtype=np.int32)
+        cv2.polylines(frame, [rim + [x, 771]], False, (42, 60, 165), 7)
+    if missing == "label":
+        frame[664:700, 1115:1180] = 0
+    if missing == "speed":
+        frame[700:736, 1115:1180] = 0
+    if missing == "rim":
+        frame[736:812, 1115:1188] = 0
+    if missing == "row":
+        frame = np.roll(frame, 45, axis=0)
+    if missing == "brightness":
+        frame[670:800] = (140, 183, 211)
+    monkeypatch.setattr(eb, "_lowered_controls", lambda *a: missing != "gear")
+    monkeypatch.setattr(eb, "_aim_at_probe", lambda *a: missing != "pointer")
+    assert eb.lowered_six_targets(frame, 1.0) == ([] if missing else [(x, 771) for x in centers])
+
+
+@pytest.mark.parametrize("case", ["linked", "moved", "bad", "panel", "shift", "missing"])
+def test_pending_probe_only_commits_after_two_matching_previews(monkeypatch, case):
+    import numpy as np
+
+    from module.expert import extreme_battle as eb
+    from module.expert import screen_state as ss
+
+    frames = [np.full((4, 4, 3), i, np.uint8) for i in range(7)]
+    positions = [(1069, 771)]
+    clicks = []
+    shots = iter(frames[1:])
+    monkeypatch.setattr(eb, "auto", SimpleNamespace(input_handler=SimpleNamespace(mouse_to_blank=lambda p: None),
+                                                   mouse_click=lambda *p: clicks.append(p)))
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **kw: next(shots, None))
+    monkeypatch.setattr(eb.time, "sleep", lambda _: None)
+    monkeypatch.setattr(ss, "trial_status_layout", lambda f: False)
+    monkeypatch.setattr(ss, "detect_battle_detail_drawer_bgr", lambda f: (case == "panel" and f is frames[2], []))
+    monkeypatch.setattr(eb, "_aim_at_probe", lambda f, _: f is frames[0] or f is frames[1])
+    monkeypatch.setattr(eb, "_lowered_controls", lambda f, _: int(f[0, 0, 0]) <= 3 or case == "shift")
+    monkeypatch.setattr(eb, "lowered_six_targets", lambda f, _: [] if case == "missing" else
+                        ([(1095, 770)] if f is frames[1] and case == "moved" else positions))
+    monkeypatch.setattr(eb, "_dominant_clash_preview", lambda f: case != "bad" or f is frames[2])
+    monkeypatch.setattr(eb, "count_fielded_portraits", lambda f: 7)
+    monkeypatch.setattr(eb, "_detect_screen_phase", lambda *a, **kw: "select")
+    assert eb._resolve_lower_pointer(frames[0], None, 1, lambda: None) == (
+        "linked" if case == "linked" else "uncertain")
+    assert clicks == (positions if case in ("linked", "shift") else [])
+
+
+@pytest.mark.parametrize("case", ["moved", "obscured", "ambiguous", "unrelated", "excluded", "partial_name"])
+def test_liquid_sac_wheel_hint_follows_the_face_without_hiding_other_candidates(case):
+    import numpy as np
+
+    from module.expert import extreme_battle as eb
+
+    rng = np.random.default_rng(76)
+    faces = {x: rng.integers(0, 255, (69, 68), dtype=np.uint8) for x in (720., 882., 1044., 1206.)}
+    original = {720.: faces[1206.]}
+    names = ["表象放射器", "液囊"] if case != "partial_name" else ["使用液囊时"]
+    cache = {}
+    eb._remember_liquid_sac(cache, original, 720., names)
+    order = [720., 882., 1044., 1206.]
+    if case == "obscured":
+        faces.pop(1206.)
+    if case == "ambiguous":
+        faces[1044.] = faces[1206.]
+    if case == "excluded":
+        order.pop()
+    keywords = eb._CLASH_BREAK_EGO_KEYWORDS if case == "unrelated" else eb._TEAM_HEAL_EGO_KEYWORDS
+    ordered = eb._support_wheel_order(cache, faces, keywords, order)
+    assert ordered == ([1206., 720., 882., 1044.] if case == "moved" else order)
+    if case == "moved":
+        assert eb._support_wheel_order(cache, faces, eb._SP_EGO_KEYWORDS, order) == ordered
+    assert order[0] == 720.
+    assert sorted(ordered) == sorted(order)
+
+
+def test_manual_chain_does_not_submit_on_lowered_six_target_board(monkeypatch):
+    from module.expert import extreme_battle as eb
+
+    frame = object()
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **kw: frame)
+    monkeypatch.setattr(eb, "lowered_six_targets", lambda *a: [(1069, 771)])
+    monkeypatch.setattr(eb.auto.input_handler, "key_press", lambda *a: pytest.fail("pending aim"))
+    monkeypatch.setattr(eb, "_dismiss_battle_detail_drawer_if_present", lambda *a: False)
+    monkeypatch.setattr(eb, "_detect_orange_gear_center", lambda *a: (1886, 1246))
+    from module.expert import screen_state as ss
+    monkeypatch.setattr(ss, "trial_status_layout", lambda f: False)
+    assert not eb._submit_battle_turn(1., preserve_manual_chain=True)
+    assert eb._submission_state(frame, 1.) == "unverified"
