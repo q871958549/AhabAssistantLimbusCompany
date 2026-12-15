@@ -1441,7 +1441,8 @@ def test_split_fusion_title_is_sorted_only_on_one_line(monkeypatch, case):
 
 
 @pytest.mark.parametrize("case", [
-    "ok", "alternate", "already_seen", "no_history", "wrong_team", "no_label", "starlight", "absent",
+    "ok", "alternate", "both", "attempted", "orbit_owned", "hourglass_owned", "wrong_core", "no_match",
+    "already_seen", "no_history", "wrong_team", "no_label", "starlight", "absent",
     "stale", "no_preview", "changed_preview", "no_button", "modal", "wrong_receipt", "no_receipt",
     "shifted_x", "shifted_y", "wrong_verb", "extra_verb", "dim_verb", "unknown_odds", "extra_odds",
     "decimal_odds", "wrong_tier", "not_guaranteed", "dim_odds", "missing_score", "changed_odds",
@@ -1458,12 +1459,18 @@ def test_dark_charge_recipe_requires_a_free_matching_preview_and_exact_reward(mo
     shop.second_system_setting = 1
     shop.shop_fuse_use_starlight = case == "starlight"
     records, received = [], []
-    history = [] if case == "no_history" else ["护腕", "物理屏蔽力场", "1B型八角螺栓"]
-    if case == "already_seen":
+    history = [] if case in ("no_history", "alternate") else ["护腕", "物理屏蔽力场", "1B型八角螺栓"]
+    if case in ("alternate", "both", "attempted", "orbit_owned", "hourglass_owned"):
+        history.extend(["简历", "避雷针", "绝缘子"])
+    if case in ("already_seen", "hourglass_owned"):
         history.append("第一类永动机")
+    if case == "orbit_owned":
+        history.append("第五类永动机")
     shop.expert_advisor = SimpleNamespace(owned_gifts=history, record_stage=lambda *a, **kw: records.append(a[0]),
                                          record_acquired_gift=lambda name, source: received.append(name))
     icons = [fp.RecipeIcon("orbit", 1356), fp.RecipeIcon("hourglass", 1548)]
+    if case == "no_match":
+        icons.pop()
     calls = []
     def available(*args):
         calls.append(1)
@@ -1475,7 +1482,8 @@ def test_dark_charge_recipe_requires_a_free_matching_preview_and_exact_reward(mo
     monkeypatch.setattr(mod, "_fusion_field", lambda b: {
         915: "合成EGO饰品", 1241: "可合成" if case != "no_label" else "所持", 1240: "所持EGO饰品",
         923: "关闭", 990: "", 1060: "确认"}[b[0]])
-    gift = {"alternate": "第五类永动机", "wrong_receipt": "绝缘子"}.get(case, "第一类永动机")
+    gift = {"alternate": "第五类永动机", "hourglass_owned": "第五类永动机", "attempted": "第五类永动机",
+            "wrong_core": "第五类永动机", "wrong_receipt": "绝缘子"}.get(case, "第一类永动机")
     monkeypatch.setattr(mod, "_fusion_receipt_name", lambda shot: gift)
 
     def read(crop):
@@ -1511,41 +1519,48 @@ def test_dark_charge_recipe_requires_a_free_matching_preview_and_exact_reward(mo
         auto.screenshots_queue = [auto.screenshot.copy() for _ in range(5 if case == "no_preview" else 3)]
         if case in ("changed_odds", "changed_title"):
             auto.screenshots_queue[-1].putpixel((970, 942 if case == "changed_odds" else 209), 255)
-    attempted = {"orbit"} if case == "alternate" else set()
+    attempted = {"hourglass"} if case == "attempted" else set()
+    success = case in ("ok", "alternate", "both", "orbit_owned", "hourglass_owned", "attempted")
     def run():
         return shop._try_charge_preview(auto.screenshot.copy(), [], attempted)
-    if case in ("wrong_team", "no_label", "starlight", "already_seen", "no_history", "absent", "modal"):
+    if case in ("wrong_team", "no_label", "starlight", "already_seen", "no_history", "absent", "modal", "no_match"):
         assert run() is None and not clicks
-    elif case in ("stale", "wrong_receipt", "no_receipt"):
+    elif case in ("stale", "wrong_receipt", "wrong_core", "no_receipt"):
         with pytest.raises(mod.FusionDialogBlocked):
             run()
-        assert clicks == ([] if case == "stale" else [(1356, 590), confirm])
+        assert clicks == ([] if case == "stale" else [(1548, 590), confirm])
         if case != "stale":
             assert records == ["mirror_charge_preview_f9", "mirror_charge_unverified_f9"]
     elif case in ("changed_title", "same_frame"):
         with pytest.raises(mod.FusionDialogBlocked):
             run()
-        assert clicks == [(1356, 590)]
-    elif case not in ("ok", "alternate"):
-        assert run() is False and clicks == [(1356, 590), (1000, 1170)]
+        assert clicks == [(1548, 590)]
+    elif not success:
+        assert run() is False and clicks == [(1548, 590), (1000, 1170)]
     else:
         assert run() == gift
-        assert clicks == [(1548 if case == "alternate" else 1356, 590), confirm, (1204, 1063)]
+        assert clicks == [(1356 if gift == "第五类永动机" else 1548, 590), confirm, (1204, 1063)]
         assert records == ["mirror_charge_preview_f9", "mirror_charge_reward_f9"]
-    assert received == ([gift] if case in ("ok", "alternate") else [])
+    assert received == ([gift] if success else [])
     assert not actions
 
 
 @pytest.mark.parametrize("case", [
     "complete", "live", "wrong_preview", "wrong_item", "other_question", "extra_cost", "unsteady",
-    "old", "moved", "unverified", "unknown_reward", "no_reward", "ownership_lost", "wrong_board",
+    "old", "moved", "unverified", "unknown_reward", "no_reward", "ownership_lost",
+    "wrong_board", "wrong_history", "already_acquired", "wrong_machine",
 ])
 def test_finish_free_charge_only_once_after_matching_question_and_receipt(monkeypatch, case):
     from tasks.mirror import fusion_preview as fp
 
     mod, shop, auto, clicks, actions, _ = _load_in_shop(monkeypatch)
     names, records = [], []
-    shop.expert_advisor = SimpleNamespace(record_acquired_gift=lambda name, source: names.append(name),
+    original = ["简历", "避雷针", "绝缘子"]
+    if case == "wrong_history":
+        original = ["护腕", "物理屏蔽力场", "1B型八角螺栓"]
+    if case == "already_acquired":
+        original.append("第五类永动机")
+    shop.expert_advisor = SimpleNamespace(owned_gifts=original, record_acquired_gift=lambda name, source: names.append(name),
                                          record_stage=lambda tag, data, screenshot: records.append(tag))
     shop.system, shop.second_system_select = "bleed", "charge"
     shop.second_system_setting, shop.shop_fuse_use_starlight = 1, False
@@ -1587,7 +1602,8 @@ def test_finish_free_charge_only_once_after_matching_question_and_receipt(monkey
     preview.putpixel((1540, 1123), 1)
     monkeypatch.setattr(auto, "find_element", find)
     monkeypatch.setattr(mod.ocr, "run", read)
-    monkeypatch.setattr(mod, "_fusion_receipt_name", lambda _: "绝缘子" if case == "unknown_reward" else "第五类永动机")
+    receipt = {"unknown_reward": "绝缘子", "wrong_machine": "第一类永动机"}.get(case, "第五类永动机")
+    monkeypatch.setattr(mod, "_fusion_receipt_name", lambda _: receipt)
     monkeypatch.setattr(mod, "_fusion_field", lambda b: {1060: "确认", 915: "合成EGO饰品", 923: "关闭", 990: ""}[b[0]])
 
     def owner():
@@ -1610,7 +1626,7 @@ def test_finish_free_charge_only_once_after_matching_question_and_receipt(monkey
     else:
         with pytest.raises(mod.FusionDialogBlocked):
             run()
-        assert clicks == ([marker] if case in ("unknown_reward", "no_reward") else [])
+        assert clicks == ([marker] if case in ("unknown_reward", "wrong_machine", "no_reward") else [])
     if case in ("complete", "live"):
         assert records == ["mirror_charge_reward_f13"]
     assert names == (["第五类永动机"] if case in ("complete", "live") else [])

@@ -2082,18 +2082,17 @@ class Shop:
                 and self.second_system_select == "charge" and self.second_system_setting == 1
                 and not self.shop_fuse_use_starlight and self._decision_floor is not None):
             return None
-        from module.expert.gift_routes import core_progress
-        from tasks.mirror.fusion_preview import available_icons, matches_preview
+        from tasks.mirror.fusion_preview import available_icons, eligible_charge_shapes, matches_preview
 
         advisor = getattr(self, "expert_advisor", None)
-        history = core_progress(getattr(advisor, "owned_gifts", None) or [], include_alternative=True)
-        expected = {n for n in ("第一类永动机", "第五类永动机")
-                    if not history[n]["seen"] and not history[n]["unseen"]}
+        expected = eligible_charge_shapes(getattr(advisor, "owned_gifts", None) or [])
         if not expected:
             return None
         current = auto.screenshot
-        candidates = [i for i in available_icons(first, current, labels) if i.shape not in attempted]
-        if not candidates:
+        icons = available_icons(first, current, labels)
+        icon = next((item for shape in expected if shape not in attempted
+                     for item in icons if item.shape == shape), None)
+        if icon is None:
             return None
         receipt = "mirror/road_in_mir/ego_gift_get_confirm_assets.png"
         title = (915, 149, 1614, 280)
@@ -2101,7 +2100,6 @@ class Shop:
                 or _fusion_field((1241, 411, 1560, 516)) != "可合成"
                 or _fusion_field((1240, 664, 1632, 789)) != "所持EGO饰品"):
             return None
-        icon = candidates[0]
         fresh = auto.take_screenshot()
         if (icon not in available_icons(current, fresh, labels)
                 or auto.find_element(receipt, model="clam")):
@@ -2156,6 +2154,12 @@ class Shop:
         return self._finish_charge_preview(checked, icon.shape)
 
     def _finish_charge_preview(self, preview, shape, *, pending=None, check_owner=None):
+        from tasks.mirror.fusion_preview import CHARGE_RESULTS, eligible_charge_shapes
+
+        expected = CHARGE_RESULTS.get(shape)
+        if not expected or (pending is not None and shape not in eligible_charge_shapes(
+                getattr(self.expert_advisor, "owned_gifts", None) or [])):
+            raise FusionDialogBlocked("原材料记录与该永动机不符或已有成品，未确认")
         receipt = "mirror/road_in_mir/ego_gift_get_confirm_assets.png"
         record = getattr(getattr(self, "expert_advisor", None), "record_stage", None)
         confirmed = False
@@ -2191,7 +2195,7 @@ class Shop:
                     and _fusion_field((1060, 1005, 1500, 1135)) == "确认"):
                 break
             name = _fusion_receipt_name(shot)
-            if name in ("第一类永动机", "第五类永动机"):
+            if name == expected:
                 if callable(record):
                     try:
                         record(f"mirror_charge_reward_f{self._decision_floor}",

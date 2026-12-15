@@ -115,3 +115,25 @@ def test_material_confirmation_reuses_three_images_and_a_single_output(monkeypat
         a[510:670, 1276:1436] = 0
     shape = "hourglass" if case == "wrong_shape" else "orbit"
     assert fp.matches_confirmation(Image.fromarray(a), Image.fromarray(target), shape) is (case == "ok")
+
+
+@pytest.mark.parametrize("has_first,has_fifth,seen,attempted,expected", [
+    (True, True, [], set(), "hourglass"),
+    (False, True, [], set(), "orbit"),
+    (True, False, [], set(), "hourglass"),
+    (False, False, [], set(), None),
+    (True, True, ["第一类永动机++"], set(), "orbit"),
+    (True, True, ["第五类永动机"], set(), "hourglass"),
+    (True, True, ["第一类永动机", "第五类永动机"], set(), None),
+    (True, True, [], {"hourglass"}, "orbit"),
+    (True, False, [], {"hourglass"}, None),
+    (True, True, [], {"hourglass", "orbit"}, None),
+])
+def test_charge_recipe_binds_each_machine_to_its_own_history(has_first, has_fifth, seen, attempted, expected):
+    materials = ["护腕+", "1B型八角螺栓", "物理屏蔽力场"] if has_first else []
+    if has_fifth:
+        materials += ["简历++", "避雷针", "不间断电源装置", "微型电线杆"]
+    observed = materials + seen
+    shapes = fp.eligible_charge_shapes(observed)
+    assert next((s for s in shapes if s not in attempted), None) == expected
+    assert observed == materials + seen

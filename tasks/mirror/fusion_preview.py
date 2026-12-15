@@ -8,7 +8,21 @@ import numpy as np
 
 from tasks.mirror.pack_rewards import _art_hash
 
-# Paired top-row observations, not names or proof of receiving either result.
+# The hourglass matches charge_hard_1. The F13 receipt verified the orbit
+# as T-5. Preserve the planner's T-1 then T-5 priority, independent of position.
+CHARGE_RESULTS = {"hourglass": "第一类永动机", "orbit": "第五类永动机"}
+
+
+def eligible_charge_shapes(observed: list[str]) -> tuple[str, ...]:
+    """Narrow the visible recipes by name history. Never claim a result from an icon."""
+    from module.expert.gift_routes import core_progress
+
+    history = core_progress(observed, include_alternative=True)
+    return tuple(shape for shape, name in CHARGE_RESULTS.items()
+                 if not history[name]["seen"] and not history[name]["unseen"])
+
+
+# Paired top-row observations, not proof of receiving either result.
 # Each has a distinct shape even when the game hides the color artwork.
 _SHAPES = {
     "orbit": (0xE09E09C0D0E41F41E03D32AC7561EE7F91DE, 0xFC1FC1FA1FC0C5E80E10A03F5A38F1F93892),
@@ -94,7 +108,7 @@ def available_icons(before, after, labels) -> list[RecipeIcon]:
             icons.append(RecipeIcon(shape, x))
     if len({item.shape for item in icons}) != len(icons):
         return []
-    return sorted(icons, key=lambda item: item.shape != "orbit")
+    return icons
 
 
 def matches_preview(before, after, icon: RecipeIcon) -> bool:
