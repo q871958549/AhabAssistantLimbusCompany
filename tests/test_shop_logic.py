@@ -403,6 +403,69 @@ def test_three_digit_upgrade_excludes_icon_without_discarding_a_digit(monkeypatc
     assert mod._upgrade_header(auto.screenshot) == (-1, None)
 
 
+@pytest.mark.parametrize(("height", "whole", "artifact"), [
+    (1440, ["182", "98", "?"], "米"),
+    (1080, ["182", "98"], "?"),
+    (720, ["?", "182", "98", "?"], "?"),
+])
+def test_upgrade_coin_before_three_digits_with_two_digit_preview(monkeypatch, height, whole, artifact):
+    mod, _, auto, *_ = _load_in_shop(monkeypatch)
+    scale = height / 1440
+    pixels = np.full((1440, 2560), 24, dtype=np.uint8)
+    pixels[172:239, 1904:1976] = 210
+    for left, right in ((1991, 2006), (2013, 2036), (2043, 2067)):
+        pixels[180:230, left:right] = 110
+    for y in range(-9, 10):
+        pixels[205 + y, 2084:2102 - 2 * abs(y)] = 220
+    size = (round(2560 * scale), height)
+    auto.screenshot = Image.fromarray(pixels).resize(size)
+    left, right, raw, masked = ["182"], ["98"], [artifact, "182"], ["182", "98"]
+
+    def read(box):
+        x = box[0] / scale
+        if abs(x - 1830) < 2:
+            return whole
+        if abs(x - 1928) < 2:
+            return raw
+        if abs(x - 1981) < 3:
+            return left
+        assert abs(x - 2108) < 3
+        return right
+
+    def read_mask(strip):
+        assert abs(strip.width / scale - 259) < 3
+        assert np.asarray(strip).max() < 145
+        return SimpleNamespace(txts=masked)
+
+    monkeypatch.setattr(auto, "get_text_from_screenshot", read)
+    monkeypatch.setattr(mod.ocr, "run", read_mask)
+    assert mod._upgrade_header(auto.screenshot) == (182, 84)
+    for values in (left, right, masked, raw):
+        saved = values[-1]
+        values[-1] = "183"
+        assert mod._upgrade_header(auto.screenshot) == (-1, None)
+        values[-1] = saved
+    pixels[180:230, 1980:1987] = 110
+    auto.screenshot = Image.fromarray(pixels).resize(size)
+    assert mod._upgrade_header(auto.screenshot) == (-1, None)
+
+
+def test_clean_upgrade_pair_reads_left_once_and_never_trims_numeric_conflicts(monkeypatch):
+    mod, _, auto, *_ = _load_in_shop(monkeypatch)
+    pixels = np.full((1440, 2560), 24, dtype=np.uint8)
+    for y in range(-9, 10):
+        pixels[205 + y, 2084:2102 - 2 * abs(y)] = 220
+    auto.screenshot = Image.fromarray(pixels)
+    seen = []
+    answers = {1830: ["190", "90"], 1928: ["190"], 2108: ["90"]}
+    monkeypatch.setattr(auto, "get_text_from_screenshot", lambda box: seen.append(box[0]) or answers[box[0]])
+    monkeypatch.setattr(mod.ocr, "run", lambda _: pytest.fail("unexpected masked read"))
+    assert mod._upgrade_header(auto.screenshot) == (190, 100)
+    assert seen == [1830, 1928, 2108]
+    answers[1928] = ["1", "190"]
+    assert mod._upgrade_header(auto.screenshot) == (-1, None)
+
+
 @pytest.mark.parametrize("texts,boxes", [
     (["196", "121", "1"], None),
     (["196", "121", "1"], np.zeros((2, 4, 2))),

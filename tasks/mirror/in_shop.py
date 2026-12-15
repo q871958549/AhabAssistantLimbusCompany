@@ -478,6 +478,7 @@ def _upgrade_header(shot) -> tuple[int, int | None]:
     # "? 196 121 1" or "196# 121". Require a fresh masked pair in all cases.
     fields = amounts[1:] if amounts[:1] == ["?"] else amounts
     short_pair = None
+    balance = None
     if (len(fields) == 3 and fields[-1] == "1"
             and all(re.fullmatch(r"[1-9][0-9]{2}", t) for t in fields[:2])):
         if not _one_over_upgrade_arrow(shot, amounts, left, right):
@@ -488,6 +489,16 @@ def _upgrade_header(shot) -> tuple[int, int | None]:
     elif (len(amounts) == 2 and re.fullmatch(r"[1-9][0-9]{2}#", amounts[0])
           and re.fullmatch(r"[1-9][0-9]{2}", amounts[1])):
         short_pair = [amounts[0][:-1], amounts[1]]
+    elif (len(fields) >= 2 and fields[2:] in ([], ["?"])
+          and re.fullmatch(r"[1-9][0-9]{2}", fields[0]) and re.fullmatch(r"[1-9][0-9]", fields[1])):
+        # At 182 -> 98 the coin moves into the left crop. A matching
+        # number after its OCR artifact permits a geometric recheck only.
+        balance = read(balance_start, left - 5)
+        if balance in (["米", fields[0]], ["?", fields[0]]):
+            short_pair = fields[:2]
+            balance = None
+        elif balance and balance != fields[:1]:
+            return -1, None
     if short_pair or any(not t.isdecimal() for t in amounts):
         # The border or the triangular separator can introduce a spurious
         # punctuation token. Re-read the strip without the verified arrow.
@@ -495,8 +506,7 @@ def _upgrade_header(shot) -> tuple[int, int | None]:
         if len(visible_numbers) > 2:
             return -1, None
         start = min(1918, (left + right) // 2 - 164)
-        # With two three-digit fields the currency icon moves into the
-        # strip. Only crop it out at a verified gap before the first digit.
+        # Only trim the currency icon at a verified gap before the first digit.
         if short_pair:
             # The balance gets wider when the narrow "1" disappears (331 → 256).
             # Locate the icon and all three glyphs before trimming anything.
@@ -525,7 +535,9 @@ def _upgrade_header(shot) -> tuple[int, int | None]:
     if len(amounts) != 2 or not all(re.fullmatch(r"[0-9]{1,5}", t) for t in amounts):
         return -1, None
     # Retry only a missing field. A conflicting number still vetoes the spend.
-    balance = read(balance_start, left - 5) or read(left - 171, left - 7, pad=10)
+    if balance is None:
+        balance = read(balance_start, left - 5)
+    balance = balance or read(left - 171, left - 7, pad=10)
     if balance != amounts[:1] or read(right + 6, 2240) != amounts[1:]:
         return -1, None
     current, preview = map(int, amounts)
