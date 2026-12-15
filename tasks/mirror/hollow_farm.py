@@ -9,6 +9,7 @@ import cv2
 import numpy as np
 
 from module.expert.hollow_farm import (
+    FELL_BULLET,
     blocked_ui,
     choose_lineup,
     exact_ego_target,
@@ -31,6 +32,7 @@ class HollowFarm:
         self.ego: str | None = None
         self.attempted = False
         self.floor = 0
+        self._deployment: dict[int, np.ndarray] = {}
         self._sampled: set[str] = set()
         self._playback: tuple[str, float, int] | None = None
 
@@ -67,6 +69,7 @@ class HollowFarm:
             count, _ = read_battle_sinner_counts(1.0)
             return slots, count
 
+        self._deployment = {}
         slots, count = lineup()
         retained = verified_slots(slots, count, ego)
         if not retained:
@@ -75,6 +78,10 @@ class HollowFarm:
         if not verified_slots(slots, count, ego):
             self.capture("formation_unknown", auto.screenshot)
             raise TrialStopped("实际出战位置与空洞或凶弹阵容不符")
+        if ego == FELL_BULLET:
+            from module.expert.extreme_battle import deployment_portraits
+
+            self._deployment = deployment_portraits(auto.screenshot)
         self.floor, self.ego = floor, ego
         self.record("retained" if retained else "formed", floor, ego)
 
@@ -131,9 +138,18 @@ class HollowFarm:
             self.capture(f"assignment_{self.ego}", current)
             raise TrialStopped("自动选牌后未确认相同战斗栏")
         changed = False
-        for index in range(width):
+        indices = list(range(width))
+        if self.ego == FELL_BULLET and self._deployment:
+            order = battle.paired_opening_order(self._deployment, frame, current)
+            # Only skip Meursault's wheel when both are identified. The wheel
+            # still needs Yi Sang's base E.G.O and the exact Fell Bullet label.
+            if order in ((1, 5), (5, 1)):
+                indices = [order.index(1)]
+                self.record("owner_right" if indices[0] else "owner_left", self.floor, self.ego)
+        for probe, index in enumerate(indices):
             x = round(battle._LATTICE_CENTER_1440 + (index - (len(layout) - 1) / 2) * battle._LATTICE_PITCH_1440)
             battle._long_press_portrait(x, battle._SLOT_PORTRAIT_Y_1440, .65)
+            self.record("wheel_probe", self.floor, self.ego)
             time.sleep(.35)
             wheel = battle._safe_color_screenshot(retries=1)
             self.capture(f"wheel_{self.ego}_{index}", wheel)
@@ -149,7 +165,7 @@ class HollowFarm:
             target = exact_ego_target(rows, self.ego)
             if not target:
                 battle._dismiss_ego_wheel_if_open(wheel, 1.0, known_open=True)
-                if index + 1 < width and not self._ready(battle, layout):
+                if probe + 1 < len(indices) and not self._ready(battle, layout):
                     raise TrialStopped("无法确认已回选牌界面")
                 continue
 

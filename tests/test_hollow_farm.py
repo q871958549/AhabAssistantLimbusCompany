@@ -235,6 +235,85 @@ def _opening_frame(width):
     return board
 
 
+@pytest.mark.parametrize("case,opened", [
+    ("right", [1288]), ("left", [1125]), ("unavailable", [1288]), ("modal", [1288]),
+    ("missing", [1125, 1288]), ("ambiguous", [1125, 1288]), ("moved", [1125, 1288]),
+    ("one_face", [1125, 1288]), ("wrong_partner", [1125, 1288]),
+])
+def test_duo_skips_only_the_verified_partner_and_rechecks_the_card(monkeypatch, case, opened):
+    import sys
+    from types import SimpleNamespace
+
+    import cv2
+    import numpy as np
+    from PIL import Image
+
+    from module.expert import extreme_battle as battle
+    from tasks.mirror import hollow_farm as trial
+
+    rng = np.random.default_rng(123)
+    deploy = np.zeros((1440, 2560), np.uint8)
+    faces = {}
+    for slot in range(1, 13):
+        x = round(211.5 + (slot-1) * 154.54)
+        face = rng.integers(0, 256, (66, 66), dtype=np.uint8)
+        if case == "ambiguous" and slot == 7:
+            face = deploy[1289:1355, 179:245]
+        deploy[1289:1355, x-33:x+33] = face
+        faces[slot] = cv2.resize(face, (68, 69))[:, :, None]
+    if case == "missing":
+        deploy[:] = 0
+    keys, holds, notes = [], [], []
+    auto = SimpleNamespace(screenshot=Image.fromarray(deploy), take_screenshot=lambda: True,
+                           find_element=lambda name: (2000, 200), key_press=keys.append)
+    monkeypatch.setitem(sys.modules, "module.automation", SimpleNamespace(auto=auto))
+    monkeypatch.setitem(sys.modules, "tasks.teams.team_formation", SimpleNamespace(
+        _find_selected_badges=lambda _: [0, 4], _map_selected_matches_to_slots=lambda *_: {0, 4},
+        read_battle_sinner_counts=lambda _: (2, 12), team_formation=lambda *_: pytest.fail("already selected")))
+    monkeypatch.setattr(trial, "time", SimpleNamespace(sleep=lambda _: None, monotonic=lambda: 1.0))
+    assigned = _opening_frame(2)
+    partner = 7 if case == "wrong_partner" else 5
+    owners = [1, 5] if case == "left" else [partner, 1]
+    for x, owner in zip((1125, 1288), owners):
+        assigned[1285:1354, x-34:x+34] = faces[owner]
+    before = assigned.copy()
+    if case == "moved":
+        before[1285:1354, 1091:1159] = faces[1]
+        before[1285:1354, 1254:1322] = faces[5]
+    if case == "one_face":
+        before[1285:1354, 1091:1159] = 0
+    shot = [before, assigned]
+
+    def read(frame):
+        if case == "modal":
+            return [dict(text="确认购买")]
+        rows = [dict(text="侵蚀概率", cx=1200, cy=260, score=.99)]
+        if holds[-1] == (1125 if case == "left" else 1288) and case != "unavailable":
+            rows.extend(dict(text=text, cx=x, cy=690, score=.99) for text, x in (("乌瞰刀", 1040), ("凶弹", 1510)))
+        return rows
+
+    ctrl = trial.HollowFarm(read, lambda action, *_: notes.append(action), lambda *_: None)
+    ctrl.prepare(4, dict(enter_clicked=True, direction="M", available={"M": "boss"}, path=["boss"]))
+    ctrl.start_battle()
+    monkeypatch.setattr(battle, "_safe_color_screenshot", lambda retries: shot.pop(0) if shot else assigned)
+    monkeypatch.setattr(battle, "_long_press_portrait", lambda x, y, duration: holds.append(x))
+    monkeypatch.setattr(battle, "_is_ego_wheel_open", lambda frame: (False, ""))
+    monkeypatch.setattr(battle, "_dismiss_ego_wheel_if_open", lambda *a, **kw: True)
+    budget = SimpleNamespace(last_marker=(1, 1, 1))
+    if case == "modal":
+        with pytest.raises(trial.TrialStopped):
+            ctrl.play_turn(budget)
+        assert keys == ["p"]
+    else:
+        assert ctrl.play_turn(budget)
+        assert keys == ["p", "enter"]
+    assert holds == opened + ([] if case in ("modal", "unavailable") else [1510])
+    assert notes.count("owner_right") == int(opened == [1288])
+    assert notes.count("owner_left") == int(opened == [1125])
+    assert notes.count("wheel_probe") == len(opened)
+    assert "skill_changed" not in notes
+
+
 @pytest.mark.parametrize("width,x", [(1, 1382), (2, 1458)])
 def test_hollow_checks_short_board_without_promoting_unrelated_orange_pixels(width, x):
     from module.expert import extreme_battle as eb
@@ -351,6 +430,15 @@ def test_review_differentiates_a_hold_and_a_visual_change():
     assert report["farm_trial"]["retained"] == 1
     assert report["farm_trial"][HOLLOW] == {"hold_attempt": 1, "skill_changed": 0}
     assert report["farm_trial"][FELL_BULLET]["hold_attempt"] == 0
+    assert "duo" not in report["farm_trial"]
+    rows.extend([dict(action="wheel_probe", floor=2, ego=HOLLOW),
+                 dict(action="owner_left", floor=5, ego=HOLLOW)])
+    rows.extend(dict(action=a, floor=4, ego=FELL_BULLET) for a in (
+        "owner_right", "wheel_probe", "hold_attempt", "submitted",
+        "wheel_probe", "wheel_probe", "submitted"))
+    trial = analyze(summary, [])["farm_trial"]
+    assert trial["duo"] == dict(owner_left=0, owner_right=1, wheel_probe=3)
+    assert trial[FELL_BULLET] == dict(hold_attempt=1, skill_changed=0)
     assert "farm_trial" not in analyze({}, [])
 
 

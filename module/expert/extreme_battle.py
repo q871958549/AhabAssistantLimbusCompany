@@ -1938,6 +1938,46 @@ def _support_wheel_order(cache: dict[float, np.ndarray], faces: dict[float, np.n
     return sorted(candidates, key=lambda x: x != owner)
 
 
+def deployment_portraits(shot: Any) -> dict[int, np.ndarray]:
+    """Read the one-based sinner strip on the confirmed deployment screen, independent of turn order."""
+    try:
+        if shot is None or shot.height < 720 or abs(shot.width / shot.height - 16 / 9) > .02:
+            return {}
+        gray = shot if shot.mode == "L" else shot.convert("L")
+        strip = np.asarray(gray if gray.size == (2560, 1440) else gray.resize((2560, 1440)))
+        references = {}
+        for slot in range(1, 13):
+            x = round(211.5 + (slot - 1) * 154.54)
+            patch = cv2.resize(strip[1289:1355, x-33:x+33], (68, 69))
+            if patch[3:-3, 3:-3].std() >= 15:
+                references[slot] = patch
+        return references
+    except (AttributeError, RuntimeError, TypeError, ValueError, OSError, cv2.error):
+        return {}
+
+
+def paired_opening_order(references: dict[int, np.ndarray], before: np.ndarray,
+                         assigned: np.ndarray) -> tuple[int, int] | None:
+    """Both portraits must match the same two distinct roster slots before and after assignment."""
+    if not references:
+        return None
+    left, right = (_LATTICE_CENTER_1440 + sign * _LATTICE_PITCH_1440 / 2 for sign in (-1, 1))
+    cols = [dict(cx=x, is_portrait=True) for x in (left, right)]
+    order = None
+    for frame in (before, assigned):
+        if _fielded_layout(frame) != [True, True]:
+            return None
+        matches = _portrait_moves(references, _portrait_samples(frame, cols))
+        by_column = {x: slot for slot, x in matches.items()}
+        if set(by_column) != {left, right}:
+            return None
+        current = by_column[left], by_column[right]
+        if order is not None and current != order:
+            return None
+        order = current
+    return order
+
+
 def read_rouge_formation(shot):
     """Bind the four supported Rouge titles to the 12-person strip on the same deployment frame."""
     try:
@@ -1971,16 +2011,7 @@ def read_rouge_formation(shot):
             confirmed.add(12)
         if not confirmed:
             return None
-        # Normalize the slightly smaller deployment icons to the in-battle
-        # size. Keep other faces as competitors for ambiguous matches.
-        strip = np.asarray(gray.resize((2560, 1440)))
-        references = {}
-        for slot in range(1, 13):
-            x = round(211.5 + (slot - 1) * 154.54)
-            patch = cv2.resize(strip[1289:1355, x-33:x+33], (68, 69))
-            if patch[3:-3, 3:-3].std() >= 15:
-                references[slot] = patch
-        return references, confirmed
+        return deployment_portraits(gray), confirmed
     except (AttributeError, RuntimeError, TypeError, ValueError, OSError, cv2.error):
         return None
 

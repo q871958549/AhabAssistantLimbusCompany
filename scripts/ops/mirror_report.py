@@ -139,7 +139,11 @@ def _farm_trial(summary: dict) -> dict:
               for action in ("hold_attempt", "skill_changed")}
         for ego in (HOLLOW, FELL_BULLET)
     }
+    # Older runs did not record wheel probes. Do not report a missing measurement as zero.
+    probes = [r.get("action") for r in rows if r.get("ego") == FELL_BULLET and r.get("floor") in (4, 5)]
+    duo = {action: probes.count(action) for action in ("owner_left", "owner_right", "wheel_probe")}
     return {**counts, "formation_number": summary.get("formation_number"),
+            **({"duo": duo} if any(duo.values()) else {}),
             "retained": sum(r.get("action") == "retained" for r in rows),
             "bar_unconfirmed": sum(r.get("action") == "bar_unconfirmed" for r in rows)}
 
