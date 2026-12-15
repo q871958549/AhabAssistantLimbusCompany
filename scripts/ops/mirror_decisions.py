@@ -23,6 +23,7 @@ class DecisionLedger:
     def __init__(self, run_dir: Path):
         self.path = run_dir / FILE
         self.floors: dict[int, dict] = {}
+        self.last_keyword_target: str | None = None
         self._save()
 
     def _save(self):
@@ -57,6 +58,8 @@ class DecisionLedger:
             visit = row["shops"][-1]
             if action == "shop_close":
                 visit.update(exit=_balance(fields["amount"]), returned=True)
+                if visit.get("keyword_requests") and visit["exit"] is not None:
+                    self.last_keyword_target = visit["keyword_requests"][-1]
             elif action == "fusion_prompt":
                 # A prompt is not a debit or proof that the chosen recipe was produced.
                 prompt = {key: fields.get(key) for key in ("method", "recipe", "gift")}
@@ -80,6 +83,15 @@ class DecisionLedger:
             elif action in DEBIT_KINDS:
                 before, after = _balance(fields.get("before")), _balance(fields.get("after"))
                 quote = fields.get("quote") if action in ("normal_refresh", "keyword_refresh", "enhance", *RECOVERY_KINDS) else None
+                # Record only the requested keyword tied to a verified roll,
+                # never the presence or acquisition of a corresponding gift.
+                choice = fields.get("selection")
+                if (action == "keyword_refresh" and isinstance(choice, dict)
+                        and choice.get("requested_system") in ("bleed", "charge")):
+                    from module.expert.gift_routes import confirmed_keyword_roll
+
+                    if confirmed_keyword_roll(before, after, quote, fields.get("shelf_changed")):
+                        visit.setdefault("keyword_requests", []).append(choice["requested_system"])
                 if (action in ("normal_refresh", "keyword_refresh") and fields.get("shelf_changed") is True
                         and _balance(quote) == 0 and before is not None and after == before):
                     key = "free_keyword_refreshes" if action == "keyword_refresh" else "free_refreshes"
@@ -276,7 +288,7 @@ def _compact(floors: list[dict], *, all_floors: bool = False) -> list[dict]:
                 visit = {k: shop[k] for k in ("entry", "exit", "returned", "unconfirmed")}
                 if shop.get("unconfirmed_actions"):
                     visit["unconfirmed_actions"] = shop["unconfirmed_actions"]
-                for key in ("free_refreshes", "free_keyword_refreshes"):
+                for key in ("free_refreshes", "free_keyword_refreshes", "keyword_requests"):
                     if shop.get(key):
                         visit[key] = shop[key]
                 if shop.get("fusion_prompts"):

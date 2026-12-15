@@ -1123,7 +1123,9 @@ def test_buy_gifts_alternates_keyword_refresh_for_dual_system(monkeypatch) -> No
     fake_auto.screenshot = _make_shelf_img(draw_arrow=False, fill=200)
     fake_auto.find_map["mirror/shop/refresh_keyword_assets.png"] = [(800, 100)]
     fake_auto.find_map["mirror/shop/keyword/keyword_burn.png"] = [(500, 250)]
+    fake_auto.click_map["mirror/shop/keyword/keyword_burn.png"] = [True]
     fake_auto.find_map["mirror/shop/keyword/keyword_bleed.png"] = [(600, 250)]
+    fake_auto.click_map["mirror/shop/keyword/keyword_bleed.png"] = [True]
     fake_auto.click_map["mirror/shop/refresh_keyword_confirm_assets.png"] = [True, True]
     fake_auto.find_map["mirror/shop/refresh_keyword_confirm_assets.png"] = [None]
     monkeypatch.setattr(shop, "replacement_skill", lambda: None)
@@ -1312,7 +1314,9 @@ def test_buy_gifts_scales_refreshes_when_rich_and_keeps_reserve(monkeypatch) -> 
     fake_auto.screenshot = _make_shelf_img(draw_arrow=False, fill=200)
     fake_auto.find_map["mirror/shop/refresh_keyword_assets.png"] = [(800, 100)]
     fake_auto.find_map["mirror/shop/keyword/keyword_burn.png"] = [(500, 250)]
+    fake_auto.click_map["mirror/shop/keyword/keyword_burn.png"] = [True]
     fake_auto.find_map["mirror/shop/keyword/keyword_bleed.png"] = [(600, 250)]
+    fake_auto.click_map["mirror/shop/keyword/keyword_bleed.png"] = [True]
     fake_auto.click_map["mirror/shop/refresh_keyword_confirm_assets.png"] = [True] * 6
     fake_auto.find_map["mirror/shop/refresh_keyword_confirm_assets.png"] = [None]
 
@@ -2013,7 +2017,9 @@ def test_endless_rich_shop_buys_fodder_with_reserve_and_relaxes_refreshes(monkey
     fake_auto.click_map["mirror/shop/purchase_assets.png"] = [True] * 3
     fake_auto.find_map["mirror/shop/refresh_keyword_assets.png"] = [(800, 100)]
     fake_auto.find_map["mirror/shop/keyword/keyword_bleed.png"] = [(500, 250)]
+    fake_auto.click_map["mirror/shop/keyword/keyword_bleed.png"] = [True]
     fake_auto.find_map["mirror/shop/keyword/keyword_slash.png"] = [(600, 250)]
+    fake_auto.click_map["mirror/shop/keyword/keyword_slash.png"] = [True]
     fake_auto.click_map["mirror/shop/refresh_keyword_confirm_assets.png"] = [True] * 12
     fake_auto.find_map["mirror/shop/refresh_keyword_confirm_assets.png"] = [None]
 
@@ -2127,7 +2133,9 @@ def test_infinity_keyword_refresh_matches_purchase_unlock_and_budget(monkeypatch
     auto.screenshot = _make_shelf_img(draw_arrow=False, fill=200)
     auto.find_map["mirror/shop/refresh_keyword_assets.png"] = [(800, 100)]
     auto.find_map["mirror/shop/keyword/keyword_burn.png"] = [(500, 250)]
+    auto.click_map["mirror/shop/keyword/keyword_burn.png"] = [True]
     auto.find_map["mirror/shop/keyword/keyword_bleed.png"] = [(600, 250)]
+    auto.click_map["mirror/shop/keyword/keyword_bleed.png"] = [True]
     auto.click_map["mirror/shop/refresh_keyword_confirm_assets.png"] = [True]
     for fused, buy, quote, expected in (
         (False, 1, "180", ["burn", "burn"]),
@@ -2641,6 +2649,7 @@ def test_keyword_refresh_measures_balance_before_skill_selection(monkeypatch, tm
     auto.screenshot = _make_shelf_img(draw_arrow=False, fill=200)
     auto.find_map["mirror/shop/refresh_keyword_assets.png"] = [(800, 100)]
     auto.find_map["mirror/shop/keyword/keyword_burn.png"] = [(500, 250)]
+    auto.click_map["mirror/shop/keyword/keyword_burn.png"] = [True]
     auto.click_map["mirror/shop/refresh_keyword_confirm_assets.png"] = [True]
     cost = [520]
     monkeypatch.setattr(shop, "_get_cost", lambda **kw: cost[0])
@@ -2672,6 +2681,7 @@ def test_farm_rechecks_current_budget_for_bonus_refreshes(monkeypatch, tmp_path,
     auto.screenshot = _make_shelf_img(draw_arrow=False, fill=200)
     auto.find_map["mirror/shop/refresh_keyword_assets.png"] = [(800, 100)]
     auto.find_map["mirror/shop/keyword/keyword_burn.png"] = [(500, 250)]
+    auto.click_map["mirror/shop/keyword/keyword_burn.png"] = [True]
     auto.click_map["mirror/shop/refresh_keyword_confirm_assets.png"] = [True]
     auto.find_map["mirror/shop/refresh_assets.png"] = [(700, 100)]
     clicks, prices = [], []
@@ -2709,6 +2719,97 @@ def test_normal_refresh_unchanged_shelf_has_no_confirmed_charge(monkeypatch, tmp
     assert visit["unconfirmed"] == 1 and "normal_refresh" not in visit
 
 
+@pytest.mark.parametrize("case", ["free", "paid", "missing", "late", "slow_close", "pending", "no_change", "near"])
+def test_dual_refresh_single_roll_has_one_confirmation_and_a_verified_target(monkeypatch, tmp_path, case):
+    from scripts.ops.mirror_decisions import compact_decisions
+
+    mod, shop, auto, _, actions, _ = _load_in_shop(monkeypatch)
+    book = _track_shop(shop, auto, tmp_path, 500)
+    shop._decision_floor = 2
+    book.record(2, "shop_open", amount=500)
+    shop.system, shop.second_system_select, shop.second_system_setting = "bleed", "charge", 1
+    shop.endless_rich_shop = True
+    shop.expert_advisor.owned_gifts = ["虔诚", "烟霾与铁丝网"] if case == "near" else []
+    shop.max_keyword_refresh = 1
+    shop.skill_replacement = False
+    auto.screenshot = _make_shelf_img(draw_arrow=False, fill=210)
+    auto.find_map["mirror/shop/refresh_keyword_assets.png"] = [(800, 100)]
+    for system in ("bleed", "charge"):
+        target = f"mirror/shop/keyword/keyword_{system}.png"
+        auto.find_map[target] = [(500, 250)]
+        auto.click_map[target] = [False, True] if case == "late" else [case != "missing"]
+    confirm = "mirror/shop/refresh_keyword_confirm_assets.png"
+    auto.click_map[confirm] = [True]
+    if case in ("slow_close", "pending"):
+        auto.find_map[confirm] = [(610, 310), None if case == "slow_close" else (610, 310)]
+    price = 50 if case == "paid" else 0
+    monkeypatch.setattr(mod, "_refresh_quote", lambda *a: price)
+    monkeypatch.setattr(shop, "_visible_shelf_balance", lambda: 500-price)
+
+    def refresh():
+        if confirm in actions and case != "no_change":
+            auto.screenshot = auto.screenshot.copy()
+            auto.screenshot.paste((70, 40, 20), (480, 180, 860, 280))
+        return True
+
+    monkeypatch.setattr(mod, "retry", refresh)
+    shop.buy_gifts()
+    assert actions.count(confirm) == int(case != "missing")
+    requested = "bleed" if case == "near" else "charge"
+    assert [p for p in actions if "/keyword/" in p] == [
+        f"mirror/shop/keyword/keyword_{requested}.png"] * (2 if case in ("late", "missing") else 1)
+    visit = compact_decisions(tmp_path)[-1]["shops"][0]
+    confirmed = case not in ("missing", "pending", "no_change")
+    assert visit.get("keyword_requests", []) == ([requested] if confirmed else [])
+    assert visit["unconfirmed"] == int(case in ("pending", "no_change"))
+    assert not visit["purchase"]["count"]
+    assert "keyword_refresh" not in visit or visit["keyword_refresh"] == {"count": 1, "spent": 50}
+
+
+@pytest.mark.parametrize("condition", ["two_free", "unknown", "static", "wrong_charge", "missing_option"])
+def test_verified_dual_roll_alternates_without_repeating_an_uncertain_purchase(monkeypatch, tmp_path, condition):
+    from scripts.ops.mirror_decisions import compact_decisions
+
+    mod, shop, auto, clicks, actions, _ = _load_in_shop(monkeypatch)
+    book = _track_shop(shop, auto, tmp_path, 800)
+    book.record(1, "keyword_refresh", before=800, after=800, quote=0, shelf_changed=True,
+                selection={"requested_system": "bleed"})
+    book.record(1, "shop_close", amount=800)
+    book.record(3, "shop_open", amount=800)
+    shop._decision_floor = 3
+    shop.system, shop.second_system_select, shop.second_system_setting = "bleed", "charge", 1
+    shop.endless_rich_shop = True
+    shop.expert_advisor.owned_gifts = []
+    shop.max_keyword_refresh = 2
+    shop.skill_replacement = False
+    auto.screenshot = _make_shelf_img(draw_arrow=False, fill=210)
+    auto.find_map["mirror/shop/refresh_keyword_assets.png"] = [(800, 100)]
+    for target in ("charge", "bleed"):
+        asset = f"mirror/shop/keyword/keyword_{target}.png"
+        auto.find_map[asset] = [(500, 250)]
+        auto.click_map[asset] = [condition != "missing_option"]
+    confirm = "mirror/shop/refresh_keyword_confirm_assets.png"
+    auto.click_map[confirm] = [True]
+    monkeypatch.setattr(mod, "_refresh_quote", lambda *a: 50 if condition == "wrong_charge" else 0)
+    monkeypatch.setattr(shop, "_get_cost", lambda **kw: 800)
+    monkeypatch.setattr(shop, "_visible_shelf_balance",
+                        lambda: {"unknown": None, "wrong_charge": 740}.get(condition, 800))
+
+    def refresh():
+        if confirm in actions and condition != "static":
+            auto.screenshot = auto.screenshot.copy()
+            color = (70, 40, 20) if actions.count(confirm) == 1 else (200, 150, 170)
+            auto.screenshot.paste(color, (480, 180, 860, 280))
+        return True
+
+    monkeypatch.setattr(mod, "retry", refresh)
+    shop.buy_gifts()
+    assert len(clicks) == (2 if condition == "two_free" else 1)
+    assert actions.count(confirm) == {"two_free": 2, "missing_option": 0}.get(condition, 1)
+    visit = compact_decisions(tmp_path)[-1]["shops"][0]
+    assert visit.get("keyword_requests", []) == (["charge", "bleed"] if condition == "two_free" else [])
+
+
 @pytest.mark.parametrize("outcome", ["changed", "fade", "same", "missing_balance", "not_submitted"])
 def test_free_keyword_refresh_needs_new_stock_after_confirmation(monkeypatch, tmp_path, outcome):
     from scripts.ops.mirror_decisions import compact_decisions
@@ -2720,6 +2821,7 @@ def test_free_keyword_refresh_needs_new_stock_after_confirmation(monkeypatch, tm
     auto.screenshot = _make_shelf_img(draw_arrow=False, fill=210)
     auto.find_map["mirror/shop/refresh_keyword_assets.png"] = [(800, 100)]
     auto.find_map["mirror/shop/keyword/keyword_burn.png"] = [(500, 250)]
+    auto.click_map["mirror/shop/keyword/keyword_burn.png"] = [True]
     confirm = "mirror/shop/refresh_keyword_confirm_assets.png"
     auto.click_map[confirm] = [outcome != "not_submitted"]
     monkeypatch.setattr(mod, "_refresh_quote", lambda *a: 0)
@@ -2753,6 +2855,7 @@ def test_keyword_refresh_does_not_repeat_when_dialog_is_leaving(monkeypatch, tmp
     auto.screenshot = _make_shelf_img(draw_arrow=False, fill=200)
     auto.find_map["mirror/shop/refresh_keyword_assets.png"] = [(800, 100)]
     auto.find_map["mirror/shop/keyword/keyword_burn.png"] = [(500, 250)]
+    auto.click_map["mirror/shop/keyword/keyword_burn.png"] = [True]
     confirm = "mirror/shop/refresh_keyword_confirm_assets.png"
     auto.find_map[confirm] = [(610, 310), None]
     auto.click_map[confirm] = [True]

@@ -979,6 +979,22 @@ class Shop:
             return []
         return [name for name in must_be_abandoned if "grand_welcome" in name]
 
+    @staticmethod
+    def _submit_keyword_refresh(keyword: str) -> bool:
+        """A delayed dialog transition is not permission to submit a new refresh."""
+        option = f"mirror/shop/keyword/keyword_{keyword}.png"
+        confirm = "mirror/shop/refresh_keyword_confirm_assets.png"
+        if not auto.click_element(option, take_screenshot=True):
+            auto.sleep(0.4)
+            if not auto.click_element(option, take_screenshot=True):
+                return False
+        auto.sleep(0.4)
+        if auto.click_element(confirm, take_screenshot=True):
+            return True
+        # No confirmation was sent. A second read can catch a fading-in checkmark.
+        auto.sleep(0.4)
+        return bool(auto.find_element(confirm, take_screenshot=True) and auto.click_element(confirm))
+
     def buy_gifts(self):
         scale = cfg.set_win_size / 1440
 
@@ -1283,12 +1299,16 @@ class Shop:
         eff_norm_max = self.max_normal_refresh
         endless_rich = bool(getattr(self, "endless_rich_shop", False))
         dual_order = None
+        roll_order = None
         if (endless_rich and self.system == "bleed" and self.second_system and self.second_system_select == "charge"
                 and self.second_system_setting == 1 and self.second_system_action[1] and not self.shopping_strategy):
-            from module.expert.gift_routes import keyword_order
+            from module.expert.gift_routes import confirmed_keyword_roll, keyword_order, refresh_order
 
             # Freeze the order for this visit so alternation cannot refresh the same keyword twice.
-            dual_order = keyword_order(getattr(advisor, "owned_gifts", None) or [])
+            observed = getattr(advisor, "owned_gifts", None) or []
+            dual_order = keyword_order(observed)
+            ledger = getattr(advisor, "decision_ledger", None)
+            roll_order = refresh_order(observed, self._decision_floor, getattr(ledger, "last_keyword_target", None))
         upgrade_reserve = 0
         max_outer_passes = 16 if endless_rich else 10
         outer_passes = 0
@@ -1379,7 +1399,7 @@ class Shop:
                 secondary_ready = self.second_system and (
                     not endless_rich or (self.second_system_action[1] and (self.second_system_setting == 1 or self.fuse_IV))
                 )
-                refresh_kw = dual_order[keyword_refresh_count % 2] if dual_order else (
+                refresh_kw = roll_order[keyword_refresh_count % 2] if roll_order else (
                     self.second_system_select
                     if (secondary_ready and keyword_refresh_count % 2 == 1)
                     else self.system
@@ -1409,47 +1429,25 @@ class Shop:
                     )
                     if not has_kw_modal:
                         keyword_refresh_exhausted = True
-                        auto.mouse_click_blank(times=1)
+                        if not auto.find_element("mirror/shop/shop_coins_assets.png", model="clam"):
+                            break
                     else:
-                        auto.click_element(
-                            f"mirror/shop/keyword/keyword_{refresh_kw}.png",
-                            take_screenshot=True,
-                        )
-                        auto.sleep(0.4)
-                        submitted = auto.click_element(
-                            "mirror/shop/refresh_keyword_confirm_assets.png", take_screenshot=True
-                        )
-                        for _ in range(3):
-                            if auto.find_element(
-                                "mirror/shop/refresh_keyword_confirm_assets.png",
-                                take_screenshot=True,
-                            ):
-                                auto.sleep(0.4)
-                                if not auto.find_element(
-                                    "mirror/shop/refresh_keyword_confirm_assets.png", take_screenshot=True
-                                ):
-                                    break
-                                log.debug("关键词刷新确认未生效，重试中")
-                                auto.click_element(
-                                    f"mirror/shop/keyword/keyword_{refresh_kw}.png",
-                                )
-                                auto.sleep(0.4)
-                                clicked = auto.click_element(
-                                    "mirror/shop/refresh_keyword_confirm_assets.png",
-                                    take_screenshot=True,
-                                )
-                                submitted = submitted or clicked
-                            else:
-                                break
+                        submitted = self._submit_keyword_refresh(refresh_kw)
+                        if not submitted:
+                            log.warning("关键词选择或确认未命中，停止本次刷新")
+                            break
                         keyword_refresh_count += 1
-                        auto.mouse_click_blank(times=1)
+                        confirm = "mirror/shop/refresh_keyword_confirm_assets.png"
                         auto.sleep(1.5)
                         if retry() is False:
                             raise self.RestartGame()
                         # retry() has just captured the next frame. Read before
                         # a possible skill change can affect the same balance.
-                        pending = auto.find_element("mirror/shop/refresh_keyword_confirm_assets.png")
-                        if self._decision_floor is not None and submitted:
+                        pending = auto.find_element(confirm)
+                        if pending:
+                            auto.sleep(0.4)
+                            pending = auto.find_element(confirm, take_screenshot=True)
+                        if self._decision_floor is not None:
                             after = None if pending else self._visible_shelf_balance()
                             changed = False
                             if free_shelf is not None and after == my_remaining_money:
@@ -1457,7 +1455,11 @@ class Shop:
                                 roi = (round(.42 * w), round(.30 * h), round(.92 * w), round(.72 * h))
                                 changed = _list_changed(free_shelf, auto.screenshot, roi)
                             self._record_debit("keyword_refresh", my_remaining_money, after,
-                                               quote=kw_price, shelf_changed=changed)
+                                               quote=kw_price, shelf_changed=changed,
+                                               selection={"requested_system": refresh_kw} if roll_order else None)
+                            if roll_order and not confirmed_keyword_roll(my_remaining_money, after, kw_price, changed):
+                                # Do not spend another roll on an unchanged or unreadable shelf.
+                                break
                         if pending:
                             break
                         if self.skill_replacement and self.replacement < 3:

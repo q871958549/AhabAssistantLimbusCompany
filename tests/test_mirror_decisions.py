@@ -19,6 +19,27 @@ from scripts.ops.mirror_decisions import (
 from scripts.ops.mirror_state import write_json
 
 
+@pytest.mark.parametrize("quote,balance,changed,expected", [
+    (0, 600, True, True), (0, 600, False, False), (0, 550, True, False),
+    (50, 550, False, True), (60, 550, False, False), (None, 550, False, False), (30, None, False, False),
+])
+def test_keyword_target_needs_a_reconciled_roll_not_just_the_selection(tmp_path, quote, balance, changed, expected):
+    book = DecisionLedger(tmp_path)
+    book.record(1, "shop_open", amount=600)
+    book.record(1, "keyword_refresh", before=600, after=balance, quote=quote, shelf_changed=changed,
+                selection={"requested_system": "charge"})
+    assert book.last_keyword_target is None
+    book.record(1, "shop_close", amount=balance)
+    visit = compact_decisions(tmp_path)[0]["shops"][0]
+    assert visit.get("keyword_requests", []) == (["charge"] if expected else [])
+    assert book.last_keyword_target == ("charge" if expected else None)
+    book.record(2, "shop_open", amount=1200)
+    book.record(2, "keyword_refresh", before=1200, after=1200, quote=0, shelf_changed=True,
+                selection={"requested_system": "bleed"})
+    book.record(2, "shop_close", amount=None)
+    assert book.last_keyword_target == ("charge" if expected else None)
+
+
 def test_same_floor_revive_cost_requires_chosen_pack_map_and_matching_receipts(tmp_path):
     loop_dir = tmp_path / "mirror_loop"
     current = loop_dir / "run_20261215_045959"

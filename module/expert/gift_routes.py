@@ -46,6 +46,25 @@ def keyword_order(observed: list[str]) -> tuple[str, str]:
     return "bleed", "charge"
 
 
+def refresh_order(observed: list[str], floor: int | None, previous: str | None) -> tuple[str, str]:
+    """Rotate the first roll across short visits, without reordering visible purchases."""
+    view = core_progress(observed)
+    if (type(floor) is not int or not 1 <= floor <= 15
+            or any(len(v["unseen"]) < 2 for v in view.values())):
+        return keyword_order(observed)
+    # An earlier runner may have no keyword history. Even floors give the
+    # secondary recipe a turn until a confirmed refresh is available.
+    if previous == "bleed" or (previous is None and floor % 2 == 0):
+        return "charge", "bleed"
+    return "bleed", "charge"
+
+
+def confirmed_keyword_roll(before: int | None, after: int | None, quote: int | None, changed: bool) -> bool:
+    """Verify the roll, not its results. A free roll also needs a different shelf."""
+    return (all(type(x) is int and 0 <= x <= 99999 for x in (before, after, quote))
+            and before - after == quote and (quote > 0 or changed is True))
+
+
 def missing_pack_materials(observed: list[str], offers: list[list[dict]]) -> list[list[str]]:
     """Names on eligible cards are hints only. Never mutate the acquisition ledger."""
     view = core_progress(observed)

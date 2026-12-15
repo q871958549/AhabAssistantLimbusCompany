@@ -122,6 +122,22 @@ def test_material_history_guides_order_but_does_not_grant_a_core():
     assert core_progress(["虔诚"])["血雾"]["unseen"] == MIST[:2]
 
 
+@pytest.mark.parametrize("seen,floor,previous,first", [
+    ([], 1, None, "bleed"), ([], 2, None, "charge"), ([], 3, "bleed", "charge"),
+    ([], 2, "charge", "bleed"), (T1[:2], 3, "charge", "charge"),
+    (MIST[:1] + DEVOTION, 2, "bleed", "bleed"), (MIST, 1, None, "charge"),
+    (T1, 2, "bleed", "bleed"), (["血雾"], 1, "charge", "charge"),
+    (["第一类永动机"], 2, "bleed", "bleed"), ([], None, "bleed", "bleed"),
+    ([], 16, None, "bleed"), (T1[:2] + MIST[:2] + DEVOTION[:1], 2, None, "bleed"),
+])
+def test_dual_refresh_schedule_preserves_near_complete_recipes(seen, floor, previous, first):
+    from module.expert.gift_routes import refresh_order
+
+    order = refresh_order(seen, floor, previous)
+    assert order[0] == first
+    assert set(order) == {"bleed", "charge"}
+
+
 def test_only_exact_rewards_count_as_fusion_receipts():
     from scripts.ops.mirror_report import analyze
 
