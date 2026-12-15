@@ -195,8 +195,12 @@ class EventHandling:
             if not affinity.endswith("有利") or not .90 <= float(scores[-1]) <= 1:
                 return None
             if not mansion and question not in {"应该让谁去呢？", "让谁去交谈？", "让哪位罪人靠近？", "让哪位罪人带上礼物？"}:
-                if (len(words) != 2 or not all(.95 <= float(score) <= 1 for score in scores)
-                        or not re.fullmatch(r"(?:应该让谁|让谁|让哪位罪人)[一-鿿]{2,10}？", question)
+                if question == "让哪位罪人追击？" and (len(words) != 2 or affinity.startswith("必业")):
+                    if not cls._pursuit_icons(result, scale):
+                        return None
+                elif len(words) != 2 or not all(.95 <= float(score) <= 1 for score in scores):
+                    return None
+                if (not re.fullmatch(r"(?:应该让谁|让谁|让哪位罪人)[一-鿿]{2,10}？", question)
                         or any(k in question for k in ("消耗", "花费", "放弃", "扣除", "终止", "狂气", "支付", "领取"))):
                     return None
                 pair = cls._sinner_intro_pair(frame, scale, question, affinity)
@@ -239,6 +243,28 @@ class EventHandling:
         return question, affinity, clock
 
     @staticmethod
+    def _pursuit_icons(result, scale):
+        """Only the two icons left of the printed affinities may add OCR text."""
+        words, scores = result.txts, result.scores
+        if len(words) not in (2, 3) or not .95 <= float(scores[-1]) <= 1:
+            return False
+        boxes = np.asarray(result.boxes, dtype=float)
+        if boxes.shape != (len(words), 4, 2) or not np.isfinite(boxes).all():
+            return False
+        # Coordinates relative to the heading crop. At 720p OCR joins the
+        # icons and the affinity names. Both layouts still need a separate
+        # reading of the names, the question and the REC indicator.
+        x, y = (boxes[0] / scale).T
+        if not (210 <= x.min() <= 240 and 48 <= y.min() <= 78 and 106 <= y.max() <= 130):
+            return False
+        if len(words) == 3:
+            return (325 <= x.max() <= 348 and words[0] in ("沙业", "茶茶")
+                    and 0 < float(scores[0]) <= .75 and words[1] == "暴食/傲慢有利"
+                    and .95 <= float(scores[1]) <= 1)
+        return (635 <= x.max() <= 665 and words[0] == "必业暴食/傲慢有利"
+                and .94 <= float(scores[0]) <= 1)
+
+    @staticmethod
     def _sinner_intro_pair(frame, scale, question, affinity):
         """Verify a two-affinity check before any portraits have appeared."""
         from module.ocr import ocr
@@ -262,9 +288,13 @@ class EventHandling:
                 return ""
             return str(result.txts[0]).strip().replace("?", "？")
 
-        if label((1160, 244, 1270, 319)) != "REC" or label((1630, 325, 2150, 460)) != question:
+        pursuit = question == "让哪位罪人追击？"
+        # The flashing dot on this page can read as an extra O.
+        rec_box = (1176, 235, 1264, 324) if pursuit else (1160, 244, 1270, 319)
+        if label(rec_box) != "REC" or label((1630, 325, 2150, 460)) != question:
             return None
-        clean = label((1785, 245, 2120, 349)).replace(" ", "")
+        pair_box = (1792, 238, 2120, 343) if pursuit else (1785, 245, 2120, 349)
+        clean = label(pair_box).replace(" ", "")
         sin = r"(?:暴怒|色欲|怠惰|暴食|忧郁|傲慢|嫉妒)"
         if not re.fullmatch(f"{sin}/{sin}有利", clean) or not affinity.replace(" ", "").endswith(clean):
             return None

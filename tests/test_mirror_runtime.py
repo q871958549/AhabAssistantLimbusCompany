@@ -3344,6 +3344,53 @@ def test_unnamed_sinner_question_needs_both_readings_and_card(monkeypatch, case)
     assert event_handling.check_question(image) == ((title, pair, 1902) if case in {"ok", "icon"} else None)
 
 
+@pytest.mark.parametrize("state", [
+    "separate", "merged", "token", "wrong_area", "weak", "literal", "bad_box", "joined_elsewhere",
+    "missing_rec", "different", "wrong_pair", "busy", "purchase", "missing_time", "extra",
+])
+def test_pursuit_rechecks_icon_noise_against_both_printed_fields(monkeypatch, state):
+    import numpy as np
+
+    from module.ocr import ocr
+    from tasks.event import event_handling as e
+
+    frame = np.zeros((1440, 2560), np.uint8)
+    frame[338:378, 1532:2242] = 170
+    if state == "busy":
+        frame[550:920, 1550:2210] = 140
+    title, pair = "让哪位罪人追击？", "暴食/傲慢有利"
+
+    def recognize(crop):
+        width = crop.shape[1]
+        if width == 860:
+            merged = state in ("merged", "joined_elsewhere")
+            terms = ["必业"+pair, title] if merged else ["沙业", pair, title]
+            scores = [.943, .98] if merged else [.53, .98, .98]
+            if state == "extra":
+                terms.insert(0, "另一个选项")
+                scores.insert(0, .97)
+            if state in ("purchase", "token"):
+                terms[0] = "购买" if state == "purchase" else "另选"
+            if state == "literal":
+                scores[0] = .99
+            boxes = np.zeros((len(terms), 4, 2))
+            right = 650 if merged else 341
+            boxes[0] = [(227, 64), (right, 64), (right, 118), (227, 118)]
+            if state in ("wrong_area", "joined_elsewhere"):
+                boxes[0, :, 0] += 75
+            if state == "bad_box":
+                boxes[0, 0, 1] = np.nan
+            return SimpleNamespace(txts=terms, scores=scores, boxes=boxes)
+        word = {88: "RE" if state == "missing_rec" else "REC",
+                520: "让哪位罪人靠近？" if state == "different" else title,
+                328: "暴怒/傲慢有利" if state == "wrong_pair" else pair}[width]
+        return SimpleNamespace(txts=[word], scores=[.94 if state == "weak" and width == 328 else .99])
+
+    monkeypatch.setattr(ocr, "run", recognize)
+    monkeypatch.setattr(type(e), "intro_clock", staticmethod(lambda _: None if state == "missing_time" else 1378))
+    assert e.check_question(frame) == ((title, pair, 1378) if state in ("separate", "merged") else None)
+
+
 @pytest.mark.parametrize("case", ["ok", "masked", "narrow", "other", "wrong", "weak", "split", "clock", "unknown"])
 def test_choice_requires_exact_ink_and_independent_weak_pair(monkeypatch, case):
     import numpy as np
