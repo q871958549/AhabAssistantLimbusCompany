@@ -1,4 +1,4 @@
-use aalc_knowledge::{Archetype, KnowledgeBase};
+use aalc_knowledge::{gift::same_gift, Archetype, KnowledgeBase, SynthesisRecipe};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -23,6 +23,8 @@ pub struct ShopState {
     pub floor: u8,
     pub cost: u32,
     pub archetype: Archetype,
+    #[serde(default)]
+    pub secondary_archetype: Option<Archetype>,
     #[serde(default)]
     pub owned_gifts: Vec<String>,
     #[serde(default)]
@@ -68,10 +70,39 @@ pub struct ShopPlan {
     pub actions: Vec<ShopAction>,
 }
 
-fn matches_name(a: &str, b: &str) -> bool {
-    let al = a.trim().to_ascii_lowercase();
-    let bl = b.trim().to_ascii_lowercase();
-    !al.is_empty() && !bl.is_empty() && (al == bl || al.contains(&bl) || bl.contains(&al))
+/// Consume each ingredient once in the projected inventory. Only a real shop receipt
+/// can change the caller's observed gifts. Multiple passes allow intermediate recipes.
+fn plan_ready(recipes: &[&SynthesisRecipe], owned: &mut Vec<String>, actions: &mut Vec<ShopAction>) {
+    for _ in 0..recipes.len() {
+        let start = actions.len();
+        for r in recipes {
+            if r.ingredients.is_empty() || owned.iter().any(|g| same_gift(g, &r.result_name))
+                || actions.iter().any(|a| matches!(a, ShopAction::Synthesize { target_name, .. }
+                    if same_gift(target_name, &r.result_name))) {
+                continue;
+            }
+            let mut projected = owned.clone();
+            if r.ingredients.iter().all(|ing| {
+                if let Some(i) = projected.iter().position(|g| same_gift(g, ing)) {
+                    projected.swap_remove(i);
+                    true
+                } else {
+                    false
+                }
+            }) {
+                projected.push(r.result_name.clone());
+                *owned = projected;
+                actions.push(ShopAction::Synthesize {
+                    target_name: r.result_name.clone(),
+                    ingredients: r.ingredients.clone(),
+                    reason: format!("按当前规划可合成 T{} 饰品，执行前须核对配方", r.result_tier),
+                });
+            }
+        }
+        if actions.len() == start {
+            break;
+        }
+    }
 }
 
 pub fn plan_shop_actions(state: &ShopState, kb: &KnowledgeBase) -> ShopPlan {
@@ -87,22 +118,8 @@ pub fn plan_shop_actions(state: &ShopState, kb: &KnowledgeBase) -> ShopPlan {
     let mut remaining_cost = state.cost;
     let mut owned: Vec<String> = state.owned_gifts.clone();
     let mut actions: Vec<ShopAction> = Vec::new();
-    let recipes = kb.recipes_for_archetype(state.archetype);
-
-    // 1. Check ready-to-synthesize recipes before spending coin.
-    for recipe in &recipes {
-        if recipe.ingredients.is_empty() || owned.iter().any(|g| matches_name(g, &recipe.result_name)) {
-            continue;
-        }
-        if recipe.ingredients.iter().all(|ing| owned.iter().any(|g| matches_name(g, ing))) {
-            owned.push(recipe.result_name.clone());
-            actions.push(ShopAction::Synthesize {
-                target_name: recipe.result_name.clone(),
-                ingredients: recipe.ingredients.clone(),
-                reason: format!("素材已齐备，直接合成 T{} 核心饰品", recipe.result_tier),
-            });
-        }
-    }
+    let recipes = kb.recipes_for_team(state.archetype, state.secondary_archetype);
+    plan_ready(&recipes, &mut owned, &mut actions);
 
     // 2. Score shop items by recipe need, archetype synergy, clash bonus, and tier.
     let mut scored_items: Vec<(f64, &ShopItem, String)> = state
@@ -110,10 +127,7 @@ pub fn plan_shop_actions(state: &ShopState, kb: &KnowledgeBase) -> ShopPlan {
         .iter()
         .filter(|item| !item.owned && item.price <= remaining_cost)
         .filter_map(|item| {
-            let needed_recipe = recipes.iter().find(|r| {
-                !owned.iter().any(|g| matches_name(g, &r.result_name))
-                    && r.ingredients.iter().any(|ing| matches_name(ing, &item.name))
-            });
+            let needed_recipe = recipes.iter().find(|r| r.needs(&item.name, &owned));
             let meta = kb.find_gift(&item.name);
             let mut score = f64::from(item.tier.max(1)) * 6.0;
             let mut reason_parts = Vec::new();
@@ -126,6 +140,9 @@ pub fn plan_shop_actions(state: &ShopState, kb: &KnowledgeBase) -> ShopPlan {
                 if gift.archetype == state.archetype {
                     score += 24.0;
                     reason_parts.push("本体系强协同".to_string());
+                } else if Some(gift.archetype) == state.secondary_archetype {
+                    score += 18.0;
+                    reason_parts.push("第二体系契合".to_string());
                 } else if gift.archetype == Archetype::Universal {
                     score += 12.0 + gift.clash_power_bonus * 18.0;
                     reason_parts.push("泛用增益".to_string());
@@ -174,24 +191,7 @@ pub fn plan_shop_actions(state: &ShopState, kb: &KnowledgeBase) -> ShopPlan {
         });
     }
 
-    // Re-check synthesis after shopping!
-    for recipe in &recipes {
-        if recipe.ingredients.is_empty() || owned.iter().any(|g| matches_name(g, &recipe.result_name)) {
-            continue;
-        }
-        let already_planned = actions.iter().any(|act| matches!(act, ShopAction::Synthesize { target_name, .. } if matches_name(target_name, &recipe.result_name)));
-        if already_planned {
-            continue;
-        }
-        if recipe.ingredients.iter().all(|ing| owned.iter().any(|g| matches_name(g, ing))) {
-            owned.push(recipe.result_name.clone());
-            actions.push(ShopAction::Synthesize {
-                target_name: recipe.result_name.clone(),
-                ingredients: recipe.ingredients.clone(),
-                reason: format!("购入素材后集齐配方，合成 T{} 核心饰品", recipe.result_tier),
-            });
-        }
-    }
+    plan_ready(&recipes, &mut owned, &mut actions);
 
     // 3. Mid/Late game: enhance core clash-boosting or T4 gifts with leftover funds.
     if state.floor >= 6 {

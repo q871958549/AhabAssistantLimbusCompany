@@ -612,7 +612,10 @@ def _configure_mirror_team(base_team: Any, team_num: int, mode: str, *, hollow: 
         team.chosen_sinners = team.sinner_order.copy()
         team.defense_for_solo = team.defense_first_round = False
         team.avoid_skill_3 = team.prioritize_skill_3 = False
-        team.only_aggressive_fuse = team.do_not_system_fuse = False
+        # Skip the generic fixed recipe sweep on a one- or two-person team.
+        # Keep keyword fusion for the individual poise and sinking gifts.
+        team.only_aggressive_fuse = team.only_system_fuse = False
+        team.do_not_system_fuse = True
     elif team_num == 2:
         team.team_system = team.opening_items_system = 1  # Bleed
         team.second_system = True
@@ -1018,6 +1021,10 @@ def _run_cycle(args: argparse.Namespace) -> int:
     m.shop.expert_advisor = m.expert_advisor
     m.shop.farm_hard = args.mode == "farm_hard"
     m.shop.endless_rich_shop = args.mode == "endless_15f"
+    m.shop.hollow_farm = hollow
+    m.expert_advisor.hollow_farm = hollow
+    if m.shop.endless_rich_shop and team_num == 2 and m.shop.second_system and m.shop.second_system_setting == 1:
+        m.expert_advisor.secondary_archetype = m.shop.second_system_select
     m.settle_on_hopeless = True
     advisor_source = None
     if resume:

@@ -16,6 +16,8 @@ pub struct PackRankRequest {
     pub hard_mode: bool,
     pub archetype: Archetype,
     #[serde(default)]
+    pub secondary_archetype: Option<Archetype>,
+    #[serde(default)]
     pub owned_gifts: Vec<String>,
     pub candidates: Vec<PackCandidate>,
     #[serde(default)]
@@ -41,14 +43,13 @@ pub struct PackDecision {
 
 pub fn rank_theme_packs(req: &PackRankRequest, kb: &KnowledgeBase) -> PackDecision {
     let mult = floor_danger_multiplier(req.floor);
-    let recipes = kb.recipes_for_archetype(req.archetype);
-    let owned_lower: Vec<String> = req.owned_gifts.iter().map(|s| s.to_ascii_lowercase()).collect();
+    let recipes = kb.recipes_for_team(req.archetype, req.secondary_archetype);
 
     let mut ranked: Vec<ScoredPack> = req
         .candidates
         .iter()
         .map(|cand| {
-            let mut danger_penalty = 0.0;
+            let mut danger_penalty;
             let mut notes = Vec::new();
             if let Some(meta) = kb.pack_meta(&cand.name) {
                 danger_penalty = meta.base_danger * mult;
@@ -69,22 +70,17 @@ pub fn rank_theme_packs(req: &PackRankRequest, kb: &KnowledgeBase) -> PackDecisi
 
             let mut reward_bonus = 0.0;
             for reward in &cand.reward_gifts {
-                let rw_lower = reward.to_ascii_lowercase();
-                let owned = owned_lower.iter().any(|g| g.contains(&rw_lower));
+                let owned = req.owned_gifts.iter().any(|g| aalc_knowledge::gift::same_gift(g, reward));
                 if let Some(gift) = kb.find_gift(reward) {
                     if gift.archetype == req.archetype {
                         reward_bonus += if owned { 4.0 } else { 18.0 };
+                    } else if Some(gift.archetype) == req.secondary_archetype {
+                        reward_bonus += if owned { 3.0 } else { 14.0 };
                     } else if gift.archetype == Archetype::Universal {
                         reward_bonus += 8.0;
                     }
                 }
-                if !owned
-                    && recipes.iter().any(|r| {
-                        r.ingredients
-                            .iter()
-                            .any(|ing| ing.to_ascii_lowercase().contains(&rw_lower) || rw_lower.contains(&ing.to_ascii_lowercase()))
-                    })
-                {
+                if !owned && recipes.iter().any(|r| r.needs(reward, &req.owned_gifts)) {
                     reward_bonus += 26.0;
                     notes.push("含合成缺口素材");
                 }

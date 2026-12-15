@@ -204,7 +204,18 @@ def analyze(summary: dict, decisions: list[dict], *, settlement: dict | None = N
     if trial:
         notes.append(f"沿用正确出战队列 {trial['retained']} 次，未核实操作栏 {trial['bar_unconfirmed']} 次。"
                      "长按和技能图标变化分别记录，均不计作已施放。")
+    cores = {}
+    if (summary.get("mode") == "endless_15f" and summary.get("team") == 2
+            and summary.get("gift_systems") == ["bleed", "charge"]):
+        from module.expert.gift_routes import core_progress
+
+        cores = core_progress(summary.get("owned_gifts") or [])
+        for name, info in cores.items():
+            info["receipts"] = sum(1 for shop in shops for item in (shop.get("fusion_prompts") or [])
+                                   if isinstance(item, dict) and item.get("gift") == name)
+        notes.append("本段合成回执按实际产物计数，素材记录和配方选择均不能证明合成或战斗触发。")
     return {
+        **({"core_gifts": cores} if cores else {}),
         **({"farm_trial": trial} if trial else {}),
         **({"gift_systems": summary["gift_systems"]} if summary.get("gift_systems") else {}),
         "outcome": summary.get("outcome"),

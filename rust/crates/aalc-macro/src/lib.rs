@@ -45,6 +45,8 @@ mod tests {
     fn floor_13_trial_selector_avoids_coin_power_trap() {
         let kb = sample_kb();
         let req = TrialDecisionRequest {
+            secondary_archetype: None,
+            hollow_farm: false,
             floor: 13,
             archetype: Archetype::Poise,
             owned_gifts: vec![],
@@ -75,6 +77,7 @@ mod tests {
     fn shop_planner_buys_missing_ingredient_and_synthesizes_t4() {
         let kb = sample_kb();
         let state = ShopState {
+            secondary_archetype: None,
             floor: 4,
             cost: 420,
             archetype: Archetype::Poise,
@@ -109,6 +112,7 @@ mod tests {
     fn pack_ranker_avoids_lethal_pack_on_floor_13() {
         let kb = sample_kb();
         let req = PackRankRequest {
+            secondary_archetype: None,
             floor: 13,
             hard_mode: true,
             archetype: Archetype::Poise,
@@ -146,6 +150,7 @@ mod tests {
         )
         .unwrap();
         let req = PackRankRequest {
+            secondary_archetype: None,
             floor: 7,
             hard_mode: true,
             archetype: Archetype::Bleed,

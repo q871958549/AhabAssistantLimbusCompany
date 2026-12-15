@@ -1078,12 +1078,12 @@
     {
       "id": 9069,
       "name": "护腕",
-      "tier": 2,
+      "tier": 1,
       "archetype": "charge",
       "tags": [
         "charge"
       ],
-      "price": 180,
+      "price": 120,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -1338,13 +1338,13 @@
     {
       "id": 9089,
       "name": "锈蚀的笼头",
-      "tier": 2,
+      "tier": 1,
       "archetype": "bleed",
       "tags": [
         "bleed",
         "slash"
       ],
-      "price": 180,
+      "price": 120,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -1463,12 +1463,12 @@
     {
       "id": 9098,
       "name": "福袋",
-      "tier": 3,
+      "tier": 4,
       "archetype": "poise",
       "tags": [
         "poise"
       ],
-      "price": 280,
+      "price": 420,
       "enhanceable": true,
       "clash_power_bonus": 1.0,
       "damage_bonus": 1.0,
@@ -1477,10 +1477,12 @@
     {
       "id": 9099,
       "name": "物理屏蔽力场",
-      "tier": 2,
-      "archetype": "universal",
-      "tags": [],
-      "price": 180,
+      "tier": 3,
+      "archetype": "charge",
+      "tags": [
+        "charge"
+      ],
+      "price": 280,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -1489,12 +1491,12 @@
     {
       "id": 9100,
       "name": "第一类永动机",
-      "tier": 2,
+      "tier": 4,
       "archetype": "charge",
       "tags": [
         "charge"
       ],
-      "price": 180,
+      "price": 420,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -2575,12 +2577,12 @@
     {
       "id": 9179,
       "name": "追忆",
-      "tier": 2,
+      "tier": 3,
       "archetype": "poise",
       "tags": [
         "poise"
       ],
-      "price": 180,
+      "price": 280,
       "enhanceable": true,
       "clash_power_bonus": 1.0,
       "damage_bonus": 0.0,
@@ -5999,12 +6001,12 @@
     {
       "id": 19069,
       "name": "护腕+",
-      "tier": 2,
+      "tier": 1,
       "archetype": "charge",
       "tags": [
         "charge"
       ],
-      "price": 180,
+      "price": 120,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -6123,13 +6125,13 @@
     {
       "id": 19089,
       "name": "锈蚀的笼头+",
-      "tier": 2,
+      "tier": 1,
       "archetype": "bleed",
       "tags": [
         "bleed",
         "slash"
       ],
-      "price": 180,
+      "price": 120,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -6192,10 +6194,12 @@
     {
       "id": 19099,
       "name": "物理屏蔽力场+",
-      "tier": 2,
-      "archetype": "universal",
-      "tags": [],
-      "price": 180,
+      "tier": 3,
+      "archetype": "charge",
+      "tags": [
+        "charge"
+      ],
+      "price": 280,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -7408,12 +7412,12 @@
     {
       "id": 29069,
       "name": "护腕++",
-      "tier": 2,
+      "tier": 1,
       "archetype": "charge",
       "tags": [
         "charge"
       ],
-      "price": 180,
+      "price": 120,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -7532,13 +7536,13 @@
     {
       "id": 29089,
       "name": "锈蚀的笼头++",
-      "tier": 2,
+      "tier": 1,
       "archetype": "bleed",
       "tags": [
         "bleed",
         "slash"
       ],
-      "price": 180,
+      "price": 120,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -7601,10 +7605,12 @@
     {
       "id": 29099,
       "name": "物理屏蔽力场++",
-      "tier": 2,
-      "archetype": "universal",
-      "tags": [],
-      "price": 180,
+      "tier": 3,
+      "archetype": "charge",
+      "tags": [
+        "charge"
+      ],
+      "price": 280,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -8348,17 +8354,44 @@
       "result_id": 9070
     },
     {
-      "id": "recipe_lucky_pouch",
-      "result_name": "福袋",
+      "id": "recipe_reminiscence",
+      "result_name": "追忆",
       "result_tier": 3,
       "archetype": "poise",
       "ingredients": [
+        "追忆吊坠",
+        "某日的记忆"
+      ],
+      "priority": 101,
+      "min_floor": 1,
+      "result_id": 9179
+    },
+    {
+      "id": "recipe_lucky_pouch",
+      "result_name": "福袋",
+      "result_tier": 4,
+      "archetype": "poise",
+      "ingredients": [
         "四叶草",
-        "马蹄铁饰物"
+        "马蹄铁饰物",
+        "追忆"
       ],
       "priority": 99,
       "min_floor": 1,
       "result_id": 9098
+    },
+    {
+      "id": "recipe_devotion",
+      "result_name": "虔诚",
+      "result_tier": 3,
+      "archetype": "bleed",
+      "ingredients": [
+        "被扣留的颂歌",
+        "蜜拉卡"
+      ],
+      "priority": 101,
+      "min_floor": 1,
+      "result_id": 9161
     },
     {
       "id": "recipe_bloody_mist",
@@ -8366,12 +8399,27 @@
       "result_tier": 4,
       "archetype": "bleed",
       "ingredients": [
-        "红染棉花",
-        "烟霾与铁丝网"
+        "烟霾与铁丝网",
+        "锈蚀的笼头",
+        "虔诚"
       ],
       "priority": 100,
       "min_floor": 1,
       "result_id": 9090
+    },
+    {
+      "id": "recipe_t1_perpetual_motion",
+      "result_name": "第一类永动机",
+      "result_tier": 4,
+      "archetype": "charge",
+      "ingredients": [
+        "护腕",
+        "1B型八角螺栓",
+        "物理屏蔽力场"
+      ],
+      "priority": 100,
+      "min_floor": 1,
+      "result_id": 9100
     },
     {
       "id": "recipe_glimpse_of_flames",
@@ -8418,8 +8466,9 @@
       "result_tier": 4,
       "archetype": "sinking",
       "ingredients": [
-        "破碎罗盘",
-        "霜冻足迹"
+        "仲冬夜之噩梦",
+        "无头肖像",
+        "缠结的骨片"
       ],
       "priority": 95,
       "min_floor": 1,

@@ -641,7 +641,7 @@ def test_stage2_live_kb_recipes_and_pack_disambiguation(tmp_path: Path) -> None:
             "floor": 3,
             "cost": 450,
             "archetype": "bleed",
-            "owned_gifts": ["红染棉花"],
+            "owned_gifts": ["锈蚀的笼头", "虔诚"],
             "shop_items": [{"slot": 0, "name": "烟霾与铁丝网", "price": 180, "tier": 2, "owned": False}],
             "refresh_cost": 80,
             "free_refreshes": 1,

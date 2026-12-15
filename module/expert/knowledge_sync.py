@@ -26,6 +26,25 @@ _ARCHETYPE_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("blunt", ("打击技能", "打击伤害", "Blunt")),
 )
 
+# Fixed recipes are keyed to the localized gift names, never the icon alone.
+# Tier data is absent from the localized descriptions. Cross-checked against
+# https://limbuscompany.wiki.gg/wiki/Fusions and the game IDs in the local catalogue.
+_CORE_TIERS = {
+    "锈蚀的笼头": 1, "虔诚": 3, "血雾": 4,
+    "护腕": 1, "1B型八角螺栓": 2, "物理屏蔽力场": 3, "第一类永动机": 4,
+    "追忆": 3, "福袋": 4, "黑色乐谱": 4,
+}
+
+
+def _core_metadata(gift: dict[str, Any]) -> None:
+    name = gift["name"].rstrip("+")
+    if name in _CORE_TIERS:
+        tier = _CORE_TIERS[name]
+        gift.update(tier=tier, price={1: 120, 2: 180, 3: 280, 4: 420}[tier])
+    if name == "物理屏蔽力场":
+        gift.update(archetype="charge", tags=["charge"])
+
+
 _CURATED_RECIPES: tuple[dict[str, Any], ...] = (
     {
         "id": "recipe_lunar_memory",
@@ -46,12 +65,30 @@ _CURATED_RECIPES: tuple[dict[str, Any], ...] = (
         "min_floor": 1,
     },
     {
-        "id": "recipe_lucky_pouch",
-        "result_name": "福袋",
+        "id": "recipe_reminiscence",
+        "result_name": "追忆",
         "result_tier": 3,
         "archetype": "poise",
-        "ingredients": ["四叶草", "马蹄铁饰物"],
+        "ingredients": ["追忆吊坠", "某日的记忆"],
+        "priority": 101,
+        "min_floor": 1,
+    },
+    {
+        "id": "recipe_lucky_pouch",
+        "result_name": "福袋",
+        "result_tier": 4,
+        "archetype": "poise",
+        "ingredients": ["四叶草", "马蹄铁饰物", "追忆"],
         "priority": 99,
+        "min_floor": 1,
+    },
+    {
+        "id": "recipe_devotion",
+        "result_name": "虔诚",
+        "result_tier": 3,
+        "archetype": "bleed",
+        "ingredients": ["被扣留的颂歌", "蜜拉卡"],
+        "priority": 101,
         "min_floor": 1,
     },
     {
@@ -59,7 +96,16 @@ _CURATED_RECIPES: tuple[dict[str, Any], ...] = (
         "result_name": "血雾",
         "result_tier": 4,
         "archetype": "bleed",
-        "ingredients": ["红染棉花", "烟霾与铁丝网"],
+        "ingredients": ["烟霾与铁丝网", "锈蚀的笼头", "虔诚"],
+        "priority": 100,
+        "min_floor": 1,
+    },
+    {
+        "id": "recipe_t1_perpetual_motion",
+        "result_name": "第一类永动机",
+        "result_tier": 4,
+        "archetype": "charge",
+        "ingredients": ["护腕", "1B型八角螺栓", "物理屏蔽力场"],
         "priority": 100,
         "min_floor": 1,
     },
@@ -95,7 +141,7 @@ _CURATED_RECIPES: tuple[dict[str, Any], ...] = (
         "result_name": "黑色乐谱",
         "result_tier": 4,
         "archetype": "sinking",
-        "ingredients": ["破碎罗盘", "霜冻足迹"],
+        "ingredients": ["仲冬夜之噩梦", "无头肖像", "缠结的骨片"],
         "priority": 95,
         "min_floor": 1,
     },
@@ -407,6 +453,7 @@ def build_knowledge_base(llc_dir: Path | None = None) -> dict[str, Any]:
                 "damage_bonus": damage_bonus,
                 "summary": desc.splitlines()[0][:120] if desc else "",
             }
+            _core_metadata(gifts_by_id[gift_id])
 
     gifts = sorted(gifts_by_id.values(), key=lambda g: g["id"])
     name_to_id = {g["name"]: g["id"] for g in gifts}

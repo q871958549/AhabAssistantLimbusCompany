@@ -592,7 +592,7 @@
         "floor": 3,
         "cost": 480,
         "archetype": "bleed",
-        "owned_gifts": ["红染棉花"],
+        "owned_gifts": ["锈蚀的笼头", "虔诚"],
         "shop_items": [
           {
             "slot": 0,

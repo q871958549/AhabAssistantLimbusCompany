@@ -2921,3 +2921,33 @@ def test_free_refresh_requires_changed_shelf_and_visible_balance(monkeypatch, tm
     visit = compact_decisions(tmp_path)[0]["shops"][0]
     assert visit["free_refreshes"] == 1 and visit["unconfirmed"] == 2
     assert "normal_refresh" not in visit
+
+
+@pytest.mark.parametrize("seen,expected", [
+    (["护腕", "1B型八角螺栓"], [(720, 320), (540, 320)]),
+    (["虔诚", "锈蚀的笼头"], [(540, 320), (720, 320)]),
+    (["第一类永动机"], [(540, 320), (720, 320)]),
+])
+def test_dual_shop_uses_missing_materials_only_to_order_existing_targets(monkeypatch, seen, expected):
+    _, shop, auto, clicks, *_ = _load_in_shop(monkeypatch)
+    shop.endless_rich_shop = True
+    shop.system, shop.second_system_select, shop.second_system_setting = "bleed", "charge", 1
+    shop.expert_advisor = SimpleNamespace(owned_gifts=seen)
+    shop.max_normal_refresh = shop.max_keyword_refresh = 0
+    auto.screenshot = _make_shelf_img(draw_arrow=False, fill=210)
+    auto.find_map["mirror/shop/enhance_gifts/shop_bleed.png"] = [[(540, 320)]]
+    auto.find_map["mirror/shop/enhance_gifts/shop_charge.png"] = [[(720, 320)]]
+    monkeypatch.setattr(shop, "_get_cost", lambda **kw: 1000)
+    shop.buy_gifts()
+    assert clicks[:2] == expected
+    assert len(clicks) == 2
+
+
+def test_hollow_farm_protects_resource_gifts_even_with_default_discard_rules(monkeypatch):
+    mod, shop, *_ = _load_in_shop(monkeypatch)
+    monkeypatch.setattr(mod, "must_be_abandoned", ["mirror/shop/must_be_abandoned/leave1_grand_welcome.png",
+                                                   "mirror/shop/must_be_abandoned/leave2_oracle.png"])
+    assert len(shop._discard_templates()) == 2
+    shop.hollow_farm = True
+    assert shop._discard_templates() == ["mirror/shop/must_be_abandoned/leave2_oracle.png"]
+    assert any("grand_welcome" in p for p in shop._protected_templates())

@@ -1,4 +1,6 @@
-use aalc_knowledge::{evaluate_trial_threat, parse_trial_effects, Archetype, KnowledgeBase, TrialLedger};
+use aalc_knowledge::{
+    evaluate_trial_threat, parse_trial_effects, Archetype, KnowledgeBase, TrialEffect, TrialLedger,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -16,6 +18,10 @@ pub struct TrialChoiceOption {
 pub struct TrialDecisionRequest {
     pub floor: u8,
     pub archetype: Archetype,
+    #[serde(default)]
+    pub secondary_archetype: Option<Archetype>,
+    #[serde(default)]
+    pub hollow_farm: bool,
     #[serde(default)]
     pub owned_gifts: Vec<String>,
     #[serde(default)]
@@ -47,8 +53,7 @@ fn has_owned_badge(choice: &TrialChoiceOption) -> bool {
 }
 
 pub fn evaluate_trial_choices(req: &TrialDecisionRequest, kb: &KnowledgeBase) -> TrialDecisionResult {
-    let recipes = kb.recipes_for_archetype(req.archetype);
-    let owned_lower: Vec<String> = req.owned_gifts.iter().map(|s| s.to_ascii_lowercase()).collect();
+    let recipes = kb.recipes_for_team(req.archetype, req.secondary_archetype);
 
     let mut ranked: Vec<ScoredTrialChoice> = req
         .choices
@@ -56,6 +61,17 @@ pub fn evaluate_trial_choices(req: &TrialDecisionRequest, kb: &KnowledgeBase) ->
         .map(|choice| {
             let mut gift_value = f64::from(choice.gift_tier.max(1)) * 7.0;
             let mut tags = Vec::new();
+            let effects = parse_trial_effects(&choice.trial_text);
+            // A missing ingredient must not buy its way past the clash penalty.
+            let power_risk = (req.secondary_archetype.is_some() || req.hollow_farm)
+                && effects.iter().any(|effect| match effect {
+                    TrialEffect::CoinPower(v)
+                    | TrialEffect::FinalPower(v)
+                    | TrialEffect::ClashPower(v)
+                    | TrialEffect::BasePower(v) => *v > 0,
+                    TrialEffect::UnbreakableCoins | TrialEffect::Revive => true,
+                    _ => false,
+                });
 
             if let Some(meta) = kb.find_gift(&choice.gift_name) {
                 gift_value = f64::from(meta.tier.max(choice.gift_tier).max(1)) * 8.0
@@ -64,24 +80,22 @@ pub fn evaluate_trial_choices(req: &TrialDecisionRequest, kb: &KnowledgeBase) ->
                 if meta.archetype == req.archetype {
                     gift_value += 16.0;
                     tags.push("本体系契合");
+                } else if !power_risk && Some(meta.archetype) == req.secondary_archetype {
+                    gift_value += 12.0;
+                    tags.push("第二体系契合");
                 } else if meta.archetype == Archetype::Universal {
                     gift_value += 8.0;
                     tags.push("泛用加成");
                 }
             }
 
-            let gift_lower = choice.gift_name.to_ascii_lowercase();
-            let already_owned = !gift_lower.is_empty()
-                && (has_owned_badge(choice) || owned_lower.iter().any(|g| g.contains(&gift_lower)));
+            let already_owned = !choice.gift_name.trim().is_empty()
+                && (has_owned_badge(choice) || req.owned_gifts.iter()
+                    .any(|g| aalc_knowledge::gift::same_gift(g, &choice.gift_name)));
             let needed_for_recipe = !already_owned
-                && !gift_lower.is_empty()
-                && recipes.iter().any(|r| {
-                    r.ingredients
-                        .iter()
-                        .any(|ing| ing.to_ascii_lowercase().contains(&gift_lower) || gift_lower.contains(&ing.to_ascii_lowercase()))
-                });
+                && recipes.iter().any(|r| r.needs(&choice.gift_name, &req.owned_gifts));
 
-            if needed_for_recipe {
+            if needed_for_recipe && !power_risk {
                 gift_value += 28.0;
                 tags.push("缺口合成素材");
             } else if already_owned {
@@ -89,7 +103,24 @@ pub fn evaluate_trial_choices(req: &TrialDecisionRequest, kb: &KnowledgeBase) ->
                 tags.push("已持有仅作合成胚");
             }
 
-            let effects = parse_trial_effects(&choice.trial_text);
+            // Only Faust or Yi Sang and Meursault are fielded on this route.
+            // Five-person effects cannot activate. Preserve the same trial penalties.
+            if req.hollow_farm && req.archetype == Archetype::Poise {
+                match choice.gift_name.trim().trim_end_matches('+') {
+                    "福袋" | "追忆" | "黑色乐谱" | "缠结的骨片" => {
+                        gift_value = 0.0;
+                        tags.clear();
+                        tags.push("出战人数不足");
+                    }
+                    "锐利的针与线" | "盛情款待" | "石冢" | "撕裂的弹带"
+                        if !already_owned && !power_risk => {
+                        gift_value += 40.0;
+                        tags.push("空洞凶弹路线");
+                    }
+                    _ => {}
+                }
+            }
+
             let threat_penalty = evaluate_trial_threat(req.floor, &req.ledger, &effects);
             let net_score = gift_value - threat_penalty;
             let reason = if tags.is_empty() {

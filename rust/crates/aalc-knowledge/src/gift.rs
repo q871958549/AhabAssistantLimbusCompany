@@ -66,6 +66,20 @@ fn default_priority() -> u32 {
     50
 }
 
+/// An upgraded ingredient keeps its identity. A fragment of a different name never does.
+pub fn same_gift(a: &str, b: &str) -> bool {
+    let plain = |s: &str| s.trim().trim_end_matches('+').trim_end().to_ascii_lowercase();
+    let name = plain(a);
+    !name.is_empty() && name == plain(b)
+}
+
+impl SynthesisRecipe {
+    pub fn needs(&self, gift: &str, owned: &[String]) -> bool {
+        self.ingredients.iter().any(|ing| same_gift(ing, gift))
+            && !owned.iter().any(|g| same_gift(g, gift) || same_gift(g, &self.result_name))
+    }
+}
+
 fn default_min_floor() -> u8 {
     1
 }
@@ -114,6 +128,12 @@ impl KnowledgeBase {
                 return Some(found);
             }
         }
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(gift) = self.gifts.iter().find(|g| g.name.eq_ignore_ascii_case(trimmed)) {
+            return Some(gift);
+        }
         let lower = trimmed.to_ascii_lowercase();
         self.gifts
             .iter()
@@ -121,10 +141,14 @@ impl KnowledgeBase {
     }
 
     pub fn recipes_for_archetype(&self, archetype: Archetype) -> Vec<&SynthesisRecipe> {
+        self.recipes_for_team(archetype, None)
+    }
+
+    pub fn recipes_for_team(&self, primary: Archetype, secondary: Option<Archetype>) -> Vec<&SynthesisRecipe> {
         let mut matched: Vec<&SynthesisRecipe> = self
             .recipes
             .iter()
-            .filter(|r| r.archetype == archetype || r.archetype == Archetype::Universal)
+            .filter(|r| r.archetype == primary || Some(r.archetype) == secondary || r.archetype == Archetype::Universal)
             .collect();
         matched.sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.result_name.cmp(&b.result_name)));
         matched
@@ -148,5 +172,36 @@ impl KnowledgeBase {
             };
             match_field(&meta.keyword) || match_field(&meta.display_name)
         })
+    }
+}
+
+#[cfg(test)]
+mod recipe_tests {
+    use super::*;
+
+    #[test]
+    fn distinguishes_components_from_upgrades_and_similar_names() {
+        assert!(same_gift("护腕++", "护腕"));
+        assert!(!same_gift("追忆吊坠", "追忆"));
+        assert!(!same_gift("第一类永动机", "第五类永动机"));
+        assert!(!same_gift("++", ""));
+    }
+
+    #[test]
+    fn matching_a_second_keyword_never_repeats_universal_recipes() {
+        let kb = KnowledgeBase::from_json_str(
+            r#"{"recipes":[
+            {"id":"a","result_name":"common","archetype":"universal"},
+            {"id":"b","result_name":"mist","archetype":"bleed"},
+            {"id":"c","result_name":"t1","archetype":"charge","ingredients":["bolt"]}]}"#,
+        )
+        .unwrap();
+        let both = kb.recipes_for_team(Archetype::Bleed, Some(Archetype::Charge));
+        assert_eq!(both.len(), 3);
+        assert_eq!(kb.recipes_for_team(Archetype::Bleed, Some(Archetype::Bleed)).len(), 2);
+        let t1 = both.iter().find(|r| r.id == "c").unwrap();
+        assert!(t1.needs("bolt", &[]));
+        assert!(!t1.needs("bolt", &["T1".into()]));
+        assert!(!t1.needs("bolt", &["bolt+".into()]));
     }
 }

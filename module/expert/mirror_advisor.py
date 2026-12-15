@@ -102,6 +102,8 @@ class MirrorExpertAdvisor:
         coach: GeminiCoach | None = None,
     ) -> None:
         self.archetype = _normalize_archetype(archetype)
+        self.secondary_archetype: str | None = None
+        self.hollow_farm = False
         self.hard_mode = bool(hard_mode)
         self._engine = engine
         self._engine_failed = False
@@ -181,6 +183,8 @@ class MirrorExpertAdvisor:
         request = {
             "floor": max(1, int(floor or 1)),
             "archetype": self.archetype,
+            "secondary_archetype": self.secondary_archetype,
+            "hollow_farm": self.hollow_farm,
             "owned_gifts": list(self.owned_gifts),
             "ledger": dict(self.trial_ledger),
             "choices": [
@@ -300,6 +304,7 @@ class MirrorExpertAdvisor:
             "floor": resolved_floor,
             "hard_mode": bool(hard_mode),
             "archetype": self.archetype,
+            "secondary_archetype": self.secondary_archetype,
             "owned_gifts": list(self.owned_gifts),
             "refreshes_left": max(0, int(refreshes_left)),
             "candidates": [
@@ -504,6 +509,7 @@ class MirrorExpertAdvisor:
             "floor": resolved_floor,
             "cost": max(0, int(cost)),
             "archetype": self.archetype,
+            "secondary_archetype": self.secondary_archetype,
             "owned_gifts": list(self.owned_gifts),
             "shop_items": list(shop_items),
             "refresh_cost": max(0, int(refresh_cost)),

@@ -760,6 +760,7 @@ class Shop:
         self.max_keyword_refresh = team_setting.max_keyword_refresh
         self.max_normal_refresh = team_setting.max_normal_refresh
         self.farm_hard = False
+        self.hollow_farm = False
         self.ignore_shop = team_setting.ignore_shop  # 忽略的商店楼层
 
         self.aggressive_also_enhance = team_setting.aggressive_also_enhance  # 激进合成期间也升级饰品
@@ -953,6 +954,14 @@ class Shop:
                 return False
         return True
 
+    def _discard_templates(self) -> list[str]:
+        return [name for name in must_be_abandoned if not (self.hollow_farm and "grand_welcome" in name)]
+
+    def _protected_templates(self) -> list[str]:
+        if not self.hollow_farm:
+            return []
+        return [name for name in must_be_abandoned if "grand_welcome" in name]
+
     def buy_gifts(self):
         scale = cfg.set_win_size / 1440
 
@@ -1124,6 +1133,10 @@ class Shop:
                 _attempt_purchase_selected(reserve=min_reserve or 0)
 
         def _buy_team_gifts() -> None:
+            if dual_order:
+                for keyword in dual_order:
+                    _buy_system_gifts(keyword)
+                return
             if not self.shopping_strategy or self.shopping_strategy_select in (2, 4, 5):
                 _buy_system_gifts(self.system)
             if self.second_system and self.second_system_action[1]:
@@ -1262,6 +1275,13 @@ class Shop:
         eff_kw_max = self.max_keyword_refresh
         eff_norm_max = self.max_normal_refresh
         endless_rich = bool(getattr(self, "endless_rich_shop", False))
+        dual_order = None
+        if (endless_rich and self.system == "bleed" and self.second_system and self.second_system_select == "charge"
+                and self.second_system_setting == 1 and self.second_system_action[1] and not self.shopping_strategy):
+            from module.expert.gift_routes import keyword_order
+
+            # Freeze the order for this visit so alternation cannot refresh the same keyword twice.
+            dual_order = keyword_order(getattr(advisor, "owned_gifts", None) or [])
         upgrade_reserve = 0
         max_outer_passes = 16 if endless_rich else 10
         outer_passes = 0
@@ -1352,7 +1372,7 @@ class Shop:
                 secondary_ready = self.second_system and (
                     not endless_rich or (self.second_system_action[1] and (self.second_system_setting == 1 or self.fuse_IV))
                 )
-                refresh_kw = (
+                refresh_kw = dual_order[keyword_refresh_count % 2] if dual_order else (
                     self.second_system_select
                     if (secondary_ready and keyword_refresh_count % 2 == 1)
                     else self.system
@@ -1582,6 +1602,7 @@ class Shop:
                 return
 
             protect_list = [
+                *self._protected_templates(),
                 "mirror/shop/level_IV_gifts/lunar_memory.png",
                 f"mirror/shop/level_IV_gifts/{self.system}_level_IV.png",
                 "mirror/shop/must_be_abandoned/leave2_vestige2.png",
@@ -1728,7 +1749,7 @@ class Shop:
             gift_list = []
 
             # 获取无用饰品列表
-            for commodity in must_be_abandoned:
+            for commodity in self._discard_templates():
                 item = auto.find_element(commodity, find_type="image_with_multiple_targets")
                 if "white_gossypium" in commodity and "bleed" in self.shop_sell_list:
                     continue
@@ -2015,7 +2036,7 @@ class Shop:
 
             system_sell = False
 
-            for commodity in must_be_abandoned:
+            for commodity in self._discard_templates():
                 if auto.click_element(commodity):
                     auto.click_element(
                         "mirror/shop/enhance_and_fuse_and_sell_confirm_assets.png",
