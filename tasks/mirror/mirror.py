@@ -2216,7 +2216,8 @@ class Mirror:
         except Exception:
             return True
 
-    def _wait_for_event_transition(self, clock: int, scale: float, *, result: bool) -> tuple[str, str, int] | None:
+    def _wait_for_event_transition(self, clock: int, scale: float, *, result: bool,
+                                   allow_hint: bool = True) -> tuple[str, str, int] | None:
         """Return a page hint on a moving intro. This passive wait never sends input."""
         # One bounded wait per stage. The slowest observed REC advanced about
         # 0.14 seconds per real second. Leave early when the panel changes.
@@ -2238,14 +2239,14 @@ class Mirror:
                     return
                 # A question can appear while REC keeps moving. Reuse at most
                 # three clock samples instead of waiting out all 36 captures.
-                if (not result and step in (2, 11, 23)
+                if (allow_hint and not result and step in (2, 11, 23)
                         and not auto.find_element("event/choices_assets.png", model="clam")):
                     page = event_handling.check_question(auto.screenshot)
                     if page and type(page[2]) is int and page[2] == new_clock:
                         return page
                 clock = new_clock
 
-    def _record_intro_timeout(self, samples: list, extended: bool) -> None:
+    def _record_intro_timeout(self, samples: list, extended: bool, phase: str) -> None:
         """Only retain the final adjacent probe pair when normal recognition failed."""
         record = getattr(getattr(self, "expert_advisor", None), "record_stage", None)
         if (not callable(record) or len(samples) != 2 or samples[0][0] + 1 != samples[1][0]
@@ -2254,7 +2255,8 @@ class Mirror:
         for iteration, image in samples:
             try:
                 record(f"mirror_intro_timeout_f{self.floor}",
-                       {"floor": self.floor, "iteration": iteration, "extended": extended}, screenshot=image)
+                       {"floor": self.floor, "iteration": iteration, "extended": extended, "phase": phase},
+                       screenshot=image)
             except (OSError, ValueError, RuntimeError) as exc:
                 log.warning(f"事件识别画面未能保存，继续原恢复流程 {exc}")
                 return
@@ -2501,9 +2503,16 @@ class Mirror:
                 continue
 
             loop_count -= 1
+            idle_panel = skip_pos and not skip_is_active and not has_first_option and not has_choices_header
+            # Keep just the final pair from one uninterrupted idle period. An
+            # input above consumes an iteration without decrementing loop_count.
+            if (not idle_panel or loop_count == 6
+                    or (intro_samples and iteration - intro_samples[0][0] != 6 - loop_count)):
+                intro_samples.clear()
+            if idle_panel and loop_count in (6, 5) and hasattr(auto.screenshot, "save"):
+                intro_samples.append((iteration, auto.screenshot))
             # Require two matching scores and the movement cue for this page.
-            if (check_selected and not result_advanced and loop_count in (23, 22, 21, 6, 5, 4)
-                    and skip_pos and not skip_is_active and not has_first_option and not has_choices_header):
+            if check_selected and not result_advanced and loop_count in (23, 22, 21, 6, 5, 4) and idle_panel:
                 teaching = bool(advanced_page and advanced_page[:2] == event_handling.TEACHING_QUESTION)
                 result = (event_handling.completed_roll(auto.screenshot, teaching=True) if teaching
                           else event_handling.completed_roll(auto.screenshot))
@@ -2512,6 +2521,7 @@ class Mirror:
                         and not event_handling.pending_sinner_check(auto)
                         and auto.find_element("event/skip_assets.png", threshold=.81, model="clam")):
                     result_advanced = True
+                    intro_samples.clear()
                     auto.mouse_click_blank(coordinate=(round(35 * scale), round(315 * scale)), times=1)
                     log.info("已复核判定结果和画面变化，推进结果页后重新识别")
                     continue
@@ -2527,15 +2537,11 @@ class Mirror:
             needle = (advanced_page is not None and advanced_page[1] == "narration"
                       and advanced_page[0] == "".join(event_handling.NEEDLE_LINES))
             early_probe = intro_hint is not None and advanced_page is None and loop_count in (14, 13)
-            if loop_count == 6:
-                intro_samples.clear()
             probe_page = page_budget and (advanced_page is None or followup) and (
                 early_probe or loop_count in (23, 22, 6, 5))
             probe_story = teaching_story and page_budget and loop_count in (23, 22, 21, 6, 5, 4)
             if ((probe_story or (not check_selected and (probe_page or (needle and loop_count in (18, 17, 3, 2)))))
-                    and skip_pos and not skip_is_active and not has_first_option and not has_choices_header):
-                if loop_count in (6, 5) and advanced_page is None and hasattr(auto.screenshot, "save"):
-                    intro_samples.append((iteration, auto.screenshot))
+                    and idle_panel):
                 question = (event_handling.teaching_story(auto.screenshot) if probe_story
                             else event_handling.check_question(auto.screenshot))
                 # The hint never counts as one of the two fresh readings.
@@ -2552,6 +2558,7 @@ class Mirror:
                         and not event_handling.pending_sinner_check(auto)
                         and auto.find_element("event/skip_assets.png", threshold=.81, model="clam")):
                     advanced_page = (*question, event_chance)
+                    intro_samples.clear()
                     page_budget = 0 if needle else page_budget - 1
                     prior_question = None
                     auto.mouse_click_blank(coordinate=(round(35 * scale), round(315 * scale)), times=1)
@@ -2579,7 +2586,11 @@ class Mirror:
                     loop_count = 15
                     auto.model = "clam"
                     log.info("事件计时仍在前进，等待判定面板出现")
-                    intro_hint = self._wait_for_event_transition(clock, scale, result=check_selected)
+                    # Only a first page can use an early hint. A repeated line
+                    # after advancing must not cut the next animation short.
+                    intro_hint = self._wait_for_event_transition(
+                        clock, scale, result=check_selected,
+                        allow_hint=not check_selected and advanced_page is None and page_budget > 0)
                     continue
             if loop_count % 3 == 0:
                 log.debug(f"事件处理识别次数剩余{loop_count}次")
@@ -2593,8 +2604,11 @@ class Mirror:
                     if self._late_event_transition(scale):
                         log.info("事件等待结束时画面已切换，交回镜牢主循环")
                         break
-                if not check_selected and advanced_page is None:
-                    self._record_intro_timeout(intro_samples, extended_intro)
+                if check_selected:
+                    phase = "after_result" if result_advanced else "result"
+                else:
+                    phase = "after_page" if advanced_page is not None else "intro"
+                self._record_intro_timeout(intro_samples, extended_intro, phase)
                 log.error("无法解决事件,尝试回到初始界面")
                 back_init_menu()
                 break

@@ -3813,7 +3813,7 @@ def test_moving_event_can_wait_once_without_clicking_skip_or_returning_early(mon
     monkeypatch.setattr(mirror.event_handling, "intro_clock", lambda image: next(readings))
     monkeypatch.setattr(mirror, "retry", lambda: mirror.auto.take_screenshot())
     monkeypatch.setattr(run, "_wait_for_event_transition",
-                        lambda stamp, scale, *, result: waits.append((stamp, result)))
+                        lambda stamp, scale, *, result, allow_hint: waits.append((stamp, result)))
     monkeypatch.setattr(mirror, "back_init_menu", lambda: returning.append(len(frames)))
     run.event_handling()
     assert returning == ([] if expected is None else [expected])
@@ -4889,7 +4889,10 @@ def test_passive_event_wait_is_bounded_and_never_clicks(monkeypatch, condition, 
     assert len(frames) == count
 
 
-@pytest.mark.parametrize("case", ["timeout", "recovered", "missing_frame", "write_failure"])
+@pytest.mark.parametrize("case", [
+    "timeout", "recovered", "missing_frame", "write_failure", "after_page", "result", "after_result",
+    "late_input", "late_choice",
+])
 def test_timed_out_intro_preserves_only_the_last_unused_probe_pair(monkeypatch, case):
     from PIL import Image
 
@@ -4898,7 +4901,8 @@ def test_timed_out_intro_preserves_only_the_last_unused_probe_pair(monkeypatch, 
     run = object.__new__(mirror.Mirror)
     run.floor, run.progress_heartbeat, run.defense_for_solo = 5, None, False
     run.event_total_time = run.event_times = 0
-    frames, records, recovery = [], [], []
+    frames, records, recovery, advances, waits = [], [], [], [], []
+    result = case in {"result", "after_result"}
 
     def sample():
         frames.append(len(frames) + 1)
@@ -4908,32 +4912,48 @@ def test_timed_out_intro_preserves_only_the_last_unused_probe_pair(monkeypatch, 
     def find(name, **kw):
         if name == "event/skip_assets.png" and not (case == "missing_frame" and len(frames) == 41):
             return (2264, 1296)
+        if name == "event/perform_the_check_feature_assets.png":
+            return result and len(frames) == 1
+        return name == "event/choices_assets.png" and case == "late_choice" and len(frames) == 43
 
     def record(stage, metadata, screenshot):
         if case == "write_failure":
             raise OSError("full disk")
-        records.append((stage, metadata["floor"], screenshot.getpixel((0, 0))))
+        records.append((stage, metadata["phase"], screenshot.getpixel((0, 0))))
 
-    controller = SimpleNamespace(find_element=find, click_element=lambda *a, **kw: False,
+    controller = SimpleNamespace(find_element=find,
+                                 click_element=lambda name, **kw: case == "late_input" and len(frames) == 43
+                                 and name == "event/continue_assets.png",
+                                 mouse_click_blank=lambda **kw: advances.append(len(frames)),
                                  mouse_to_blank=lambda **kw: None)
     run.expert_advisor = SimpleNamespace(record_stage=record)
     monkeypatch.setattr(mirror, "auto", controller)
     monkeypatch.setattr(mirror, "retry", sample)
     monkeypatch.setattr(mirror, "back_init_menu", lambda: recovery.append(len(frames)))
     monkeypatch.setattr(run, "_is_event_skip_button_active", lambda *a: False)
-    monkeypatch.setattr(run, "_wait_for_event_transition", lambda *a, **kw: None)
+    monkeypatch.setattr(run, "_wait_for_event_transition", lambda *a, **kw: waits.append(kw))
     monkeypatch.setattr(run, "_late_event_transition", lambda *a: case == "recovered")
-    monkeypatch.setattr(mirror.event_handling, "intro_clock", lambda image: 500 + len(frames))
-    monkeypatch.setattr(mirror.event_handling, "check_question", lambda image: None)
+    monkeypatch.setattr(mirror.event_handling, "intro_clock", lambda image, **kw: 500 + len(frames))
+    monkeypatch.setattr(mirror.event_handling, "check_question", lambda image:
+                        ("故事", "narration", len(frames)) if case == "after_page" and len(frames) in (7, 8) else None)
+    monkeypatch.setattr(mirror.event_handling, "decision_event_handling", lambda: True)
+    monkeypatch.setattr(mirror.event_handling, "pending_sinner_check", lambda _: False)
+    monkeypatch.setattr(mirror.event_handling, "check_result_visible", lambda _: True)
+    monkeypatch.setattr(mirror.event_handling, "completed_roll",
+                        lambda image: (3, 2, len(frames)) if case == "after_result" else None)
+    monkeypatch.setattr(mirror.event_handling, "roll_advanced", lambda *a, **kw: True)
     run.event_handling()
-    assert recovery == ([] if case == "recovered" else [48])
-    assert records == ([("mirror_intro_timeout_f5", 5, 40), ("mirror_intro_timeout_f5", 5, 41)]
-                       if case == "timeout" else [])
+    assert recovery == ([] if case == "recovered" else [48 + int(result or case == "late_input")])
+    assert advances == {"after_page": [8], "after_result": [9]}.get(case, [])
+    assert waits == [{"result": result, "allow_hint": not result and case != "after_page"}]
+    phase = "intro" if case == "timeout" else case
+    assert records == ([("mirror_intro_timeout_f5", phase, n + int(result)) for n in (40, 41)]
+                       if phase in {"intro", "after_page", "result", "after_result"} else [])
 
 
 @pytest.mark.parametrize("case,expected", [
     ("first", 3), ("later", 12), ("last", 24), ("unknown", 36), ("different_clock", 36),
-    ("result", 36), ("choices", 36), ("stalled", 3),
+    ("result", 36), ("choices", 36), ("stalled", 3), ("followup", 36),
 ])
 def test_moving_intro_detects_a_late_question_without_issuing_input(monkeypatch, case, expected):
     from tasks.mirror import mirror
@@ -4960,11 +4980,11 @@ def test_moving_intro_detects_a_late_question_without_issuing_input(monkeypatch,
     monkeypatch.setattr(mirror.event_handling, "check_result_visible", lambda _: True)
     monkeypatch.setattr(mirror.event_handling, "intro_clock",
                         lambda *a, **kw: 700 if case == "stalled" else 700 + len(frames))
-    ready = run._wait_for_event_transition(700, 1, result=case == "result")
+    ready = run._wait_for_event_transition(700, 1, result=case == "result", allow_hint=case != "followup")
     assert len(frames) == expected
     assert bool(ready) == (case in {"first", "later", "last"})
     assert len(probes) <= 3
-    if case in {"result", "choices", "stalled"}:
+    if case in {"result", "choices", "stalled", "followup"}:
         assert not probes
 
 
