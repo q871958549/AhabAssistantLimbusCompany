@@ -344,11 +344,17 @@ def _read_dimmed_turn(crop: np.ndarray, wave: str, ocr_fn: Callable[[np.ndarray]
             return ""
         if not agreed and all(re.fullmatch(hud, s.strip(), re.I) for s in (original, padded, label)):
             return _read_turn_digits(crop)
-        # On grayscale a thin digit can disappear at 26% brightness.
+        # A thin digit can disappear at 26% brightness.
         # Retry only a bare TURN, never a disagreement or an extra number.
-        if agreed and crop.ndim == 2:
+        if agreed:
             complete = rf"{hud}\s*{agreed}"
             if re.fullmatch(hud, label.strip(), re.I) and re.fullmatch(complete, first_label.strip(), re.I):
+                if crop.ndim == 3:
+                    # In color the F13 TURN 4 digit survived only the 50% read.
+                    # Check both isolated views instead of another full HUD scan.
+                    if all(re.fullmatch(hud, s.strip(), re.I) for s in (original, padded)):
+                        return agreed if _read_turn_digits(crop) == agreed else ""
+                    return ""
                 brighter = _default_ocr_text(cv2.convertScaleAbs(crop, alpha=0.65), ocr_fn=ocr_fn)
                 return agreed if re.fullmatch(complete, brighter.strip(), re.I) else ""
         turns = re.findall(r"\bTURN\s*([1-9][0-9]{0,2})\b", label, re.IGNORECASE)
@@ -796,6 +802,60 @@ def _read_paired_vitals(frame: np.ndarray, cx: float, scale: float) -> tuple[int
     raw_sp = _default_ocr_text(padded).strip()
     sp = int(raw_sp) if re.fullmatch(r"-?[0-9]{1,2}", raw_sp) and abs(int(raw_sp)) <= 45 else None
     return int(text), sp
+
+
+def _one_hp_glyph(frame: np.ndarray, cx: float, scale: float) -> bool:
+    """Detect the isolated hooked 1. A straight border or part of a longer value is insufficient."""
+    if (frame.ndim != 3 or frame.shape[2] != 3 or frame.dtype != np.uint8 or scale < .5
+            or frame.shape[0] < 1410 * scale or not 68 < cx < frame.shape[1] / scale):
+        return False
+    left, top = round((cx - 68) * scale), round(1358 * scale)
+    panel = frame[top:round(1410 * scale), left:round((cx - 5) * scale)]
+    mask = cv2.inRange(panel, (0, 60, 161), (87, 178, 255))
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(mask)
+    # Ignore decoration above the number but reject adjacent digits, even
+    # when they are joined to the edge of the portrait.
+    hits = np.unique(labels[round(17 * scale):round(37 * scale)])
+    if len(hits) != 2 or hits[0] != 0:
+        return False
+    x, y, width, height, area = map(int, stats[hits[1]])
+    if not (abs((left + x + width / 2) / scale - cx + 32) <= 2
+            and 1369 <= (top + y) / scale <= 1373 and 1395 <= (top + y + height) / scale <= 1399
+            and 5 <= width / scale <= 8 and 78 <= area / scale**2 <= 120):
+        return False
+    glyph = labels[y:y+height, x:x+width] == hits[1]
+    if not (glyph[:height//4, 0].any() and not glyph[height//3:, 0].any()
+            and glyph[height//3:, -1].all()):
+        return False
+    # Do not translate I or l into 1, or accept a partial OCR token.
+    dx, dy = round(4 * scale), round(5 * scale)
+    view = panel[y-dy:y+height+dy, x-dx:x+width+dx]
+    try:
+        read = copy(ocr.engine)(view, use_det=False, use_cls=False)
+        return (read.txts is not None and tuple(read.txts) == ("1",) and read.scores is not None
+                and len(read.scores) == 1 and .99 <= float(read.scores[0]) <= 1)
+    except (AttributeError, TypeError, RuntimeError, ValueError, cv2.error):
+        return False
+
+
+def _confirm_one_hp(frame, col, scale, marker):
+    """Only fill a missing value on the same portrait and turn across two selection frames."""
+    if not all(marker) or not col.get("is_portrait"):
+        return False
+    cx = float(col["cx"])
+    if not _one_hp_glyph(frame, cx, scale):
+        return False
+    layout = _fielded_layout(frame)
+    idx = col["col_idx"]
+    if not layout or not 0 <= idx < len(layout) or not layout[idx]:
+        return False
+    expected = _LATTICE_CENTER_1440 + (idx - (len(layout) - 1) / 2) * _LATTICE_PITCH_1440
+    if abs(expected - cx) > 1 or _detect_orange_gear_center(frame, scale) is None:
+        return False
+    fresh = _safe_color_screenshot(retries=1)
+    return bool(fresh is not None and fresh is not frame and fresh.shape == frame.shape
+                and _fielded_layout(fresh) == layout and _detect_orange_gear_center(fresh, scale) is not None
+                and _read_wave_turn(fresh, scale) == marker and _one_hp_glyph(fresh, cx, scale))
 
 
 def _confirm_hp_drop(frame: np.ndarray, col: dict[str, Any], hp: int, scale: float,
@@ -3323,6 +3383,11 @@ def run_extreme_battle(
                             turn_min_hp = hp
                         if summary.min_hp_seen is None or hp < summary.min_hp_seen:
                             summary.min_hp_seen = hp
+
+        if tier == "extreme" and not submit_failed_streak and wave_str and game_turn_str:
+            for col, state in zip(cols, slot_states):
+                if state["hp"] is None and _confirm_one_hp(frame, col, scale, (wave_str, game_turn_str)):
+                    state["hp"] = turn_min_hp = summary.min_hp_seen = 1
 
         # P/auto-assignment has already rebuilt the chain. Reapplying the same
         # manual edits on a rejected turn can break it again. Keep the first

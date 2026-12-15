@@ -2148,6 +2148,27 @@ def test_grayscale_turn_recovers_only_a_missing_digit_with_two_matching_reads(fi
     assert frame.min() == 200
 
 
+@pytest.mark.parametrize("case", ["ok", "other", "uncertain", "noise", "conflict", "other_wave", "enemy"])
+def test_color_turn_confirms_a_faint_number_without_scanning_full_hud_again(monkeypatch, case):
+    import numpy as np
+
+    from module.expert import extreme_battle as eb
+
+    bare = "1/1 WAVE TURN"
+    dark = {"conflict": bare + " 5", "other_wave": "1/2 WAVE TURN", "enemy": "1/1 ENEMY TURN"}.get(case, bare)
+    reads = iter([bare + " ?" if case == "noise" else bare, bare, bare + " 4", dark])
+    calls = []
+
+    def digit(crop):
+        calls.append(crop.shape)
+        return {"other": "5", "uncertain": ""}.get(case, "4")
+
+    monkeypatch.setattr(eb, "_read_turn_digits", digit)
+    frame = np.zeros((206, 247, 3), np.uint8)
+    assert eb._read_wave_turn(frame, ocr_fn=lambda _: next(reads)) == ("1/1", "4" if case == "ok" else "")
+    assert calls == ([(180, 220, 3)] if case in ("ok", "other", "uncertain") else [])
+
+
 @pytest.mark.parametrize(("second", "score", "expected"), [
     ("9", .99, "9"), ("9", .97, ""), ("8", .99, ""), ("99", .99, ""),
     ("9", float("nan"), ""), ("9", 1.1, ""), ("9?", .99, ""),
@@ -2380,6 +2401,75 @@ def test_verify_critical_drop_on_another_selection_frame(tracked_extreme, monkey
     monkeypatch.setattr(eb, "_read_wave_turn", lambda *_: {"wrong turn": ("1/1", "6"), "wrong wave": ("", "5")}.get(case, marker))
     monkeypatch.setattr(eb, "_read_paired_vitals", lambda *_: {"unreadable": None, "different hp": (19, 45)}.get(case, (16, 45)))
     assert eb._confirm_hp_drop(frame, col, 6 if case == "very low" else 16, 1, marker) == (case == "ok")
+
+
+@pytest.mark.parametrize("case", [
+    "ok", "stripe", "digit beside", "wrong center", "ambiguous", "weak", "letter", "other number", "no text",
+])
+def test_one_hp_requires_a_single_hooked_digit_and_confident_numeric_read(monkeypatch, case):
+    import numpy as np
+
+    from module.expert import extreme_battle as eb
+
+    frame = np.zeros((1440, 2560, 3), np.uint8)
+    x = 1350 if case == "wrong center" else 1334
+    ink = (25, 85, 221)
+    frame[1371:1397, x+3:x+6] = ink
+    if case != "stripe":
+        frame[1372:1376, x:x+3] = ink
+    if case == "digit beside":
+        frame[1371:1397, 1314:1320] = ink
+
+    def read(view, *, use_det, use_cls):
+        assert not use_det and not use_cls
+        texts = {"letter": ("I",), "other number": ("7",), "no text": None, "ambiguous": ("1", "1")}
+        return SimpleNamespace(txts=texts.get(case, ("1",)), scores=(.98 if case == "weak" else .999,))
+
+    monkeypatch.setattr(eb, "ocr", SimpleNamespace(engine=read))
+    assert eb._one_hp_glyph(frame, 1368.6, 1) == (case == "ok")
+
+
+@pytest.mark.parametrize("case", [
+    "ok", "no gear", "other turn", "wrong index", "stale", "no marker", "missing", "repeat", "layout", "healed",
+])
+def test_one_hp_recheck_needs_the_same_actor_and_board(tracked_extreme, monkeypatch, case):
+    import numpy as np
+
+    eb = tracked_extreme.eb
+    frame = np.zeros((14, 25, 3), np.uint8)
+    fresh = frame if case == "stale" else frame.copy()
+    layout = [True, False, True, False, True, False, False]
+    col = dict(is_portrait=case != "repeat", col_idx=2 if case == "wrong index" else 4, cx=1368.6)
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **kw: None if case == "missing" else fresh)
+    monkeypatch.setattr(eb, "_one_hp_glyph", lambda f, *_: f is frame or case != "healed")
+    monkeypatch.setattr(eb, "_fielded_layout", lambda f: layout[::-1] if f is fresh and case == "layout" else layout)
+    monkeypatch.setattr(eb, "_detect_orange_gear_center", lambda f, _: None if case == "no gear" else (1858, 1130))
+    monkeypatch.setattr(eb, "_read_wave_turn", lambda *_: ("1/1", "6" if case == "other turn" else "5"))
+    marker = ("1/1", "" if case == "no marker" else "5")
+    assert eb._confirm_one_hp(frame, col, 1, marker) == (case == "ok")
+
+
+@pytest.mark.parametrize("case", ["ok", "uncertain", "known", "rejected"])
+def test_confirmed_one_hp_is_protected_once_without_clicking_extra_actions(tracked_extreme, monkeypatch, case):
+    eb = tracked_extreme.eb
+    phases = iter(["select", "select", "victory"] if case == "rejected" else ["select", "victory"])
+    clicks = []
+    slots = [dict(col_idx=i, cx=x, is_portrait=i == 0, owner_portrait_cx=1368.6, ribbon_x=x + 48)
+             for i, x in enumerate((1368.6, 1530.8, 1692.9))]
+    monkeypatch.setattr(eb, "_detect_screen_phase", lambda *a, **kw: next(phases))
+    monkeypatch.setattr(eb, "_read_wave_turn", lambda *_: ("1/1", "5"))
+    monkeypatch.setattr(eb, "detect_battle_columns_bgr", lambda *_: slots)
+    monkeypatch.setattr(eb, "_classify_ribbon_at_cx_bgr", lambda *a, **kw: "favorable")
+    monkeypatch.setattr(eb, "read_column_vitals_bgr", lambda *a: (350 if case == "known" else None, 45))
+    monkeypatch.setattr(eb, "_confirm_one_hp", lambda f, c, *_: c["is_portrait"] and case != "uncertain")
+    monkeypatch.setattr(eb.auto, "mouse_click", lambda *p: clicks.append(p), raising=False)
+    if case == "rejected":
+        monkeypatch.setattr(eb, "_submit_battle_turn", lambda *a, **kw: False)
+    result = eb.run_extreme_battle(13, config=eb.ExtremeBattleConfig(enable_post_p_tactics=False))
+    assert result.min_hp_seen == {"known": 350, "uncertain": None}.get(case, 1)
+    assert [x for r in result.turn_logs for x in r["defense_fallbacks"]] == (
+        [1368.6] if case in ("ok", "rejected") else [])
+    assert len(clicks) == int(case in ("ok", "rejected"))
 
 
 @pytest.mark.parametrize("verified", [True, False])
