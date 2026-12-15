@@ -404,6 +404,23 @@ def _is_shop_slot_purchased(screenshot, pos, scale: float) -> bool:
     return any(kw in joined for kw in ("已购买", "已购", "sold", "purchased"))
 
 
+def _one_over_upgrade_arrow(shot, amounts, left, right):
+    """Only discard a standalone 1 if its OCR box covers the detected separator."""
+    scale = shot.height / 1440
+    box = tuple(round(v * scale) for v in (1830, 151, 2248, 257))
+    result = ocr.run(shot.crop(box))
+    if [str(t).strip().replace(",", "") for t in (result.txts or ())] != amounts:
+        return False
+    boxes = np.asarray(getattr(result, "boxes", None))
+    if boxes.shape != (len(amounts), 4, 2) or not np.issubdtype(boxes.dtype, np.number):
+        return False
+    points = (boxes[-1] + box[:2]) / scale
+    x, y = points.mean(axis=0)
+    return (abs(x - (left + right) / 2) <= 5 and abs(y - 205) <= 9
+            and left - 16 <= points[:, 0].min() <= left
+            and right <= points[:, 0].max() <= right + 16)
+
+
 def _upgrade_header(shot) -> tuple[int, int | None]:
     """Read the current balance and, if selected, the expected debit before confirmation."""
     scale = shot.height / 1440
@@ -436,16 +453,29 @@ def _upgrade_header(shot) -> tuple[int, int | None]:
     left, right = arrows[0]
     amounts = read(1830, 2248)
     balance_start = left - 156
-    if any(not t.isdecimal() for t in amounts):
+    # Depending on scale the same triangle can read as "196 121 1",
+    # "? 196 121 1" or "196# 121". Require a fresh masked pair in all cases.
+    fields = amounts[1:] if amounts[:1] == ["?"] else amounts
+    short_pair = None
+    if (len(fields) == 3 and fields[-1] == "1"
+            and all(re.fullmatch(r"[1-9][0-9]{2}", t) for t in fields[:2])):
+        if not _one_over_upgrade_arrow(shot, amounts, left, right):
+            return -1, None
+        short_pair = fields[:2]
+    elif len(amounts) == 3 and amounts[0] == "?" and all(re.fullmatch(r"[1-9][0-9]{2}", t) for t in fields):
+        short_pair = fields
+    elif (len(amounts) == 2 and re.fullmatch(r"[1-9][0-9]{2}#", amounts[0])
+          and re.fullmatch(r"[1-9][0-9]{2}", amounts[1])):
+        short_pair = [amounts[0][:-1], amounts[1]]
+    if short_pair or any(not t.isdecimal() for t in amounts):
         # The border or the triangular separator can introduce a spurious
         # punctuation token. Re-read the strip without the verified arrow.
-        visible_numbers = [t for t in amounts if t.isdecimal()]
+        visible_numbers = short_pair or [t for t in amounts if t.isdecimal()]
+        if len(visible_numbers) > 2:
+            return -1, None
         start = min(1918, (left + right) // 2 - 164)
         # With two three-digit fields the currency icon moves into the
         # strip. Only crop it out at a verified gap before the first digit.
-        # OCR can also label the arrow itself as a trailing "1".
-        short_pair = (len(amounts) in (3, 4) and amounts[0] == "?" and amounts[3:] in ([], ["1"])
-                      and all(re.fullmatch(r"[1-9][0-9]{2}", t) for t in amounts[1:3]))
         if short_pair:
             # The balance gets wider when the narrow "1" disappears (331 → 256).
             # Locate the icon and all three glyphs before trimming anything.
@@ -469,7 +499,7 @@ def _upgrade_header(shot) -> tuple[int, int | None]:
             pair = [str(t).strip().replace(",", "") for t in (brighter.txts or ())]
             if pair == visible_numbers and pair[1:] == amounts:
                 amounts = pair
-        if short_pair and amounts != visible_numbers[:2]:
+        if short_pair and amounts != short_pair:
             return -1, None
     if len(amounts) != 2 or not all(re.fullmatch(r"[0-9]{1,5}", t) for t in amounts):
         return -1, None

@@ -314,6 +314,8 @@ def test_three_digit_upgrade_excludes_icon_without_discarding_a_digit(monkeypatc
     whole = ["?", *pair, "1"]
     balance, preview = pair[:1], pair[1:]
     expected = (256, 150) if wide else (190, 50)
+    arrow_box = np.array([[2067, 185], [2099, 185], [2099, 225], [2067, 225]]) * scale
+    arrow_box -= [round(1830 * scale), round(151 * scale)]
 
     def read(box):
         if box[0] == round(1830 * scale):
@@ -324,6 +326,8 @@ def test_three_digit_upgrade_excludes_icon_without_discarding_a_digit(monkeypatc
         return preview
 
     def masked(strip):
+        if strip.width > 400 * scale:
+            return SimpleNamespace(txts=whole, boxes=[arrow_box] * len(whole))
         assert abs(strip.width - (270 + shift) * scale) <= 2
         assert np.asarray(strip).max() < 145
         return SimpleNamespace(txts=pair)
@@ -331,7 +335,20 @@ def test_three_digit_upgrade_excludes_icon_without_discarding_a_digit(monkeypatc
     monkeypatch.setattr(auto, "get_text_from_screenshot", read)
     monkeypatch.setattr(mod.ocr, "run", masked)
     assert mod._upgrade_header(auto.screenshot) == expected
+    whole.remove("?")
+    assert mod._upgrade_header(auto.screenshot) == expected
+    arrow_box[:, 0] += 32 * scale
+    assert mod._upgrade_header(auto.screenshot) == (-1, None)
+    arrow_box[:, 0] -= 32 * scale
+    whole[-1] = "7"
+    assert mod._upgrade_header(auto.screenshot) == (-1, None)
+    whole.insert(0, "?")
+    assert mod._upgrade_header(auto.screenshot) == (-1, None)
+    whole.pop(0)
     whole.pop()
+    whole[0] += "#"
+    assert mod._upgrade_header(auto.screenshot) == expected
+    whole[:] = ["?", *pair]
     assert mod._upgrade_header(auto.screenshot) == expected
     for field in (balance, preview, pair, whole):
         old = field[-1]
@@ -343,6 +360,22 @@ def test_three_digit_upgrade_excludes_icon_without_discarding_a_digit(monkeypatc
     auto.screenshot = Image.fromarray(pixels).resize(size)
     monkeypatch.setattr(mod.ocr, "run", lambda _: pytest.fail("no clear gap before digits"))
     assert mod._upgrade_header(auto.screenshot) == (-1, None)
+
+
+@pytest.mark.parametrize("texts,boxes", [
+    (["196", "121", "1"], None),
+    (["196", "121", "1"], np.zeros((2, 4, 2))),
+    (["196", "121", "1"], np.full((3, 4, 2), np.nan)),
+    (["196", "127", "1"], np.zeros((3, 4, 2))),
+])
+def test_upgrade_extra_digit_requires_matching_box_evidence(monkeypatch, texts, boxes):
+    mod, _, auto, *_ = _load_in_shop(monkeypatch)
+    pixels = np.full((1440, 2560), 24, dtype=np.uint8)
+    for y in range(-9, 10):
+        pixels[205 + y, 2079:2097 - 2 * abs(y)] = 221
+    monkeypatch.setattr(auto, "get_text_from_screenshot", lambda _: ["196", "121", "1"])
+    monkeypatch.setattr(mod.ocr, "run", lambda _: SimpleNamespace(txts=texts, boxes=boxes))
+    assert mod._upgrade_header(Image.fromarray(pixels)) == (-1, None)
 
 
 @pytest.mark.parametrize("pair,balance,expected", [
