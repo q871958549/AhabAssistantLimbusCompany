@@ -227,6 +227,10 @@ MIN_KEYWORD_REFRESH_BUDGET = 350
 MIN_NORMAL_REFRESH_BUDGET = 250
 MIN_ENHANCE_COST = 75
 INFINITY_UPGRADE_RESERVE = 1500
+# Planning estimates from the first three dual-team shops. The actual
+# purchase still requires its own independent price and balance checks.
+SEARCH_ALLOWANCE = 240
+PARTY_HEAL_ALLOWANCE = 100
 
 
 def _has_red_cost_text(screenshot, roi: tuple[int, int, int, int]) -> bool:
@@ -3111,16 +3115,23 @@ class Shop:
             return False
         advisor = getattr(self, "expert_advisor", None)
         ledger = getattr(advisor, "decision_ledger", None)
-        routes = getattr(ledger, "floors", {}).get(floor, {}).get("routes", [])
+        row = getattr(ledger, "floors", {}).get(floor, {})
+        routes = row.get("routes", [])
         if not routes:
             return False
         route = routes[-1]
         direction = route.get("direction")
         if (route.get("enter_clicked") is not True or route.get("map_alive") != 12
-                or route.get("confirmed_alive") not in (None, 12) or direction not in ("U", "M", "D")
-                or (route.get("available") or {}).get(direction) != "shop"
-                or (route.get("path") or [])[:1] != ["shop"]):
+                or route.get("confirmed_alive") not in (None, 12) or direction not in ("U", "M", "D")):
             return False
+        edges = route.get("available") or {}
+        if edges.get(direction) != "shop" or (route.get("path") or [])[:1] != ["shop"]:
+            # The single-edge shortcut may mislabel an actual shop as combat.
+            # Restrict spending only after a real shop header and readable entry.
+            visits = row.get("shops") or []
+            if (set(edges) != {direction} or not visits or visits[-1].get("returned") is not False
+                    or type(visits[-1].get("entry")) is not int):
+                return False
         from module.expert.gift_routes import core_progress
 
         observed = getattr(advisor, "owned_gifts", None)
@@ -3162,6 +3173,22 @@ class Shop:
                 auto.sleep(0.5)
                 self._replace_selected_skill(before=before, slot=slot, ordinary=slot == 0)
 
+    def _skip_extra_skill_search(self, balance: int | None) -> bool:
+        """Leave room for healing, a gift and a keyword roll after a paid shelf skill."""
+        if self.do_not_buy or not self.max_keyword_refresh or not self._reserve_for_frontline():
+            return False
+        row = self.expert_advisor.decision_ledger.floors[self._decision_floor]
+        visits = row.get("shops")
+        if not visits or visits[-1].get("returned") is not False:
+            return False
+        if not any(d.get("kind") == "skill_replacement" and (d.get("selection") or {}).get("source") == "shelf"
+                   for d in visits[-1].get("debits", ())):
+            return False
+        reserve = MIN_GIFT_PURCHASE_COST + MIN_KEYWORD_REFRESH_BUDGET
+        if not self.do_not_heal:
+            reserve += PARTY_HEAL_ALLOWANCE
+        return type(balance) is not int or balance < SEARCH_ALLOWANCE + reserve
+
     def selected_id_skill_replacement(self, image_path):
         """
         处理超级商店中的 "ID 技能替换" 功能。
@@ -3198,6 +3225,9 @@ class Shop:
         sinner_y = 1299 * my_scale
         sinner_indices = self._skill_sinner_indices()
         before = self._visible_shelf_balance()
+        if self._skip_extra_skill_search(before):
+            log.info(f"本店已有技能替换扣款，保留饰品预算，跳过额外技能搜索（余额={before}）")
+            return
         if not sinner_indices or not auto.click_element(image_path, model="clam"):
             return
         auto.sleep(0.5)

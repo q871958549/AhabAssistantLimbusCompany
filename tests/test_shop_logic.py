@@ -2994,6 +2994,59 @@ def _early_dual_shop(shop, floor=1):
     return route
 
 
+@pytest.mark.parametrize("case,balance,skip", [
+    ("second_floor", 757, True), ("third_floor", 677, True),
+    ("below", 789, True), ("at_budget", 790, False),
+    ("no_heal", 690, False), ("no_heal", 689, True),
+    ("unreadable", None, True), ("first_replacement", 677, False),
+    ("old_visit", 677, False), ("attempt_only", 677, False), ("unknown_source", 677, False),
+    ("later", 677, False), ("farm", 677, False), ("no_rolls", 677, False),
+    ("no_buys", 677, False), ("wounded", 677, False), ("finished", 677, False),
+    ("single_edge", 677, True), ("stale_edge", 677, False),
+    ("unread_entry", 677, False), ("edge_loss", 677, False),
+])
+def test_early_dual_search_protects_gift_budget_after_verified_fixed_replacement(
+        monkeypatch, tmp_path, case, balance, skip):
+    from scripts.ops.mirror_decisions import DecisionLedger
+
+    _, shop, auto, clicks, actions, _ = _load_in_shop(monkeypatch)
+    floor = {"later": 6, "second_floor": 2}.get(case, 3)
+    route = _early_dual_shop(shop, floor)
+    shop.do_not_heal = case == "no_heal"
+    shop.endless_rich_shop = case != "farm"
+    shop.do_not_buy = case == "no_buys"
+    shop.max_keyword_refresh = int(case != "no_rolls")
+    if case in ("single_edge", "stale_edge", "unread_entry", "edge_loss"):
+        route.update(direction="U", available={"U": "focused_battle"}, path=["focused_battle"])
+    if case == "stale_edge":
+        route["enter_clicked"] = False
+    if case == "edge_loss":
+        route["confirmed_alive"] = 11
+    if case == "wounded":
+        route["map_alive"] = 11
+    if case == "finished":
+        shop.expert_advisor.owned_gifts.extend(["血雾", "第一类永动机"])
+    book = shop.expert_advisor.decision_ledger = DecisionLedger(tmp_path)
+    book.record(floor, "route", **route)
+    after = 677 if balance is None else balance
+    book.record(floor, "shop_open", amount=None if case == "unread_entry" else after+120)
+    if case != "first_replacement":
+        book.record(floor, "skill_replacement", before=after+120, after=None if case == "attempt_only" else after,
+                    selection=None if case == "unknown_source" else dict(source="shelf", sinner="浮士德"))
+    if case == "old_visit":
+        book.record(floor, "shop_close", amount=after)
+        book.record(floor, "shop_open", amount=after)
+    search = "mirror/shop/ID_skill_search_assets.png"
+    auto.click_map[search] = [True]
+    auto.find_map["mirror/shop/ID_skill_replace_search_return_assets.png"] = [(20, 30)]
+    monkeypatch.setattr(shop, "_visible_shelf_balance", lambda: balance)
+    monkeypatch.setattr(shop, "_replace_selected_skill", lambda **kw: True)
+    shop.selected_id_skill_replacement(search)
+    shop.selected_id_skill_replacement(search)
+    assert actions.count(search) == (0 if skip else 1)
+    assert clicks == ([] if skip else [(663, 1299)])
+
+
 @pytest.mark.parametrize("condition,limit", [
     ("first", 7), ("fifth", 7), ("one_core", 7), ("both", 12), ("later", 12), ("missing", 12),
     ("unknown", 12), ("wounded", 12), ("conflict", 12), ("different_node", 12), ("unclicked", 12),
