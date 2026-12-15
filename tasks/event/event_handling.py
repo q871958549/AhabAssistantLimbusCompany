@@ -29,6 +29,8 @@ class EventHandling:
     SINNER_COUNT = 12
     NEEDLE_LINES = ("用翅膀拿着针线的鸡两眼闪闪地望向了罪人。", "总得有人来做。可没法对那祈求的眼神视而不见。")
     NEEDLE_QUESTION = ("最为心灵手巧的罪人是谁呢？", "色欲有利")
+    HUNTER_QUESTION = ("应该让谁上前？", "傲慢有利")
+    HUNTER_LINES = ("套索精准地瞄准了我们。", "一瞬间，充满力量的套索向罪人们挥来。")
     TEACHING_QUESTION = ("Who will put his teaching into practice?", "暴食有利")
 
     def __init__(self):
@@ -127,6 +129,20 @@ class EventHandling:
             affinity = str(words[-2]).strip()
             if any(k in "".join(map(str, words)) for k in ("确认", "是否", "取消", "放弃", "购买", "退出")):
                 return None
+            if question == cls.HUNTER_QUESTION[0] and affinity == cls.HUNTER_QUESTION[1]:
+                if len(words) != 2 or not all(.95 <= float(s) <= 1 for s in scores):
+                    return None
+                # Branches obscure the clock digits. Match the full story, then
+                # require independent motion beside REC and in the timer itself.
+                def crop(x1, y1, x2, y2):
+                    patch = frame[round(y1*scale):round(y2*scale), round(x1*scale):round(x2*scale)]
+                    return cv2.cvtColor(patch, cv2.COLOR_RGB2GRAY) if patch.ndim == 3 else patch
+
+                story = ocr.run(crop(129, 645, 1313, 876))
+                if (story.txts is None or tuple(story.txts) != cls.HUNTER_LINES or story.scores is None
+                        or len(story.scores) != 2 or not all(.95 <= float(s) <= 1 for s in story.scores)):
+                    return None
+                return (*cls.HUNTER_QUESTION, (crop(273, 242, 400, 322).copy(), crop(1120, 255, 1180, 306).copy()))
             if question.replace(" ", "") == "Whowillputhisteachingintopractice？":
                 # The green symbol can be read as 必. Read the text again
                 # without the icon instead of accepting arbitrary prefixes.
@@ -397,7 +413,7 @@ class EventHandling:
                     and cls._recording_changed(before, after))
         if type(before) is int and type(after) is int:
             return after > before
-        return (previous[:2] in (("让谁去交谈？", "忧郁/傲慢有利"), cls.TEACHING_QUESTION)
+        return (previous[:2] in (("让谁去交谈？", "忧郁/傲慢有利"), cls.TEACHING_QUESTION, cls.HUNTER_QUESTION)
                 and cls._recording_changed(before, after))
 
     @staticmethod

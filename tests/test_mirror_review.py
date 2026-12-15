@@ -1883,6 +1883,32 @@ def test_defeat_needs_a_result_not_a_skill_description(text, expected):
     assert has_defeat_markers(text) is expected
 
 
+@pytest.mark.parametrize("wave,phase,reported", [
+    ("1/3", "victory", "unknown"), ("2/3", "victory", "unknown"),
+    ("3/3", "victory", "victory"), ("1/1", "victory", "victory"), ("1/3", "defeat", "defeat"),
+])
+def test_mid_battle_handoff_does_not_teach_a_pack_victory(monkeypatch, tracked_extreme, wave, phase, reported):
+    from tasks.battle import battle
+
+    eb = tracked_extreme.eb
+    reports = []
+    advisor = SimpleNamespace(on_extreme_battle_finished=lambda **kw: reports.append(kw["summary"]))
+    screens = iter(["select", "select", phase, phase])
+    turns = iter(["6", "7"])
+    monkeypatch.setattr(battle, "fail_times", 0)
+    monkeypatch.setattr(eb, "_detect_screen_phase", lambda *a, **kw: next(screens))
+    monkeypatch.setattr(eb, "_read_wave_turn", lambda *a: (wave, next(turns)))
+    result = eb.run_extreme_battle(12, advisor=advisor)
+    assert result.outcome == phase
+    report, = reports
+    assert report["outcome"] == reported
+    if reported == "unknown":
+        assert report["controller_outcome"] == "victory"
+        assert report["last_wave_turn"] == (int(wave[0]), 3, 7)
+    else:
+        assert "controller_outcome" not in report
+
+
 @pytest.mark.parametrize("case", ["single", "changed", "stale", "first", "second", "new_battle", "deadline"])
 def test_extreme_retry_stays_in_the_same_budget_and_requires_a_real_restart(monkeypatch, tracked_extreme, case):
     from module.expert.progress_watchdog import BattleDeadlineReached, BattleTimeBudget

@@ -3748,6 +3748,43 @@ def test_gift_question_needs_rec_and_all_changing_digits(monkeypatch, height, ca
     assert got == ((label, "怠惰/暴食有利", 487) if case == "ok" else None)
 
 
+@pytest.mark.parametrize("case", [
+    "ok", "color", "margin", "panel", "extra", "weak", "story", "fragment", "confirm",
+    "frozen", "timer only", "REC only", "changed scene",
+])
+def test_hunter_question_requires_full_idle_story_and_two_moving_areas(monkeypatch, case):
+    import numpy as np
+
+    from module.ocr import ocr
+    from tasks.event import event_handling as e
+
+    frame = np.zeros((1440, 2560, 3) if case == "color" else (1440, 2560), dtype=np.uint8)
+    if case == "panel":
+        frame[540:920, 1530:2200] = 100
+    if case == "margin":
+        frame[321, 34] = 100
+    heading = ["傲慢有利", "应该让谁上前?"]
+    if case in ("extra", "confirm"):
+        heading.insert(0, "确认" if case == "confirm" else "文字")
+    story = list(e.HUNTER_LINES)
+    if case == "fragment":
+        story[1] = story[1][:-1]
+    reads = [SimpleNamespace(txts=heading, scores=[.90 if case == "weak" else .99] * len(heading)),
+             SimpleNamespace(txts=story, scores=[.98, .94 if case == "story" else .99])]
+    results = iter(reads * 2)
+    monkeypatch.setattr(ocr, "run", lambda _: next(results))
+    first = e.check_question(frame)
+    if case in ("panel", "margin", "confirm", "extra", "weak", "fragment", "story"):
+        assert first is None
+        return
+    assert first[:2] == e.HUNTER_QUESTION
+    if case not in ("frozen", "REC only"):
+        frame[242:322, 273:400] = 85 if case == "changed scene" else 11
+    if case not in ("frozen", "timer only"):
+        frame[255:306, 1120:1180] = 5
+    assert e.question_advanced(first, e.check_question(frame)) == (case in ("ok", "color"))
+
+
 @pytest.mark.parametrize("case", ["ok", "partial", "foreign", "weak", "short", "extra", "broken_arrow"])
 def test_needle_page_without_triangle_needs_the_full_two_lines(monkeypatch, case):
     import numpy as np

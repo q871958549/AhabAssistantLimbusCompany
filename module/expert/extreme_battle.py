@@ -4004,9 +4004,16 @@ def run_extreme_battle(
             from PIL import Image
 
             last_frame = Image.fromarray(cv2.cvtColor(last_frame, cv2.COLOR_BGR2RGB))
+        # The outer mirror dispatcher also takes over at a mid-battle event.
+        # Keep its control flow intact without teaching the advisor that the
+        # pack was won when the last verified HUD was still on an early wave.
+        report = summary.to_dict()
+        marker = observed_turns.last_marker
+        if summary.outcome == "victory" and marker and marker[0] < marker[1]:
+            report.update(outcome="unknown", controller_outcome=summary.outcome, last_wave_turn=marker)
         advisor.on_extreme_battle_finished(
             floor=summary.floor,
-            summary=summary.to_dict(),
+            summary=report,
             screenshot=last_frame,
         )
     return summary
