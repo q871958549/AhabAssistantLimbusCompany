@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import re
+import time
 from pathlib import Path
 
 from PIL import Image
@@ -253,6 +255,70 @@ def verified_debit_interval(run, following, window, state, *, save=False, refuse
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError, RecoveryDenied) as exc:
         logging.warning("未核实回执缺失的五层结算 %s %s", run.name, exc)
         return None
+
+
+def confirmed_fallback_stop(run, summary, session_start):
+    """Corroborate a controller stop after ExtremeBattle handed off to Battle.fight.
+
+    The expert's telemetry ends at the handoff. Neither the MVP nor the retries
+    establish a loss, a reward or an empty save. Only allow the entrance probe.
+    """
+    from scripts.ops.mirror_review import _valid_battle_budget
+
+    if not session_start or run.is_symlink():
+        return False
+    try:
+        last = summary["battle_events"][-1]
+        floor = summary["max_floor"]
+        if (type(floor) is not int or not 11 <= floor <= 15 or last["floor"] != floor
+                or last["stalled"] is not True or last["exit_scene"] is not None
+                or last["fallback_recovered"] is not False or last["deadline_reached"] is not False
+                or not _valid_battle_budget(last) or not 2 <= last["battle_restarts"] <= 4
+                or last["attempt_advances"] < 1 or summary.get("modules_consumed") is not None
+                or any((run / f).exists() for f in ("verified_reward.png", "reward_pending_total.png",
+                                                    "reward_offer.png"))):
+            return False
+        progress, mvp, lobby, report = (run / name for name in (
+            "last_progress.json", "unverified_receipt.png", "lobby_after.png", "cycle_summary.json"))
+        log = run.with_suffix(".log")
+        paths = (progress, mvp, lobby, report, log)
+        if any(p.is_symlink() or not p.is_file() for p in paths):
+            return False
+        fingerprints = [_digest(p) for p in paths]
+        beat = read_json(progress)
+        end = time.mktime(time.strptime(summary["timestamp"], "%Y-%m-%d %H:%M:%S"))
+        at, stats, home, saved, logged = (p.stat().st_mtime for p in paths)
+        if (read_json(report) != summary or beat["scene"] != "extreme_battle" or beat["floor"] != floor
+                or beat["modules_before"] != summary["modules_before"]
+                or not session_start <= beat["started_at"] < beat["last_progress_at"] <= at < stats < home <= saved
+                or not (at - beat["last_progress_at"] < 2 and saved - at < 120 and home - stats < 30)
+                or not abs(saved - beat["started_at"] - summary["elapsed_sec"]) <= 3
+                or max(abs(end - saved), abs(end - logged)) > 3):
+            return False
+        text, separator, raw = log.read_text(encoding="utf-8").rpartition("[CYCLE_SUMMARY] ")
+        fallback = f"[ExtremeBattle] 第 {floor} 层极难控制结束(stalled)，退回常规 battle.fight() 破局一次"
+        stop = "[HopelessSettle] 常规战斗失利且开启止损直接结算，跳过重开并进入结算"
+        if (not separator or json.loads(raw) != summary or text.count("[HopelessSettle]") != 1
+                or not 0 <= text.rfind(fallback) < text.rfind(stop) < text.rfind("开始进行镜牢奖励领取")):
+            return False
+        result, after = _ocr(mvp), _ocr(lobby)
+        blockers = ("放弃", "取消", "购买", "消耗", "领取", "退出", "是否", "确定", "探索完成", "获得奖励")
+        if any(word in item["text"].replace(" ", "") for frame in (result, after)
+               for item in frame[0] for word in blockers):
+            return False
+        labels = (("优秀员工", 195, 258), ("累计造成伤害", 188, 330), ("战斗胜利", 2126, 267), ("确认", 2295, 1141))
+        for label, x, y in labels:
+            matches = [i for i in result[0] if i["text"].replace(" ", "") == label]
+            if (len(matches) != 1 or not .90 <= matches[0]["score"] <= 1
+                    or _field(result, x, y, 70, 35) != label):
+                return False
+        return (result[1] == after[1]
+                and _field(after, 922, 1282, 80, 36) == str(summary["modules_after"])
+                and _field(after, 1963, 1311, 70, 35) == "驾驶席"
+                and _field(after, 1648, 1322, 70, 35) == "玻璃窗"
+                and fingerprints == [_digest(p) for p in paths])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError, IndexError, OverflowError):
+        return False
 
 
 def confirmed_push_clear(run, summary, session_start):

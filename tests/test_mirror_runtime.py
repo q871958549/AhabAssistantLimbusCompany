@@ -3044,6 +3044,75 @@ def test_push_loss_requires_defeat_and_unspent_modules(tmp_path, change):
     assert not recovery.loss_candidate(_failed_push(tmp_path) | change)
 
 
+@pytest.mark.parametrize("case", [
+    "ok", "missing_stop", "wrong_floor", "old_game", "no_retries", "no_progress", "timeout", "modal",
+    "low_score", "debit", "missing_mvp", "stale", "changed", "claim", "conflict", "recovered", "wrong_team",
+])
+def test_fallback_stop_only_allows_a_same_session_empty_entrance_probe(tmp_path, monkeypatch, case):
+    import json
+    import os
+    import time
+
+    from scripts.ops import mirror_credit as credit
+
+    run = tmp_path / "run_1"
+    run.mkdir()
+    end = int(time.time())
+    event = dict(floor=12, stalled=True, exit_scene=None, fallback_recovered=case == "recovered",
+                 battle_restarts=0 if case == "no_retries" else 3, last_restart_from=[1, 1, 5],
+                 attempt_advances=0 if case == "no_progress" else 3, verified_advances=16,
+                 last_wave_turn=[1, 1, 4], last_advance_age_sec=77, deadline_reached=case == "timeout",
+                 deadline_kind=None, hard_limit_remaining_sec=67)
+    s = _failed_push(run) | dict(max_floor=12, telemetry={"defeats": 0, "hopeless_aborts": 0},
+                                 team=1 if case == "wrong_team" else 2, elapsed_sec=2600, battle_events=[event],
+                                 timestamp=time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(end)))
+    beat = dict(started_at=end - 2600, last_progress_at=end - 80, floor=12, modules_before=87, scene="extreme_battle")
+    write_json(run / "cycle_summary.json", s)
+    write_json(run / "last_progress.json", beat)
+    floor = 13 if case == "wrong_floor" else 12
+    stop = "[HopelessSettle] 常规战斗失利且开启止损直接结算，跳过重开并进入结算"
+    log = run.with_suffix(".log")
+    log.write_text(f"[ExtremeBattle] 第 {floor} 层极难控制结束(stalled)，退回常规 battle.fight() 破局一次\n"
+                   f"{'' if case == 'missing_stop' else stop}\n开始进行镜牢奖励领取\n"
+                   f"[CYCLE_SUMMARY] {json.dumps({} if case == 'conflict' else s)}\n")
+    mvp, lobby = run / "unverified_receipt.png", run / "lobby_after.png"
+    mvp.touch()
+    lobby.touch()
+    for p, age in ((mvp, 200 if case == "stale" else 11), (lobby, 1), (run / "last_progress.json", 80),
+                   (run / "cycle_summary.json", 0), (log, 0)):
+        os.utime(p, (end - age, end - age))
+    if case == "claim":
+        (run / "verified_reward.png").touch()
+    if case == "missing_mvp":
+        mvp.unlink()
+
+    def ocr(path):
+        if path == mvp:
+            fields = [("优秀员工", 195, 258), ("累计造成伤害", 188, 330), ("战斗胜利", 2126, 267), ("确认", 2295, 1141)]
+            if case == "modal":
+                fields.append(("是否购买", 1200, 900))
+        else:
+            fields = [("86" if case == "debit" else "87", 922, 1282), ("驾驶席", 1963, 1311), ("玻璃窗", 1648, 1322)]
+            if case == "changed":
+                mvp.write_bytes(b"changed")
+        return [dict(text=t, cx=x, cy=y, score=.87 if case == "low_score" else .99) for t, x, y in fields], (2560, 1440)
+
+    monkeypatch.setattr(credit, "_ocr", ocr)
+    monkeypatch.setattr(recovery, "current_game_start", lambda: end - (2000 if case == "old_game" else 3000))
+    checked = recovery.recheck_exit_balance(run, s)
+    assert checked == s == read_json(run / "cycle_summary.json")
+    assert not recovery.loss_candidate(dict(checked))
+    assert recovery.loss_candidate(checked) is (case == "ok")
+    if case == "ok":
+        menu = _empty_entrance()
+        assert recovery.check_empty_entrance(checked, menu) == 500
+        menu["ocr_items"].append(dict(text="继续", cx=1100, cy=800))
+        with pytest.raises(recovery.RecoveryDenied):
+            recovery.check_empty_entrance(checked, menu)
+        monkeypatch.setattr(recovery, "current_game_start", lambda: end - 10)
+        assert not recovery.loss_candidate(checked)
+
+
 @pytest.mark.parametrize("case", ["ok", "prior", "weak", "different", "debit", "modal", "scene", "stale",
                                   "missing", "second", "low", "no_abort", "bool"])
 def test_late_lobby_after_controller_exit_requires_two_matching_digit_reads(tmp_path, monkeypatch, case):

@@ -1224,11 +1224,29 @@ def _save_fields(info, screen, *, dialog):
     return buttons[0]
 
 
+class _FallbackStop(dict):
+    """In-memory only. A serialized summary cannot grant an entrance probe."""
+
+    def __init__(self, summary, game):
+        super().__init__(summary)
+        self.game = game
+
+
 def recheck_exit_balance(run_dir, summary):
     """Re-read a late lobby transition without rewriting the report or inferring any rewards."""
     from PIL import Image
 
     from scripts.ops.inspect_screen import _run_ocr_on_image
+    from scripts.ops.mirror_credit import confirmed_fallback_stop
+
+    stats = summary.get("telemetry")
+    if (summary.get("mode") == "endless_15f" and summary.get("outcome") == "hopeless_forfeit_failed"
+            and isinstance(stats, dict) and stats.get("defeats") == stats.get("hopeless_aborts") == 0
+            and type(summary.get("modules_after")) is int and summary["modules_after"] == summary.get("modules_before")):
+        game = current_game_start()
+        if game and confirmed_fallback_stop(run_dir, summary, game):
+            return _FallbackStop(summary, game)
+        return summary
 
     if (summary.get("mode") != "endless_15f" or summary.get("outcome") != "hopeless_forfeit_failed"
             or summary.get("modules_after") is not None or summary.get("starlight_after") is not None
@@ -1281,7 +1299,9 @@ def loss_candidate(summary):
         # A controller-requested stop is not a recorded defeat. Both may
         # check the entrance, but neither may assume that the save is empty.
         stopped = (stats["defeats"] == 0 and type(stats.get("hopeless_aborts")) is int
-                   and stats["hopeless_aborts"] == 1)
+                   and (stats["hopeless_aborts"] == 1
+                        or (stats["hopeless_aborts"] == 0 and isinstance(summary, _FallbackStop)
+                            and summary.game is not None and current_game_start() == summary.game)))
         return (summary.get("team") == 2 and summary.get("starlight_preset") == "full_3"
                 and balance >= 1100 and type(floor) is int and 11 <= floor <= 15
                 and (stats["defeats"] > 0 or stopped)
