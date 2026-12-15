@@ -133,6 +133,107 @@ def test_ambiguous_reloads_cannot_contaminate_the_last_battle_report(tmp_path, f
     assert "before_reload" not in current and current["battle_samples"] == 1
 
 
+def _event_resume(source, target, floor, start, base):
+    progress, stop, confirmed = start + 180, start + 670, start + 702
+    shared = dict(mode="endless_15f", team=2, modules_before=100, entry_starlight=1233)
+    stopped = dict(outcome="stuck_stale_heartbeat", max_floor=floor, mode=shared["mode"])
+    beat = dict(floor=floor, scene="event", progress_seq=5, last_progress_at=progress, modules_before=100)
+    saved = dict(base, **stopped, stalled_scene="event", interrupted_at=stop, modules_after=None,
+                 battle_events=[dict(floor=floor, elapsed_sec=120, battle_restarts=1)])
+    review.write_json(source / "cycle_summary.json", saved)
+    review.write_json(source / "last_progress.json", dict(beat, started_at=start, last_touch_at=progress+100))
+    review.write_json(source / "handoff_packet.json",
+                      dict(stopped, timestamp=stop, last_progress=dict(beat, is_stale=True, stale_sec=490)))
+    receipt = dict(shared, source=source.name, preset="full_3", event_stop=True, floor=floor,
+                   last_scene="event", resumed_scene="event", started_at=start, last_progress_at=progress,
+                   interrupted_at=stop, confirmed_at=confirmed, gap_sec=522, recovery_sec=32)
+    review.write_json(target / "recovery.json", receipt)
+    review.write_json(target / "last_progress.json", dict(started_at=confirmed+2))
+    shot = target / "resume_before.png"
+    shot.touch()
+    os.utime(shot, (confirmed+1, confirmed+1))
+    return dict(shared, advisor_source=source.name, recovery=receipt, start_floor=floor,
+                starlight_preset="full_3", outcome="completed", max_floor=15, modules_after=95, elapsed_sec=80,
+                battle_events=[dict(floor=15, elapsed_sec=58, battle_restarts=0)])
+
+
+def test_two_event_stops_between_reloads_are_linked_once_without_changing_settlement(tmp_path, monkeypatch):
+    first, second, third, base = _reload_fixtures(tmp_path)
+    fourth, fifth, last = [third.parent / f"run_20261214_0{h}1000" for h in (6, 7, 8)]
+    stage = _event_resume(third, fourth, 7, 294, base)
+    stop = _event_resume(fourth, fifth, 7, 998, stage)
+    review.write_json(fifth / "cycle_summary.json", dict(stop, outcome="running", modules_after=None))
+    review.write_json(fifth / "last_progress.json", dict(
+        started_at=1702, floor=8, modules_before=100, last_progress_at=1788, last_touch_at=1788,
+        scene="search_road", progress_seq=9))
+    last.mkdir()
+    shot = last / "resume_before.png"
+    shot.touch()
+    os.utime(shot, (1791, 1791))
+    summary = dict(stop, advisor_source=fifth.name, recovery=None, start_floor=8)
+    data = report.review_cycle(last, summary)
+    assert [r["run"] for r in data["before_reload"]] == [fifth.name]
+    earlier = data["before_recovery"]
+    assert [r["run"] for r in earlier] == [p.name for p in (first, second, third, fourth)]
+    assert [r["event_stop"] for r in earlier if "event_stop" in r] == [
+        dict(floor=7, no_progress_sec=490, recovery_sec=32)] * 2
+    assert earlier[1]["decisions"][0]["shops"][0]["entry"] == 3506
+    assert earlier[-1]["restarts"] == 1 and data["restarts"] == 0
+    assert data["elapsed_sec"] == 80 and data["resources"]["modules_after"] == 95
+    assert data["battle_samples"] == 1 and data["slowest_battle"]["floor"] == 15
+    assert any("980.00" in note and "64.00" in note for note in data["review"])
+    with monkeypatch.context() as patch:
+        patch.setattr(report, "turn_evidence", lambda *_: pytest.fail("duplicate log scan"))
+        assert report.review_cycle(last, summary, reuse=True) == data
+    (third / "handoff_packet.json").unlink()
+    trimmed = report.review_cycle(last, summary, reuse=True)
+    assert [r["run"] for r in trimmed["before_recovery"]] == [fourth.name]
+    assert trimmed["review_key"] != data["review_key"]
+    assert all(not (p / "cycle_review.json").exists() for p in (first, second, third, fourth, fifth))
+
+
+@pytest.mark.parametrize("fault", ["receipt", "source", "floor", "time", "gap", "stars", "settled", "overlay",
+                                    "sequence", "threshold", "missing", "invalid", "foreign", "resumed"])
+def test_unverified_event_never_imports_another_segments_records(tmp_path, fault):
+    _, _, prior, base = _reload_fixtures(tmp_path)
+    current = prior.parent / "run_20261214_061000"
+    summary = _event_resume(prior, current, 7, 294, base)
+    initial = report.review_cycle(current, summary)
+    assert len(initial["before_recovery"]) == 3
+    if fault == "receipt":
+        (current / "recovery.json").unlink()
+    elif fault == "source":
+        summary["advisor_source"] = "run_20261214_041000"
+    elif fault == "floor":
+        summary["start_floor"] = 8
+    elif fault == "time":
+        os.utime(current / "resume_before.png", (55, 55))
+    elif fault == "gap":
+        (prior.parent / "run_20261214_051001").mkdir()
+    elif fault == "stars":
+        summary["entry_starlight"] = 1234
+    elif fault == "settled":
+        path = prior / "cycle_summary.json"
+        review.write_json(path, dict(review.read_json(path), modules_after=95))
+    elif fault in ("overlay", "resumed"):
+        summary["recovery"].update({"resumed_scene": "shop"} if fault == "overlay" else {"recovery_sec": 99})
+        review.write_json(current / "recovery.json", summary["recovery"])
+    else:
+        path = prior / "handoff_packet.json"
+        packet = review.read_json(path)
+        if fault == "invalid":
+            packet["last_progress"] = [False]
+        elif fault == "missing":
+            packet.pop("timestamp")
+        else:
+            key = {"sequence": "progress_seq", "foreign": "floor", "threshold": "stale_sec"}[fault]
+            packet["last_progress"][key] = 10
+        review.write_json(path, packet)
+    checked = report.review_cycle(current, summary, reuse=True)
+    assert "before_recovery" not in checked
+    assert checked["battle_samples"] == 1 and checked["resources"]["modules_after"] == 95
+
+
 @pytest.fixture
 def pending(tmp_path, monkeypatch):
     run_dir = tmp_path / "run_1"

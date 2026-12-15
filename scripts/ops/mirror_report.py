@@ -251,6 +251,77 @@ def _reload_chain(run: Path, summary: dict) -> list[Path]:
     return chain[::-1]
 
 
+def _event_handoff(run, summary, prior):
+    """Validate a past event landing using its own files, independent of the current game."""
+    receipt = summary["recovery"]
+    if (receipt != read_json(run / "recovery.json") or receipt.get("event_stop") is not True
+            or receipt.get("source") != prior.name or receipt.get("resumed_scene") != "event"
+            or receipt.get("last_scene") != "event" or receipt.get("preset") != "full_3"):
+        return None
+    saved = read_json(prior / "cycle_summary.json")
+    beat = read_json(prior / "last_progress.json")
+    packet = read_json(prior / "handoff_packet.json")
+    last = packet.get("last_progress") or {}
+    floor = receipt["floor"]
+    if (type(floor) is not int or not 1 <= floor <= 15 or summary.get("start_floor") != floor
+            or saved.get("starlight_preset") != "full_3" or saved.get("stalled_scene") != "event"
+            or any(saved.get(k) is not None for k in ("modules_after", "modules_consumed", "starlight_after"))
+            or any(d.get("max_floor") != floor or d.get("mode") != "endless_15f"
+                   or d.get("outcome") != "stuck_stale_heartbeat" for d in (saved, packet))
+            or type(receipt["modules_before"]) is not int or receipt["modules_before"] < 10
+            or type(receipt["entry_starlight"]) is not int or receipt["entry_starlight"] < 1100
+            or any(d.get("mode") != "endless_15f" or d.get("team") != 2
+                   or d.get("modules_before") != receipt["modules_before"]
+                   or d.get("entry_starlight") != receipt["entry_starlight"] for d in (summary, saved, receipt))
+            or last.get("is_stale") is not True or beat.get("scene") != "event" or not beat.get("progress_seq")
+            or any(last.get(k) != beat[k] for k in ("floor", "scene", "progress_seq", "last_progress_at", "modules_before"))
+            or any(receipt.get(k) != beat[k] for k in ("floor", "started_at", "last_progress_at", "modules_before"))):
+        return None
+    start, progress = beat["started_at"], beat["last_progress_at"]
+    stop, confirmed = saved["interrupted_at"], receipt["confirmed_at"]
+    landing = (run / "resume_before.png").stat().st_mtime
+    resumed = read_json(run / "last_progress.json")["started_at"]
+    if (not all(type(t) in (float, int) and math.isfinite(t) for t in (start, progress, stop, confirmed, resumed))
+            or not 0 < start <= progress <= stop - 480 or not stop <= confirmed <= landing <= resumed <= confirmed + 30
+            or stop != packet.get("timestamp") or stop != receipt.get("interrupted_at")
+            or round(stop - progress, 2) != last.get("stale_sec")
+            or round(confirmed - stop, 2) != receipt.get("recovery_sec")
+            or round(confirmed - progress, 2) != receipt.get("gap_sec")):
+        return None
+    return dict(floor=floor, no_progress_sec=last["stale_sec"], recovery_sec=receipt["recovery_sec"])
+
+
+def _review_history(run, summary):
+    """Keep resumed attempts separate from uninterrupted code reloads and the final settlement."""
+    from scripts.ops.mirror_recovery import _previous_run
+
+    reloads = _reload_chain(run, summary)
+    earlier = []
+    try:
+        if reloads:
+            run = reloads[0]
+            summary = read_json(run / "cycle_summary.json")
+        while (run.parent.name == "mirror_loop" and re.fullmatch(r"run_\d{8}_\d{6}", run.name)
+               and summary.get("recovery") and summary.get("starlight_preset") == "full_3"):
+            prior = _previous_run(run)
+            if not prior or prior.is_symlink() or summary.get("advisor_source") != prior.name:
+                break
+            timing = _event_handoff(run, summary, prior)
+            if not timing:
+                break
+            earlier.append((prior, timing))
+            run = prior
+            summary = read_json(run / "cycle_summary.json")
+            chain = _reload_chain(run, summary)
+            if chain:
+                earlier.extend((p, None) for p in reversed(chain))
+                run = chain[0]
+                summary = read_json(run / "cycle_summary.json")
+    except (OSError, TypeError, KeyError, AttributeError, ValueError):
+        pass
+    return earlier[::-1], reloads
+
+
 def _reload_segment(run: Path) -> dict:
     """Keep observations from a retired process separate from this run's settlement."""
     saved = read_json(run / "cycle_summary.json")
@@ -279,7 +350,8 @@ def _reload_segment(run: Path) -> dict:
 def _review_sources(run_dir: Path) -> list | None:
     """Check the local files that affect decisions, turn evidence and settlement timing."""
     names = ("cycle_summary.json", "floor_decisions.json", "last_progress.json", "reward_offer.png",
-             "reward_pending_total.png", "verified_reward.png", "lobby_after.png", "resume_before.png")
+             "reward_pending_total.png", "verified_reward.png", "lobby_after.png", "resume_before.png",
+             "recovery.json", "handoff_packet.json")
     stamps = []
     for path in [run_dir.with_suffix(".log"), *(run_dir / name for name in names)]:
         try:
@@ -316,8 +388,9 @@ def review_cycle(run_dir: Path, summary: dict, *, reuse: bool = False) -> dict:
         return {}
     try:
         dest = run_dir / "cycle_review.json"
-        chain = _reload_chain(run_dir, summary)
-        sources = _all_review_sources(run_dir, chain)
+        earlier, chain = _review_history(run_dir, summary)
+        evidence = [p for p, _ in earlier] + chain
+        sources = _all_review_sources(run_dir, evidence)
         previous = read_json(dest)
         if reuse and sources is not None and previous.get("run") == run_dir.name:
             key = previous.get("review_key")
@@ -328,6 +401,21 @@ def review_cycle(run_dir: Path, summary: dict, *, reuse: bool = False) -> dict:
         data = analyze(summary, compact_decisions(run_dir, all_floors=True),
                        settlement=settlement_timing(run_dir, summary))
         report = {"run": run_dir.name, **data}
+        if earlier:
+            try:
+                report["before_recovery"] = [
+                    dict(_reload_segment(p), **({"event_stop": timing} if timing else {})) for p, timing in earlier
+                ]
+                gaps = [timing for _, timing in earlier if timing]
+                stalled = sum(g["no_progress_sec"] for g in gaps)
+                recovery = sum(g["recovery_sec"] for g in gaps)
+                report["review"].append(
+                    f"本局此前发生 {len(gaps)} 次事件超时，未记录进展共 {stalled:.2f} 秒，"
+                    f"从中断到确认续接共 {recovery:.2f} 秒。以上时间未计入本段。"
+                )
+            except (TypeError, ValueError, OSError, AttributeError, KeyError) as exc:
+                logging.warning("无法核实事件中断前的记录，保留后续战报 %s", exc)
+                sources = None
         if chain:
             try:
                 report["before_reload"] = [_reload_segment(prior) for prior in chain]
@@ -343,8 +431,8 @@ def review_cycle(run_dir: Path, summary: dict, *, reuse: bool = False) -> dict:
                         f"第 {floor} 层同回合重新选牌 {bucket['reassignments']} 次，"
                         f"其中 {bucket['after_ego']} 次紧跟 E.G.O 操作。"
                     )
-        if (sources is not None and chain == _reload_chain(run_dir, summary)
-                and sources == _all_review_sources(run_dir, chain)):
+        if (sources is not None and (earlier, chain) == _review_history(run_dir, summary)
+                and sources == _all_review_sources(run_dir, evidence)):
             report["review_key"] = _review_key(summary, sources, report)
         if previous != report:
             write_json(dest, report)
