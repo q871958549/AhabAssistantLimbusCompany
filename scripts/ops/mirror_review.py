@@ -13,6 +13,7 @@ from scripts.ops.mirror_state import read_json, write_json
 from scripts.ops.run_mirror_cycle import repeated_stall
 
 MAX_CONSECUTIVE = 3
+DECISION_VERSION = 2  # v1 predates handoff on a late defeat with no reward receipt.
 LOCAL_REVIEW_MODES = {"local", "direct", "cadence-managed (warm)", "cadence-managed (woken)"}
 
 
@@ -82,12 +83,16 @@ def issue_key(summary: dict) -> str:
 
 
 def recovery_action(summary: dict, previous_issue: str | None, prior_strikes: int = 0) -> str:
+    return _recovery_action(summary, previous_issue, prior_strikes, DECISION_VERSION)
+
+
+def _recovery_action(summary: dict, previous_issue: str | None, prior_strikes: int, version: int) -> str:
     outcome = str(summary.get("outcome") or "missing_summary")
     if outcome in {"recovery_denied", "stopped_low_modules"}:
         return "STALLED"
     if summary.get("resume_checked") is False:
         return "STALLED"
-    if outcome == "exception:cannotOperateGameError":
+    if version >= 2 and outcome == "exception:cannotOperateGameError":
         from scripts.ops.mirror_credit import paid_defeat_candidate
 
         if paid_defeat_candidate(summary):
@@ -117,6 +122,7 @@ def save_case(run_dir: Path, summary: dict, commit: str | None, previous_issue: 
               prior_strikes: int = 0) -> None:
     """Keep inputs and the expected decision together so later code can replay them."""
     case = {
+        "decision_version": DECISION_VERSION,
         "run": run_dir.name,
         "commit": commit,
         "issue": issue_key(summary),
@@ -203,6 +209,11 @@ def _valid_battle_budget(event: dict) -> bool:
 
 
 def replay_case(case: dict) -> bool:
+    # A coordinator waiting on the daily lock may write an old decision after deployment.
+    # Only replay can select historical rules. Live summaries always use the current ones.
+    version = case.get("decision_version", 1)
+    if type(version) is not int or version not in (1, DECISION_VERSION):
+        return False
     events = case["battles"]
     # Older cases predate exit evidence. For new events, reject a contradictory
     # verdict even when it did not trigger a second stall on the same floor.
@@ -228,7 +239,7 @@ def replay_case(case: dict) -> bool:
         repeated == (case["outcome"] == "stuck_repeated_battle")
         and (deadline and not repeated) == (case["outcome"] == "stuck_battle_timeout")
         and case["issue"] == issue_key(case)
-        and recovery_action(case, case.get("previous_issue"), case.get("prior_strikes", 0)) == case["expected"]
+        and _recovery_action(case, case.get("previous_issue"), case.get("prior_strikes", 0), version) == case["expected"]
     )
 
 

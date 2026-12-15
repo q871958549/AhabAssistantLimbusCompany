@@ -672,6 +672,27 @@ def test_replay_keeps_pre_retry_clock_and_legacy_events(tmp_path):
     assert review.replay_case(dict(case, battles=[event]))
 
 
+def test_replay_distinguishes_queued_debit_decision_from_current_review(tmp_path):
+    event = dict(floor=14, stalled=True, battle_restarts=1, last_restart_from=[1, 1, 4],
+                 attempt_advances=4, verified_advances=7, last_wave_turn=[1, 1, 5],
+                 deadline_reached=False, deadline_kind=None, hard_limit_remaining_sec=953, last_advance_age_sec=31)
+    summary = dict(outcome="exception:cannotOperateGameError", max_floor=14, battle_events=[event],
+                   error_detail="无法核实奖励回执，保留当前画面")
+    review.save_case(tmp_path, summary, BASE, previous_issue="exception:FusionDialogBlocked:F13")
+    current = review.read_json(tmp_path / "review-case.json")
+    assert current["expected"] == "HANDOFF" and review.replay_case(current)
+    assert not review.replay_case(dict(current, expected="STARTING"))
+    legacy = dict(current, expected="STARTING")
+    legacy.pop("decision_version", None)
+    assert review.replay_case(legacy)
+    assert not review.replay_case(dict(legacy, expected="HANDOFF"))
+    assert not review.replay_case(dict(legacy, battles=[dict(event, attempt_advances=0)]))
+    assert not review.replay_case(dict(current, decision_version=999))
+    assert not review.replay_case(dict(current, decision_version=True))
+    assert not review.replay_case(dict(current, detail="其他异常"))
+    assert review.recovery_action(dict(summary, decision_version=1), None) == "HANDOFF"
+
+
 def test_different_floor_or_healthy_battle_resets_streak():
     stall = {"floor": 7, "stalled": True}
     assert not cycle.repeated_stall([stall, {"floor": 8, "stalled": True}])
