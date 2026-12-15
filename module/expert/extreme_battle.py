@@ -339,7 +339,14 @@ def _read_wave_turn(
         if (labeled and wave == padded_wave and not turn_m and not turn
                 and re.search(r"\bTURN\b", txt, re.IGNORECASE)
                 and re.search(r"\bTURN\b", padded, re.IGNORECASE)):
-            return wave, _read_dimmed_turn(crop, wave, ocr_fn)
+            number = _read_dimmed_turn(crop, wave, ocr_fn)
+            if not number and _fielded_bar(frame_bgr) == (1, 5):
+                # A single survivor can leave TURN readable but the digit
+                # undetected in both large crops. Keep the same frame.
+                row = frame_bgr[round(108 * scale):round(184 * scale), round(15 * scale):round(213 * scale)]
+                match = re.fullmatch(r"TURN\s*([1-9][0-9]{0,2})", _default_ocr_text(row, ocr_fn=ocr_fn).strip(), re.I)
+                number = match.group(1) if match else ""
+            return wave, number
     return (wave if labeled else "", number)
 
 
@@ -2250,6 +2257,11 @@ def _battle_button_crop(frame: np.ndarray, scale: float, gear: tuple[int, int]) 
     # A fixed left edge at 1920 clips the first glyph on a six-slot board.
     h, w = frame.shape[:2]
     left = min(w - 1, round(1920 * scale), gear[0] + round(100 * scale))
+    # On the five-action board the orange mask only sees the right
+    # edge of the gear. A crop based on that edge cuts off both labels.
+    if (1740 <= gear[0] / scale <= 1810 and 1040 <= gear[1] / scale <= 1160
+            and _fielded_bar(frame) == (1, 5)):
+        left = round(1770 * scale)
     top = min(h - 1, round(1030 * scale))
     return frame[top:round(1405 * scale), left:round(2260 * scale)]
 
@@ -3341,6 +3353,8 @@ def run_extreme_battle(
                 col_x = float(col["cx"])
                 portrait_x = float(col["owner_portrait_cx"])
                 if act == "toggle_row" and enable_toggle:
+                    if col.get("solo_chain") and not col.get("is_portrait"):
+                        continue
                     target_y = int(round((1025 if target_row == 1 else 1145) * scale))
                     orig_y = int(round((1145 if target_row == 1 else 1025) * scale))
                     auto.mouse_click(int(round(col_x * scale)), target_y)
@@ -3482,6 +3496,11 @@ def run_extreme_battle(
             ):
                 continue
             if any(abs(col_x - tx) < 45.0 for tx in toggled_slots):
+                continue
+            # On a verified single-survivor chain switching a secondary
+            # row can drop its assigned target and lower the entire bar.
+            # Keep the native assignment. The owner's EGO remains available.
+            if bad_col.get("solo_chain") and not bad_col.get("is_portrait"):
                 continue
 
             # 开 E.G.O 前先试切该列另一行技能（0 消耗避开第一行劣势），转优则直接跳过 E.G.O

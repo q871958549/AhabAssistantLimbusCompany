@@ -2086,6 +2086,8 @@ def test_hp_ocr_rejects_standalone_il_and_prefers_tight_over_sub15(monkeypatch) 
 @pytest.mark.usefixtures("golden_1440p")
 def test_extreme_battle_tries_alt_row_before_ego_and_protects_extra_slot_portrait(monkeypatch) -> None:
     """第一行劣势时应先试切另一行技能（转优即跳过 EGO）；额外行动槽仍劣时不得覆写主头像位置。"""
+    from dataclasses import replace
+
     frame = np.full((1440, 2560, 3), 35, dtype=np.uint8)
     clicks: list[tuple[int, int]] = []
     equip_calls: list[float] = []
@@ -2176,6 +2178,25 @@ def test_extreme_battle_tries_alt_row_before_ego_and_protects_extra_slot_portrai
     assert equip_calls == []
     assert sum_extra.ego_overrides == 0
     assert not any(abs(x - 720) <= 5 and abs(y - extreme_battle._SLOT_PORTRAIT_Y_1440) <= 5 for x, y in clicks)
+    assert any(abs(x - 882) <= 2 and y == 1025 for x, y in clicks)
+
+    # F11: a secondary slot with a poor forecast belongs to the only
+    # surviving portrait. Do not replace its assigned target by toggling.
+    def solo(*args):
+        primary, extra = _fake_cols(*args)
+        return [dict(primary, solo_chain=True)] + [
+            dict(extra, col_idx=i, cx=720.1 + 162.1*i, solo_chain=True) for i in range(1, 5)
+        ]
+
+    clicks.clear()
+    monkeypatch.setattr(extreme_battle, "detect_battle_columns_bgr", solo)
+    monkeypatch.setattr(extreme_battle, "plan_post_p_board", lambda *a, **kw: {
+        "actions": [{"slot_idx": 1, "action": "toggle_row", "target_row": 1}]
+    })
+    result = extreme_battle.run_extreme_battle(11, advisor=None, config=replace(cfg_test, enable_post_p_tactics=True))
+    assert result.turn_logs[0]["cols"] == 5 and not result.turn_logs[0]["toggled_slots"]
+    assert not any(y in (1025, 1145) for x, y in clicks)
+    assert not equip_calls
 
 
 def test_detect_screen_phase_tight_card_fallback_when_wide_ocr_empty(monkeypatch) -> None:

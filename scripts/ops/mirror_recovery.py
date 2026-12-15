@@ -178,8 +178,31 @@ def _event_interruption(source, s, h):
     return dict(s, interrupted_at=stop), origin
 
 
-def _final_floor_interruption(source, s, h):
-    """Require the stopped battle and its last capture to agree before any final-floor recovery."""
+def _crab_board(frame, *, targeting):
+    """Read the turn and boss HP on either side of the targeting overlay."""
+    from module.expert import extreme_battle as battle
+
+    if frame is None or frame.ndim != 3 or frame.shape[0] < 720 or abs(frame.shape[1] / frame.shape[0] - 16/9) > .02:
+        return None
+    scale = frame.shape[0] / 1440
+    if targeting:
+        if not battle._lowered_controls(frame, scale):
+            return None
+    elif (battle._lowered_controls(frame, scale) or battle._fielded_bar(frame) != (1, 5)
+          or battle._detect_screen_phase(frame, scale, check_victory_ocr=False) != "select"):
+        return None
+    wave, turn = battle._read_wave_turn(frame, scale)
+    if wave not in (("", "1/1") if targeting else ("1/1",)) or not re.fullmatch("[1-9][0-9]{0,2}", turn):
+        return None
+    panel = frame[round(897 * scale):round(1040 * scale), round(879 * scale):round(1436 * scale)]
+    label = battle._default_ocr_text(panel)
+    hp = re.match(r"([1-9][0-9]{1,5})\s", label)
+    if hp and "帝王废料蟹" in label:
+        return int(turn), int(hp[1])
+
+
+def _stalled_battle_interruption(source, s, h):
+    """Require the stopped battle and its last capture to agree before recovery."""
     import cv2
 
     from module.expert import extreme_battle as battle
@@ -190,31 +213,48 @@ def _final_floor_interruption(source, s, h):
     game = current_game_start()
     events = s.get("battle_events")
     stats = s.get("telemetry")
+    floor = s.get("max_floor")
     if (not game or (s.get("mode"), s.get("team"), s.get("starlight_preset")) != ("endless_15f", 2, "full_3")
-            or s.get("max_floor") != 15 or h.get("floor") != 15 or h.get("scene") != "extreme_battle"
+            or floor not in (11, 15) or h.get("floor") != floor or h.get("scene") != "extreme_battle"
             or s.get("modules_after") is not None or s.get("starlight_after") is not None
             or type(s.get("modules_before")) is not int or s["modules_before"] < 10
             or type(s.get("entry_starlight")) is not int or s["entry_starlight"] < 1100
             or s["modules_before"] != h.get("modules_before")
             or not isinstance(stats, dict) or stats.get("defeats") != 0 or stats.get("hopeless_aborts") != 0
-            or not isinstance(last, dict) or packet.get("outcome") != s["outcome"] or packet.get("max_floor") != 15
+            or not isinstance(last, dict) or packet.get("outcome") != s["outcome"] or packet.get("max_floor") != floor
             or any(last.get(k) != h.get(k) for k in ("floor", "scene", "progress_seq", "last_progress_at", "started_at"))
             or not all(type(t) in (int, float) for t in (stop, h.get("started_at"), h.get("last_progress_at")))
             or not game <= h["started_at"] <= h["last_progress_at"] <= stop <= time.time()
             or not isinstance(events, list) or len(events) < 2
-            or any(not isinstance(e, dict) or e.get("floor") != 15 or e.get("stalled") is not True
+            or any(not isinstance(e, dict) or e.get("floor") != floor or e.get("stalled") is not True
                    or e.get("battle_restarts") != 0
                    or e.get("deadline_reached") is not False for e in events[-2:])
             or events[-1].get("verified_advances") != 0):
-        raise RecoveryDenied("未核实十五层停滞记录")
+        raise RecoveryDenied("未核实高层停滞记录")
     shot = Path(str(packet.get("forensic_image_path") or ""))
-    if (shot.parent != source or not re.fullmatch(r"stuck_oscillation_f15_\d+\.jpg", shot.name)
+    if (shot.parent != source or not re.fullmatch(rf"stuck_oscillation_f{floor}_\d+\.jpg", shot.name)
             or shot.is_symlink() or not shot.is_file() or not h["last_progress_at"] <= shot.stat().st_mtime <= stop):
-        raise RecoveryDenied("未核实十五层停滞图")
+        raise RecoveryDenied("未核实高层停滞图")
     frame = cv2.imread(str(shot))
     prior = s.get("recovery") or {}
     first, second = events[-2:]
     marker = first.get("last_wave_turn")
+    if floor == 11:
+        captures = sorted(source.glob("stuck_oscillation_f11_*.jpg"))
+        if (prior.get("floor") == floor or _selected_pack(source, floor) != "去海边激蟹"
+                or not isinstance(marker, list) or len(marker) != 3 or marker[:2] != [1, 1]
+                or type(marker[2]) is not int or marker[2] < 1 or second.get("last_wave_turn") is not None
+                or second.get("progress_updates") != 0 or second.get("recent_wave_turns")
+                or packet.get("last_battle") != {k: v for k, v in second.items() if k != "recent_wave_turns"}
+                or len(captures) != 2 or captures[1] != shot or captures[0].is_symlink()
+                or not re.fullmatch(r"stuck_oscillation_f11_\d+\.jpg", captures[0].name)
+                or not captures[0].is_file()
+                or not h["started_at"] <= captures[0].stat().st_mtime <= h["last_progress_at"]):
+            raise RecoveryDenied("未核实十一层两次选目标停滞")
+        board = _crab_board(frame, targeting=True)
+        if (not board or board[0] < marker[2] or _crab_board(cv2.imread(str(captures[0])), targeting=True) != board):
+            raise RecoveryDenied("十一层首领、血量或回合不符")
+        return dict(s, interrupted_at=stop, crab_hp=board[1]), "crab_stop", [1, 1, board[0]]
     if (marker == [1, 3, 1] and first.get("verified_advances") == 0 and second.get("last_wave_turn") is None
             and prior.get("floor") != 15 and _selected_pack(source, 15)
             and battle.disabled_sapling_cancel(frame)):
@@ -270,7 +310,7 @@ def _checkpoint_from(source, mode, team, preset, s, h):
     panel = None
     marker = (h.get("battle") or {}).get("last_wave_turn")
     if s.get("outcome") == "stuck_repeated_battle":
-        s, panel, marker = _final_floor_interruption(source, s, h)
+        s, panel, marker = _stalled_battle_interruption(source, s, h)
     if s.get("outcome") == SKILL_REFUSAL and mode == "endless_15f":
         origin = _reload_origin(source, s, h) or {}
         s = s | origin
@@ -314,6 +354,7 @@ def _checkpoint_from(source, mode, team, preset, s, h):
         **({"confirmed_pack": pack} if pack else {}),
         **({"event_stop": True} if event_stop else {}),
         **({panel: True} if panel else {}),
+        **({"crab_hp": s["crab_hp"]} if panel == "crab_stop" else {}),
         **({"opening_source": origin["opening_source"]} if origin else {}),
         **({"skill_balance": s["floor_decisions"][-1]["shops"][-1]["skill_refusal"]["before"]}
            if skip_skill and mode == "endless_15f" else {}),
@@ -627,6 +668,38 @@ def pending_sapling_ready(info, display, *, initial=None):
                     or abs(matches[0]["cy"] * 1440 / h - y) > 30 or (matches[0].get("score") or 0) < .80):
                 return False
     return current_game_start() == start
+
+
+def verify_crab_board(source, out_dir, info, display):
+    """No input. Require two fresh views of the same restored five-action board."""
+    import cv2
+
+    game = current_game_start()
+    if (not game or game > info["started_at"] or display != ":2" or _previous_run(out_dir) != source
+            or info.get("source") != source.name or not info.get("crab_stop") or info.get("floor") != 11
+            or info.get("attempt") != 1 or info.get("confirmed_pack") != "去海边激蟹"):
+        return False
+    expected = info["last_wave_turn"][2], info["crab_hp"]
+    matches = 0
+    # The top label alternates ENEMY and WAVE. An enemy count cannot
+    # confirm a wave, even if the turn and health labels remain visible.
+    for i in range(12):
+        path = out_dir / f"recover_battle_{i}.png"
+        screen, rc = inspect_screen(display=display, save_path=path, quiet=False)
+        if rc or screen.get("saved_path") != str(path) or screen.get("scene") != "battle":
+            return False
+        check_screen(screen)
+        if (screen.get("floor_hint") not in (None, 11) or screen.get("wave_hint") not in (None, "WAVE 1/1")
+                or not {"胜率", "伤害"} <= set(_words(screen))):
+            return False
+        board = _crab_board(cv2.imread(str(path)), targeting=False)
+        if board is not None and board != expected:
+            return False
+        matches += int(board == expected)
+        if matches == 2:
+            return current_game_start() == game
+        time.sleep(.3)
+    return False
 
 
 def verify_sapling_board(source, out_dir, info, display, *, already_closed=False):

@@ -1402,6 +1402,81 @@ def test_only_verified_sapling_stalls_can_reenter_once(tmp_path, monkeypatch, is
             recovery.checkpoint(tmp_path, "endless_15f", 2, "full_3")
 
 
+@pytest.mark.parametrize("issue", [
+    "ok", "missing", "fresh", "wrong_pack", "turn", "hp", "packet", "progress", "earlier", "defeat", "repeat",
+])
+def test_crab_stall_must_match_both_saved_targeting_frames(tmp_path, monkeypatch, issue):
+    import os
+
+    import cv2
+    import numpy as np
+
+    shots = [tmp_path / f"stuck_oscillation_f11_{t}.jpg" for t in (300, 490)]
+    for path, t in zip(shots, [300, 490]):
+        cv2.imwrite(str(path), np.zeros((8, 8, 3), np.uint8))
+        os.utime(path, (t, t))
+    if issue == "missing":
+        shots[0].unlink()
+    monkeypatch.setattr(recovery, "current_game_start", lambda: 150 if issue == "fresh" else 50)
+    monkeypatch.setattr(recovery, "_selected_pack", lambda *a: None if issue == "wrong_pack" else "去海边激蟹")
+    results = iter([(9, 2670), (8 if issue == "turn" else 9, 2700 if issue == "hp" else 2670)])
+    monkeypatch.setattr(recovery, "_crab_board", lambda f, targeting: next(results) if targeting else None)
+    first = dict(floor=11, stalled=True, last_wave_turn=[1, 1, 10 if issue == "earlier" else 3],
+                 battle_restarts=0, deadline_reached=False)
+    second = dict(first, verified_advances=0, progress_updates=int(issue == "progress"), last_wave_turn=None)
+    s = dict(mode="endless_15f", team=2, starlight_preset="full_3", outcome="stuck_repeated_battle",
+             telemetry=dict(defeats=int(issue == "defeat"), hopeless_aborts=0), max_floor=11, modules_before=100,
+             entry_starlight=1221, battle_events=[first, dict(second, recent_wave_turns=[])],
+             recovery=dict(floor=11 if issue == "repeat" else 10))
+    h = dict(scene="extreme_battle", started_at=110, last_progress_at=320, floor=11, progress_seq=316,
+             modules_before=100)
+    packet = dict(outcome=s["outcome"], max_floor=11, timestamp=500, last_progress=dict(h),
+                  forensic_image_path=str(shots[1]), last_battle={} if issue == "packet" else second)
+    write_json(tmp_path / "handoff_packet.json", packet)
+    write_json(tmp_path / "cycle_summary.json", s)
+    write_json(tmp_path / "last_progress.json", h)
+    if issue == "ok":
+        info = recovery.checkpoint(tmp_path, "endless_15f", 2, "full_3")
+        assert info["last_wave_turn"] == [1, 1, 9] and info["crab_hp"] == 2670 and info["crab_stop"]
+    else:
+        with pytest.raises(recovery.RecoveryDenied):
+            recovery.checkpoint(tmp_path, "endless_15f", 2, "full_3")
+
+
+@pytest.mark.parametrize("issue", [
+    "ok", "one", "hp", "turn", "wave", "modal", "new_game", "other", "attempt", "missing_button",
+])
+def test_solo_crab_reentry_requires_two_live_same_turn_boards(monkeypatch, tmp_path, issue):
+    import cv2
+
+    source, target = tmp_path / "run_20261215_095846", tmp_path / "run_20261215_133126"
+    source.mkdir()
+    target.mkdir()
+    if issue == "other":
+        (tmp_path / "run_20261215_121212").mkdir()
+    info = dict(source=source.name, started_at=110, floor=11, crab_stop=True, crab_hp=2670,
+                attempt=2 if issue == "attempt" else 1, confirmed_pack="去海边激蟹", last_wave_turn=[1, 1, 9])
+    readings = iter([None, (9, 2670), {"turn": (10, 2670), "hp": (9, 1836), "one": None}.get(issue, (9, 2670))])
+    starts = iter([50, 120 if issue == "new_game" else 50])
+    monkeypatch.setattr(recovery, "current_game_start", lambda: next(starts))
+    monkeypatch.setattr(recovery, "time", SimpleNamespace(sleep=lambda _: None))
+    monkeypatch.setattr(cv2, "imread", lambda _: object())
+    monkeypatch.setattr(recovery, "_crab_board", lambda f, targeting: next(readings, None) if not targeting else None)
+
+    def capture(*, save_path, **kwargs):
+        return dict(source="live_display", display_alive=True, scene="battle", saved_path=str(save_path),
+                    danger_flags=["unknown"] if issue == "modal" else [], processes=dict(ops_runners=[], limbus=[1]),
+                    ocr_items=[dict(text="胜率"), dict(text="?" if issue == "missing_button" else "伤害")],
+                    wave_hint="WAVE 1/3" if issue == "wave" else None), 0
+
+    monkeypatch.setattr(recovery, "inspect_screen", capture)
+    if issue == "modal":
+        with pytest.raises(recovery.RecoveryDenied):
+            recovery.verify_crab_board(source, target, info, ":2")
+    else:
+        assert recovery.verify_crab_board(source, target, info, ":2") == (issue == "ok")
+
+
 @pytest.mark.parametrize("issue", ["ok", "shift", "modal", "runner", "game", "wrong", "weak", "missing"])
 def test_pending_sapling_needs_two_live_readings(monkeypatch, issue):
     screen = _live("unknown")

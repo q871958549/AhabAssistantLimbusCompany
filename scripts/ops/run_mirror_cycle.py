@@ -684,7 +684,16 @@ def _run_cycle(args: argparse.Namespace) -> int:
         initial, rc = recovery.inspect_screen(display=args.display, no_save=True, quiet=False)
         if rc:
             raise recovery.RecoveryDenied("续局前无法读取画面")
-        if resume.get("aim_stop"):
+        if resume.get("crab_stop"):
+            recovery.check_screen(initial)
+            if initial["scene"] != "battle" or not recovery.verify_crab_board(
+                args.recover_from, out_dir, resume, args.display
+            ):
+                raise recovery.RecoveryDenied("未核实十一层原战斗与五个行动槽，保留现场")
+            args.resume_in_place = True
+            modules_before = resume["modules_before"]
+            recovery.record_resume(resume, out_dir, "battle")
+        elif resume.get("aim_stop"):
             recovery.check_screen(initial)
             if initial["scene"] != "battle" or not recovery.verify_sapling_board(
                 args.recover_from, out_dir, resume, args.display
