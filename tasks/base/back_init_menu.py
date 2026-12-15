@@ -16,6 +16,54 @@ from tasks.mirror.reward_card import get_reward_card
 LOOP_COUNT = 30
 
 
+def _mirror_save_button(shot) -> tuple[int, int] | None:
+    """Only the labelled save-and-return dialog may take us back to the lobby."""
+    if not hasattr(shot, "crop") or not shot.height or abs(shot.width / shot.height - 16 / 9) > .02:
+        return None
+    scale = shot.height / 1440
+
+    def labels(rect, expected):
+        left, top, right, bottom = (round(v * scale) for v in rect)
+        result = ocr.run(shot.crop((left, top, right, bottom)).convert("L"))
+        texts = ["".join(t.split()).replace("?", "？") for t in result.txts]
+        if texts != [name for name, _, _ in expected]:
+            return None
+        for (_, cx, cy), score, box in zip(expected, result.scores, result.boxes, strict=True):
+            points = np.asarray(box, dtype=float)
+            if not .90 <= float(score) <= 1 or points.shape != (4, 2) or not np.isfinite(points).all():
+                return None
+            x, y = points.mean(axis=0) + (left, top)
+            if abs(x / scale - cx) > 65 or abs(y / scale - cy) > 25:
+                return None
+        return round(float(x)), round(float(y))
+
+    try:
+        if not labels((968, 164, 1592, 300), [("暂停探索", 1280, 230)]):
+            return None
+        return labels((774, 456, 1786, 1112), [
+            ("要保存探索进度", 1280, 717), ("并回到主菜单吗？", 1280, 778),
+            ("取消", 1072, 1037), ("确认", 1556, 1037),
+        ])
+    except (AttributeError, TypeError, ValueError, RuntimeError, OverflowError):
+        return None
+
+
+def handle_mirror_save_prompt(controller, *, requested: bool = False) -> bool | None:
+    """None means no prompt. False means stop recovery without any fallback input."""
+    # Both tick icons also appear when ending a run without rewards. They
+    # can miss the actual save dialog, so always check after a return request.
+    if not (requested or controller.find_element("mirror/road_in_mir/towindow&forfeit_confirm_assets.png")
+            or controller.find_element("mirror/claim_reward/claim_rewards_confirm_assets.png")):
+        return None
+    first = _mirror_save_button(getattr(controller, "screenshot", None))
+    second = _mirror_save_button(controller.take_screenshot()) if first else None
+    if not second or not np.allclose(first, second, atol=5, rtol=0):
+        log.warning("[Mirror] 未核实保存探索进度弹窗，停止返回大厅")
+        return False
+    controller.mouse_click(*second)
+    return True
+
+
 def dismiss_battle_defeat_modal() -> bool:
     """检测并收尾战斗全灭(DEFEAT)弹窗，优先选择中间返回关卡入场界面/重试关卡。"""
     if auto.find_element("battle/dead_all.png") and auto.find_element("battle/dead_all_confirm_assets.png"):
@@ -182,6 +230,7 @@ def back_init_menu(*, allow_restart: bool = True, preserve_mirror_checks: bool =
     recovery_started_at = monotonic()
     recovery_timeout = get_task_stall_timeout()
     ego_gift_consecutive_count = 0
+    save_requested = False
     auto.model = "clam"
     while True:
         auto.check_stop()
@@ -218,6 +267,14 @@ def back_init_menu(*, allow_restart: bool = True, preserve_mirror_checks: bool =
             continue
         if retry() is False:
             return False
+
+        save_click = handle_mirror_save_prompt(auto, requested=save_requested)
+        if save_click is False:
+            return False
+        if save_click:
+            save_requested = False
+            auto.sleep(.8)
+            continue
 
         # The mirror controller can re-dispatch this event. Escape would just
         # toggle the dungeon pause overlay until the lobby recovery deadline.
@@ -271,9 +328,8 @@ def back_init_menu(*, allow_restart: bool = True, preserve_mirror_checks: bool =
             loop_count = LOOP_COUNT
             continue
 
-        if auto.click_element("mirror/road_in_mir/towindow&forfeit_confirm_assets.png"):
-            continue
         if auto.click_element("mirror/road_in_mir/to_window_assets.png", threshold=0.75):
+            save_requested = True
             continue
         if loop_count % 3 == 0 and getattr(auto, "screenshot", None) is not None:
             pause_shot = auto.screenshot
@@ -320,6 +376,7 @@ def back_init_menu(*, allow_restart: bool = True, preserve_mirror_checks: bool =
                             except Exception:
                                 continue
                     if clicked_win:
+                        save_requested = True
                         continue
         if auto.find_element("mirror/road_in_mir/legend_assets.png"):
             auto.click_element("mirror/road_in_mir/setting_assets.png")
@@ -347,8 +404,10 @@ def back_init_menu(*, allow_restart: bool = True, preserve_mirror_checks: bool =
         if auto.click_element("home/back_assets.png") or auto.click_element("home/back2_assets.png"):
             continue
 
-        # 在战斗中
-        if auto.click_element("battle/setting_assets.png"):
+        # Lobby recovery has no authority to abandon a mirror battle.
+        if preserve_mirror_checks and auto.find_element("battle/setting_assets.png"):
+            return False
+        if not preserve_mirror_checks and auto.click_element("battle/setting_assets.png"):
             auto.sleep(1)
             auto.click_element("battle/give_up_assets.png", take_screenshot=True)
             auto.click_element("battle/normal_give_up_assets.png")

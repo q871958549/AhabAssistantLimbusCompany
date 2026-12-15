@@ -25,7 +25,7 @@ from module.my_error.my_error import (
 )
 from module.ocr import ocr
 from tasks import all_systems, observe_system, start_gift
-from tasks.base.back_init_menu import back_init_menu, dismiss_battle_defeat_modal
+from tasks.base.back_init_menu import back_init_menu, dismiss_battle_defeat_modal, handle_mirror_save_prompt
 from tasks.base.make_enkephalin_module import make_enkephalin_module
 from tasks.base.retry import retry
 from tasks.battle import battle
@@ -2112,6 +2112,7 @@ class Mirror:
             return True
         start_time = time.time()
         log.info("寻路出错, 尝试重进镜牢")
+        save_requested = False
         while True:
             from tasks.base.retry import check_times
 
@@ -2123,15 +2124,19 @@ class Mirror:
             if check_times(start_time):
                 back_init_menu()
                 return False
+            save_click = handle_mirror_save_prompt(auto, requested=save_requested)
+            if save_click is False:
+                return False
+            if save_click:
+                break
             auto.mouse_to_blank()
             if auto.click_element("mirror/road_in_mir/enter_assets.png"):
                 return True
             if auto.click_element("home/drive_assets.png") or auto.find_element("home/window_assets.png"):
                 auto.sleep(0.5)
                 break
-            if auto.click_element("mirror/road_in_mir/towindow&forfeit_confirm_assets.png"):
-                break
             if auto.click_element("mirror/road_in_mir/to_window_assets.png", threshold=0.75):
+                save_requested = True
                 continue
             if auto.click_element("mirror/road_in_mir/setting_assets.png"):
                 auto.sleep(1)

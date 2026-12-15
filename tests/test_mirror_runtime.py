@@ -3985,6 +3985,91 @@ def test_direct_gift_requires_lit_result_heading_receipt_and_continue(monkeypatc
     assert event_handling.check_continue_visible(controller) is (case == "gift")
 
 
+@pytest.mark.parametrize("height", [720, 1080, 1440])
+@pytest.mark.parametrize("change", [
+    "none", "different_title", "forfeit", "no_reward", "low_score", "duplicate",
+    "swapped", "missing", "moved", "extra_text", "malformed", "ocr_failed",
+])
+def test_mirror_save_requires_the_same_labelled_prompt_twice(monkeypatch, height, change):
+    from PIL import Image
+
+    from tasks.base import back_init_menu as menu
+
+    shot = Image.new("L", (height * 16 // 9, height))
+    scale = height / 1440
+    clicks = []
+    fresh = []
+
+    def read(crop):
+        if fresh and change == "ocr_failed":
+            raise RuntimeError("no OCR")
+        heading = crop.height < 200 * scale
+        left, top = (968, 164) if heading else (774, 456)
+        lines = [("暂停探索", 1280, 230)] if heading else [
+            ("要保存探索进度", 1280, 717), ("并回到主菜单吗?", 1280, 778),
+            ("取消", 1072, 1037), ("确认", 1556, 1037),
+        ]
+        if fresh and heading and change == "different_title":
+            lines[0] = ("探索结束奖励", 1280, 230)
+        if fresh and not heading:
+            if change == "forfeit":
+                lines[0] = ("要终止迷宫探索吗？", 1280, 717)
+            elif change == "no_reward":
+                lines[:2] = [("要在不领取奖励的情况下结束探索吗？", 1280, 686)]
+            elif change == "swapped":
+                lines[-2:] = [("确认", 1072, 1037), ("取消", 1556, 1037)]
+            elif change == "moved":
+                lines[-1] = ("确认", 1590, 1037)
+            elif change == "duplicate":
+                lines.append(lines[-1])
+            elif change == "extra_text":
+                lines.insert(2, ("消耗", 1280, 900))
+        boxes = [[(round(x * scale) - round(left * scale), round(y * scale) - round(top * scale))] * 4
+                 for _, x, y in lines]
+        scores = [1.] * len(lines)
+        if fresh and not heading and change == "low_score":
+            scores[0] = .8
+        if fresh and not heading and change == "malformed":
+            boxes[-1] = [(float("nan"), 0)] * 4
+        return SimpleNamespace(txts=[line[0] for line in lines], boxes=boxes, scores=scores)
+
+    def refresh():
+        fresh.append(1)
+        return None if change == "missing" else shot.copy()
+
+    monkeypatch.setattr(menu.ocr, "run", read)
+    controller = SimpleNamespace(screenshot=shot, find_element=lambda *a: None, take_screenshot=refresh,
+                                 mouse_click=lambda *pos: clicks.append(pos))
+    assert menu.handle_mirror_save_prompt(controller) is None
+    assert menu.handle_mirror_save_prompt(controller, requested=True) is (change == "none")
+    assert fresh == [1]
+    assert clicks == ([(round(1556 * scale), round(1037 * scale))] if change == "none" else [])
+
+
+@pytest.mark.parametrize("marker", [
+    "mirror/road_in_mir/towindow&forfeit_confirm_assets.png",
+    "mirror/claim_reward/claim_rewards_confirm_assets.png",
+    "battle/setting_assets.png",
+])
+def test_mirror_lobby_recovery_never_accepts_a_tick_or_abandons_a_battle(monkeypatch, marker):
+    from tasks.base import back_init_menu as menu
+
+    def click(name, **kw):
+        assert name != marker and "give_up" not in name and "forfeit" not in name
+        return False
+
+    monkeypatch.setattr(menu, "retry", lambda: True)
+    monkeypatch.setattr(menu, "ensure_simulator_game_started", lambda: False)
+    monkeypatch.setattr(menu, "get_task_stall_timeout", lambda: 90)
+    monkeypatch.setattr(menu, "update_model_for_retry", lambda *a, **kw: None)
+    monkeypatch.setattr(menu, "dismiss_battle_defeat_modal", lambda: False)
+    monkeypatch.setattr(menu, "auto", SimpleNamespace(
+        check_stop=lambda: None, screenshot=None, click_element=click,
+        find_element=lambda name, **kw: name == marker,
+    ))
+    assert menu.back_init_menu(allow_restart=False, preserve_mirror_checks=True) is False
+
+
 def test_lobby_recovery_returns_a_completed_check_to_the_mirror_without_esc(monkeypatch):
     import importlib
 
