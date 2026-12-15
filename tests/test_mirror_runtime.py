@@ -3978,11 +3978,14 @@ def test_dispatch_question_needs_matching_printed_names_and_timer(monkeypatch, c
         assert e.question_advanced(expected, (title, pair, 1186))
 
 
-@pytest.mark.parametrize("state", [
-    "separate", "merged", "token", "wrong_area", "weak", "literal", "bad_box", "joined_elsewhere",
-    "missing_rec", "different", "wrong_pair", "busy", "purchase", "missing_time", "extra",
-])
-def test_pursuit_rechecks_icon_noise_against_both_printed_fields(monkeypatch, state):
+@pytest.mark.parametrize("title,state", [
+    (title, state)
+    for title in ("让哪位罪人追击？", "让谁来拥抱呢？")
+    for state in ("separate", "merged", "token", "wrong_area", "weak", "literal", "bad_box", "joined_elsewhere",
+                  "missing_rec", "different", "wrong_pair", "busy", "purchase", "missing_time", "extra",
+                  "tea", "swapped")
+] + [("让谁来拥抱呢？", "shifted_pair"), ("让谁来拥抱呢？", "shifted_question")])
+def test_gluttony_pride_rechecks_icon_noise_against_both_printed_fields(monkeypatch, state, title):
     import numpy as np
 
     from module.ocr import ocr
@@ -3992,13 +3995,19 @@ def test_pursuit_rechecks_icon_noise_against_both_printed_fields(monkeypatch, st
     frame[338:378, 1532:2242] = 170
     if state == "busy":
         frame[550:920, 1550:2210] = 140
-    title, pair = "让哪位罪人追击？", "暴食/傲慢有利"
+    hug = title == "让谁来拥抱呢？"
+    pair = "暴食/傲慢有利"
 
     def recognize(crop):
         width = crop.shape[1]
         if width == 860:
             merged = state in ("merged", "joined_elsewhere")
-            terms = ["必业"+pair, title] if merged else ["沙业", pair, title]
+            noise = "必业" if hug else "沙业"
+            if state == "swapped":
+                noise = "沙业" if hug else "必业"
+            if state == "tea":
+                noise = "茶茶"
+            terms = ["必业"+pair, title] if merged else [noise, pair, title]
             scores = [.943, .98] if merged else [.53, .98, .98]
             if state == "extra":
                 terms.insert(0, "另一个选项")
@@ -4010,6 +4019,11 @@ def test_pursuit_rechecks_icon_noise_against_both_printed_fields(monkeypatch, st
             boxes = np.zeros((len(terms), 4, 2))
             right = 650 if merged else 341
             boxes[0] = [(227, 64), (right, 64), (right, 118), (227, 118)]
+            if not merged:
+                boxes[1] = [(350, 69), (645, 69), (645, 114), (350, 114)]
+                boxes[2] = [(298, 161), (546, 164), (546, 203), (298, 200)]
+                if state in ("shifted_pair", "shifted_question"):
+                    boxes[1 if state == "shifted_pair" else 2, :, 1] += 60
             if state in ("wrong_area", "joined_elsewhere"):
                 boxes[0, :, 0] += 75
             if state == "bad_box":
@@ -4022,7 +4036,8 @@ def test_pursuit_rechecks_icon_noise_against_both_printed_fields(monkeypatch, st
 
     monkeypatch.setattr(ocr, "run", recognize)
     monkeypatch.setattr(type(e), "intro_clock", staticmethod(lambda _: None if state == "missing_time" else 1378))
-    assert e.check_question(frame) == ((title, pair, 1378) if state in ("separate", "merged") else None)
+    allowed = state in ("separate", "tea") or (not hug and state == "merged")
+    assert e.check_question(frame) == ((title, pair, 1378) if allowed else None)
 
 
 @pytest.mark.parametrize("case", ["ok", "masked", "narrow", "other", "wrong", "weak", "split", "clock", "unknown"])

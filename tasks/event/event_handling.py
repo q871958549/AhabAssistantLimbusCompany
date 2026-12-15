@@ -246,8 +246,8 @@ class EventHandling:
                     # Only that layout may go on to the independent REC, question and pair reads.
                     if not cls._joined_attempt_heading(result, scale):
                         return None
-                elif question == "让哪位罪人追击？" and (len(words) != 2 or affinity.startswith("必业")):
-                    if not cls._pursuit_icons(result, scale):
+                elif question in ("让哪位罪人追击？", "让谁来拥抱呢？") and (len(words) != 2 or affinity.startswith("必业")):
+                    if not cls._gluttony_pride_icons(result, scale, question):
                         return None
                 elif len(words) != 2 or not all(.95 <= float(score) <= 1 for score in scores):
                     return None
@@ -362,7 +362,7 @@ class EventHandling:
         return bool(np.max(np.abs(bounds - expected)) <= 14)
 
     @staticmethod
-    def _pursuit_icons(result, scale):
+    def _gluttony_pride_icons(result, scale, question):
         """Only the two icons left of the printed affinities may add OCR text."""
         words, scores = result.txts, result.scores
         if len(words) not in (2, 3) or not .95 <= float(scores[-1]) <= 1:
@@ -377,10 +377,18 @@ class EventHandling:
         if not (210 <= x.min() <= 240 and 48 <= y.min() <= 78 and 106 <= y.max() <= 130):
             return False
         if len(words) == 3:
-            return (325 <= x.max() <= 348 and words[0] in ("沙业", "茶茶")
+            hug = question == "让谁来拥抱呢？"
+            if hug:
+                # In both captures the stray text is exactly over the two icons.
+                # Keep the actual printed pair and the question in their own rows.
+                bounds = np.column_stack((boxes[1:].min(axis=1), boxes[1:].max(axis=1))) / scale
+                if np.max(np.abs(bounds - [[350, 69, 645, 114], [298, 161, 546, 203]])) > 12:
+                    return False
+            noise = ("必业", "茶茶") if hug else ("沙业", "茶茶")
+            return (325 <= x.max() <= 348 and words[0] in noise
                     and 0 < float(scores[0]) <= .75 and words[1] == "暴食/傲慢有利"
                     and .95 <= float(scores[1]) <= 1)
-        return (635 <= x.max() <= 665 and words[0] == "必业暴食/傲慢有利"
+        return (question == "让哪位罪人追击？" and 635 <= x.max() <= 665 and words[0] == "必业暴食/傲慢有利"
                 and .94 <= float(scores[0]) <= 1)
 
     @staticmethod
@@ -407,12 +415,12 @@ class EventHandling:
                 return ""
             return str(result.txts[0]).strip().replace("?", "？")
 
-        pursuit = question == "让哪位罪人追击？"
+        paired_icons = question in ("让哪位罪人追击？", "让谁来拥抱呢？")
         # The flashing dot on this page can read as an extra O.
-        rec_box = (1176, 235, 1264, 324) if pursuit else (1160, 244, 1270, 319)
+        rec_box = (1176, 235, 1264, 324) if paired_icons else (1160, 244, 1270, 319)
         if label(rec_box) != "REC" or label((1630, 325, 2150, 460)) != question:
             return None
-        pair_box = (1792, 238, 2120, 343) if pursuit else (1785, 245, 2120, 349)
+        pair_box = (1792, 238, 2120, 343) if paired_icons else (1785, 245, 2120, 349)
         clean = label(pair_box).replace(" ", "")
         sin = r"(?:暴怒|色欲|怠惰|暴食|忧郁|傲慢|嫉妒)"
         if not re.fullmatch(f"{sin}/{sin}有利", clean) or not affinity.replace(" ", "").endswith(clean):
