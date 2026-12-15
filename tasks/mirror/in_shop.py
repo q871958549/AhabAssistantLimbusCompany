@@ -1646,6 +1646,22 @@ class Shop:
             return self.system, self.second_system_select
         return (self.system,)
 
+    def _fusion_list_bounds(self):
+        # The 1440p inventory is to the right of the sockets and ends
+        # before the scrollbar. Keep the original search on other layouts.
+        if ((self.farm_hard or self.endless_rich_shop) and cfg.set_win_size == 1440
+                and getattr(getattr(auto, "screenshot", None), "size", None) == (2560, 1440)):
+            return (1210, 380, 2220, 995)
+        return None
+
+    def _fusion_labels(self, threshold, *, fresh=False):
+        # The scroll thumb alone scores .88 against fuse_label. Both real
+        # section headers have their left edge at the same x coordinate.
+        bounds = self._fusion_list_bounds()
+        strip = (1230, bounds[1], 1310, bounds[3]) if bounds else None
+        return auto.find_element("mirror/shop/fuse_label.png", find_type="image_with_multiple_targets",
+                                 threshold=threshold, take_screenshot=fresh, my_crop=strip) or []
+
     def fuse_useless_gifts_aggressive(self):
         """合成无用饰品_激进版"""
 
@@ -1700,28 +1716,37 @@ class Shop:
             fuse = False
             gift_list = []
 
-            points = auto.find_element(
-                "mirror/shop/fuse_label.png", find_type="image_with_multiple_targets", threshold=0.9
-            )
-
+            bounds = self._fusion_list_bounds()
+            points = self._fusion_labels(.9)
             points.sort(key=lambda c: (c[1], c[0]))
-
-            if len(points) >= 1:
-                gift = points[-1]
-            else:
+            if bounds:
+                self.the_first_line_position = None
+            if not points:
                 return
-            if gift:
-                first_gift = [gift[0] + 95 * scale, gift[1] + 135 * scale]
-                if self.the_first_line_position is None:
-                    self.the_first_line_position = first_gift[1] + 100 * scale
-                for i in range(10):
-                    gift_list.append(
-                        [
-                            first_gift[0] + 190 * (i % 5) * scale,
-                            first_gift[1] + 190 * (i // 5) * scale,
-                        ]
-                    )
-            else:
+            left, top = points[-1][:2]
+            if bounds:
+                # The short 可合成 banner uses the same template. Only the
+                # longer 所持 E.G.O 饰品 banner has this bright extension.
+                band = auto.screenshot.crop((left+175, top-16, left+263, top+16)).convert("L")
+                if (np.asarray(band) > 85).mean() < .6:
+                    return
+            first_x, first_y = left + 95 * scale, top + 135 * scale
+            if self.the_first_line_position is None:
+                self.the_first_line_position = first_y + 100 * scale
+            for i in range(10):
+                x = first_x + 190 * (i % 5) * scale
+                y = first_y + 190 * (i // 5) * scale
+                if bounds:
+                    # A recipe row pushes the second material row below
+                    # the list. Never probe it or a flat, empty cell.
+                    if not (bounds[0] + 65 <= x <= bounds[2] - 65 and bounds[1] + 65 <= y <= bounds[3] - 65):
+                        continue
+                    cell = auto.screenshot.crop((x-65, y-65, x+65, y+65)).convert("L")
+                    low, high = cell.getextrema()
+                    if high < 48 and high - low < 16:
+                        continue
+                gift_list.append([x, y])
+            if not gift_list:
                 return
 
             protect_list = [
@@ -1861,6 +1886,9 @@ class Shop:
             return unique_list
 
         log.debug("开始执行普通合成模块")
+        if ((self.farm_hard or self.endless_rich_shop) and self.fuse_aggressive_switch
+                and self.the_first_line_position is None):
+            return
         block = True
         while True:
             auto.mouse_to_blank()
@@ -1872,8 +1900,9 @@ class Shop:
             gift_list = []
 
             # 获取无用饰品列表
+            bounds = self._fusion_list_bounds()
             for commodity in self._discard_templates():
-                item = auto.find_element(commodity, find_type="image_with_multiple_targets")
+                item = auto.find_element(commodity, find_type="image_with_multiple_targets", my_crop=bounds)
                 if "white_gossypium" in commodity and "bleed" in self.shop_sell_list:
                     continue
                 if item:
@@ -1883,7 +1912,7 @@ class Shop:
                         gift_list.append(item)
             for sell_system in self.shop_sell_list:
                 my_sell_system = f"mirror/shop/enhance_gifts/{sell_system}.png"
-                gift = auto.find_element(my_sell_system, find_type="image_with_multiple_targets")
+                gift = auto.find_element(my_sell_system, find_type="image_with_multiple_targets", my_crop=bounds)
                 if gift:
                     if isinstance(gift, list):
                         log.debug(f"识别到{len(gift)}个{sell_system}饰品")
@@ -2312,12 +2341,7 @@ class Shop:
             if list_block:
                 list_view = getattr(auto, "screenshot", None)
                 auto.mouse_drag(list_block[0], list_block[1], drag_time=1, dy=-500)
-            points = auto.find_element(
-                "mirror/shop/fuse_label.png",
-                find_type="image_with_multiple_targets",
-                threshold=0.85,
-                take_screenshot=True,
-            )
+            points = self._fusion_labels(.85, fresh=True)
             if check_bonus and self._clear_fusion_bonus(previous):
                 previous = None
                 continue

@@ -2093,6 +2093,92 @@ def test_enhance_gifts_skips_low_cost_and_max_badge_and_red_button(monkeypatch) 
     assert clicks2 == []
 
 
+@pytest.mark.parametrize("mode", ["farm_hard", "endless_rich_shop"])
+@pytest.mark.parametrize("layout", ["inventory", "overlay", "recipe"])
+def test_fusion_header_strip_excludes_scrollbar_and_dungeon_background(monkeypatch, mode, layout):
+    mod, shop, auto, clicks, _, _ = _load_in_shop(monkeypatch)
+    setattr(shop, mode, True)
+    auto.screenshot = Image.new("L", (2560, 1440), 20)
+    autoscan = auto.find_element
+    seen = []
+    labels = {"inventory": [(1269, 462)], "overlay": [], "recipe": [(1269, 462), (1269, 731)]}[layout]
+    monkeypatch.setattr(shop, "enter_fuse", lambda: True)
+    monkeypatch.setattr(shop, "_record_recipe_gap", lambda shot, found, below: seen.append(found))
+
+    def find(path, **kwargs):
+        if path.endswith("/fuse_label.png"):
+            assert kwargs["take_screenshot"] and kwargs["threshold"] == .85
+            x, y, right, bottom = kwargs.get("my_crop", (0, 0, 2560, 1440))
+            return [(i, j) for i, j in [*labels, (2234, 477), (169, 236), (793, 218)]
+                    if x <= i-14 and i+15 < right and y <= j-44 and j+44 < bottom]
+        return autoscan(path, **kwargs)
+
+    monkeypatch.setattr(auto, "find_element", find)
+    shop.fuse_system_gifts()
+    assert not clicks and seen == [labels]
+
+
+@pytest.mark.parametrize("mode", ["farm_hard", "endless_rich_shop"])
+@pytest.mark.parametrize("header,slots", [(462, 10), (731, 5), (918, 0)])
+def test_aggressive_fusion_only_attempts_visible_inventory(monkeypatch, header, slots, mode):
+    _, shop, auto, clicks, _, _ = _load_in_shop(monkeypatch)
+    setattr(shop, mode, True)
+    shop.the_first_line_position = 697 if header != 462 else 966
+    auto.screenshot = Image.new("L", (2560, 1440), 20)
+    auto.screenshot.paste(120, (1444, header-16, 1532, header+16))
+    centers = [(1364 + i % 5 * 190, header + 135 + i // 5 * 190) for i in range(10)]
+    for x, y in centers[1:]:
+        auto.screenshot.putpixel((x, y), 170)
+    auto.find_map["mirror/shop/fuse_label.png"] = [[(1269, header)]]
+    shop.fuse_useless_gifts_aggressive()
+    assert clicks == centers[1:slots]
+    assert shop.the_first_line_position == header + 235
+
+
+@pytest.mark.parametrize("scope", ["farm_hard", "endless_rich_shop", "ordinary", "other_size"])
+def test_discard_scan_is_limited_to_the_inventory_boundary(monkeypatch, scope):
+    mod, shop, auto, clicks, _, _ = _load_in_shop(monkeypatch)
+    shop.farm_hard = scope in ("farm_hard", "other_size")
+    shop.endless_rich_shop = scope == "endless_rich_shop"
+    shop.fuse_aggressive_switch = False
+    shop.shop_sell_list = ["burn"]
+    monkeypatch.setattr(mod, "must_be_abandoned", ["disposable"])
+    auto.screenshot = Image.new("L", (1920, 1080) if scope == "other_size" else (2560, 1440))
+    scans = []
+    orig = auto.find_element
+
+    def find(name, **kwargs):
+        if name == "disposable" or name.endswith("/burn.png"):
+            scans.append(kwargs.get("my_crop"))
+            return [(1356, 590)] if name == "disposable" else []
+        return orig(name, **kwargs)
+
+    monkeypatch.setattr(auto, "find_element", find)
+    shop.fuse_useless_gifts()
+    assert not clicks and len(scans) == 2
+    if scope in ("ordinary", "other_size"):
+        assert scans == [None, None]
+    else:
+        for left, top, right, bottom in scans:
+            assert 1110 < left <= 1260 and 330 < top <= 420
+            assert 2205 <= right < 2230 and 985 <= bottom < 1050
+
+
+@pytest.mark.parametrize("labels", [[], [(1269, 462)]])
+def test_missing_fusion_header_cannot_reuse_a_previous_visits_grid(monkeypatch, labels):
+    mod, shop, auto, clicks, _, _ = _load_in_shop(monkeypatch)
+    shop.farm_hard = shop.fuse_aggressive_switch = True
+    shop.the_first_line_position = 697
+    auto.screenshot = Image.new("L", (2560, 1440), 20)
+    auto.find_map["mirror/shop/fuse_label.png"] = [labels]
+    shop.fuse_useless_gifts_aggressive()
+    assert shop.the_first_line_position is None
+    monkeypatch.setattr(mod, "must_be_abandoned", ["disposable"])
+    auto.find_map["disposable"] = [[(1356, 865), (1548, 865), (1740, 865)]]
+    shop.fuse_useless_gifts()
+    assert not clicks
+
+
 def test_fuse_level_IV_skips_starlight_when_disabled(monkeypatch) -> None:
     """use_starlight=False disables Starlight confirmation even during Level IV synthesis."""
     _mod, shop, fake_auto, _clicks, elem_clicks, _scrolls = _load_in_shop(monkeypatch)
