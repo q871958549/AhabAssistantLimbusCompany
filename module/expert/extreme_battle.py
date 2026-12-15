@@ -271,11 +271,16 @@ def _has_zero_corrosion(text: str) -> bool:
     return bool(re.search(r"(?<!\d)0%", text or ""))
 
 
+# On the grayscale HUD, RapidOCR can read the alternating red ENEMY label
+# as AWENE. Padding that same frame cannot reveal the hidden wave.
+_ENEMY_COUNTER = re.compile(r"ENEMY|\bAWENE\b", re.IGNORECASE)
+
+
 def _wave_fraction(text: str) -> str:
     # ENEMY and WAVE alternate in the same box in chain battles. Even an
     # apparently valid fraction such as 7/10 can be an enemy counter.
     fractions = re.findall(r"\b([0-9]{1,2}/[0-9]{1,2})\b", text)
-    if len(fractions) != 1 or re.search("ENEMY", text, re.IGNORECASE):
+    if len(fractions) != 1 or _ENEMY_COUNTER.search(text):
         return ""
     current, total = map(int, fractions[0].split("/"))
     return fractions[0] if 1 <= current <= total <= 10 else ""
@@ -287,14 +292,24 @@ def _read_dimmed_turn(crop: np.ndarray, wave: str, ocr_fn: Callable[[np.ndarray]
     if not 1 <= current <= total:
         return ""
     agreed = ""
+    first_label = ""
     for alpha in (0.5, 0.26):
         label = _default_ocr_text(cv2.convertScaleAbs(crop, alpha=alpha), ocr_fn=ocr_fn)
         if _wave_fraction(label) != wave:
             return ""
+        # On grayscale a thin digit can disappear at 26% brightness.
+        # Retry only a bare TURN, never a disagreement or an extra number.
+        if agreed and crop.ndim == 2:
+            hud = rf"(?:WAVE\s+{re.escape(wave)}|{re.escape(wave)}\s+WAVE)\s+TURN"
+            complete = rf"{hud}\s*{agreed}"
+            if re.fullmatch(hud, label.strip(), re.I) and re.fullmatch(complete, first_label.strip(), re.I):
+                brighter = _default_ocr_text(cv2.convertScaleAbs(crop, alpha=0.65), ocr_fn=ocr_fn)
+                return agreed if re.fullmatch(complete, brighter.strip(), re.I) else ""
         turns = re.findall(r"\bTURN\s*([1-9][0-9]{0,2})\b", label, re.IGNORECASE)
         if len(turns) != 1 or (agreed and agreed != turns[0]):
             return ""
         agreed = turns[0]
+        first_label = label
     return agreed
 
 
@@ -316,7 +331,7 @@ def _read_wave_turn(
     labeled = bool(wave and re.search(r"\bWAVE\b", txt, re.IGNORECASE))
     turn_m = re.search(r"TURN\D*(\d+)", txt, flags=re.IGNORECASE)
     number = turn_m.group(1) if turn_m else ""
-    if not wave and (re.search(r"\d+/\d+", txt) or re.search("ENEMY", txt, re.IGNORECASE)):
+    if not wave and (re.search(r"\d+/\d+", txt) or _ENEMY_COUNTER.search(txt)):
         # ENEMY can obscure a digit during the HUD transition. Read only the
         # TURN row, never borrow a wave from another frame or a previous turn.
         if (not number and not re.search(r"\bWAVE\b", txt, re.IGNORECASE)
@@ -331,7 +346,7 @@ def _read_wave_turn(
         padded = _default_ocr_text(frame_bgr[:round(190 * scale), :round(235 * scale)], ocr_fn=ocr_fn)
         padded_wave = _wave_fraction(padded)
         turn = re.search(r"TURN\D*(\d+)", padded, flags=re.IGNORECASE)
-        if re.search("ENEMY", padded, re.IGNORECASE):
+        if _ENEMY_COUNTER.search(padded):
             return "", number
         if (padded_wave and turn and (not wave or wave == padded_wave)
                 and (labeled or re.search(r"\bWAVE\b", padded, re.IGNORECASE))

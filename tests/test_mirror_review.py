@@ -1814,6 +1814,40 @@ def test_glare_requires_matching_wave_and_turn_on_both_dimmed_crops(darkest, exp
     assert frame.min() == 200
 
 
+@pytest.mark.parametrize(("first", "dark", "brighter", "expected"), [
+    ("WAVE 1/1 TURN 4", "WAVE 1/1 TURN", "1/1 WAVE TURN 4", "4"),
+    ("1/1 WAVE TURN 14", "1/1 WAVE TURN", "WAVE 1/1 TURN 14", "14"),
+    ("WAVE 1/1 TURN 4", "WAVE 1/1 TURN", "WAVE 1/1 TURN 5", ""),
+    ("WAVE 1/1 TURN 4", "WAVE 1/1 TURN", "WAVE 1/2 TURN 4", ""),
+    ("WAVE 1/1 TURN 4", "WAVE 1/1 TURN", "ENEMY 1/1 TURN 4", ""),
+    ("WAVE 1/1 TURN 4", "WAVE 1/1 TURN", "WAVE 1/1 TURN 4 5", ""),
+    ("WAVE 1/1 TURN 4", "WAVE 1/1 TURN 5", None, ""),
+    ("WAVE 1/1 TURN 4", "WAVE 1/1 TURN 0", None, ""),
+    ("WAVE 1/1 TURN 4", "WAVE 1/2 TURN", None, ""),
+    ("WAVE 1/1 TURN 4", "WAVE 1/1 TURN TURN", None, ""),
+    ("WAVE 1/1 TURN 4 5", "WAVE 1/1 TURN", None, ""),
+    ("WAVE 1/1 TURN 4", "WAVE 1/1 TURN 4", None, "4"),
+])
+def test_grayscale_turn_recovers_only_a_missing_digit_with_two_matching_reads(first, dark, brighter, expected):
+    import numpy as np
+
+    import module.expert.extreme_battle as eb
+
+    frame = np.full((206, 247), 200, dtype=np.uint8)
+    labels = {200: "WAVE 1/1 TURN", 100: first, 52: dark}
+    if brighter is not None:
+        labels[130] = brighter
+    reads = []
+
+    def read(crop):
+        reads.append(int(crop[0, 0]))
+        return labels[reads[-1]]
+
+    assert eb._read_wave_turn(frame, ocr_fn=read) == ("1/1", expected)
+    assert reads == [200, 200, 100, 52] + ([130] if brighter is not None else [])
+    assert frame.min() == 200
+
+
 @pytest.mark.parametrize(("labels", "expected"), [
     (["1/4 WAVE TURN 4"], ("1/4", "4")),
     (["1/4 WAVE TURN", "1/4 WAVE TURN 4"], ("1/4", "4")),
@@ -1824,6 +1858,9 @@ def test_glare_requires_matching_wave_and_turn_on_both_dimmed_crops(darkest, exp
     (["ENEMY 1/2 TURN 5"], ("", "5")),
     (["0/10 TURN 2"], ("", "2")),
     (["AWENE 17/24 TURN 11"], ("", "11")),
+    (["AWENE 3/10 TURN 3"], ("", "3")),
+    (["AWENE 1/1 WAVE TURN 3"], ("", "3")),
+    (["1/1 TURN 3", "AWENE 1/1 WAVE TURN 3"], ("", "3")),
     (["13/24 TURN 9"], ("", "9")),
     (["7/10 TURN 5", "ENEMY 7/10 TURN 5"], ("", "5")),
     (["7/10 TURN 5", "7/10 TURN 5"], ("", "5")),
