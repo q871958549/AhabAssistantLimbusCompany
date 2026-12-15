@@ -7,6 +7,7 @@ from module.config import cfg
 from module.game_and_screen import screen
 from module.logger import log
 from module.platform_compat import IS_WINDOWS, get_isolated_x11_display, kill_pid
+from utils.path_manager import path_manager
 from utils.utils import check_game_running
 
 _last_title_screen_tap_time = 0.0
@@ -156,6 +157,29 @@ def check_times(start_time, timeout=None, logs=True):
         return False
 
 
+def _handle_retry_prompt() -> bool:
+    """Inspect the current frame after the countdown was already ruled out."""
+    # During theme/language discovery, matching at a lower threshold first
+    # can change which template wins. Preserve the original order there.
+    stable = (path_manager.current_theme is not None and path_manager.current_language is not None
+              and get_isolated_x11_display() == ":2")
+    if stable and not auto.find_element("base/retry.png", threshold=0.8):
+        # A miss at .8 also excludes .9 on this frame. Message alone means
+        # wait for the next screenshot, never click a different button.
+        return bool(auto.find_element("base/try_again.png"))
+    if auto.click_element("base/retry.png", threshold=0.9):
+        auto.mouse_to_blank()
+        return True
+    if stable:
+        return True  # Weak match. The next iteration gets a fresh frame.
+    if (auto.find_element("base/retry_countdown.png")
+            or auto.find_element("base/retry.png")
+            or auto.find_element("base/try_again.png")):
+        auto.click_element("base/retry.png", threshold=0.9)
+        return True
+    return False
+
+
 def retry():
     """重试连接。
 
@@ -186,15 +210,7 @@ def retry():
             auto.sleep(5)
             auto.mouse_click(position[0], position[1], times=3)
             continue
-        if auto.click_element("base/retry.png", threshold=0.9):
-            auto.mouse_to_blank()
-            continue
-        if (
-            auto.find_element("base/retry_countdown.png")
-            or auto.find_element("base/retry.png")
-            or auto.find_element("base/try_again.png")
-        ):
-            auto.click_element("base/retry.png", threshold=0.9)
+        if _handle_retry_prompt():
             continue
         if auto.find_element("base/clear_all_caches_assets.png", model="clam"):
             if auto.click_element("base/update_confirm_assets.png"):
