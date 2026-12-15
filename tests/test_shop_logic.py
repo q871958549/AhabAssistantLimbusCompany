@@ -1873,6 +1873,39 @@ def test_endless_rich_shop_fodder_respects_1500_reserve_and_runs_enhance_after_f
     assert stages == ["fuse", "enhance"]
 
 
+@pytest.mark.parametrize(("texts", "blocked"), [
+    (["√", "强化"], False),
+    (["购买", "180"], False),
+    (["购买 3", "181"], True),
+    (["购买 1,200"], True),
+    (["经费不足", "100"], True),
+])
+def test_shop_button_checks_status_and_price_from_one_read(monkeypatch, texts, blocked):
+    mod, _, auto, *_ = _load_in_shop(monkeypatch)
+    auto.screenshot = _make_shelf_img(draw_arrow=False, fill=200)
+    reads = []
+    monkeypatch.setattr(auto, "get_text_from_screenshot", lambda box: reads.append(box) or texts)
+    assert mod._is_button_unaffordable(auto.screenshot, (300, 240), 1, 200, reserve_after=20, max_cost=1500) is blocked
+    assert reads == [(160, 195, 440, 315)]
+
+
+@pytest.mark.parametrize("retry", [["购买", "201"], ["无法购买", "100"]])
+def test_shop_button_rechecks_empty_read_and_never_caches_next_offer(monkeypatch, retry):
+    mod, _, auto, *_ = _load_in_shop(monkeypatch)
+    auto.screenshot = _make_shelf_img(draw_arrow=False, fill=200)
+    reads = []
+    answers = iter([[], retry, ["购买", "120"]])
+
+    def read(box):
+        reads.append(box)
+        return next(answers)
+
+    monkeypatch.setattr(auto, "get_text_from_screenshot", read)
+    assert mod._is_button_unaffordable(auto.screenshot, (300, 240), 1, 200)
+    assert not mod._is_button_unaffordable(auto.screenshot, (300, 240), 1, 200)
+    assert len(reads) == 3
+
+
 def test_infinity_protects_upgrades_using_only_a_single_reliable_price(monkeypatch):
     mod, _, auto, *_ = _load_in_shop(monkeypatch)
     auto.screenshot = _make_shelf_img(draw_arrow=False, fill=200)

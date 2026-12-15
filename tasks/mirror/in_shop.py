@@ -266,9 +266,11 @@ def _extract_first_int_from_roi(
         texts = auto.get_text_from_screenshot((x1, y1, x2, y2))
     except Exception:
         return None
-    if not texts:
-        return None
-    for text in texts:
+    return _first_int_in_range(texts, min_value, max_value)
+
+
+def _first_int_in_range(texts: list[str] | None, min_value: int, max_value: int) -> int | None:
+    for text in texts or ():
         cleaned = str(text).replace(",", "").strip()
         for tok in re.findall(r"\d+", cleaned):
             val = int(tok)
@@ -304,10 +306,16 @@ def _is_button_unaffordable(
     )
     if _has_red_cost_text(screenshot, roi):
         return True
-    try:
-        texts = auto.get_text_from_screenshot(roi)
-    except Exception:
-        texts = []
+    # Status and price share the same pixels. Keep the second attempt only
+    # for a failed ordinary price read, never reuse text across buttons.
+    read_price = quoted_cost is None and not protect_upgrades and remaining_money is not None and remaining_money >= 0
+    for _ in range(2 if read_price else 1):
+        try:
+            texts = auto.get_text_from_screenshot(roi)
+        except Exception:
+            texts = []
+        if texts:
+            break
     joined = " ".join(str(t) for t in (texts or [])).lower()
     if any(kw in joined for kw in ("无法", "不可", "上限", "不足", "disabled", "cannot", "insufficient")):
         return True
@@ -325,8 +333,8 @@ def _is_button_unaffordable(
             return True
         price = quote if quote is not None and quote >= min_cost else max_cost
         return remaining_money is None or remaining_money < reserve_after + price
-    if remaining_money is not None and remaining_money >= 0:
-        parsed_cost = _extract_first_int_from_roi(screenshot, roi, min_value=min_cost, max_value=max_cost)
+    if read_price:
+        parsed_cost = _first_int_in_range(texts, min_cost, max_cost)
         if parsed_cost is not None and remaining_money < parsed_cost + reserve_after:
             return True
     return False
