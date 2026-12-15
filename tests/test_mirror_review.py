@@ -1144,6 +1144,52 @@ def test_duplicate_and_conflicting_retry_markers_do_not_reset_or_extend_the_cloc
     assert budget.deadline_kind == "stage_timeout"
 
 
+@pytest.mark.parametrize("case", [
+    "continued", "submitted", "other board", "unchanged", "pending", "same dispatch", "stale",
+    "zero", "wrong detail", "exited", "retry", "expired", "hard limit", "same signature",
+])
+def test_redispatch_needs_verified_forward_turn_without_resetting_battle_clock(tmp_path, case):
+    beat = cycle.ProgressHeartbeat(tmp_path / "last_progress.json", now=100)
+    first = beat.battle_budget = cycle.BattleTimeBudget(100)
+    first.observe("1/3", "3", 110)
+    first.observe("1/3", "5", 120)
+    sig = "0" * 32
+    assert beat.record_turn_progress("extreme_battle", floor=12, turn=7, action="observed wave=1/3 game_turn=5",
+                                     frame_sig=sig, now=120)
+    if case == "same signature":
+        for i in range(3):
+            assert beat.record_turn_progress("extreme_battle", floor=12, turn=8+i, frame_sig=sig, now=130+i)
+    beat.battle_budget = None
+    beat.mark_progress("extreme_battle", floor=12, detail="floor 12", now=326)
+    if case == "exited":
+        first.exit_scene = "mirror_map"
+    second = beat.battle_budget = first if case == "same dispatch" else cycle.BattleTimeBudget(330)
+    second.observe("1/3", "4" if case == "other board" else "5", 335)
+    if case != "unchanged":
+        second.observe("2/3", "6", 345)
+    if case == "pending":
+        second.observe("2/3", "98", 346)
+    if case == "retry":
+        second.restarts = 1
+    if case == "expired":
+        second.expired = True
+    action = {"submitted": "turn_submit", "wrong detail": "observed wave=1/3 game_turn=6"}.get(
+        case, "observed wave=2/3 game_turn=6")
+    before = beat.progress_seq
+    now = {"stale": 343, "hard limit": 1921}.get(case, 350)
+    accepted = beat.record_turn_progress("extreme_battle", floor=12, turn=0 if case == "zero" else 2,
+                                         action=action, frame_sig=sig, now=now)
+    assert accepted == (case == "continued")
+    assert beat.progress_seq == before + int(accepted)
+    assert beat.last_progress_at == (350 if accepted else 326)
+    if accepted:
+        saved = review.read_json(beat.path)
+        assert saved["battle"]["last_wave_turn"] == [2, 3, 6]
+        assert saved["battle"]["verified_advances"] == 1
+        assert not beat.record_turn_progress("extreme_battle", floor=12, turn=2, action=action, now=351)
+        assert not beat.record_turn_progress("extreme_battle", floor=12, turn=3, now=1921)
+
+
 def test_fallback_reports_observed_turn_separately_from_submission_and_clears_on_exit(tmp_path):
     beat = cycle.ProgressHeartbeat(tmp_path / "last_progress.json")
     mirror = SimpleNamespace(floor=13, battle_total_time=0, progress_heartbeat=beat)

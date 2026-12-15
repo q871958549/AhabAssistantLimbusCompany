@@ -343,6 +343,7 @@ class ProgressHeartbeat:
         self._last_battle_sig: str = ""
         self._same_sig_streak: int = 0
         self.battle_budget: BattleTimeBudget | None = None
+        self._last_turn_budget: BattleTimeBudget | None = None
 
     def mark_progress(
         self,
@@ -374,6 +375,7 @@ class ProgressHeartbeat:
             self._current_battle_start_at = None
             self._current_battle_floor = None
             self._last_battle_turn = 0
+            self._last_turn_budget = None
             self._last_battle_sig = ""
             self._same_sig_streak = 0
 
@@ -435,6 +437,23 @@ class ProgressHeartbeat:
             snap["battle"] = self.battle_budget.evidence(t)
         return snap
 
+    def _continued_battle(self, action: str, now: float) -> bool:
+        """A fresh dispatch may restart its local counter while the same battle continues."""
+        previous, current = self._last_turn_budget, self.battle_budget
+        if (not previous or not current or previous is current or previous.exit_scene or previous.expired
+                or current.expired or current.exit_scene or current.restarts or not current.advances
+                or not previous.last_marker or not current.last_marker or not current.recent_markers
+                or not previous.started < current.started <= current.last_advance <= now
+                or current.last_advance <= self.last_progress_at):
+            return False
+        # Require the old board on re-entry AND a later, independently accepted HUD reading.
+        # A submit, a duplicated callback, or a pending OCR jump cannot rebase the counter.
+        wave, total, turn = current.last_marker
+        return (current.recent_markers[0] == previous.last_marker
+                and current.recent_markers[-1] == current.last_marker
+                and current._next(previous.last_marker, current.last_marker)
+                and action == f"observed wave={wave}/{total} game_turn={turn}")
+
     def record_turn_progress(
         self,
         scene: str = "battle",
@@ -450,7 +469,7 @@ class ProgressHeartbeat:
 
         Advances progress sequence and refreshes `last_progress_at` ONLY when:
         1. Single-battle elapsed duration has not exceeded `max_single_battle_sec` (anti-infinite cap);
-        2. Turn counter is positive and strictly greater than previously recorded turn for this battle;
+        2. Local counter advances, or a new dispatch proves continuity and a real HUD advance;
         3. Frame signature does not oscillate/freeze indefinitely (consecutive identical sigs < 4).
 
         Returns True if turn progress was recorded and persisted, False if suppressed.
@@ -466,6 +485,7 @@ class ProgressHeartbeat:
             self._current_battle_start_at = t
             self._current_battle_floor = cur_floor
             self._last_battle_turn = 0
+            self._last_turn_budget = None
             self._last_battle_sig = ""
             self._same_sig_streak = 0
 
@@ -477,7 +497,7 @@ class ProgressHeartbeat:
             )
             return False
 
-        if turn <= self._last_battle_turn:
+        if turn <= 0 or (turn <= self._last_battle_turn and not self._continued_battle(action, t)):
             logger.debug(
                 f"[ProgressHeartbeat] Turn {turn} <= last recorded turn {self._last_battle_turn} -> ignoring duplicate"
             )
@@ -497,6 +517,7 @@ class ProgressHeartbeat:
                 self._same_sig_streak = 0
 
         self._last_battle_turn = turn
+        self._last_turn_budget = self.battle_budget
         if frame_sig:
             self._last_battle_sig = frame_sig
 
