@@ -1802,7 +1802,20 @@ def _confirm_shop_map(info, initial, reference, out_dir, display):
 
 def verify_in_place_shop_map(source, out_dir, info, initial, display, *, read_resources):
     """An earlier entrance check can land beyond the shop. Never open the save twice."""
+    prior, modules, when = shop_map_origin(source, out_dir, info, initial, display, read_resources=read_resources)
+    info.update(landing_source=prior.name, landing_modules=modules, menu_verified_at=when)
+    _confirm_shop_map(info, initial, prior / "recover_after.png", out_dir, display)
+
+
+def shop_map_origin(source, out_dir, info, initial, display, *, read_resources):
+    """Read-only validation of the original landing, including at most one failed read before any input."""
     prior = _previous_run(out_dir)
+    if prior and info.get("timeout_shop_slots"):
+        failed = read_json(prior / "cycle_summary.json")
+        if (failed.get("outcome") == "recovery_denied" and failed.get("mode") == info["mode"]
+                and failed.get("team") == info["team"] and failed.get("error_detail") == "商店续局的主题或地图资源不符"
+                and {p.name for p in prior.iterdir()} <= {"cycle_summary.json", "cycle_review.json", "review-case.json"}):
+            prior = _previous_run(prior)
     if (display != ":2" or not info.get("timeout_shop_slots") or not prior or _previous_run(prior) != source
             or (prior / "last_progress.json").exists() or not (current_game_start() or math.inf) <= info["started_at"]):
         raise RecoveryDenied("没有相邻的商店断线续局记录")
@@ -1834,8 +1847,7 @@ def verify_in_place_shop_map(source, out_dir, info, initial, display, *, read_re
             pos = _save_fields(info, shot, dialog=tag == "dialog")
             if tag == "dialog" and list(pos) != prev.get("continue_position"):
                 raise RecoveryDenied("原局继续位置不符")
-    info.update(landing_source=prior.name, landing_modules=modules, menu_verified_at=when)
-    _confirm_shop_map(info, initial, prior / "recover_after.png", out_dir, display)
+    return prior, modules, when
 
 
 def verify_in_place_menu(source, out_dir, info, initial, *, read_resources):

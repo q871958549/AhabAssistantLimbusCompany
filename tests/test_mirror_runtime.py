@@ -1784,7 +1784,8 @@ def test_timed_out_shop_requires_unchanged_special_shelf_and_never_credits_heal(
 
 
 @pytest.mark.parametrize("change", [None, "coins", "title", "floor", "low", "team", "modal", "slot", "other",
-                                    "restarted", "menu", "missing", "prior", "lobby", "moved", "new_run"])
+                                    "restarted", "menu", "missing", "prior", "lobby", "moved", "new_run",
+                                    "recheck", "partial", "different", "twice"])
 def test_shop_map_reentry_rechecks_menu_and_each_portrait(tmp_path, monkeypatch, change):
     from PIL import Image, ImageDraw
 
@@ -1806,6 +1807,18 @@ def test_shop_map_reentry_rechecks_menu_and_each_portrait(tmp_path, monkeypatch,
                outcome="recovery_denied", error_detail="继续后未确认原局落点"))
     if change == "new_run":
         (prior / "last_progress.json").touch()
+    if change in ("recheck", "partial", "different", "twice"):
+        rejection = dict(mode="endless_15f", team=2, outcome="recovery_denied",
+                         error_detail="商店续局的主题或地图资源不符" if change != "different" else "其他错误")
+        write_json(target / "cycle_summary.json", rejection)
+        if change == "partial":
+            (target / "recover_map.png").touch()
+        target = tmp_path / "run_20261215_220004"
+        target.mkdir()
+        if change == "twice":
+            write_json(target / "cycle_summary.json", rejection)
+            target = tmp_path / "run_20261215_220005"
+            target.mkdir()
     image = Image.new("RGB", (2560, 1440))
     ImageDraw.Draw(image).rectangle((0, 1290, 2559, 1330), fill="white")
     if change != "missing":
@@ -1849,7 +1862,7 @@ def test_shop_map_reentry_rechecks_menu_and_each_portrait(tmp_path, monkeypatch,
     monkeypatch.setattr(recovery, "current_game_start", lambda: 299 if change == "restarted" else 100)
     def verify():
         recovery.verify_in_place_shop_map(source, target, info, live, ":2", read_resources=lambda image: (87,))
-    if change:
+    if change not in (None, "recheck"):
         with pytest.raises(recovery.RecoveryDenied):
             verify()
         assert not (target / "recovery.json").exists()

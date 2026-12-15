@@ -717,7 +717,9 @@ def _run_cycle(args: argparse.Namespace) -> int:
     if args.recover_from:
         resume = recovery.checkpoint(args.recover_from, args.mode, args.team, args.starlight_preset)
         args.start_floor = resume["floor"]
-        initial, rc = recovery.inspect_screen(display=args.display, no_save=True, quiet=False)
+        map_check = resume.get("timeout_shop_slots")
+        initial, rc = recovery.inspect_screen(display=args.display, no_save=not map_check, quiet=False,
+                                              save_path=out_dir / "recover_initial.png" if map_check else None)
         if rc:
             raise recovery.RecoveryDenied("续局前无法读取画面")
         if resume.get("timeout_shop_slots") and (initial["scene"] != "lobby" or args.display != ":2"):
