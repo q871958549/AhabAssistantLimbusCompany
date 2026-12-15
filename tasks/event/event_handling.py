@@ -110,6 +110,37 @@ class EventHandling:
             affinity = str(words[-2]).strip()
             if any(k in "".join(map(str, words)) for k in ("确认", "是否", "取消", "放弃", "购买", "退出")):
                 return None
+            if question in ("谁将给出我们的答案？", "该如何抉择？", "该如何快择？", "该如何扶择？"):
+                # Preserve the observed pair as the key for the next frame.
+                # An OCR variant must never choose a sinner or a skill.
+                choice = question.startswith("该如何")
+                names = ("忧郁/怠惰有利", "忧郁/怠情有利") if choice else ("色欲/怠情有利", "色欲/怠惰有利")
+                if (len(words) != 2 or not (.85 if choice else .95) <= float(scores[-1]) <= 1
+                        or not (.85 if choice else .90) <= float(scores[-2]) <= 1 or affinity not in names):
+                    return None
+                title_min = .95
+                if choice:
+                    if float(scores[-2]) < .90:
+                        pair = ocr.run(frame[round(250*scale):round(350*scale), round(1760*scale):round(2140*scale)])
+                        if (pair.txts is None or pair.scores is None or len(pair.txts) != 1 or len(pair.scores) != 1
+                                or not .90 <= float(pair.scores[0]) <= 1 or pair.txts[0] != names[0]):
+                            return None
+                    if question == "该如何抉择？":
+                        title_min = .90
+                    # Isolate dark title ink from the bars behind 抉.
+                    crop = frame[round(337*scale):round(446*scale), round(1550*scale):round(2200*scale)]
+                    if crop.ndim == 3:
+                        crop = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY)
+                    crop = cv2.threshold(crop, 90, 255, cv2.THRESH_BINARY)[1]
+                    question = "该如何抉择？"
+                else:
+                    crop = frame[round(325*scale):round(460*scale), round(1630*scale):round(2150*scale)]
+                title = ocr.run(crop)
+                if (title.txts is None or title.scores is None or len(title.txts) != 1 or len(title.scores) != 1
+                        or not title_min <= float(title.scores[0]) <= 1 or str(title.txts[0]).replace("?", "？") != question):
+                    return None
+                clock = cls.intro_clock(screenshot)
+                return (question, affinity, clock) if clock is not None else None
             if question in ("让哪位罪人上前？", "让哪位罪人止前？"):
                 if (len(words) != 2 or not .90 <= float(scores[-1]) <= 1
                         or not re.fullmatch("[一-鿿]?色[欲饮]有利", affinity.replace(" ", ""))):

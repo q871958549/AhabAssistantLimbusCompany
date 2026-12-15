@@ -2569,7 +2569,8 @@ def test_farm_event_timeout_needs_matching_handoff_and_live_check(tmp_path, monk
     assert recovery.pending_event_ready(info, ":2", initial=screen) == (case == "ok")
 
 
-def test_blank_revealing_sinner_check_never_followed_by_escape(monkeypatch):
+@pytest.mark.parametrize("arrival", [1, 2, 3, 4])
+def test_blank_revealing_sinner_check_never_followed_by_escape(monkeypatch, arrival):
     import importlib
 
     menu = importlib.import_module("tasks.base.back_init_menu")
@@ -2578,7 +2579,7 @@ def test_blank_revealing_sinner_check_never_followed_by_escape(monkeypatch):
 
     def find(target, **kwargs):
         return (target == "event/skip_assets.png"
-                or (target == "event/perform_the_check_feature_assets.png" and len(frames) > 0))
+                or (target == "event/perform_the_check_feature_assets.png" and len(frames) >= arrival))
 
     retries = iter([True, True, False])
     monkeypatch.setattr(menu, "retry", lambda: next(retries))
@@ -2592,7 +2593,7 @@ def test_blank_revealing_sinner_check_never_followed_by_escape(monkeypatch):
         key_press=lambda key: clicks.append(key), mouse_click_blank=lambda: clicks.append("blank"),
     ))
     assert not menu.back_init_menu(allow_restart=False, preserve_mirror_checks=True)
-    assert clicks == ["blank"] and len(frames) == 2
+    assert clicks == ["blank"] and len(frames) == arrival + 1
 
 
 @pytest.mark.parametrize("second", ["check", "missing", "choice", "animation", "disabled"])
@@ -3012,6 +3013,55 @@ def test_mansion_check_needs_matching_printed_pair(monkeypatch, heading, score, 
     monkeypatch.setattr(type(event_handling), "intro_clock", staticmethod(lambda _: 1484))
     result = event_handling.check_question(np.zeros((1440, 2560), dtype=np.uint8))
     assert result == (("应该让谁完成？", "色欲/暴食有利", 1484) if valid else None)
+
+
+@pytest.mark.parametrize("case", ["ok", "typo", "title", "other", "weak", "timer", "extra", "occupied"])
+def test_answer_prompt_needs_an_identical_separate_heading_and_clock(monkeypatch, case):
+    import numpy as np
+
+    from module.ocr import ocr
+    from tasks.event import event_handling
+
+    name = "谁将给出我们的答案？"
+    pair = {"typo": "色欲/怠情有利", "other": "色欲/暴食有利"}.get(case, "色欲/怠惰有利")
+    words = [pair, name]
+    if case == "extra":
+        words.insert(0, "是否")
+    reads = iter([SimpleNamespace(txts=words, scores=[.98]*len(words)),
+                  SimpleNamespace(txts=["谁去交谈？" if case == "title" else name],
+                                  scores=[.93 if case == "weak" else .99])])
+    monkeypatch.setattr(ocr, "run", lambda _: next(reads))
+    monkeypatch.setattr(type(event_handling), "intro_clock", staticmethod(lambda _: None if case == "timer" else 1628))
+    image = np.zeros((1440, 2560), dtype=np.uint8)
+    if case == "occupied":
+        image[540:920, 1580:2190] = 100
+    assert event_handling.check_question(image) == ((name, pair, 1628) if case in {"ok", "typo"} else None)
+
+
+@pytest.mark.parametrize("case", ["ok", "masked", "narrow", "other", "wrong", "weak", "split", "clock", "unknown"])
+def test_choice_requires_exact_ink_and_independent_weak_pair(monkeypatch, case):
+    import numpy as np
+
+    from module.ocr import ocr
+    from tasks.event import event_handling
+
+    name = "该如何抉择？"
+    pair = "忧郁/怠惰有利"
+    labels = [pair, "该如何扶择？" if case in {"masked", "weak"} else name]
+    if case == "unknown":
+        labels.insert(0, "购买")
+    reads = [SimpleNamespace(txts=labels, scores=[.87 if case in {"narrow", "other"} else .92, .88])]
+    if case in {"narrow", "other"}:
+        reads.append(SimpleNamespace(txts=[pair if case == "narrow" else "色欲/怠惰有利"], scores=[.95]))
+    reads.append(SimpleNamespace(txts=["该如何快择？" if case == "wrong" else name],
+                                 scores=[.91 if case == "weak" else .97]))
+    monkeypatch.setattr(ocr, "run", lambda _: reads.pop(0))
+    monkeypatch.setattr(type(event_handling), "intro_clock", staticmethod(lambda _: None if case == "clock" else 3291))
+    image = np.zeros((1440, 2560), dtype=np.uint8)
+    if case == "split":
+        image[540:860, 1520:2040] = 100
+    observed = event_handling.check_question(image)
+    assert observed == ((name, pair, 3291) if case in {"ok", "masked", "narrow"} else None)
 
 
 @pytest.mark.parametrize("case", ["ok", "typo", "bad_title", "wrong", "weak", "no_clock", "unknown", "occupied"])
