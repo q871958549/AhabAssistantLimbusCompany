@@ -71,6 +71,38 @@ def _reload_fixtures(tmp_path):
     return first, middle, last, final
 
 
+def test_dual_core_receipts_follow_verified_visits_across_reload(tmp_path):
+    from scripts.ops.mirror_decisions import DecisionLedger
+
+    first, middle, last, summary = _reload_fixtures(tmp_path)
+    summary.update(gift_systems=["bleed", "charge"], owned_gifts=["血雾", "第一类永动机"])
+    review.write_json(last / "cycle_summary.json", summary)
+    for run, floor, product in [(first, 6, "失血性休克"), (middle, 7, "血雾"), (last, 15, "第一类永动机")]:
+        if run != last:
+            path = run / "cycle_summary.json"
+            review.write_json(path, dict(review.read_json(path), gift_systems=["bleed", "charge"]))
+        ledger = DecisionLedger(run)
+        ledger.record(floor, "shop_open", amount=310)
+        ledger.record(floor, "fusion_prompt", method="system", recipe="血雾", gift=None)
+        ledger.record(floor, "fusion_prompt", method="system", recipe="label.png", gift=product)
+        ledger.record(floor, "shop_close", amount=310)
+    data = report.review_cycle(last, summary)
+    receipts = data["linked_evidence"]["core_receipts"]
+    assert data["core_gifts"]["血雾"]["receipts"] == 0
+    assert receipts == {"血雾": [{"run": middle.name, "floor": 7, "visit": 1}],
+                        "第一类永动机": [{"run": last.name, "floor": 15, "visit": 1}]}
+    assert report.review_cycle(last, summary, reuse=True) == data
+    source = middle / "cycle_summary.json"
+    review.write_json(source, dict(review.read_json(source), gift_systems=["bleed", "slash"]))
+    mixed = report.review_cycle(last, summary, reuse=True)
+    assert mixed["linked_evidence"]["core_receipts"] == dict(receipts, 血雾=[])
+    (last / "resume_before.png").unlink()
+    # Seeing both names in carried history never verifies a prior segment.
+    updated = report.review_cycle(last, summary, reuse=True)
+    assert "linked_evidence" not in updated
+    assert updated["core_gifts"]["血雾"]["receipts"] == 0
+
+
 def test_verified_reloads_retain_earlier_evidence_without_counting_it_as_another_clear(tmp_path, monkeypatch):
     first, middle, last, summary = _reload_fixtures(tmp_path)
     current = report.review_cycle(last, summary)

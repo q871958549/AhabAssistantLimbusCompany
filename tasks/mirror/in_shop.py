@@ -32,7 +32,7 @@ def _gift_names() -> frozenset[str]:
     return frozenset(g["name"] for g in catalog["gifts"] if g.get("name"))
 
 
-def _purchase_title(shot, button) -> str:
+def _purchase_title(shot, button, *, minimum_score: float = 0) -> str:
     """The nameplate is below the item at left, never in the effect column."""
     if shot is None or not button or not shot.height or abs(shot.width / shot.height - 16 / 9) > 0.02:
         return ""
@@ -41,12 +41,29 @@ def _purchase_title(shot, button) -> str:
         return ""
     try:
         box = tuple(round(v * scale) for v in (680, 723, 1011, 871))
-        texts = [str(t).strip() for t in (ocr.run(shot.crop(box)).txts or ()) if str(t).strip()]
+        result = ocr.run(shot.crop(box))
+        if minimum_score:
+            scores = getattr(result, "scores", None)
+            if scores is None or len(scores) != 1 or not minimum_score <= float(scores[0]) <= 1:
+                return ""
+        texts = [str(t).strip() for t in (result.txts or ()) if str(t).strip()]
         if len(texts) == 1 and texts[0] in _gift_names():
             return texts[0]
     except (AttributeError, ImportError, KeyError, OSError, TypeError, ValueError, RuntimeError) as exc:
         log.debug(f"无法确认购买页饰品名称: {exc}")
     return ""
+
+
+def _blocked_purchase(for_system: str | None, *, button: tuple[int, int] | None) -> bool:
+    """Use the confirmed purchase plate first, keeping the full multilingual fallback."""
+    check_white = for_system == "bleed" and not cfg.not_skip_whitegossypium
+    # An exact catalogue match and a high-confidence single line are both
+    # required before skipping the broad description and background text.
+    title = _purchase_title(auto.screenshot, button, minimum_score=.97)
+    if title:
+        return "赤红纠缠" in title or (check_white and "白棉花" in title)
+    return bool(auto.find_language_text("赤红纠缠", ["crimson", "entangled"], all_text=True)
+                or (check_white and auto.find_language_text("白棉花", ["white", "gossypium"], all_text=True)))
 
 
 def _fusion_receipt_name(shot) -> str | None:
@@ -974,14 +991,6 @@ class Shop:
                     deduped.append([p[0], p[1]])
             return deduped
 
-        def _is_blocked_gift(for_system: str | None = None) -> bool:
-            if auto.find_language_text("赤红纠缠", ["crimson", "entangled"], all_text=True):
-                return True
-            if for_system == "bleed" and not cfg.not_skip_whitegossypium:
-                if auto.find_language_text("白棉花", ["white", "gossypium"], all_text=True):
-                    return True
-            return False
-
         advisor = getattr(self, "expert_advisor", None)
         tac = advisor.get_tactical_params() if (advisor is not None and hasattr(advisor, "get_tactical_params")) else {}
         min_buy_cost = int(tac.get("min_shop_buy_cost", MIN_GIFT_PURCHASE_COST) or MIN_GIFT_PURCHASE_COST)
@@ -1058,8 +1067,24 @@ class Shop:
             price = _extract_first_int_from_roi(auto.screenshot, price_roi, min_value=50, max_value=999)
             return price is not None and budget["cost"] < price
 
-        def _attempt_purchase_selected(*, need_retry: bool = False, reserve: int = 0) -> bool:
+        def _attempt_purchase_selected(
+            *, system: str | None = None, need_retry: bool = False, reserve: int = 0,
+        ) -> bool:
+            # One post-selection frame for the filter and quote. The purchase
+            # and balance checks each still take their own fresh frame.
             purchase_pos = auto.find_element("mirror/shop/purchase_assets.png", take_screenshot=True)
+            if not purchase_pos and self._decision_floor is not None:
+                purchase_pos = auto.find_element("mirror/shop/purchase_assets.png", take_screenshot=True)
+                if not purchase_pos:
+                    budget.update(cost=-1, broke=True)
+                    log.warning("两帧未确认购买页，停止本轮购买和刷新")
+                    return False
+            if system is None and (self.system == "bleed" or (self.second_system and self.second_system_select == "bleed")):
+                system = "bleed"
+            if _blocked_purchase(system, button=purchase_pos):
+                auto.mouse_click_blank(times=1)
+                auto.sleep(0.3)
+                return False
             if _is_button_unaffordable(
                 auto.screenshot,
                 purchase_pos,
@@ -1124,13 +1149,7 @@ class Shop:
                 _mark_visited(gift)
                 auto.mouse_action_with_pos((gift[0], gift[1]), offset=True)
                 auto.sleep(0.55)
-                while auto.take_screenshot() is None:
-                    continue
-                if _is_blocked_gift(system_name):
-                    auto.mouse_click_blank(times=1)
-                    auto.sleep(0.3)
-                    continue
-                _attempt_purchase_selected(reserve=min_reserve or 0)
+                _attempt_purchase_selected(system=system_name, reserve=min_reserve or 0)
 
         def _buy_team_gifts() -> None:
             if dual_order:
@@ -1164,12 +1183,6 @@ class Shop:
                     _mark_visited(pos)
                     auto.mouse_click(pos[0], pos[1])
                     auto.sleep(0.45)
-                    while auto.take_screenshot() is None:
-                        continue
-                    if _is_blocked_gift():
-                        auto.mouse_click_blank(times=1)
-                        auto.sleep(0.3)
-                        continue
                     _attempt_purchase_selected()
 
             if not _can_afford_buying():
@@ -1212,12 +1225,6 @@ class Shop:
                             _mark_visited(t_pos)
                             auto.mouse_click(t_pos[0], t_pos[1])
                             auto.sleep(0.55)
-                            while auto.take_screenshot() is None:
-                                continue
-                            if _is_blocked_gift():
-                                auto.mouse_click_blank(times=1)
-                                auto.sleep(0.3)
-                                continue
                             _attempt_purchase_selected(need_retry=True, reserve=reserve)
 
             if not endless_rich:

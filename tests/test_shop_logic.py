@@ -571,7 +571,7 @@ def test_purchase_uses_fresh_post_receipt_shelf_before_recording_item(monkeypatc
     shelf, overlay = (_make_shelf_img(draw_arrow=False, fill=c) for c in (200, 40))
     acquired = []
     shop.expert_advisor.record_acquired_gift = lambda name, source: acquired.append((name, source))
-    monkeypatch.setattr(mod, "_purchase_title", lambda *a: "" if state == "receipt_only" else "仿造发电机")
+    monkeypatch.setattr(mod, "_purchase_title", lambda *a, **kw: "" if state == "receipt_only" else "仿造发电机")
     monkeypatch.setattr(mod, "_fusion_receipt_name", lambda shot: "绿色鞘翅" if shot is overlay else "")
     misses = []
 
@@ -597,6 +597,97 @@ def test_purchase_uses_fresh_post_receipt_shelf_before_recording_item(monkeypatc
     else:
         assert visit["purchase"] == {"count": 1, "spent": 254}
         assert acquired == [("绿色鞘翅" if state == "receipt_only" else "仿造发电机", "shop")]
+
+
+@pytest.mark.parametrize("title,system,allow_white,blocked", [
+    ("赤红纠缠的蜘蛛巢", "charge", True, True),
+    ("白棉花", "bleed", False, True),
+    ("白棉花++", "bleed", True, False),
+    ("白棉花", "charge", False, False),
+    ("红染棉花", "bleed", False, False),
+    ("被扣留的颂歌", "bleed", False, False),
+    ("1B型八角螺栓", "charge", False, False),
+])
+def test_purchase_filter_reads_one_verified_nameplate(monkeypatch, title, system, allow_white, blocked):
+    mod, _, auto, *_ = _load_in_shop(monkeypatch, not_skip_whitegossypium=allow_white)
+    auto.screenshot = Image.new("L", (2560, 1440))
+    crops = []
+
+    def read(plate):
+        crops.append(plate.size)
+        return SimpleNamespace(txts=[title], scores=[.995])
+
+    monkeypatch.setattr(mod.ocr, "run", read)
+    monkeypatch.setattr(auto, "find_language_text", lambda *a, **kw: pytest.fail("unexpected full frame OCR"))
+    assert mod._blocked_purchase(system, button=(1507, 968)) is blocked
+    assert crops == [(331, 148)]
+
+
+@pytest.mark.parametrize("texts,scores,button", [
+    (["护腕"], [.79], (1507, 968)), (["护腕"], [float("nan")], (1507, 968)),
+    (["护腕"], [], (1507, 968)), (["护腕"], [.99], (1550, 1200)),
+    (["护腕", "白棉花"], [.99, .99], (1507, 968)),
+    (["物理屏蔽"], [.99], (1507, 968)), (["Wrist Guards"], [.99], (1507, 968)),
+    ([], [], (1507, 968)), (["护腕"], [.99], None),
+])
+def test_purchase_filter_retains_full_check_when_ambiguous(monkeypatch, texts, scores, button):
+    mod, _, auto, *_ = _load_in_shop(monkeypatch)
+    auto.screenshot = Image.new("L", (2560, 1440))
+    monkeypatch.setattr(mod.ocr, "run", lambda image: SimpleNamespace(txts=texts, scores=scores))
+    seen = []
+
+    def scan(zh, en, *, all_text):
+        assert all_text
+        seen.append((zh, en))
+        return zh == "白棉花"
+
+    monkeypatch.setattr(auto, "find_language_text", scan)
+    assert mod._blocked_purchase("bleed", button=button)
+    assert seen == [("赤红纠缠", ["crimson", "entangled"]), ("白棉花", ["white", "gossypium"])]
+
+
+@pytest.mark.parametrize("state", ["verified", "missing", "delayed", "blocked", "over_budget"])
+def test_tracked_shop_shares_only_filter_and_quote_frame(monkeypatch, tmp_path, state):
+    mod, shop, auto, clicks, actions, _ = _load_in_shop(monkeypatch)
+    _track_shop(shop, auto, tmp_path, 740)
+    shop.endless_rich_shop = True
+    shop.system, shop.second_system_select = "bleed", "charge"
+    shop.max_keyword_refresh = shop.max_normal_refresh = 0
+    purchase = "mirror/shop/purchase_assets.png"
+    auto.find_map["mirror/shop/must_buy_1.png"] = [(610, 300)]
+    auto.click_map[purchase] = [True]
+    pos = (1507, 968)
+    auto.find_map[purchase] = {"missing": [None], "delayed": [None, pos]}.get(state, [pos])
+    frames, views = [], []
+
+    def take(**kwargs):
+        auto.screenshot = Image.new("L", (2560, 1440))
+        if clicks and purchase not in actions:
+            frames.append(auto.screenshot)
+        return auto.screenshot
+
+    def read_title(frame, button, *, minimum_score=0):
+        views.append(("filter" if minimum_score else "bought", frame))
+        return "白棉花" if state == "blocked" else "护腕"
+
+    def unaffordable(frame, *args, **kwargs):
+        views.append(("price", frame))
+        return state == "over_budget"
+
+    monkeypatch.setattr(auto, "take_screenshot", take)
+    monkeypatch.setattr(mod, "_purchase_title", read_title)
+    monkeypatch.setattr(mod, "_is_button_unaffordable", unaffordable)
+    monkeypatch.setattr(shop, "_get_cost", lambda **kw: 740 if purchase not in actions else 90)
+    shop.buy_gifts()
+    if state in ("verified", "delayed"):
+        assert actions.count(purchase) == 1
+        assert len(frames) == (3 if state == "delayed" else 2)
+        assert [label for label, _ in views] == ["filter", "price", "bought"]
+        assert views[0][1] is views[1][1] and views[2][1] is not views[0][1]
+    else:
+        assert purchase not in actions
+        if state == "missing":
+            assert not views and len(frames) == 2
 
 
 @pytest.mark.parametrize("lost_panel,remaining", [(True, 3454), (False, 3455), (False, 3506)])
@@ -2104,6 +2195,7 @@ def test_shop_observes_only_visible_balances_and_verified_debits(monkeypatch, tm
     auto.find_map["mirror/shop/shop_coins_assets.png"] = [(200, 300)]
     auto.find_map["mirror/shop/leave_assets.png"] = [(740, 300)]
     auto.find_map["mirror/shop/enhance_gifts/shop_burn.png"] = [[(560, 310)]]
+    auto.find_map["mirror/shop/purchase_assets.png"] = [(600, 420)]
     auto.click_map["mirror/shop/purchase_assets.png"] = [True]
     auto.find_map["mirror/shop/power_up_assets.png"] = [(300, 350)]
     auto.find_map["mirror/shop/power_up_confirm_assets.png"] = [(100, 100), None, (100, 100), None]

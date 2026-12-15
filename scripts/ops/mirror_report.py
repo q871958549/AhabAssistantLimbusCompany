@@ -493,6 +493,8 @@ def _reload_segment(run: Path) -> dict:
     segment = dict(run=run.name, through_floor=beat["floor"], **{
         k: data[k] for k in ("decisions", "route_fallbacks", "shop_discrepancies", "unconfirmed_debits")
     })
+    if "core_gifts" in data:
+        segment["core_gifts"] = data["core_gifts"]
     if saved.get("battle_events"):
         segment.update({k: data[k] for k in ("battle_samples", "slowest_battle", "stalls", "restarts")})
     else:
@@ -571,6 +573,20 @@ def _linked_evidence(parts: list[dict]) -> dict:
     for key in ("stalls", "restarts"):
         values = [p.get(key) for p in parts]
         result[key] = sum(values) if not missing and all(type(v) is int and v >= 0 for v in values) else None
+    if parts and (cores := parts[-1].get("core_gifts")):
+        # A resumed advisor inherits names, never receipts. Attribute each prompt
+        # to its original visit and exclude earlier runs of the legacy loadout.
+        receipts = {name: [] for name in cores}
+        for part in parts:
+            if not part.get("core_gifts"):
+                continue
+            for row in part["decisions"]:
+                for visit, shop in enumerate(row["shops"], 1):
+                    for prompt in shop.get("fusion_prompts") or []:
+                        name = prompt.get("gift") if isinstance(prompt, dict) else None
+                        if isinstance(name, str) and name in receipts:
+                            receipts[name].append(dict(run=part["run"], floor=row["floor"], visit=visit))
+        result["core_receipts"] = receipts
     # The old controller saw turn 1 only once. The new one started at
     # turn 2, so neither controller's local counter includes this retry.
     crossings = sum("battle_stop" in part for part in parts)
@@ -619,6 +635,8 @@ def review_cycle(run_dir: Path, summary: dict, *, reuse: bool = False) -> dict:
             key = previous.get("review_key")
             body = {k: v for k, v in previous.items() if k != "review_key"}
             if (key and (not evidence or "linked_evidence" in body)
+                    and (not evidence or not body.get("core_gifts")
+                         or "core_receipts" in body["linked_evidence"])
                     and isinstance(body.get("review"), list) and body.get("outcome") == summary["outcome"]
                     and key == _review_key(summary, sources, body)):
                 return previous
@@ -685,6 +703,9 @@ def review_cycle(run_dir: Path, summary: dict, *, reuse: bool = False) -> dict:
             if evidence:
                 parts = [*report.get("before_recovery", []), *report.get("before_reload", []), report]
                 linked = report["linked_evidence"] = _linked_evidence(parts)
+                if "core_receipts" in linked:
+                    counts = "、".join(f"{name} {len(rows)} 次" for name, rows in linked["core_receipts"].items())
+                    report["review"].append(f"已核实的双体系各段合成回执共计{counts}。战斗触发需另验。")
                 if window := observed_window(evidence[0], run_dir, summary):
                     linked["observed_window_sec"] = window
                     report["review"].append(f"开局心跳到结算大厅共 {window} 秒，包含中断。本次运行段单独计时。")
