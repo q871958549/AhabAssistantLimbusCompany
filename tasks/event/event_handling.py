@@ -29,6 +29,7 @@ class EventHandling:
     SINNER_COUNT = 12
     NEEDLE_LINES = ("用翅膀拿着针线的鸡两眼闪闪地望向了罪人。", "总得有人来做。可没法对那祈求的眼神视而不见。")
     NEEDLE_QUESTION = ("最为心灵手巧的罪人是谁呢？", "色欲有利")
+    TEACHING_QUESTION = ("Who will put his teaching into practice?", "暴食有利")
 
     def __init__(self):
         self.last_action_time = float("-inf")
@@ -126,6 +127,14 @@ class EventHandling:
             affinity = str(words[-2]).strip()
             if any(k in "".join(map(str, words)) for k in ("确认", "是否", "取消", "放弃", "购买", "退出")):
                 return None
+            if question.replace(" ", "") == "Whowillputhisteachingintopractice？":
+                # The green symbol can be read as 必. Read the text again
+                # without the icon instead of accepting arbitrary prefixes.
+                if (len(words) != 2 or affinity.replace(" ", "") not in ("暴食有利", "必暴食有利")
+                        or not .95 <= float(scores[0]) <= 1 or not .92 <= float(scores[1]) <= 1):
+                    return None
+                motion = cls._teaching_motion(frame, scale, question=True)
+                return (*cls.TEACHING_QUESTION, motion) if motion is not None else None
             if question.replace(" ", "") == "Whowillhelpthechild？":
                 if (len(words) != 2 or affinity != "傲慢有利"
                         or not .95 <= float(scores[0]) <= 1 or not .90 <= float(scores[1]) <= 1
@@ -287,18 +296,54 @@ class EventHandling:
             return None
         return timer.copy(), crop(1120, 255, 1180, 306).copy()
 
+    @classmethod
+    def _teaching_motion(cls, frame, scale, *, question=False, story=False):
+        """Sunlight hides the last digits. Require the REC label and two independent moving regions."""
+        from module.ocr import ocr
+
+        def crop(x1, y1, x2, y2):
+            patch = frame[round(y1*scale):round(y2*scale), round(x1*scale):round(x2*scale)]
+            return cv2.cvtColor(patch, cv2.COLOR_RGB2GRAY) if patch.ndim == 3 else patch
+
+        def matches(area, expected, limit=1, confidence=.95):
+            read = ocr.run(crop(*area))
+            return (read.txts is not None and read.scores is not None
+                    and 1 <= len(read.txts) == len(read.scores) <= limit
+                    and all(confidence <= float(s) <= 1 for s in read.scores)
+                    and "".join(read.txts).replace(" ", "").replace("？", "?") == expected.replace(" ", ""))
+
+        if not .70 <= (crop(273, 242, 400, 322) > 215).mean() <= .90:
+            return None
+        if not story:
+            if (any(np.percentile(crop(x, 338, x+42, 378), 10) < 135 for x in (1532, 2200))
+                    or any(crop(x, 300, x+42, 340).max() >= 25 for x in (1402, 2320))
+                    or not matches((1810, 245, 2055, 349), cls.TEACHING_QUESTION[1])):
+                return None
+            if question:
+                box = (1496, 338, 2270, 448) if scale == 1 else (1495, 332, 2275, 447)
+                if not matches(box, cls.TEACHING_QUESTION[0], 4, .90):
+                    return None
+        if not matches((1169, 242, 1268, 320), "REC"):
+            return None
+        return crop(153, 242, 308, 322).copy(), crop(1155, 248, 1178, 290).copy()
+
     @staticmethod
-    def question_advanced(previous, current):
+    def _recording_changed(before, after):
+        return (isinstance(before, tuple) and isinstance(after, tuple) and len(before) == len(after) == 2
+                and all(a.shape == b.shape and 2.0 <= cv2.absdiff(a, b).mean() <= 20.0 for a, b in zip(before, after)))
+
+    @classmethod
+    def question_advanced(cls, previous, current):
         if previous[:2] != current[:2]:
             return False
         before, after = previous[2], current[2]
+        if previous[1] == "teaching_story":
+            return (len(previous) == len(current) == 4 and (previous[3] or current[3])
+                    and cls._recording_changed(before, after))
         if type(before) is int and type(after) is int:
             return after > before
-        if (previous[:2] != ("让谁去交谈？", "忧郁/傲慢有利")
-                or not isinstance(before, tuple) or not isinstance(after, tuple)
-                or len(before) != 2 or len(after) != 2):
-            return False
-        return all(a.shape == b.shape and 2.0 <= cv2.absdiff(a, b).mean() <= 20.0 for a, b in zip(before, after))
+        return (previous[:2] in (("让谁去交谈？", "忧郁/傲慢有利"), cls.TEACHING_QUESTION)
+                and cls._recording_changed(before, after))
 
     @staticmethod
     def _single_affinity_heading(frame, scale, *, child=False, needle=False):
@@ -321,7 +366,7 @@ class EventHandling:
         return True
 
     @classmethod
-    def _finished_narration(cls, screenshot, frame, scale):
+    def _finished_narration(cls, screenshot, frame, scale, *, teaching=False):
         """Check a finished page before the caller verifies it again on a later frame."""
         from module.ocr import ocr
 
@@ -337,7 +382,7 @@ class EventHandling:
         # Its REC timer kept running for 30s and returning to the lobby
         # restarted the same page. Never generalize this to unfinished text.
         ellipsis = cls._dance_ellipsis(crop(563, 905, 622, 955))
-        if not triangle:
+        if not triangle and not teaching:
             if not ellipsis and not cls._needle_layout(crop(139, 666, 1196, 1010)):
                 return None
         panel = crop(139, 642, 1196, 1010)
@@ -350,6 +395,15 @@ class EventHandling:
             return None
         lines = tuple(str(word).strip() for word in words)
         text = "".join(lines)
+        if teaching:
+            # The two observed panels end in a period, with no choice on the right.
+            compact = text.replace(" ", "")
+            if (len(lines) != 4 or not re.fullmatch(r"[A-Za-z,.;]{145,230}", compact)
+                    or not ((compact.startswith("Theslightfriction") and compact.endswith("pindownasmist."))
+                            or (compact.startswith("Theweaponisstill") and compact.endswith("anyonecouldread.")))):
+                return None
+            motion = cls._teaching_motion(frame, scale, story=True)
+            return (compact, "teaching_story", motion, triangle) if motion is not None else None
         if ellipsis:
             if (len(words) != 6 or min(map(float, scores)) < .95
                     or not re.fullmatch(
@@ -365,6 +419,18 @@ class EventHandling:
             return None
         clock = cls.intro_clock(screenshot)
         return (text, "narration", clock) if clock is not None else None
+
+    @classmethod
+    def teaching_story(cls, image):
+        if not isinstance(image, Image.Image) or image.height < 720 or cls.event_timer_region(image) is None:
+            return None
+        scale = image.height / 1440
+        if np.asarray(image.crop(tuple(round(x * scale) for x in (22, 298, 71, 348)))).max() >= 20:
+            return None
+        try:
+            return cls._finished_narration(image, np.asarray(image), scale, teaching=True)
+        except (AttributeError, TypeError, ValueError, RuntimeError, cv2.error):
+            return None
 
     @staticmethod
     def _page_marker(arrow):
@@ -382,7 +448,7 @@ class EventHandling:
         return None
 
     @classmethod
-    def completed_roll(cls, image):
+    def completed_roll(cls, image, *, teaching=False):
         """Identify a lit success panel with the actual roll, never a projected range."""
         from module.ocr import ocr
 
@@ -400,6 +466,18 @@ class EventHandling:
         try:
             panel = ocr.run(crop(1510, 720, 2232, 1076))
             words, scores = panel.txts, panel.scores
+            if teaching and words is not None:
+                words = tuple(str(word).strip() for word in words)
+                # At 720p the up arrow sometimes merges with the red 20.
+                # Require an independent reading of the digits without that arrow.
+                if image.height == 720 and len(words) == 5 and words[2] == "20A" and scores is not None:
+                    field = cv2.resize(crop(1500, 785, 1647, 914), (147, 129))
+                    number = ocr.run(cv2.threshold(field, 61, 255, cv2.THRESH_BINARY)[1])
+                    if (tuple(number.txts or ()) != ("20",) or number.scores is None
+                            or len(number.scores) != 1 or not .95 <= float(number.scores[0]) <= 1):
+                        return None
+                    words = (*words[:2], "20", *words[3:])
+                    scores = (*scores[:2], number.scores[0], *scores[3:])
             if (words is None or scores is None or len(words) not in (4, 5) or len(scores) != len(words)
                     or words[1] != "结果" or words[-1] != "判定成功"
                     or not re.fullmatch("判定[阈闻阅闯阀]?值", words[0])
@@ -429,10 +507,25 @@ class EventHandling:
                 threshold = left.txts[0]
             if int(words[-2]) < int(threshold):
                 return None
+            if teaching:
+                # Only after the exact teaching prompt. This result has no
+                # page triangle. Never touch the subsequent Continue panel.
+                if crop(2090, 1230, 2430, 1345).max() > 140:
+                    return None
+                motion = cls._teaching_motion(np.asarray(image), image.height / 1440)
+                return (threshold, words[-2], motion, marker) if motion is not None else None
         except (AttributeError, TypeError, ValueError, RuntimeError, cv2.error):
             return None
         clock = cls.intro_clock(image, result=True)
         return (threshold, words[-2], clock, marker) if clock is not None else None
+
+    @classmethod
+    def roll_advanced(cls, previous, current, *, teaching=False):
+        if previous[:2] != current[:2]:
+            return False
+        if teaching:
+            return cls._recording_changed(previous[2], current[2])
+        return 0 < current[2] - previous[2] <= 300 and (current[3] or previous[3])
 
     @staticmethod
     def _needle_layout(patch):

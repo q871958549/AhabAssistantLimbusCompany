@@ -2283,6 +2283,7 @@ class Mirror:
         result_advanced = False
         prior_question = None
         advanced_page = None
+        teaching_story = False
         page_budget = 2
         last_idle = -1
         while iteration < max_iterations:
@@ -2297,6 +2298,9 @@ class Mirror:
             if auto.find_element("mirror/road_in_mir/legend_assets.png"):
                 break
 
+            if advanced_page and advanced_page[1] == "teaching_story" and event_handling.choices_visible(auto):
+                # A new set of choices starts another independent check.
+                break
             if event_chance == 0:
                 if key_word_position := auto.find_language_text("判定", "check"):
                     auto.mouse_action_with_pos(key_word_position, offset=False)
@@ -2413,6 +2417,13 @@ class Mirror:
                     self.progress_heartbeat.touch("event", floor=self.floor)
                 continue
             if auto.click_element("event/continue_assets.png"):
+                if (result_advanced and advanced_page and advanced_page[:2] == event_handling.TEACHING_QUESTION
+                        and not teaching_story):
+                    # The click only enables looking for a new narration. It
+                    # does not prove that the result or the event has closed.
+                    teaching_story = True
+                    prior_question = None
+                    loop_count = 30
                 consecutive_skip_clicks = 0
                 if self.progress_heartbeat is not None:
                     self.progress_heartbeat.touch("event", floor=self.floor)
@@ -2445,19 +2456,19 @@ class Mirror:
                 continue
 
             loop_count -= 1
-            # A completed roll can keep blinking indefinitely. Advance the text
-            # once only after two matching scores and at least one triangle.
+            # Require two matching scores and the movement cue for this page.
             if (check_selected and not result_advanced and loop_count in (23, 22, 21, 6, 5, 4)
                     and skip_pos and not skip_is_active and not has_first_option and not has_choices_header):
-                result = event_handling.completed_roll(auto.screenshot)
+                teaching = bool(advanced_page and advanced_page[:2] == event_handling.TEACHING_QUESTION)
+                result = (event_handling.completed_roll(auto.screenshot, teaching=True) if teaching
+                          else event_handling.completed_roll(auto.screenshot))
                 if (result and last_result and last_result[0] == iteration - 1
-                        and last_result[1][:2] == result[:2] and 0 < result[2] - last_result[1][2] <= 300
-                        and (result[3] or last_result[1][3])
+                        and event_handling.roll_advanced(last_result[1], result, teaching=teaching)
                         and not event_handling.pending_sinner_check(auto)
                         and auto.find_element("event/skip_assets.png", threshold=.81, model="clam")):
                     result_advanced = True
                     auto.mouse_click_blank(coordinate=(round(35 * scale), round(315 * scale)), times=1)
-                    log.info("已复核判定成功和翻页标记，推进结果页后重新识别")
+                    log.info("已复核判定成功和画面变化，推进结果页后重新识别")
                     continue
                 last_result = (iteration, result) if result else None
             # The REC timer can run indefinitely on the question. The old
@@ -2471,9 +2482,11 @@ class Mirror:
             needle = (advanced_page is not None and advanced_page[1] == "narration"
                       and advanced_page[0] == "".join(event_handling.NEEDLE_LINES))
             probe_page = page_budget and (advanced_page is None or followup) and loop_count in (23, 22, 6, 5)
-            if (not check_selected and (probe_page or (needle and loop_count in (18, 17, 3, 2)))
+            probe_story = teaching_story and page_budget and loop_count in (23, 22, 21, 6, 5, 4)
+            if ((probe_story or (not check_selected and (probe_page or (needle and loop_count in (18, 17, 3, 2)))))
                     and skip_pos and not skip_is_active and not has_first_option and not has_choices_header):
-                question = event_handling.check_question(auto.screenshot)
+                question = (event_handling.teaching_story(auto.screenshot) if probe_story
+                            else event_handling.check_question(auto.screenshot))
                 if needle and question:
                     if question[:2] != event_handling.NEEDLE_QUESTION or question[2] <= advanced_page[2]:
                         question = None

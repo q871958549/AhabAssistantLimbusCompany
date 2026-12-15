@@ -3660,6 +3660,102 @@ def test_bright_dialogue_needs_fixed_prompt_and_two_moving_regions(monkeypatch, 
     assert bool(previous and current and e.question_advanced(previous, current)) == (case == "ok")
 
 
+@pytest.mark.parametrize("case", [
+    "ok", "missing_word", "weak", "wrong_affinity", "rec", "panel", "dim", "timer", "lamp", "jump", "extra",
+])
+def test_teaching_requires_the_complete_lit_bilingual_prompt_and_two_moving_regions(monkeypatch, case):
+    import numpy as np
+
+    from module.ocr import ocr
+    from tasks.event import event_handling as e
+
+    frame = np.zeros((1440, 2560), dtype=np.uint8)
+    frame[242:322, 273:372] = 230
+    frame[338:378, 1532:2242] = 105 if case == "dim" else 169
+    if case == "panel":
+        frame[620:900, 1510:2200] = 165
+    next_frame = frame.copy()
+    if case != "timer":
+        next_frame[242:322, 153:256] = 10
+    if case != "lamp":
+        next_frame[248:290, 1155:1178] = 36 if case == "jump" else 6
+
+    def read(patch):
+        words = {
+            860: ["必暴食有利", e.TEACHING_QUESTION[0]],
+            245: ["暴怒有利" if case == "wrong_affinity" else "暴食有利"],
+            774: ["Who will", "put his teaching", "into", "practice?"],
+            99: ["RE" if case == "rec" else "REC"],
+        }[patch.shape[1]]
+        if patch.shape[1] == 774 and case == "missing_word":
+            words.pop(2)
+        if patch.shape[1] == 860 and case == "extra":
+            words.insert(0, "确认")
+        return SimpleNamespace(txts=words, scores=[.82 if case == "weak" else .98]*len(words))
+
+    monkeypatch.setattr(ocr, "run", read)
+    previous, current = map(e.check_question, (frame, next_frame))
+    assert bool(previous and current and e.question_advanced(previous, current)) == (case == "ok")
+
+
+@pytest.mark.parametrize("case", ["ok", "conflict", "no_lamp", "no_timer", "wrong_score", "story_dark",
+                                  "changed_story", "no_continue", "unrelated", "unselected"])
+def test_teaching_only_advances_verified_stages_once(monkeypatch, case):
+    import numpy as np
+
+    from tasks.mirror import mirror
+
+    run = object.__new__(mirror.Mirror)
+    run.floor, run.progress_heartbeat, run.defense_for_solo = 5, None, False
+    run.event_total_time = run.event_times = 0
+    e = mirror.event_handling
+    state = SimpleNamespace(i=0)
+    clicks = []
+
+    def motion(stage):
+        delta = 6 if state.i % 2 == 0 else 0
+        return tuple(np.full((20, 20), 0 if stage == "roll" and case == skip else delta, np.uint8)
+                     for skip in ("no_timer", "no_lamp"))
+
+    def roll(_, *, teaching=False):
+        if not teaching:
+            return None
+        return ("10", "12" if case == "wrong_score" and state.i % 2 else "11", motion("roll"), False)
+
+    def story(_):
+        return ("a" if case == "changed_story" and state.i % 2 else "b", "teaching_story",
+                motion("story"), case != "story_dark" and state.i % 2 == 0)
+
+    def find(name, **kwargs):
+        if name == "event/perform_the_check_feature_assets.png":
+            return state.i == 9 and case != "unselected"
+        if name == "event/skip_assets.png":
+            return (2264, 1296)
+        return name == "mirror/road_in_mir/legend_assets.png" and state.i == 29
+
+    monkeypatch.setattr(mirror, "auto", SimpleNamespace(
+        find_element=find, screenshot=object(), mouse_to_blank=lambda **kw: None,
+        click_element=lambda name, **kw: name == "event/continue_assets.png" and state.i == 18 and case != "no_continue",
+        mouse_click_blank=lambda **kw: clicks.append((state.i, kw))))
+    monkeypatch.setattr(mirror.cfg, "set_win_size", 1440)
+    monkeypatch.setattr(mirror, "retry", lambda: setattr(state, "i", state.i + 1))
+    monkeypatch.setattr(e, "decision_event_handling", lambda: True)
+    monkeypatch.setattr(e, "choices_visible", lambda _: state.i == 27)
+    monkeypatch.setattr(e, "pending_sinner_check", lambda _: case == "conflict" and state.i > 9)
+    monkeypatch.setattr(e, "check_question", lambda _: ("other", "傲慢有利", state.i) if case == "unrelated"
+                        else (*e.TEACHING_QUESTION, motion("question")))
+    monkeypatch.setattr(e, "completed_roll", roll)
+    monkeypatch.setattr(e, "teaching_story", story)
+    monkeypatch.setattr(run, "_is_event_skip_button_active", lambda *a: False)
+    run.event_handling()
+    expected = [8]
+    if case in ("ok", "story_dark", "changed_story", "no_continue"):
+        expected.append(17)
+    if case == "ok":
+        expected.append(26)
+    assert clicks == [(n, {"coordinate": (35, 315), "times": 1}) for n in expected]
+
+
 @pytest.mark.parametrize("case", ["ok", "projected", "weak", "extra", "conflict", "overlay", "margin", "shape", "clock"])
 def test_completed_roll_excludes_unfinished_or_obscured_checks(monkeypatch, case):
     from PIL import Image
