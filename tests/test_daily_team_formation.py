@@ -1,3 +1,4 @@
+import pytest
 from PIL import Image
 from PySide6.QtWidgets import QApplication
 
@@ -8,6 +9,29 @@ from tasks.teams import team_formation
 
 def _dummy_shot(width: int = 2560, height: int = 1440):
     return Image.new("L", (width, height), 0)
+
+
+@pytest.mark.parametrize("words, expected", [
+    (["参战人数", "12/12"], (12, 12)),
+    (["1/12", "参战人数"], (1, 12)),
+    (["参战人数", "2/12", "2"], (2, 12)),
+    (["2", "2/12", "参战人数"], (2, 12)),
+    (["2", "/12"], (2, 12)),
+    (["1", "/", "12"], (1, 12)),
+    (["/12", "参战人数"], (0, 12)),
+    (["参战人数", "0/12"], (0, 12)),
+    (["12", "2/1", "12", "参战人数"], (None, None)),
+    (["/1", "12", "参战人数"], (None, None)),
+    (["/12", "2", "参战人数"], (None, None)),
+    (["2/1"], (None, None)),
+    (["1/12", "2/12"], (None, None)),
+    (["123/12"], (None, None)),
+    (["12/13"], (None, None)),
+    (["参战人数", "0/0"], (None, None)),
+    (["奖励", "65"], (None, None)),
+])
+def test_deployment_count_rejects_clipped_and_overlapping_limits(words, expected):
+    assert team_formation._parse_sinner_count_texts(words) == expected
 
 
 def test_resolve_daily_sinner_order_priority(monkeypatch):

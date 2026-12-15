@@ -180,15 +180,21 @@ def test_farm_review_includes_first_floor_and_excludes_guessed_purchases(tmp_pat
     assert review_cycle(tmp_path, dict(s, outcome="running")) == {}
 
 
-def test_return_to_lobby_reviews_before_topping_up_even_when_stopping(tmp_path, monkeypatch):
+@pytest.mark.parametrize("schedule", ["disabled", "pending", "complete"])
+def test_return_to_lobby_reviews_before_topping_up_even_when_stopping(tmp_path, monkeypatch, schedule):
     monkeypatch.setattr(farm.loop, "LOOP_DIR", tmp_path)
     monkeypatch.setattr(farm, "free_lobby", lambda stamp: stamp == 1)
+    # Keep the 05:00 reset and the installed timer outside this simulated lobby.
+    monkeypatch.setattr(farm.daily_schedule, "enabled", lambda: schedule != "disabled")
+    monkeypatch.setattr(farm.daily_schedule, "DailyPlan", lambda: SimpleNamespace(status=lambda: schedule))
     calls = []
     monkeypatch.setattr(farm, "complete_daily_refills", lambda: calls.append(read_json(tmp_path / "cycle_review.json")))
     write_json(tmp_path / "cycle_summary.json", dict(CLEAR, modules_after=9))
     assert farm.follow(tmp_path, 0) == 0 and not calls
     assert farm.follow(tmp_path, 1) == 0
-    assert calls[0]["outcome"] == "completed" and calls[0]["stalls"] is None
+    review = read_json(tmp_path / "cycle_review.json")
+    assert review["outcome"] == "completed" and review["stalls"] is None
+    assert calls == ([] if schedule == "pending" else [review])
 
 
 @pytest.mark.parametrize("mode", ["farm_hard", "endless_15f"])

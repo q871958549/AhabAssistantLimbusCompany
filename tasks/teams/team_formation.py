@@ -580,9 +580,8 @@ def load_team_code_in_game(team_code: str) -> bool:
 
 
 _SINNER_GRID_ROI_REF = (380, 200, 2120, 1180)
-_SINNER_COUNT_FALLBACK_ROI_REF = (2130, 980, 2450, 1110)
-_SINNER_COUNT_FRACTION_RE = re.compile(r"(\d+)\s*/\s*(\d+)")
-_SINNER_COUNT_SLASH_ONLY_RE = re.compile(r"/\s*(\d+)")
+_SINNER_COUNT_FALLBACK_ROI_REF = (2109, 964, 2477, 1111)
+_SINNER_COUNT_FRACTION_RE = re.compile(r"(?<![\d.+-])(\d{0,2})\s*/\s*(\d{1,2})(?![\d.])")
 
 
 def _clamp_roi(roi, screenshot=None) -> tuple[int, int, int, int] | None:
@@ -676,16 +675,17 @@ def _parse_sinner_count_texts(texts) -> tuple[int | None, int | None]:
     if not isinstance(texts, list):
         return None, None
     joined = " ".join(str(item) for item in texts if item is not None)
-    for match in _SINNER_COUNT_FRACTION_RE.finditer(joined):
-        now_cnt = int(match.group(1))
-        max_cnt = int(match.group(2))
-        if 1 <= max_cnt <= 12 and 0 <= now_cnt <= 12:
-            return now_cnt, max_cnt
-    for match in _SINNER_COUNT_SLASH_ONLY_RE.finditer(joined):
-        max_cnt = int(match.group(1))
-        if 1 <= max_cnt <= 12:
-            return 0, max_cnt
-    return None, None
+    match = _SINNER_COUNT_FRACTION_RE.search(joined)
+    if joined.count("/") != 1 or not match:
+        return None, None
+    # Overlapping OCR boxes can repeat the numerator ("2/12", "2").
+    # A different number ("12", "2/1", "12") or a fragment next to
+    # "/1" cannot establish either the party size or an empty selection.
+    extra = re.findall(r"\d+", joined[:match.start()] + " " + joined[match.end():])
+    if extra and extra != [match[1]]:
+        return None, None
+    count, limit = int(match[1] or 0), int(match[2])
+    return (count, limit) if 1 <= limit <= 12 and count <= limit else (None, None)
 
 
 def read_battle_sinner_counts(scale: float) -> tuple[int | None, int | None]:
@@ -699,10 +699,12 @@ def read_battle_sinner_counts(scale: float) -> tuple[int | None, int | None]:
         if anchor_bbox:
             roi = _clamp_roi(
                 (
-                    anchor_bbox[0] - 20 * scale,
-                    anchor_bbox[1] - 150 * scale,
-                    anchor_bbox[2] + 20 * scale,
-                    anchor_bbox[1] - 20 * scale,
+                    # Leave enough space for the detector to keep both
+                    # digits of a twelve-person limit in the same box.
+                    anchor_bbox[0] - 50 * scale,
+                    anchor_bbox[1] - 165 * scale,
+                    anchor_bbox[2] + 50 * scale,
+                    anchor_bbox[1] - 18 * scale,
                 )
             )
     if roi is None:
