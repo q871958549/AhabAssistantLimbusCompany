@@ -142,7 +142,10 @@ def _farm_trial(summary: dict) -> dict:
     # Older runs did not record wheel probes. Do not report a missing measurement as zero.
     probes = [r.get("action") for r in rows if r.get("ego") == FELL_BULLET and r.get("floor") in (4, 5)]
     duo = {action: probes.count(action) for action in ("owner_left", "owner_right", "wheel_probe")}
+    shortfalls = sum(r.get("action") == "fell_shortfall" and r.get("ego") == HOLLOW
+                     and r.get("floor") in (4, 5) for r in rows)
     return {**counts, "formation_number": summary.get("formation_number"),
+            **({"fell_shortfalls": shortfalls} if shortfalls else {}),
             **({"duo": duo} if any(duo.values()) else {}),
             "retained": sum(r.get("action") == "retained" for r in rows),
             "bar_unconfirmed": sum(r.get("action") == "bar_unconfirmed" for r in rows)}
@@ -221,6 +224,8 @@ def analyze(summary: dict, decisions: list[dict], *, settlement: dict | None = N
         notes.append(f"战斗控制器记录了 {telemetry['defeats']} 次战败，战后人数读取不改变这一结果。")
     trial = _farm_trial(summary)
     if trial:
+        if misses := trial.get("fell_shortfalls"):
+            notes.append(f"凶弹开战前地图资源偏低，改用空洞编队 {misses} 次。入场资源增益另核。")
         notes.append(f"沿用正确出战队列 {trial['retained']} 次，未核实操作栏 {trial['bar_unconfirmed']} 次。"
                      "长按和技能图标变化分别记录，均不计作已施放。")
     cores = {}

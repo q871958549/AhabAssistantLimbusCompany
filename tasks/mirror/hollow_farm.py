@@ -11,13 +11,48 @@ import numpy as np
 from module.expert.hollow_farm import (
     FELL_BULLET,
     blocked_ui,
-    choose_lineup,
     exact_ego_target,
     first_attempt,
+    lineup_plan,
     order_for,
     roster_matches,
     verified_slots,
 )
+
+# Packed 6 x 10 masks for the 1440p map counters 0..9. The top right of
+# deployment shows team affinities and costs, not resources in inventory.
+_MAP_DIGITS = (
+    0xFF3CF3CF3CF3FFF, 0x7FF1C71C73CF3C7, 0xFF38C33FCC30E3F, 0xFF30C73C30D3FFF, 0xC30C73CFF0C30C3,
+    0xFF0C30FC30C3FFF, 0xFF3C30C3FCF3FFF, 0xFC718630C30C30C, 0xFF3CF3FFFCF3FFF, 0xFF3CF3FC30D3FFF,
+)
+
+
+def read_map_sins(frame) -> dict[str, int]:
+    """Only a centered single digit can establish a reserve below either Fell Bullet cost."""
+    if getattr(frame, "mode", None) != "RGB" or frame.size != (2560, 1440):
+        return {}
+    strip = np.asarray(frame.crop((830, 50, 1600, 108)), dtype=np.int16)
+    r, g, b = strip.transpose(2, 0, 1)
+    red = (r > 95) & (r > 3*g) & (r > 3*b)
+    blue = (b > 67) & (b > r+29) & (g > r+14) & (b > g+12)
+    if red[12:48, 40:68].sum() < 480 or blue[12:48, 651:679].sum() < 390:
+        return {}
+    gold = ((r >= 124) & (r-g >= 8) & (r-g <= 60) & (g-b >= 19) & (g-b <= 75)).astype(np.uint8)
+    counts = {}
+    for name, center in (("wrath", 115), ("pride", 725)):
+        cell = gold[:, center-34:center+34]
+        components = [s for s in cv2.connectedComponentsWithStats(cell)[2][1:] if s[4] >= 16]
+        if len(components) != 1:
+            continue
+        x, y, w, h, area = components[0]
+        if not (abs(x + w/2 - 34) <= 2 and 8 <= y <= 10 and 38 <= h <= 42 and 9 <= w <= 19 and area >= 200):
+            continue
+        pixels = cv2.resize(cell[y:y+h, x:x+w].astype(np.float32), (6, 10), interpolation=cv2.INTER_AREA)
+        code = int.from_bytes(np.packbits(pixels > .51).tobytes(), "big") >> 4
+        (best, digit), (second, _) = sorted(((code ^ v).bit_count(), i) for i, v in enumerate(_MAP_DIGITS))[:2]
+        if best <= 5 and second - best >= 3 and (w <= 12 if digit == 1 else w >= 16):
+            counts[name] = digit
+    return counts
 
 
 class TrialStopped(RuntimeError):
@@ -55,7 +90,7 @@ class HollowFarm:
             team_formation,
         )
 
-        ego = choose_lineup(floor, route)
+        ego, shortfall = lineup_plan(floor, route)
         if not ego:
             raise TrialStopped("未确认困五楼层，保留备战画面")
 
@@ -83,6 +118,8 @@ class HollowFarm:
 
             self._deployment = deployment_portraits(auto.screenshot)
         self.floor, self.ego = floor, ego
+        if shortfall:
+            self.record("fell_shortfall", floor, ego)
         self.record("retained" if retained else "formed", floor, ego)
 
     def start_battle(self) -> None:

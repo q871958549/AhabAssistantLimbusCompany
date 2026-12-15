@@ -742,6 +742,14 @@ def _map_cost(digits):
     return None
 
 
+def _boss_resources(advisor, floor, frame, kind):
+    if kind != "boss" or floor not in (4, 5) or not getattr(advisor, "hollow_farm", False):
+        return {}
+    from tasks.mirror.hollow_farm import read_map_sins
+
+    return {"map_sins": read_map_sins(frame)}
+
+
 def plan_keyboard_step(advisor, floor, *, map_alive=None):
     """Read the unpanned map once. Keep the original keyboard fallback for an unreadable map."""
     if not (cfg.mirror_keyboard_navigation and advisor and advisor.is_enabled):
@@ -769,7 +777,7 @@ def plan_keyboard_step(advisor, floor, *, map_alive=None):
         if ledger is not None:
             kind = next(n["kind"] for n in nodes if n["id"] == node_id)
             ledger.record(floor, "route", direction=direction, available={direction: kind}, path=[kind],
-                          map_alive=map_alive)
+                          map_alive=map_alive, **_boss_resources(advisor, floor, frame, kind))
         return direction
     # Cost is the rightmost field. Never use the adjacent starlight or a previous shop balance.
     cost = None
@@ -799,6 +807,7 @@ def plan_keyboard_step(advisor, floor, *, map_alive=None):
             floor, "route", direction=direction, available={d: labels[k] for k, d in moves.items()},
             path=[labels.get(n, "unknown") for n in choice.get("best_path", [])[:2]],
             map_alive=map_alive, confirmed_alive=confirmed_alive, cost=cost,
+            **_boss_resources(advisor, floor, frame, labels[choice["recommended_node_id"]]),
         )
     return direction
 

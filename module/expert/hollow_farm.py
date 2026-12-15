@@ -18,15 +18,31 @@ def is_trial(mode: str, team: int, preset: str, *, explicit: bool, fresh: bool, 
                 and (saved.get("mode"), saved.get("team"), saved.get("starlight_preset")) == (mode, team, preset))
 
 
-def choose_lineup(floor: int, route: dict | None) -> str | None:
+def _fell_boss(floor: int, route: dict | None) -> bool:
+    if type(floor) is not int or floor not in (4, 5) or not isinstance(route, dict):
+        return False
+    direction = route.get("direction")
+    options, path = route.get("available"), route.get("path")
+    return (route.get("enter_clicked") is True and direction in ("U", "M", "D")
+            and isinstance(options, dict) and options.get(direction) == "boss"
+            and isinstance(path, list) and path[:1] == ["boss"])
+
+
+def lineup_plan(floor: int, route: dict | None) -> tuple[str | None, bool]:
+    """Choose a lineup and flag a visible shortfall before any on-entry grants."""
     if type(floor) is not int or not 1 <= floor <= 5:
-        return None
-    if floor >= 4 and route and route.get("enter_clicked") is True:
-        direction = route.get("direction")
-        if (direction in ("U", "M", "D") and (route.get("available") or {}).get(direction) == "boss"
-                and (route.get("path") or [])[:1] == ["boss"]):
-            return FELL_BULLET
-    return HOLLOW
+        return None, False
+    if not _fell_boss(floor, route):
+        return HOLLOW, False
+    counts = route.get("map_sins")
+    if isinstance(counts, dict) and any(type(counts.get(name)) is int and 0 <= counts[name] < cost
+                                        for name, cost in (("wrath", 2), ("pride", 6))):
+        return HOLLOW, True
+    return FELL_BULLET, False
+
+
+def choose_lineup(floor: int, route: dict | None) -> str | None:
+    return lineup_plan(floor, route)[0]
 
 
 def order_for(ego: str) -> list[int]:

@@ -46,6 +46,97 @@ def test_lineup_is_based_on_the_entered_node(floor, kind, picked):
     assert choose_lineup(6, None) is None
 
 
+@pytest.mark.parametrize("wrath,pride,expected", [
+    (2, 6, FELL_BULLET), (2, 5, HOLLOW), (1, 9, HOLLOW), (0, None, HOLLOW),
+    (None, 0, HOLLOW), (0, 0, HOLLOW), (False, True, FELL_BULLET), ("1", "4", FELL_BULLET),
+    (None, None, FELL_BULLET), (3, 9, FELL_BULLET),
+])
+def test_fell_shortfall_only_vetoes_the_confirmed_boss(wrath, pride, expected):
+    route = dict(direction="U", available={"U": "boss"}, enter_clicked=True, path=["boss"],
+                 map_sins={"wrath": wrath, "pride": pride})
+    assert choose_lineup(4, route) == choose_lineup(5, route) == expected
+    assert choose_lineup(3, route) == HOLLOW
+    assert choose_lineup(5, dict(route, enter_clicked=False)) == HOLLOW
+    assert choose_lineup(5, dict(route, map_sins=[])) == FELL_BULLET
+
+
+def _map_strip(wrath, pride):
+    from PIL import Image, ImageDraw
+
+    image = Image.new("RGB", (2560, 1440))
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((870, 64, 896, 94), fill=(145, 7, 8))
+    draw.rectangle((1482, 64, 1508, 94), fill=(35, 68, 98))
+    for center, rows in ((945, wrath), (1555, pride)):
+        # 6 x 10 occupancy on the existing map font. One is narrower.
+        width = 2 if rows[0] == ".#####" else 3
+        for y, row in enumerate(rows):
+            for x, cell in enumerate(row):
+                if cell == "#":
+                    left = center + (x-3)*width
+                    draw.rectangle((left, 59+4*y, left+width-1, 62+4*y), fill=(210, 179, 125))
+    return image
+
+
+def test_map_sin_counts_reject_missing_icons_ambiguous_digits_and_signs():
+    from tasks.mirror.hollow_farm import read_map_sins
+
+    zero = ["######"] + ["##..##"] * 7 + ["######"] * 2
+    one = [".#####", "######"] + ["...###"] * 8
+    eight = zero.copy()
+    eight[4:6] = ["######", "######"]
+    five = ["######"] + ["##...."]*3 + ["######"] + ["....##"]*3 + ["######"]*2
+    frame = _map_strip(one, five)
+    assert read_map_sins(frame) == {"wrath": 1, "pride": 5}
+    assert read_map_sins(_map_strip(zero, eight)) == {"wrath": 0, "pride": 8}
+    uncertain = zero.copy()
+    uncertain[4] = "######"
+    assert read_map_sins(_map_strip(uncertain, five)) == {"pride": 5}
+    assert read_map_sins(frame.convert("L")) == read_map_sins(frame.resize((1280, 720))) == {}
+    assert read_map_sins(None) == {}
+    frame.paste((210, 179, 125), (918, 75, 931, 82))
+    assert read_map_sins(frame) == {"pride": 5}
+    frame.paste((0, 0, 0), (1470, 52, 1514, 107))
+    assert read_map_sins(frame) == {}
+
+
+@pytest.mark.parametrize("case", ["single", "multiple", "not_trial", "ordinary", "early", "unconfirmed"])
+def test_hollow_boss_reserve_uses_the_exact_frame_and_entered_route(monkeypatch, tmp_path, case):
+    from types import SimpleNamespace
+
+    from scripts.ops.mirror_decisions import DecisionLedger
+    from tasks.mirror import search_road as roads
+
+    zero = ["######"] + ["##..##"] * 7 + ["######"] * 2
+    frame = _map_strip(zero, zero)
+    grabs = []
+    floor = 3 if case == "early" else 5
+    ledger = DecisionLedger(tmp_path)
+    advisor = SimpleNamespace(hollow_farm=case != "not_trial", is_enabled=True, decision_ledger=ledger,
+                              choose_next_node=lambda **kw: dict(recommended_node_id="1-MID", best_path=["1-MID"]))
+    monkeypatch.setattr(roads.cfg, "mirror_keyboard_navigation", True)
+    monkeypatch.setattr(roads, "auto", SimpleNamespace(
+        take_screenshot=lambda **kw: grabs.append(kw) or frame,
+        find_element=lambda *a, **kw: (420, 700)))
+    nodes = [("battle" if case == "ordinary" else "boss_battle", (940, 700))]
+    edges = [(1, roads.Row.MID, roads.Row.MID)]
+    if case == "multiple":
+        nodes.append(("battle", (940, 263)))
+        edges.append((1, roads.Row.MID, roads.Row.TOP))
+    monkeypatch.setattr(roads, "identify_nodes", lambda *a, **kw: nodes)
+    monkeypatch.setattr(roads, "identify_road", lambda *a, **kw: edges)
+    assert roads.plan_keyboard_step(advisor, floor) == "M"
+    assert grabs == [{"gray": False}]
+    route = ledger.floors[floor]["routes"][-1]
+    if case in ("not_trial", "ordinary", "early"):
+        assert "map_sins" not in route
+    else:
+        assert route["map_sins"] == {"wrath": 0, "pride": 0}
+    ledger.record(floor, "route_click", clicked=case != "unconfirmed")
+    from module.expert.hollow_farm import lineup_plan
+    assert lineup_plan(floor, route)[1] == (case in ("single", "multiple"))
+
+
 def test_reuse_verified_slots_without_resetting():
     assert order_for(HOLLOW) == [0, 1] + [0] * 10
     assert order_for(FELL_BULLET) == [1, 0, 0, 0, 2] + [0] * 7
@@ -473,6 +564,16 @@ def test_verified_formation_is_reused_and_badges_must_agree(monkeypatch, state):
     if state in ("retained", "change"):
         ctrl.prepare(2, None)
         assert notes == [("retained" if state == "retained" else "formed", 2, HOLLOW)]
+        from scripts.ops.mirror_report import analyze
+
+        counts[:] = [1]
+        ctrl.prepare(4, dict(direction="M", available={"M": "boss"}, enter_clicked=True, path=["boss"],
+                             map_sins={"wrath": 1, "pride": 8}))
+        assert notes[1:] == [("fell_shortfall", 4, HOLLOW), ("retained", 4, HOLLOW)]
+        actions = [dict(action=a, floor=f, ego=e) for a, f, e in notes]
+        report = analyze(dict(farm_profile="hollow", formation_number=9, lineup_actions=actions), [])
+        assert report["farm_trial"]["fell_shortfalls"] == 1
+        assert report["farm_trial"][FELL_BULLET]["hold_attempt"] == 0
     else:
         with pytest.raises(trial.TrialStopped):
             ctrl.prepare(2, None)
