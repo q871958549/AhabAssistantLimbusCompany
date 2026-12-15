@@ -4889,6 +4889,127 @@ def test_passive_event_wait_is_bounded_and_never_clicks(monkeypatch, condition, 
     assert len(frames) == count
 
 
+@pytest.mark.parametrize("case", ["timeout", "recovered", "missing_frame", "write_failure"])
+def test_timed_out_intro_preserves_only_the_last_unused_probe_pair(monkeypatch, case):
+    from PIL import Image
+
+    from tasks.mirror import mirror
+
+    run = object.__new__(mirror.Mirror)
+    run.floor, run.progress_heartbeat, run.defense_for_solo = 5, None, False
+    run.event_total_time = run.event_times = 0
+    frames, records, recovery = [], [], []
+
+    def sample():
+        frames.append(len(frames) + 1)
+        controller.screenshot = Image.new("L", (8, 8), len(frames))
+        return True
+
+    def find(name, **kw):
+        if name == "event/skip_assets.png" and not (case == "missing_frame" and len(frames) == 41):
+            return (2264, 1296)
+
+    def record(stage, metadata, screenshot):
+        if case == "write_failure":
+            raise OSError("full disk")
+        records.append((stage, metadata["floor"], screenshot.getpixel((0, 0))))
+
+    controller = SimpleNamespace(find_element=find, click_element=lambda *a, **kw: False,
+                                 mouse_to_blank=lambda **kw: None)
+    run.expert_advisor = SimpleNamespace(record_stage=record)
+    monkeypatch.setattr(mirror, "auto", controller)
+    monkeypatch.setattr(mirror, "retry", sample)
+    monkeypatch.setattr(mirror, "back_init_menu", lambda: recovery.append(len(frames)))
+    monkeypatch.setattr(run, "_is_event_skip_button_active", lambda *a: False)
+    monkeypatch.setattr(run, "_wait_for_event_transition", lambda *a, **kw: None)
+    monkeypatch.setattr(run, "_late_event_transition", lambda *a: case == "recovered")
+    monkeypatch.setattr(mirror.event_handling, "intro_clock", lambda image: 500 + len(frames))
+    monkeypatch.setattr(mirror.event_handling, "check_question", lambda image: None)
+    run.event_handling()
+    assert recovery == ([] if case == "recovered" else [48])
+    assert records == ([("mirror_intro_timeout_f5", 5, 40), ("mirror_intro_timeout_f5", 5, 41)]
+                       if case == "timeout" else [])
+
+
+@pytest.mark.parametrize("case,expected", [
+    ("first", 3), ("later", 12), ("last", 24), ("unknown", 36), ("different_clock", 36),
+    ("result", 36), ("choices", 36), ("stalled", 3),
+])
+def test_moving_intro_detects_a_late_question_without_issuing_input(monkeypatch, case, expected):
+    from tasks.mirror import mirror
+
+    run = object.__new__(mirror.Mirror)
+    frames, probes = [], []
+    def capture():
+        frames.append(len(frames) + 1)
+        return True
+
+    def find(name, **kw):
+        return name == "event/skip_assets.png" or (name == "event/choices_assets.png" and case == "choices")
+
+    def question(frame):
+        probes.append(len(frames))
+        if case == "unknown" or len(frames) < {"later": 12, "last": 24}.get(case, 0):
+            return None
+        return ("让哪位罪人靠近？", "傲慢/暴怒有利", 700 + len(frames) + int(case == "different_clock"))
+
+    monkeypatch.setattr(mirror, "auto", SimpleNamespace(
+        find_element=find, sleep=lambda t: None, take_screenshot=capture, screenshot=object()))
+    monkeypatch.setattr(run, "_is_event_skip_button_active", lambda *args: False)
+    monkeypatch.setattr(mirror.event_handling, "check_question", question)
+    monkeypatch.setattr(mirror.event_handling, "check_result_visible", lambda _: True)
+    monkeypatch.setattr(mirror.event_handling, "intro_clock",
+                        lambda *a, **kw: 700 if case == "stalled" else 700 + len(frames))
+    ready = run._wait_for_event_transition(700, 1, result=case == "result")
+    assert len(frames) == expected
+    assert bool(ready) == (case in {"first", "later", "last"})
+    assert len(probes) <= 3
+    if case in {"result", "choices", "stalled"}:
+        assert not probes
+
+
+@pytest.mark.parametrize("case", ["pair", "single", "changed", "stale", "none", "no_hint", "other_hint", "reset"])
+def test_early_wakeup_requires_two_new_ordinary_frames_before_advancing(monkeypatch, case):
+    from tasks.mirror import mirror
+
+    run = object.__new__(mirror.Mirror)
+    run.floor, run.progress_heartbeat, run.defense_for_solo = 5, None, False
+    run.event_total_time = run.event_times = 0
+    frames, reads, clicks = [], [], []
+
+    def sample():
+        frames.append(len(frames) + 1)
+        return True
+
+    def find(name, **kw):
+        if name == "event/skip_assets.png":
+            return (2264, 1296)
+        if name == "mirror/road_in_mir/legend_assets.png" and len(frames) == 35:
+            return (110, 120)
+
+    def question(frame):
+        i = len(frames)
+        reads.append(i)
+        if i < 32 or case == "none" or (case == "single" and i == 33):
+            return None
+        return ("变化" if case == "changed" and i == 33 else "应该让谁去呢？",
+                "忧郁/嫉妒有利", 560 if case == "stale" else 560 + i)
+
+    monkeypatch.setattr(mirror, "auto", SimpleNamespace(
+        find_element=find, screenshot=object(), mouse_to_blank=lambda **kw: None,
+        click_element=lambda *a, **kw: False, mouse_click_blank=lambda **kw: clicks.append((len(frames), kw))))
+    monkeypatch.setattr(mirror, "retry", sample)
+    monkeypatch.setattr(run, "_is_event_skip_button_active", lambda *a: False)
+    hint = ("不同问题" if case == "other_hint" else "应该让谁去呢？", "忧郁/嫉妒有利", 894 if case == "reset" else 555)
+    monkeypatch.setattr(run, "_wait_for_event_transition", lambda *a, **kw: None if case == "no_hint" else hint)
+    monkeypatch.setattr(mirror.event_handling, "check_question", question)
+    monkeypatch.setattr(mirror.event_handling, "intro_clock", lambda _: 500 + len(frames))
+    monkeypatch.setattr(mirror.cfg, "set_win_size", 1440)
+    run.event_handling()
+    assert [i for i in reads if i > 31] == ([] if case == "no_hint" else [32, 33])
+    assert clicks == ([(33, {"coordinate": (35, 315), "times": 1})] if case == "pair" else [])
+
+
 @pytest.mark.parametrize("label,button,expected", [
     ("判定成功", "继续", True), ("判定失败", "继续", True), ("判定成功", "SKIP", False),
     ("等待判定", "继续", False), ("判定成功", "放弃", False), ("", "继续", False),
