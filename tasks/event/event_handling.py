@@ -296,7 +296,7 @@ class EventHandling:
 
     @classmethod
     def _finished_narration(cls, screenshot, frame, scale):
-        """The blinking triangle is a cue to advance text, not a choice or a purchase."""
+        """Check a finished page before the caller verifies it again on a later frame."""
         from module.ocr import ocr
 
         def crop(x1, y1, x2, y2):
@@ -311,7 +311,11 @@ class EventHandling:
         y, x = np.indices(mask.shape)
         expected = (y >= 6) & (y < 30) & (np.abs(x - 19.5) <= (30 - y) * .6)
         # Pixel rounding at 1080p can move the cue vertically by one row.
-        if min(np.count_nonzero(mask ^ np.roll(expected, dy, axis=0)) for dy in (0, -1, 1)) > 70:
+        triangle = min(np.count_nonzero(mask ^ np.roll(expected, dy, axis=0)) for dy in (0, -1, 1)) <= 70
+        # The chicken dance page ends with six dots, without a triangle.
+        # Its REC timer kept running for 30s and returning to the lobby
+        # restarted the same page. Never generalize this to unfinished text.
+        if not triangle and (mask.any() or not cls._dance_ellipsis(crop(563, 905, 622, 955))):
             return None
         panel = crop(139, 642, 1196, 1010)
         if panel.ndim == 2:
@@ -322,11 +326,30 @@ class EventHandling:
                 or not all(.90 <= float(score) <= 1 for score in scores)):
             return None
         text = "".join(str(word).strip() for word in words)
-        if (not re.fullmatch(r"[一-鿿，。、“”…！]{10,160}[。！”]", text)
+        if not triangle:
+            if (len(words) != 6 or min(map(float, scores)) < .95
+                    or not re.fullmatch(
+                        r"闪耀的灯光照射着一片嘈杂的地方。似乎正在举办一场鸡群的舞会这是探戈啊。"
+                        r"看着它们那像是跳舞又像是摔跤?的动作，注意到其中一只鸡身上流出了酱汁。它似乎并没有注意到这一点",
+                        text)):
+                return None
+        elif (not re.fullmatch(r"[一-鿿，。、“”…！]{10,160}[。！”]", text)
                 or any(k in text for k in ("是否", "确认", "取消", "放弃", "购买", "消耗", "退出", "选择"))):
             return None
         clock = cls.intro_clock(screenshot)
         return (text, "narration", clock) if clock is not None else None
+
+    @staticmethod
+    def _dance_ellipsis(patch):
+        if patch.ndim == 3:
+            patch = cv2.cvtColor(patch, cv2.COLOR_RGB2GRAY)
+        mask = cv2.resize(patch, (59, 50)) > 109
+        if mask[:30].any() or mask[37:].any():
+            return False
+        edges = np.diff(np.r_[0, mask.any(axis=0).astype(int), 0])
+        starts, ends = np.flatnonzero(edges == 1), np.flatnonzero(edges == -1)
+        return (len(starts) == 6 and np.all(np.abs(starts - np.arange(3, 49, 9)) <= 2)
+                and np.all((ends - starts >= 2) & (ends - starts <= 5)))
 
     @staticmethod
     def _gift_clock(frame, scale):

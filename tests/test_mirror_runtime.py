@@ -3309,6 +3309,45 @@ def test_narration_requires_triangle_empty_side_and_finished_text(monkeypatch, h
 
 
 @pytest.mark.parametrize("height", [720, 1080, 1440])
+@pytest.mark.parametrize("case", ["ok", "full", "partial", "other", "extra", "dim", "short",
+                                  "block", "side", "weak", "no_clock", "confirm"])
+def test_chicken_dance_needs_both_complete_text_and_six_terminal_dots(monkeypatch, height, case):
+    import cv2
+    import numpy as np
+
+    from module.ocr import ocr
+    from tasks.event import event_handling
+
+    frame = np.zeros((1440, 2560), dtype=np.uint8)
+    for x in range(566, 615, 9):
+        frame[937:941, x:x+4] = 90 if case == "dim" else 202
+    if case == "short":
+        frame[937:941, 610:615] = 0
+    if case == "block":
+        frame[937:941, 566:615] = 212
+    if case == "side":
+        frame[220:310, 1610:1700] = 110
+    words = ["闪耀的灯光照射着一片嘈杂的地方。", "似乎正在举办一场鸡群的舞会", "这是探戈啊。",
+             "看着它们那像是跳舞又像是摔的动作，注意到其中一只鸡身上流出", "了酱汁。", "它似乎并没有注意到这一点"]
+    if case == "full":
+        words[3] = words[3].replace("摔", "摔跤")
+    if case == "partial":
+        words[-1] = words[-1][:-1]
+    if case == "other":
+        words[1] = "这是另外一段叙述。"
+    if case == "extra":
+        words[2] += "。"
+    if case == "confirm":
+        words[-1] = "是否确认退出。"
+    reads = iter([SimpleNamespace(txts=None, scores=None),
+                  SimpleNamespace(txts=words, scores=[.93 if case == "weak" else .98] * 6)])
+    monkeypatch.setattr(ocr, "run", lambda _: next(reads))
+    monkeypatch.setattr(type(event_handling), "intro_clock", staticmethod(lambda _: None if case == "no_clock" else 224))
+    got = event_handling.check_question(cv2.resize(frame, (height * 16 // 9, height)))
+    assert got == (("".join(words), "narration", 224) if case in {"ok", "full"} else None)
+
+
+@pytest.mark.parametrize("height", [720, 1080, 1440])
 @pytest.mark.parametrize("case", ["ok", "other", "rec", "weak", "seconds", "partial", "extra", "range", "missing"])
 def test_gift_question_needs_rec_and_all_changing_digits(monkeypatch, height, case):
     import numpy as np
