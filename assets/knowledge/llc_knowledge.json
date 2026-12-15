@@ -1497,7 +1497,7 @@
         "charge"
       ],
       "price": 406,
-      "enhanceable": true,
+      "enhanceable": false,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
       "summary": "回合开始时，若拥有获得[Charge]层数或特殊充能的攻击技能的人格不低于5名，则在本场战斗期间触发该效果。(不包括E.G.O技能，不包括待命人员)"
@@ -1939,12 +1939,12 @@
     {
       "id": 9132,
       "name": "不间断电源装置",
-      "tier": 2,
+      "tier": 1,
       "archetype": "charge",
       "tags": [
         "charge"
       ],
-      "price": 180,
+      "price": 156,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -2610,8 +2610,8 @@
       "tags": [
         "charge"
       ],
-      "price": 180,
-      "enhanceable": true,
+      "price": 205,
+      "enhanceable": false,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
       "summary": "消耗自身不低于7层[Charge]的技能攻击后，若击杀目标，则使自身获得(该技能消耗的[Charge]层数/4)层[Charge](包括特殊充能)"
@@ -2633,13 +2633,13 @@
     {
       "id": 9183,
       "name": "绝缘子",
-      "tier": 2,
+      "tier": 3,
       "archetype": "charge",
       "tags": [
         "charge"
       ],
-      "price": 180,
-      "enhanceable": true,
+      "price": 254,
+      "enhanceable": false,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
       "summary": "回合开始时，若拥有获得[Charge]层数或特殊充能的攻击技能的人格不低于5名，则在本场战斗期间触发该效果。(不包括E.G.O技能，不包括待命人员)"
@@ -2647,13 +2647,13 @@
     {
       "id": 9184,
       "name": "第五类永动机",
-      "tier": 2,
+      "tier": 4,
       "archetype": "charge",
       "tags": [
         "charge"
       ],
-      "price": 180,
-      "enhanceable": true,
+      "price": 410,
+      "enhanceable": false,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
       "summary": "回合开始时，若拥有获得[Charge]层数或特殊充能的攻击技能的人格不低于5名，则在本场战斗期间触发该效果。(不包括E.G.O技能，不包括待命人员)"
@@ -6446,12 +6446,12 @@
     {
       "id": 19132,
       "name": "不间断电源装置+",
-      "tier": 2,
+      "tier": 1,
       "archetype": "charge",
       "tags": [
         "charge"
       ],
-      "price": 180,
+      "price": 156,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -7857,12 +7857,12 @@
     {
       "id": 29132,
       "name": "不间断电源装置++",
-      "tier": 2,
+      "tier": 1,
       "archetype": "charge",
       "tags": [
         "charge"
       ],
-      "price": 180,
+      "price": 156,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -8420,6 +8420,33 @@
       "priority": 100,
       "min_floor": 1,
       "result_id": 9100
+    },
+    {
+      "id": "recipe_insulator",
+      "result_name": "绝缘子",
+      "result_tier": 3,
+      "archetype": "charge",
+      "ingredients": [
+        "不间断电源装置",
+        "微型电线杆"
+      ],
+      "priority": 92,
+      "min_floor": 1,
+      "result_id": 9183
+    },
+    {
+      "id": "recipe_t5_perpetual_motion",
+      "result_name": "第五类永动机",
+      "result_tier": 4,
+      "archetype": "charge",
+      "ingredients": [
+        "简历",
+        "避雷针",
+        "绝缘子"
+      ],
+      "priority": 91,
+      "min_floor": 1,
+      "result_id": 9184
     },
     {
       "id": "recipe_glimpse_of_flames",

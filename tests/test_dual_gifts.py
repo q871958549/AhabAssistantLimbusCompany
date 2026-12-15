@@ -10,16 +10,19 @@ from module.expert.knowledge_sync import _CURATED_RECIPES, build_knowledge_base
 
 MIST = ["烟霾与铁丝网", "锈蚀的笼头", "虔诚"]
 T1 = ["护腕", "1B型八角螺栓", "物理屏蔽力场"]
+T5 = ["简历", "避雷针", "绝缘子"]
+INSULATOR = ["不间断电源装置", "微型电线杆"]
 DEVOTION = ["被扣留的颂歌", "蜜拉卡"]
 
 
 def test_localized_gift_catalogue_and_regeneration_agree(tmp_path):
     kb = json.loads(DEFAULT_KB_PATH.read_text(encoding="utf-8"))
     by_id = {g["id"]: g for g in kb["gifts"]}
-    ids = [9042, 9089, 9161, 9069, 9182, 9099, 9106, 9159, 9090, 9100]
-    assert [by_id[i]["name"] for i in ids] == MIST + T1 + DEVOTION + ["血雾", "第一类永动机"]
+    ids = [9042, 9089, 9161, 9069, 9182, 9099, 9106, 9159, 9090, 9100, 9062, 9072, 9183, 9132, 9181, 9184]
+    assert [by_id[i]["name"] for i in ids] == MIST + T1 + DEVOTION + ["血雾", "第一类永动机"] + T5 + INSULATOR + ["第五类永动机"]
     recipes = {r["result_name"]: r for r in kb["recipes"]}
-    for name, ingredients in (("血雾", MIST), ("虔诚", DEVOTION), ("第一类永动机", T1)):
+    for name, ingredients in (("血雾", MIST), ("虔诚", DEVOTION), ("第一类永动机", T1),
+                              ("绝缘子", INSULATOR), ("第五类永动机", T5)):
         assert recipes[name]["ingredients"] == ingredients
         assert by_id[recipes[name]["result_id"]]["name"] == name
         assert dict(next(x for x in _CURATED_RECIPES if x["result_name"] == name),
@@ -31,6 +34,9 @@ def test_localized_gift_catalogue_and_regeneration_agree(tmp_path):
     for gifts in (by_id, generated):
         assert [gifts[i]["tier"] for i in (9069, 9182, 9099, 9100)] == [1, 2, 3, 4]
         assert all(gifts[i]["archetype"] == "charge" for i in (9069, 9182, 9099, 9100))
+        assert [(gifts[i]["tier"], gifts[i]["price"]) for i in (9132, 9181, 9183, 9184)] == [
+            (1, 156), (2, 205), (3, 254), (4, 410)]
+        assert not any(gifts[i]["enhanceable"] for i in (9100, 9181, 9183, 9184))
 
 
 def test_mirror_tiers_survive_localization_and_upgrades_without_repricing_other_ids(tmp_path):
@@ -73,9 +79,9 @@ def targets(actions):
 
 @pytest.mark.parametrize("owned", [
     ["红染棉花", "烟霾与铁丝网"], MIST[:2], MIST[:2]+["虔"], T1[:2], T1[:2]+["力场"],
-    MIST[:2]+["蜜拉卡"], ["简历", "避雷针", "绝缘子"],
+    MIST[:2]+["蜜拉卡"], T5[:2], T5[:2] + ["绝缘"], INSULATOR[:1] + T5[:2],
 ])
-def test_missing_partial_and_other_charge_cores_do_not_unlock_recipes(owned):
+def test_missing_or_partial_materials_do_not_unlock_recipes(owned):
     assert not targets(plan(owned))
 
 
@@ -87,6 +93,43 @@ def test_both_cores_can_be_planned_with_an_intermediate_and_no_duplicate_spend()
     assert not targets(plan(T1, secondary_archetype=None))
     assert not targets(plan([*T1, "第一类永动机", *MIST, "血雾"]))
     assert targets(plan(["护腕++", *T1[1:]])) == ["第一类永动机"]
+
+
+def test_t5_has_an_independent_path_and_consumed_materials_are_not_requested_twice():
+    assert targets(plan(T5)) == ["第五类永动机"]
+    assert targets(plan(T5 + INSULATOR)) == ["第五类永动机"]
+    assert targets(plan(T5[:2] + INSULATOR)) == ["绝缘子", "第五类永动机"]
+    assert not targets(plan(T5, secondary_archetype=None))
+    assert not targets(plan(["第五类永动机", *INSULATOR, *T5]))
+    assert not targets(plan(["血雾", *DEVOTION]))
+    assert targets(plan([*T1, *T5])) == ["第一类永动机", "第五类永动机"]
+    actions = plan([*T5[:2], "不间断电源装置+"], [*INSULATOR, "微型电线杆++"])
+    assert [a["name"] for a in actions if a["action"] == "buy"] == ["微型电线杆"]
+    assert targets(actions) == ["绝缘子", "第五类永动机"]
+    assert not [a for a in plan(T5[:2]+INSULATOR, INSULATOR) if a["action"] == "buy"]
+    assert not [a for a in plan(T5, floor=9) if a["action"] == "enhance"]
+
+
+def test_auxiliary_charge_route_does_not_displace_primary_or_reward_a_finished_recipe():
+    from module.expert.gift_routes import core_progress, keyword_order, refresh_order
+
+    almost = T5[:2] + INSULATOR[:1]
+    view = core_progress(almost, include_alternative=True)
+    assert view["第五类永动机"] == dict(seen=False, unseen=["微型电线杆"])
+    assert view["第一类永动机"]["unseen"] == T1
+    assert keyword_order(almost) == refresh_order(almost, 3, "charge") == ("charge", "bleed")
+    assert keyword_order(almost + MIST[:2] + DEVOTION[:1]) == ("bleed", "charge")
+    assert keyword_order(almost + T1) == ("bleed", "charge")
+    assert keyword_order(almost + ["第一类永动机"]) == ("bleed", "charge")
+    assert core_progress(T5, include_alternative=True)["第五类永动机"] == dict(seen=False, unseen=[])
+    req = dict(floor=8, archetype="bleed", secondary_archetype="charge", owned_gifts=almost,
+               choices=[dict(index=0, gift_name="微型电线杆", gift_tier=2)])
+    engine = ExpertEngine()
+    assert "缺口" in str(engine.score_trial_choices(req)["ranked"])
+    for owned in (["第五类永动机"], ["绝缘子+"]):
+        assert "缺口" not in str(engine.score_trial_choices(dict(req, owned_gifts=owned))["ranked"])
+    req["choices"][0]["trial_text"] = "追加的苦难\n基础威力+2"
+    assert "缺口" not in str(engine.score_trial_choices(req)["ranked"])
 
 
 def test_charging_gap_wins_without_overriding_trial_risk():

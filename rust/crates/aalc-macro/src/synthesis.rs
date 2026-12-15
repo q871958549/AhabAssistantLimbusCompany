@@ -118,14 +118,23 @@ pub fn plan_shop_actions(state: &ShopState, kb: &KnowledgeBase) -> ShopPlan {
     let mut remaining_cost = state.cost;
     let mut owned: Vec<String> = state.owned_gifts.clone();
     let mut actions: Vec<ShopAction> = Vec::new();
-    let recipes = kb.recipes_for_team(state.archetype, state.secondary_archetype);
+    let recipes = kb.pending_recipes(state.archetype, state.secondary_archetype, &owned);
     plan_ready(&recipes, &mut owned, &mut actions);
+    // Keep a separate list of supplied inputs. Consuming an intermediate
+    // must not reopen its purchase or its recipe in the same plan.
+    let mut supplied = state.owned_gifts.clone();
+    supplied.extend(actions.iter().filter_map(|action| match action {
+        ShopAction::Synthesize { target_name, .. } => Some(target_name.clone()),
+        _ => None,
+    }));
+    let recipes = kb.pending_recipes(state.archetype, state.secondary_archetype, &supplied);
 
     // 2. Score shop items by recipe need, archetype synergy, clash bonus, and tier.
     let mut scored_items: Vec<(f64, &ShopItem, String)> = state
         .shop_items
         .iter()
         .filter(|item| !item.owned && item.price <= remaining_cost)
+        .filter(|item| !supplied.iter().any(|g| same_gift(g, &item.name)))
         .filter_map(|item| {
             let needed_recipe = recipes.iter().find(|r| r.needs(&item.name, &owned));
             let meta = kb.find_gift(&item.name);
@@ -173,7 +182,7 @@ pub fn plan_shop_actions(state: &ShopState, kb: &KnowledgeBase) -> ShopPlan {
 
     let mut bought_any = false;
     for (_score, item, reason) in scored_items {
-        if item.price > remaining_cost {
+        if item.price > remaining_cost || owned.iter().any(|g| same_gift(g, &item.name)) {
             continue;
         }
         // In early floors preserve a small buffer unless completing a core recipe.

@@ -1263,7 +1263,7 @@ def test_ops_never_substitutes_inventory_badges_for_recipes(monkeypatch, mode):
 
 @pytest.mark.parametrize("case", [
     "unmatched", "below", "one_label", "no_label", "no_block", "no_panel", "partial", "already_observed",
-    "no_recording", "other_team", "mist", "write_failed",
+    "no_recording", "other_team", "mist", "write_failed", "both_charge",
 ])
 def test_missing_core_records_existing_fusion_views_without_repeating_inputs(monkeypatch, case):
     mod, shop, auto, clicks, confirmations, _ = _load_in_shop(monkeypatch)
@@ -1279,6 +1279,8 @@ def test_missing_core_records_existing_fusion_views_without_repeating_inputs(mon
         observed.append("第一类永动机++")
     elif case == "mist":
         observed = ["虔诚", "烟霾与铁丝网", "锈蚀的笼头"]
+    elif case == "both_charge":
+        observed += ["简历", "避雷针", "绝缘子"]
     stages, drags = [], []
 
     def record(stage, metadata, screenshot):
@@ -1311,7 +1313,8 @@ def test_missing_core_records_existing_fusion_views_without_repeating_inputs(mon
     assert [meta["view"] for _, meta, _ in stages] == expected
     for stage, meta, shot in stages:
         assert stage == "mirror_recipe_gap_f6"
-        assert meta["targets"] == (["血雾"] if case == "mist" else ["第一类永动机"])
+        assert meta["targets"] == {"mist": ["血雾"], "both_charge": ["第一类永动机", "第五类永动机"]}.get(
+            case, ["第一类永动机"])
         assert meta["labels"] == count
         assert meta["below"] == (["charge_2.png"] if case == "below" else [])
         assert shot is (before if meta["view"] == "list" else after)

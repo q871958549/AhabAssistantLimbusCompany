@@ -154,6 +154,35 @@ impl KnowledgeBase {
         matched
     }
 
+    /// Keep an intermediate only while at least one unfinished recipe still uses it.
+    pub fn pending_recipes(
+        &self,
+        primary: Archetype,
+        secondary: Option<Archetype>,
+        owned: &[String],
+    ) -> Vec<&SynthesisRecipe> {
+        let all = self.recipes_for_team(primary, secondary);
+        let mut pending: Vec<_> = all.iter().copied().filter(|recipe| {
+            !owned.iter().any(|name| same_gift(name, &recipe.result_name))
+        }).collect();
+        if pending.len() == all.len() {
+            return pending;
+        }
+        // Removing a finished parent can also retire a chain of lower-tier recipes.
+        let inputs: Vec<_> = all.iter().flat_map(|r| &r.ingredients).collect();
+        loop {
+            let before = pending.len();
+            let needed: Vec<_> = pending.iter().flat_map(|r| &r.ingredients).collect();
+            pending.retain(|r| {
+                !inputs.iter().any(|n| same_gift(n, &r.result_name))
+                    || needed.iter().any(|n| same_gift(n, &r.result_name))
+            });
+            if pending.len() == before {
+                return pending;
+            }
+        }
+    }
+
     pub fn pack_meta(&self, pack_name: &str) -> Option<&PackMeta> {
         let lower = pack_name.trim().to_ascii_lowercase();
         if lower.is_empty() || lower == "unknown" || lower == "未知" {
@@ -185,6 +214,23 @@ mod recipe_tests {
         assert!(!same_gift("追忆吊坠", "追忆"));
         assert!(!same_gift("第一类永动机", "第五类永动机"));
         assert!(!same_gift("++", ""));
+    }
+
+    #[test]
+    fn stops_at_owned_products_but_keeps_a_shared_intermediate() {
+        let kb = KnowledgeBase::from_json_str(
+            r#"{"recipes":[
+            {"id":"a","result_name":"base","archetype":"charge","ingredients":["component"]},
+            {"id":"b","result_name":"middle","archetype":"charge","ingredients":["base"]},
+            {"id":"c","result_name":"core","archetype":"charge","ingredients":["middle"]},
+            {"id":"d","result_name":"second","archetype":"charge","ingredients":["middle"]}]}"#,
+        ).unwrap();
+        let pending = |seen: &[String]| kb.pending_recipes(Archetype::Bleed, Some(Archetype::Charge), seen);
+        let first = pending(&["core++".into()]);
+        assert_eq!(first.len(), 3);
+        assert!(first.iter().any(|r| r.result_name == "middle"));
+        assert!(pending(&["core".into(), "second".into()]).is_empty());
+        assert_eq!(pending(&["middle+".into()]).len(), 2);
     }
 
     #[test]

@@ -90,7 +90,7 @@ def test_dual_core_receipts_follow_verified_visits_across_reload(tmp_path):
     receipts = data["linked_evidence"]["core_receipts"]
     assert data["core_gifts"]["血雾"]["receipts"] == 0
     assert receipts == {"血雾": [{"run": middle.name, "floor": 7, "visit": 1}],
-                        "第一类永动机": [{"run": last.name, "floor": 15, "visit": 1}]}
+                        "第一类永动机": [{"run": last.name, "floor": 15, "visit": 1}], "第五类永动机": []}
     assert report.review_cycle(last, summary, reuse=True) == data
     source = middle / "cycle_summary.json"
     review.write_json(source, dict(review.read_json(source), gift_systems=["bleed", "slash"]))

@@ -53,7 +53,7 @@ fn has_owned_badge(choice: &TrialChoiceOption) -> bool {
 }
 
 pub fn evaluate_trial_choices(req: &TrialDecisionRequest, kb: &KnowledgeBase) -> TrialDecisionResult {
-    let recipes = kb.recipes_for_team(req.archetype, req.secondary_archetype);
+    let recipes = kb.pending_recipes(req.archetype, req.secondary_archetype, &req.owned_gifts);
 
     let mut ranked: Vec<ScoredTrialChoice> = req
         .choices

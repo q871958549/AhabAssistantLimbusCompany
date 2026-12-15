@@ -7,6 +7,7 @@ from functools import cache
 from module.expert import DEFAULT_KB_PATH
 
 CORE_NAMES = ("血雾", "第一类永动机")
+CHARGE_ALTERNATIVE = "第五类永动机"
 
 
 @cache
@@ -19,7 +20,7 @@ def _recipes() -> dict[str, tuple[str, ...]]:
         return {}
 
 
-def core_progress(observed: list[str]) -> dict[str, dict]:
+def core_progress(observed: list[str], *, include_alternative: bool = False) -> dict[str, dict]:
     """Expand intermediate ingredients only until the observed name of that intermediate."""
     seen = {s.strip().rstrip("+") for s in observed if isinstance(s, str)}
     recipes = _recipes()
@@ -31,13 +32,20 @@ def core_progress(observed: list[str]) -> dict[str, dict]:
             return [name]
         return [part for ing in recipes[name] for part in unseen(ing, parents | {name})]
 
-    return {name: dict(seen=name in seen, unseen=unseen(name, set())) for name in CORE_NAMES}
+    names = (*CORE_NAMES, CHARGE_ALTERNATIVE) if include_alternative else CORE_NAMES
+    return {name: dict(seen=name in seen, unseen=unseen(name, set())) for name in names}
 
 
 def keyword_order(observed: list[str]) -> tuple[str, str]:
     """Prefer a near-complete recipe on a tie for funds. Keep both keywords eligible."""
-    view = core_progress(observed)
+    view = core_progress(observed, include_alternative=True)
     bleed, charge = (view[n] for n in CORE_NAMES)
+    fallback = view[CHARGE_ALTERNATIVE]
+    # The T-5 path can break a tie only if both main recipes still need
+    # multiple inputs. Do not divert rolls from one remaining T-1 or Mist part.
+    if (len(bleed["unseen"]) > 1 and len(charge["unseen"]) > 1
+            and CHARGE_ALTERNATIVE in _recipes() and len(fallback["unseen"]) == 1):
+        return "charge", "bleed"
     # One remaining named input is the only actionable lead. No sightings
     # or two equally promising recipes keep the default bleed-first order.
     if (not charge["seen"] and charge["unseen"] and
@@ -48,9 +56,10 @@ def keyword_order(observed: list[str]) -> tuple[str, str]:
 
 def refresh_order(observed: list[str], floor: int | None, previous: str | None) -> tuple[str, str]:
     """Rotate the first roll across short visits, without reordering visible purchases."""
-    view = core_progress(observed)
+    view = core_progress(observed, include_alternative=True)
     if (type(floor) is not int or not 1 <= floor <= 15
-            or any(len(v["unseen"]) < 2 for v in view.values())):
+            or any(len(view[name]["unseen"]) < 2 for name in CORE_NAMES)
+            or (CHARGE_ALTERNATIVE in _recipes() and len(view[CHARGE_ALTERNATIVE]["unseen"]) == 1)):
         return keyword_order(observed)
     # An earlier runner may have no keyword history. Even floors give the
     # secondary recipe a turn until a confirmed refresh is available.

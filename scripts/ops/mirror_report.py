@@ -233,7 +233,7 @@ def analyze(summary: dict, decisions: list[dict], *, settlement: dict | None = N
             and summary.get("gift_systems") == ["bleed", "charge"]):
         from module.expert.gift_routes import core_progress
 
-        cores = core_progress(summary.get("owned_gifts") or [])
+        cores = core_progress(summary.get("owned_gifts") or [], include_alternative=True)
         for name, info in cores.items():
             info["receipts"] = sum(1 for shop in shops for item in (shop.get("fusion_prompts") or [])
                                    if isinstance(item, dict) and item.get("gift") == name)

@@ -55,6 +55,7 @@ _MIRROR_GIFTS = {
     9106: ("被扣留的颂歌", 1, 149),
     9109: ("安息之地", 3, 255),
     9112: ("剧毒外皮", 1, 147),
+    9132: ("不间断电源装置", 1, 156),
     9134: ("巡逻用手电筒", 2, 210),
     9138: ("虚饰的和平", 1, 148),
     9145: ("撕裂的弹带", 2, 190),
@@ -62,7 +63,10 @@ _MIRROR_GIFTS = {
     9160: ("撕裂的血囊", 3, 259),
     9161: ("虔诚", 3, 259),
     9162: ("失血性休克", 4, 405),
+    9181: ("微型电线杆", 2, 205),
     9182: ("1B型八角螺栓", 2, 198),
+    9183: ("绝缘子", 3, 254),
+    9184: ("第五类永动机", 4, 410),
     9185: ("返利礼券", 2, 200),
     9200: ("决斗教材第三卷", 4, 407),
     9415: ("污秽", 2, 217),
@@ -79,6 +83,8 @@ def _core_metadata(gift: dict[str, Any]) -> None:
         gift.update(tier=row[1], price=row[2])
         if name == "物理屏蔽力场":
             gift.update(archetype="charge", tags=["charge"])
+        if name in ("第一类永动机", "第五类永动机", "微型电线杆", "绝缘子"):
+            gift["enhanceable"] = False
     if name in _CORE_TIERS:
         tier = _CORE_TIERS[name]
         gift.update(tier=tier, price={1: 120, 2: 180, 3: 280, 4: 420}[tier])
@@ -146,6 +152,24 @@ _CURATED_RECIPES: tuple[dict[str, Any], ...] = (
         "archetype": "charge",
         "ingredients": ["护腕", "1B型八角螺栓", "物理屏蔽力场"],
         "priority": 100,
+        "min_floor": 1,
+    },
+    {
+        "id": "recipe_insulator",
+        "result_name": "绝缘子",
+        "result_tier": 3,
+        "archetype": "charge",
+        "ingredients": ["不间断电源装置", "微型电线杆"],
+        "priority": 92,
+        "min_floor": 1,
+    },
+    {
+        "id": "recipe_t5_perpetual_motion",
+        "result_name": "第五类永动机",
+        "result_tier": 4,
+        "archetype": "charge",
+        "ingredients": ["简历", "避雷针", "绝缘子"],
+        "priority": 91,
         "min_floor": 1,
     },
     {

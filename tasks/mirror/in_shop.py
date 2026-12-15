@@ -1970,7 +1970,7 @@ class Shop:
             return
         from module.expert.gift_routes import core_progress
 
-        history = core_progress(getattr(advisor, "owned_gifts", None) or [])
+        history = core_progress(getattr(advisor, "owned_gifts", None) or [], include_alternative=True)
         targets = [name for name, state in history.items() if not state["seen"] and not state["unseen"]]
         if not targets:
             return
