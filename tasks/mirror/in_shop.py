@@ -1883,6 +1883,36 @@ class Shop:
         if retry() is False:
             raise self.RestartGame()
 
+    def _record_recipe_gap(self, list_view, labels, below):
+        """Compare the existing views around the drag. Acquisition history is not inventory."""
+        advisor = getattr(self, "expert_advisor", None)
+        record = getattr(advisor, "record_stage", None)
+        floor = self._decision_floor
+        if not (self.endless_rich_shop and type(floor) is int and 1 <= floor <= 15 and callable(record)
+                and self.system == "bleed" and self.second_system and self.second_system_select == "charge"
+                and self.second_system_setting == 1):
+            return
+        from module.expert.gift_routes import core_progress
+
+        history = core_progress(getattr(advisor, "owned_gifts", None) or [])
+        targets = [name for name, state in history.items() if not state["seen"] and not state["unseen"]]
+        if not targets:
+            return
+        # A visible list block anchors the first frame. A fusion label must
+        # anchor the second. Never capture a different screen to fill a gap.
+        label_view = getattr(auto, "screenshot", None) if labels else None
+        if label_view is list_view:
+            list_view = None
+        for view, shot in (("list", list_view), ("labels", label_view)):
+            if not hasattr(shot, "save"):
+                continue
+            meta = dict(floor=floor, view=view, targets=targets, labels=len(labels), below=below)
+            try:
+                record(f"mirror_recipe_gap_f{floor}", meta, screenshot=shot)
+            except (OSError, ValueError, RuntimeError) as exc:
+                log.warning(f"配方画面未能保存，继续原商店流程 {exc}")
+                return
+
     def fuse_system_gifts(self):
         """合成主/副双体系公式饰品（如镇魂、盗来的火焰、血雾等）"""
         auto.model = "clam"
@@ -1907,7 +1937,9 @@ class Shop:
 
         max_fuse_rounds = 20
         for _fuse_round in range(max_fuse_rounds):
+            list_view = None
             if list_block := auto.find_element("mirror/shop/gifts_list_block.png", take_screenshot=True):
+                list_view = getattr(auto, "screenshot", None)
                 auto.mouse_drag(list_block[0], list_block[1], drag_time=1, dy=-500)
             points = auto.find_element(
                 "mirror/shop/fuse_label.png",
@@ -1916,6 +1948,7 @@ class Shop:
                 take_screenshot=True,
             )
             if len(points) < 2:
+                self._record_recipe_gap(list_view, points, [])
                 auto.mouse_click_blank(times=1)
                 return
 
@@ -1924,10 +1957,12 @@ class Shop:
             dividing_line = points[-1][1]
 
             recipe = None
+            below = []
             # 如果找到能合成的公式饰品，则合成
             for gift in system_gifts:
                 if pos := auto.find_element(gift):
                     if pos[1] > dividing_line:
+                        below.append(gift.rsplit("/", 1)[-1])
                         continue
                     auto.mouse_click(pos[0], pos[1])
                     recipe = gift.rsplit("/", 1)[-1]
@@ -1938,6 +1973,7 @@ class Shop:
                 # A pair of system badges in the inventory is not a recipe. In the
                 # unattended modes leave random synthesis to its own material filters.
                 if self.farm_hard or self.endless_rich_shop:
+                    self._record_recipe_gap(list_view, points, below)
                     return
                 for target_sys in target_systems:
                     all_system_gift = auto.find_element(

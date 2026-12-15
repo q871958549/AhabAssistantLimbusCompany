@@ -1186,6 +1186,62 @@ def test_ops_never_substitutes_inventory_badges_for_recipes(monkeypatch, mode):
     assert not clicks and not confirmations
 
 
+@pytest.mark.parametrize("case", [
+    "unmatched", "below", "one_label", "no_label", "no_block", "no_panel", "partial", "already_observed",
+    "no_recording", "other_team", "mist", "write_failed",
+])
+def test_missing_core_records_existing_fusion_views_without_repeating_inputs(monkeypatch, case):
+    mod, shop, auto, clicks, confirmations, _ = _load_in_shop(monkeypatch)
+    shop.system, shop.second_system_select = "bleed", "charge"
+    shop.endless_rich_shop = case != "other_team"
+    shop.farm_hard = not shop.endless_rich_shop
+    shop.second_system_setting = 1
+    shop._decision_floor = 6
+    observed = ["1B型八角螺栓", "物理屏蔽力场", "护腕+"]
+    if case == "partial":
+        observed.pop()
+    elif case == "already_observed":
+        observed.append("第一类永动机++")
+    elif case == "mist":
+        observed = ["虔诚", "烟霾与铁丝网", "锈蚀的笼头"]
+    stages, drags = [], []
+
+    def record(stage, metadata, screenshot):
+        if case == "write_failed":
+            raise OSError("storage full")
+        stages.append((stage, metadata, screenshot))
+
+    shop.expert_advisor = SimpleNamespace(owned_gifts=observed.copy(),
+                                          record_stage=None if case == "no_recording" else record)
+    monkeypatch.setattr(shop, "enter_fuse", lambda: True)
+    monkeypatch.setattr(auto, "mouse_drag", lambda *a, **kw: drags.append(True))
+    monkeypatch.setattr(mod, "fusion_result", ["mirror/shop/fusion_result/charge_2.png"])
+    before, after, unused = [Image.new("L", (64, 36), i) for i in range(3)]
+    auto.screenshots_queue = [before, after, unused]
+    if case not in {"no_block", "no_panel"}:
+        auto.find_map["mirror/shop/gifts_list_block.png"] = [(950, 310)]
+    count = {"no_panel": 0, "no_label": 0, "one_label": 1}.get(case, 2)
+    auto.find_map["mirror/shop/fuse_label.png"] = [[(20, 5), (20, 20)][:count]]
+    if case == "below":
+        auto.find_map[mod.fusion_result[0]] = [(14, 25)]
+    shop.fuse_system_gifts()
+    assert not clicks and not confirmations
+    assert len(drags) == int(case not in {"no_block", "no_panel"})
+    assert auto.screenshots_queue == [unused]
+    assert shop.expert_advisor.owned_gifts == observed
+    if case in {"partial", "already_observed", "no_recording", "other_team", "no_panel", "write_failed"}:
+        assert not stages
+        return
+    expected = (["list"] if drags else []) + (["labels"] if count else [])
+    assert [meta["view"] for _, meta, _ in stages] == expected
+    for stage, meta, shot in stages:
+        assert stage == "mirror_recipe_gap_f6"
+        assert meta["targets"] == (["血雾"] if case == "mist" else ["第一类永动机"])
+        assert meta["labels"] == count
+        assert meta["below"] == (["charge_2.png"] if case == "below" else [])
+        assert shot is (before if meta["view"] == "list" else after)
+
+
 @pytest.mark.parametrize("header,names,expected", [
     (["获得E.G.O饰品！"], ["朱红蛾群"], "朱红蛾群"),
     (["获得EGO饰品"], ["血雾"], "血雾"),
