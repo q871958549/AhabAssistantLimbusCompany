@@ -2580,6 +2580,26 @@ def _lowered_controls(frame, scale):
     return bool(gear and 1790 <= gear[0] / scale <= 1950 and 1190 <= gear[1] / scale <= 1310)
 
 
+def _unlit_retry_board(frame, scale):
+    """Verify an unassigned seven-person board after a confirmed defeat retry."""
+    from module.expert.screen_state import _safe_ocr, guided_winrate_target, trial_status_layout
+
+    # With the mouse over the skill under the old Confirm button, orange
+    # portrait pixels can put the estimated gear at y=1230 instead of 1096.
+    # Require the actual template, both labels and both ends of the roster.
+    if (not isinstance(frame, np.ndarray) or frame.ndim != 3 or _fielded_bar(frame) != (7, 7)
+            or trial_status_layout(frame) or guided_winrate_target(frame) is not None or _aim_at_probe(frame, scale)):
+        return False
+    gear = _unlit_battle_gear(frame, scale)
+    if not gear or abs(gear[0] / scale - 1830) > 8 or abs(gear[1] / scale - 1096) > 8:
+        return False
+    panel = frame[round(1010 * scale):round(1220 * scale), round(1940 * scale):round(2110 * scale)]
+    texts, centers = _safe_ocr(panel)
+    return (texts == ["胜率", "伤害"] and len(centers) == 2
+            and all(abs(x / scale - 74) <= 10 and abs(y / scale - expected) <= 10
+                    for (x, y), expected in zip(centers, (80, 160))))
+
+
 def _resolve_lower_pointer(frame, target, scale, check_deadline):
     """Distinguish a fixed guide from a pending skill aimed at the win-rate control."""
     from module.expert.screen_state import detect_battle_detail_drawer_bgr, guided_winrate_target, trial_status_layout
@@ -2819,6 +2839,7 @@ def run_extreme_battle(
     submit_failed_streak = 0
     ended_cleanly = False
     retry_sent = False
+    retry_confirmed = False
     awaiting_retry_board = False
     last_frame: np.ndarray | None = None
 
@@ -2959,6 +2980,7 @@ def run_extreme_battle(
                     if confirm is not None and defeat_retry_controls(cv2.cvtColor(confirm, cv2.COLOR_BGR2RGB)) == buttons:
                         check_deadline()
                         auto.mouse_click(*buttons[1])
+                        retry_confirmed = True
                         turn_budget.expect_retry()
                         log.info(f"[ExtremeBattle F{summary.floor}] 已申请重试，等待原时限内的新战局")
                         time.sleep(1.5)
@@ -2968,7 +2990,18 @@ def run_extreme_battle(
             if phase == "victory":
                 break
             if awaiting_retry_board:
-                if phase != "select" or _detect_orange_gear_center(frame, scale) is None or _lowered_controls(frame, scale):
+                ready = phase == "select" and _detect_orange_gear_center(frame, scale) is not None
+                if ready and _lowered_controls(frame, scale):
+                    ready = retry_confirmed and _unlit_retry_board(frame, scale)
+                    if ready:
+                        check_deadline()
+                        time.sleep(.25)
+                        fresh = _safe_color_screenshot(retries=1)
+                        ready = (fresh is not frame and _unlit_retry_board(fresh, scale)
+                                 and _detect_screen_phase(fresh, scale, check_victory_ocr=False) == "select")
+                        if ready:
+                            frame = fresh
+                if not ready:
                     phase = "animating"
                     check_deadline()
                     time.sleep(cfg_obj.turn_poll_interval_sec)

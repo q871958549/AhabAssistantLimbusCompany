@@ -1848,6 +1848,68 @@ def test_extreme_retry_stays_in_the_same_budget_and_requires_a_real_restart(monk
         assert hasattr(reports[0]["screenshot"], "save")
 
 
+@pytest.mark.parametrize("scale", [1, .75, .5])
+@pytest.mark.parametrize("case", [
+    "ok", "wrong bar", "lower gear", "no gear", "guide", "pointer", "trial", "labels", "shift", "duplicate",
+])
+def test_retry_board_verifies_normal_unlit_gear_and_both_button_positions(monkeypatch, scale, case):
+    import numpy as np
+
+    from module.expert import extreme_battle as eb
+    from module.expert import screen_state as ss
+
+    image = np.zeros((round(1440 * scale), round(2560 * scale), 3), np.uint8)
+    monkeypatch.setattr(eb, "_fielded_bar", lambda f: (7, 8) if case == "wrong bar" else (7, 7))
+    monkeypatch.setattr(ss, "guided_winrate_target", lambda f: (1, 2) if case == "guide" else None)
+    monkeypatch.setattr(eb, "_aim_at_probe", lambda *_: case == "pointer")
+    monkeypatch.setattr(ss, "trial_status_layout", lambda f: case == "trial")
+    gear = (1830 * scale, (1203 if case == "lower gear" else 1096) * scale)
+    monkeypatch.setattr(eb, "_unlit_battle_gear", lambda *a: None if case == "no gear" else gear)
+    labels = ["胜率", "伤害"]
+    points = [(round(74 * scale), round(y * scale)) for y in (80, 160)]
+    if case == "labels":
+        labels.reverse()
+    if case == "shift":
+        points[0] = points[1]
+    if case == "duplicate":
+        labels.append("胜率")
+    monkeypatch.setattr(ss, "_safe_ocr", lambda f: (labels, points))
+    assert eb._unlit_retry_board(image, scale) is (case == "ok")
+    assert not eb._unlit_retry_board(None, scale)
+
+
+@pytest.mark.parametrize("case", ["ok", "stale", "missing", "moved", "modal", "unconfirmed"])
+def test_false_lowered_retry_requires_two_fresh_boards_after_confirm(monkeypatch, tracked_extreme, case):
+    import numpy as np
+
+    from tasks.base import back_init_menu as menu
+
+    eb = tracked_extreme.eb
+    frame = np.zeros((48, 64, 3), np.uint8)
+    clicks = []
+    controls = ((1300, 666), (1300, 1050))
+    probes = iter([controls, controls, None if case == "unconfirmed" else controls])
+    phases = ["defeat", "defeat", "select"]
+    if case in ("ok", "modal"):
+        phases.append("select" if case == "ok" else "trial_status")
+    steps = iter(phases + ["victory"])
+    boards = iter([case != "missing", case != "moved"])
+    monkeypatch.setattr(eb, "_detect_screen_phase", lambda *a, **kw: next(steps))
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **kw: frame if case == "stale" else frame.copy())
+    monkeypatch.setattr(eb, "_detect_orange_gear_center", lambda *a: (1860, 1230))
+    monkeypatch.setattr(eb, "_lowered_controls", lambda *a: True)
+    monkeypatch.setattr(eb, "_unlit_retry_board", lambda *a: next(boards))
+    monkeypatch.setattr(eb, "_read_wave_turn", lambda *a: ("1/3", "1"))
+    monkeypatch.setattr(menu, "defeat_retry_controls", lambda _: next(probes))
+    monkeypatch.setattr(eb.auto, "mouse_click", lambda *p: clicks.append(p), raising=False)
+    budget = cycle.BattleTimeBudget(tracked_extreme.clock.time())
+    budget.observe("3/3", "17", budget.started)
+    eb.run_extreme_battle(12, turn_budget=budget)
+    assert clicks == list(controls[:1] if case == "unconfirmed" else controls)
+    assert tracked_extreme.actions == (["p", "submit"] if case == "ok" else [])
+    assert budget.restarts == 0 and budget.last_marker == (3, 3, 17)
+
+
 def test_first_turn_preserves_verified_target_and_consumes_the_resume_marker(monkeypatch, tracked_extreme):
     record = tracked_extreme
     eb = record.eb
