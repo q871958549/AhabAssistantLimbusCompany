@@ -1606,6 +1606,16 @@ def resume_paid_fusion(auto, source, out_dir, info, initial, display):
             or game > info["started_at"] or not 0 <= time.time() - info["pause_at"] <= 1800):
         raise RecoveryDenied("无法关联原商店进程和本局记录")
     evidence = [source / "unverified_after.png"]
+    # An older process check counted Proton wrappers as additional games.
+    # Allow one pre-input refusal only, never a run that reached a live action.
+    if prior and prior != source:
+        stop = read_json(prior / "cycle_summary.json")
+        if (set(stop) == {"mode", "team", "outcome", "error_detail", "timestamp"}
+                and (stop["mode"], stop["team"]) == (info["mode"], info["team"])
+                and stop["outcome"] == "recovery_denied"
+                and stop["error_detail"] == "游戏、控制权或本局进度已变化"
+                and {p.name for p in prior.iterdir()} <= {"cycle_summary.json", "cycle_review.json", "review-case.json"}):
+            prior = _previous_run(prior)
     if prior != source:
         # Older controllers made one lobby check before stopping. It must
         # have left the same pause on screen without starting another cycle.
@@ -1626,8 +1636,9 @@ def resume_paid_fusion(auto, source, out_dir, info, initial, display):
 
     def live(shot, paused):
         if (shot.get("source") != "live_display" or shot.get("display") != display or not shot.get("display_alive")
-                or shot["processes"]["ops_runners"] or len(shot["processes"]["limbus"]) != 1
-                or current_game_start() != game or read_json(source / "last_progress.json")
+                or shot["processes"]["ops_runners"] or not shot["processes"]["limbus"]
+                or current_game_start(candidates=shot["processes"]["limbus"]) != game
+                or read_json(source / "last_progress.json")
                 != read_json(source.parent.parent / "latest_progress.json")):
             raise RecoveryDenied("游戏、控制权或本局进度已变化")
         position = _fusion_panel(info, shot, paused=paused)
@@ -2318,11 +2329,12 @@ def verify_surviving_battle(info, initial, out_dir, display):
     return True
 
 
-def current_game_start():
+def current_game_start(*, candidates=None):
+    """Require one actual executable. The screen probe also lists wrappers that mention it."""
     from scripts.ops.watchdog_mirror import scan_procs
 
     _, games = scan_procs()
-    if len(games) != 1:
+    if len(games) != 1 or (candidates is not None and not any(p.get("pid") == games[0] for p in candidates)):
         return None
     try:
         return psutil.Process(games[0]).create_time()

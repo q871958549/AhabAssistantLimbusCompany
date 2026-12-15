@@ -403,6 +403,7 @@ def test_fusion_stop_requires_the_exact_paid_shop_chain(tmp_path, monkeypatch, f
 @pytest.mark.parametrize("fault", [
     "ok", "legacy", "other_run", "other_game", "busy", "moved", "duplicate", "popup", "wrong_item",
     "wrong_balance", "no_sold", "changed", "different_source", "stale", "changed_after", "unreadable",
+    "wrapper", "missing_game", "precheck", "after_click", "repeated",
 ])
 def test_resume_paid_fusion_only_continues_matching_shop(tmp_path, monkeypatch, fault):
     from copy import deepcopy
@@ -414,16 +415,28 @@ def test_resume_paid_fusion_only_continues_matching_shop(tmp_path, monkeypatch, 
                 last_progress_at=80, pause_at=100, source=source.name, paid_shop_balance=2220,
                 paid_items=[["解除限制的除颤仪", 102], ["洞穿的记忆", 280]])
     (source / "unverified_after.png").touch()
-    if fault in ("legacy", "other_run"):
+    if fault in ("legacy", "other_run", "precheck", "after_click", "repeated"):
         denied = source.parent / "run_20261216_045657"
         write_json(denied / "cycle_summary.json", dict(mode="endless_15f", team=2, outcome="recovery_denied",
                    timestamp="2026-12-16 04:57:10", error_detail="没有确认回到大厅，保留当前画面"))
         (denied / "unverified_before.png").touch()
         if fault == "other_run":
             write_json(denied / "last_progress.json", dict(floor=12))
+        if fault in ("precheck", "after_click", "repeated"):
+            probe = source.parent / "run_20261216_045915"
+            refused = dict(mode="endless_15f", team=2, outcome="recovery_denied",
+                           timestamp="2026-12-16 04:59:16", error_detail="游戏、控制权或本局进度已变化")
+            write_json(probe / "cycle_summary.json", refused)
+            if fault == "after_click":
+                (probe / "recover_fusion_first.png").touch()
+            if fault == "repeated":
+                write_json(source.parent / "run_20261216_045935/cycle_summary.json", refused)
     write_json(source / "last_progress.json", dict(floor=12))
     write_json(tmp_path / "latest_progress.json", dict(floor=13 if fault == "stale" else 12))
-    monkeypatch.setattr(recovery, "current_game_start", lambda: 51 if fault == "other_game" else 20)
+    from scripts.ops import watchdog_mirror
+    monkeypatch.setattr(watchdog_mirror, "scan_procs", lambda: ([], [123]))
+    monkeypatch.setattr(recovery, "psutil", SimpleNamespace(
+        Process=lambda pid: SimpleNamespace(create_time=lambda: 51 if fault == "other_game" else 20)))
     monkeypatch.setattr(recovery, "time", SimpleNamespace(time=lambda: 115, sleep=lambda _: None))
     monkeypatch.setattr(recovery, "checkpoint", lambda *_: info.copy())
     common = [("特殊商店", 515, 248), ("2220", 1203, 272), ("治疗罪人", 432, 948), ("合成饰品", 593, 785),
@@ -442,6 +455,10 @@ def test_resume_paid_fusion_only_continues_matching_shop(tmp_path, monkeypatch, 
     fields = again["ocr_items"]
     if fault == "busy":
         again["processes"]["ops_runners"].append(dict(pid=14))
+    if fault in ("wrapper", "missing_game"):
+        again["processes"]["limbus"].append(dict(pid=111))
+        if fault == "missing_game":
+            again["processes"]["limbus"].pop(0)
     if fault == "moved":
         fields[-1]["cx"] = 1085
     if fault == "duplicate":
@@ -468,14 +485,14 @@ def test_resume_paid_fusion_only_continues_matching_shop(tmp_path, monkeypatch, 
     monkeypatch.setattr(recovery, "inspect_screen", inspect)
     clicks = []
     auto = SimpleNamespace(mouse_click=lambda *xy: clicks.append(xy))
-    if fault in ("ok", "legacy"):
+    if fault in ("ok", "legacy", "wrapper", "precheck"):
         recovery.resume_paid_fusion(auto, source, destination, info, start, ":2")
         assert read_json(destination / "recovery.json")["resumed_scene"] == "shop"
     else:
         with pytest.raises(recovery.RecoveryDenied):
             recovery.resume_paid_fusion(auto, source, destination, info, start, ":2")
         assert not (destination / "recovery.json").exists()
-    assert clicks == ([(1281, 928)] if fault in ("ok", "legacy", "changed_after") else [])
+    assert clicks == ([(1281, 928)] if fault in ("ok", "legacy", "wrapper", "precheck", "changed_after") else [])
 
 
 def _live(scene, *words):
