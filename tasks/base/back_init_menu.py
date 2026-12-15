@@ -230,6 +230,9 @@ def back_init_menu(*, allow_restart: bool = True, preserve_mirror_checks: bool =
         if preserve_mirror_checks and event_handling.check_continue_visible(auto):
             log.info("[BackInitMenu] 已确认判定结果，交回镜牢事件处理")
             return False
+        if preserve_mirror_checks and event_handling.choices_visible(auto):
+            log.info("[BackInitMenu] 选项已经出现，交回镜牢事件处理")
+            return False
 
         if auto.find_element("home/window_assets.png"):
             if _dismiss_settings_menu_ocr(getattr(auto, "screenshot", None)):
@@ -381,7 +384,8 @@ def back_init_menu(*, allow_restart: bool = True, preserve_mirror_checks: bool =
                 auto.sleep(.65)
                 if auto.take_screenshot() is None:
                     break
-                if event_handling.pending_sinner_check(auto) or event_handling.check_continue_visible(auto):
+                if (event_handling.pending_sinner_check(auto) or event_handling.check_continue_visible(auto)
+                        or event_handling.choices_visible(auto)):
                     break
                 if not auto.find_element("event/skip_assets.png", threshold=.81, model="clam"):
                     break

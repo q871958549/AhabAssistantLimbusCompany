@@ -42,6 +42,20 @@ class EventHandling:
                     and controller.find_element("event/skip_assets.png", threshold=0.81, model="clam"))
 
     @staticmethod
+    def choices_visible(controller) -> bool:
+        """The choices heading and SKIP alone can both match under a pause dialog."""
+        image = getattr(controller, "screenshot", None)
+        if not isinstance(image, Image.Image) or image.height < 720 or abs(image.width / image.height - 16 / 9) > .02:
+            return False
+        scale = image.height / 1440
+        box = tuple(round(v * scale) for v in (1368, 178, 1704, 310))
+        title = np.asarray(image.crop(box).convert("L"))
+        return bool((title > 180).mean() >= .02
+                    and controller.find_element("event/choices_assets.png", threshold=.81, model="clam")
+                    and controller.find_element("event/select_first_option_assets.png", threshold=.81, model="clam")
+                    and controller.find_element("event/skip_assets.png", threshold=.81, model="clam"))
+
+    @staticmethod
     def event_timer_region(screenshot, *, result=False) -> np.ndarray | None:
         """Locate REC during a blank introduction or an explicitly identified result."""
         if screenshot is None:

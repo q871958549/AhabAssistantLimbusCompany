@@ -2675,16 +2675,20 @@ def test_farm_event_timeout_needs_matching_handoff_and_live_check(tmp_path, monk
 
 
 @pytest.mark.parametrize("arrival", [1, 2, 3, 4])
-def test_blank_revealing_sinner_check_never_followed_by_escape(monkeypatch, arrival):
+@pytest.mark.parametrize("panel", ["sinner", "choices"])
+def test_blank_revealing_event_panel_never_followed_by_escape(monkeypatch, arrival, panel):
     import importlib
+
+    from PIL import Image
 
     menu = importlib.import_module("tasks.base.back_init_menu")
     clicks = []
     frames = []
 
     def find(target, **kwargs):
-        return (target == "event/skip_assets.png"
-                or (target == "event/perform_the_check_feature_assets.png" and len(frames) >= arrival))
+        markers = ({"event/perform_the_check_feature_assets.png"} if panel == "sinner"
+                   else {"event/choices_assets.png", "event/select_first_option_assets.png"})
+        return target == "event/skip_assets.png" or (target in markers and len(frames) >= arrival)
 
     retries = iter([True, True, False])
     monkeypatch.setattr(menu, "retry", lambda: next(retries))
@@ -2693,12 +2697,26 @@ def test_blank_revealing_sinner_check_never_followed_by_escape(monkeypatch, arri
     monkeypatch.setattr(menu, "update_model_for_retry", lambda *a, **kw: None)
     monkeypatch.setattr(menu, "dismiss_battle_defeat_modal", lambda: False)
     monkeypatch.setattr(menu, "auto", SimpleNamespace(
+        screenshot=Image.new("L", (1280, 720), 210),
         find_element=find, take_screenshot=lambda: frames.append(True) or object(),
         sleep=lambda t: None, check_stop=lambda: None, click_element=lambda *a, **kw: False,
         key_press=lambda key: clicks.append(key), mouse_click_blank=lambda: clicks.append("blank"),
     ))
     assert not menu.back_init_menu(allow_restart=False, preserve_mirror_checks=True)
-    assert clicks == ["blank"] and len(frames) == arrival + 1
+    assert clicks == ["blank"] and len(frames) == arrival + (panel == "sinner")
+
+
+@pytest.mark.parametrize("missing", ["choices", "select_first_option", "skip", "paused", "empty", None])
+def test_event_header_under_pause_never_counts_as_an_active_choice(missing):
+    from PIL import Image
+
+    from tasks.event import event_handling
+
+    image = Image.new("L", (1920, 1080), 28)
+    image.paste(130 if missing == "paused" else 206, (1110, 175, 1170, 205))
+    controller = SimpleNamespace(screenshot=None if missing == "empty" else image,
+                                 find_element=lambda path, **kw: path != f"event/{missing}_assets.png")
+    assert event_handling.choices_visible(controller) is (missing is None)
 
 
 @pytest.mark.parametrize("second", ["check", "missing", "choice", "animation", "disabled"])
