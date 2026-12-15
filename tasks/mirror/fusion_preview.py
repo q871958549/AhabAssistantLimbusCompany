@@ -105,6 +105,10 @@ def matches_preview(before, after, icon: RecipeIcon) -> bool:
     card = a[510:670, icon.x-80:icon.x+80]
     if _shape(card) != icon.shape:
         return False
+    return _same_preview(card, b)
+
+
+def _same_preview(card, b):
     # The preview sits between the sockets. Match only the inner picture,
     # excluding the frame, level, and emblems shared by both recipes.
     preview = b[585:820, 615:851]
@@ -116,3 +120,37 @@ def matches_preview(before, after, icon: RecipeIcon) -> bool:
         if score >= .91 and abs(x + art.shape[1]/2 - 118) <= 12 and abs(y + art.shape[0]/2 - 117) <= 12:
             return True
     return False
+
+
+def _same_art(source, sheet, x, y, size):
+    scaled = cv2.resize(source, (size, size), interpolation=cv2.INTER_LINEAR)
+    margin = size // 5
+    art = scaled[margin:-margin, margin:-margin]
+    radius = art.shape[0] // 2 + 10
+    region = sheet[y-radius:y+radius, x-radius:x+radius]
+    return bool(art.std() >= 12 and region.std() >= 12
+                and cv2.minMaxLoc(cv2.matchTemplate(region, art, cv2.TM_CCOEFF_NORMED))[1] >= .94)
+
+
+def matches_confirmation(preview, dialog, shape: str) -> bool:
+    """Match all three actual inputs and the enlarged output, independently of button text."""
+    if (shape not in _SHAPES or getattr(dialog, "mode", None) != "L"
+            or dialog.size != (2560, 1440) or dialog is preview):
+        return False
+    before = _free_panel(preview)
+    if before is None or _slot_counts(before) != 3:
+        return False
+    # The selection highlight covers the two badge corners. Require the
+    # original inner silhouette AND the same art in the center of the preview.
+    cards = [before[510:670, x-80:x+80] for x in range(1356, 2125, 192)]
+    if sum((_art_hash(c[25:122, 24:133]) ^ _SHAPES[shape][1]).bit_count() <= 6
+           and _same_preview(c, before) for c in cards) != 1:
+        return False
+    sheet = np.asarray(dialog)
+    if any(sheet[564:676, x-56:x+56].max() > 12 for x in (1172, 1430)):
+        return False
+    # The game presents the three occupied sockets in reverse order.
+    for (x, y), target in zip(reversed(_SLOTS[2:]), (400, 658, 914), strict=True):
+        if not _same_art(before[y-90:y+90, x-90:x+90], sheet, target, 620, 198):
+            return False
+    return _same_art(before[585:819, 616:850], sheet, 1989, 657, 342)

@@ -1598,6 +1598,78 @@ def _fusion_panel(info, screen, *, paused):
     return None
 
 
+def _pending_charge_panel(screen):
+    """Recognize only the intermediate three-item question, never a purchase or a reward."""
+    if (screen.get("scene") != "unknown" or screen.get("capture_error") or screen.get("danger_flags")
+            or screen.get("floor_hint") or screen.get("wave_hint") or screen.get("image_size") != [2560, 1440]):
+        return False
+    required = {"合成E.G.O饰品": (1282, 207), "选择饰品": (880, 380), "3/5": (1217, 382),
+                "预期": (1985, 381), "是否合成E.G.O饰品？": (1269, 1016),
+                "×取消": (984, 1167), "确认": (1609, 1167)}
+    found = set()
+    for item in screen["ocr_items"]:
+        if item["cy"] >= 1300:
+            continue
+        text = item["text"].strip()
+        if text not in required or text in found or not .80 <= (item.get("score") or 0) <= 1:
+            return False
+        x, y = required[text]
+        if abs(item["cx"] - x) > 14 or abs(item["cy"] - y) > 10:
+            return False
+        found.add(text)
+    return found == required.keys()
+
+
+def _charge_pair(source, info, recordings):
+    """Recover the original free preview paired with this exact interrupted confirmation."""
+    from PIL import Image
+
+    from tasks.mirror.fusion_preview import matches_confirmation
+    from tasks.mirror.in_shop import _same_charge_dialog
+
+    stop = info["interrupted_at"]
+    if type(stop) not in (int, float) or not 0 <= info["pause_at"] - stop <= 10:
+        raise RecoveryDenied("材料确认缺少本次合成的中断时间")
+    floor = info["floor"]
+    pairs = []
+    try:
+        for path in recordings.glob(f"session_*/*_mirror_charge_unverified_f{floor}.json"):
+            if not 0 <= stop - path.stat().st_mtime <= 5:
+                continue
+            meta = read_json(path)
+            number = meta["frame_index"]
+            first = path.with_name(f"{number-1:05d}_mirror_charge_preview_f{floor}.json")
+            prev = read_json(first)
+            shape = meta["metadata"]["shape"]
+            if (shape not in ("orbit", "hourglass") or meta["metadata"].get("confirmed") is not None
+                    or meta["metadata"]["floor"] != floor or prev["frame_index"] != number - 1
+                    or prev["metadata"] != dict(floor=floor, shape=shape, matched=True)
+                    or not info["last_progress_at"] <= first.stat().st_mtime <= path.stat().st_mtime
+                    or stop - first.stat().st_mtime > 30
+                    or any(data["image_file"] != f.with_suffix(".png").name
+                           or abs(f.with_suffix(".png").stat().st_mtime - f.stat().st_mtime) > 2
+                           for f, data in ((first, prev), (path, meta)))):
+                continue
+            preview = Image.open(first.with_suffix(".png")).convert("L")
+            dialog = Image.open(path.with_suffix(".png")).convert("L")
+            if (matches_confirmation(preview, dialog, shape)
+                    and _same_charge_dialog(dialog, Image.open(source / "unverified_after.png").convert("L"))):
+                pairs.append((preview, dialog, shape))
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        raise RecoveryDenied("未能复核原始充能配方") from exc
+    if len(pairs) != 1:
+        raise RecoveryDenied("无法唯一核实合成材料与预期图案")
+    return pairs[0]
+
+
+def verify_charge_owner(game):
+    from scripts.ops.inspect_screen import collect_processes
+
+    procs = collect_processes()
+    if not game or procs["ops_runners"] or current_game_start(candidates=procs["limbus"]) != game:
+        raise RecoveryDenied("合成前游戏或控制权变化")
+
+
 def resume_paid_fusion(auto, source, out_dir, info, initial, display):
     """Dismiss only a recognized pause. The normal shop handler can then leave without trading."""
     game = current_game_start()
@@ -1613,7 +1685,8 @@ def resume_paid_fusion(auto, source, out_dir, info, initial, display):
         if (set(stop) == {"mode", "team", "outcome", "error_detail", "timestamp"}
                 and (stop["mode"], stop["team"]) == (info["mode"], info["team"])
                 and stop["outcome"] == "recovery_denied"
-                and stop["error_detail"] == "游戏、控制权或本局进度已变化"
+                and (stop["error_detail"] == "游戏、控制权或本局进度已变化"
+                     or (stop["error_detail"] == "历史画面无法核实为同一暂停商店" and _pending_charge_panel(initial)))
                 and {p.name for p in prior.iterdir()} <= {"cycle_summary.json", "cycle_review.json", "review-case.json"}):
             prior = _previous_run(prior)
     if prior != source:
@@ -1627,6 +1700,19 @@ def resume_paid_fusion(auto, source, out_dir, info, initial, display):
                 or refused["error_detail"] != "没有确认回到大厅，保留当前画面"):
             raise RecoveryDenied("原店之后出现其他运行记录")
         evidence.append(prior / "unverified_before.png")
+    if _pending_charge_panel(initial):
+        if (len(evidence) != 1 or initial.get("source") != "live_display" or initial.get("display") != display
+                or not initial.get("display_alive") or initial["processes"]["ops_runners"]
+                or current_game_start(candidates=initial["processes"]["limbus"]) != game
+                or read_json(source / "last_progress.json") != read_json(source.parent.parent / "latest_progress.json")
+                or checkpoint(source, info["mode"], info["team"], info["preset"]) != info):
+            raise RecoveryDenied("无法关联原店材料确认页面")
+        preview, dialog, shape = _charge_pair(source, info, Path(__file__).resolve().parents[2] / "recordings")
+        # This is a landing on a pending question. It grants no gift and
+        # sends no input until the shop has restored the original history.
+        info.update(pending_charge=shape)
+        record_resume(info, out_dir, "shop")
+        return preview, dialog, shape, game
     for path in evidence:
         if not path.is_file():
             raise RecoveryDenied("缺少原店截图")

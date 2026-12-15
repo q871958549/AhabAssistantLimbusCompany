@@ -760,6 +760,44 @@ def _charge_fusion_text(crop, expected):
             and set(words) == expected and all(.94 <= score <= 1 for score in scores))
 
 
+def _charge_confirmation(preview, shot, shape):
+    """The first button opens a separate 3/5 confirmation. Never resubmit the first button."""
+    from tasks.mirror.fusion_preview import matches_confirmation
+
+    if not matches_confirmation(preview, shot, shape):
+        return None
+    frame = np.asarray(shot)
+    fields = (
+        (np.asarray(preview)[887:973, 589:994], {"IV", "确定", "100%"}),
+        (np.asarray(preview)[1123:1211, 1540:1680], {"合成"}),
+        (frame[304:463, 655:1332], {"选择饰品", "3/5"}),
+        (frame[302:466, 1796:2196], {"预期"}),
+        (frame[861:1105, 520:2020], {"是否合成E.G.O饰品？"}),
+        (frame[1123:1211, 941:1070], {"取消"}),
+        (frame[1123:1211, 1540:1680], {"确认"}),
+    )
+    if not all(_charge_fusion_text(crop, words) for crop, words in fields):
+        return None
+    return _charge_confirm_anchor()
+
+
+def _charge_confirm_anchor():
+    pos = auto.find_element("mirror/shop/enhance_and_fuse_and_sell_confirm_assets.png",
+                            model="normal", threshold=.90)
+    if pos and abs(pos[0] - 1531) <= 10 and abs(pos[1] - 1164) <= 10:
+        return int(pos[0]), int(pos[1])
+    return None
+
+
+def _same_charge_dialog(first, second):
+    if (first is second or getattr(first, "mode", None) != "L" or getattr(second, "mode", None) != "L"
+            or first.size != (2560, 1440) or first.size != second.size):
+        return False
+    a, b = np.asarray(first), np.asarray(second)
+    return (np.array_equal(a[300:1100, 250:2290], b[300:1100, 250:2290])
+            and np.array_equal(a[1136:1200, 930:1070], b[1136:1200, 930:1070]))
+
+
 class Shop:
     def __init__(self, team_setting: TeamSetting):
         self.system = all_systems[team_setting.team_system]  # 队伍体系
@@ -807,6 +845,7 @@ class Shop:
         self.skip_skill_floor = None
         self.paid_shop_floor = None
         self.exit_only_floor = None
+        self._resumed_charge = None
         self.skill_replacement_select = team_setting.skill_replacement_select
         self.skill_replacement_mode = team_setting.skill_replacement_mode
         self.max_keyword_refresh = team_setting.max_keyword_refresh
@@ -2096,32 +2135,111 @@ class Shop:
             auto.mouse_click(1000, 1170)
             return False
         auto.mouse_click(int(confirm[0]), int(confirm[1]))
+        return self._finish_charge_preview(checked, icon.shape)
+
+    def _finish_charge_preview(self, preview, shape, *, pending=None, check_owner=None):
+        receipt = "mirror/road_in_mir/ego_gift_get_confirm_assets.png"
+        record = getattr(getattr(self, "expert_advisor", None), "record_stage", None)
+        confirmed = False
         last_reward = None
-        for _ in range(6):
+        remaining = 6
+        while remaining:
+            remaining -= 1
             auto.sleep(.4)
             shot = auto.take_screenshot()
             if shot is None:
                 continue
             last_reward = shot
             pos = auto.find_element(receipt, model="clam", threshold=.9)
+            if pending is not None and not confirmed and (pos or not _same_charge_dialog(pending, shot)):
+                break
             if not pos:
+                if not confirmed and (button := _charge_confirmation(preview, shot, shape)):
+                    fresh = auto.take_screenshot()
+                    if (not _same_charge_dialog(shot, fresh) or _charge_confirm_anchor() != button
+                            or auto.find_element(receipt, model="clam")
+                            or not _charge_fusion_text(np.asarray(fresh)[1123:1211, 1540:1680], {"确认"})):
+                        break
+                    if check_owner:
+                        check_owner()
+                    auto.mouse_click(*button)
+                    confirmed = True
+                    remaining = 6
+                    log.info("三件材料与必成预览一致，已确认一次，等待获得页")
+                elif pending is not None and not confirmed:
+                    break
                 continue
             if not (1180 <= pos[0] <= 1228 and 1040 <= pos[1] <= 1086
                     and _fusion_field((1060, 1005, 1500, 1135)) == "确认"):
                 break
             name = _fusion_receipt_name(shot)
             if name in ("第一类永动机", "第五类永动机"):
+                if callable(record):
+                    try:
+                        record(f"mirror_charge_reward_f{self._decision_floor}",
+                               dict(floor=self._decision_floor, shape=shape, name=name), screenshot=shot)
+                    except (OSError, ValueError, RuntimeError) as exc:
+                        log.warning(f"未能保存永动机获得页 {exc}")
+                if check_owner:
+                    check_owner()
                 auto.mouse_click(int(pos[0]), int(pos[1]))
-                return self._remember_fusion(name, "system", f"charge_{icon.shape}")
+                if pending is not None:
+                    return name
+                return self._remember_fusion(name, "system", f"charge_{shape}")
             if name:
                 break
         if last_reward is not None and callable(record):
             try:
                 record(f"mirror_charge_unverified_f{self._decision_floor}",
-                       dict(floor=self._decision_floor, shape=icon.shape), screenshot=last_reward)
+                       dict(floor=self._decision_floor, shape=shape, confirmed=confirmed), screenshot=last_reward)
             except (OSError, ValueError, RuntimeError) as exc:
                 log.warning(f"未能保存充能回执画面 {exc}")
+        if confirmed:
+            raise FusionDialogBlocked("材料已确认，未核实永动机获得页，不重复确认")
         raise FusionDialogBlocked("已提交一次充能配方，未核实永动机回执，不重复提交")
+
+    def finish_pending_charge(self, floor, preview, dialog, shape, *, check_owner):
+        """Continue the outstanding question only. No selection, refresh, or repeat purchase."""
+        if not (self.endless_rich_shop and self.system == "bleed" and self.second_system
+                and self.second_system_select == "charge" and self.second_system_setting == 1
+                and not self.shop_fuse_use_starlight and self.paid_shop_floor == self.exit_only_floor == floor
+                and 6 <= floor <= 15 and self._resumed_charge is None):
+            raise FusionDialogBlocked("原店、楼层或体系不符，未继续合成")
+        self._decision_floor = floor
+        try:
+            name = self._finish_charge_preview(preview, shape, pending=dialog, check_owner=check_owner)
+            self.expert_advisor.record_acquired_gift(name, source="fusion")
+            self._resumed_charge = (name, f"charge_{shape}")
+            log.info(f"原店已核实合成回执：{name}")
+            button = "mirror/road_in_mir/ego_gift_get_confirm_assets.png"
+            for _ in range(6):
+                auto.sleep(.35)
+                shot = auto.take_screenshot()
+                if shot is None:
+                    continue
+                if auto.find_element(button, model="clam", threshold=.9):
+                    check_owner()
+                    self._clear_fusion_bonus(name)
+                    continue
+                if (_fusion_field((915, 149, 1614, 280)) != "合成EGO饰品"
+                        or _fusion_field((923, 1135, 1083, 1210)) != "关闭"
+                        or not auto.find_element("mirror/shop/gifts_list_block.png", model="clam")):
+                    continue
+                fresh = auto.take_screenshot()
+                if (fresh is None or fresh is shot or fresh.size != (2560, 1440)
+                        or auto.find_element(button, model="clam")
+                        or not auto.find_element("mirror/shop/gifts_list_block.png", model="clam")
+                        or _fusion_field((915, 149, 1614, 280)) != "合成EGO饰品"
+                        or _fusion_field((923, 1135, 1083, 1210)) != "关闭"
+                        or "获得" in _fusion_field((990, 251, 1550, 408))):
+                    break
+                check_owner()
+                auto.mouse_click(1000, 1170)
+                auto.sleep(.6)
+                return
+            raise FusionDialogBlocked("成品已核实，未确认返回配方列表，停止操作")
+        finally:
+            self._decision_floor = None
 
     def fuse_system_gifts(self):
         """合成主/副双体系公式饰品（如镇魂、盗来的火焰、血雾等）"""
@@ -3596,6 +3714,10 @@ class Shop:
                 elif ledger is not None and self._decision_floor is None:
                     self._decision_floor = layer
                     ledger.record(layer, "shop_open", amount=self._observed_shop_balance())
+                    if layer == self.exit_only_floor and self._resumed_charge:
+                        name, recipe = self._resumed_charge
+                        ledger.record(layer, "fusion_prompt", method="system", recipe=recipe, gift=name)
+                        self._resumed_charge = None
 
                 if self.skill_replacement and skill is False:
                     self.replacement_skill()

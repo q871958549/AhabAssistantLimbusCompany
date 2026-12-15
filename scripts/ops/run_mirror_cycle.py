@@ -735,6 +735,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
     shot_before = None
 
     resume = None
+    pending_charge = None
     farm_prompt = None
     reload_requested = args.resume_in_place and not args.recover_from
     check_clear = getattr(args, "check_after_clear", None)
@@ -766,7 +767,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
         if rc:
             raise recovery.RecoveryDenied("续局前无法读取画面")
         if resume.get("fusion_stop"):
-            recovery.resume_paid_fusion(auto, args.recover_from, out_dir, resume, initial, args.display)
+            pending_charge = recovery.resume_paid_fusion(auto, args.recover_from, out_dir, resume, initial, args.display)
             args.resume_in_place = True
             modules_before = resume["modules_before"]
         elif resume.get("timeout_shop_slots") and (initial["scene"] != "lobby" or args.display != ":2"):
@@ -1047,7 +1048,8 @@ def _run_cycle(args: argparse.Namespace) -> int:
             m.shop.paid_shop_floor = resume["floor"]
             if resume.get("fusion_stop"):
                 m.shop.exit_only_floor = resume["floor"]
-                _emit("[RECOVERY] 已确认原店和扣款，合成结果未知，直接离店")
+                _emit("[RECOVERY] 原店等待核对材料确认" if pending_charge
+                      else "[RECOVERY] 已确认原店和扣款，合成结果未知，直接离店")
             if resume.get("heal_unconfirmed"):
                 _emit("[RECOVERY] 治疗无回执，经费和技能栏已核对，不重复交易")
         if recovery.restore_advisor(m.expert_advisor, args.recover_from, out_dir, resume):
@@ -1213,6 +1215,10 @@ def _run_cycle(args: argparse.Namespace) -> int:
         f"modules_before={modules_before} max_minutes={args.max_minutes}"
     )
     try:
+        if pending_charge:
+            preview, dialog, shape, game = pending_charge
+            m.shop.finish_pending_charge(m.floor, preview, dialog, shape,
+                                         check_owner=lambda: recovery.verify_charge_owner(game))
         if hollow:
             from tasks.mirror.hollow_farm import TrialStopped
 

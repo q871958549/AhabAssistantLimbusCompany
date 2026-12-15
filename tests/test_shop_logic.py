@@ -1531,8 +1531,89 @@ def test_dark_charge_recipe_requires_a_free_matching_preview_and_exact_reward(mo
     else:
         assert run() == gift
         assert clicks == [(1548 if case == "alternate" else 1356, 590), confirm, (1204, 1063)]
-        assert records == ["mirror_charge_preview_f9"]
+        assert records == ["mirror_charge_preview_f9", "mirror_charge_reward_f9"]
     assert received == ([gift] if case in ("ok", "alternate") else [])
+    assert not actions
+
+
+@pytest.mark.parametrize("case", [
+    "complete", "live", "wrong_preview", "wrong_item", "other_question", "extra_cost", "unsteady",
+    "old", "moved", "unverified", "unknown_reward", "no_reward", "ownership_lost", "wrong_board",
+])
+def test_finish_free_charge_only_once_after_matching_question_and_receipt(monkeypatch, case):
+    from tasks.mirror import fusion_preview as fp
+
+    mod, shop, auto, clicks, actions, _ = _load_in_shop(monkeypatch)
+    names, records = [], []
+    shop.expert_advisor = SimpleNamespace(record_acquired_gift=lambda name, source: names.append(name),
+                                         record_stage=lambda tag, data, screenshot: records.append(tag))
+    shop.system, shop.second_system_select = "bleed", "charge"
+    shop.second_system_setting, shop.shop_fuse_use_starlight = 1, False
+    shop.endless_rich_shop = True
+    shop.paid_shop_floor = shop.exit_only_floor = 13
+    if case == "wrong_board":
+        shop.paid_shop_floor = 12
+    preview, pending, question, verify, reward, page = [Image.new("L", (2560, 1440)) for _ in range(6)]
+    if case == "unsteady":
+        verify.putpixel((1250, 500), 255)
+    if case == "wrong_preview":
+        pending.putpixel((900, 600), 240)
+    auto.screenshots_queue = [question, question if case == "old" else verify, reward, page, page.copy()]
+    if case == "no_reward":
+        auto.screenshots_queue = [question, verify] + [question.copy() for _ in range(6)]
+    monkeypatch.setattr(fp, "matches_confirmation", lambda *a: case != "wrong_item")
+    marker = (1531, 1164)
+    def find(path, **kwargs):
+        if "enhance_and_fuse" in path:
+            return (1450, 1164) if case == "moved" and auto.screenshot is verify else marker
+        if "gifts_list_block" in path:
+            return (2248, 484)
+        if auto.screenshot is reward:
+            return (1204, 1063)
+        return None
+
+    def read(crop):
+        lines = {
+            (86, 405): ["IV", "100%", "确定"], (88, 140): ["合成" if not clicks and auto.screenshot is question
+                                                              and crop[0, 0] == 1 else "确认"],
+            (159, 677): ["选择饰品", "3/5"], (164, 400): ["预期"], (88, 129): ["取消"],
+            (244, 1500): ["是否购买E.G.O饰品？" if case == "other_question" else "是否合成E.G.O饰品？"],
+        }[crop.shape]
+        if case == "extra_cost" and crop.shape == (244, 1500):
+            lines.append("消耗星芒")
+        weak = case == "unverified" and auto.screenshot is verify
+        return SimpleNamespace(txts=lines, scores=[.85 if weak else .99] * len(lines))
+
+    preview.putpixel((1540, 1123), 1)
+    monkeypatch.setattr(auto, "find_element", find)
+    monkeypatch.setattr(mod.ocr, "run", read)
+    monkeypatch.setattr(mod, "_fusion_receipt_name", lambda _: "绝缘子" if case == "unknown_reward" else "第五类永动机")
+    monkeypatch.setattr(mod, "_fusion_field", lambda b: {1060: "确认", 915: "合成EGO饰品", 923: "关闭", 990: ""}[b[0]])
+
+    def owner():
+        if case == "ownership_lost":
+            raise mod.FusionDialogBlocked("owner changed")
+
+    def run():
+        shop.finish_pending_charge(13, preview, pending, "orbit", check_owner=owner)
+    if case == "complete":
+        run()
+        assert shop._resumed_charge == ("第五类永动机", "charge_orbit")
+        assert clicks == [marker, (1204, 1063), (1000, 1170)]
+        with pytest.raises(mod.FusionDialogBlocked):
+            run()
+        assert len(clicks) == 3
+    elif case == "live":
+        shop._decision_floor = 13
+        assert shop._finish_charge_preview(preview, "orbit") == "第五类永动机"
+        assert clicks == [marker, (1204, 1063)]
+    else:
+        with pytest.raises(mod.FusionDialogBlocked):
+            run()
+        assert clicks == ([marker] if case in ("unknown_reward", "no_reward") else [])
+    if case in ("complete", "live"):
+        assert records == ["mirror_charge_reward_f13"]
+    assert names == (["第五类永动机"] if case in ("complete", "live") else [])
     assert not actions
 
 

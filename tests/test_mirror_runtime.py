@@ -495,6 +495,60 @@ def test_resume_paid_fusion_only_continues_matching_shop(tmp_path, monkeypatch, 
     assert clicks == ([(1281, 928)] if fault in ("ok", "legacy", "wrapper", "precheck", "changed_after") else [])
 
 
+@pytest.mark.parametrize("fault", [
+    "ok", "cost", "other_action", "unknown", "danger", "duplicate", "wrong_count",
+    "low_confidence", "misplaced", "no_game", "mismatched", "older_run", "prior_action",
+])
+def test_pending_charge_landing_requires_exact_question_and_no_input(tmp_path, monkeypatch, fault):
+    source = tmp_path / "mirror_loop/run_20261216_050731"
+    blocked = source.parent / "run_20261216_053417"
+    target = source.parent / "run_20261216_054500"
+    write_json(source / "last_progress.json", dict(floor=13))
+    write_json(tmp_path / "latest_progress.json", dict(floor=12 if fault == "mismatched" else 13))
+    write_json(blocked / "cycle_summary.json", dict(mode="endless_15f", team=2, outcome="recovery_denied",
+               timestamp="2026-12-16 05:34:19", error_detail="历史画面无法核实为同一暂停商店"))
+    if fault == "prior_action":
+        (blocked / "recover_fusion_pause.png").touch()
+    info = dict(mode="endless_15f", team=2, preset="full_3", floor=13, started_at=50,
+                last_progress_at=80, pause_at=100, source=source.name, paid_shop_balance=2422)
+    fields = [("合成E.G.O饰品", 1282, 207), ("选择饰品", 880, 380), ("3/5", 1217, 382), ("预期", 1985, 381),
+              ("是否合成E.G.O饰品？", 1269, 1016), ("×取消", 984, 1167), ("确认", 1609, 1167)]
+    screen = dict(_live("unknown"), display=":2", image_size=[2560, 1440], floor_hint=None,
+                  ocr_items=[dict(text=t, cx=x, cy=y, score=.99) for t, x, y in fields])
+    items = screen["ocr_items"]
+    if fault == "danger":
+        screen["danger_flags"] = ["other"]
+    if fault == "cost":
+        items.append(dict(text="5星芒", cx=1410, cy=974, score=.99))
+    if fault == "duplicate":
+        items.append(items[-1])
+    if fault == "other_action":
+        items[-3]["text"] = "是否购买E.G.O饰品？"
+    if fault == "unknown":
+        items.pop()
+    if fault == "wrong_count":
+        items[2]["text"] = "4/5"
+    if fault == "low_confidence":
+        items[-1]["score"] = .58
+    if fault == "misplaced":
+        items[-1]["cx"] = 1476
+    if fault == "older_run":
+        (source.parent / "run_20261216_052000").mkdir()
+    monkeypatch.setattr(recovery, "time", SimpleNamespace(time=lambda: 115))
+    monkeypatch.setattr(recovery, "current_game_start", lambda **kw: None if fault == "no_game" else 20)
+    monkeypatch.setattr(recovery, "checkpoint", lambda *_: info.copy())
+    monkeypatch.setattr(recovery, "_charge_pair", lambda *_: ("preview", "question", "orbit"))
+    if fault == "ok":
+        assert recovery.resume_paid_fusion(None, source, target, info, screen, ":2") == (
+            "preview", "question", "orbit", 20)
+        assert info["pending_charge"] == "orbit" and info["resumed_scene"] == "shop"
+        assert "gift" not in read_json(target / "recovery.json")
+    else:
+        with pytest.raises(recovery.RecoveryDenied):
+            recovery.resume_paid_fusion(None, source, target, info, screen, ":2")
+        assert not (target / "recovery.json").exists()
+
+
 def _live(scene, *words):
     return dict(
         source="live_display",

@@ -84,3 +84,34 @@ def test_preview_matches_only_the_original_shape_and_three_inputs(monkeypatch, c
         preview[600:804, x:x+204] = cv2.resize(art, (204, 204))
     frame = None if case == "missing" else Image.fromarray(preview)
     assert fp.matches_preview(Image.fromarray(a), frame, ICON) is (case == "match")
+
+
+@pytest.mark.parametrize("case", [
+    "ok", "wrong_shape", "different_material", "swapped", "different_result", "extra", "paid", "masked",
+])
+def test_material_confirmation_reuses_three_images_and_a_single_output(monkeypatch, case):
+    a, art = _panel()
+    target = np.zeros_like(a)
+    rng = np.random.default_rng(19)
+    inner = fp._art_hash(art[25:122, 24:133])
+    monkeypatch.setattr(fp, "_SHAPES", {"orbit": (0, inner)})
+    a[600:804, 631:835] = cv2.resize(art, (204, 204))
+    for (x, y), dst in zip(reversed(fp._SLOTS[2:]), [400, 658, 914], strict=True):
+        image = rng.integers(0, 200, (180, 180), dtype=np.uint8)
+        a[y-90:y+90, x-90:x+90] = image
+        target[521:719, dst-99:dst+99] = cv2.resize(image, (198, 198))
+    target[486:828, 1818:2160] = cv2.resize(a[585:819, 616:850], (342, 342))
+    if case == "different_material":
+        target[521:719, 559:757] = 42
+    if case == "swapped":
+        target[521:719, 559:757] = target[521:719, 301:499]
+    if case == "different_result":
+        target[486:828, 1818:2160] = 72
+    if case == "extra":
+        target[615:628, 1150:1180] = 80
+    if case == "paid":
+        a[1001:1018, 541:558] = 180
+    if case == "masked":
+        a[510:670, 1276:1436] = 0
+    shape = "hourglass" if case == "wrong_shape" else "orbit"
+    assert fp.matches_confirmation(Image.fromarray(a), Image.fromarray(target), shape) is (case == "ok")
