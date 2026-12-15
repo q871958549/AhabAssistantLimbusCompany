@@ -2937,20 +2937,25 @@ def _resolve_lower_pointer(frame, target, scale, check_deadline):
     return "uncertain"
 
 
+def _pre_assignment_wave(before: np.ndarray, after: np.ndarray, scale: float, game_turn: str) -> str:
+    """ENEMY can replace WAVE during assignment. Require both controls and the same turn."""
+    if not game_turn:
+        return ""
+    bar = _fielded_bar(before)
+    if (not bar or bar != _fielded_bar(after) or _detect_orange_gear_center(before, scale) is None
+            or _detect_orange_gear_center(after, scale) is None):
+        return ""
+    wave, number = _read_wave_turn(before, scale)
+    return wave if number == game_turn and _wave_fraction(wave) == wave else ""
+
+
 def _same_rejected_selection(prior: dict[str, Any], before: np.ndarray, after: np.ndarray,
                              scale: float, wave: str, game_turn: str) -> bool:
-    """Only deduplicate a rejected input. Never add wave or progress evidence here."""
-    if not game_turn or prior.get("game_turn") != game_turn or not prior.get("wave"):
+    """Each assignment needs its own complete marker. Never feed a retry hint to the clock."""
+    previous = prior.get("wave") or prior.get("rejected_selection_wave")
+    if not game_turn or prior.get("game_turn") != game_turn or not previous:
         return False
-    if wave:
-        return prior["wave"] == wave
-    # ENEMY periodically replaces WAVE. The current retry's selection
-    # before auto-assignment must itself show the full rejected marker.
-    bar = _fielded_bar(before)
-    return bool(bar and bar == _fielded_bar(after)
-                and _detect_orange_gear_center(before, scale) is not None
-                and _detect_orange_gear_center(after, scale) is not None
-                and _read_wave_turn(before, scale) == (prior["wave"], game_turn))
+    return previous == (wave or _pre_assignment_wave(before, after, scale, game_turn))
 
 
 def _manual_chain_ready(scale: float) -> bool:
@@ -3428,6 +3433,7 @@ def run_extreme_battle(
 
         if trial_status_layout(frame):
             continue
+        assigned_frame = frame
         wave_str, game_turn_str = _read_wave_turn(frame, scale)
         reported_advance = False
         if game_turn_str:
@@ -4315,6 +4321,11 @@ def run_extreme_battle(
 
         if submitted is False:
             submit_failed_streak += 1
+            # Only a rejected selection needs this extra read of the saved frame.
+            # Preserve the original HUD fields and progress counters verbatim.
+            if not wave_str and game_turn_str and not guide_clicked and frame is assigned_frame:
+                if verified := _pre_assignment_wave(selection, assigned_frame, scale, game_turn_str):
+                    summary.turn_logs[-1]["rejected_selection_wave"] = verified
             log.warning(
                 f"[ExtremeBattle F{summary.floor} T{turn}] 回合提交未离开选牌界面 "
                 f"(submit_failed_streak={submit_failed_streak}, game_turn={game_turn_str or '?'})，"

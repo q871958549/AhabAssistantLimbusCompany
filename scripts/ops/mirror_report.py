@@ -14,6 +14,9 @@ from scripts.ops.mirror_shop_history import observed_window, shop_history
 from scripts.ops.mirror_state import read_json, write_json
 
 TURN = re.compile(rb"\[ExtremeBattle F(\d+) T(\d+)\] cols=(.*?)\(wave=([\d?/]+) game_turn=([\d?]+)\)")
+REJECTED = re.compile(
+    rb"\[ExtremeBattle F(\d+) T(\d+)\] [^(]*\(submit_failed_streak=[1-4], game_turn=(\d{1,3}|\?)\)"
+)
 
 
 def turn_evidence(path: Path) -> dict[int, dict]:
@@ -22,11 +25,23 @@ def turn_evidence(path: Path) -> dict[int, dict]:
         return {}
     counts = {}
     prior = None
+    rejected = False
     with path.open("rb") as stream:
         for line in stream:
             m = TURN.search(line)
             if not m:
+                # An explicit failure is useful even under the alternating ENEMY
+                # counter. It neither proves another turn nor a reassignment.
+                if prior and not rejected and b"submit_failed_streak=" in line:
+                    failure = REJECTED.search(line)
+                    if (failure and (int(failure[1]), int(failure[2])) == prior[:2]
+                            and failure[3] == prior[3]):
+                        bucket = counts[prior[0]]
+                        bucket["unconfirmed_submissions"] = bucket.get("unconfirmed_submissions", 0) + 1
+                        bucket["unconfirmed_after_ego"] = bucket.get("unconfirmed_after_ego", 0) + int(prior[4])
+                        rejected = True
                 continue
+            rejected = False
             floor, seq = int(m[1]), int(m[2])
             bucket = counts.setdefault(floor, dict(samples=0, readable=0, reassignments=0, after_ego=0))
             # Older traces also logged the alternating ENEMY fraction here.
@@ -693,6 +708,11 @@ def review_cycle(run_dir: Path, summary: dict, *, reuse: bool = False) -> dict:
         if turns:
             report["turn_evidence"] = {str(f): b for f, b in turns.items()}
             for floor, bucket in turns.items():
+                if failed := bucket.get("unconfirmed_submissions"):
+                    report["review"].append(
+                        f"第 {floor} 层提交后 {failed} 次未确认离开选牌界面，"
+                        f"其中 {bucket['unconfirmed_after_ego']} 次记录了 E.G.O 调整。"
+                    )
                 if bucket["reassignments"]:
                     report["review"].append(
                         f"第 {floor} 层同回合重新选牌 {bucket['reassignments']} 次，"

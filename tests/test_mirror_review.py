@@ -2446,6 +2446,19 @@ def test_historical_invalid_turns_are_neither_readable_nor_repeat_submissions(tm
     assert turn_evidence(path)[5] == dict(samples=3, readable=1, reassignments=0, after_ego=0)
 
 
+def test_missing_wave_keeps_explicit_rejections_separate_from_reassignments(tmp_path):
+    select = "[ExtremeBattle F11 T1] cols=7 ego=1 def=0 (wave=? game_turn=1)\n"
+    failure = "[ExtremeBattle F11 T1] 回合提交未离开选牌界面 (submit_failed_streak=1, game_turn=1)\n"
+    path = tmp_path / "run.log"
+    path.write_text(select + failure + failure
+                    + select.replace("T1", "T2").replace("ego=1", "ego=0").replace("turn=1", "turn=?")
+                    + failure + failure.replace("T1", "T2").replace("F11", "F12")
+                    + failure.replace("T1", "T2").replace("turn=1", "turn=?"))
+    assert report.turn_evidence(path) == {11: dict(
+        samples=2, readable=0, reassignments=0, after_ego=0, unconfirmed_submissions=2, unconfirmed_after_ego=1,
+    )}
+
+
 @pytest.mark.parametrize("scale", [0.5, 0.75, 1.0])
 @pytest.mark.parametrize("width,x", [(3, 1534), (4, 1610), (5, 1686)])
 def test_short_action_bar_tracks_gear_and_both_buttons(monkeypatch, scale, width, x):
@@ -2772,6 +2785,50 @@ def test_same_rejected_turn_never_repeats_low_hp_toggle(tracked_extreme, monkeyp
     assert [entry["defense_fallbacks"] for entry in result.turn_logs] == [[1368.6], [], [], [1368.6]]
     assert submissions == ([0, 1, 2, 0] if assigned and ready else [0, 0])
     assert result.outcome == "victory"
+
+
+@pytest.mark.parametrize("case", [
+    "matched", "both masked", "prior unknown", "wrong wave", "wrong turn", "no gear", "different bar", "next turn",
+])
+def test_first_rejected_assignment_can_use_its_own_pre_assignment_wave(tracked_extreme, monkeypatch, case):
+    import numpy as np
+
+    eb = tracked_extreme.eb
+    phases = iter(["select", "select", "victory"])
+    first, assigned, second, rebuilt = [np.full((48, 64, 3), i, np.uint8) for i in range(4)]
+    raw = iter([first, assigned, second, rebuilt])
+    toggled = []
+    reads = [("1/1", "5"), ("", "5"), ("1/1", "5"), ("1/1", "5")]
+    if case == "both masked":
+        reads[3] = ("", "5")
+    if case == "prior unknown":
+        reads[0] = ("", "5")
+    if case == "wrong wave":
+        reads[0] = ("1/3", "5")
+    if case == "wrong turn":
+        reads[0] = ("1/1", "4")
+    if case == "next turn":
+        reads[3] = ("1/1", "6")
+    monkeypatch.setattr(eb, "_detect_screen_phase", lambda *a, **kw: next(phases))
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **kw: next(raw, rebuilt))
+    monkeypatch.setattr(eb, "_read_wave_turn", lambda image, *_: reads[image[0, 0, 0]])
+    monkeypatch.setattr(eb, "_fielded_bar", lambda image: (6, 7) if case == "different bar" and image is first else (7, 7))
+    monkeypatch.setattr(eb, "_detect_orange_gear_center", lambda image, _: None if case == "no gear" else (1858, 1130))
+    slot = dict(col_idx=0, cx=1368.6, owner_portrait_cx=1368.6, is_portrait=True, ribbon_x=1424.6)
+    monkeypatch.setattr(eb, "detect_battle_columns_bgr", lambda *_: [slot])
+    monkeypatch.setattr(eb, "_classify_ribbon_at_cx_bgr", lambda *a, **kw: "favorable")
+    monkeypatch.setattr(eb, "read_column_vitals_bgr", lambda *_: (64, 30))
+    monkeypatch.setattr(eb, "_equip_ego_on_slot", lambda *a, **kw: False)
+    monkeypatch.setattr(eb.auto, "mouse_click", lambda *p: toggled.append(p), raising=False)
+    monkeypatch.setattr(eb, "_submit_battle_turn", lambda *a, **kw: False)
+    budget = cycle.BattleTimeBudget(tracked_extreme.clock.time())
+    result = eb.run_extreme_battle(11, config=eb.ExtremeBattleConfig(enable_post_p_tactics=False), turn_budget=budget)
+    matched = case in ("matched", "both masked")
+    assert len(toggled) == (1 if matched else 2)
+    assert bool(result.turn_logs[1].get("retry_assignment")) == matched
+    assert result.turn_logs[0]["wave"] == "" and budget.advances == 0
+    if case == "both masked":
+        assert budget.last_marker is None and result.turn_logs[1]["wave"] == ""
 
 
 def test_real_advance_refreshes_heartbeat_once_even_when_next_submit_fails(tracked_extreme, monkeypatch):
