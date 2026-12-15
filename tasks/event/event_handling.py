@@ -27,6 +27,8 @@ class EventHandling:
     SUCCESS_LEVEL_THRESHOLD = 0.74
     ACTION_RETRY_INTERVAL = 0.75
     SINNER_COUNT = 12
+    NEEDLE_LINES = ("用翅膀拿着针线的鸡两眼闪闪地望向了罪人。", "总得有人来做。可没法对那祈求的眼神视而不见。")
+    NEEDLE_QUESTION = ("最为心灵手巧的罪人是谁呢？", "色欲有利")
 
     def __init__(self):
         self.last_action_time = float("-inf")
@@ -162,6 +164,14 @@ class EventHandling:
                     return None
                 clock = cls.intro_clock(screenshot)
                 return (question, affinity, clock) if clock is not None else None
+            if question == cls.NEEDLE_QUESTION[0]:
+                if (len(words) not in (2, 3) or (len(words) == 3 and words[0] != "囍")
+                        or not .95 <= float(scores[-1]) <= 1
+                        or affinity.replace(" ", "") not in ("色欲有利", "慧色欲有利", "茗色欲有利")
+                        or not cls._single_affinity_heading(frame, scale, needle=True)):
+                    return None
+                clock = cls.intro_clock(screenshot)
+                return (*cls.NEEDLE_QUESTION, clock) if clock is not None else None
             if question in ("让哪位罪人上前？", "让哪位罪人止前？"):
                 if (len(words) != 2 or not .90 <= float(scores[-1]) <= 1
                         or not re.fullmatch("[一-鿿]?色[欲饮]有利", affinity.replace(" ", ""))):
@@ -291,13 +301,15 @@ class EventHandling:
         return all(a.shape == b.shape and 2.0 <= cv2.absdiff(a, b).mean() <= 20.0 for a, b in zip(before, after))
 
     @staticmethod
-    def _single_affinity_heading(frame, scale, *, child=False):
+    def _single_affinity_heading(frame, scale, *, child=False, needle=False):
         from module.ocr import ocr
 
         # The English line can be split at spaces. Require every fragment,
         # including the question mark, and re-read the Chinese affinity.
         title = ((1580, 338, 2180, 448), "Whowillhelpthechild？", 3, .90) if child else (
             (1630, 325, 2150, 460), "让哪位罪人上前？", 1, .95)
+        if needle:
+            title = ((1580, 325, 2180, 460), EventHandling.NEEDLE_QUESTION[0], 1, .95)
         pair = ((1810, 245, 2055, 349), "傲慢有利" if child else "色欲有利", 1, .95)
         for box, expected, limit, confidence in (title, pair):
             x1, y1, x2, y2 = (round(x*scale) for x in box)
@@ -330,8 +342,11 @@ class EventHandling:
         # Its REC timer kept running for 30s and returning to the lobby
         # restarted the same page. Never generalize this to unfinished text.
         ellipsis = cls._dance_ellipsis(crop(563, 905, 622, 955))
-        if not triangle and (mask.any() or not ellipsis):
-            return None
+        if not triangle:
+            if mask.any():
+                return None
+            if not ellipsis and not cls._needle_layout(crop(139, 666, 1196, 1010)):
+                return None
         panel = crop(139, 642, 1196, 1010)
         if panel.ndim == 2:
             panel = cv2.cvtColor(panel, cv2.COLOR_GRAY2RGB)
@@ -340,7 +355,8 @@ class EventHandling:
         if (words is None or scores is None or not 1 <= len(words) == len(scores) <= 6
                 or not all(.90 <= float(score) <= 1 for score in scores)):
             return None
-        text = "".join(str(word).strip() for word in words)
+        lines = tuple(str(word).strip() for word in words)
+        text = "".join(lines)
         if ellipsis:
             if (len(words) != 6 or min(map(float, scores)) < .95
                     or not re.fullmatch(
@@ -348,11 +364,28 @@ class EventHandling:
                         r"看着它们那像是跳舞又像是摔跤?的动作，注意到其中一只鸡身上流出了酱汁。它似乎并没有注意到这一点",
                         text)):
                 return None
+        elif not triangle:
+            if lines != cls.NEEDLE_LINES or min(map(float, scores)) < .95:
+                return None
         elif (not re.fullmatch(r"[一-鿿，。、“”…！]{10,160}[。！”]", text)
                 or any(k in text for k in ("是否", "确认", "取消", "放弃", "购买", "消耗", "退出", "选择"))):
             return None
         clock = cls.intro_clock(screenshot)
         return (text, "narration", clock) if clock is not None else None
+
+    @staticmethod
+    def _needle_layout(patch):
+        """Avoid another OCR pass except on the two complete lines of the needle page."""
+        if patch.ndim == 3:
+            patch = cv2.cvtColor(patch, cv2.COLOR_RGB2GRAY)
+        mask = cv2.resize(patch, (1057, 344)) > 130
+        if mask[98:].any():
+            return False
+        for line, end in ((mask[:52], 674), (mask[52:98], 742)):
+            ink = np.flatnonzero(line.any(axis=0))
+            if not ink.size or abs(ink[0] - 17) > 3 or abs(ink[-1] - end) > 3:
+                return False
+        return True
 
     @staticmethod
     def _dance_ellipsis(patch):

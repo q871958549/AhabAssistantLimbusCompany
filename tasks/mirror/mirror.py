@@ -2444,19 +2444,26 @@ class Mirror:
             # can use a second advance. An input alone never proves a page turn.
             followup = (advanced_page is not None and advanced_page[1] == "narration"
                         and event_chance < advanced_page[3])
-            if (not check_selected and page_budget and (advanced_page is None or followup)
-                    and loop_count in (23, 22, 6, 5)
+            # The needle text is followed by a separate question, before
+            # the portraits. Neither the question nor a click selects anyone.
+            needle = (advanced_page is not None and advanced_page[1] == "narration"
+                      and advanced_page[0] == "".join(event_handling.NEEDLE_LINES))
+            probe_page = page_budget and (advanced_page is None or followup) and loop_count in (23, 22, 6, 5)
+            if (not check_selected and (probe_page or (needle and loop_count in (18, 17, 3, 2)))
                     and skip_pos and not skip_is_active and not has_first_option and not has_choices_header):
                 question = event_handling.check_question(auto.screenshot)
-                if followup and question and (question[1] != "narration" or question[0] == advanced_page[0]
-                                              or question[2] <= advanced_page[2]):
+                if needle and question:
+                    if question[:2] != event_handling.NEEDLE_QUESTION or question[2] <= advanced_page[2]:
+                        question = None
+                elif followup and question and (question[1] != "narration" or question[0] == advanced_page[0]
+                                                or question[2] <= advanced_page[2]):
                     question = None
                 if (question and prior_question and prior_question[0] == iteration - 1
                         and event_handling.question_advanced(prior_question[1], question)
                         and not event_handling.pending_sinner_check(auto)
                         and auto.find_element("event/skip_assets.png", threshold=.81, model="clam")):
                     advanced_page = (*question, event_chance)
-                    page_budget -= 1
+                    page_budget = 0 if needle else page_budget - 1
                     prior_question = None
                     auto.mouse_click_blank(coordinate=(round(35 * scale), round(315 * scale)), times=1)
                     log.info("已核实连续两帧，点一次空白推进当前页并重新识别")

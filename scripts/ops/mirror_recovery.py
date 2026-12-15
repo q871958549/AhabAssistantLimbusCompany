@@ -337,6 +337,8 @@ def _checkpoint_from(source, mode, team, preset, s, h):
     if count >= MAX_SAME_FLOOR or (skip_skill and count):
         raise RecoveryDenied("同一层续局次数已达上限")
     pack = _selected_pack(source, floor) if floor > 5 or (event_stop and floor == 2 and mode == "endless_15f") else None
+    if not pack and event_stop and floor == 2 and mode == "endless_15f" and count == 1:
+        pack = _resumed_event_pack(source, s, h, prior)
     if panel == "aim_stop":
         pack = prior["confirmed_pack"]
     # A cycle cutoff can land during playback, after the last recorded
@@ -375,6 +377,31 @@ def _checkpoint_from(source, mode, team, preset, s, h):
     )
 
 
+def _resumed_event_pack(source, summary, heartbeat, prior):
+    """A resumed event has no second pack selection. Verify its original receipt and selection."""
+    previous = _previous_run(source)
+    if (not previous or previous.name != summary.get("advisor_source") or previous.name != prior.get("source")
+            or prior.get("confirmed_pack") != "地狱鸡" or prior.get("resumed_scene") != "event"
+            or prior.get("event_stop") is not True or prior != read_json(source / "recovery.json")
+            or summary.get("modules_before") != prior.get("modules_before")
+            or summary.get("entry_starlight") != prior.get("entry_starlight")
+            or type(prior.get("confirmed_at")) not in (int, float)
+            or not 0 <= heartbeat["started_at"] - prior["confirmed_at"] <= 30
+            or read_json(source / "floor_decisions.json").get("floors") != []):
+        return None
+    # Resolve the original first interruption, never an unbounded chain of resumes.
+    if (read_json(previous / "cycle_summary.json").get("recovery")
+            or _selected_pack(previous, 2) != prior["confirmed_pack"]):
+        return None
+    try:
+        receipt = checkpoint(previous, "endless_15f", 2, "full_3")
+    except RecoveryDenied:
+        return None
+    if receipt.get("event_stop") and all(prior.get(k) == v for k, v in receipt.items()):
+        return prior["confirmed_pack"]
+    return None
+
+
 def restore_advisor(advisor, source: Path, out_dir: Path, info: dict) -> bool:
     """Carry the advisor's observations only after an independently verified save landing."""
     times = [info.get(k) for k in ("started_at", "last_progress_at", "confirmed_at")]
@@ -398,7 +425,7 @@ def restore_advisor(advisor, source: Path, out_dir: Path, info: dict) -> bool:
     if not _restore_history(advisor, saved):
         return False
     _restore_selected_pack(advisor, source, info["floor"])
-    if info.get("aim_stop") and not advisor.current_pack_name:
+    if (info.get("aim_stop") or (info.get("event_stop") and info.get("confirmed_pack"))) and not advisor.current_pack_name:
         advisor.current_pack_name = info["confirmed_pack"]
         advisor.confirmed_pack = (info["floor"], info["confirmed_pack"])
     return True
@@ -528,7 +555,9 @@ def _live_dance_page(target, *, idle):
                 page = event_handling.check_question(image.convert("L"))
         except OSError:
             return False
-        if (not page or page[1] != "narration" or "鸡群的舞会" not in page[0]
+        known = page and (page[:2] == event_handling.NEEDLE_QUESTION or (
+            page[1] == "narration" and ("鸡群的舞会" in page[0] or page[0] == "".join(event_handling.NEEDLE_LINES))))
+        if (not known
                 or (first and (first[:2] != page[:2] or not 0 < page[2] - first[2] <= 300))):
             return False
         first = page

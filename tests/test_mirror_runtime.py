@@ -1616,6 +1616,43 @@ def test_sapling_board_verifies_both_turns_and_adjacent_rejected_landing(tmp_pat
         assert len(frames) == 3
 
 
+@pytest.mark.parametrize("change", ["same", "selection", "floor", "receipt", "history", "later", "missing", "balance"])
+def test_second_event_recovery_needs_adjacent_confirmed_pack(tmp_path, monkeypatch, change):
+    from scripts.ops.mirror_decisions import DecisionLedger
+
+    source = tmp_path / "run_20261215_135127"
+    resumed = tmp_path / "run_20261215_141852"
+    monkeypatch.setattr(recovery, "current_game_start", lambda: 50)
+    _stale_check_fixture(source)
+    for file, key in [("last_progress.json", "floor"), ("cycle_summary.json", "max_floor"),
+                      ("handoff_packet.json", "max_floor")]:
+        row = read_json(source / file)
+        row[key] = 2
+        if file == "handoff_packet.json":
+            row["last_progress"]["floor"] = 2
+        write_json(source / file, row)
+    book = DecisionLedger(source)
+    book.record(2, "pack", candidate="地狱鸡", refresh=False)
+    book.record(2, "pack_exit", title="地狱鸡", left_screen=True)
+    info = recovery.checkpoint(source, "endless_15f", 2, "full_3")
+    info.update(confirmed_at=1005, resumed_scene="event")
+    receipt = dict(info)
+    if change == "receipt":
+        receipt["confirmed_pack"] = "湖"
+    if change == "floor":
+        receipt["floor"] = info["floor"] = 3
+    if change != "missing":
+        write_json(resumed / "recovery.json", receipt)
+    if change == "selection":
+        book.record(2, "pack_exit", title="湖", left_screen=True)
+    write_json(resumed / "floor_decisions.json", {"floors": [{}] if change == "history" else []})
+    if change == "later":
+        (tmp_path / "run_20261215_140501").mkdir()
+    summary = dict(advisor_source=source.name, modules_before=84 if change == "balance" else 87, entry_starlight=1233)
+    pack = recovery._resumed_event_pack(resumed, summary, {"started_at": 1007}, info)
+    assert pack == ("地狱鸡" if change == "same" else None)
+
+
 @pytest.mark.parametrize("case", ["ok", "different", "paused", "busy", "frozen", "lost", "replacement", "modal"])
 def test_stopped_dance_requires_the_saved_pack_and_two_idle_frames(monkeypatch, tmp_path, case):
     from PIL import Image
@@ -3490,7 +3527,34 @@ def test_gift_question_needs_rec_and_all_changing_digits(monkeypatch, height, ca
     assert got == ((label, "怠惰/暴食有利", 487) if case == "ok" else None)
 
 
+@pytest.mark.parametrize("case", ["ok", "partial", "foreign", "weak", "short", "extra", "broken_arrow"])
+def test_needle_page_without_triangle_needs_the_full_two_lines(monkeypatch, case):
+    import numpy as np
+
+    from module.ocr import ocr
+    from tasks.event import event_handling as e
+
+    frame = np.zeros((1440, 2560), dtype=np.uint8)
+    frame[680:711, 156:814] = 206
+    frame[726:758, 156:810 if case == "short" else 882] = 206
+    if case == "extra":
+        frame[800:830, 156:230] = 206
+    if case == "broken_arrow":
+        frame[1005:1010, 1220:1225] = 206
+    words = list(e.NEEDLE_LINES)
+    if case == "partial":
+        words[-1] = words[-1][:-1]
+    if case == "foreign":
+        words[-1] = "其余文字也有句号。"
+    reads = iter([SimpleNamespace(txts=None), SimpleNamespace(txts=words, scores=[.99, .91 if case == "weak" else .98])])
+    monkeypatch.setattr(ocr, "run", lambda _: next(reads))
+    monkeypatch.setattr(type(e), "intro_clock", staticmethod(lambda _: 340))
+    result = e.check_question(frame)
+    assert result == (("".join(words), "narration", 340) if case == "ok" else None)
+
+
 @pytest.mark.parametrize("case", ["ok", "late", "frozen", "changed", "backward", "missing", "choices", "unverified",
+                                  "needle", "needle_same", "needle_other", "needle_reset",
                                   "two_pages", "no_choice", "unchanged", "timer_reset", "different_kind", "unstable"])
 def test_event_advances_one_verified_question_without_escape_or_repeating(monkeypatch, case):
     from tasks.mirror import mirror
@@ -3514,6 +3578,12 @@ def test_event_advances_one_verified_question_without_escape_or_repeating(monkey
 
     def question(_):
         i = len(shots)
+        if case.startswith("needle"):
+            if i < 10 or case == "needle_same":
+                return "".join(mirror.event_handling.NEEDLE_LINES), "narration", 1000 + i
+            if case == "needle_other":
+                return "其他问题？", "色欲有利", 1000 + i
+            return (*mirror.event_handling.NEEDLE_QUESTION, i if case == "needle_reset" else 1000 + i)
         if pages:
             if i < 10 or case == "unchanged":
                 return "前一页。", "narration", 1000 + i
@@ -3537,6 +3607,8 @@ def test_event_advances_one_verified_question_without_escape_or_repeating(monkey
     monkeypatch.setattr(run, "_is_event_skip_button_active", lambda *a: False)
     run.event_handling()
     expected = {"ok": [8], "late": [25], "two_pages": [8, 26]}.get(case, [8] if pages else [])
+    if case.startswith("needle"):
+        expected = [8, 13] if case == "needle" else [8]
     assert clicks == [(n, {"coordinate": (35, 315), "times": 1}) for n in expected]
 
 
