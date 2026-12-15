@@ -2942,6 +2942,82 @@ def test_first_rejected_assignment_can_use_its_own_pre_assignment_wave(tracked_e
         assert budget.last_marker is None and result.turn_logs[1]["wave"] == ""
 
 
+@pytest.mark.parametrize("case", [
+    "rebuilt", "no_capture", "pending_missing", "same_frame", "different_portrait", "six_portraits",
+    "next_turn", "wrong_wave", "invalid_counter", "no_gear", "progress_only", "contradiction",
+])
+def test_rejected_ego_can_recover_wave_without_advancing_the_watchdog(tracked_extreme, monkeypatch, case):
+    import numpy as np
+
+    eb = tracked_extreme.eb
+    phases = iter(["select", "select", "victory"])
+    start, assigned, switched, changed, pending, select, rebuilt = [
+        np.full((48, 64, 3), i, np.uint8) for i in range(7)]
+    shots = iter([start, assigned, switched, changed, select, rebuilt, switched, changed])
+    reads = [("", "4"), ("", "4"), ("", ""), ("", ""), ("1/1", "4"), ("1/1", "4"), ("1/1", "4")]
+    if case == "contradiction":
+        reads[0] = ("1/2", "4")
+    if case == "invalid_counter":
+        reads[4] = ("7/12", "4")
+    if case == "wrong_wave":
+        reads[4] = ("1/2", "4")
+    if case == "no_capture":
+        reads[4] = ("1/1", "")
+    if case == "next_turn":
+        reads[6] = ("1/1", "5")
+    if case == "progress_only":
+        reads[6] = ("", "4")
+        reads[5] = ("", "4")
+    slots = [dict(col_idx=i, cx=x, owner_portrait_cx=x, is_portrait=True, ribbon_x=x+42)
+             for i, x in enumerate((720.1, 882.2, 1044.4, 1206.5, 1368.6, 1530.8, 1692.9))]
+    attempts, sent = [], []
+
+    def submit(scale, **kwargs):
+        sent.append((kwargs.get("preserve_manual_chain", False), kwargs["same_turn_streak"]))
+        if len(sent) == 1:
+            if case != "pending_missing":
+                kwargs["on_pending"](assigned if case == "same_frame" else pending)
+            return False
+        return True
+
+    def faces(frame, columns):
+        return {c["cx"]: frame for c in columns}
+
+    def moves(before, after):
+        assert len(before) == len(after) == 7
+        return {x: x if case != "different_portrait" else x + 162 for x in before}
+
+    monkeypatch.setattr(eb, "_detect_screen_phase", lambda *a, **kw: next(phases))
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **kw: next(shots, changed))
+    monkeypatch.setattr(eb, "_read_wave_turn", lambda frame, *_: reads[frame[0, 0, 0]])
+    monkeypatch.setattr(eb, "_fielded_bar", lambda f: (6, 7) if case == "six_portraits" and f is pending else (7, 7))
+    monkeypatch.setattr(eb, "_detect_orange_gear_center", lambda f, _: None if case == "no_gear" and f is pending
+                        else (1858, 1130))
+    monkeypatch.setattr(eb, "_portrait_samples", faces)
+    monkeypatch.setattr(eb, "_portrait_moves", lambda a, b: moves(a, b) if len(a) == 7 else {})
+    monkeypatch.setattr(eb, "detect_battle_columns_bgr", lambda *_: slots)
+    monkeypatch.setattr(eb, "_classify_ribbon_at_cx_bgr", lambda f, **kw:
+                        "绝对劣势" if f is not changed and kw["col_x_1440"] == 882.2 else "favorable")
+    monkeypatch.setattr(eb, "read_column_vitals_bgr", lambda *_: (214, 45))
+    monkeypatch.setattr(eb, "_equip_ego_on_slot", lambda *a, **kw: attempts.append(1) or True)
+    monkeypatch.setattr(eb, "_ensure_ego_slot_chained", lambda *a, **kw: True)
+    monkeypatch.setattr(eb.auto, "mouse_click", lambda *a: None, raising=False)
+    monkeypatch.setattr(eb, "_submit_battle_turn", submit)
+    monkeypatch.setattr(eb, "_ORIG_SUBMIT_BATTLE_TURN", submit)
+    budget = cycle.BattleTimeBudget(tracked_extreme.clock.time())
+    budget.observe("1/1", "2", tracked_extreme.clock.time(), visible=7)
+    result = eb.run_extreme_battle(11, config=eb.ExtremeBattleConfig(enable_post_p_tactics=False), turn_budget=budget)
+    matched = case == "rebuilt"
+    assert bool(result.turn_logs[1].get("retry_assignment")) == matched
+    assert result.turn_logs[0]["wave"] == ""
+    assert len(attempts) == (1 if matched else 2)
+    assert sent[0] == (True, 0) and sent[1][0] is not matched
+    if matched:
+        assert sent[1] == (False, 1)
+    assert budget.advances == (0 if case == "progress_only" else 1)
+    assert budget.last_marker == (1, 1, 2 if case == "progress_only" else int(reads[6][1]))
+
+
 def test_real_advance_refreshes_heartbeat_once_even_when_next_submit_fails(tracked_extreme, monkeypatch):
     test = tracked_extreme
     monkeypatch.setattr(test.eb, "count_fielded_portraits", lambda _: 5)

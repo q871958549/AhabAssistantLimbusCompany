@@ -3030,6 +3030,22 @@ def _pre_assignment_wave(before: np.ndarray, after: np.ndarray, scale: float, ga
     return wave if number == game_turn and _wave_fraction(wave) == wave else ""
 
 
+def _pending_assignment_wave(assigned: np.ndarray, pending: np.ndarray, scale: float, game_turn: str) -> str:
+    """A rejected seven-person chain can expose WAVE after ENEMY hid it during selection."""
+    if pending is assigned or _fielded_bar(assigned) != (7, 7):
+        return ""
+    wave = _pre_assignment_wave(pending, assigned, scale, game_turn)
+    if not wave:
+        return ""
+    # A new wave or a different deployment can show the same TURN. The
+    # original portraits must still be in their original places.
+    columns = [{"cx": _LATTICE_CENTER_1440 + i * _LATTICE_PITCH_1440, "is_portrait": True}
+               for i in range(-3, 4)]
+    faces = _portrait_samples(assigned, columns)
+    matches = _portrait_moves(faces, _portrait_samples(pending, columns))
+    return wave if len(matches) == 7 and all(x == y for x, y in matches.items()) else ""
+
+
 def _same_rejected_selection(prior: dict[str, Any], before: np.ndarray, after: np.ndarray,
                              scale: float, wave: str, game_turn: str) -> bool:
     """Each assignment needs its own complete marker. Never feed a retry hint to the clock."""
@@ -3518,6 +3534,7 @@ def run_extreme_battle(
                 time.sleep(1.8)
                 continue
         selection = frame
+        rebuilding_rejected = submit_failed_streak > 0
         assigned = False
         if eff_pre_streak == 0:
             auto.input_handler.key_press("p")
@@ -3764,7 +3781,10 @@ def run_extreme_battle(
         # manual edits on a rejected turn can break it again. Keep the first
         # attempt's tactics. Re-evaluate after animation even if the HUD lags.
         prior = summary.turn_logs[-1] if summary.turn_logs else {}
-        retry_assignment = bool(submit_failed_streak and miss_count == 0 and not guide_clicked
+        # Seeing WAVE for the first time since an older turn can legitimately
+        # advance the watchdog while the just-rejected selection is unchanged.
+        # Keep the verified rebuild separate from that progress counter.
+        retry_assignment = bool(rebuilding_rejected and miss_count == 0 and not guide_clicked
                                 and prior.get("turn") == turn - 1
                                 and _same_rejected_selection(prior, selection, frame, scale, wave_str, game_turn_str))
         if retry_assignment or (tier == "guard" and not bad_cols and (turn_min_hp is None or turn_min_hp > eff_heal_hp)):
@@ -3791,7 +3811,7 @@ def run_extreme_battle(
                 f"bad={len(bad_cols)} ego=0 def=0 dt={turn_elapsed:.1f}s tier={tier} retry={int(retry_assignment)} "
                 f"(wave={wave_str or '?'} game_turn={game_turn_str or '?'})"
             )
-            eff_streak = max(same_game_turn_streak, submit_failed_streak)
+            eff_streak = max(same_game_turn_streak, submit_failed_streak, int(retry_assignment))
             check_deadline()
             if retry_assignment and (not assigned or not _manual_chain_ready(scale)):
                 submitted_fast = False
@@ -4418,18 +4438,20 @@ def run_extreme_battle(
         preserve_chain = bool(ego_equipped or defense_fallbacks or toggled_slots)
         check_deadline()
         eff_streak = max(same_game_turn_streak, submit_failed_streak)
+        pending = []
         if _submit_battle_turn is _ORIG_SUBMIT_BATTLE_TURN:
-            pending = []
             trace = (not pending_recorded and ego_equipped and summary.floor >= 11 and turn_budget is not None
                      and getattr(cfg, "experimental_record_keyframes", False)
                      and callable(getattr(advisor, "record_stage", None)))
+            check_rejection = (ego_equipped and summary.floor >= 11 and turn_budget is not None
+                               and not wave_str and game_turn_str and not guide_clicked and frame is assigned_frame)
             submitted = _submit_battle_turn(
                 scale, same_turn_streak=eff_streak, preserve_manual_chain=preserve_chain,
-                on_pending=pending.append if trace else None,
+                on_pending=pending.append if trace or check_rejection else None,
             )
-            if pending:
+            if trace and pending:
                 pending_recorded = True
-                _record_pending_assignment(advisor, summary.floor, summary.turn_logs[-1], assigned_frame, pending.pop())
+                _record_pending_assignment(advisor, summary.floor, summary.turn_logs[-1], assigned_frame, pending[-1])
         else:
             try:
                 submitted = _submit_battle_turn(scale, same_turn_streak=eff_streak, preserve_manual_chain=preserve_chain)
@@ -4441,8 +4463,14 @@ def run_extreme_battle(
             # Only a rejected selection needs this extra read of the saved frame.
             # Preserve the original HUD fields and progress counters verbatim.
             if not wave_str and game_turn_str and not guide_clicked and frame is assigned_frame:
-                if verified := _pre_assignment_wave(selection, assigned_frame, scale, game_turn_str):
+                verified = _pre_assignment_wave(selection, assigned_frame, scale, game_turn_str)
+                if pending and ego_equipped:
+                    hint = _pending_assignment_wave(assigned_frame, pending[-1], scale, game_turn_str)
+                    if hint:
+                        verified = hint if verified in ("", hint) else ""
+                if verified:
                     summary.turn_logs[-1]["rejected_selection_wave"] = verified
+            pending.clear()
             log.warning(
                 f"[ExtremeBattle F{summary.floor} T{turn}] 回合提交未离开选牌界面 "
                 f"(submit_failed_streak={submit_failed_streak}, game_turn={game_turn_str or '?'})，"
