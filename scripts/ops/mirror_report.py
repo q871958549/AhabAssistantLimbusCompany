@@ -291,6 +291,44 @@ def _event_handoff(run, summary, prior):
     return dict(floor=floor, no_progress_sec=last["stale_sec"], recovery_sec=receipt["recovery_sec"])
 
 
+def _quote_handoff(run, summary, prior):
+    """Join a cancelled, unpaid quote only after proving the original shelf was restored."""
+    from scripts.ops.mirror_recovery import RecoveryDenied, checkpoint
+
+    receipt = summary["recovery"]
+    if (receipt != read_json(run / "recovery.json") or receipt.get("resumed_scene") != "shop"
+            or receipt.get("event_stop") or receipt.get("attempt") != 1):
+        return None
+    saved = read_json(prior / "cycle_summary.json")
+    if (saved.get("modules_consumed") is not None or not _reload_chain(prior, saved)
+            or compact_decisions(prior) != saved.get("floor_decisions")):
+        return None
+    try:
+        original = checkpoint(prior, "endless_15f", 2, "full_3")
+    except RecoveryDenied:
+        return None
+    if (not original.get("paused_quote") or any(receipt.get(k) != v for k, v in original.items())
+            or summary.get("start_floor") != original["floor"]
+            or any(summary.get(k) != original[k] for k in ("mode", "team", "modules_before", "entry_starlight"))):
+        return None
+    # Do not infer a debit from a rejected offer or from a later shop visit.
+    rows = compact_decisions(run, all_floors=True)
+    if (not rows or rows[0]["floor"] != original["floor"] or not rows[0]["shops"]
+            or rows[0]["shops"][0]["entry"] != original["skill_balance"]):
+        return None
+    beat = read_json(run / "last_progress.json")
+    stop, confirmed = original["interrupted_at"], receipt["confirmed_at"]
+    shelf = (run / "recover_skill_shelf.png").stat().st_mtime
+    landing = (run / "resume_before.png").stat().st_mtime
+    if (beat.get("modules_before") != original["modules_before"]
+            or not stop <= shelf <= confirmed <= landing <= beat["started_at"] <= confirmed + 30
+            or not 0 <= confirmed - stop <= 1800
+            or round(confirmed - stop, 2) != receipt.get("recovery_sec")
+            or round(confirmed - original["last_progress_at"], 2) != receipt.get("gap_sec")):
+        return None
+    return dict(floor=original["floor"], skill_balance=original["skill_balance"], recovery_sec=receipt["recovery_sec"])
+
+
 def _review_history(run, summary):
     """Keep resumed attempts separate from uninterrupted code reloads and the final settlement."""
     from scripts.ops.mirror_recovery import _previous_run
@@ -306,7 +344,8 @@ def _review_history(run, summary):
             prior = _previous_run(run)
             if not prior or prior.is_symlink() or summary.get("advisor_source") != prior.name:
                 break
-            timing = _event_handoff(run, summary, prior)
+            timing = (_quote_handoff(run, summary, prior) if summary["recovery"].get("paused_quote")
+                      else _event_handoff(run, summary, prior))
             if not timing:
                 break
             earlier.append((prior, timing))
@@ -351,7 +390,8 @@ def _review_sources(run_dir: Path) -> list | None:
     """Check the local files that affect decisions, turn evidence and settlement timing."""
     names = ("cycle_summary.json", "floor_decisions.json", "last_progress.json", "reward_offer.png",
              "reward_pending_total.png", "verified_reward.png", "lobby_after.png", "resume_before.png",
-             "recovery.json", "handoff_packet.json")
+             "recovery.json", "handoff_packet.json", "recover_skill_shelf.png", "unverified_after.png",
+             "skill_refusal_choice_frame.png", "skill_refusal_quote_frame.png")
     stamps = []
     for path in [run_dir.with_suffix(".log"), *(run_dir / name for name in names)]:
         try:
@@ -451,16 +491,27 @@ def review_cycle(run_dir: Path, summary: dict, *, reuse: bool = False) -> dict:
         report = {"run": run_dir.name, **data}
         if earlier:
             try:
-                report["before_recovery"] = [
-                    dict(_reload_segment(p), **({"event_stop": timing} if timing else {})) for p, timing in earlier
-                ]
-                gaps = [timing for _, timing in earlier if timing]
-                stalled = sum(g["no_progress_sec"] for g in gaps)
-                recovery = sum(g["recovery_sec"] for g in gaps)
-                report["review"].append(
-                    f"本局此前发生 {len(gaps)} 次事件超时，未记录进展共 {stalled:.2f} 秒，"
-                    f"从中断到确认续接共 {recovery:.2f} 秒。以上时间未计入本段。"
-                )
+                parts = []
+                for p, timing in earlier:
+                    part = _reload_segment(p)
+                    if timing:
+                        part["skill_stop" if "skill_balance" in timing else "event_stop"] = timing
+                    parts.append(part)
+                report["before_recovery"] = parts
+                gaps = [part["event_stop"] for part in parts if "event_stop" in part]
+                if gaps:
+                    stalled = sum(g["no_progress_sec"] for g in gaps)
+                    recovery = sum(g["recovery_sec"] for g in gaps)
+                    report["review"].append(
+                        f"本局此前发生 {len(gaps)} 次事件超时，未记录进展共 {stalled:.2f} 秒，"
+                        f"从中断到确认续接共 {recovery:.2f} 秒。以上时间未计入本段。"
+                    )
+                for part in parts:
+                    if stop := part.get("skill_stop"):
+                        report["review"].append(
+                            f"第 {stop['floor']} 层技能替换未提交，{stop['recovery_sec']:.2f} 秒后回到原店，"
+                            f"余额仍为 {stop['skill_balance']}。"
+                        )
             except (TypeError, ValueError, OSError, AttributeError, KeyError) as exc:
                 logging.warning("无法核实事件中断前的记录，保留后续战报 %s", exc)
                 sources = None

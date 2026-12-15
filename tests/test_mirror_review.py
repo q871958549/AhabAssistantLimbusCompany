@@ -303,6 +303,92 @@ def test_unverified_event_never_imports_another_segments_records(tmp_path, fault
     assert checked["battle_samples"] == 1 and checked["resources"]["modules_after"] == 95
 
 
+@pytest.mark.parametrize("fault", [
+    None, "receipt", "wrong floor", "other pack", "settled", "missing quote", "late shelf", "no shelf",
+    "wrong amount", "changed refusal", "second attempt", "no first shop", "different team", "clock", "event",
+])
+def test_cancelled_skill_handoff_links_original_run_only_on_verified_landing(tmp_path, fault):
+    from scripts.ops.mirror_decisions import DecisionLedger
+    from scripts.ops.mirror_recovery import SKILL_REFUSAL, checkpoint
+
+    base, stop, run = [tmp_path / "mirror_loop" / f"run_20261214_0{n}1000" for n in (1, 2, 3)]
+    shared = dict(mode="endless_15f", team=2, starlight_preset="full_3", modules_before=102, entry_starlight=1221,
+                  trial_ledger={}, owned_gifts=["信念"])
+    review.write_json(base / "cycle_summary.json", dict(shared, outcome="running", battle_events=[
+        dict(floor=11, elapsed_sec=750, battle_restarts=0)]))
+    review.write_json(base / "last_progress.json", dict(floor=12, started_at=100, last_progress_at=200,
+                      last_touch_at=200, scene="search_road", modules_before=102, progress_seq=2))
+    ledger = DecisionLedger(base)
+    ledger.record(12, "pack", refresh=False, candidate="绽放的绿林")
+    ledger.record(12, "pack_exit", title="绽放的绿林", left_screen=True)
+    ledger = DecisionLedger(stop)
+    ledger.record(12, "route", direction="U", path=["shop"], enter_clicked=True)
+    ledger.record(12, "shop_open", amount=1558)
+    frame = SimpleNamespace(save=lambda path: path.touch())
+    ledger.record(12, "skill_refusal", reason="预计余额与报价不符", before=1558, slot=1,
+                  offer=["替换希斯克利夫的技能", 84], choice_frame=frame, quote_frame=frame)
+    stopped = dict(shared, outcome=SKILL_REFUSAL, error_detail="技能替换报价或画面不符，未提交购买",
+                   advisor_source=base.name, start_floor=12, max_floor=12, floor_decisions=report.compact_decisions(stop),
+                   interrupted_at=240, opening_cost=0, modules_after=None, starlight_after=None)
+    review.write_json(stop / "cycle_summary.json", stopped)
+    review.write_json(stop / "last_progress.json", dict(floor=12, scene="shop", started_at=205, last_progress_at=225,
+                      last_touch_at=237, modules_before=102))
+    ledger = DecisionLedger(run)
+    ledger.record(12, "shop_open", amount=1558)
+    ledger.record(12, "party_heal", before=1558, after=1458, quote=100)
+    ledger.record(12, "shop_close", amount=1458)
+    for path, stamp in ((stop/"resume_before.png", 203), (stop/"skill_refusal_choice_frame.png", 238),
+                        (stop/"skill_refusal_quote_frame.png", 239), (stop/"unverified_after.png", 245),
+                        (run/"recover_skill_shelf.png", 271), (run/"resume_before.png", 273)):
+        path.touch()
+        os.utime(path, (stamp, stamp))
+    receipt = checkpoint(stop, "endless_15f", 2, "full_3")
+    receipt.update(confirmed_at=272, resumed_scene="shop", gap_sec=47, recovery_sec=32)
+    review.write_json(run / "recovery.json", receipt)
+    review.write_json(run / "last_progress.json", dict(started_at=274, modules_before=102))
+    summary = dict(shared, outcome="completed", recovery=receipt, advisor_source=stop.name,
+                   start_floor=12, max_floor=15, modules_after=97, battle_events=[dict(floor=15, elapsed_sec=420)])
+    initial = report.review_cycle(run, summary)
+    assert [part["run"] for part in initial["before_recovery"]] == [base.name, stop.name]
+    assert initial["before_recovery"][-1]["skill_stop"] == dict(floor=12, skill_balance=1558, recovery_sec=32)
+    assert not any("事件超时" in note for note in initial["review"])
+    assert any("余额仍为 1558" in note for note in initial["review"])
+    linked = initial["linked_evidence"]
+    assert linked["segments"] == 3 and linked["battle_samples"] == 2 and linked["slowest_battle"]["floor"] == 11
+    assert linked["confirmed_debits"] == dict(count=1, spent=100) and linked["unconfirmed_debits"] == 0
+    assert initial["resources"]["modules_after"] == 97
+    if not fault:
+        assert report.review_cycle(run, summary, reuse=True) == initial
+        return
+    if fault == "receipt":
+        (run/"recovery.json").unlink()
+    elif fault == "missing quote":
+        (stop/"skill_refusal_quote_frame.png").unlink()
+    elif fault == "late shelf":
+        os.utime(run/"recover_skill_shelf.png", (275, 275))
+    elif fault == "no shelf":
+        (run/"recover_skill_shelf.png").unlink()
+    elif fault == "settled":
+        review.write_json(stop/"cycle_summary.json", stopped | dict(modules_consumed=5))
+    elif fault == "wrong floor":
+        summary["start_floor"] = 11
+    elif fault == "different team":
+        summary["team"] = 1
+    elif fault == "changed refusal":
+        (stop/"floor_decisions.json").unlink()
+    elif fault == "no first shop":
+        (run/"floor_decisions.json").unlink()
+    elif fault == "wrong amount":
+        DecisionLedger(run).record(12, "shop_open", amount=1474)
+    else:
+        receipt.update({"clock": dict(recovery_sec=12), "event": dict(event_stop=True),
+                        "other pack": dict(confirmed_pack="精灵童话"), "second attempt": dict(attempt=2)}[fault])
+        review.write_json(run/"recovery.json", receipt)
+    checked = report.review_cycle(run, summary, reuse=True)
+    assert "before_recovery" not in checked and "linked_evidence" not in checked
+    assert checked["resources"]["modules_after"] == 97
+
+
 @pytest.fixture
 def pending(tmp_path, monkeypatch):
     run_dir = tmp_path / "run_1"
