@@ -488,6 +488,85 @@ def test_enemy_target_centers_require_rim_part_and_speed(filename, centers, scal
         assert max(abs(x / scale - cx), abs(y / scale - cy)) <= 8
 
 
+def _closeup_six_slots():
+    image = np.zeros((1440, 2560, 3), dtype=np.uint8)
+    red, gold = (45, 55, 155), (100, 165, 210)
+    for x in (1034, 1136, 1237, 1339, 1440, 1542):
+        image[612:638, x-14:x+14] = gold
+        image[662:692, x-6:x+6] = gold
+        image[703:710, x-21:x+22] = red
+        image[729:751, x+35:x+42] = red
+        image[729:751, x-44:x-35] = red
+        image[777:781, x+5:x+23] = red
+    return image
+
+
+@pytest.mark.parametrize("case", [
+    "ok", "missing_badge", "missing_speed", "missing_edge", "connected", "false_color", "blocked_label",
+    "too_few", "shifted", "moved_gear", "different_bar",
+])
+def test_closeup_requires_whole_row_but_returns_only_clear_slots(monkeypatch, case):
+    from module.expert import extreme_battle as eb
+
+    frame = _closeup_six_slots()
+    monkeypatch.setattr(eb, "_fielded_bar", lambda _: (6, 7) if case == "different_bar" else (7, 7))
+    monkeypatch.setattr(eb, "_detect_orange_gear_center", lambda *_: (1850, 1230 if case == "moved_gear" else 1120))
+    if case == "missing_badge":
+        frame[610:645, 1110:1159] = 0
+    if case == "missing_speed":
+        frame[660:695, 1020:1052] = 0
+    if case == "missing_edge":
+        frame[717:759, 1068:1082] = 0
+    if case == "connected":
+        frame[696:702, 1014:1052] = (100, 165, 210)
+    if case == "false_color":
+        frame[701:791, 970:1590] = (45, 55, 155)
+    if case == "shifted":
+        frame = np.roll(frame, 14, axis=1)
+    if case in ("blocked_label", "too_few"):
+        for x in ([1034] if case == "blocked_label" else [1034, 1136, 1237, 1339]):
+            frame[610:640, x-47:x-31] = (100, 165, 210)
+    expected = [1034, 1136, 1237, 1339, 1440, 1542]
+    if case == "blocked_label":
+        expected.pop(0)
+    elif case != "ok":
+        expected.clear()
+    assert eb._zoomed_focused_slots(frame, 1) == [(x, 746) for x in expected]
+
+
+@pytest.mark.parametrize("case", [
+    "ok", "moved", "stale", "missing", "turn_changed", "wave_changed", "unknown", "drawer", "pause",
+    "wheel", "guide", "far", "ordinary",
+])
+def test_closeup_ego_rechecks_the_same_turn_and_does_not_click_a_stale_board(monkeypatch, case):
+    from module.expert import extreme_battle as eb
+    from module.expert import screen_state as ss
+
+    old = _closeup_six_slots()
+    new = old.copy()
+    if case == "moved":
+        new = np.roll(new, 15, axis=0)
+    shots = iter([old, {"stale": old, "missing": None}.get(case, new)])
+    drags = []
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **kw: next(shots))
+    monkeypatch.setattr(eb, "_fielded_bar", lambda _: (7, 7))
+    monkeypatch.setattr(eb, "_detect_orange_gear_center", lambda *_: (1850, 1120))
+    monkeypatch.setattr(eb, "_read_wave_turn", lambda f, _: (
+        "1/2" if case == "wave_changed" and f is new else "1/1",
+        "" if case == "unknown" else "2" if case == "turn_changed" and f is new else "1"))
+    monkeypatch.setattr(eb, "_detect_screen_phase", lambda f, *a, **kw:
+                        "trial_status" if case == "pause" and f is new else "select")
+    monkeypatch.setattr(eb, "_is_ego_wheel_open", lambda _: (case == "wheel", ""))
+    monkeypatch.setattr(ss, "guided_winrate_target", lambda _: (100, 50) if case == "guide" else None)
+    monkeypatch.setattr(ss, "detect_battle_detail_drawer_bgr", lambda _: (case == "drawer", []))
+    monkeypatch.setattr(eb, "_detect_focused_enemy_slots_bgr", lambda *_: [(1500, 447)] if case == "ordinary" else [])
+    monkeypatch.setattr(eb, "_drag_slot_to_enemy_target", lambda *args: drags.append(args))
+    monkeypatch.setattr(eb.auto, "mouse_click", lambda *args: pytest.fail("unexpected extra click"))
+    picked = eb._ensure_ego_slot_chained(720.1 if case == "far" else 1044.4, 1., pre_active_row=1)
+    assert picked == (case in ("ok", "ordinary"))
+    assert drags == {"ok": [(1044, 1145, 1034, 746)], "ordinary": [(1044, 1145, 1500, 447)]}.get(case, [])
+
+
 def test_no_ego_drag_when_only_color_or_unlabelled_rims_are_visible(monkeypatch):
     from module.expert import extreme_battle as eb
 

@@ -1682,6 +1682,13 @@ def _has_focused_slot_label(gold: np.ndarray, x: int, y: int, radius: int) -> bo
     return True
 
 
+def _focused_slot_masks(roi):
+    b, g, r = cv2.split(roi)
+    red = ((r > 90) & (r < 218) & (r > np.float32(1.75) * g) & (r > np.float32(1.85) * b) & (g > 22) & (g < 101))
+    gold = ((r > 110) & (g > 84) & (b > 42) & (r > g) & (r < np.float32(1.45) * g) & (g > np.float32(1.08) * b))
+    return red, gold
+
+
 def _detect_focused_enemy_slots_bgr(frame_bgr: np.ndarray | None, scale: float = 1.0) -> list[tuple[int, int]]:
     """匹配技能槽红色外框与上方标记，返回可用于连线的槽中心。"""
     if frame_bgr is None or frame_bgr.ndim != 3 or frame_bgr.shape[2] < 3 or scale <= 0:
@@ -1694,9 +1701,7 @@ def _detect_focused_enemy_slots_bgr(frame_bgr: np.ndarray | None, scale: float =
     roi = frame_bgr[y0:round((bottom + 79) * scale), x0:round(2296 * scale), :3]
     if not roi.size:
         return []
-    b, g, r = cv2.split(roi)
-    red = ((r > 90) & (r < 218) & (r > np.float32(1.75) * g) & (r > np.float32(1.85) * b) & (g > 22) & (g < 101))
-    gold = ((r > 110) & (g > 84) & (b > 42) & (r > g) & (r < np.float32(1.45) * g) & (g > np.float32(1.08) * b))
+    red, gold = _focused_slot_masks(roi)
     if not red.any() or not gold.any():
         return []
 
@@ -1728,6 +1733,60 @@ def _detect_focused_enemy_slots_bgr(frame_bgr: np.ndarray | None, scale: float =
         if all(max(abs(x - px), abs(y - py)) > 48 * scale for px, py in slots):
             slots.append((x, y))
     return sorted(slots)
+
+
+def _zoomed_focused_slots(frame, scale):
+    """The F12 close-up moves six enemy slots down, while the player bar stays at normal height."""
+    if (not isinstance(frame, np.ndarray) or scale not in (.5, .75, 1.)
+            or frame.shape != (round(1440*scale), round(2560*scale), 3)
+            or _fielded_bar(frame) != (7, 7)):
+        return []
+    gear = _detect_orange_gear_center(frame, scale)
+    if not gear or abs(gear[0]/scale - 1850) > 35 or abs(gear[1]/scale - 1124) > 35:
+        return []
+    left, top = round(960*scale), round(560*scale)
+    red, gold = _focused_slot_masks(frame[top:round(825*scale), left:round(1610*scale)])
+
+    def ink(mask, x, x1, y1, x2, y2):
+        return mask[round(y1*scale)-top:round(y2*scale)-top,
+                    round((x+x1)*scale)-left:round((x+x2)*scale)-left].mean()
+
+    clear = []
+    for x in (1034, 1136, 1237, 1339, 1440, 1542):
+        # All six need a part badge, speed, gap and distinct top, side and lower edges.
+        if (not .50 <= ink(gold, x, -16, 617, 16, 645) <= .82
+                or not .59 <= ink(gold, x, -8, 661, 8, 692) <= .91
+                or ink(gold, x, -17, 697, 17, 701) > .08
+                or not .56 <= ink(red, x, -21, 702, 22, 711) <= .94
+                or not .36 <= ink(red, x, 34, 729, 45, 751) <= .93
+                or not .60 <= ink(red, x, -45, 729, -34, 751) <= .96
+                or not .18 <= ink(red, x, 5, 777, 23, 789) <= .52):
+            return []
+        # Background glare can hide individual labels even on a complete row.
+        px, py = round(x*scale), round(746*scale)
+        if _has_focused_slot_label(gold, px-left, py-top, round(49*scale)):
+            clear.append((px, py))
+    return clear if len(clear) >= 3 else []
+
+
+def _verified_zoomed_target(frame, scale, slot_x, slots):
+    """Do not extend the ordinary drag area or reuse coordinates through camera movement."""
+    from module.expert.screen_state import detect_battle_detail_drawer_bgr, guided_winrate_target
+
+    target = min(slots, key=lambda pt: abs(pt[0] / scale - slot_x))
+    if abs(target[0] / scale - slot_x) > _LATTICE_PITCH_1440 / 2:
+        return None
+    wave, turn = _read_wave_turn(frame, scale)
+    if wave != "1/1" or not turn or _detect_screen_phase(frame, scale, check_victory_ocr=False) != "select":
+        return None
+    fresh = _safe_color_screenshot(retries=1)
+    if (fresh is None or fresh is frame or _zoomed_focused_slots(fresh, scale) != slots
+            or _read_wave_turn(fresh, scale) != (wave, turn)
+            or _detect_screen_phase(fresh, scale, check_victory_ocr=False) != "select"
+            or guided_winrate_target(fresh) is not None or detect_battle_detail_drawer_bgr(fresh)[0]
+            or _is_ego_wheel_open(fresh)[0]):
+        return None
+    return target
 
 
 def _drag_slot_to_enemy_target(src_x: int, src_y: int, dst_x: int, dst_y: int) -> None:
@@ -1781,6 +1840,11 @@ def _ensure_ego_slot_chained(
 
     if chk is not None:
         enemy_slots = _detect_focused_enemy_slots_bgr(chk, scale)
+        if not enemy_slots and (row := _zoomed_focused_slots(chk, scale)):
+            target = _verified_zoomed_target(chk, scale, slot_x_1440, row)
+            if target is None:
+                return False
+            enemy_slots = [target]
         if enemy_slots:
             target_ex, target_ey = min(enemy_slots, key=lambda pt: abs(pt[0] - cx_px))
             _drag_slot_to_enemy_target(cx_px, cy_px, target_ex, target_ey)
