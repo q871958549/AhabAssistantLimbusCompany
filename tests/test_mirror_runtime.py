@@ -1653,7 +1653,7 @@ def test_second_event_recovery_needs_adjacent_confirmed_pack(tmp_path, monkeypat
     assert pack == ("地狱鸡" if change == "same" else None)
 
 
-@pytest.mark.parametrize("case", ["ok", "different", "paused", "busy", "frozen", "lost", "replacement", "modal"])
+@pytest.mark.parametrize("case", ["ok", "blink", "different", "paused", "busy", "frozen", "lost", "replacement", "modal"])
 def test_stopped_dance_requires_the_saved_pack_and_two_idle_frames(monkeypatch, tmp_path, case):
     from PIL import Image
 
@@ -1671,6 +1671,11 @@ def test_stopped_dance_requires_the_saved_pack_and_two_idle_frames(monkeypatch, 
     monkeypatch.setattr(recovery, "current_game_start", lambda: 51)
     info = recovery.checkpoint(tmp_path, "endless_15f", 2, "full_3")
     first = _live("unknown") | dict(display=":2", floor_hint=None, ocr_items=[])
+    if case == "blink":
+        first["ocr_items"] = [dict(text=t, cx=x, cy=y, score=.99) for t, x, y in [
+            ("00:00:36:30", 266, 274), ("REC", 1209, 274), ("SKIP", 2271, 1297),
+            (event_handling.NEEDLE_LINES[0], 485, 696), (event_handling.NEEDLE_LINES[1], 518, 742)]]
+        assert recovery._moving_intro(first) == ("".join(event_handling.NEEDLE_LINES), 3630)
     if case == "paused":
         first["scene"] = "pause_dialog"
     seen = []
@@ -1691,12 +1696,13 @@ def test_stopped_dance_requires_the_saved_pack_and_two_idle_frames(monkeypatch, 
 
     monkeypatch.setattr(recovery, "inspect_screen", capture)
     monkeypatch.setattr(event_handling, "check_question", lambda _: (
-        "鸡群的舞会", "narration", 700 if case == "frozen" else 700 + len(seen)))
+        "".join(event_handling.NEEDLE_LINES) if case == "blink" else "鸡群的舞会",
+        "narration", 700 if case == "frozen" else 700 + len(seen)))
     if case in ("modal", "busy"):
         with pytest.raises(recovery.RecoveryDenied):
             recovery.pending_event_ready(info, ":2", initial=first)
     else:
-        assert recovery.pending_event_ready(info, ":2", initial=first) is (case == "ok")
+        assert recovery.pending_event_ready(info, ":2", initial=first) is (case in {"ok", "blink"})
     if case in ("different", "paused"):
         assert not seen
 

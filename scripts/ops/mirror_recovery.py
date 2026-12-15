@@ -878,16 +878,19 @@ def pending_event_ready(info, display, *, initial=None, out_dir=None):
                 return False
         else:
             prompt = prompt or _moving_intro(screen)
-            # Full-screen OCR drops the dots and varies the punctuation.
-            # Recheck the actual page, including both timers, before letting
-            # the supervised cycle resume. Never mix two types of evidence.
-            if (i == 1 and not prompt and screen.get("scene") == "unknown" and display == ":2"
+            # A blinking dot can turn REC into ·REC on the second frame.
+            # For this saved pack re-read both timers and pages together,
+            # even if the first full-screen read recognized the narration.
+            if (i == 1 and screen.get("scene") == "unknown" and display == ":2"
                     and screen.get("display") == display and info.get("mode") == "endless_15f"
                     and info.get("floor") == 2 and info.get("confirmed_pack") == "地狱鸡"
                     and screen.get("floor_hint") is None and not screen.get("wave_hint")):
-                with tempfile.TemporaryDirectory(prefix="aalc-event-") as tmp:
-                    return (_live_dance_page(out_dir or Path(tmp), idle=True)
-                            and start == current_game_start())
+                from tasks.event import event_handling
+
+                if not prompt or prompt[0] == "".join(event_handling.NEEDLE_LINES):
+                    with tempfile.TemporaryDirectory(prefix="aalc-event-") as tmp:
+                        return (_live_dance_page(out_dir or Path(tmp), idle=True)
+                                and start == current_game_start())
         if not prompt or (first and type(first) is not type(prompt)):
             return False
         if first:
