@@ -3582,6 +3582,49 @@ def test_lobby_digits_require_a_unique_corroborated_value_per_frame(monkeypatch,
     assert len(observed) == calls
 
 
+@pytest.mark.parametrize("case", [
+    "ok", "reverse", "first", "second", "split", "weak", "no_score", "unrelated", "changed", "bad_ratio",
+])
+def test_only_upright_crops_can_break_a_stable_rotated_module_tie(monkeypatch, case):
+    import numpy as np
+    from PIL import Image
+
+    from scripts.ops import run_mirror_cycle as runner
+
+    wide, digits = ("99", "66") if case == "reverse" else ("66", "99")
+    if case == "unrelated":
+        wide = "69"
+    calls = []
+
+    def detect(patch):
+        width = patch.shape[1]
+        if width in (370, 772):
+            xy = (274, 47) if width == 370 else (564, 110)
+            value = digits if width == 772 and case == "changed" else wide
+            return SimpleNamespace(txts=(value, "32/134"), boxes=([xy], [(132, 269)]), scores=(.97, .98))
+        value = wide if width == 392 and case == "changed" else digits
+        return SimpleNamespace(txts=(value,), boxes=(), scores=(.99,))
+
+    def upright(patch, *, use_cls):
+        assert use_cls is False
+        calls.append(patch.shape[1])
+        if case == "split":
+            return SimpleNamespace(txts=("9", "9"), scores=(.99, .99))
+        if (case == "first" and len(calls) == 1) or (case == "second" and len(calls) == 2):
+            return SimpleNamespace(txts=(wide,), scores=(.99,))
+        return SimpleNamespace(txts=(digits,), scores=None if case == "no_score" else (.91 if case == "weak" else .99,))
+
+    rt = dict(auto=None, ScreenShot=None, np=np, ocr=SimpleNamespace(run=detect, engine=upright))
+    monkeypatch.setattr(runner, "_load_runtime", lambda: rt)
+    frame = Image.new("RGB", (2160 if case == "bad_ratio" else 2560, 1440))
+    expected = int(digits) if case in {"ok", "reverse"} else None
+    assert runner.read_lobby_resources(frame)[:3] == (expected, 32, 134)
+    if expected:
+        assert calls == [122, 87]
+    if case in {"changed", "unrelated", "bad_ratio"}:
+        assert not calls
+
+
 @pytest.mark.parametrize("issue", ["ok", "prefix", "unclear", "original", "weak", "disagree", "split", "low"])
 def test_letter_like_module_digit_requires_two_independent_binary_reads(monkeypatch, issue):
     import numpy as np

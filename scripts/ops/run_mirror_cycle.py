@@ -461,6 +461,24 @@ def read_lobby_resources(shot_override: Any = None) -> tuple[int | None, int | N
                 break
 
         winners = {v for v in votes if votes.count(v) >= 2}
+        if (winners == {66, 99} and votes[:2] == votes[2:] and h >= 720
+                and abs(w / h - 16 / 9) <= .02):
+            # The orientation classifier can consistently turn 99 into 66
+            # in the wide bar. Only break this specific tie on two upright
+            # crops confirming the isolated digits at independent bounds.
+            scale = h / 1440
+            for bounds in ((854, 1245, 976, 1315), (876, 1250, 963, 1310)):
+                try:
+                    patch = shot.crop(tuple(round(v * scale) for v in bounds)).convert("RGB")
+                    read = ocr.engine(np.asarray(patch), use_cls=False)
+                    if (read.txts is None or read.scores is None or len(read.txts) != 1
+                            or len(read.scores) != 1 or not .95 <= float(read.scores[0]) <= 1
+                            or read.txts[0] != str(votes[1])):
+                        break
+                except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
+                    break
+            else:
+                winners = {votes[1]}
         if not winners and len(ambiguous) == 1 and len(set(votes)) <= 1:
             # A dim trailing 6 can read as G (106 after compression). The
             # letter is not a vote. Require two clean, differently cropped
