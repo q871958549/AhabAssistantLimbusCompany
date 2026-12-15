@@ -257,12 +257,117 @@ def verified_debit_interval(run, following, window, state, *, save=False, refuse
         return None
 
 
+def _paid_push_origin(run: Path, summary: dict, session_start: float) -> bool:
+    """Bind a debited end to the actual first lobby and bonus page, including verified shop reloads."""
+    from scripts.ops.mirror_recovery import _previous_run, checkpoint
+    from scripts.ops.mirror_report import _reload_chain
+
+    if (run.is_symlink() or run.parent.name != "mirror_loop" or not re.fullmatch(r"run_\d{8}_\d{6}", run.name)
+            or any(p.name > run.name and p.is_dir() and re.fullmatch(r"run_\d{8}_\d{6}", p.name)
+                   for p in run.parent.glob("run_*"))):
+        return False
+    final = summary
+    while receipt := summary.get("recovery"):
+        prior = _previous_run(run)
+        for _ in range(2):
+            if not prior or prior.name == receipt["source"]:
+                break
+            # A refusal before any action may leave an initial image but no heartbeat.
+            denied = read_json(prior / "cycle_summary.json")
+            if (prior.is_symlink() or set(denied) != {"mode", "team", "outcome", "error_detail", "timestamp"}
+                    or (denied["mode"], denied["team"], denied["outcome"]) != ("endless_15f", 2, "recovery_denied")
+                    or denied["error_detail"] not in ("没有确认回到大厅，保留当前画面", "游戏、控制权或本局进度已变化",
+                                                     "历史画面无法核实为同一暂停商店")
+                    or {p.name for p in prior.iterdir()} - {"cycle_summary.json", "review-case.json",
+                                                            "cycle_review.json", "unverified_before.png"}):
+                return False
+            prior = _previous_run(prior)
+        if (not prior or prior.is_symlink() or prior.name != receipt["source"]
+                or any((run / name).is_symlink() for name in ("last_progress.json", "recovery.json", "cycle_summary.json"))
+                or summary.get("advisor_source") != prior.name or summary.get("opening_cost") != 0
+                or receipt != read_json(run / "recovery.json") or receipt.get("resumed_scene") != "shop"
+                or receipt.get("fusion_stop") is not True or summary["start_floor"] != receipt["floor"]):
+            return False
+        expected = checkpoint(prior, "endless_15f", 2, "full_3")
+        start = read_json(run / "last_progress.json")["started_at"]
+        if (any(receipt.get(k) != v for k, v in expected.items())
+                or not 0 <= start - receipt["confirmed_at"] <= 30
+                or not 0 <= receipt["confirmed_at"] - (prior / "cycle_summary.json").stat().st_mtime <= 1800
+                or any(expected[k] != final[k] for k in ("modules_before", "entry_starlight"))):
+            return False
+        run, summary = prior, read_json(prior / "cycle_summary.json")
+    chain = _reload_chain(run, summary)
+    if chain:
+        run = chain[0]
+        summary = read_json(run / "cycle_summary.json")
+    first, opening, beat_file, log = (run / "lobby_before.png", run / "starlight_entry.png",
+                                      run / "last_progress.json", run.with_suffix(".log"))
+    files = (first, opening, beat_file, log, run / "cycle_summary.json")
+    if (run.is_symlink() or any(p.is_symlink() or not p.is_file() for p in files)
+            or summary.get("start_floor") != 0 or summary.get("advisor_source") or summary.get("recovery")
+            or (run / "resume_before.png").exists() or any(summary[k] != final[k] for k in
+                ("mode", "team", "starlight_preset", "entry_starlight", "modules_before", "gift_systems"))):
+        return False
+    stamps = [_digest(p) for p in files]
+    beat = read_json(beat_file)
+    if (not session_start <= first.stat().st_mtime <= beat["started_at"] <= opening.stat().st_mtime
+            <= beat["last_progress_at"] or beat["modules_before"] != summary["modules_before"]
+            or log.read_text(encoding="utf-8").count(
+                "[CYCLE_START] mode=endless_15f team=2 preset=full_3 opening_cost=930 gift_systems=bleed+charge "
+                f"observe_gift=False modules_before={summary['modules_before']} ") != 1):
+        return False
+    home = _ocr(first)
+    return (_field(home, 922, 1282, 80, 36) == str(summary["modules_before"])
+            and _field(home, 1963, 1311, 70, 35) == "驾驶席"
+            and _field(home, 1648, 1322, 70, 35) == "玻璃窗"
+            and _opening(_ocr(opening), summary["entry_starlight"]) and stamps == [_digest(p) for p in files])
+
+
+def paid_defeat_candidate(summary: dict) -> bool:
+    """This signature directs a stopped run to review, never a retry of the claim."""
+    events = summary.get("battle_events") or summary.get("battles")
+    floor = summary.get("max_floor")
+    return (summary.get("outcome") == "exception:cannotOperateGameError"
+            and summary.get("error_detail", summary.get("detail")) == "无法核实奖励回执，保留当前画面"
+            and type(floor) is int and 11 <= floor < 15 and isinstance(events, list) and bool(events)
+            and isinstance(events[-1], dict) and events[-1].get("floor") == floor
+            and events[-1].get("stalled") is True and events[-1].get("battle_restarts") == 1)
+
+
+def confirmed_paid_defeat(run: Path, summary: dict, session_start: float) -> bool:
+    """A same-game loss and a five-module debit permit only a double empty-menu check."""
+    from scripts.ops.mirror_recovery import RecoveryDenied
+
+    stats = summary.get("telemetry")
+    before, after = summary.get("modules_before"), summary.get("modules_after")
+    start, last = summary.get("entry_starlight"), summary.get("last_map_starlight")
+    if (not session_start or not paid_defeat_candidate(summary) or summary.get("mode") != "endless_15f"
+            or summary.get("team") != 2 or summary.get("starlight_preset") != "full_3"
+            or summary.get("gift_systems") != ["bleed", "charge"] or not isinstance(stats, dict)
+            or type(stats.get("defeats")) is not int or stats["defeats"] != 1
+            or type(stats.get("hopeless_aborts")) is not int or stats["hopeless_aborts"] != 0
+            or type(start) is not int or start < 1100 or type(last) is not int or not start-930 <= last < 1100
+            or summary.get("starlight_after") is not None or type(before) is not int or type(after) is not int
+            or before - after != 5 or after < 10 or type(summary.get("pass_coins")) is not int
+            or not 0 < summary["pass_coins"] < 1000 or not summary.get("battle_events")):
+        return False
+    try:
+        return (_paid_push_origin(run, summary, session_start)
+                and _confirmed_stop(run, summary, session_start, paid=True))
+    except (OSError, KeyError, ValueError, TypeError, AttributeError, RuntimeError, RecoveryDenied):
+        return False
+
+
 def confirmed_fallback_stop(run, summary, session_start):
     """Corroborate a controller stop after ExtremeBattle handed off to Battle.fight.
 
     The expert's telemetry ends at the handoff. Neither the MVP nor the retries
     establish a loss, a reward or an empty save. Only allow the entrance probe.
     """
+    return _confirmed_stop(run, summary, session_start, paid=False)
+
+
+def _confirmed_stop(run: Path, summary: dict, session_start: float, *, paid: bool) -> bool:
     from scripts.ops.mirror_review import _valid_battle_budget
 
     if not session_start or run.is_symlink():
@@ -273,7 +378,8 @@ def confirmed_fallback_stop(run, summary, session_start):
         if (type(floor) is not int or not 11 <= floor <= 15 or last["floor"] != floor
                 or last["stalled"] is not True or last["exit_scene"] is not None
                 or last["fallback_recovered"] is not False or last["deadline_reached"] is not False
-                or not _valid_battle_budget(last) or not 2 <= last["battle_restarts"] <= 4
+                or not _valid_battle_budget(last) or not (last["battle_restarts"] == 1 if paid
+                                                          else 2 <= last["battle_restarts"] <= 4)
                 or last["attempt_advances"] < 1 or summary.get("modules_consumed") is not None
                 or any((run / f).exists() for f in ("verified_reward.png", "reward_pending_total.png",
                                                     "reward_offer.png"))):
@@ -298,8 +404,18 @@ def confirmed_fallback_stop(run, summary, session_start):
         text, separator, raw = log.read_text(encoding="utf-8").rpartition("[CYCLE_SUMMARY] ")
         fallback = f"[ExtremeBattle] 第 {floor} 层极难控制结束(stalled)，退回常规 battle.fight() 破局一次"
         stop = "[HopelessSettle] 常规战斗失利且开启止损直接结算，跳过重开并进入结算"
-        if (not separator or json.loads(raw) != summary or text.count("[HopelessSettle]") != 1
-                or not 0 <= text.rfind(fallback) < text.rfind(stop) < text.rfind("开始进行镜牢奖励领取")):
+        if not separator or json.loads(raw) != summary or text.count("[HopelessSettle]") != 1:
+            return False
+        if paid:
+            steps = (f"[ExtremeBattle F{floor}] 已申请重试，等待原时限内的新战局",
+                     f"第 {floor} 层极难战斗检测到 DEFEAT（不放弃镜牢，交由外层重试判定）",
+                     "[HopelessSettle] 极难战斗 outcome=defeat，触发放弃镜牢直接结算",
+                     "开始进行镜牢奖励领取", f"镜牢奖励页显示通行证经验 {summary['pass_coins']}",
+                     "结束执行 返回主界面")
+            if (any(text.count(step) != 1 for step in steps[:-1])
+                    or not all(text.rfind(a) < text.rfind(b) for a, b in zip(steps, steps[1:]))):
+                return False
+        elif not 0 <= text.rfind(fallback) < text.rfind(stop) < text.rfind("开始进行镜牢奖励领取"):
             return False
         result, after = _ocr(mvp), _ocr(lobby)
         blockers = ("放弃", "取消", "购买", "消耗", "领取", "退出", "是否", "确定", "探索完成", "获得奖励")

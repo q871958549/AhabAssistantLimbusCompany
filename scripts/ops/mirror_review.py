@@ -87,6 +87,11 @@ def recovery_action(summary: dict, previous_issue: str | None, prior_strikes: in
         return "STALLED"
     if summary.get("resume_checked") is False:
         return "STALLED"
+    if outcome == "exception:cannotOperateGameError":
+        from scripts.ops.mirror_credit import paid_defeat_candidate
+
+        if paid_defeat_candidate(summary):
+            return "HANDOFF"
     if outcome == "exception:SkillQuoteRejected":
         return "STARTING" if summary.get("resume_checked") is True and prior_strikes + 1 < MAX_CONSECUTIVE else "STALLED"
     if outcome == "daily_pending":

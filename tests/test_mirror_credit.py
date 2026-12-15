@@ -781,3 +781,105 @@ def test_offer_observer_uses_the_same_frame_and_no_extra_input(monkeypatch, tmp_
         assert saved.getpixel((0, 0)) == 151
     assert actions == [("mirror/claim_reward/use_enkephalin_assets.png", arg)
                        for arg in ({"take_screenshot": True}, {"threshold": .75})]
+
+
+@pytest.mark.parametrize("fault", [
+    "ok", "unbound", "no_retry", "invalid_clock", "clear", "other_party", "timeout", "no_loss",
+    "no_debit", "low", "amount_known", "no_offer_read", "altered_summary", "other_session",
+    "no_return", "replayed", "receipt", "modal", "no_mvp", "no_retry_log", "other_floor",
+    "pending_total", "live_change", "wrong_first_balance", "wrong_opening", "edited", "new_runner",
+])
+def test_paid_defeat_only_grants_empty_menu_check(tmp_path, monkeypatch, fault):
+    import json
+    import time
+
+    from scripts.ops import mirror_recovery as rec
+    from scripts.ops import mirror_review as review
+
+    run = tmp_path / "mirror_loop" / "run_20261216_054733"
+    run.mkdir(parents=True)
+    end = int(time.time())
+    event = dict(floor=14, stalled=True, exit_scene=None, fallback_recovered=False,
+                 battle_restarts=0 if fault == "no_retry" else 1, last_restart_from=[1, 1, 4],
+                 attempt_advances=4, verified_advances=7, last_wave_turn=[1, 1, 5],
+                 last_advance_age_sec=31, deadline_reached=fault == "timeout",
+                 hard_limit_remaining_sec=-1 if fault == "invalid_clock" else 953, deadline_kind=None)
+    summary = dict(mode="endless_15f", team=1 if fault == "other_party" else 2, starlight_preset="full_3",
+                   max_floor=15 if fault == "clear" else 14, gift_systems=["bleed", "charge"], opening_cost=930,
+                   start_floor=0, modules_before=108, modules_after=108 if fault == "no_debit" else 103,
+                   entry_starlight=1221, last_map_starlight=415, starlight_after=777 if fault == "amount_known" else None,
+                   outcome="exception:cannotOperateGameError", error_detail="无法核实奖励回执，保留当前画面",
+                   telemetry=dict(defeats=0 if fault == "no_loss" else 1, hopeless_aborts=0), pass_coins=30,
+                   elapsed_sec=2400, timestamp=time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(end)),
+                   battle_events=[event])
+    if fault == "low":
+        summary.update(modules_before=14, modules_after=9)
+    beat = dict(started_at=end-2400, last_progress_at=end-89, floor=14, modules_before=summary["modules_before"],
+                scene="extreme_battle")
+    write_json(run/"cycle_summary.json", summary)
+    write_json(run/"last_progress.json", beat)
+    log = run.with_suffix(".log")
+    offer = "" if fault == "no_offer_read" else "镜牢奖励页显示通行证经验 30"
+    name = 13 if fault == "other_floor" else 14
+    retry = "" if fault == "no_retry_log" else "[ExtremeBattle F14] 已申请重试，等待原时限内的新战局"
+    log.write_text(f"[CYCLE_START] mode=endless_15f team=2 preset=full_3 opening_cost=930 gift_systems=bleed+charge observe_gift=False modules_before=108 max_minutes=210.0\n"
+                   f"{retry}\n第 {name} 层极难战斗检测到 DEFEAT（不放弃镜牢，交由外层重试判定）\n"
+                   "[HopelessSettle] 极难战斗 outcome=defeat，触发放弃镜牢直接结算\n"
+                   f"开始进行镜牢奖励领取\n{offer}\n结束执行 返回主界面\n"
+                   f"[CYCLE_SUMMARY] {json.dumps({} if fault == 'altered_summary' else summary)}\n")
+    for name, age in (("lobby_before.png", 2401), ("starlight_entry.png", 2390),
+                      ("last_progress.json", 89), ("unverified_receipt.png", 24),
+                      ("lobby_after.png", 1), ("cycle_summary.json", 0)):
+        f = run / name
+        f.touch()
+        os.utime(f, (end-age, end-age))
+    os.utime(log, (end, end))
+    if fault == "receipt":
+        (run/"verified_reward.png").touch()
+    if fault == "pending_total":
+        (run/"reward_pending_total.png").touch()
+    if fault == "no_mvp":
+        (run/"unverified_receipt.png").unlink()
+    if fault == "no_return":
+        (run/"lobby_after.png").unlink()
+    if fault == "unbound":
+        (run/"lobby_before.png").unlink()
+    if fault == "new_runner":
+        run.with_name("run_20261216_080000").mkdir()
+    if fault == "replayed":
+        os.utime(run/"unverified_receipt.png", (end-100, end-100))
+
+    def ocr(f):
+        if f.name == "starlight_entry.png":
+            return _start(1111 if fault == "wrong_opening" else 1221)
+        if f.name == "unverified_receipt.png":
+            return _screen([("优秀员工", 195, 258), ("累计造成伤害", 188, 330), ("战斗胜利", 2126, 267),
+                            ("确认", 2295, 1141)] + ([("是否退出", 880, 1150)] if fault == "modal" else []))
+        amount = ("87" if fault == "wrong_first_balance" else "108") if f.name == "lobby_before.png" else "103"
+        return _screen([(amount, 922, 1282), ("驾驶席", 1963, 1311), ("玻璃窗", 1648, 1322)])
+
+    monkeypatch.setattr(credit, "_ocr", ocr)
+    monkeypatch.setattr(rec, "current_game_start", lambda: end - (100 if fault == "other_session" else 3000))
+    checked = rec.recheck_exit_balance(run, summary)
+    assert checked == summary == read_json(run/"cycle_summary.json")
+    assert not rec.loss_candidate(dict(checked)) and not credit.push_clear_candidate(checked)
+    if fault == "live_change":
+        monkeypatch.setattr(rec, "current_game_start", lambda: end)
+    if fault == "edited":
+        checked["entry_starlight"] = 1500
+    if fault != "ok":
+        assert not rec.loss_candidate(checked)
+        return
+    assert review.recovery_action(summary, None) == "HANDOFF"
+    assert rec.loss_candidate(checked)
+    monkeypatch.setattr(rec, "check_screen", lambda screen: None)
+    menu = dict(scene="mirror_map", image_size=(2560, 1440), floor_hint=None,
+                ocr_items=_screen([("西西弗之镜", 1350, 270), ("探索状态", 2200, 221), ("探索前", 2216, 312),
+                                   ("进入", 2270, 1170), ("534", 2317, 230)])[0])
+    assert rec.check_empty_entrance(checked, menu) == 534
+    for blocked in ("继续", "终止探索", "迷宫进度", "探索中", "取消"):
+        with pytest.raises(rec.RecoveryDenied):
+            rec.check_empty_entrance(checked, dict(menu, ocr_items=menu["ocr_items"] + [dict(text=blocked)]))
+    menu["ocr_items"][-1]["text"] = "20"
+    with pytest.raises(rec.RecoveryDenied):
+        rec.check_empty_entrance(checked, menu)

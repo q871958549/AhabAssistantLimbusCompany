@@ -1246,12 +1246,28 @@ class _FallbackStop(dict):
         self.game = game
 
 
+class _DebitedLoss(_FallbackStop):
+    """In-memory evidence for a stopped, debited run, not a reward receipt."""
+
+    def __init__(self, summary: dict, game: float):
+        from copy import deepcopy
+
+        super().__init__(summary, game)
+        self.original = deepcopy(summary)
+
+
 def recheck_exit_balance(run_dir, summary):
     """Re-read a late lobby transition without rewriting the report or inferring any rewards."""
     from PIL import Image
 
     from scripts.ops.inspect_screen import _run_ocr_on_image
-    from scripts.ops.mirror_credit import confirmed_fallback_stop
+    from scripts.ops.mirror_credit import confirmed_fallback_stop, confirmed_paid_defeat, paid_defeat_candidate
+
+    if paid_defeat_candidate(summary):
+        game = current_game_start()
+        if game and confirmed_paid_defeat(run_dir, summary, game) and current_game_start() == game:
+            return _DebitedLoss(summary, game)
+        return summary
 
     stats = summary.get("telemetry")
     if (summary.get("mode") == "endless_15f" and summary.get("outcome") == "hopeless_forfeit_failed"
@@ -1299,6 +1315,8 @@ def recheck_exit_balance(run_dir, summary):
 
 def loss_candidate(summary):
     """A failed run may warrant a read-only check of the entrance, never a presumed clear."""
+    if isinstance(summary, _DebitedLoss):
+        return bool(summary.game and summary == summary.original and current_game_start() == summary.game)
     balance = summary.get("entry_starlight")
     modules = summary.get("modules_after")
     if (summary.get("outcome") != "hopeless_forfeit_failed" or summary.get("error_detail")
@@ -1423,6 +1441,8 @@ def check_empty_entrance(summary, screen, *, after_clear=False, debit_balance=No
         # A defeat can leave the original opening balance intact. A low
         # balance allows farming, an unchanged one requires a new 15F preflight.
         opening = summary["entry_starlight"]
+        if isinstance(summary, _DebitedLoss) and amount < summary["last_map_starlight"]:
+            raise RecoveryDenied("入口余额低于末次地图读数，停止换队")
         if amount != opening and not max(30, opening - 930) <= amount < 1100:
             raise RecoveryDenied("十五层战败后入口余额无法核对，停止换队")
     elif amount != summary["entry_starlight"]:
