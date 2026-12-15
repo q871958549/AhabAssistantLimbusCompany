@@ -2459,6 +2459,22 @@ def test_rejected_choice_keeps_both_original_frames_and_first_failure(monkeypatc
             assert shot.getpixel((0, 0)) == value
 
 
+def test_paid_shop_resume_does_not_repeat_skill_heal_sale_or_buy(monkeypatch):
+    _, shop, auto, *_ = _load_in_shop(monkeypatch)
+    shop.paid_shop_floor = 7
+    shop.fuse_switch = True
+    shop.aggressive_also_enhance = True
+    attempts = []
+    for name in ("replacement_skill", "heal_sinner", "sell_gifts", "buy_gifts", "fuse_gift", "enhance_gifts"):
+        monkeypatch.setattr(shop, name, lambda *a, step=name, **kw: attempts.append(step))
+    auto.find_map["mirror/shop/shop_coins_assets.png"] = [(200, 300)]
+    auto.find_map["mirror/road_in_mir/legend_assets.png"] = [(160, 100)]
+    shop.in_shop(7)
+    assert attempts == ["fuse_gift", "enhance_gifts"] and shop.skill_replacement
+    shop.in_shop(8)
+    assert attempts[2:5] == ["replacement_skill", "heal_sinner", "buy_gifts"]
+
+
 def test_skill_quote_recovery_skips_only_affected_floor_including_refresh(monkeypatch):
     _, shop, auto, *_ = _load_in_shop(monkeypatch)
     shop.skip_skill_floor = 3

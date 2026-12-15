@@ -754,6 +754,7 @@ class Shop:
         # 技能替换
         self.skill_replacement = team_setting.skill_replacement
         self.skip_skill_floor = None
+        self.paid_shop_floor = None
         self.skill_replacement_select = team_setting.skill_replacement_select
         self.skill_replacement_mode = team_setting.skill_replacement_mode
         self.max_keyword_refresh = team_setting.max_keyword_refresh
@@ -3182,6 +3183,10 @@ class Shop:
         skill = False
         self._skill_search_checked = False
         original_skill = self.skill_replacement
+        if layer == self.paid_shop_floor:
+            log.info(f"第 {layer} 层原店已核对扣款，跳过技能、治疗、售卖和购物")
+            skill = heal = sell = buy = True
+            self.skill_replacement = False
         if layer == self.skip_skill_floor:
             log.info(f"第 {layer} 层续局跳过未核实的技能替换，刷新后也不重试")
             self.skill_replacement = False

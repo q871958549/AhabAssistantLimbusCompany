@@ -1486,8 +1486,13 @@ def return_from_paused_skill(auto, source, out_dir, info, initial, display):
 
 def _returned_to_shelf(info, screen) -> bool | None:
     """None means only the balance is missing during the shop fade-in."""
+    if info.get("skip_skill_floor") != info["floor"] or info.get("last_scene") != "shop":
+        return False
+    return _check_shelf(info, screen, info.get("skill_balance"))
+
+
+def _check_shelf(info, screen, balance):
     if (screen.get("scene") != "shop" or screen.get("floor_hint") not in (None, info["floor"])
-            or info.get("skip_skill_floor") != info["floor"] or info.get("last_scene") != "shop"
             or not {"离开", "治疗罪人", "合成饰品", "刷新"} <= set(_words(screen))):
         return False
     width, height = screen["image_size"]
@@ -1503,21 +1508,122 @@ def _returned_to_shelf(info, screen) -> bool | None:
             balances.append(int(i["text"]) if (i.get("score") or 0) >= 0.90 else None)
     check_screen(dict(screen, ocr_items=items))
     if info.get("mode") == "endless_15f":
-        if not balances and type(info.get("skill_balance")) is int:
+        if not balances and type(balance) is int:
             return None
-        return type(info.get("skill_balance")) is int and balances == [info["skill_balance"]]
+        return type(balance) is int and balances == [balance]
     return True
 
 
-def _landing_modules(prior, info, menu_time, read_resources):
+def _paid_shop_balance(source, info):
+    """Only a complete debit chain on the last open visit can justify skipping purchases."""
+    try:
+        if (info.get("mode") != "endless_15f" or info.get("team") != 2 or info.get("preset") != "full_3"
+                or info.get("last_scene") != "shop" or not info.get("confirmed_pack") or info["attempt"] != 1
+                or type(info.get("entry_starlight")) is not int or info["entry_starlight"] < 1100
+                or info.get("skip_skill_floor") is not None or not 6 <= info["floor"] <= 15):
+            return None
+        saved = read_json(source / "cycle_summary.json")
+        beat = read_json(source / "last_progress.json")
+        if (saved.get("outcome") != "game_lost" or saved.get("modules_after") is not None
+                or saved.get("starlight_after") is not None or beat.get("floor") != info["floor"]
+                or beat.get("scene") != "shop" or beat.get("modules_before") != info["modules_before"]
+                or not re.fullmatch(r"buy_gifts pass [1-9]\d*", beat.get("detail", ""))
+                or beat != read_json(source.parent.parent / "latest_progress.json")):
+            return None
+        row = read_json(source / "floor_decisions.json")["floors"][-1]
+        visit, = row["shops"]
+        route = row["routes"][-1]
+        if (row["floor"] != info["floor"] or route["enter_clicked"] is not True
+                or route["path"] != ["shop"] or visit["returned"] is not False or visit["exit"] is not None
+                or visit["unconfirmed"] != 0 or visit.get("skill_refusal") or visit.get("unconfirmed_actions")
+                or visit.get("fusion_prompts")):
+            return None
+        balance = visit["entry"]
+        kinds = [d["kind"] for d in visit["debits"]]
+        if (kinds[:3] != ["skill_replacement", "skill_replacement", "party_heal"]
+                or len(kinds) <= 3 or any(k != "purchase" for k in kinds[3:])):
+            return None
+        for d in visit["debits"]:
+            if (not all(type(n) is int for n in (balance, d["before"], d["after"], d["cost"]))
+                    or d["before"] != balance or not 0 < d["cost"] <= balance
+                    or balance - d["cost"] != d["after"]):
+                return None
+            balance = d["after"]
+        return balance
+    except (KeyError, TypeError, ValueError, IndexError, AttributeError):
+        return None
+
+
+def _paid_shop_matches(info, screen, balance):
+    return _check_shelf(info, screen, balance) and _paid_shop_labels(screen, balance)
+
+
+def _paid_shop_labels(screen, balance):
+    if screen.get("scene") != "shop" or type(balance) is not int or "特殊商店" not in _words(screen):
+        return False
+    width, height = screen["image_size"]
+    values = [i["text"] for i in screen["ocr_items"] if 1080 <= i["cx"] * 2560 / width <= 1300
+              and 212 <= i["cy"] * 1440 / height <= 325 and (i.get("score") or 0) >= .9]
+    sold = sorted(i["cx"] * 2560 / width for i in screen["ocr_items"]
+                  if i["text"] == "已购买" and 425 <= i["cy"] * 1440 / height <= 490 and (i.get("score") or 0) >= .9)
+    return values == [str(balance)] and len(sold) == 2 and abs(sold[0] - 1558) <= 20 and abs(sold[1] - 1866) <= 20
+
+
+def _verify_paid_shop(source, out_dir, info, initial, display, read_resources, balance):
+    """Revalidate the saved menu and both lobby receipts across a real game restart."""
+    prior = _previous_run(out_dir)
+    game = current_game_start()
+    previous = read_json(prior / "recovery.json") if prior else {}
+    try:
+        stopped = read_json(prior / "cycle_summary.json")
+        lost = (source / "cycle_summary.json").stat().st_mtime
+        menu_time = previous["menu_verified_at"]
+        if (source.parent != out_dir.parent or prior <= source or not game
+                or not info["last_progress_at"] <= lost < game <= menu_time <= time.time()
+                or stopped.get("outcome") != "recovery_denied" or stopped.get("team") != info["team"]
+                or stopped.get("mode") != info["mode"] or (prior / "last_progress.json").exists()
+                or any(previous.get(k) != v for k, v in info.items())
+                or previous.get("confirmed_at") or previous.get("infinity_menu") is not True
+                or not _paid_shop_matches(info, initial, balance)):
+            raise RecoveryDenied("游戏重启后原店凭据不符")
+        modules = _landing_modules(prior, info, menu_time, read_resources, not_before=game)
+        for part in ("menu", "dialog", "after"):
+            path = prior / f"recover_{part}.png"
+            stamp = path.stat().st_mtime
+            if not (game <= stamp <= menu_time if part != "after" else menu_time <= stamp <= time.time()):
+                raise RecoveryDenied("商店续局时间不符")
+            frame, rc = inspect_screen(image_path=path, no_save=True, quiet=False)
+            if rc or frame.get("source") != "offline_image" or frame.get("danger_flags"):
+                raise RecoveryDenied("原店续局凭据无法读取")
+            if part == "after":
+                if not _paid_shop_labels(frame, balance):
+                    raise RecoveryDenied("首次回店经费或已购标识不符")
+            else:
+                pos = _save_fields(info, frame, dialog=part == "dialog")
+                if not _infinity_save(info, frame) or (part == "dialog" and list(pos) != previous["continue_position"]):
+                    raise RecoveryDenied("原店卡包或继续按钮不符")
+    except (OSError, AttributeError, TypeError, KeyError, IndexError, ValueError) as exc:
+        raise RecoveryDenied("缺少游戏重启后的原店证据") from exc
+    second, rc = inspect_screen(display=display, save_path=out_dir / "recover_after.png", quiet=False)
+    if (rc or not _paid_shop_matches(info, second, balance) or current_game_start() != game
+            or _paid_shop_balance(source, info) != balance):
+        raise RecoveryDenied("原店余额或游戏进程发生变化")
+    info.update(landing_source=prior.name, menu_verified_at=menu_time, landing_modules=modules,
+                paid_shop_balance=balance)
+    record_resume(info, out_dir, "shop")
+
+
+def _landing_modules(prior, info, menu_time, read_resources, *, not_before=None):
     """A daily run may have converted stamina between the interrupted shop and re-entry."""
     from PIL import Image
 
     values = []
+    if not_before is None:
+        not_before = info["interrupted_at"]
     try:
         for name in ("lobby_before.png", "recover_lobby.png"):
             frame = prior / name
-            if not info["interrupted_at"] <= frame.stat().st_mtime <= menu_time:
+            if not not_before <= frame.stat().st_mtime <= menu_time:
                 raise RecoveryDenied("续局大厅画面与存档时间不符")
             with Image.open(frame) as shot:
                 values.append(read_resources(shot)[0])
@@ -1531,6 +1637,8 @@ def _landing_modules(prior, info, menu_time, read_resources):
 
 def verify_in_place_shop(source, out_dir, info, initial, display, *, read_resources):
     """Continue a save that already landed on the shelf before the last runner stopped."""
+    if (balance := _paid_shop_balance(source, info)) is not None:
+        return _verify_paid_shop(source, out_dir, info, initial, display, read_resources, balance)
     if (info.get("mode") != "endless_15f" or not _returned_to_shelf(info, initial)
             or not (current_game_start() or math.inf) <= info["started_at"]
             or source.parent != out_dir.parent):

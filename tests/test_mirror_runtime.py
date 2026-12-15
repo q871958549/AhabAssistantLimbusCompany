@@ -971,6 +971,93 @@ def test_only_actual_sold_shelf_labels_are_exempt_from_the_purchase_guard(change
         pass
 
 
+@pytest.mark.parametrize("fault", [
+    None, "amount", "gap", "returned", "unconfirmed", "new_beat", "owner", "old_game", "wrong_menu",
+    "wrong_save", "changed_modules", "other_card", "prior_visit", "already_resumed", "wrong_after", "second",
+])
+def test_paid_shop_after_game_loss_requires_original_receipts_and_two_live_reads(tmp_path, monkeypatch, fault):
+    import os
+
+    from PIL import Image
+
+    source, prior, target = [tmp_path / "mirror_loop" / f"run_20261215_{s}" for s in ("211259", "213012", "213700")]
+    info = dict(mode="endless_15f", team=2, preset="full_3", floor=7, source=source.name, modules_before=105,
+                entry_starlight=1221, confirmed_pack="20区的奇迹复刻", last_scene="shop", attempt=1,
+                last_progress_at=400, started_at=300, skip_skill_floor=None)
+    saved = dict(outcome="game_lost", mode="endless_15f", team=2)
+    write_json(source / "cycle_summary.json", saved)
+    os.utime(source / "cycle_summary.json", (450, 450))
+    beat = dict(scene="shop", floor=7, modules_before=105, detail="buy_gifts pass 3")
+    write_json(source / "last_progress.json", beat)
+    write_json(tmp_path / "latest_progress.json", {} if fault == "new_beat" else beat)
+    debits = [dict(kind=kind, before=before, after=after, cost=before-after) for kind, before, after in (
+        ("skill_replacement", 1400, 1280), ("skill_replacement", 1280, 1160), ("party_heal", 1160, 1060),
+        ("purchase", 1060, 858))]
+    if fault == "gap":
+        debits[2].update(before=1100, cost=40)
+    if fault == "amount":
+        debits[-1]["cost"] = 201
+    visit = dict(entry=1400, exit=None, returned=fault == "returned", unconfirmed=int(fault == "unconfirmed"), debits=debits)
+    row = dict(floor=7, shops=[visit], routes=[dict(enter_clicked=True, path=["shop"])])
+    write_json(source / "floor_decisions.json", {"floors": [row]})
+    write_json(prior / "cycle_summary.json", dict(mode="endless_15f", team=2, outcome="recovery_denied"))
+    receipt = dict(info, menu_verified_at=520, continue_position=[1281, 796], infinity_menu=True)
+    if fault == "wrong_save":
+        receipt["source"] = "different"
+    if fault == "already_resumed":
+        receipt["confirmed_at"] = 525
+    write_json(prior / "recovery.json", receipt)
+    for name in ("lobby_before", "recover_lobby", "recover_menu", "recover_dialog", "recover_after"):
+        path = prior / f"{name}.png"
+        Image.new("RGB", (2, 2)).save(path)
+        stamp = 525 if name == "recover_after" else 515
+        os.utime(path, (stamp, stamp))
+    monkeypatch.setattr(recovery, "current_game_start", lambda: 300 if fault == "old_game" else 500)
+    modules = iter([106, 105 if fault == "changed_modules" else 106])
+
+    def shelf(amount):
+        screen = _sold_shelf()
+        screen["ocr_items"][-3]["text"] = str(amount)
+        return screen
+
+    def frame(**kwargs):
+        if "image_path" not in kwargs:
+            return shelf(857 if fault == "second" else 858), 0
+        name = kwargs["image_path"].stem
+        if name == "recover_after":
+            screen = shelf(859 if fault == "wrong_after" else 858)
+        else:
+            dialog = name == "recover_dialog"
+            words = ["探索状态", "西西弗之镜第7层", "进入"]
+            if dialog:
+                words.extend(["迷宫进度", "继续", "终止探索", "取消"])
+            screen = _live("pause_dialog" if dialog else "mirror_map", *words)
+            screen["floor_hint"] = 7
+            screen["ocr_items"][-1]["text"] = "1221"
+            title = "其他主题" if fault == "wrong_menu" else info["confirmed_pack"]
+            screen["ocr_items"].append(dict(text=title + "[INFINITY]", cx=2170, cy=400, score=.99))
+        return dict(screen, source="offline_image"), 0
+
+    monkeypatch.setattr(recovery, "inspect_screen", frame)
+    initial = shelf(822 if fault == "prior_visit" else 858)
+    if fault == "owner":
+        initial["processes"]["ops_runners"].append(12)
+    if fault == "other_card":
+        initial["ocr_items"][-1]["cx"] = 1247
+
+    def verify():
+        recovery.verify_in_place_shop(source, target, info, initial, ":2", read_resources=lambda img: (next(modules),))
+
+    if fault:
+        with pytest.raises(recovery.RecoveryDenied):
+            verify()
+        assert not (target / "recovery.json").exists()
+        return
+    verify()
+    assert info["resumed_scene"] == "shop" and info["paid_shop_balance"] == 858
+    assert info["landing_modules"] == 106 and info["landing_source"] == prior.name
+
+
 @pytest.mark.parametrize("issue", [None, "already_landed", "wrong_save", "wrong_team", "no_screen",
                                    "new_game", "missing", "another_attempt", "started", "second_balance",
                                    "no_lobby", "late", "changed", "reduced", "unreadable"])

@@ -953,6 +953,8 @@ def _run_cycle(args: argparse.Namespace) -> int:
         if resume.get("sapling_stop") or resume.get("aim_stop"):
             m.expert_advisor.skip_morositas_floor = resume["floor"]
         m.shop.skip_skill_floor = resume.get("skip_skill_floor")
+        if resume.get("resumed_scene") == "shop" and type(resume.get("paid_shop_balance")) is int:
+            m.shop.paid_shop_floor = resume["floor"]
         if recovery.restore_advisor(m.expert_advisor, args.recover_from, out_dir, resume):
             advisor_source = resume["source"]
             _emit(f"[RECOVERY] restored advisor history from {advisor_source}")
