@@ -1,0 +1,74 @@
+"""Checks for the short, anchored row above owned gifts in the dual-team shop."""
+import cv2
+import numpy as np
+import pytest
+from PIL import Image
+
+from tasks.mirror import fusion_preview as fp
+
+LABELS = [(1269, 462), (1269, 731), (2234, 477), (169, 232), (794, 214)]
+ICON = fp.RecipeIcon("orbit", 1356)
+
+
+def _panel():
+    a = np.zeros((1440, 2560), np.uint8)
+    a[983:1038, 521:576] = 160
+    a[988:1033, 526:571] = 23
+    art = np.random.default_rng(47).integers(0, 150, (160, 160), dtype=np.uint8)
+    a[510:670, 1276:1436] = art
+    return a, art
+
+
+@pytest.mark.parametrize("case", [
+    "pair", "inventory", "wrong_row", "wrong_size", "changed", "no_checkbox", "marked", "filled",
+    "scrolled", "same", "twice", "corner_match", "only_badge",
+])
+def test_must_have_two_idle_frames_with_anchored_top_row(monkeypatch, case):
+    a, art = _panel()
+    assert fp._shape(art) is None
+    if case != "only_badge":
+        monkeypatch.setattr(fp, "_shape", lambda c: "orbit" if np.array_equal(c, art) else None)
+    labels = list(LABELS)
+    if case == "inventory":
+        a[790:950, 1276:1436] = art
+        a[510:670] = 0
+    elif case == "wrong_row":
+        labels[1] = (120, 731)
+    elif case == "corner_match":
+        labels = labels[2:]
+    elif case == "no_checkbox":
+        a[983:1038, 521:576] = 0
+    elif case == "marked":
+        a[1005:1010, 544:552] = 200
+    elif case == "filled":
+        a[498:561, 443:501] = 80
+    elif case == "scrolled":
+        a[510:670] = 0
+        a[638:798, 1276:1436] = art
+    elif case == "twice":
+        a[510:670, 1468:1628] = art
+    first = Image.fromarray(a.copy())
+    if case == "changed":
+        a[512:614, 1430:1450] = 230
+    second = first if case == "same" else Image.fromarray(a)
+    if case == "wrong_size":
+        second = second.resize((1280, 720))
+    assert fp.available_icons(first, second, labels) == ([ICON] if case == "pair" else [])
+
+
+@pytest.mark.parametrize("case", ["match", "unrelated", "empty", "missing", "paid", "two", "four", "shifted"])
+def test_preview_matches_only_the_original_shape_and_three_inputs(monkeypatch, case):
+    a, art = _panel()
+    monkeypatch.setattr(fp, "_shape", lambda c: "orbit" if np.array_equal(c, art) else None)
+    preview = a.copy()
+    for x, y in fp._SLOTS[:{"two": 2, "four": 4}.get(case, 3)]:
+        preview[y-43:y+43, x-43:x+43] = art[:86, :86]
+    if case == "paid":
+        preview[1001:1018, 541:558] = 185
+    if case == "unrelated":
+        art = np.fliplr(art)
+    if case != "empty":
+        x = 680 if case == "shifted" else 631
+        preview[600:804, x:x+204] = cv2.resize(art, (204, 204))
+    frame = None if case == "missing" else Image.fromarray(preview)
+    assert fp.matches_preview(Image.fromarray(a), frame, ICON) is (case == "match")

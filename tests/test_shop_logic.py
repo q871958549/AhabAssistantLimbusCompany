@@ -1426,6 +1426,83 @@ def test_verified_post_recipe_bonus_is_not_a_second_fusion(monkeypatch, case):
     assert not actions
 
 
+@pytest.mark.parametrize("case", ["reversed", "missing_boxes", "unrelated", "different_lines"])
+def test_split_fusion_title_is_sorted_only_on_one_line(monkeypatch, case):
+    mod, _, auto, *_ = _load_in_shop(monkeypatch)
+    auto.screenshot = Image.new("L", (2560, 1440))
+    boxes = np.array([[[310, 6], [615, 10], [614, 121], [307, 116]],
+                      [[124, 17], [349, 10], [352, 111], [127, 118]]])
+    if case == "different_lines":
+        boxes[0, :, 1] += 46
+    result = SimpleNamespace(txts=(".G.O饰品", "合成E." if case != "unrelated" else "售卖E."),
+                             boxes=None if case == "missing_boxes" else boxes)
+    monkeypatch.setattr(mod.ocr, "run", lambda crop: result)
+    assert (mod._fusion_field((915, 149, 1614, 280)) == "合成EGO饰品") == (case == "reversed")
+
+
+@pytest.mark.parametrize("case", [
+    "ok", "alternate", "already_seen", "no_history", "wrong_team", "no_label", "starlight", "absent",
+    "stale", "no_preview", "changed_preview", "no_button", "modal", "wrong_receipt", "no_receipt",
+])
+def test_dark_charge_recipe_requires_a_free_matching_preview_and_exact_reward(monkeypatch, case):
+    from tasks.mirror import fusion_preview as fp
+
+    mod, shop, auto, clicks, actions, _ = _load_in_shop(monkeypatch)
+    shop._decision_floor = 9
+    shop.endless_rich_shop = True
+    shop.system = "bleed"
+    shop.second_system_select = "slash" if case == "wrong_team" else "charge"
+    shop.second_system_setting = 1
+    shop.shop_fuse_use_starlight = case == "starlight"
+    records, received = [], []
+    history = [] if case == "no_history" else ["护腕", "物理屏蔽力场", "1B型八角螺栓"]
+    if case == "already_seen":
+        history.append("第一类永动机")
+    shop.expert_advisor = SimpleNamespace(owned_gifts=history, record_stage=lambda *a, **kw: records.append(a[0]),
+                                         record_acquired_gift=lambda name, source: received.append(name))
+    icons = [fp.RecipeIcon("orbit", 1356), fp.RecipeIcon("hourglass", 1548)]
+    calls = []
+    def available(*args):
+        calls.append(1)
+        return [] if case == "absent" or (case == "stale" and len(calls) > 1) else icons
+
+    monkeypatch.setattr(fp, "available_icons", available)
+    monkeypatch.setattr(fp, "matches_preview", lambda *a: case != "no_preview"
+                        and not (case == "changed_preview" and len(records) == 1))
+    monkeypatch.setattr(mod, "_fusion_field", lambda b: {
+        915: "合成EGO饰品", 1241: "可合成" if case != "no_label" else "所持", 1240: "所持EGO饰品",
+        923: "关闭", 990: "", 1060: "确认"}[b[0]])
+    gift = {"alternate": "第五类永动机", "wrong_receipt": "绝缘子"}.get(case, "第一类永动机")
+    monkeypatch.setattr(mod, "_fusion_receipt_name", lambda shot: gift)
+    confirm = (1531, 1169)
+    def find(path, **kw):
+        if "enhance_and_fuse" in path:
+            return confirm if case != "no_button" else None
+        if case == "modal" or (confirm in clicks and case != "no_receipt"):
+            return (1204, 1063)
+        return None
+
+    monkeypatch.setattr(auto, "find_element", find)
+    auto.screenshot = Image.new("L", (2560, 1440))
+    attempted = {"orbit"} if case == "alternate" else set()
+    def run():
+        return shop._try_charge_preview(auto.screenshot.copy(), [], attempted)
+    if case in ("wrong_team", "no_label", "starlight", "already_seen", "no_history", "absent", "modal"):
+        assert run() is None and not clicks
+    elif case in ("stale", "wrong_receipt", "no_receipt"):
+        with pytest.raises(mod.FusionDialogBlocked):
+            run()
+        assert clicks == ([] if case == "stale" else [(1356, 590), confirm])
+    elif case in ("no_preview", "changed_preview", "no_button"):
+        assert run() is False and clicks == [(1356, 590), (1000, 1170)]
+    else:
+        assert run() == gift
+        assert clicks == [(1548 if case == "alternate" else 1356, 590), confirm, (1204, 1063)]
+        assert records == ["mirror_charge_preview_f9"]
+    assert received == ([gift] if case in ("ok", "alternate") else [])
+    assert not actions
+
+
 @pytest.mark.parametrize("overlay", ["before_scroll", "after_scroll", "unknown"])
 def test_bonus_overlay_invalidates_obscured_recipe_matches(monkeypatch, overlay):
     mod, shop, auto, clicks, actions, _ = _load_in_shop(monkeypatch)

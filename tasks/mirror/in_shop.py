@@ -731,7 +731,23 @@ class SkillQuoteRejected(RuntimeError):
 
 
 class FusionDialogBlocked(RuntimeError):
-    """A post-fusion overlay could not be cleared with a single verified acknowledgement."""
+    """An unverified fusion or its receipt must not receive another input."""
+
+
+def _fusion_field(bounds):
+    x1, y1, x2, y2 = bounds
+    result = ocr.run(np.asarray(auto.screenshot)[y1:y2, x1:x2])
+    lines = result.txts or ()
+    if bounds == (915, 149, 1614, 280) and len(lines) > 1:
+        # The title may be returned as ".G.O饰品" then "合成E." on a clear page.
+        boxes = getattr(result, "boxes", None)
+        if boxes is None or np.shape(boxes) != (len(lines), 4, 2):
+            return ""
+        centers = np.asarray(boxes).mean(axis=1)
+        if not np.isfinite(centers).all() or np.ptp(centers[:, 1]) > 20:
+            return ""
+        lines = [lines[i] for i in np.argsort(centers[:, 0])]
+    return re.sub(r"[\s.,，。]", "", "".join(lines))
 
 
 class Shop:
@@ -821,6 +837,12 @@ class Shop:
         if method != "system" and not callable(remember) and (ledger is None or self._decision_floor is None):
             return None
         name = _fusion_receipt_name(shot)
+        return self._remember_fusion(name, method, recipe)
+
+    def _remember_fusion(self, name, method, recipe):
+        advisor = getattr(self, "expert_advisor", None)
+        ledger = getattr(advisor, "decision_ledger", None)
+        remember = getattr(advisor, "record_acquired_gift", None)
         log.info(f"合成回执：{name or '产物未核实'}")
         if ledger is not None and self._decision_floor is not None:
             ledger.record(self._decision_floor, "fusion_prompt", method=method, recipe=recipe, gift=name)
@@ -1908,10 +1930,7 @@ class Shop:
             return False
         tiers = {"黯淡的残影": 1, "微茫的残影": 2, "闪耀的残影": 3, "辉煌的残影": 4}
 
-        def text(bounds):
-            x1, y1, x2, y2 = bounds
-            lines = ocr.run(np.asarray(auto.screenshot)[y1:y2, x1:x2]).txts or ()
-            return re.sub(r"[\s.,，。]", "", "".join(lines))
+        text = _fusion_field
 
         prior = None
         sent = False
@@ -1989,6 +2008,90 @@ class Shop:
                 log.warning(f"配方画面未能保存，继续原商店流程 {exc}")
                 return
 
+    def _try_charge_preview(self, first, labels, attempted):
+        """Never use a recipe icon as evidence of a purchase, submission or result."""
+        if not (self.endless_rich_shop and self.system == "bleed" and self.second_system
+                and self.second_system_select == "charge" and self.second_system_setting == 1
+                and not self.shop_fuse_use_starlight and self._decision_floor is not None):
+            return None
+        from module.expert.gift_routes import core_progress
+        from tasks.mirror.fusion_preview import available_icons, matches_preview
+
+        advisor = getattr(self, "expert_advisor", None)
+        history = core_progress(getattr(advisor, "owned_gifts", None) or [], include_alternative=True)
+        expected = {n for n in ("第一类永动机", "第五类永动机")
+                    if not history[n]["seen"] and not history[n]["unseen"]}
+        if not expected:
+            return None
+        current = auto.screenshot
+        candidates = [i for i in available_icons(first, current, labels) if i.shape not in attempted]
+        if not candidates:
+            return None
+        receipt = "mirror/road_in_mir/ego_gift_get_confirm_assets.png"
+        title = (915, 149, 1614, 280)
+        if (auto.find_element(receipt, model="clam") or _fusion_field(title) != "合成EGO饰品"
+                or _fusion_field((1241, 411, 1560, 516)) != "可合成"
+                or _fusion_field((1240, 664, 1632, 789)) != "所持EGO饰品"):
+            return None
+        icon = candidates[0]
+        fresh = auto.take_screenshot()
+        if (icon not in available_icons(current, fresh, labels)
+                or auto.find_element(receipt, model="clam")):
+            raise FusionDialogBlocked("合成列表在核对期间发生变化，未选择任何材料")
+        attempted.add(icon.shape)
+        auto.mouse_click(icon.x, icon.y)
+        auto.mouse_to_blank(move_back=False)
+        preview = None
+        ready = False
+        for _ in range(3):
+            auto.sleep(.35)
+            preview = auto.take_screenshot()
+            if preview is None or auto.find_element(receipt, model="clam"):
+                raise FusionDialogBlocked("点选充能配方后无法核实预览，未提交合成")
+            ready = matches_preview(current, preview, icon)
+            if ready:
+                break
+        record = getattr(advisor, "record_stage", None)
+        if callable(record):
+            try:
+                record(f"mirror_charge_preview_f{self._decision_floor}",
+                       dict(floor=self._decision_floor, shape=icon.shape, matched=ready), screenshot=preview)
+            except (OSError, ValueError, RuntimeError) as exc:
+                log.warning(f"充能合成预览无法保存 {exc}")
+        if (_fusion_field(title) != "合成EGO饰品" or _fusion_field((923, 1135, 1083, 1210)) != "关闭"
+                or "获得" in _fusion_field((990, 251, 1550, 408))):
+            raise FusionDialogBlocked("无法确认充能合成界面，未提交合成")
+        checked = auto.take_screenshot()
+        if (checked is None or auto.find_element(receipt, model="clam") or checked.size != preview.size
+                or not np.array_equal(np.asarray(checked)[1136:1200, 932:1084],
+                                      np.asarray(preview)[1136:1200, 932:1084])):
+            raise FusionDialogBlocked("合成窗口已发生变化，未提交合成")
+        ready = ready and matches_preview(current, checked, icon)
+        confirm = auto.find_element("mirror/shop/enhance_and_fuse_and_sell_confirm_assets.png", model="clam")
+        if not ready or not confirm or not (1440 <= confirm[0] <= 1620 and 1140 <= confirm[1] <= 1200):
+            log.warning("未确认三份材料、同一充能预览或合成按钮，关闭当前合成页")
+            auto.mouse_click(1000, 1170)
+            return False
+        auto.mouse_click(int(confirm[0]), int(confirm[1]))
+        for _ in range(6):
+            auto.sleep(.4)
+            shot = auto.take_screenshot()
+            if shot is None:
+                continue
+            pos = auto.find_element(receipt, model="clam", threshold=.9)
+            if not pos:
+                continue
+            if not (1180 <= pos[0] <= 1228 and 1040 <= pos[1] <= 1086
+                    and _fusion_field((1060, 1005, 1500, 1135)) == "确认"):
+                break
+            name = _fusion_receipt_name(shot)
+            if name in ("第一类永动机", "第五类永动机"):
+                auto.mouse_click(int(pos[0]), int(pos[1]))
+                return self._remember_fusion(name, "system", f"charge_{icon.shape}")
+            if name:
+                break
+        raise FusionDialogBlocked("已提交一次充能配方，未核实永动机回执，不重复提交")
+
     def fuse_system_gifts(self):
         """合成主/副双体系公式饰品（如镇魂、盗来的火焰、血雾等）"""
         auto.model = "clam"
@@ -2013,6 +2116,7 @@ class Shop:
 
         max_fuse_rounds = 20
         previous = None
+        attempted = set()
         for _fuse_round in range(max_fuse_rounds):
             list_view = None
             list_block = auto.find_element("mirror/shop/gifts_list_block.png", take_screenshot=True)
@@ -2059,6 +2163,12 @@ class Shop:
                 # A pair of system badges in the inventory is not a recipe. In the
                 # unattended modes leave random synthesis to its own material filters.
                 if self.farm_hard or self.endless_rich_shop:
+                    result = self._try_charge_preview(list_view, points, attempted)
+                    if result is False:
+                        return False
+                    if result:
+                        previous = result
+                        continue
                     self._record_recipe_gap(list_view, points, below)
                     return
                 for target_sys in target_systems:
