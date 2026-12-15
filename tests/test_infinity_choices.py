@@ -163,6 +163,57 @@ def test_floor13_prefers_recognized_pack_over_neutral_tie_and_refreshes_last_off
     assert advisor.choose_theme_pack(13, True, ["1号线：疯狂"], [0], 1) == (0, True)
 
 
+def test_floor10_stops_after_refreshing_out_of_an_unsafe_pack(monkeypatch, tmp_path):
+    from scripts.ops.mirror_decisions import DecisionLedger
+
+    actor = _advisor(monkeypatch, tmp_path)
+    actor.decision_ledger = DecisionLedger(tmp_path)
+    first = ["绞丝结线", "尸山血海", "梦之终焉", "深夜清扫复刻", "黎明后贯穿而来之楔"]
+    second = ["沉沦泛滥", "3号线", "4号线-第4区段", "琥珀色的黄昏", "停滞的怠情"]
+    weights = [-5] * 5
+    actor.watchdog.memory["pack_danger_overrides"] = {"沉沦泛": 12, "停滞的": 24}
+    # Keep the first known in-range offer only when the last page was out of range.
+    assert actor.choose_theme_pack(10, True, first, weights, 5)[1]
+    assert actor.choose_theme_pack(10, True, second, weights, 4) == (3, False)
+    assert actor.current_pack_name == "琥珀色的黄昏"
+    assert actor.confirmed_pack is None
+    assert [p["refresh"] for p in actor.decision_ledger.floors[10]["packs"]] == [True, False]
+
+
+@pytest.mark.parametrize("reason", [
+    "first", "no_refresh", "same_count", "same_offer", "prior_in_range", "exited", "other_floor",
+    "penalty", "revive", "avoid", "threshold", "lethal", "unknown_limit",
+])
+def test_pack_refresh_exception_requires_clean_in_range_offer(monkeypatch, tmp_path, reason):
+    from scripts.ops.mirror_decisions import DecisionLedger
+
+    actor = _advisor(monkeypatch, tmp_path)
+    actor.decision_ledger = DecisionLedger(tmp_path)
+    name = "琥珀色的黄昏"
+    prior = "保存的信念" if reason == "prior_in_range" else "深夜清扫复刻"
+    floor = 11 if reason == "other_floor" else 10
+    if reason != "first":
+        actor.decision_ledger.record(floor, "pack", candidate=prior, refresh=reason != "no_refresh",
+                                     left=4 if reason == "same_count" else 5,
+                                     alternatives=[prior, name] if reason == "same_offer" else [prior])
+    if reason == "exited":
+        actor.decision_ledger.record(floor, "pack_exit", title=prior, left_screen=True)
+    if reason == "penalty":
+        actor.watchdog.memory["pack_danger_overrides"] = {name: 1}
+    if reason == "revive":
+        actor.mass_revives[(floor, name)] = 900
+    if reason in ("lethal", "unknown_limit"):
+        actor._lookup_pack_base_danger(name)
+        for rule in actor._kb_pack_rules:
+            if "黄昏" in rule["keyword"]:
+                if reason == "lethal":
+                    rule["lethal_unbreakable"] = True
+                else:
+                    del rule["max_safe_floor"]
+    assert actor.choose_theme_pack(floor, True, [name], [-99 if reason == "avoid" else -5], 4,
+                                   preferred_threshold=1 if reason == "threshold" else 0) == (0, True)
+
+
 def test_keyboard_route_uses_verified_edges_and_only_sends_first_step(monkeypatch, tmp_path):
     from scripts.ops.mirror_decisions import DecisionLedger, compact_decisions
 

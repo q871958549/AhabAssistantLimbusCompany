@@ -422,6 +422,14 @@ class MirrorExpertAdvisor:
                 and (retry_risk or (best_base is not None and best_base >= 22.0)
                      or (initial_weight < preferred_threshold and best_score < -(21.0 * floor_mult)))
             )
+            # On F10 the 22-point refresh threshold also catches the last
+            # in-range offers. Keep a neutral one after escaping a page
+            # outside the safe range, without overriding learned penalties.
+            if (should_refresh and resolved_floor == 10 and best_base == 22.0
+                    and initial_weight == -5 and max_legacy <= 0 and preferred_threshold == 0
+                    and not revive_cost and best_score >= -best_base * floor_mult
+                    and self._back_in_pack_range(resolved_floor, pack_names, best_idx, refreshes_left)):
+                should_refresh = False
         else:
             should_refresh = bool(decision.get("should_refresh", False)) and max_legacy < preferred_threshold
             if not should_refresh and refreshes_left > 0 and max_legacy < preferred_threshold and best_score < -18.0:
@@ -597,8 +605,29 @@ class MirrorExpertAdvisor:
         )
         return decision
 
+    def _back_in_pack_range(self, floor: int, names: list[str], best: int, left: int) -> bool:
+        """A recommendation alone does not prove the page was refreshed."""
+        row = getattr(self.decision_ledger, "floors", {}).get(floor, {})
+        pages = row.get("packs", [])
+        if not pages or row.get("pack_exit"):
+            return False
+        previous = pages[-1]
+        offers = previous.get("alternatives")
+        if (previous.get("refresh") is not True or previous.get("left") != left + 1
+                or not isinstance(offers, list) or previous.get("candidate") not in offers or names[best] in offers):
+            return False
+        prior = self._lookup_pack_rule(previous.get("candidate", ""))
+        current = self._lookup_pack_rule(names[best])
+        return bool(prior and current and current.get("lethal_unbreakable") is False
+                    and type(prior.get("max_safe_floor")) is int and prior["max_safe_floor"] < floor
+                    and type(current.get("min_safe_floor")) is int and current["min_safe_floor"] <= floor
+                    and current.get("max_safe_floor") == floor)
+
     def _lookup_pack_base_danger(self, pack_name: str) -> float | None:
-        """从本地知识库 `pack_rules` 查询主题包基础危险度（未命中返回 None）。"""
+        rule = self._lookup_pack_rule(pack_name)
+        return rule["base_danger"] if rule else None
+
+    def _lookup_pack_rule(self, pack_name: str) -> dict[str, Any] | None:
         cleaned = str(pack_name or "").strip().lower()
         if not cleaned:
             return None
@@ -629,7 +658,7 @@ class MirrorExpertAdvisor:
                 tok = raw_tok.strip().lower()
                 if tok and tok in cleaned and rule.get("base_danger") is not None:
                     try:
-                        return float(rule["base_danger"])
+                        return dict(rule, base_danger=float(rule["base_danger"]))
                     except (TypeError, ValueError):
                         break
         return None
