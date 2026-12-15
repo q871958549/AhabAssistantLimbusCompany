@@ -23,6 +23,7 @@ from module.expert.progress_watchdog import (
     SELECT_STRONG_MARKERS_ZH,
     VICTORY_SETTLEMENT_MARKERS_EN,
     VICTORY_SETTLEMENT_MARKERS_ZH,
+    has_defeat_markers,
 )
 
 logger = logging.getLogger("aalc.screen_state")
@@ -640,7 +641,7 @@ def classify_mirror_screen(
             ocr_tokens=mid_tokens,
         )
 
-    if any(k in mid_text for k in ("前往关卡入场界面", "接受结果", "全体罪人", "已经死亡", "DEFEAT")):
+    if has_defeat_markers(mid_text):
         return ScreenState(
             scene="settlement",
             confidence=0.88,

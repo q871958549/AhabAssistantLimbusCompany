@@ -8,6 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -476,6 +477,7 @@ def test_dismiss_battle_defeat_modal_ocr_fallback(monkeypatch) -> None:
         "auto",
         SimpleNamespace(
             screenshot=Image.new("RGB", (2560, 1440), (0, 0, 0)),
+            take_screenshot=lambda: bim.auto.screenshot,
             find_element=lambda *_a, **_kw: None,
             mouse_click=lambda x, y: clicks.append((int(x), int(y))),
             click_element=lambda *_a, **_kw: False,
@@ -487,6 +489,7 @@ def test_dismiss_battle_defeat_modal_ocr_fallback(monkeypatch) -> None:
         "run",
         lambda _arr: SimpleNamespace(
             txts=np.array(["前往关卡入场界面", "重试关卡", "参加战斗的全体罪人已经死亡。", "接受结果并前往关卡入场界面", "确认"]),
+            scores=np.ones(5),
             boxes=np.array(
                 [
                     [[1300, 470], [1510, 470], [1510, 500], [1300, 500]],
@@ -501,6 +504,41 @@ def test_dismiss_battle_defeat_modal_ocr_fallback(monkeypatch) -> None:
 
     assert bim.dismiss_battle_defeat_modal() is True
     assert clicks == [(1338, 667), (1330, 1053)]
+
+
+@pytest.mark.parametrize("issue", ["single_word", "missing_retry", "missing_confirm", "duplicate", "paid",
+                                   "moved", "weak", "stale", "no_boxes", "no_scores", "other_screen"])
+def test_retry_modal_never_guesses_controls_or_confirms_a_changed_prompt(monkeypatch, issue):
+    import tasks.base.back_init_menu as bim
+
+    clicks = []
+    frame = np.zeros((1440, 2560, 3), np.uint8)
+
+    def read(_):
+        text = ["前往关卡入场界面", "重试关卡", "参加战斗的全体罪人已经死亡。", "确认"]
+        if issue == "single_word":
+            text[2] = "全体罪人受到治疗"
+        if issue == "missing_retry":
+            text[1] = "重试"
+        if issue == "missing_confirm":
+            text[-1] = "继续"
+        if issue == "duplicate":
+            text.append("确认")
+        if issue == "paid" or (issue == "stale" and clicks):
+            text.append("消耗狂气")
+        if issue == "other_screen":
+            text.append("战斗胜利")
+        boxes = np.array([[[1300, y]]*4 for y in (460, 666, 785, 1050, 1100)])[:len(text)]
+        if issue == "moved":
+            boxes[1, :, 1] = 270
+        return SimpleNamespace(txts=text, boxes=None if issue == "no_boxes" else boxes,
+                               scores=None if issue == "no_scores" else [.8 if issue == "weak" else .99]*len(text))
+
+    monkeypatch.setattr(bim.ocr, "run", read)
+    monkeypatch.setattr(bim, "auto", SimpleNamespace(screenshot=frame, take_screenshot=lambda: frame,
+                        find_element=lambda *a, **kw: None, mouse_click=lambda *pt: clicks.append(pt), sleep=lambda _: None))
+    assert not bim.dismiss_battle_defeat_modal()
+    assert clicks == ([(1300, 666)] if issue == "stale" else [])
 
 
 def test_railway_checks_current_boss_and_forgets_previous_wave(monkeypatch) -> None:

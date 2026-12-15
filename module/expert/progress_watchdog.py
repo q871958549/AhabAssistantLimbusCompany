@@ -121,6 +121,17 @@ SELECT_STRONG_MARKERS_EN: tuple[str, ...] = (
 SELECT_STRONG_MARKERS_ZH: tuple[str, ...] = ("胜率",)
 
 
+def has_defeat_markers(text: str) -> bool:
+    """Skill descriptions mentioning the party or a dead unit are not a result."""
+    compact = "".join(text.split())
+    if any(k in compact for k in ("战斗胜利", "胜率", "伤害强化", "放弃", "购买", "消耗", "狂气")):
+        return False
+    if compact.upper() == "DEFEAT":
+        return True
+    return ("全体罪人已经死亡" in compact
+            and ("前往关卡入场界面" in compact or "重试关卡" in compact))
+
+
 # ============================================================================
 # Atomic Persistence Helper
 # ============================================================================

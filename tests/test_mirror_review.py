@@ -1489,6 +1489,63 @@ def test_focused_target_scan_only_extends_for_lowered_controls(monkeypatch, scal
     assert abs(point[0] / scale - 1022) < 8 and abs(point[1] / scale - 626) < 8
 
 
+@pytest.mark.parametrize("text,expected", [
+    ("全体罪人获得呼吸法", False), ("敌人已经死亡", False), ("接受结果", False),
+    ("[On Defeat] gain 1", False), ("前往关卡入场界面", False),
+    ("全体罪人已经死亡", False), ("全体罪人已经死亡，重试关卡 消耗狂气", False),
+    ("参加战斗的全体罪人 已经死亡。接受结果并前往关卡入场界面", True),
+    ("全体罪人已经死亡。 重试关卡", True), ("DEFEAT", True),
+])
+def test_defeat_needs_a_result_not_a_skill_description(text, expected):
+    from module.expert.progress_watchdog import has_defeat_markers
+    assert has_defeat_markers(text) is expected
+
+
+@pytest.mark.parametrize("case", ["single", "changed", "stale", "first", "second", "new_battle", "deadline"])
+def test_extreme_retry_stays_in_the_same_budget_and_requires_a_real_restart(monkeypatch, tracked_extreme, case):
+    from module.expert.progress_watchdog import BattleDeadlineReached, BattleTimeBudget
+    from tasks.base import back_init_menu as menu
+    from tasks.battle import battle
+
+    t = tracked_extreme
+    eb = t.eb
+    budget = BattleTimeBudget(t.clock.time())
+    budget.observe("1/1", "3", t.clock.time())
+    start = budget.started
+    clicks, reports = [], []
+    monkeypatch.setattr(battle, "fail_times", 0)
+    monkeypatch.setattr(eb.auto, "mouse_click", lambda *p: clicks.append(p), raising=False)
+    monkeypatch.setattr(eb, "_detect_orange_gear_center", lambda *a: (1820, 1100))
+    phases = ["defeat", "animating" if case == "single" else "defeat"]
+    if case in ("first", "second", "new_battle"):
+        phases.extend(["defeat", "defeat", "select"])
+        if case != "first":
+            phases.append("select")
+        if case == "second":
+            phases.extend(["defeat", "defeat"])
+    sequence = iter(phases + ["victory"])
+    monkeypatch.setattr(eb, "_detect_screen_phase", lambda *a, **kw: next(sequence))
+    turns = iter(["1", "2"])
+    monkeypatch.setattr(eb, "_read_wave_turn", lambda *a: ("1/1", next(turns)))
+    controls = ((1300, 666), (1300, 1050))
+    probes = iter([controls, None if case == "changed" else controls, None if case == "stale" else controls])
+    monkeypatch.setattr(menu, "defeat_retry_controls", lambda _: next(probes))
+    if case == "deadline":
+        monkeypatch.setattr(eb.time, "time", lambda: start+1801)
+        with pytest.raises(BattleDeadlineReached):
+            eb.run_extreme_battle(12, turn_budget=budget)
+        assert clicks == []
+        return
+    advisor = SimpleNamespace(on_extreme_battle_finished=lambda **kw: reports.append(kw))
+    result = eb.run_extreme_battle(12, advisor=advisor, turn_budget=budget)
+    assert clicks == ([] if case in ("single", "changed") else [controls[0]] if case == "stale" else list(controls))
+    assert budget.restarts == int(case in ("new_battle", "second")) and budget.started == start
+    assert battle.fail_times == int(case == "second")
+    assert result.outcome == ("defeat" if case == "second" else "victory")
+    if case == "second":
+        assert hasattr(reports[0]["screenshot"], "save")
+
+
 def test_first_turn_preserves_verified_target_and_consumes_the_resume_marker(monkeypatch, tracked_extreme):
     record = tracked_extreme
     eb = record.eb

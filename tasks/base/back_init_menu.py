@@ -3,7 +3,7 @@ from time import monotonic
 import numpy as np
 
 from module.automation import auto
-from module.config import cfg
+from module.config import cfg as cfg  # Shared display settings exposed by this module.
 from module.decorator.decorator import begin_and_finish_time_log
 from module.logger import log
 from module.ocr import ocr
@@ -23,20 +23,9 @@ def dismiss_battle_defeat_modal() -> bool:
         if isinstance(dead_select, (list, tuple)) and len(dead_select) == 3:
             dead_select = sorted(dead_select, key=lambda pt: pt[1])
             auto.mouse_click(dead_select[1][0], dead_select[1][1])
-        else:
-            confirm_button = auto.find_element("battle/dead_all_confirm_assets.png")
-            if confirm_button:
-                try:
-                    my_scale = int(getattr(cfg, "set_win_size", 1440) or 1440) / 1440
-                    auto.mouse_click(
-                        confirm_button[0] + 200 * my_scale,
-                        confirm_button[1] - 350 * my_scale,
-                    )
-                except Exception:
-                    return False
-        auto.click_element("battle/dead_all_confirm_assets.png")
-        auto.sleep(1)
-        return True
+            auto.click_element("battle/dead_all_confirm_assets.png", take_screenshot=True)
+            auto.sleep(1)
+            return True
 
     shot = getattr(auto, "screenshot", None)
     if shot is None:
@@ -46,43 +35,60 @@ def dismiss_battle_defeat_modal() -> bool:
     if shot is None:
         return False
 
+    buttons = defeat_retry_controls(shot)
+    if buttons is None:
+        return False
+    retry_pos, confirm_pos = buttons
+    auto.mouse_click(*retry_pos)
+    auto.sleep(0.45)
+    if defeat_retry_controls(auto.take_screenshot()) != buttons:
+        return False
+    auto.mouse_click(*confirm_pos)
+    auto.sleep(1.5)
+    log.info("[DefeatModal] 已核实全灭弹窗，点击重试并确认")
+    return True
+
+
+def defeat_retry_controls(shot):
+    """Only accept the labelled retry option and the single matching confirm."""
+    from module.expert.progress_watchdog import has_defeat_markers
+
+    if shot is None:
+        return None
     rgb_img = shot.convert("RGB") if hasattr(shot, "convert") else shot
     arr = np.array(rgb_img)
     if arr.ndim < 2 or arr.size == 0:
-        return False
+        return None
     h, w = arr.shape[:2]
     res = ocr.run(arr)
     txts_raw = getattr(res, "txts", None)
     boxes_raw = getattr(res, "boxes", None)
-    txts = [str(t).strip() for t in txts_raw] if txts_raw is not None else []
+    scores = getattr(res, "scores", None)
+    txts = ["".join(str(t).split()) for t in txts_raw] if txts_raw is not None else []
     boxes = list(boxes_raw) if boxes_raw is not None else []
     joined = " ".join(txts)
-    if not (
-        "全体罪人" in joined
-        or "已经死亡" in joined
-        or ("重试关卡" in joined and "前往关卡入场界面" in joined)
-    ):
-        return False
-
-    retry_pos: tuple[int, int] = (int(round(0.523 * w)), int(round(0.463 * h)))
-    confirm_pos: tuple[int, int] = (int(round(0.520 * w)), int(round(0.731 * h)))
-    for txt_item, box_item in zip(txts, boxes):
+    if (not has_defeat_markers(joined) or "前往关卡入场界面" not in joined or len(txts) != len(boxes)
+            or scores is None or len(scores) != len(txts)
+            or any(k in joined for k in ("取消", "是否", "确定", "领取", "花费", "支付", "脑啡肽"))):
+        return None
+    points = []
+    for name, low, high in (("重试关卡", .40, .52), ("确认", .66, .80)):
+        if txts.count(name) != 1:
+            return None
+        idx = txts.index(name)
         try:
-            cx_b = int(round(sum(float(p[0]) for p in box_item) / len(box_item)))
-            cy_b = int(round(sum(float(p[1]) for p in box_item) / len(box_item)))
-        except Exception:
-            continue
-        if "重试关卡" in txt_item:
-            retry_pos = (cx_b, cy_b)
-        elif "确认" in txt_item and 0.35 * w <= cx_b <= 0.65 * w and 0.62 * h <= cy_b <= 0.85 * h:
-            confirm_pos = (cx_b, cy_b)
-
-    auto.mouse_click(retry_pos[0], retry_pos[1])
-    auto.sleep(0.45)
-    auto.mouse_click(confirm_pos[0], confirm_pos[1])
-    auto.sleep(1.5)
-    log.info("[DefeatModal] OCR识别全灭弹窗，点击「重试关卡」+「确认」重试本关")
-    return True
+            if not .90 <= float(scores[idx]) <= 1:
+                return None
+            box = np.asarray(boxes[idx], dtype=float)
+            if box.shape != (4, 2) or not np.isfinite(box).all():
+                return None
+            x, y = box.mean(axis=0)
+        except (TypeError, ValueError, IndexError):
+            return None
+        if not (.35*w <= x <= .65*w and low*h <= y <= high*h):
+            return None
+        points.append((round(float(x)), round(float(y))))
+    return tuple(points)
 
 def _handle_patch_or_download_overlay_ocr(
     p_txts: list[str],

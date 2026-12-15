@@ -27,6 +27,7 @@ from module.expert.progress_watchdog import (
     VICTORY_SETTLEMENT_MARKERS_EN,
     VICTORY_SETTLEMENT_MARKERS_ZH,
     BattleTimeBudget,
+    has_defeat_markers,
 )
 from module.logger import log
 from module.ocr import ocr
@@ -2175,9 +2176,7 @@ def _detect_screen_phase(frame: np.ndarray | None, scale: float, *, check_victor
         k in txt_mid for k in VICTORY_SETTLEMENT_MARKERS_ZH
     ):
         return "victory"
-    if "DEFEAT" in upper_mid or any(
-        k in txt_mid for k in ("全体罪人", "已经死亡", "前往关卡入场界面", "接受结果")
-    ):
+    if has_defeat_markers(txt_mid):
         return "defeat"
 
     map_crop = frame[
@@ -2695,6 +2694,8 @@ def run_extreme_battle(
     same_game_turn_streak = 0
     submit_failed_streak = 0
     ended_cleanly = False
+    retry_sent = False
+    awaiting_retry_board = False
     last_frame: np.ndarray | None = None
 
     engine = None
@@ -2770,7 +2771,7 @@ def run_extreme_battle(
                 check_deadline()
                 time.sleep(cfg_obj.turn_poll_interval_sec)
                 continue
-            target = guided_winrate_target(frame)
+            target = None if awaiting_retry_board else guided_winrate_target(frame)
             if target is not None:
                 check_deadline()
                 if not guide_clicked:
@@ -2804,8 +2805,60 @@ def run_extreme_battle(
                 phase = _detect_screen_phase(frame, scale, check_victory_ocr=(miss_count % 4 == 0))
             else:
                 phase = _detect_screen_phase(frame, scale)
-            if phase in {"victory", "defeat"}:
+            if phase == "defeat":
+                # Never let one OCR match arm the outer dungeon settlement.
+                # A DEFEAT banner can also precede a playable retry prompt.
+                phase = "animating"
+                check_deadline()
+                time.sleep(.3)
+                fresh = _safe_color_screenshot(retries=1)
+                if fresh is None or _detect_screen_phase(fresh, scale) != "defeat" or awaiting_retry_board:
+                    continue
+                last_frame = fresh
+                if turn_budget is not None and summary.floor >= 11 and not retry_sent:
+                    from tasks.base.back_init_menu import defeat_retry_controls
+
+                    buttons = defeat_retry_controls(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+                    if not buttons or defeat_retry_controls(cv2.cvtColor(fresh, cv2.COLOR_BGR2RGB)) != buttons:
+                        continue
+                    if hasattr(advisor, "record_stage"):
+                        from PIL import Image
+
+                        advisor.record_stage(f"defeat_retry_f{summary.floor}", {"turn": turn},
+                                             screenshot=Image.fromarray(cv2.cvtColor(fresh, cv2.COLOR_BGR2RGB)))
+                    check_deadline()
+                    retry_sent = True
+                    awaiting_retry_board = True
+                    auto.mouse_click(*buttons[0])
+                    time.sleep(.45)
+                    confirm = _safe_color_screenshot(retries=1)
+                    if confirm is not None and defeat_retry_controls(cv2.cvtColor(confirm, cv2.COLOR_BGR2RGB)) == buttons:
+                        check_deadline()
+                        auto.mouse_click(*buttons[1])
+                        turn_budget.expect_retry()
+                        log.info(f"[ExtremeBattle F{summary.floor}] 已申请重试，等待原时限内的新战局")
+                        time.sleep(1.5)
+                    continue
+                phase = "defeat"
                 break
+            if phase == "victory":
+                break
+            if awaiting_retry_board:
+                if phase != "select" or _detect_orange_gear_center(frame, scale) is None or _lowered_controls(frame, scale):
+                    phase = "animating"
+                    check_deadline()
+                    time.sleep(cfg_obj.turn_poll_interval_sec)
+                    continue
+                # The roster can be reordered on a retry. Old coordinates
+                # must not suppress a different sinner's skills or healing.
+                awaiting_retry_board = False
+                last_game_turn_sig = last_heal_portrait_x = None
+                same_game_turn_streak = submit_failed_streak = consec_hopeless_turns = 0
+                prev_turn_all_unmitigated = False
+                last_proactive_turn = -99
+                for cache in (no_heal_slot_keys, no_sp_slot_keys, no_clash_ego_slot_keys, unopenable_slot_fails,
+                              last_valid_col_hp, low_hp_confirm_streak, last_streak_turn, aoe_portrait_cxs):
+                    cache.clear()
             check_deadline()
             if phase == "trial_status":
                 # No Enter, P or skill toggles through a dimmed board. Keep
@@ -3774,6 +3827,12 @@ def run_extreme_battle(
         summary.outcome = "max_turns"
 
     if advisor is not None and hasattr(advisor, "on_extreme_battle_finished"):
+        if summary.outcome == "defeat" and isinstance(last_frame, np.ndarray) and last_frame.ndim == 3:
+            # GameplayRecorder accepts PIL images. A raw BGR array silently
+            # produced metadata without the frame that determined the loss.
+            from PIL import Image
+
+            last_frame = Image.fromarray(cv2.cvtColor(last_frame, cv2.COLOR_BGR2RGB))
         advisor.on_extreme_battle_finished(
             floor=summary.floor,
             summary=summary.to_dict(),
