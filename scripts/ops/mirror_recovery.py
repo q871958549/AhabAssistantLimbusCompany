@@ -1752,7 +1752,27 @@ def verify_in_place_shop(source, out_dir, info, initial, display, *, read_resour
     record_resume(info, out_dir, "shop")
 
 
-def _shop_map_values(info, screen):
+def _map_title_crop(path: Path) -> str:
+    """Read the dim pack subtitle at 2x. Native reference is the isolated 2560x1440 map."""
+    from PIL import Image, ImageOps
+
+    from scripts.ops.inspect_screen import _run_ocr_on_image
+
+    try:
+        with Image.open(path) as image:
+            if image.size != (2560, 1440):
+                return ""
+            strip = image.convert("RGB").crop((55, 237, 465, 305))
+            rows = _run_ocr_on_image(ImageOps.autocontrast(strip).resize((820, 136)), quiet=False)
+    except (OSError, ValueError, RuntimeError):
+        return ""
+    if len(rows) != 1 or (rows[0].get("score") or 0) < .95:
+        return ""
+    return rows[0]["text"].replace(" ", "")
+
+
+def _shop_map_values(info: dict, screen: dict, *, path: Path | None = None,
+                     require_clipped: bool = False) -> tuple[int, int]:
     """Match active map labels and both counters. The save menu also reports mirror_map."""
     if (screen.get("scene") != "mirror_map" or screen.get("floor_hint") != info["floor"]
             or screen.get("danger_flags") or screen.get("capture_error")
@@ -1769,8 +1789,16 @@ def _shop_map_values(info, screen):
         return matches[0]["text"].replace(" ", "")
 
     stars, coins = value(2010, 2130, 60, 120), value(2190, 2310, 60, 120)
-    if (value(90, 510, 175, 235) != f'正在探索第{info["floor"]}层'
-            or value(75, 535, 243, 293) != info["confirmed_pack"].replace(" ", "")
+    title, expected = value(75, 535, 243, 293), info["confirmed_pack"].replace(" ", "")
+    clipped = len(expected) >= 5 and title == expected[:-1]
+    if require_clipped and not clipped:
+        raise RecoveryDenied("上次拒绝与标题截断不符")
+    if clipped:
+        # A prefix never suffices. Re-read only the same frame, never a newer screenshot.
+        if screen.get("source") == "live_display" and screen.get("saved_path"):
+            path = Path(screen["saved_path"])
+        title = _map_title_crop(path) if path else ""
+    if (value(90, 510, 175, 235) != f'正在探索第{info["floor"]}层' or title != expected
             or not all(re.fullmatch("[0-9]{1,5}", v) for v in (stars, coins))
             or int(coins) > info["skill_balance"]):
         raise RecoveryDenied("商店续局的主题或地图资源不符")
@@ -1807,14 +1835,29 @@ def verify_in_place_shop_map(source, out_dir, info, initial, display, *, read_re
     _confirm_shop_map(info, initial, prior / "recover_after.png", out_dir, display)
 
 
+def _map_read_rejection(prior: Path, info: dict, *, captured: bool) -> bool:
+    failed = read_json(prior / "cycle_summary.json")
+    files = {p.name for p in prior.iterdir()}
+    allowed = {"cycle_summary.json", "cycle_review.json", "review-case.json"}
+    if captured:
+        allowed.add("recover_initial.png")
+    return (failed.get("outcome") == "recovery_denied" and failed.get("mode") == info["mode"]
+            and failed.get("team") == info["team"] and failed.get("error_detail") == "商店续局的主题或地图资源不符"
+            and files <= allowed and ("recover_initial.png" in files) == captured)
+
+
 def shop_map_origin(source, out_dir, info, initial, display, *, read_resources):
-    """Read-only validation of the original landing, including at most one failed read before any input."""
+    """Reconcile a captured, clipped title and at most one earlier legacy pre-input rejection."""
     prior = _previous_run(out_dir)
     if prior and info.get("timeout_shop_slots"):
-        failed = read_json(prior / "cycle_summary.json")
-        if (failed.get("outcome") == "recovery_denied" and failed.get("mode") == info["mode"]
-                and failed.get("team") == info["team"] and failed.get("error_detail") == "商店续局的主题或地图资源不符"
-                and {p.name for p in prior.iterdir()} <= {"cycle_summary.json", "cycle_review.json", "review-case.json"}):
+        if _map_read_rejection(prior, info, captured=True):
+            path = prior / "recover_initial.png"
+            shot, rc = inspect_screen(image_path=path, no_save=True, quiet=False)
+            if (rc or shot.get("source") != "offline_image" or not info["interrupted_at"] <= path.stat().st_mtime <= time.time()
+                    or _shop_map_values(info, shot, path=path, require_clipped=True) != _shop_map_values(info, initial)):
+                raise RecoveryDenied("截断标题的原始截图与当前地图不一致")
+            prior = _previous_run(prior)
+        if prior and _map_read_rejection(prior, info, captured=False):
             prior = _previous_run(prior)
     if (display != ":2" or not info.get("timeout_shop_slots") or not prior or _previous_run(prior) != source
             or (prior / "last_progress.json").exists() or not (current_game_start() or math.inf) <= info["started_at"]):
@@ -1841,7 +1884,7 @@ def shop_map_origin(source, out_dir, info, initial, display, *, read_resources):
         if rc or shot.get("source") != "offline_image" or shot.get("danger_flags"):
             raise RecoveryDenied("无法核对上次商店续局截图")
         if tag == "after":
-            if _shop_map_values(info, shot) != _shop_map_values(info, initial):
+            if _shop_map_values(info, shot, path=path) != _shop_map_values(info, initial):
                 raise RecoveryDenied("地图与上次续局的落点不一致")
         else:
             pos = _save_fields(info, shot, dialog=tag == "dialog")
