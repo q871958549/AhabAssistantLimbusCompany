@@ -30,6 +30,13 @@ from scripts.ops.run_mirror_cycle import _emit
 OPS = loop.ROOT / "logs" / "ops"
 
 
+def farm_profile_args(team: int, resume_args: list[str]) -> list[str]:
+    """Only this machine's explicitly prepared first rotation can start the trial."""
+    if team == 1 and "--recover-from" not in resume_args and (Path.home() / ".config/aalc/hollow-farm.enabled").is_file():
+        return ["--hollow"]
+    return []
+
+
 def next_launch(s, *, run_dir=None):
     """A timeout, missing debit, or low module balance is not a clean farm completion."""
     if (
@@ -237,7 +244,7 @@ def follow(run_dir, stamp):
     while True:
         original = read_json(run_dir / "cycle_summary.json")
         summary = recovery.recheck_exit_balance(run_dir, original)
-        if summary.get("outcome") in {"stopped_low_modules", "lobby_ocr_failed", "recovery_denied"}:
+        if summary.get("outcome") in {"stopped_low_modules", "lobby_ocr_failed", "recovery_denied", "hollow_unverified"}:
             _emit(f"保留现场 {run_dir.name} {summary.get('outcome')} {summary.get('error_detail') or ''}")
             return 0
         after_clear = (push_clear_candidate(summary)
@@ -327,6 +334,7 @@ def follow(run_dir, stamp):
                         str(team),
                         "--starlight-preset",
                         "value",
+                        *farm_profile_args(team, resume_args),
                         *resume_args,
                         "--min-modules",
                         "10",

@@ -18,6 +18,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from module.expert.battle_telemetry import iter_battles  # noqa: E402
+from module.expert.hollow_farm import FORMATION_NUMBER, HOLLOW, is_trial, order_for  # noqa: E402
 from module.expert.progress_watchdog import (  # noqa: E402
     BattleDeadlineReached,
     BattleTimeBudget,
@@ -594,11 +595,25 @@ def _display_socket_path(display: str) -> Path:
     return Path(f"/tmp/.X11-unix/X{num}")
 
 
-def _configure_mirror_team(base_team, team_num, mode):
+def _configure_mirror_team(base_team: Any, team_num: int, mode: str, *, hollow: bool = False) -> Any:
     """Apply Mirror-only overrides to a private copy. Dailies reuse the original teams."""
     team = base_team.model_copy(deep=True)
     team.team_number = team_num
-    if team_num == 2:
+    if hollow:
+        if (mode, team_num) != ("farm_hard", 1):
+            raise ValueError("空洞试跑只适用困五第一轮换位")
+        team.team_number = FORMATION_NUMBER
+        team.team_system = team.opening_items_system = 4  # Poise
+        team.opening_items = True
+        team.second_system = True
+        team.second_system_select, team.second_system_setting = 5, 1  # Sinking
+        team.sinners_be_select = 1
+        team.sinner_order = order_for(HOLLOW)
+        team.chosen_sinners = team.sinner_order.copy()
+        team.defense_for_solo = team.defense_first_round = False
+        team.avoid_skill_3 = team.prioritize_skill_3 = False
+        team.only_aggressive_fuse = team.do_not_system_fuse = False
+    elif team_num == 2:
         team.team_system = team.opening_items_system = 1  # Bleed
         team.second_system = True
         team.second_system_select = 7  # Slash on the legacy farm team
@@ -616,6 +631,27 @@ def _configure_mirror_team(base_team, team_num, mode):
     return team
 
 
+def _attach_hollow_farm(mirror: Any, out_dir: Path, notes: list[dict]) -> None:
+    from PIL import Image
+
+    from scripts.ops.inspect_screen import _run_ocr_on_image
+    from tasks.mirror.hollow_farm import HollowFarm
+
+    def image(frame: Any) -> Image.Image:
+        return frame if isinstance(frame, Image.Image) else Image.fromarray(frame[:, :, ::-1])
+
+    def record(action: str, floor: int, ego: str | None) -> None:
+        notes.append(dict(action=action, floor=floor, ego=ego))
+        _emit(f"[HOLLOW] F{floor} {ego or '-'} {action}")
+
+    def capture(tag: str, frame: Any) -> None:
+        path = out_dir / f"hollow_{tag}.png"
+        if frame is not None and not path.exists():
+            image(frame).save(path)
+
+    mirror.farm_strategy = HollowFarm(lambda f: _run_ocr_on_image(image(f), quiet=False), record, capture)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run one Mirror Dungeon cycle with module gate & telemetry.")
     parser.add_argument("--mode", choices=["farm_normal", "farm_hard", "endless_15f"], default="farm_hard")
@@ -626,6 +662,7 @@ def main() -> int:
         default="value",
     )
     parser.add_argument("--observe-gift", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument("--hollow", action="store_true", help="Use verified formation #9 on a fresh Hard 5 farm")
     parser.add_argument("--start-floor", type=int, default=0)
     parser.add_argument("--resume-in-place", action="store_true")
     parser.add_argument("--recover-from", type=Path, help="Require the same saved dungeon after an interruption")
@@ -642,6 +679,9 @@ def main() -> int:
         help="Output telemetry/screenshot directory (default: logs/ops/run_<timestamp>)",
     )
     args = parser.parse_args()
+    if args.hollow and (args.resume_in_place or args.start_floor or args.recover_from or args.display != ":2"
+                        or (args.mode, args.team, args.starlight_preset) != ("farm_hard", 1, "value")):
+        parser.error("Hollow requires a fresh isolated Hard 5 farm with team 1 and the value preset")
     if (args.check_after_loss or args.check_after_clear or args.check_after_debit) and (
         args.recover_from or args.resume_in_place or args.start_floor
         or args.mode != "farm_hard" or args.starlight_preset != "value"
@@ -930,7 +970,13 @@ def _run_cycle(args: argparse.Namespace) -> int:
 
     team_num = int(args.team)
     base_team = cfg.teams.get(str(team_num)) or cfg.teams.get("1") or next(iter(cfg.teams.values()))
-    team_setting = _configure_mirror_team(base_team, team_num, args.mode)
+    saved = read_json(args.recover_from / "cycle_summary.json") if args.recover_from else None
+    hollow = is_trial(args.mode, team_num, args.starlight_preset, explicit=getattr(args, "hollow", False),
+                      fresh=not (resume or args.resume_in_place or args.start_floor), saved=saved)
+    if (getattr(args, "hollow", False) or (saved or {}).get("farm_profile") == "hollow") and (
+            not hollow or args.display != ":2" or cfg.set_win_size != 1440):
+        raise recovery.RecoveryDenied("无法关联第九编队与本局，保留现场")
+    team_setting = _configure_mirror_team(base_team, team_num, args.mode, hollow=hollow)
 
     opening_bonus = list(_STARLIGHT_PRESETS[args.starlight_preset])
     opening_cost = 0 if resume or args.resume_in_place else sum(_STARLIGHT_BONUS_COSTS[i] * int(opening_bonus[i]) for i in range(10))
@@ -952,7 +998,17 @@ def _run_cycle(args: argparse.Namespace) -> int:
     team_setting.max_keyword_refresh = 1
     team_setting.max_normal_refresh = 2
 
-    m = Mirror(team_setting, team_num=team_num)
+    profile = {}
+    if hollow:
+        # Slot names and physical row numbers can diverge when a roster was deleted.
+        cfg.unsaved_set_value("select_team_by_order", False)
+        cfg.unsaved_set_value("fight_to_last_man", True)
+        team_setting.skill_replacement = False
+        team_setting.max_normal_refresh = team_setting.max_keyword_refresh = 0
+        profile = dict(farm_profile="hollow", formation_number=FORMATION_NUMBER, lineup_actions=[])
+    m = Mirror(team_setting, team_num=team_setting.team_number)
+    if hollow:
+        _attach_hollow_farm(m, out_dir, profile["lineup_actions"])
     m.hard_mode = args.mode != "farm_normal"
     m.endless_mode = args.mode == "endless_15f"
     m.hard_reward_eligible = m.hard_mode
@@ -1016,6 +1072,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
 
     gift_systems = [m.shop.system] + ([m.shop.second_system_select] if m.shop.second_system else [])
     provisional_summary = {
+        **profile,
         "gift_systems": gift_systems,
         "recovery": resume,
         "advisor_source": advisor_source,
@@ -1044,7 +1101,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
         provisional_summary.update(battle_events=battle_events, battle_total_time=round(m.battle_total_time, 2))
         write_json(out_dir / "cycle_summary.json", provisional_summary)
 
-    watch_battles(m, battle_events, on_record=persist_fights if args.mode == "endless_15f" else None)
+    watch_battles(m, battle_events, on_record=persist_fights if args.mode == "endless_15f" or hollow else None)
     def check_opening(value):
         if debit_balance is not None and value != debit_balance:
             raise recovery.RecoveryDenied("加护页与五层入口星芒不一致，停止选择加成")
@@ -1134,7 +1191,19 @@ def _run_cycle(args: argparse.Namespace) -> int:
         f"modules_before={modules_before} max_minutes={args.max_minutes}"
     )
     try:
-        res_ok = bool(m.run())
+        if hollow:
+            from tasks.mirror.hollow_farm import TrialStopped
+
+            try:
+                res_ok = bool(m.run())
+            except TrialStopped as exc:
+                _emit(f"[HOLLOW] {exc}")
+                provisional_summary.update(outcome="hollow_unverified", error_detail=str(exc), max_floor=m.floor,
+                                           elapsed_sec=round(time.monotonic() - run_t0, 2))
+                write_json(out_dir / "cycle_summary.json", provisional_summary)
+                return 22
+        else:
+            res_ok = bool(m.run())
         max_floor_seen = max(max_floor_seen, int(getattr(m, "floor", 0) or 0))
         if getattr(m, "oscillation_abort_reason", None):
             outcome = f"stuck_oscillation:{m.oscillation_abort_reason}"
@@ -1186,6 +1255,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
         pass
 
     summary = {
+        **profile,
         "gift_systems": gift_systems,
         "recovery": resume,
         "advisor_source": advisor_source,

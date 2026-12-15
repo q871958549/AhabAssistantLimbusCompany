@@ -1,0 +1,166 @@
+"""Inputs for the isolated Hard 5 trial. Unknown menus are left for review."""
+from __future__ import annotations
+
+import time
+from collections.abc import Callable
+from typing import Any
+
+import cv2
+import numpy as np
+
+from module.expert.hollow_farm import (
+    FELL_BULLET,
+    blocked_ui,
+    choose_lineup,
+    exact_ego_target,
+    first_attempt,
+    order_for,
+    roster_matches,
+    verified_slots,
+)
+
+
+class TrialStopped(RuntimeError):
+    """Do not navigate away from an unverified roster or battle panel."""
+
+
+class HollowFarm:
+    def __init__(self, read: Callable, record: Callable, capture: Callable):
+        self.read = read
+        self.record = record
+        self.capture = capture
+        self.ego: str | None = None
+        self.attempted = False
+        self.floor = 0
+
+    def verify_roster(self) -> None:
+        from module.automation import auto
+
+        image = auto.take_screenshot(gray=False)
+        if image is None or image.size != (2560, 1440) or not roster_matches(self.read(image)):
+            self.capture("roster_unknown", image)
+            raise TrialStopped("未确认第九编队及两名65级蜘蛛巢人格，未进入镜牢")
+        self.record("roster_verified", 0, None)
+
+    def prepare(self, floor: int, route: dict | None) -> None:
+        """Verify exact selected slots. Do not clear a retained correct formation."""
+        from module.automation import auto
+        from tasks.teams.team_formation import (
+            _find_selected_badges,
+            _map_selected_matches_to_slots,
+            read_battle_sinner_counts,
+            team_formation,
+        )
+
+        ego = choose_lineup(floor, route)
+        if not ego:
+            raise TrialStopped("未确认困五楼层，保留备战画面")
+
+        def lineup() -> tuple[set[int], int | None]:
+            if auto.take_screenshot() is None or not (anchor := auto.find_element("teams/identify_assets.png")):
+                raise TrialStopped("未能识别困五备战界面")
+            selected = _find_selected_badges(1.0)
+            slots = _map_selected_matches_to_slots(selected, anchor, 1.0)
+            if len(slots) != len(selected):
+                raise TrialStopped("无法确认所有已选罪人")
+            count, _ = read_battle_sinner_counts(1.0)
+            return slots, count
+
+        slots, count = lineup()
+        retained = verified_slots(slots, count, ego)
+        if not retained:
+            team_formation(order_for(ego), clear_first=bool(slots) or count != 0)
+            slots, count = lineup()
+        if not verified_slots(slots, count, ego):
+            self.capture("formation_unknown", auto.screenshot)
+            raise TrialStopped("实际出战位置与空洞或凶弹阵容不符")
+        self.floor, self.ego = floor, ego
+        self.record("retained" if retained else "formed", floor, ego)
+
+    def start_battle(self) -> None:
+        self.attempted = False
+
+    def play_turn(self, budget: Any) -> bool:
+        """One opportunity per encounter. Return True only after submitting the turn."""
+        if self.attempted or not self.ego or not budget:
+            return False
+        self.attempted = True
+        from module.automation import auto
+        from module.expert import extreme_battle as battle
+
+        marker = budget.last_marker
+        frame = battle._safe_color_screenshot(retries=1)
+        layout = battle._fielded_layout(frame)
+        if (not first_attempt(marker, layout, self.ego) or frame.shape[:2] != (1440, 2560)
+                or not battle._detect_orange_gear_center(frame, 1.0)):
+            self.record("bar_unconfirmed", self.floor, self.ego)
+            self.capture("bar", frame)
+            return False
+
+        # Lock in ordinary targeting first. Replacing the lower action happens after Win Rate.
+        auto.key_press("p")
+        time.sleep(.35)
+        current = battle._safe_color_screenshot(retries=1)
+        if battle._fielded_layout(current) != layout or not battle._detect_orange_gear_center(current, 1.0):
+            raise TrialStopped("自动选牌后未确认相同战斗栏")
+        for index in range(2 if self.ego == FELL_BULLET else 1):
+            x = round(battle._LATTICE_CENTER_1440 + (index - (len(layout) - 1) / 2) * battle._LATTICE_PITCH_1440)
+            battle._long_press_portrait(x, battle._SLOT_PORTRAIT_Y_1440, .65)
+            time.sleep(.35)
+            wheel = battle._safe_color_screenshot(retries=1)
+            self.capture(f"wheel_{self.ego}_{index}", wheel)
+            if wheel is None:
+                raise TrialStopped("未读到轮盘画面")
+            rows = self.read(wheel)
+            if blocked_ui(rows):
+                raise TrialStopped("轮盘出现未核实的提示，保持原界面")
+            if not any("侵蚀" in r["text"] or "更多信息" in r["text"] for r in rows):
+                if battle._fielded_layout(wheel) == layout and battle._detect_orange_gear_center(wheel, 1.0):
+                    break
+                raise TrialStopped("轮盘和战斗栏均未确认")
+            target = exact_ego_target(rows, self.ego)
+            if not target:
+                battle._dismiss_ego_wheel_if_open(wheel, 1.0, known_open=True)
+                if not self._ready(battle, layout):
+                    raise TrialStopped("无法确认已回选牌界面")
+                continue
+
+            self.record("hold_attempt", self.floor, self.ego)
+            battle._long_press_portrait(*target, .8)
+            time.sleep(.4)
+            after = battle._safe_color_screenshot(retries=1)
+            self.capture(f"held_{self.ego}", after)
+            if after is None:
+                raise TrialStopped("长按后未获得画面")
+            if battle._is_ego_wheel_open(after)[0]:
+                if blocked_ui(self.read(after)):
+                    raise TrialStopped("长按后出现未核实提示")
+                battle._dismiss_ego_wheel_if_open(after, 1.0, known_open=True)
+                break
+            if battle._fielded_layout(after) != layout:
+                raise TrialStopped("长按后未确认原战斗栏")
+            # A changed skill graphic is evidence of a change, never proof of corrosion or damage.
+            if lower_slot_changed(current, after, x):
+                self.record("skill_changed", self.floor, self.ego)
+                battle._ensure_ego_slot_chained(x, 1.0)
+            break
+        if not self._ready(battle, layout):
+            raise TrialStopped("未确认困五选牌界面，停止提交")
+        auto.key_press("enter")
+        self.record("submitted", self.floor, self.ego)
+        return True
+
+    @staticmethod
+    def _ready(battle: Any, layout: list[bool]) -> bool:
+        frame = battle._safe_color_screenshot(retries=1)
+        return bool(frame is not None and battle._fielded_layout(frame) == layout
+                    and battle._detect_orange_gear_center(frame, 1.0) and not battle._is_ego_wheel_open(frame)[0])
+
+
+def lower_slot_changed(before: np.ndarray, after: np.ndarray, x: int) -> bool:
+    """Compare the lower skill art at 1440p. Ignore small animation differences."""
+    if before.shape != after.shape or before.shape[:2] != (1440, 2560) or not 100 < x < 2460:
+        return False
+    region = np.s_[1090:1190, x-50:x+50]
+    diff = cv2.absdiff(before[region], after[region])
+    return bool((diff.mean(axis=2) > 32).mean() > .4)

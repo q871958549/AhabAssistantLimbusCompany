@@ -623,6 +623,9 @@ class Mirror:
                     )
                     elapsed += fb_elapsed
         else:
+            trial = getattr(self, "farm_strategy", None)
+            if trial:
+                trial.start_battle()
             _, elapsed = self._time_call(
                 battle.fight,
                 avoid_skill_3=self.avoid_skill_3,
@@ -631,6 +634,7 @@ class Mirror:
                 defense_for_solo_state=self.defense_for_solo_state,
                 on_turn_progress=self._on_battle_turn_progress,
                 turn_budget=getattr(self, "_battle_budget", None),
+                **({"opening_action": trial.play_turn} if trial else {}),
             )
         self.battle_total_time += elapsed
         if advisor is not None and advisor.is_enabled:
@@ -1190,7 +1194,12 @@ class Mirror:
             # 战斗配队的情况
             if auto.find_element("teams/identify_assets.png"):
                 # 如果第一次启动脚本，还没进行编队，就先编队
-                if self.first_battle:
+                trial = getattr(self, "farm_strategy", None)
+                if trial:
+                    routes = self.expert_advisor.decision_ledger.floors.get(self.floor, {}).get("routes", [])
+                    trial.prepare(self.floor, routes[-1] if routes else None)
+                    self.first_battle = False
+                elif self.first_battle:
                     t0 = time.time()
                     team_formation(self.sinner_team)
                     tf_dt = time.time() - t0
@@ -2000,15 +2009,22 @@ class Mirror:
                     return
 
     def select_mirror_team(self):
+        trial = getattr(self, "farm_strategy", None)
         chance_to_select_team = 5
         while not select_battle_team(self.team_number):
+            if trial:
+                from tasks.mirror.hollow_farm import TrialStopped
+
+                raise TrialStopped("未核实第九编队名称，未提交队伍")
             chance_to_select_team -= 1
             if chance_to_select_team < 0:
                 log.error("无法寻得队伍")
                 raise unableToFindTeamError("无法寻得队伍，请检查队伍名称是否为默认名称")
         # 加载编队码（如果启用）
         team_setting = cfg.config.teams.get(str(self.team_order))
-        if team_setting and team_setting.use_team_code and team_setting.team_code:
+        if trial:
+            trial.verify_roster()
+        elif team_setting and team_setting.use_team_code and team_setting.team_code:
             if not load_team_code_in_game(team_setting.team_code):
                 log.warning("编队码加载失败，继续使用当前队伍配置")
         loop_count = 30

@@ -360,6 +360,7 @@ class Battle:
         prioritize_skill_3=False,
         on_turn_progress: Optional[Callable[[int, str, str], None]] = None,
         turn_budget=None,
+        opening_action: Callable | None = None,
     ):
         turn_cb = on_turn_progress or getattr(self, "on_turn_progress", None)
         battle_turn = 0
@@ -674,7 +675,8 @@ class Battle:
                         except Exception as exc:
                             log.debug(f"[Battle] Missing turn evidence: {exc}")
 
-                perform_battle_operation()
+                if not (opening_action and is_new_turn and opening_action(turn_budget)):
+                    perform_battle_operation()
                 chance = self.INIT_CHANCE
                 fail_count = 0
                 first_turn = False

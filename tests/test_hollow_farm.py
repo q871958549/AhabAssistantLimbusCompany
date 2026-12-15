@@ -1,0 +1,263 @@
+"""Contracts for the roster-specific Hard 5 trial. No desktop bindings."""
+from __future__ import annotations
+
+import pytest
+
+from module.expert.hollow_farm import (
+    FELL_BULLET,
+    HOLLOW,
+    choose_lineup,
+    exact_ego_target,
+    is_trial,
+    order_for,
+    verified_slots,
+)
+
+
+@pytest.mark.parametrize("mode,team,preset,expected", [
+    ("endless_15f", 2, "full_3", False), ("farm_hard", 1, "value", True),
+    ("farm_hard", 2, "value", False), ("farm_normal", 1, "value", False),
+    ("farm_hard", 1, "full_3", False),
+])
+def test_profile_uses_only_the_first_farm_rotation(mode, team, preset, expected):
+    assert is_trial(mode, team, preset, explicit=True, fresh=True, saved=None) is expected
+    assert not is_trial(mode, team, preset, explicit=False, fresh=True, saved=None)
+    assert not is_trial(mode, team, preset, explicit=True, fresh=False, saved={})
+    assert not is_trial(mode, team, preset, explicit=True, fresh=False,
+                        saved={"farm_profile": "hollow", "formation_number": 1})
+
+
+def test_existing_dungeon_never_inherits_a_different_profile():
+    saved = dict(farm_profile="hollow", formation_number=9, mode="farm_hard", team=1, starlight_preset="value")
+    assert is_trial("farm_hard", 1, "value", explicit=False, fresh=False, saved=saved)
+    assert not is_trial("farm_hard", 1, "value", explicit=True, fresh=False, saved=dict(saved, team=2))
+
+
+@pytest.mark.parametrize("floor,kind,picked", [
+    (1, "normal_battle", HOLLOW), (3, "boss", HOLLOW), (4, "boss", FELL_BULLET),
+    (5, "boss", FELL_BULLET), (5, "normal_battle", HOLLOW),
+])
+def test_lineup_is_based_on_the_entered_node(floor, kind, picked):
+    route = dict(direction="M", available={"M": kind}, enter_clicked=True, path=[kind, "boss"])
+    assert choose_lineup(floor, route) == picked
+    assert choose_lineup(floor, dict(route, enter_clicked=False)) == HOLLOW
+    assert choose_lineup(floor, dict(route, available={"M": "normal_battle"})) == HOLLOW
+    assert choose_lineup(5, None) == HOLLOW
+    assert choose_lineup(6, None) is None
+
+
+def test_reuse_verified_slots_without_resetting():
+    assert order_for(HOLLOW) == [0, 1] + [0] * 10
+    assert order_for(FELL_BULLET) == [1, 0, 0, 0, 2] + [0] * 7
+    assert verified_slots({1}, 1, HOLLOW)
+    assert verified_slots({0, 4}, 2, FELL_BULLET)
+    assert not verified_slots({1}, 2, HOLLOW)
+    assert not verified_slots({0}, 2, FELL_BULLET)
+    assert not verified_slots({0, 4, 6}, 2, FELL_BULLET)
+
+
+@pytest.mark.parametrize("fault", [None, "base", "text", "name", "duplicate", "score", "info", "locked"])
+def test_only_the_named_card_can_be_held(fault):
+    rows = [dict(text="侵蚀概率", cx=1100, cy=356, score=.98),
+            dict(text="表象放射器", cx=1000, cy=722, score=.99),
+            dict(text="空洞", cx=1510, cy=722, score=.98)]
+    if fault == "base":
+        rows.pop()
+    if fault == "text":
+        rows[-1]["text"] = "使用空洞"
+    if fault == "name":
+        rows[-1]["text"] = "凶弹"
+    if fault == "duplicate":
+        rows.append(dict(rows[-1]))
+    if fault == "score":
+        rows[-1]["score"] = .6
+    if fault == "info":
+        rows[0]["text"] = "技能"
+    if fault == "locked":
+        rows.append(dict(text="资源不足", cx=1500, cy=624, score=.98))
+    assert exact_ego_target(rows, HOLLOW) == (None if fault else (1510, 420))
+    assert exact_ego_target(rows, FELL_BULLET) is None
+
+
+def test_team_guard_checks_active_header_and_ordered_identities():
+    from module.expert.hollow_farm import roster_matches
+
+    rows = [dict(text=t, cx=x, cy=y, score=.96) for t, x, y in (
+        ("编队 #9", 500, 246), ("食指父辈", 632, 617), ("环指子辈", 893, 622),
+        ("LV.65", 640, 575), ("LV.65", 915, 577)
+    )]
+    assert roster_matches(rows)
+    confirm = dict(text="确认", cx=2290, cy=1170, score=.99)
+    assert roster_matches([dict(rows[0], cx=254, cy=530), *rows[1:], confirm])
+    assert not roster_matches([*rows, dict(confirm, cx=1410, cy=850)])
+    assert not roster_matches([dict(rows[0], text="编队#90"), *rows[1:]])
+    assert not roster_matches([dict(rows[0], cy=800), *rows[1:]])
+    assert not roster_matches([dict(r, cx=990) if r["text"] == "食指父辈" else r for r in rows])
+    assert not roster_matches(rows[:-1])
+
+
+def test_ego_unknown_confidence_and_modals_are_not_clickable():
+    from module.expert.hollow_farm import blocked_ui
+
+    rows = [dict(text=t, cx=x, cy=y, score=score) for t, x, y, score in (
+        ("侵蚀概率", 1010, 346, .95), ("乌瞰刀", 1030, 720, .95), ("凶弹", 1480, 722, None)
+    )]
+    assert not exact_ego_target(rows, FELL_BULLET)
+    rows[2]["score"] = .96
+    assert exact_ego_target(rows, FELL_BULLET) == (1480, 420)
+    assert blocked_ui(rows + [dict(text="是否继续")])
+    assert blocked_ui(rows + [dict(text="CONNECTING")])
+    assert not blocked_ui(rows)
+
+
+def test_same_turn_is_not_overclocked_twice():
+    from module.expert.hollow_farm import first_attempt
+
+    assert not first_attempt(None, [], None)
+    assert first_attempt((1, 3, 1), [True], HOLLOW)
+    assert first_attempt((1, 1, 1), [True, True], FELL_BULLET)
+    assert not first_attempt((1, 1, 1), [True, True], HOLLOW)
+    assert not first_attempt((1, 1, 1), [True], FELL_BULLET)
+    assert not first_attempt((1, 1, 2), [True], HOLLOW)
+    assert not first_attempt((1, 1, 1), [True, False, True], FELL_BULLET)
+
+
+def test_farm_flag_is_local_and_preserves_resume_and_alternate_team(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from scripts.ops.farm_chain import farm_profile_args
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    assert farm_profile_args(1, []) == []
+    marker = tmp_path / ".config/aalc/hollow-farm.enabled"
+    marker.parent.mkdir(parents=True)
+    marker.touch()
+    assert farm_profile_args(1, ["--check-after-clear", "previous"]) == ["--hollow"]
+    assert farm_profile_args(1, ["--recover-from", "previous"]) == []
+    assert farm_profile_args(2, []) == []
+
+
+def test_farm_config_only_mutates_a_private_copy():
+    from types import SimpleNamespace
+
+    from scripts.ops.run_mirror_cycle import _configure_mirror_team
+
+    original = SimpleNamespace(team_number=1, team_system=0)
+    original.model_copy = lambda deep: SimpleNamespace(**vars(original))
+    settings = _configure_mirror_team(original, 1, "farm_hard", hollow=True)
+    assert settings.team_number == 9 and original.team_number == 1
+    assert settings.team_system == 4 and settings.second_system_select == 5
+    assert settings.sinner_order == order_for(HOLLOW) and original.team_system == 0
+    with pytest.raises(ValueError):
+        _configure_mirror_team(original, 2, "endless_15f", hollow=True)
+
+
+@pytest.mark.parametrize("case", ["solo", "boss", "missing", "modal", "same", "partial", "unknown"])
+def test_turn_does_not_repress_or_claim_a_cast(monkeypatch, case):
+    import sys
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from module import expert
+    from tasks.mirror import hollow_farm as trial
+
+    observed = []
+    keys, presses = [], []
+    monkeypatch.setattr(trial, "time", SimpleNamespace(sleep=lambda seconds: None))
+    monkeypatch.setitem(sys.modules, "module.automation", SimpleNamespace(auto=SimpleNamespace(key_press=keys.append)))
+    frame = np.zeros((1440, 2560, 3), np.uint8)
+    changed = frame.copy()
+    if case != "same":
+        changed[1090:1190, 1000:1450] = 180
+    wheel = frame.copy()
+    shots = iter([frame, frame, wheel, changed, frame])
+    layout = [True, True] if case == "boss" else [True]
+    if case == "partial":
+        layout = None
+    fake = SimpleNamespace(
+        _safe_color_screenshot=lambda retries: next(shots),
+        _fielded_layout=lambda image: layout,
+        _detect_orange_gear_center=lambda image, scale: (1840, 1200),
+        _LATTICE_CENTER_1440=1206.5, _LATTICE_PITCH_1440=162.125, _SLOT_PORTRAIT_Y_1440=1305,
+        _long_press_portrait=lambda x, y, sec: presses.append((x, y)),
+        _is_ego_wheel_open=lambda image: (image is wheel, ""),
+        _dismiss_ego_wheel_if_open=lambda *a, **kw: True,
+        _ensure_ego_slot_chained=lambda *a: True,
+    )
+    monkeypatch.setattr(expert, "extreme_battle", fake, raising=False)
+    ego = FELL_BULLET if case == "boss" else HOLLOW
+    rows = [dict(text=t, cx=x, cy=y, score=.99) for t, x, y in (
+        ("侵蚀概率", 1120, 320), ("乌瞰刀" if case == "boss" else "表象放射器", 1050, 718), (ego, 1500, 725))]
+    if case == "missing":
+        rows.pop()
+    if case == "modal":
+        rows.append(dict(text="确认购买", cx=1400, cy=780, score=.98))
+    ctrl = trial.HollowFarm(lambda image: rows, lambda action, *a: observed.append(action), lambda *a: None)
+    ctrl.ego = ego
+    ctrl.start_battle()
+    budget = SimpleNamespace(last_marker=None if case == "unknown" else (1, 1, 1))
+    if case == "modal":
+        with pytest.raises(trial.TrialStopped):
+            ctrl.play_turn(budget)
+        assert keys == ["p"] and len(presses) == 1
+    elif case in ("partial", "unknown"):
+        assert not ctrl.play_turn(budget) and not keys and not presses
+    else:
+        assert ctrl.play_turn(budget)
+        assert keys == ["p", "enter"]
+        assert len(presses) == (1 if case == "missing" else 2)
+        assert ("skill_changed" in observed) == (case in ("boss", "solo"))
+    assert not ctrl.play_turn(budget)
+    assert keys.count("enter") <= 1
+    assert "cast" not in observed
+
+
+def test_review_differentiates_a_hold_and_a_visual_change():
+    from scripts.ops.mirror_report import analyze
+
+    rows = [dict(action=a, floor=1, ego=HOLLOW) for a in ("formed", "hold_attempt", "submitted", "retained")]
+    summary = dict(farm_profile="hollow", formation_number=9, lineup_actions=rows)
+    report = analyze(summary, [])
+    assert report["farm_trial"]["retained"] == 1
+    assert report["farm_trial"][HOLLOW] == {"hold_attempt": 1, "skill_changed": 0}
+    assert report["farm_trial"][FELL_BULLET]["hold_attempt"] == 0
+    assert "farm_trial" not in analyze({}, [])
+
+
+@pytest.mark.parametrize("state", ["retained", "change", "missing", "partial", "unmatched"])
+def test_verified_formation_is_reused_and_badges_must_agree(monkeypatch, state):
+    import sys
+    from types import SimpleNamespace
+
+    from tasks.mirror import hollow_farm as trial
+
+    calls, notes = [], []
+    slots = {1} if state == "retained" else {0}
+    counts = [1, 1 if state != "partial" else 2]
+    auto = SimpleNamespace(take_screenshot=lambda: True, screenshot=None, find_element=lambda *a: (2400, 100))
+    monkeypatch.setitem(sys.modules, "module.automation", SimpleNamespace(auto=auto))
+
+    def deploy(order, clear_first):
+        calls.append((order, clear_first))
+        if state == "change":
+            slots.clear()
+            slots.add(1)
+        elif state == "partial":
+            slots.add(1)
+
+    fake = SimpleNamespace(
+        _find_selected_badges=lambda scale: list(slots),
+        _map_selected_matches_to_slots=lambda matches, anchor, scale: set() if state == "unmatched" else set(matches),
+        read_battle_sinner_counts=lambda scale: (counts.pop(0), 7), team_formation=deploy,
+    )
+    monkeypatch.setitem(sys.modules, "tasks.teams.team_formation", fake)
+    ctrl = trial.HollowFarm(None, lambda *a: notes.append(a), lambda *a: None)
+    if state in ("retained", "change"):
+        ctrl.prepare(2, None)
+        assert notes == [("retained" if state == "retained" else "formed", 2, HOLLOW)]
+    else:
+        with pytest.raises(trial.TrialStopped):
+            ctrl.prepare(2, None)
+        assert not notes
+    assert calls == ([] if state in ("retained", "unmatched") else [(order_for(HOLLOW), True)])

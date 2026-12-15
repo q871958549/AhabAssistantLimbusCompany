@@ -111,6 +111,23 @@ def settlement_timing(run: Path, summary: dict, heartbeat: dict | None = None) -
         return {}
 
 
+def _farm_trial(summary: dict) -> dict:
+    from module.expert.hollow_farm import FELL_BULLET, HOLLOW
+
+    actions = summary.get("lineup_actions")
+    if summary.get("farm_profile") != "hollow" or not isinstance(actions, list):
+        return {}
+    rows = [r for r in actions if isinstance(r, dict)]
+    counts = {
+        ego: {action: sum(r.get("action") == action and r.get("ego") == ego for r in rows)
+              for action in ("hold_attempt", "skill_changed")}
+        for ego in (HOLLOW, FELL_BULLET)
+    }
+    return {**counts, "formation_number": summary.get("formation_number"),
+            "retained": sum(r.get("action") == "retained" for r in rows),
+            "bar_unconfirmed": sum(r.get("action") == "bar_unconfirmed" for r in rows)}
+
+
 def analyze(summary: dict, decisions: list[dict], *, settlement: dict | None = None) -> dict:
     elapsed = summary.get("elapsed_sec") or 0
     stale = summary.get("outcome") == "stuck_stale_heartbeat"
@@ -182,7 +199,13 @@ def analyze(summary: dict, decisions: list[dict], *, settlement: dict | None = N
         notes.append("缺少逐战记录，不能据此判定未发生重试。")
     if telemetry.get("defeats"):
         notes.append(f"战斗控制器记录了 {telemetry['defeats']} 次战败，战后人数读取不改变这一结果。")
+    trial = _farm_trial(summary)
+    if trial:
+        notes.append(f"沿用正确出战队列 {trial['retained']} 次，未核实操作栏 {trial['bar_unconfirmed']} 次。"
+                     "长按和技能图标变化分别记录，均不计作已施放。")
     return {
+        **({"farm_trial": trial} if trial else {}),
+        **({"gift_systems": summary["gift_systems"]} if summary.get("gift_systems") else {}),
         "outcome": summary.get("outcome"),
         "mode": summary.get("mode"),
         "team": summary.get("team"),

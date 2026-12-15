@@ -1,0 +1,100 @@
+"""Pure rules for the optional Hollow / Fell Bullet Hard 5 lineup."""
+from __future__ import annotations
+
+HOLLOW = "空洞"
+FELL_BULLET = "凶弹"
+FORMATION_NUMBER = 9
+_OWNERS = {HOLLOW: (1,), FELL_BULLET: (0, 4)}
+_BASE = {HOLLOW: "表象放射器", FELL_BULLET: "乌瞰刀"}
+
+
+def is_trial(mode: str, team: int, preset: str, *, explicit: bool, fresh: bool, saved: dict | None) -> bool:
+    """Keep the alternate farm, the resource gate and existing saves independent of the trial."""
+    if (mode, team, preset) != ("farm_hard", 1, "value"):
+        return False
+    if fresh:
+        return explicit and saved is None
+    return bool(saved and saved.get("farm_profile") == "hollow" and saved.get("formation_number") == FORMATION_NUMBER
+                and (saved.get("mode"), saved.get("team"), saved.get("starlight_preset")) == (mode, team, preset))
+
+
+def choose_lineup(floor: int, route: dict | None) -> str | None:
+    if type(floor) is not int or not 1 <= floor <= 5:
+        return None
+    if floor >= 4 and route and route.get("enter_clicked") is True:
+        direction = route.get("direction")
+        if (direction in ("U", "M", "D") and (route.get("available") or {}).get(direction) == "boss"
+                and (route.get("path") or [])[:1] == ["boss"]):
+            return FELL_BULLET
+    return HOLLOW
+
+
+def order_for(ego: str) -> list[int]:
+    order = [0] * 12
+    for rank, slot in enumerate(_OWNERS[ego], 1):
+        order[slot] = rank
+    return order
+
+
+def verified_slots(slots: set[int], count: int | None, ego: str) -> bool:
+    expected = set(_OWNERS[ego])
+    return slots == expected and count in (None, len(expected))
+
+
+def exact_ego_target(rows: list[dict], ego: str) -> tuple[int, int] | None:
+    """The 1440p wheel shows names on a band below the art. Require a matching base and one other card."""
+    if ego not in _BASE:
+        return None
+    texts = [row["text"].replace(" ", "") for row in rows]
+    if not any("侵蚀" in t or "更多信息" in t for t in texts):
+        return None
+    if any(word in "".join(texts) for word in ("不足", "无法", "取消", "放弃", "购买", "确认", "重试", "终止")):
+        return None
+
+    def centers(name: str) -> list[int]:
+        return [row["cx"] for row, text in zip(rows, texts) if text == name and (row.get("score") or 0) >= .90
+                and 580 <= row["cy"] <= 825 and 320 <= row["cx"] <= 2240]
+
+    base, named = centers(_BASE[ego]), centers(ego)
+    if len(base) != 1 or len(named) != 1 or abs(base[0] - named[0]) < 270:
+        return None
+    return named[0], 420
+
+
+def blocked_ui(rows: list[dict]) -> bool:
+    text = "".join(row["text"] for row in rows).replace(" ", "").upper()
+    return any(word in text for word in ("是否", "确认", "确定", "取消", "放弃", "购买", "终止", "服务器", "重试", "CONNECTING"))
+
+
+def roster_matches(rows: list[dict]) -> bool:
+    """Check the active title separately from names in the drop-down, at 2560x1440."""
+    # The deployment confirmation is a regular button in the lower right, outside any modal.
+    if blocked_ui([r for r in rows if not (r["text"] == "确认" and 2180 < r["cx"] < 2410
+                                            and 1110 < r["cy"] < 1250 and (r.get("score") or 0) >= .9)]):
+        return False
+    headers = [row for row in rows if row["text"].replace(" ", "") == f"编队#{FORMATION_NUMBER}"
+               and ((280 < row["cx"] < 1020 and 110 < row["cy"] < 402)
+                    or (90 < row["cx"] < 440 and 280 < row["cy"] < 765))
+               and (row.get("score") or 0) >= .9]
+    if len(headers) != 1:
+        return False
+    cards = [r for r in rows if 395 <= r["cx"] <= 1180 and 270 <= r["cy"] <= 825 and (r.get("score") or 0) >= .83]
+    for name in ("食指父辈", "环指子辈"):
+        matches = [r for r in cards if name in r["text"].replace(" ", "")]
+        if len(matches) != 1:
+            return False
+        center = matches[0]["cx"]
+        if name == "食指父辈":
+            left = center
+        elif not 210 <= center - left <= 320:
+            return False
+        if not any(abs(r["cx"] - center) < 90 and r["text"].upper().replace(" ", "").replace(".", "") == "LV65"
+                   for r in cards):
+            return False
+    return True
+
+
+def first_attempt(marker: tuple[int, int, int] | None, layout: list[bool] | None, ego: str | None) -> bool:
+    """Only the opening turn, before bonus actions, has a predictable one- or two-person bar."""
+    return bool(ego in _OWNERS and marker and marker[0] == 1 and marker[2] == 1
+                and layout == [True] * len(_OWNERS[ego]))
