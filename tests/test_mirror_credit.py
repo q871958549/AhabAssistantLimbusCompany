@@ -307,6 +307,35 @@ def test_reject_incomplete_or_unrelated_full_boost_handoff(full_handoff, issue):
     assert not group["confirmed_net_starlight"] and not state.exists()
 
 
+def test_shared_rotation_keeps_formations_and_dual_systems_separate(tmp_path):
+    base = dict(mode="farm_hard", team=1, max_floor=5, outcome="completed", modules_before=40,
+                modules_after=35, starlight_preset="value", entry_starlight=500, elapsed_sec=3600,
+                starlight_after=600)
+    trial = dict(farm_profile="hollow", formation_number=9, gift_systems=["poise", "sinking"])
+    push = dict(mode="endless_15f", team=2, max_floor=12, starlight_preset="full_3",
+                outcome="timeout", modules_after=None, starlight_after=None)
+    for n, extras in enumerate([
+        {}, dict(trial, elapsed_sec=1800, starlight_after=620),
+        dict(trial, elapsed_sec=900, outcome="timeout", modules_after=None, starlight_after=None),
+        dict(trial, formation_number=8), dict(gift_systems=trial["gift_systems"]),
+        push, dict(push, gift_systems=["bleed", "slash"]), dict(push, gift_systems=["bleed", "charge"]),
+        dict(push, gift_systems=[["bleed"], "charge"]),
+    ]):
+        run = tmp_path / f"farm_{n}"
+        write_json(run / "cycle_summary.json", base | extras)
+        write_json(run / "last_progress.json", dict(started_at=100 + n * 4000))
+    groups = validation.compare(tmp_path, [dict(start=1, end=50000, renderer="Direct3D 11")])
+    assert len(groups) == 8
+    assert groups[0]["net_starlight_per_hour"] == 100
+    row, = [b for b in groups if b.get("formation_number") == 9]
+    assert row["team"] == 1 and row["farm_profile"] == "hollow"
+    assert row["segments"] == 2 and row["full_clear_sec"] == [1800] and row["timeouts"] == 1
+    assert row["net_starlight_per_hour"] == 160
+    assert all("entry_to_entry" not in b for b in groups)
+    dual, = [b for b in groups if b.get("gift_systems") == ["bleed", "charge"]]
+    assert dual["segments"] == 1
+
+
 def test_full_credit_requires_four_frames_and_keeps_original_report(pair, monkeypatch):
     previous, current, images, window, state = pair
     source = (previous / "cycle_summary.json").read_bytes()
@@ -316,6 +345,11 @@ def test_full_credit_requires_four_frames_and_keeps_original_report(pair, monkey
     interval, = window["verified_farm_sequences"]
     assert interval["elapsed_sec"] == 562 and interval["resumed_settlements"] == 0
     assert interval["net_starlight_per_hour"] == round(3600 * 100 / 562, 2)
+    whole = group["entry_to_entry"]
+    assert whole["net_starlight_per_hour"] == interval["net_starlight_per_hour"]
+    assert whole["elapsed_sec"] == 562 and whole["net_starlight"] == 100
+    assert whole["settlements"] == 1 and not whole["resumed_settlements"]
+    assert whole["runs"] == interval["runs"]
     assert not state.exists()
     assert credit.farm_credit(previous, current, window, state, save=True) == 100
     monkeypatch.setattr(credit, "_ocr", lambda path: pytest.fail("stable evidence should not repeat OCR"))
@@ -413,6 +447,32 @@ def shop_resume(pair):
     return source, run, following, images, window, state
 
 
+@pytest.mark.parametrize("change", ["profile", "formation", "systems", "malformed", "resolution"])
+def test_recovery_with_changed_strategy_keeps_payout_out_of_lineup_comparison(shop_resume, change):
+    source, run, following, images, window, state = shop_resume
+    if change == "resolution":
+        Image.new("L", (160, 90)).save(source / "lobby_before.png")
+    else:
+        extra = {"profile": dict(farm_profile="hollow"), "formation": dict(formation_number=9),
+                 "systems": dict(gift_systems=["poise", "sinking"]), "malformed": dict(formation_number=True)}
+        path = run / "cycle_summary.json"
+        stamp = path.stat().st_mtime_ns
+        write_json(path, read_json(path) | extra[change])
+        os.utime(path, ns=(stamp, stamp))
+    groups = validation.compare(source.parent, [window])
+    assert not any("entry_to_entry" in g for g in groups)
+    assert window["verified_farm_sequences"][0]["net_starlight"] == 100
+
+
+def test_per_strategy_rate_weights_complete_intervals_by_wall_time():
+    first = dict(source="a", run="a", team=1, opened=10, reopened=610, delta=123)
+    second = dict(source="b", run="b2", team=1, opened=2200, reopened=4000, delta=-10)
+    rate = validation._entry_to_entry([second, first])
+    assert rate["settlements"] == 2 and rate["resumed_settlements"] == 1
+    assert rate["net_starlight_per_hour"] == round(3600 * 113 / 2400, 2)
+    assert [r["run"] for r in rate["runs"]] == ["a", "b2"]
+
+
 def test_shop_recovery_credits_verified_reward_once_and_excludes_tail_from_rates(shop_resume):
     source, run, following, images, window, state = shop_resume
     a, b = validation.compare(source.parent, [window], save_credit=True)
@@ -425,6 +485,10 @@ def test_shop_recovery_credits_verified_reward_once_and_excludes_tail_from_rates
     interval, = window["verified_farm_sequences"]
     assert interval["resumed_settlements"] == 1 and interval["elapsed_sec"] == 562
     assert interval["runs"] == [dict(source=source.name, run=run.name, team=2, elapsed_sec=562, net_starlight=100)]
+    assert "entry_to_entry" not in a
+    assert b["entry_to_entry"]["resumed_settlements"] == 1
+    assert b["entry_to_entry"]["elapsed_sec"] == 562
+    assert b["entry_to_entry"]["net_starlight_per_hour"] == round(3600 * 100 / 562, 2)
     assert read_json(state / run.name / "verified_credit.json")["source"] == source.name
     assert credit.farm_credit(run, following, window, state) is None
     (run / "recovery.json").unlink()

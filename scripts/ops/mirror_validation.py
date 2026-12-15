@@ -207,6 +207,51 @@ def _prior_rosters(summary, started, history):
     return sum(r["post_alive"] is not None for r in rows), count
 
 
+def _strategy(summary):
+    """A rotation slot can run different formations and gift strategies across builds."""
+    fields = {}
+    for name in ("farm_profile", "formation_number", "gift_systems", "starlight_preset"):
+        value = summary.get(name)
+        if value is None:
+            continue
+        if name == "gift_systems":
+            valid = isinstance(value, list) and value and all(isinstance(v, str) and v.strip() for v in value)
+        elif name == "formation_number":
+            valid = type(value) is int and value > 0
+        else:
+            valid = isinstance(value, str) and value.strip()
+        fields[name] = value if valid else None
+    return fields
+
+
+def _same_farm_strategy(row, paths, index, strategy, size):
+    """The receipt links adjacent saves. Check each segment before crediting a specific setup."""
+    if row["cost"] != 5 or row["reopened"] <= row["opened"] or None in strategy.values():
+        return False
+    while paths[index].parent.name != row["source"]:
+        if not index:
+            return False
+        index -= 1
+        if _strategy(read_json(paths[index])) != strategy or resolution(paths[index].parent) != size:
+            return False
+    return True
+
+
+def _interval_run(row):
+    return dict(source=row["source"], run=row["run"], team=row["team"],
+                elapsed_sec=round(row["reopened"] - row["opened"], 2), net_starlight=row["delta"])
+
+
+def _entry_to_entry(intervals):
+    """Pool only verified intervals for this configuration, including the time between controllers."""
+    rows = sorted(intervals, key=lambda item: item["opened"])
+    seconds = sum(r["reopened"] - r["opened"] for r in rows)
+    net = sum(r["delta"] for r in rows)
+    return dict(runs=[_interval_run(r) for r in rows], elapsed_sec=round(seconds, 2), settlements=len(rows),
+                resumed_settlements=sum(r["run"] != r["source"] for r in rows), net_starlight=net,
+                net_starlight_per_hour=round(3600 * net / seconds, 2))
+
+
 def _farm_sequences(intervals):
     """Time consecutive paid clears including recovery, idle and handoff time.
 
@@ -222,8 +267,7 @@ def _farm_sequences(intervals):
         if first != last:
             sequences.append(dict(start=row["opened"], opening=row["opening"], runs=[]))
         seq = sequences[-1]
-        seq["runs"].append(dict(source=row["source"], run=row["run"], team=row["team"],
-                                elapsed_sec=round(row["reopened"] - row["opened"], 2), net_starlight=row["delta"]))
+        seq["runs"].append(_interval_run(row))
         seq.update(end=row["reopened"], closing=row["closing"], following=row["following"])
         last = (row["following"], row["reopened"], row["closing"], row["next_hash"])
     for seq in sequences:
@@ -238,12 +282,13 @@ def _farm_sequences(intervals):
 
 
 def compare(ops, windows, *, save_credit=False, history_path=None):
-    """Group wall time by renderer, mode, team, floor, and actual captured resolution."""
+    """Group by renderer, mode, rotation, floor, captured resolution and recorded strategy."""
     for window in windows:
         window.pop("last_mirror_observation", None)
         window.pop("recoveries", None)
         window.pop("verified_farm_sequences", None)
     intervals = {id(w): [] for w in windows}
+    by_strategy = {}
     grouped = {}
     history = None
     def launch_order(path):
@@ -281,7 +326,9 @@ def compare(ops, windows, *, save_credit=False, history_path=None):
         duration = s.get("elapsed_sec") or 0
         if not duration:
             continue
-        key = (w["renderer"], s.get("mode"), s.get("team"), s.get("max_floor"), resolution(run))
+        strategy = _strategy(s)
+        key = (w["renderer"], s.get("mode"), s.get("team"), s.get("max_floor"), resolution(run),
+               json.dumps(strategy, sort_keys=True))
         b = grouped.setdefault(
             key,
             dict(
@@ -290,6 +337,7 @@ def compare(ops, windows, *, save_credit=False, history_path=None):
                 team=key[2],
                 floor=key[3],
                 resolution=key[4],
+                **strategy,
                 segments=0,
                 settlements=0,
                 resumed_settlements=0,
@@ -361,9 +409,9 @@ def compare(ops, windows, *, save_credit=False, history_path=None):
                 if not resumed:
                     b["full_clear_sec"].append(duration)
             net = None
+            proof = debit
             if debit:
                 net = debit["delta"]
-                intervals[id(w)].append(debit)
                 b.setdefault("reconciled_debits", []).append(run.name)
             elif type(s.get("starlight_after")) is int and type(s.get("entry_starlight")) is int:
                 net = s["starlight_after"] - s["entry_starlight"]
@@ -374,8 +422,11 @@ def compare(ops, windows, *, save_credit=False, history_path=None):
                 proof = verified_farm_interval(run, following, w, STATE, save=save_credit, earlier=earlier)
                 if proof:
                     net = proof["delta"]
-                    intervals[id(w)].append(proof)
                     b.setdefault("reconciled_runs", []).append(run.name)
+            if proof:
+                intervals[id(w)].append(proof)
+                if _same_farm_strategy(proof, paths, pairs[path], strategy, key[4]):
+                    by_strategy.setdefault(key, []).append(proof)
             if net is not None:
                 b["confirmed_net_starlight"].append(net)
                 if resumed:
@@ -383,7 +434,9 @@ def compare(ops, windows, *, save_credit=False, history_path=None):
     for window in windows:
         if sequences := _farm_sequences(intervals[id(window)]):
             window["verified_farm_sequences"] = sequences
-    for b in grouped.values():
+    for key, b in grouped.items():
+        if key in by_strategy:
+            b["entry_to_entry"] = _entry_to_entry(by_strategy[key])
         if not b["retry_samples"]:
             b["retries"] = None
         if not b["sampled"]:
