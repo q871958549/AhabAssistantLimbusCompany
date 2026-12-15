@@ -64,6 +64,20 @@ def _slot_counts(image):
     return count
 
 
+def _stable_recipe_list(a: np.ndarray, b: np.ndarray) -> bool:
+    # Between the list and label captures a few antialiased glyph edges can
+    # vary by 1–2 gray levels. Every pixel in the recipe row must still match.
+    diff = cv2.absdiff(a[411:789, 1240:2210], b[411:789, 1240:2210])
+    changed = cv2.countNonZero(diff)
+    if not changed:
+        return True
+    if changed > 200 or diff.max() > 2:
+        return False
+    for top, bottom in ((439, 490), (702, 764)):
+        diff[top-411:bottom-411, 1280-1240:1480-1240] = 0
+    return not cv2.countNonZero(diff)
+
+
 def available_icons(before, after, labels) -> list[RecipeIcon]:
     """Reject inventory matches, animated rows, and any pre-existing selection."""
     if before is after or any(sum(abs(x-1269) <= 5 and abs(y-cy) <= 5 for x, y in labels) != 1
@@ -72,7 +86,7 @@ def available_icons(before, after, labels) -> list[RecipeIcon]:
     a, b = _free_panel(before), _free_panel(after)
     if a is None or b is None or _slot_counts(a) != 0 or _slot_counts(b) != 0:
         return []
-    if not np.array_equal(a[411:789, 1240:2210], b[411:789, 1240:2210]):
+    if not _stable_recipe_list(a, b):
         return []
     icons = []
     for x in range(1356, 2125, 192):

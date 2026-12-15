@@ -22,6 +22,7 @@ def _panel():
 @pytest.mark.parametrize("case", [
     "pair", "inventory", "wrong_row", "wrong_size", "changed", "no_checkbox", "marked", "filled",
     "scrolled", "same", "twice", "corner_match", "only_badge",
+    "glyph_edges", "label_change", "label_fade", "gap", "tiny_art_change",
 ])
 def test_must_have_two_idle_frames_with_anchored_top_row(monkeypatch, case):
     a, art = _panel()
@@ -50,10 +51,21 @@ def test_must_have_two_idle_frames_with_anchored_top_row(monkeypatch, case):
     first = Image.fromarray(a.copy())
     if case == "changed":
         a[512:614, 1430:1450] = 230
+    elif case == "glyph_edges":
+        a[455, 1292:1306] = 1
+        a[721:724, 1324:1371] = 2
+    elif case == "label_change":
+        a[455, 1292] = 3
+    elif case == "label_fade":
+        a[730:733, 1300:1367] = 1
+    elif case == "gap":
+        a[496, 1321] = 1
+    elif case == "tiny_art_change":
+        a[590, 1551] = 1
     second = first if case == "same" else Image.fromarray(a)
     if case == "wrong_size":
         second = second.resize((1280, 720))
-    assert fp.available_icons(first, second, labels) == ([ICON] if case == "pair" else [])
+    assert fp.available_icons(first, second, labels) == ([ICON] if case in ("pair", "glyph_edges") else [])
 
 
 @pytest.mark.parametrize("case", ["match", "unrelated", "empty", "missing", "paid", "two", "four", "shifted"])
