@@ -335,7 +335,8 @@ def test_count_alive_sinners_supports_grayscale() -> None:
     assert count_alive_sinners_from_bar(dark) is None
 
 
-def test_extreme_battle_proactive_heal_probes_seven_and_remembers_healer(monkeypatch) -> None:
+@pytest.mark.parametrize("swap", [False, True])
+def test_extreme_battle_proactive_heal_probes_seven_and_remembers_healer(monkeypatch, swap) -> None:
     """Extreme tier probes up to 7 unique portrait slots and remembers last_heal_portrait_x on retry."""
     import module.expert.extreme_battle as eb
 
@@ -355,6 +356,8 @@ def test_extreme_battle_proactive_heal_probes_seven_and_remembers_healer(monkeyp
     assert abs(cols[5]["owner_portrait_cx"] - healer_cx) < 1e-6
 
     frame = np.full((1440, 2560, 3), 20, dtype=np.uint8)
+    frame[1280:1355] = np.random.default_rng(58).integers(0, 256, (75, 2560, 3), dtype=np.uint8)
+    moved_cx = cols[1]["cx"]
     turn_idx = {"n": 0}
     phases = iter(
         [
@@ -395,7 +398,12 @@ def test_extreme_battle_proactive_heal_probes_seven_and_remembers_healer(monkeyp
 
     def fake_equip(slot_x, *_a, **_kw) -> bool:
         probed_history.append(float(slot_x))
-        if abs(float(slot_x) - healer_cx) < 1e-6:
+        target = moved_cx if swap and turn_idx["n"] else healer_cx
+        if abs(float(slot_x) - target) < 1e-6:
+            if swap and turn_idx["n"] == 0:
+                x, y = int(healer_cx), int(moved_cx)
+                a, b = frame[1280:1355, x-40:x+40], frame[1280:1355, y-40:y+40]
+                a[:], b[:] = b.copy(), a.copy()
             turn_idx["n"] += 1
             return True
         return False
@@ -411,7 +419,7 @@ def test_extreme_battle_proactive_heal_probes_seven_and_remembers_healer(monkeyp
     # Floor 8 cooldown is 2 turns -> Turn 3 must probe healer_cx FIRST!
     assert summary.proactive_heals == 2
     assert probed_history[:6] == [cols[i]["owner_portrait_cx"] for i in range(6)]
-    assert probed_history[6] == healer_cx
+    assert probed_history[6:] == [moved_cx if swap else healer_cx]
 
 
 def test_hard_floor8_pack_refresh_line_ban_and_rose_event(tmp_path: Path) -> None:

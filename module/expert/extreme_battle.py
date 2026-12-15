@@ -1882,6 +1882,43 @@ def _dismiss_ego_wheel_if_open(frame: Any, scale: float, *, known_open: bool = F
     return True
 
 
+def _portrait_samples(frame: np.ndarray, cols: list[dict[str, Any]]) -> dict[float, np.ndarray]:
+    """Read only the face inside each portrait, above the changing HP/SP labels."""
+    if not isinstance(frame, np.ndarray) or frame.ndim != 3 or frame.shape[2] != 3:
+        return {}
+    h, w = frame.shape[:2]
+    if h < 720 or abs(w / h - 16 / 9) > .02:
+        return {}
+    scale = h / 1440
+    samples = {}
+    for col in cols:
+        if not col.get("is_portrait"):
+            continue
+        x = float(col["cx"])
+        left, right = round((x - 34) * scale), round((x + 34) * scale)
+        if not 0 <= left < right <= w:
+            continue
+        face = frame[round(1285 * scale):round(1354 * scale), left:right]
+        gray = cv2.resize(cv2.cvtColor(face, cv2.COLOR_BGR2GRAY), (68, 69))
+        if gray[3:-3, 3:-3].std() >= 15:
+            samples[x] = gray
+    return samples
+
+
+def _portrait_moves(previous: dict[float, np.ndarray], current: dict[float, np.ndarray]) -> dict[float, float]:
+    """Require an unambiguous match in both directions, even for the same screen position."""
+    if not previous or not current:
+        return {}
+    old, new = list(previous), list(current)
+    scores = np.array([
+        [cv2.matchTemplate(previous[x], current[y][3:-3, 3:-3], cv2.TM_CCOEFF_NORMED).max() for y in new]
+        for x in old
+    ])
+    plausible = scores >= .85
+    return {old[i]: new[j] for i, j in zip(*np.where(scores >= .93))
+            if plausible[i].sum() == 1 and plausible[:, j].sum() == 1}
+
+
 def _heal_probes(candidates: list[float], injured: float):
     """Keep the group search order. Reuse the last open wheel only for its injured owner."""
     if candidates and candidates[-1] == injured:
@@ -2980,6 +3017,8 @@ def run_extreme_battle(
     )
     last_proactive_turn = -99
     last_heal_portrait_x: float | None = None
+    previous_faces: dict[float, np.ndarray] = {}
+
     def _slot_key(px_val: float) -> int:
         return int(round(px_val / 50.0))
 
@@ -3118,7 +3157,7 @@ def run_extreme_battle(
                 same_game_turn_streak = submit_failed_streak = consec_hopeless_turns = 0
                 prev_turn_all_unmitigated = False
                 last_proactive_turn = -99
-                for cache in (no_heal_slot_keys, no_sp_slot_keys, no_clash_ego_slot_keys, unopenable_slot_fails,
+                for cache in (previous_faces, no_heal_slot_keys, no_sp_slot_keys, no_clash_ego_slot_keys, unopenable_slot_fails,
                               last_valid_col_hp, low_hp_confirm_streak, last_streak_turn, aoe_portrait_cxs):
                     cache.clear()
             check_deadline()
@@ -3286,12 +3325,17 @@ def run_extreme_battle(
                 return int(round(float(col_dict["cx"]) / 50.0))
             return int(col_dict.get("col_idx", 0))
 
+        had_vitals = bool(last_valid_col_hp)
+
         def _filter_col_hp(col_dict: dict[str, Any], raw_hp: int | None, num_cols: int, num_bad: int) -> int | None:
             if raw_hp is None:
                 return None
             k = _col_hp_key(col_dict)
             prev_hp = last_valid_col_hp.get(k)
-            is_suspicious = (raw_hp <= 25) and (num_cols >= 9 or (prev_hp is not None and prev_hp >= 100 and num_bad == 0))
+            # An unreadable or new portrait cannot inherit a previous HP
+            # value. Still recheck the low range supported by the paired read.
+            untracked = had_vitals and prev_hp is None and num_cols == 7 and 15 <= raw_hp <= 25
+            is_suspicious = raw_hp <= 25 and (num_cols >= 9 or (num_bad == 0 and (untracked or (prev_hp or 0) >= 100)))
             if is_suspicious:
                 if last_streak_turn.get(k) != turn:
                     last_streak_turn[k] = turn
@@ -3319,6 +3363,7 @@ def run_extreme_battle(
         def _active_columns_info(
             img: np.ndarray, *, scan_vitals: bool = True
         ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], int | None, int]:
+            nonlocal previous_faces, last_heal_portrait_x
             cols = detect_battle_columns_bgr(img, scale)
             if not cols:
                 # 兜底：若无法定位蓝 SP 圈，退回 7 个固定槽位布局
@@ -3342,6 +3387,23 @@ def run_extreme_battle(
                             "owner_portrait_cx": float(slot_x),
                         }
                     )
+
+            # Turn order changes even with seven survivors. Move every hint
+            # from the same snapshot, before filtering a new low-HP reading.
+            faces = _portrait_samples(img, cols)
+            moved = _portrait_moves(previous_faces, faces)
+            previous_faces = faces
+            keys = {_slot_key(old): _slot_key(new) for old, new in moved.items()}
+            last_heal_portrait_x = moved.get(last_heal_portrait_x)
+            aoe_portrait_cxs[:] = [moved[x] for x in aoe_portrait_cxs if x in moved]
+            for excluded in (no_heal_slot_keys, no_sp_slot_keys, no_clash_ego_slot_keys):
+                kept = {keys[k] for k in excluded if k in keys}
+                excluded.clear()
+                excluded.update(kept)
+            for history in (unopenable_slot_fails, last_valid_col_hp, low_hp_confirm_streak, last_streak_turn):
+                retained = {keys[k]: value for k, value in history.items() if k in keys}
+                history.clear()
+                history.update(retained)
 
             bad_cols: list[dict[str, Any]] = []
             hopeless_count = 0

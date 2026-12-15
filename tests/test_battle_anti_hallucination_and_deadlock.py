@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
+import pytest
 
 from module.expert import extreme_battle as eb
 from module.expert.mirror_advisor import MirrorExpertAdvisor
@@ -247,11 +248,44 @@ def test_heal_wheel_checks_group_then_self_once_and_keeps_corrosion_filter(monke
     assert len(presses) == len(scans) == 4 and len(clicks) == 3
 
 
-def test_proactive_ego_caches_non_heal_slots_across_turns(monkeypatch) -> None:
+@pytest.mark.parametrize("height", [720, 1080, 1440])
+def test_portrait_matches_follow_faces_not_extra_actions_or_static_vitals(height):
+    import cv2
+
+    cols = [dict(cx=x, is_portrait=x != 1206) for x in (720, 882, 1044, 1206, 1369)]
+    rng = np.random.default_rng(342)
+    # Distinct textures with features larger than a pixel survive a half-pixel
+    # shift at 1080p. Uncorrelated pixel noise cannot represent the same face.
+    faces = [cv2.resize(rng.integers(0, 256, (20, 20, 3), dtype=np.uint8), (80, 75)) for _ in cols]
+
+    def samples(order):
+        frame = np.zeros((1440, 2560, 3), np.uint8)
+        for col, i in zip(cols, order):
+            x = col["cx"]
+            if i is not None:
+                frame[1280:1355, x-40:x+40] = faces[i]
+        frame[1360:1405] = 215
+        return eb._portrait_samples(cv2.resize(frame, (height*16//9, height)), cols)
+
+    before = samples([0, 1, 2, 3, None])
+    after = samples([1, 0, 4, 2, None])
+    assert set(before) == {720, 882, 1044}
+    assert eb._portrait_moves(before, after) == {720: 882, 882: 720}
+    duplicate = samples([0, 0, 2, 1, None])
+    assert eb._portrait_moves(before, duplicate) == {1044: 1044}
+    assert eb._portrait_moves(duplicate, before) == {1044: 1044}
+    assert eb._portrait_moves(before, {}) == {}
+
+
+@pytest.mark.parametrize("replacement", [False, True])
+def test_proactive_ego_caches_non_heal_slots_across_turns(monkeypatch, replacement) -> None:
     """同场战斗内已展开确认不含治疗 EGO 的罪人槽位必须缓存跳过，绝不每回合重复盲扫全队。"""
+    monkeypatch.setattr(eb.cfg, "set_win_size", 1440)
     probed: list[tuple[int, float]] = []
     turn_box = {"t": 0}
     dummy_frame = np.zeros((1440, 2560, 3), dtype=np.uint8)
+    rng = np.random.default_rng(228)
+    dummy_frame[1280:1355] = rng.integers(0, 256, (75, 2560, 3), dtype=np.uint8)
 
     monkeypatch.setattr(eb, "_safe_color_screenshot", lambda retries=5: dummy_frame)
     monkeypatch.setattr(eb, "_read_wave_turn", lambda _f, _s: ("1/1", str(turn_box["t"] + 1)))
@@ -269,6 +303,8 @@ def test_proactive_ego_caches_non_heal_slots_across_turns(monkeypatch) -> None:
 
     def _fake_phase(_f, _s, check_victory_ocr=True):
         turn_box["t"] += 1
+        if replacement and turn_box["t"] == 2:
+            dummy_frame[1280:1355, 842:922] = rng.integers(0, 256, (75, 80, 3), dtype=np.uint8)
         return "select" if turn_box["t"] <= 3 else "victory"
 
     monkeypatch.setattr(eb, "_detect_screen_phase", _fake_phase)
@@ -304,9 +340,8 @@ def test_proactive_ego_caches_non_heal_slots_across_turns(monkeypatch) -> None:
     )
     summary = eb.run_extreme_battle(floor=11, advisor=None, config=cfg)
     assert summary.turns == 3
-    # 两个无治疗 EGO 的槽位在第 1 回合探测后全部缓存，第 2、3 回合零重复长按！
-    assert len(probed) == 2
-    assert all(t == 1 for t, _ in probed)
+    assert len([t for t, _ in probed if t == 1]) == 2
+    assert [(t, x) for t, x in probed if t > 1] == ([(2, 882.0)] if replacement else [])
 
 
 def test_escalation_floor_clamped_and_no_self_sabotage_under_extreme(tmp_path: Path) -> None:
@@ -572,16 +607,21 @@ def test_bad_col_floor_11_skips_ego_on_struggling_clash_and_requires_preferred_o
     assert "液囊" not in equip_calls[0]["kws"]
 
 
-def test_multi_slot_single_turn_false_low_hp_spike_debounced(monkeypatch) -> None:
+@pytest.mark.parametrize("replacement", [False, True])
+def test_multi_slot_single_turn_false_low_hp_spike_debounced(monkeypatch, replacement) -> None:
     """多槽位拉伸画面 (cols=11) 下单回合 HP=13 假读数被防抖过滤，第 1 回合 0 主动治疗，仅在第 2 回合持续低血时触发。"""
     probed_kws: list[tuple[int, tuple[str, ...]]] = []
     current_game_turn = [0]
     dummy_frame = np.zeros((1440, 2560, 3), dtype=np.uint8)
+    rng = np.random.default_rng(24)
+    dummy_frame[1280:1355, 460:540] = rng.integers(0, 256, (75, 80, 3), dtype=np.uint8)
 
     monkeypatch.setattr(eb, "_safe_color_screenshot", lambda retries=1: dummy_frame)
 
     def _fake_wave_turn(_f, _s):
         current_game_turn[0] += 1
+        if replacement and current_game_turn[0] == 2:
+            dummy_frame[1280:1355, 460:540] = rng.integers(0, 256, (75, 80, 3), dtype=np.uint8)
         return ("1/1", str(current_game_turn[0]))
 
     monkeypatch.setattr(eb, "_read_wave_turn", _fake_wave_turn)
@@ -621,7 +661,7 @@ def test_multi_slot_single_turn_false_low_hp_spike_debounced(monkeypatch) -> Non
 
     # 第 1 回合单帧离群值被防抖拦截，第 2 回合持续确认后才触发主动治疗
     assert not any(t == 1 for t, _ in probed_kws)
-    assert any(t == 2 for t, _ in probed_kws)
+    assert min(t for t, _ in probed_kws) == (3 if replacement else 2)
     assert summary.proactive_heals >= 1
 
 
