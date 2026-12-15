@@ -326,10 +326,11 @@ class EventHandling:
         expected = (y >= 6) & (y < 30) & (np.abs(x - 19.5) <= (30 - y) * .6)
         # Pixel rounding at 1080p can move the cue vertically by one row.
         triangle = min(np.count_nonzero(mask ^ np.roll(expected, dy, axis=0)) for dy in (0, -1, 1)) <= 70
-        # The chicken dance page ends with six dots, without a triangle.
+        # The chicken dance page ends with six dots. Its triangle blinks.
         # Its REC timer kept running for 30s and returning to the lobby
         # restarted the same page. Never generalize this to unfinished text.
-        if not triangle and (mask.any() or not cls._dance_ellipsis(crop(563, 905, 622, 955))):
+        ellipsis = cls._dance_ellipsis(crop(563, 905, 622, 955))
+        if not triangle and (mask.any() or not ellipsis):
             return None
         panel = crop(139, 642, 1196, 1010)
         if panel.ndim == 2:
@@ -340,7 +341,7 @@ class EventHandling:
                 or not all(.90 <= float(score) <= 1 for score in scores)):
             return None
         text = "".join(str(word).strip() for word in words)
-        if not triangle:
+        if ellipsis:
             if (len(words) != 6 or min(map(float, scores)) < .95
                     or not re.fullmatch(
                         r"闪耀的灯光照射着一片嘈杂的地方。似乎正在举办一场鸡群的舞会这是探戈啊。"

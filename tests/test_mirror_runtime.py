@@ -463,6 +463,58 @@ def test_battle_history_only_after_two_fresh_matching_later_turns(monkeypatch, t
         assert info is None and not adj.owned_gifts
 
 
+@pytest.mark.parametrize("case", ["ok", "few", "fast", "unrelated", "moved", "wrong_pack", "overlay",
+                                  "changed", "still", "aged", "other_game", "new_progress"])
+def test_history_from_replaying_chicken_event_needs_three_returns_and_live_proof(tmp_path, monkeypatch, case):
+    import os
+
+    from PIL import Image
+
+    from tasks.event import event_handling
+
+    root = tmp_path / "mirror_loop"
+    prior, out = root / "run_20261215_135127", root / "run_20261215_141212"
+    adj = _advisor(tmp_path)
+    write_json(prior / "cycle_summary.json", dict(outcome="running", mode="endless_15f", team=2,
+               starlight_preset="full_3", modules_before=102, entry_starlight=1221,
+               owned_gifts=["染血铁钉"], trial_ledger=dict(adj.trial_ledger)))
+    steps = [dict(floor=2, seq=i, scene="event", timestamp=100 + i*280, duration_sec=240) for i in (1, 2, 3)]
+    if case == "few":
+        steps.pop(0)
+    if case == "fast":
+        steps[1]["duration_sec"] = 4
+    if case == "unrelated":
+        steps[1]["scene"] = "battle"
+    beat = dict(floor=2, scene="event", progress_seq=3, started_at=100, last_progress_at=940,
+                last_touch_at=948 if case == "moved" else 940, modules_before=102, recent_transitions=steps)
+    write_json(prior / "last_progress.json", beat)
+    write_json(tmp_path / "latest_progress.json", beat)
+    out.mkdir()
+    path = out / "resume_before.png"
+    path.touch()
+    os.utime(path, (1040, 1040))
+    monkeypatch.setenv("AALC_ISOLATED_DISPLAY", ":2")
+    monkeypatch.setattr(recovery, "_selected_pack", lambda *_: "地狱鸡" if case != "wrong_pack" else "湖")
+    monkeypatch.setattr(recovery, "time", SimpleNamespace(time=lambda: 1200 if case == "aged" else 1044))
+    starts = iter([82, 101 if case == "other_game" else 82])
+    monkeypatch.setattr(recovery, "current_game_start", lambda: next(starts))
+
+    def capture(*, save_path, **kwargs):
+        Image.new("L", (1280, 720)).save(save_path)
+        if case == "new_progress":
+            write_json(tmp_path / "latest_progress.json", dict(beat, progress_seq=4))
+        return dict(scene="unknown", source="live_display", saved_path=str(save_path),
+                    danger_flags=["pause"] if case == "overlay" else [], ocr_items=[dict(text="SKIP")]), 0
+
+    monkeypatch.setattr(recovery, "inspect_screen", capture)
+    reads = iter([("鸡群的舞会", "narration", 1100),
+                  ("鸡群的舞会" if case != "changed" else "鸡群的舞会二", "narration", 1100 if case == "still" else 1130)])
+    monkeypatch.setattr(event_handling, "check_question", lambda _: next(reads))
+    info = recovery.restore_reload(adj, out, 2)
+    assert bool(info) == (case == "ok")
+    assert adj.owned_gifts == (["染血铁钉"] if info else [])
+
+
 @pytest.mark.parametrize("condition", [
     "clean", "recovery", "missing_record", "stale", "later_job", "wrong_floor", "wrong_preset", "new_game",
     "settled", "in_shop", "same_time_battle", "different_resource", "bad_ledger", "old_capture", "already_active",
@@ -3327,7 +3379,7 @@ def test_narration_requires_triangle_empty_side_and_finished_text(monkeypatch, h
 
 
 @pytest.mark.parametrize("height", [720, 1080, 1440])
-@pytest.mark.parametrize("case", ["ok", "full", "partial", "other", "extra", "dim", "short",
+@pytest.mark.parametrize("case", ["ok", "full", "triangle", "partial", "other", "extra", "dim", "short",
                                   "block", "side", "weak", "no_clock", "confirm"])
 def test_chicken_dance_needs_both_complete_text_and_six_terminal_dots(monkeypatch, height, case):
     import cv2
@@ -3339,6 +3391,8 @@ def test_chicken_dance_needs_both_complete_text_and_six_terminal_dots(monkeypatc
     frame = np.zeros((1440, 2560), dtype=np.uint8)
     for x in range(566, 615, 9):
         frame[937:941, x:x+4] = 90 if case == "dim" else 202
+    if case == "triangle":
+        cv2.fillConvexPoly(frame, np.array([[1216, 996], [1243, 996], [1229, 1019]]), 212)
     if case == "short":
         frame[937:941, 610:615] = 0
     if case == "block":
@@ -3362,7 +3416,7 @@ def test_chicken_dance_needs_both_complete_text_and_six_terminal_dots(monkeypatc
     monkeypatch.setattr(ocr, "run", lambda _: next(reads))
     monkeypatch.setattr(type(event_handling), "intro_clock", staticmethod(lambda _: None if case == "no_clock" else 224))
     got = event_handling.check_question(cv2.resize(frame, (height * 16 // 9, height)))
-    assert got == (("".join(words), "narration", 224) if case in {"ok", "full"} else None)
+    assert got == (("".join(words), "narration", 224) if case in {"ok", "full", "triangle"} else None)
 
 
 @pytest.mark.parametrize("height", [720, 1080, 1440])

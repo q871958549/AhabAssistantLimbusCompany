@@ -483,6 +483,47 @@ def _advanced_battle_history(prior, saved, beat, target, floor):
     return False
 
 
+def replayed_dance_page(prior, beat, target):
+    """Read only. Require three long event returns and the same unfinished event on two fresh frames."""
+    history = beat.get("recent_transitions")
+    if (os.environ.get("AALC_ISOLATED_DISPLAY") != ":2" or beat.get("scene") != "event"
+            or beat.get("floor") != 2 or _selected_pack(prior, 2) != "地狱鸡"
+            or not isinstance(history, list) or len(history) < 3
+            or beat.get("last_touch_at") != beat.get("last_progress_at")):
+        return False
+    end = beat["last_progress_at"]
+    for offset, step in enumerate(reversed(history[-3:])):
+        if (not isinstance(step, dict) or step.get("scene") != "event" or step.get("floor") != 2
+                or step.get("seq") != beat["progress_seq"] - offset
+                or not 180 <= step.get("duration_sec", 0) <= 420
+                or not 0 <= end - step.get("timestamp", 0) <= (60 if offset else 0)):
+            return False
+        end = step["timestamp"] - step["duration_sec"]
+    if end < beat["started_at"]:
+        return False
+
+    from PIL import Image
+
+    from tasks.event import event_handling
+
+    first = None
+    for i in (1, 2):
+        path = target / f"reload_event_{i}.png"
+        screen, code = inspect_screen(display=":2", save_path=path, quiet=False)
+        if (code or screen.get("source") != "live_display" or screen.get("saved_path") != str(path)
+                or screen.get("scene") != "unknown" or screen.get("danger_flags") != []
+                or screen.get("floor_hint") is not None or screen.get("wave_hint") is not None
+                or not any(o["text"] == "SKIP" for o in screen.get("ocr_items", []))):
+            return False
+        with Image.open(path) as image:
+            page = event_handling.check_question(image.convert("L"))
+        if (not page or page[1] != "narration" or "鸡群的舞会" not in page[0]
+                or (first and (first[:2] != page[:2] or not 0 < page[2] - first[2] <= 300))):
+            return False
+        first = page
+    return True
+
+
 def restore_reload(advisor, out_dir, floor):
     """Read an adjacent 15F handover before the new runner publishes its first heartbeat.
 
@@ -503,16 +544,18 @@ def restore_reload(advisor, out_dir, floor):
                 or saved.get("team") != 2 or saved.get("starlight_preset") != "full_3"
                 or saved.get("modules_after") is not None or saved.get("starlight_after") is not None
                 or not beat or beat != read_json(latest) or beat.get("floor") != floor
-                or beat.get("scene") not in {"shop", "theme_pack", "search_road", "extreme_battle"}
+                or beat.get("scene") not in {"shop", "theme_pack", "search_road", "extreme_battle", "event"}
                 or beat.get("progress_seq", 0) < 2 or beat.get("last_touch_at") != beat.get("last_progress_at")):
             return None
         before, balance = saved.get("modules_before"), saved.get("entry_starlight")
         game, stop = current_game_start(), beat["last_progress_at"]
         landing = (out_dir / "resume_before.png").stat().st_mtime
         battle = beat["scene"] == "extreme_battle"
+        event = beat["scene"] == "event"
+        limit = 900 if battle else 240 if event else 30
         if (type(before) is not int or before < 10 or before != beat.get("modules_before")
                 or type(balance) is not int or balance < 1100 or not game
-                or not game <= beat["started_at"] <= stop <= landing <= time.time() <= stop + (900 if battle else 30)):
+                or not game <= beat["started_at"] <= stop <= landing <= time.time() <= stop + limit):
             return None
         recovery = saved.get("recovery") or {}
         if recovery and (recovery != read_json(prior / "recovery.json") or not recovery.get("confirmed_at")
@@ -520,6 +563,9 @@ def restore_reload(advisor, out_dir, floor):
             return None
         if battle and (time.time() > landing + 30 or not _advanced_battle_history(prior, saved, beat, out_dir, floor)
                        or current_game_start() != game or time.time() > landing + 30):
+            return None
+        if event and (time.time() > landing + 30 or not replayed_dance_page(prior, beat, out_dir)
+                      or current_game_start() != game or time.time() > landing + 30):
             return None
         if saved != read_json(prior / "cycle_summary.json") or beat != read_json(latest):
             return None
