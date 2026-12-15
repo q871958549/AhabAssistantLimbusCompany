@@ -243,6 +243,47 @@ def test_infinity_enhance_balance_uses_correct_header_or_declines(monkeypatch):
 
 
 @pytest.mark.parametrize("height", [1440, 1080, 720])
+@pytest.mark.parametrize("case", ["ring", "top_only", "bottom_only", "solid", "outside", "with_arrow"])
+def test_upgrade_ignores_only_enclosed_currency_spokes(monkeypatch, height, case):
+    mod, _, auto, *_ = _load_in_shop(monkeypatch)
+    s = height / 1440
+    pixels = np.full((1440, 2560), 22, dtype=np.uint8)
+    x = 2074 if case == "outside" else 1980
+    # The wide, flat spoke is not a separator. Both rims must cover its entire width.
+    pixels[201:210, x:x+16] = 230
+    if case != "bottom_only":
+        pixels[171:176, x-3:x+19] = 230
+    if case != "top_only":
+        pixels[235:240, x-3:x+19] = 230
+    if case == "solid":
+        pixels[166:181, x-3:x+19] = 230
+    if case == "with_arrow":
+        for y in range(-9, 10):
+            pixels[205+y, 2074:2092-2*abs(y)] = 221
+    auto.screenshot = Image.fromarray(pixels).resize((round(2560*s), height))
+    calls = []
+
+    def read(box):
+        calls.append(box)
+        if case == "with_arrow":
+            if box[0] == round(1830*s):
+                return ["715", "663"]
+            return ["715"] if box[2] < 2080*s else ["663"]
+        return ["715"]
+
+    monkeypatch.setattr(auto, "get_text_from_screenshot", read)
+    if case == "ring":
+        assert mod._upgrade_header(auto.screenshot) == (715, None)
+        assert len(calls) == 1
+    elif case == "with_arrow":
+        assert mod._upgrade_header(auto.screenshot) == (715, 52)
+        assert len(calls) == 3
+    else:
+        assert mod._upgrade_header(auto.screenshot) == (-1, None)
+        assert not calls
+
+
+@pytest.mark.parametrize("height", [1440, 1080, 720])
 def test_selected_upgrade_checks_both_sides_of_the_arrow(monkeypatch, height):
     mod, _, auto, *_ = _load_in_shop(monkeypatch)
     s = height / 1440

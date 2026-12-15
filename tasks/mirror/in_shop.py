@@ -436,11 +436,24 @@ def _upgrade_header(shot) -> tuple[int, int | None]:
     columns = mask[14:35].any(axis=0) & ~mask[:9].any(axis=0) & ~mask[40:].any(axis=0)
     edges = np.diff(np.r_[0, columns.astype(int), 0])
     arrows = []
+    rim_widths = None
     for left, right in zip(np.flatnonzero(edges == 1), np.flatnonzero(edges == -1)):
         if 13 <= right - left <= 23:
             heights = mask[:, left:right].sum(axis=0)
             # One edge column can be lost during display scaling.
             if np.median(heights[:4]) < 13 or np.median(heights[-4:]) > 7:
+                # At 1080p a spoke of the currency icon can be 13 pixels
+                # wide. Ignore it only to the left of the balance field
+                # and only when both edges of the ring enclose the span.
+                if 1960 + right <= 2016:
+                    if rim_widths is None:
+                        # Keep this separate so scaling the rim cannot mask an arrow.
+                        icon = tuple(round(v * scale) for v in (1960, 166, 2016, 246))
+                        band = np.asarray(shot.crop(icon).convert("L").resize((56, 80))) > 145
+                        rim_widths = np.stack((band[:15], band[-15:])).sum(axis=1)
+                    widths = rim_widths[:, left:right]
+                    if np.all((widths >= 3) & (widths <= 8)):
+                        continue
                 return -1, None
             arrows.append((1960 + int(left), 1960 + int(right)))
     if not arrows:
