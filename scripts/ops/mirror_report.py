@@ -329,6 +329,81 @@ def _quote_handoff(run, summary, prior):
     return dict(floor=original["floor"], skill_balance=original["skill_balance"], recovery_sec=receipt["recovery_sec"])
 
 
+def _retry_handoff(run, summary, prior):
+    """Link a last-second retry only when two live HUD reads resolved the pending first turn."""
+    from scripts.ops.mirror_recovery import RecoveryDenied, _previous_run, checkpoint
+
+    receipt = summary["recovery"]
+    denied = None
+    if prior.name != receipt.get("source"):
+        # A failed read can leave one diagnostic directory. Never search
+        # across a dispatch, a different denial or a second interruption.
+        rejected = read_json(prior / "cycle_summary.json")
+        allowed = {"cycle_summary.json", "cycle_review.json", "review-case.json", "recover_battle_1.png"}
+        if (rejected.get("outcome") != "recovery_denied" or rejected.get("mode") != "endless_15f"
+                or rejected.get("team") != 2 or rejected.get("error_detail") != "未确认同一局战斗或空闲大厅"
+                or rejected.keys() - {"mode", "team", "outcome", "error_detail", "timestamp"}
+                or any(p.name not in allowed or p.is_symlink() for p in prior.iterdir())):
+            return None
+        denied, prior = prior, _previous_run(prior)
+    if (not prior or prior.is_symlink() or prior.name != summary.get("advisor_source")
+            or receipt != read_json(run / "recovery.json") or receipt.get("resumed_scene") != "battle"
+            or receipt.get("verified_hud") != ["WAVE 1/1", 2] or summary.get("opening_cost") != 0):
+        return None
+    saved = read_json(prior / "cycle_summary.json")
+    if (saved.get("outcome") != "stuck_battle_timeout"
+            or any(saved.get(k) is not None for k in ("modules_after", "modules_consumed", "starlight_after"))
+            or saved.get("floor_decisions") != compact_decisions(prior)):
+        return None
+    try:
+        original = checkpoint(prior, "endless_15f", 2, "full_3")
+    except RecoveryDenied:
+        return None
+    floor = original["floor"]
+    confirmed = receipt["confirmed_at"]
+    stop, progress = original["interrupted_at"], original["last_progress_at"]
+    if (not original.get("pending_retry") or summary.get("start_floor") != floor
+            or type(original["modules_before"]) is not int or original["modules_before"] < 10
+            or type(original["entry_starlight"]) is not int or original["entry_starlight"] < 1100
+            or any(summary.get(k) != original[k] for k in ("mode", "team", "modules_before", "entry_starlight"))
+            or receipt != dict(original, confirmed_at=confirmed, resumed_scene="battle", verified_hud=["WAVE 1/1", 2],
+                               gap_sec=round(confirmed - progress, 2), recovery_sec=round(confirmed - stop, 2))):
+        return None
+    packet = read_json(prior / "handoff_packet.json")
+    beat = read_json(prior / "last_progress.json")
+    before = saved["battle_events"][-1]
+    after = summary.get("battle_events") or []
+    resumed = read_json(run / "last_progress.json")
+    if (not after or after[0].get("floor") != floor or not beat.get("progress_seq")
+            or any(packet.get(k) != saved[k] for k in ("mode", "outcome", "max_floor"))
+            or any(packet["last_progress"].get(k) != beat[k] for k in (
+                "floor", "scene", "detail", "started_at", "progress_seq", "last_progress_at", "modules_before"))
+            or any(packet["last_battle"].get(k) != before[k] for k in (
+                "floor", "last_wave_turn", "unconfirmed_wave_turn", "battle_restarts", "deadline_kind"))
+            or beat.get("modules_before") != original["modules_before"]
+            or resumed.get("modules_before") != beat["modules_before"]):
+        return None
+    frames = sorted(run.glob("recover_battle_*.png"))
+    if not 2 <= len(frames) <= 6 or any(
+        p.name != f"recover_battle_{i}.png" or p.is_symlink() or not p.is_file()
+        for i, p in enumerate(frames, 1)
+    ):
+        return None
+    stamps = [p.stat().st_mtime for p in frames]
+    landing = (run / "resume_before.png").stat().st_mtime
+    if (not 0 < original["started_at"] <= progress <= stop <= packet["timestamp"] <= stamps[0]
+            or stamps != sorted(stamps) or not stamps[-2] < stamps[-1] <= confirmed <= landing
+            or not landing <= resumed["started_at"] <= confirmed + 30 or confirmed - stop > 1800):
+        return None
+    timing = dict(floor=floor, pack=original["confirmed_pack"], recovery_sec=receipt["recovery_sec"])
+    if denied:
+        shot = (denied / "recover_battle_1.png").stat().st_mtime
+        if not packet["timestamp"] <= shot <= (denied / "cycle_summary.json").stat().st_mtime < stamps[0]:
+            return None
+        timing["denied_run"] = denied.name
+    return prior, timing
+
+
 def _review_history(run, summary):
     """Keep resumed attempts separate from uninterrupted code reloads and the final settlement."""
     from scripts.ops.mirror_recovery import _previous_run
@@ -342,10 +417,18 @@ def _review_history(run, summary):
         while (run.parent.name == "mirror_loop" and re.fullmatch(r"run_\d{8}_\d{6}", run.name)
                and summary.get("recovery") and summary.get("starlight_preset") == "full_3"):
             prior = _previous_run(run)
-            if not prior or prior.is_symlink() or summary.get("advisor_source") != prior.name:
+            if not prior or prior.is_symlink():
                 break
-            timing = (_quote_handoff(run, summary, prior) if summary["recovery"].get("paused_quote")
-                      else _event_handoff(run, summary, prior))
+            if summary["recovery"].get("pending_retry") is True:
+                link = _retry_handoff(run, summary, prior)
+                if not link:
+                    break
+                prior, timing = link
+            elif summary.get("advisor_source") == prior.name:
+                timing = (_quote_handoff(run, summary, prior) if summary["recovery"].get("paused_quote")
+                          else _event_handoff(run, summary, prior))
+            else:
+                break
             if not timing:
                 break
             earlier.append((prior, timing))
@@ -393,7 +476,8 @@ def _review_sources(run_dir: Path) -> list | None:
              "recovery.json", "handoff_packet.json", "recover_skill_shelf.png", "unverified_after.png",
              "skill_refusal_choice_frame.png", "skill_refusal_quote_frame.png")
     stamps = []
-    for path in [run_dir.with_suffix(".log"), *(run_dir / name for name in names)]:
+    for path in [run_dir.with_suffix(".log"), *(run_dir / name for name in names),
+                 *sorted(run_dir.glob("recover_battle_*.png"))]:
         try:
             s = path.stat()
         except FileNotFoundError:
@@ -444,6 +528,13 @@ def _linked_evidence(parts: list[dict]) -> dict:
     for key in ("stalls", "restarts"):
         values = [p.get(key) for p in parts]
         result[key] = sum(values) if not missing and all(type(v) is int and v >= 0 for v in values) else None
+    # The old controller saw turn 1 only once. The new one started at
+    # turn 2, so neither controller's local counter includes this retry.
+    crossings = sum("battle_stop" in part for part in parts)
+    if crossings:
+        result["cross_segment_restarts"] = crossings
+        if result["restarts"] is not None:
+            result["restarts"] += crossings
 
     # A legacy heartbeat may only contain the tail of a battle. Do not
     # count it as a separate fight, or let it displace timed dispatches.
@@ -477,6 +568,7 @@ def review_cycle(run_dir: Path, summary: dict, *, reuse: bool = False) -> dict:
         dest = run_dir / "cycle_review.json"
         earlier, chain = _review_history(run_dir, summary)
         evidence = [p for p, _ in earlier] + chain
+        evidence.extend(p.parent / t["denied_run"] for p, t in earlier if t and "denied_run" in t)
         sources = _all_review_sources(run_dir, evidence)
         previous = read_json(dest)
         if reuse and sources is not None and previous.get("run") == run_dir.name:
@@ -494,7 +586,9 @@ def review_cycle(run_dir: Path, summary: dict, *, reuse: bool = False) -> dict:
                 parts = []
                 for p, timing in earlier:
                     part = _reload_segment(p)
-                    if timing:
+                    if timing and "pack" in timing:
+                        part["battle_stop"] = timing
+                    elif timing:
                         part["skill_stop" if "skill_balance" in timing else "event_stop"] = timing
                     parts.append(part)
                 report["before_recovery"] = parts
@@ -507,13 +601,18 @@ def review_cycle(run_dir: Path, summary: dict, *, reuse: bool = False) -> dict:
                         f"从中断到确认续接共 {recovery:.2f} 秒。以上时间未计入本段。"
                     )
                 for part in parts:
+                    if stop := part.get("battle_stop"):
+                        report["review"].append(
+                            f"第 {stop['floor']} 层「{stop['pack']}」中断 {stop['recovery_sec']:.2f} 秒后，"
+                            "连续两帧确认重试已进入第 2 回合，跨段重试计 1 次。"
+                        )
                     if stop := part.get("skill_stop"):
                         report["review"].append(
                             f"第 {stop['floor']} 层技能替换未提交，{stop['recovery_sec']:.2f} 秒后回到原店，"
                             f"余额仍为 {stop['skill_balance']}。"
                         )
             except (TypeError, ValueError, OSError, AttributeError, KeyError) as exc:
-                logging.warning("无法核实事件中断前的记录，保留后续战报 %s", exc)
+                logging.warning("无法核实中断前的记录，保留后续战报 %s", exc)
                 sources = None
         if chain:
             try:

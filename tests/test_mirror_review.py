@@ -303,6 +303,119 @@ def test_unverified_event_never_imports_another_segments_records(tmp_path, fault
     assert checked["battle_samples"] == 1 and checked["resources"]["modules_after"] == 95
 
 
+@pytest.mark.parametrize("case", [
+    "ok", "direct", "different receipt", "wrong wave", "old turn", "no handoff", "other source", "other pack",
+    "wrong team", "paid", "wrong floor", "no restart", "progress", "denial after landing", "other denial",
+    "active segment", "extra segment", "missing frame", "late frame", "wrong balance", "stale", "no credit",
+])
+def test_pending_retry_links_only_a_proven_battle_across_one_read_only_denial(tmp_path, case):
+    from scripts.ops.mirror_decisions import DecisionLedger
+    from scripts.ops.mirror_recovery import checkpoint
+
+    source, denied, run = [tmp_path / "mirror_loop" / f"run_20261215_0{n}1000" for n in (1, 2, 3)]
+    shared = dict(mode="endless_15f", team=2, starlight_preset="full_3", modules_before=102, entry_starlight=1221)
+    pack = "充满祝福的嘉年华"
+    ledger = DecisionLedger(source)
+    ledger.record(13, "pack", candidate=pack, refresh=False)
+    ledger.record(13, "pack_exit", title=pack, left_screen=True)
+    marker, pending = [1, 1, 4], [1, 1, 1]
+    battle = dict(last_wave_turn=marker, unconfirmed_wave_turn=pending, battle_restarts=3)
+    last = dict(battle, floor=13, recent_wave_turns=[marker, pending], elapsed_sec=1802, deadline_kind="hard_limit",
+                hard_limit_remaining_sec=0, deadline_reached=True, stalled=True)
+    stopped = dict(shared, max_floor=13, outcome="stuck_battle_timeout", interrupted_at=521,
+                   floor_decisions=report.compact_decisions(source), battle_events=[last])
+    beat = dict(floor=13, scene="extreme_battle", started_at=100, last_progress_at=500, modules_before=102,
+                detail="floor 13 fallback_turn_submit #31", progress_seq=69, battle=battle)
+    packet = dict(mode=shared["mode"], outcome=stopped["outcome"], max_floor=13,
+                  last_progress=beat.copy(), last_battle=last.copy(), timestamp=522)
+    review.write_json(source / "cycle_summary.json", stopped)
+    review.write_json(source / "last_progress.json", beat)
+    review.write_json(source / "handoff_packet.json", packet)
+
+    def stamp(path, at):
+        path.touch()
+        os.utime(path, (at, at))
+
+    def reject():
+        review.write_json(denied / "cycle_summary.json", dict(mode=shared["mode"], team=2, outcome="recovery_denied",
+                          error_detail="未确认同一局战斗或空闲大厅"))
+        stamp(denied / "recover_battle_1.png", 580)
+        stamp(denied / "cycle_summary.json", 581)
+
+    if case != "direct":
+        reject()
+    receipt = checkpoint(source, "endless_15f", 2, "full_3")
+    receipt.update(verified_hud=["WAVE 1/1", 2], resumed_scene="battle", confirmed_at=750,
+                   recovery_sec=229, gap_sec=250)
+    review.write_json(run / "recovery.json", receipt)
+    review.write_json(run / "last_progress.json", dict(started_at=752, modules_before=102))
+    stamp(run / "recover_battle_1.png", 748)
+    stamp(run / "recover_battle_2.png", 749)
+    stamp(run / "resume_before.png", 751)
+    summary = dict(shared, start_floor=13, opening_cost=0, max_floor=13, outcome="hopeless_forfeit_failed",
+                   advisor_source=source.name, recovery=receipt, modules_after=102,
+                   battle_events=[dict(floor=13, elapsed_sec=465, battle_restarts=0)])
+    initial = report.review_cycle(run, summary)
+    assert [part["run"] for part in initial["before_recovery"]] == [source.name]
+    timing = initial["before_recovery"][0]["battle_stop"]
+    assert timing["recovery_sec"] == 229 and timing["pack"] == pack
+    assert timing.get("denied_run") == (None if case == "direct" else denied.name)
+    assert initial["restarts"] == 0 and initial["battle_samples"] == 1
+    linked = initial["linked_evidence"]
+    assert linked["segments"] == linked["battle_samples"] == 2
+    assert linked["cross_segment_restarts"] == 1 and linked["restarts"] == 4
+    assert linked["slowest_battle"]["run"] == source.name
+    assert any("跨段重试" in line for line in initial["review"])
+    assert not any("事件超时" in line for line in initial["review"])
+    if case in ("ok", "direct"):
+        assert report.review_cycle(run, summary, reuse=True) == initial
+        return
+    if case == "different receipt":
+        (run / "recovery.json").unlink()
+    elif case in ("wrong wave", "old turn", "other pack", "stale"):
+        receipt.update({"wrong wave": dict(verified_hud=["WAVE 1/2", 2]), "old turn": dict(verified_hud=["WAVE 1/1", 4]),
+                        "other pack": dict(confirmed_pack="其他"), "stale": dict(gap_sec=500)}[case])
+        review.write_json(run / "recovery.json", receipt)
+    elif case == "no handoff":
+        (source / "handoff_packet.json").unlink()
+    elif case == "other source":
+        summary["advisor_source"] = denied.name
+    elif case == "wrong team":
+        summary["team"] = 1
+    elif case == "wrong floor":
+        summary["battle_events"][0]["floor"] = 14
+    elif case in ("paid", "no restart"):
+        if case == "paid":
+            stopped["modules_consumed"] = 5
+        else:
+            last["battle_restarts"] = 0
+        review.write_json(source / "cycle_summary.json", stopped)
+    elif case == "progress":
+        packet["last_progress"]["progress_seq"] -= 1
+        review.write_json(source / "handoff_packet.json", packet)
+    elif case == "denial after landing":
+        stamp(denied / "cycle_summary.json", 760)
+    elif case == "other denial":
+        review.write_json(denied / "cycle_summary.json", dict(outcome="recovery_denied", mode=shared["mode"], team=2))
+        stamp(denied / "cycle_summary.json", 581)
+    elif case == "active segment":
+        review.write_json(denied / "last_progress.json", beat)
+    elif case == "extra segment":
+        (run.parent / "run_20261215_015500").mkdir()
+    elif case == "missing frame":
+        (run / "recover_battle_1.png").unlink()
+    elif case == "late frame":
+        stamp(run / "recover_battle_2.png", 753)
+    elif case == "wrong balance":
+        review.write_json(run / "last_progress.json", dict(started_at=752, modules_before=99))
+    elif case == "no credit":
+        summary["opening_cost"] = 930
+    trimmed = report.review_cycle(run, summary, reuse=True)
+    assert "before_recovery" not in trimmed and "linked_evidence" not in trimmed
+    assert trimmed["outcome"] == summary["outcome"] and trimmed["resources"]["modules_after"] == 102
+    assert trimmed["review_key"] != initial["review_key"]
+
+
 @pytest.mark.parametrize("fault", [
     None, "receipt", "wrong floor", "other pack", "settled", "missing quote", "late shelf", "no shelf",
     "wrong amount", "changed refusal", "second attempt", "no first shop", "different team", "clock", "event",
