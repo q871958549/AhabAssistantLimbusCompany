@@ -3685,6 +3685,47 @@ def test_completed_roll_excludes_unfinished_or_obscured_checks(monkeypatch, case
     assert e.completed_roll(image) == (("14", "16", 5032, False) if case == "ok" else None)
 
 
+@pytest.mark.parametrize("height", [1440, 1080, 720])
+@pytest.mark.parametrize("case", ["ok", "threshold_only", "misplaced", "missing_box", "dark", "weak",
+                                  "conflict", "multiple", "nondigit", "missing", "unknown", "declared"])
+def test_missing_roll_threshold_requires_right_hand_roll_and_fresh_left_read(monkeypatch, height, case):
+    import numpy as np
+    from PIL import Image
+
+    from module.ocr import ocr
+    from tasks.event import event_handling as e
+
+    image = Image.new("L", (2560, 1440))
+    image.paste(51, (1440, 720, 2232, 1076))
+    image.paste(210, (1990, 742, 2110, 780))
+    if case != "dark":
+        for x in (1600, 1624):
+            image.paste(69, (x, 809, x+10, 877))
+    boxes = np.zeros((4, 4, 2))
+    boxes[2, :, :] = [112 if case == "threshold_only" else 622, 32 if case == "misplaced" else 117]
+    words = ["判定阀值", "结果", "16", "判定成功"]
+    if case == "unknown":
+        words[0] = "未知"
+    if case == "declared":
+        words.insert(2, "19")
+    calls = []
+
+    def read(frame):
+        calls.append(frame)
+        if len(calls) == 1:
+            return SimpleNamespace(txts=words, scores=[.99]*len(words),
+                                   boxes=None if case == "missing_box" else boxes * (height / 1440))
+        assert frame.shape == (129, 147) and set(np.unique(frame)) == {0, 255}
+        left = {"conflict": ["19"], "multiple": ["11", "1"], "nondigit": ["1?"], "missing": []}.get(case, ["11"])
+        return SimpleNamespace(txts=left, scores=[.78 if case == "weak" else .99] * len(left))
+
+    monkeypatch.setattr(ocr, "run", read)
+    monkeypatch.setattr(type(e), "intro_clock", staticmethod(lambda *a, **kw: 454))
+    got = e.completed_roll(image.resize((height*16//9, height)))
+    assert got == (("11", "16", 454, False) if case == "ok" else None)
+    assert len(calls) == (2 if case in ("ok", "weak", "conflict", "multiple", "nondigit", "missing") else 1)
+
+
 @pytest.mark.parametrize("case", ["blink", "lit", "dark", "changed", "frozen", "back", "gap", "pending", "missing"])
 def test_roll_advance_uses_one_blank_after_two_matching_frames(monkeypatch, case):
     from tasks.mirror import mirror

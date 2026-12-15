@@ -400,17 +400,39 @@ class EventHandling:
         try:
             panel = ocr.run(crop(1510, 720, 2232, 1076))
             words, scores = panel.txts, panel.scores
-            if (words is None or scores is None or len(words) != 5 or len(scores) != 5
-                    or words[1] != "结果" or words[4] != "判定成功"
-                    or not re.fullmatch("判定[阈闻阅闯]?值", words[0])
-                    or not all(re.fullmatch("[1-9][0-9]?", s) for s in words[2:4])
-                    or not all(.95 <= float(scores[i]) <= 1 for i in (1, 3, 4))
-                    or not .80 <= float(scores[2]) <= 1 or int(words[3]) < int(words[2])):
+            if (words is None or scores is None or len(words) not in (4, 5) or len(scores) != len(words)
+                    or words[1] != "结果" or words[-1] != "判定成功"
+                    or not re.fullmatch("判定[阈闻阅闯阀]?值", words[0])
+                    or not all(re.fullmatch("[1-9][0-9]?", s) for s in words[2:-1])
+                    or not all(.95 <= float(scores[i]) <= 1 for i in (1, -2, -1))):
+                return None
+            if len(words) == 5:
+                if not .80 <= float(scores[2]) <= 1:
+                    return None
+                threshold = words[2]
+            else:
+                # A dark purple threshold can disappear in grayscale. Only
+                # re-read it if the remaining number is in the roll column.
+                boxes = np.asarray(panel.boxes)
+                if boxes.shape != (4, 4, 2):
+                    return None
+                x, y = boxes[2].mean(axis=0) * 1440 / image.height
+                if not (560 <= x <= 680 and 78 <= y <= 165):
+                    return None
+                field = cv2.resize(crop(1500, 785, 1647, 914), (147, 129))
+                if not (field[:, 85:] > 61).any():
+                    return None
+                left = ocr.run(cv2.threshold(field, 61, 255, cv2.THRESH_BINARY)[1])
+                if (left.txts is None or left.scores is None or len(left.txts) != 1 or len(left.scores) != 1
+                        or not .95 <= float(left.scores[0]) <= 1 or not re.fullmatch("[1-9][0-9]?", left.txts[0])):
+                    return None
+                threshold = left.txts[0]
+            if int(words[-2]) < int(threshold):
                 return None
         except (AttributeError, TypeError, ValueError, RuntimeError, cv2.error):
             return None
         clock = cls.intro_clock(image, result=True)
-        return (words[2], words[3], clock, marker) if clock is not None else None
+        return (threshold, words[-2], clock, marker) if clock is not None else None
 
     @staticmethod
     def _needle_layout(patch):
