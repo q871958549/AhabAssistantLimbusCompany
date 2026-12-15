@@ -2303,6 +2303,24 @@ def test_skill_balance_excludes_separator_and_still_requires_one_exact_amount(mo
     assert reads == [(2104, 223, 2227, 333)] and not clicks and not buttons
 
 
+@pytest.mark.parametrize("first,inner,wide,valid", [
+    ("1474.", "1474", "1474", True), ("1474.", "1474", "1474.", False),
+    ("1474.", "147", "1474", False), ("1474.", "1474", "1471", False),
+    ("1477.", "1474", "1474", False), ("1474?", "1474", "1474", False),
+])
+def test_dotted_skill_prediction_needs_two_independent_clean_reads(monkeypatch, tmp_path, first, inner, wide, valid):
+    _, shop, auto, clicks, buttons, _ = _load_in_shop(monkeypatch)
+    fields, _ = _two_skill_panels(shop, auto, monkeypatch, tmp_path)
+    title = "替换希斯克利夫的技能"
+    fields.update({(438, 206, 1090, 338): title, (932, 947, 1623, 1030): "是否消耗84经费进行技能替换？",
+                   (1935, 225, 2057, 325): "1558", (2104, 223, 2227, 333): first,
+                   (2104, 234, 2221, 320): inner, (2104, 225, 2234, 325): wide})
+    monkeypatch.setattr(auto, "get_text_from_screenshot", lambda box: [fields[box]])
+    error = shop._skill_quote_error((title, 84), 1558)
+    assert error == (None if valid else "预计余额与报价不符")
+    assert not clicks and not buttons
+
+
 @pytest.mark.parametrize("first,second,quote,valid", [
     ("84", "84", "84", True), ("84", "B4", "84", False), ("84", "34", "84", False),
     ("34", "34", "84", False), ("89", "89", "84", False), ("84", "84", "89", False),

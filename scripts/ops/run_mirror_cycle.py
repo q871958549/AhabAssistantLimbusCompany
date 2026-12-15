@@ -684,7 +684,11 @@ def _run_cycle(args: argparse.Namespace) -> int:
         initial, rc = recovery.inspect_screen(display=args.display, no_save=True, quiet=False)
         if rc:
             raise recovery.RecoveryDenied("续局前无法读取画面")
-        if resume.get("crab_stop"):
+        if resume.get("paused_quote"):
+            recovery.return_from_paused_skill(auto, args.recover_from, out_dir, resume, initial, args.display)
+            args.resume_in_place = True
+            modules_before = resume["modules_before"]
+        elif resume.get("crab_stop"):
             recovery.check_screen(initial)
             if initial["scene"] != "battle" or not recovery.verify_crab_board(
                 args.recover_from, out_dir, resume, args.display
