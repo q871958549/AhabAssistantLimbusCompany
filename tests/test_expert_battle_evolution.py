@@ -335,6 +335,91 @@ def test_count_alive_sinners_supports_grayscale() -> None:
     assert count_alive_sinners_from_bar(dark) is None
 
 
+@pytest.mark.parametrize("height", [720, 1080, 1440])
+@pytest.mark.parametrize("case", ["ok", "weak", "wrong card", "no suffix", "duplicate", "incomplete"])
+def test_rouge_formation_needs_exact_titles_in_their_own_cards(monkeypatch, height, case):
+    from PIL import Image
+
+    import module.expert.extreme_battle as eb
+
+    pixels = np.zeros((1440, 2560), np.uint8)
+    rng = np.random.default_rng(1234)
+    pixels[1289:1355] = rng.integers(0, 256, (66, 2560), dtype=np.uint8)
+    image = Image.fromarray(pixels).resize((height*16//9, height))
+    rows = [("红派 裁缝之王", 600, 1026), ("红派精品店", 884, 1026), ("红派赤红之神", 1394, 1026),
+            ("红派 B2F 线团", 1922, 994), ("之巢", 1988, 1026), ("蜘蛛巢", 1180, 993)]
+    expected = {7, 8, 10, 12}
+    if case == "weak":
+        expected.remove(7)
+    elif case == "wrong card":
+        rows[1] = ("红派精品店", 1180, 1026)
+        expected.remove(8)
+    elif case == "no suffix":
+        rows.pop(4)
+        expected.remove(12)
+    elif case == "duplicate":
+        rows.append(rows[2])
+        expected.remove(10)
+    scale = height / 1440
+    centers = np.array([(x, y) for _, x, y in rows]) * scale - [round(450*scale), round(925*scale)]
+    result = SimpleNamespace(txts=[t for t, _, _ in rows], scores=[.99]*len(rows),
+                             boxes=None if case == "incomplete" else np.repeat(centers[:, None, :], 4, axis=1))
+    if case == "weak":
+        result.scores[0] = .7
+    monkeypatch.setattr(eb.ocr, "run", lambda _: result)
+    roster = eb.read_rouge_formation(image)
+    if case == "incomplete":
+        assert roster is None
+        return
+    refs, confirmed = roster
+    assert confirmed == expected and len(refs) == 12
+    assert eb._rouge_positions(roster, {720: refs[10], 1044: refs[4], 1693: refs[7]}) == {
+        x for x, slot in [(720, 10), (1693, 7)] if slot in expected}
+    assert not eb._rouge_positions(roster, {720: refs[10], 882: refs[10]})
+    assert not eb._rouge_positions(None, {1044: refs[4]})
+
+
+@pytest.mark.parametrize("roster_known", [True, False])
+def test_extreme_planner_receives_rouge_by_face_even_after_a_swap(monkeypatch, roster_known):
+    import module.expert.extreme_battle as eb
+
+    frame = np.zeros((1440, 2560, 3), np.uint8)
+    centers = [720, 882, 1044, 1206, 1369, 1531, 1693]
+    columns = [dict(col_idx=i, cx=x, owner_portrait_cx=x, ribbon_x=x+40, is_portrait=True)
+               for i, x in enumerate(centers)]
+    rng = np.random.default_rng(20)
+    frame[1280:1356] = rng.integers(0, 256, (76, 2560, 3), dtype=np.uint8)
+    samples = eb._portrait_samples(frame, columns)
+    refs = dict(zip([10, 12, 4, 7, 3, 11, 8], samples.values()))
+    advisor = SimpleNamespace(rouge_formation=(refs, {7, 8, 10, 12}) if roster_known else None,
+                              on_extreme_battle_finished=lambda **kw: None)
+    plans = []
+
+    def plan(slots, **kw):
+        plans.append([s["slot_idx"] for s in slots if s["is_rouge_drain"]])
+        if len(plans) == 1:
+            a, b = frame[1280:1356, 680:760], frame[1280:1356, 1004:1084]
+            a[:], b[:] = b.copy(), a.copy()
+        return {"actions": []}
+
+    phases = iter(["select", "select", "victory"])
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **kw: frame)
+    monkeypatch.setattr(eb, "_detect_screen_phase", lambda *a, **kw: next(phases, "victory"))
+    monkeypatch.setattr(eb, "_read_wave_turn", lambda *a: ("1/1", str(len(plans)+1)))
+    monkeypatch.setattr(eb, "_click_winrate_and_start", lambda *a, **kw: True)
+    monkeypatch.setattr(eb, "_submit_battle_turn", lambda *a, **kw: True)
+    monkeypatch.setattr(eb, "auto", SimpleNamespace(input_handler=SimpleNamespace(key_press=lambda _: None)))
+    monkeypatch.setattr(eb.time, "sleep", lambda _: None)
+    monkeypatch.setattr(eb, "detect_battle_columns_bgr", lambda *_: columns)
+    monkeypatch.setattr(eb, "_classify_ribbon_at_cx_bgr", lambda *a, **kw: "优势")
+    monkeypatch.setattr(eb, "read_column_vitals_bgr", lambda *_: (200, 45))
+    monkeypatch.setattr(eb, "classify_column_sins_bgr", lambda *a, **kw: ("lust", "lust", False))
+    monkeypatch.setattr(eb, "slot_has_s3_glow", lambda *_: False)
+    monkeypatch.setattr(eb, "plan_post_p_board", plan)
+    eb.run_extreme_battle(13, advisor=advisor, config=eb.ExtremeBattleConfig(enable_focused_redirect=False))
+    assert plans == ([[0, 1, 3, 6], [1, 2, 3, 6]] if roster_known else [[], []])
+
+
 @pytest.mark.parametrize("swap", [False, True])
 def test_extreme_battle_proactive_heal_probes_seven_and_remembers_healer(monkeypatch, swap) -> None:
     """Extreme tier probes up to 7 unique portrait slots and remembers last_heal_portrait_x on retry."""

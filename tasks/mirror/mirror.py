@@ -1217,9 +1217,15 @@ class Mirror:
                     if continue_mirror is False and self.first_battle is False:
                         self.re_start()
                         preparing = True
+                formation = getattr(auto, "screenshot", None)
                 if auto.click_element("battle/chaim_to_battle_assets.png") or auto.click_element(
                     "battle/normal_to_battle_assets.png"
                 ):
+                    advisor = getattr(self, "expert_advisor", None)
+                    if advisor is not None and advisor.is_enabled and (self.floor or 0) >= 11:
+                        from module.expert.extreme_battle import read_rouge_formation
+
+                        advisor.rouge_formation = read_rouge_formation(formation)
                     retry()
                     continue
 

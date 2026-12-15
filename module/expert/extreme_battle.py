@@ -1919,6 +1919,60 @@ def _portrait_moves(previous: dict[float, np.ndarray], current: dict[float, np.n
             if plausible[i].sum() == 1 and plausible[:, j].sum() == 1}
 
 
+def read_rouge_formation(shot):
+    """Bind the four supported Rouge titles to the 12-person strip on the same deployment frame."""
+    try:
+        if shot is None or shot.height < 720 or abs(shot.width / shot.height - 16 / 9) > .02:
+            return None
+        # The deployment grid is in sinner order. Neither the numbered
+        # selection order nor speed order on the combat bar is stable.
+        scale = shot.height / 1440
+        gray = shot.convert("L")
+        region = tuple(round(n * scale) for n in (450, 925, 2054, 1059))
+        result = ocr.run(np.asarray(gray.crop(region)))
+        words, scores = result.txts, result.scores
+        boxes = np.asarray(result.boxes)
+        if (words is None or scores is None or len(words) != len(scores)
+                or boxes.shape != (len(words), 4, 2) or not np.issubdtype(boxes.dtype, np.number)):
+            return None
+        centers = (boxes.mean(axis=1) + region[:2]) / scale
+
+        def named(text, x, y):
+            matches = [i for i, word in enumerate(words) if str(word).replace(" ", "") == text]
+            if len(matches) != 1:
+                return False
+            index = matches[0]
+            cx, cy = centers[index]
+            return .95 <= float(scores[index]) <= 1 and abs(cx - x) <= 18 and abs(cy - y) <= 10
+
+        confirmed = {slot for slot, text, x in (
+            (7, "红派裁缝之王", 600), (8, "红派精品店", 884), (10, "红派赤红之神", 1394)
+        ) if named(text, x, 1026)}
+        if named("红派B2F线团", 1922, 994) and named("之巢", 1988, 1026):
+            confirmed.add(12)
+        if not confirmed:
+            return None
+        # Normalize the slightly smaller deployment icons to the in-battle
+        # size. Keep other faces as competitors for ambiguous matches.
+        strip = np.asarray(gray.resize((2560, 1440)))
+        references = {}
+        for slot in range(1, 13):
+            x = round(211.5 + (slot - 1) * 154.54)
+            patch = cv2.resize(strip[1289:1355, x-33:x+33], (68, 69))
+            if patch[3:-3, 3:-3].std() >= 15:
+                references[slot] = patch
+        return references, confirmed
+    except (AttributeError, RuntimeError, TypeError, ValueError, OSError, cv2.error):
+        return None
+
+
+def _rouge_positions(formation, faces):
+    if not formation:
+        return set()
+    references, confirmed = formation
+    return {x for slot, x in _portrait_moves(references, faces).items() if slot in confirmed}
+
+
 def _heal_probes(candidates: list[float], injured: float):
     """Keep the group search order. Reuse the last open wheel only for its injured owner."""
     if candidates and candidates[-1] == injured:
@@ -3391,6 +3445,7 @@ def run_extreme_battle(
             # Turn order changes even with seven survivors. Move every hint
             # from the same snapshot, before filtering a new low-HP reading.
             faces = _portrait_samples(img, cols)
+            rouge_positions = _rouge_positions(getattr(advisor, "rouge_formation", None), faces)
             moved = _portrait_moves(previous_faces, faces)
             previous_faces = faces
             keys = {_slot_key(old): _slot_key(new) for old, new in moved.items()}
@@ -3457,7 +3512,7 @@ def run_extreme_battle(
                         "can_defense": True,
                         "has_heal_ego": bool(col.get("is_portrait") and proactive_ready),
                         "has_sp_ego": bool(col.get("is_portrait") and proactive_ready),
-                        "is_rouge_drain": bool(col.get("is_portrait") and c_idx in (2, 3, 4, 5)),
+                        "is_rouge_drain": bool(col.get("is_portrait") and col_x in rouge_positions),
                     }
                 )
             return cols, bad_cols, slot_states, turn_min_hp, hopeless_count
