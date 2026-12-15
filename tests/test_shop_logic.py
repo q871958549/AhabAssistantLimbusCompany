@@ -376,11 +376,18 @@ def test_three_digit_upgrade_excludes_icon_without_discarding_a_digit(monkeypatc
     monkeypatch.setattr(auto, "get_text_from_screenshot", read)
     monkeypatch.setattr(mod.ocr, "run", masked)
     assert mod._upgrade_header(auto.screenshot) == expected
+    # The 878 -> 818 separator was read as a trailing question mark.
+    # A second question mark can come from the coin at lower resolution.
+    whole[-1] = "?"
+    assert mod._upgrade_header(auto.screenshot) == expected
     whole.remove("?")
     assert mod._upgrade_header(auto.screenshot) == expected
     arrow_box[:, 0] += 32 * scale
     assert mod._upgrade_header(auto.screenshot) == (-1, None)
+    whole[-1] = "1"
+    assert mod._upgrade_header(auto.screenshot) == (-1, None)
     arrow_box[:, 0] -= 32 * scale
+    assert mod._upgrade_header(auto.screenshot) == expected
     whole[-1] = "7"
     assert mod._upgrade_header(auto.screenshot) == (-1, None)
     whole.insert(0, "?")

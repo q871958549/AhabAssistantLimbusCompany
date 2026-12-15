@@ -412,8 +412,8 @@ def _is_shop_slot_purchased(screenshot, pos, scale: float) -> bool:
     return any(kw in joined for kw in ("已购买", "已购", "sold", "purchased"))
 
 
-def _one_over_upgrade_arrow(shot, amounts, left, right):
-    """Only discard a standalone 1 if its OCR box covers the detected separator."""
+def _token_over_upgrade_arrow(shot, amounts, left, right):
+    """Confirm the trailing OCR token covers the detected separator, not a digit."""
     scale = shot.height / 1440
     box = tuple(round(v * scale) for v in (1830, 151, 2248, 257))
     result = ocr.run(shot.crop(box))
@@ -474,14 +474,14 @@ def _upgrade_header(shot) -> tuple[int, int | None]:
     left, right = arrows[0]
     amounts = read(1830, 2248)
     balance_start = left - 156
-    # Depending on scale the same triangle can read as "196 121 1",
-    # "? 196 121 1" or "196# 121". Require a fresh masked pair in all cases.
+    # The triangle can appear last as 1 or ? even though it is between
+    # the two amounts. Verify its position before masking and rereading.
     fields = amounts[1:] if amounts[:1] == ["?"] else amounts
     short_pair = None
     balance = None
-    if (len(fields) == 3 and fields[-1] == "1"
+    if (len(fields) == 3 and fields[-1] in ("1", "?")
             and all(re.fullmatch(r"[1-9][0-9]{2}", t) for t in fields[:2])):
-        if not _one_over_upgrade_arrow(shot, amounts, left, right):
+        if not _token_over_upgrade_arrow(shot, amounts, left, right):
             return -1, None
         short_pair = fields[:2]
     elif len(amounts) == 3 and amounts[0] == "?" and all(re.fullmatch(r"[1-9][0-9]{2}", t) for t in fields):
