@@ -127,6 +127,34 @@ def settlement_timing(run: Path, summary: dict, heartbeat: dict | None = None) -
         return {}
 
 
+def _opening_frames(opening: dict) -> dict:
+    """Only list frames recorded with this submission. No casting inference."""
+    ego = opening["ego"]
+    samples = opening.get("playback")
+    if (opening["actions"][-3:] != ["hold_attempt", "skill_changed", "submitted"]
+            or not isinstance(samples, list) or not 1 <= len(samples) <= 6):
+        return {}
+    expected = [f"hollow_playback_{ego}_{i}.png" for i in range(6)]
+    previous, last = -1, -1.
+    for shot in samples:
+        if not isinstance(shot, dict) or shot.get("image") not in expected:
+            return {}
+        position = expected.index(shot["image"])
+        elapsed = shot.get("after_submit_sec")
+        if (position <= previous or type(elapsed) not in (int, float)
+                or not position <= elapsed <= 8 or elapsed < last):
+            return {}
+        previous, last = position, elapsed
+    result = {"playback": samples}
+    allowed = {f"hollow_selection_{name}_{ego}.png" for name in ("assigned", "held")}
+    allowed.update(f"hollow_selection_wheel_{ego}_{i}.png" for i in (0, 1))
+    images = opening.get("selection")
+    if (isinstance(images, list) and images and all(isinstance(p, str) and p in allowed for p in images)
+            and len(set(images)) == len(images)):
+        result["selection"] = images
+    return result
+
+
 def _opening_costs(events: list[dict]) -> list[dict]:
     """Only a dispatch can link an opening to a clock. Never join actions by floor."""
     from module.expert.hollow_farm import FELL_BULLET, HOLLOW
@@ -149,7 +177,8 @@ def _opening_costs(events: list[dict]) -> list[dict]:
         rows.append(dict(battle=index, floor=floor, ego=ego, control_sec=control, battle_sec=elapsed,
                          actions=actions, interrupted_by=event.get("interrupted_by"),
                          last_wave_turn=list(marker) if valid_marker(marker) else None,
-                         verified_advances=event.get("verified_advances"), exit_scene=event.get("exit_scene")))
+                         verified_advances=event.get("verified_advances"), exit_scene=event.get("exit_scene"),
+                         **_opening_frames(opening)))
     return rows
 
 
@@ -260,6 +289,9 @@ def analyze(summary: dict, decisions: list[dict], *, settlement: dict | None = N
                 attempts = [row for row in rows if row["ego"] == ego]
                 seconds = sum(row["control_sec"] for row in attempts)
                 notes.append(f"{ego}编队有 {len(attempts)} 段首回合操作记录，共 {seconds:.2f} 秒，已包含在战斗计时中。")
+                for row in attempts:
+                    if row.get("playback"):
+                        notes.append(f"第{row['battle']}场{ego}提交后留有{len(row['playback'])}帧，实际施放待核。")
         if summary.get("outcome") == "hollow_unverified":
             notes.append("困五因界面或队伍未核实而停止，保留现场。中断时长不算通关用时。")
         if openings := trial.get("opening_turn_only"):

@@ -368,7 +368,7 @@ def test_turn_does_not_repress_or_claim_a_cast(monkeypatch, case):
     if case == "modal":
         rows.append(dict(text="确认购买", cx=1400, cy=780, score=.98))
     ctrl = trial.HollowFarm(lambda image: rows, lambda action, *a: observed.append(action),
-                            lambda label, frame: captures.append(label))
+                            lambda label, frame: captures.append(label) or True)
     ctrl.ego = ego
     ctrl._prepared = True
     ctrl.start_battle()
@@ -389,8 +389,130 @@ def test_turn_does_not_repress_or_claim_a_cast(monkeypatch, case):
     assert not ctrl.play_turn(budget)
     assert keys.count("enter") <= 1
     assert "cast" not in observed
-    ctrl.sample_playback(frame)
+    ctrl.sample_playback(frame, budget=budget)
     assert any(tag.startswith("playback_") for tag in captures) == (case in ("boss", "solo"))
+    opening = ctrl.opening_for(budget)
+    if case in ("boss", "solo"):
+        assert set(opening["selection"]) == {
+            f"hollow_selection_{tag}.png" for tag in (f"wheel_{ego}_0", f"held_{ego}", f"assigned_{ego}")
+        }
+    else:
+        assert "selection" not in opening and "playback" not in opening
+
+
+@pytest.mark.parametrize("ego", [HOLLOW, FELL_BULLET])
+def test_changed_opening_keeps_same_fight_proof_after_a_prior_failed_hold(tmp_path, monkeypatch, ego):
+    from types import SimpleNamespace
+
+    import numpy as np
+    from PIL import Image
+
+    from scripts.ops import mirror_report, run_mirror_cycle
+    from tasks.mirror import hollow_farm as trial
+
+    now = 10.
+    monkeypatch.setattr(trial, "time", SimpleNamespace(monotonic=lambda: now))
+    mirror = SimpleNamespace()
+    run_mirror_cycle._attach_hollow_farm(mirror, tmp_path, [])
+    ctrl = mirror.farm_strategy
+    ctrl.ego, ctrl.floor = ego, 4
+    events = []
+
+    def picture(value):
+        return np.full((32, 48, 3), value, np.uint8)
+
+    for i in (1, 2, 3):
+        budget = object()
+        ctrl._prepared = True
+        ctrl.start_battle()
+
+        def dispatch(b):
+            ctrl._note("wheel_probe")
+            ctrl._stills[f"wheel_{ego}_0"] = picture(10 * i)
+            ctrl._note("hold_attempt")
+            ctrl._stills[f"held_{ego}"] = picture(10 * i + 1)
+            if i != 1:
+                ctrl._note("skill_changed")
+                ctrl._stills[f"assigned_{ego}"] = picture(10 * i + 2)
+            ctrl._note("submitted")
+            if i != 1:
+                ctrl.track_submission()
+            return True
+
+        monkeypatch.setattr(ctrl, "_play_opening", dispatch)
+        assert ctrl.play_turn(budget)
+        ctrl.sample_playback(picture(99), budget=object())
+        now += .5
+        ctrl.sample_playback(picture(10 * i + 3), budget=budget)
+        now += 1.25
+        ctrl.sample_playback(picture(10 * i + 4), budget=budget)
+        assert ctrl.opening_for(object()) is None
+        opening = ctrl.opening_for(budget)
+        assert opening == ctrl.opening_for(budget)
+        events.append(dict(floor=4, elapsed_sec=35., farm_opening=opening))
+    summary = dict(outcome="completed", mode="farm_hard", formation_number=9, farm_profile="hollow",
+                   lineup_actions=[], battle_events=events, elapsed_sec=110., battle_total_time=105.)
+    report = mirror_report.review_cycle(tmp_path, summary)
+    first, second, third = report["farm_trial"]["openings"]
+    for other in (first, third):
+        assert "playback" not in other and "selection" not in other
+    assert second["battle"] == 2 and second["ego"] == ego
+    assert [item["after_submit_sec"] for item in second["playback"]] == [.5, 1.75]
+    assert not any("cast" in k for k in second)
+
+    def pixels(name):
+        with Image.open(tmp_path / name) as img:
+            return img.getpixel((0, 0))[0]
+
+    assert sorted(pixels(name) for name in second["selection"]) == [20, 21, 22]
+    assert [pixels(row["image"]) for row in second["playback"]] == [23, 24]
+    assert pixels(f"hollow_wheel_{ego}_0.png") == 10
+    assert mirror_report.review_cycle(tmp_path, summary, reuse=True)["farm_trial"] == report["farm_trial"]
+
+
+def test_hollow_capture_failure_or_existing_file_never_counts_as_new_evidence(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from PIL import Image
+
+    from scripts.ops.run_mirror_cycle import _attach_hollow_farm
+
+    mirror = SimpleNamespace()
+    _attach_hollow_farm(mirror, tmp_path, [])
+    ctrl = mirror.farm_strategy
+    old = tmp_path / "hollow_wheel.png"
+    old.write_bytes(b"prior")
+    img = Image.new("RGB", (8, 8))
+    assert ctrl.capture("wheel", img) is False and old.read_bytes() == b"prior"
+    assert ctrl.capture("empty", None) is False
+
+    def cannot_save(*a, **kw):
+        raise OSError("out of space")
+
+    monkeypatch.setattr(Image.Image, "save", cannot_save)
+    assert ctrl.capture("held", img) is False
+    assert not (tmp_path / "hollow_held.png").exists()
+
+
+@pytest.mark.parametrize("change", ["ego", "early", "late", "duplicated", "unfinished", "old_name", "boolean"])
+def test_playback_cannot_be_reconstructed_from_a_different_or_incomplete_submission(change):
+    from scripts.ops.mirror_report import _opening_costs
+
+    shot = dict(image="hollow_playback_空洞_1.png", after_submit_sec=1.5)
+    opening = dict(floor=4, ego=HOLLOW, actions=["hold_attempt", "skill_changed", "submitted"],
+                   elapsed_sec=3., playback=[shot], selection=["hollow_selection_held_空洞.png"])
+    if change == "ego":
+        opening["ego"] = FELL_BULLET
+    elif change == "duplicated":
+        opening["playback"].append(shot.copy())
+    elif change == "unfinished":
+        opening["actions"].pop()
+    elif change == "old_name":
+        shot["image"] = "../hollow_playback_空洞_1.png"
+    else:
+        shot["after_submit_sec"] = {"early": .5, "late": 9., "boolean": True}[change]
+    row, = _opening_costs([dict(floor=4, elapsed_sec=30., farm_opening=opening)])
+    assert "playback" not in row and "selection" not in row
 
 
 @pytest.mark.parametrize("ego", [HOLLOW, FELL_BULLET])
@@ -635,7 +757,7 @@ def test_trial_evidence_only_samples_existing_frames_during_first_changed_submis
     now = 10.
     monkeypatch.setattr(trial, "time", SimpleNamespace(monotonic=lambda: now))
     shots = []
-    ctrl = trial.HollowFarm(None, None, lambda name, frame: shots.append((name, frame)))
+    ctrl = trial.HollowFarm(None, None, lambda name, frame: shots.append((name, frame)) or True)
     ctrl.ego = HOLLOW
     ctrl.sample_playback("idle")
     ctrl.start_battle()

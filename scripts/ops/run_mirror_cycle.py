@@ -653,10 +653,26 @@ def _attach_hollow_farm(mirror: Any, out_dir: Path, notes: list[dict]) -> None:
         notes.append(dict(action=action, floor=floor, ego=ego))
         _emit(f"[HOLLOW] F{floor} {ego or '-'} {action}")
 
-    def capture(tag: str, frame: Any) -> None:
+    def capture(tag: str, frame: Any) -> bool:
         path = out_dir / f"hollow_{tag}.png"
-        if frame is not None and not path.exists():
-            image(frame).save(path)
+        if frame is None:
+            return False
+        created = False
+        try:
+            with path.open("xb") as stream:
+                created = True
+                image(frame).save(stream, format="PNG", compress_level=2)
+            return True
+        except FileExistsError:
+            return False
+        except OSError as exc:
+            if created:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError as cleanup_error:
+                    logging.warning("困五残缺画面清理失败 %s: %s", tag, cleanup_error)
+            logging.warning("困五画面未保存 %s: %s", tag, exc)
+            return False
 
     mirror.farm_strategy = HollowFarm(lambda f: _run_ocr_on_image(image(f), quiet=False), record, capture)
 
@@ -1172,7 +1188,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
                 raise _DisplayLostError(f"isolated display {args.display} vanished")
         shot = orig_take(*a, **kw)
         if hollow and getattr(m, "_battle_budget", None) is not None:
-            m.farm_strategy.sample_playback(shot)
+            m.farm_strategy.sample_playback(shot, budget=m._battle_budget)
         if getattr(m, "_awaiting_farm_total", False):
             capture_delayed_total(m, out_dir, shot)
         if not socket_path.exists():

@@ -108,6 +108,7 @@ class HollowFarm:
         self._playback: tuple[str, float, int] | None = None
         self._opening_budget = None
         self._opening: dict = {}
+        self._stills: dict[str, Any] = {}
 
     def verify_roster(self) -> None:
         from module.automation import auto
@@ -173,14 +174,15 @@ class HollowFarm:
         self._playback = None
         self._opening_budget = None
         self._opening = {}
+        self._stills.clear()
 
     def track_submission(self) -> None:
         """Sample the first changed submission per E.G.O, without adding a screen read."""
         if self.ego and self.ego not in self._sampled:
             self._playback = (self.ego, time.monotonic(), 0)
 
-    def sample_playback(self, frame: Any) -> None:
-        if self._playback is None or frame is None:
+    def sample_playback(self, frame: Any, *, budget: Any = None) -> None:
+        if self._playback is None or frame is None or budget is not self._opening_budget:
             return
         ego, start, index = self._playback
         elapsed = time.monotonic() - start
@@ -189,8 +191,11 @@ class HollowFarm:
             return
         if elapsed < index:
             return
-        self.capture(f"playback_{ego}_{index}", frame)
-        self._sampled.add(ego)
+        tag = f"playback_{ego}_{index}"
+        if self.capture(tag, frame):
+            self._opening.setdefault("playback", []).append(
+                dict(image=f"hollow_{tag}.png", after_submit_sec=round(elapsed, 3)))
+            self._sampled.add(ego)
         self._playback = (ego, start, index+1) if index < 5 else None
 
     def play_turn(self, budget: Any) -> bool:
@@ -210,6 +215,16 @@ class HollowFarm:
 
     def opening_for(self, budget: Any) -> dict | None:
         if budget is not None and self._opening_budget is budget:
+            # Flush away from the input path. The first wheel in a run may
+            # belong to a different fight than the first sampled submission.
+            self._playback = None
+            sampled = bool(self._opening.get("playback"))
+            for name, frame in self._stills.items():
+                tag = f"selection_{name}" if sampled else name
+                saved = self.capture(tag, frame)
+                if sampled and saved:
+                    self._opening.setdefault("selection", []).append(f"hollow_{tag}.png")
+            self._stills.clear()
             return dict(self._opening, actions=list(self._opening["actions"]))
         return None
 
@@ -266,7 +281,7 @@ class HollowFarm:
             self._note("wheel_probe")
             time.sleep(.35)
             wheel = battle._safe_color_screenshot(retries=1)
-            self.capture(f"wheel_{self.ego}_{index}", wheel)
+            self._stills[f"wheel_{self.ego}_{index}"] = wheel
             if wheel is None:
                 raise TrialStopped("未读到轮盘画面")
             rows = self.read(wheel)
@@ -287,7 +302,7 @@ class HollowFarm:
             battle._long_press_portrait(*target, .8)
             time.sleep(.4)
             after = battle._safe_color_screenshot(retries=1)
-            self.capture(f"held_{self.ego}", after)
+            self._stills[f"held_{self.ego}"] = after
             if after is None:
                 raise TrialStopped("长按后未获得画面")
             if battle._is_ego_wheel_open(after)[0]:
@@ -300,6 +315,8 @@ class HollowFarm:
             # A changed skill graphic is evidence of a change, never proof of corrosion or damage.
             if lower_slot_changed(current, after, x):
                 changed = True
+                if self.ego not in self._sampled:
+                    self._stills[f"assigned_{self.ego}"] = current
                 self._note("skill_changed")
                 battle._ensure_ego_slot_chained(x, 1.0)
             break
