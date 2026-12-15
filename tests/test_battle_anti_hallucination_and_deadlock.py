@@ -163,6 +163,113 @@ def test_battle_orange_gear_select_triggers_p_enter_with_zero_ocr(monkeypatch) -
     assert ocr_crops == []
 
 
+@pytest.mark.parametrize("scene", [
+    "left", "no_frame", "moving", "missing_button", "selected", "unassigned", "gear", "post_click_loss",
+    "post_click_animation", "post_click_shift", "gear_without_card",
+])
+def test_mirror_winrate_never_reuses_last_round_or_chains_a_click_and_enter(monkeypatch, scene):
+    keys, clicks, frames = [], [], []
+    card = (1953, 1127)
+
+    def shot(*a, **kw):
+        frames.append(True)
+        if scene == "no_frame" or (scene == "post_click_loss" and len(frames) == 2):
+            return None
+        auto.screenshot = np.zeros((1440, 2560, 3), dtype=np.uint8)
+        return auto.screenshot
+
+    def find(name, **kw):
+        if (scene == "left" and frames) or (scene == "post_click_animation" and len(frames) == 2):
+            return None
+        if name == "battle/more_information_assets.png":
+            return (100, 100)
+        if name == "battle/win_rate_card.png" and scene not in {"missing_button", "gear_without_card"}:
+            assert kw["my_crop"] == (1400, 980, 2450, 1380)
+            if (scene == "moving" and frames) or (scene == "post_click_shift" and len(frames) == 2):
+                return (477, 147)
+            return card[0]-1400, card[1]-980
+        if name == "battle/gear_right.png" and scene in {"gear", "gear_without_card"}:
+            return (1830, 1096)
+
+    auto = SimpleNamespace(take_screenshot=shot, screenshot=np.zeros((1440, 2560, 3), dtype=np.uint8),
+                           find_element=find, mouse_click_blank=lambda: None, key_press=keys.append,
+                           mouse_click=lambda x, y: clicks.append((x, y)))
+    monkeypatch.setattr(battle_mod, "auto", auto)
+    monkeypatch.setattr(battle_mod, "sleep", lambda _: None)
+    monkeypatch.setattr(battle_mod.cfg, "set_win_size", 1440)
+    ctrl = Battle()
+    ctrl.mouse_click_rate = True
+    monkeypatch.setattr(ctrl, "_mirror_gear_lit",
+                        lambda _: scene == "selected" or (scene == "gear" and len(frames) == 2))
+    ctrl._battle_operation(False, False, False, mirror_turn=True)
+    assert keys == ["p", "enter"]
+    if scene == "selected":
+        assert clicks == [(1834, 1117)] and len(frames) == 1
+    elif scene in {"unassigned", "gear", "post_click_loss", "post_click_animation", "post_click_shift"}:
+        assert clicks == [(2003, 1077)] + ([(1834, 1117)] if scene == "gear" else [])
+        assert len(frames) == 2
+    else:
+        assert not clicks and len(frames) == int(scene not in {"missing_button", "gear_without_card"})
+
+
+@pytest.mark.parametrize("height", [720, 1080, 1440])
+@pytest.mark.parametrize("case", ["lit", "unlit", "missing_label", "orange_skill", "full_orange", "gray"])
+def test_mirror_start_uses_two_labels_and_the_hub_beside_the_card(monkeypatch, height, case):
+    import cv2
+
+    frame = np.zeros((1440, 2560, 3), np.uint8)
+    for y in (1089, 1169):
+        if y != 1169 or case != "missing_label":
+            frame[y-6:y+6, 1970:2070] = (239, 198, 110)
+    if case in ("lit", "missing_label", "gray"):
+        frame[1028:1091, 1745:1923] = (239, 113, 25)
+        frame[1092:1132, 1809:1859] = (242, 183, 78)
+    elif case == "unlit":
+        frame[1092:1117, 1809:1859] = (186, 122, 50)
+        frame[1117:1142, 1809:1859] = (64, 45, 29)
+    elif case == "orange_skill":
+        frame[1214:1336, 1720:1923] = (240, 115, 24)
+    else:
+        frame[1028:1206, 1745:1923] = (239, 113, 25)
+    dx = 381 if height == 1440 else 0
+    scale = height / 1440
+    shot = cv2.resize(np.roll(frame, dx, axis=1), (round(2560*scale), height))
+    monkeypatch.setattr(battle_mod, "auto", SimpleNamespace(screenshot=shot[:, :, 0] if case == "gray" else shot))
+    monkeypatch.setattr(battle_mod.cfg, "set_win_size", height)
+    expected = {"lit": True, "unlit": False}.get(case)
+    assert Battle._mirror_gear_lit((round((1953+dx)*scale), round(1127*scale))) is expected
+
+
+@pytest.mark.parametrize("break_after", [0, 1, 2, 3])
+def test_hollow_opening_does_not_reroll_during_slow_transition(monkeypatch, break_after):
+    from module.expert.progress_watchdog import BattleTimeBudget
+
+    ctrl = Battle(is_tool=True)
+    states = iter([True] * (1 + break_after) + [False, True])
+    openings, ordinary, progress = [], [], []
+    auto = SimpleNamespace(screenshot=np.zeros((64, 96, 3), dtype=np.uint8), get_restore_time=lambda: None,
+                           take_screenshot=lambda: True, find_element=lambda *a, **kw: None,
+                           click_element=lambda *a, **kw: False, mouse_click=lambda *a, **kw: None,
+                           mouse_to_blank=lambda *a, **kw: None)
+    monkeypatch.setattr(battle_mod, "auto", auto)
+    monkeypatch.setattr(battle_mod, "sleep", lambda _: None)
+    monkeypatch.setattr(battle_mod, "retry", lambda: True)
+    monkeypatch.setattr(eb, "_read_wave_turn", lambda *a: ("1/1", str(1+len(openings))))
+    monkeypatch.setattr(ctrl, "_is_select_phase_active", lambda **kw: next(states))
+    monkeypatch.setattr(ctrl, "_battle_operation", lambda **kw: ordinary.append(len(openings)))
+    monkeypatch.setattr(ctrl, "_dismiss_battle_detail_drawer_if_present", lambda: False)
+
+    def report(turn, *_):
+        progress.append(turn)
+        if turn == 2:
+            ctrl.running = False
+
+    ctrl.fight(on_turn_progress=report, turn_budget=BattleTimeBudget(battle_mod.time.time()),
+               opening_action=lambda budget: openings.append(budget.last_marker) or len(openings) == 1)
+    assert progress == [1, 2] and len(openings) == 2
+    assert ordinary == ([1, 2] if break_after == 3 else [2])
+
+
 def test_detect_screen_phase_zero_ocr_during_animation_poll(monkeypatch) -> None:
     """战斗播片期间 check_victory_ocr=False 必须零 OCR 返回 animating，消除空过回合 50s 阻塞。"""
     ocr_calls = {"n": 0}

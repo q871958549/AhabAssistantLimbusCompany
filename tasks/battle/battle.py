@@ -260,6 +260,71 @@ class Battle:
         sleep(0.2)
         auto.key_press("enter")
 
+    @staticmethod
+    def _mirror_winrate_card():
+        """Use a stable button edge, never the TURN heading or the detail drawer alone."""
+        scale = cfg.set_win_size / 1440
+        roi = tuple(round(v * scale) for v in (1400, 980, 2450, 1380))
+        pos = auto.find_element("battle/win_rate_card.png", threshold=.75, my_crop=roi)
+        if pos and 0 <= pos[0] < roi[2] - roi[0] and 0 <= pos[1] < roi[3] - roi[1]:
+            return int(pos[0]+roi[0]), int(pos[1]+roi[1])
+        return None
+
+    @staticmethod
+    def _mirror_gear_lit(card) -> bool | None:
+        """Read both labels and the adjacent hub. Orange skills elsewhere are not START."""
+        frame = np.asarray(getattr(auto, "screenshot", None))
+        scale = cfg.set_win_size / 1440
+        if (frame.ndim != 3 or frame.shape[2] != 3 or not .5 <= scale <= 2
+                or frame.shape[:2] != (cfg.set_win_size, round(2560*scale))):
+            return None
+        x, y = card
+        if not (1450 <= x/scale <= 2400 and 1080 <= y/scale <= 1300):
+            return None
+
+        def patch(left, top, right, bottom):
+            return frame[y+round(top*scale):y+round(bottom*scale), x+round(left*scale):x+round(right*scale)]
+
+        def gold(region):
+            pixels = cv2.inRange(region, (207, 135, 50), (255, 232, 181))
+            return cv2.countNonZero(pixels) / pixels.size
+
+        if not all(.10 <= gold(patch(17, dy-24, 117, dy+24)) <= .38 for dy in (-38, 42)):
+            return None
+        hub = patch(-144, -35, -94, 15)
+        ring = patch(-208, -99, -30, 79)
+        rim = cv2.inRange(ring, (180, 85, 0), (255, 175, 80))
+        orange = cv2.countNonZero(rim) / rim.size
+        if .50 <= gold(hub) <= .97 and .23 <= orange <= .52:
+            return True
+        if orange < .06 and 100 <= hub[:, :, 0].mean() <= 153 and hub.std() > 40:
+            return False
+        return None
+
+    def _retry_mirror_winrate(self, original):
+        """A mouse fallback belongs to this assignment only, not to the next turn."""
+        if not original or auto.take_screenshot(gray=False) is None:
+            return
+        scale = cfg.set_win_size / 1440
+
+        def current_card():
+            pos = self._mirror_winrate_card()
+            if pos and all(abs(x-y) <= 5 * scale for x, y in zip(original, pos)):
+                return pos
+            return None
+
+        if not (pos := current_card()):
+            return
+        lit = self._mirror_gear_lit(pos)
+        if lit is False:
+            auto.mouse_click(round(pos[0] + 50 * scale), round(pos[1] - 50 * scale))
+            sleep(.25)
+            if auto.take_screenshot(gray=False) is None or not (pos := current_card()):
+                return
+            lit = self._mirror_gear_lit(pos)
+        if lit is True:
+            auto.mouse_click(round(pos[0] - 119 * scale), round(pos[1] - 10 * scale))
+
     def _battle_operation(
         self,
         first_turn: bool,
@@ -268,6 +333,7 @@ class Battle:
         prioritize_skill_3: bool = False,
         defense_for_solo_state: DefenseForSoloState | None = None,
         defense_for_solo_used_this_turn: bool = False,
+        mirror_turn: bool = False,
     ) -> bool:
         auto.mouse_click_blank()
         use_limited_defense = (
@@ -326,11 +392,16 @@ class Battle:
                 sleep(0.35)
                 auto.key_press("enter")
         else:
+            card = self._mirror_winrate_card() if mirror_turn else None
             auto.key_press("p")
             sleep(0.35)
             auto.key_press("enter")
             msg = "使用P+Enter开始战斗"
-            if self.mouse_click_rate:
+            if mirror_turn:
+                self.mouse_click_rate = False
+                sleep(.8)
+                self._retry_mirror_winrate(card)
+            elif self.mouse_click_rate:
                 self._click_winrate_and_start_fallback()
                 sleep(0.6)
                 if auto.take_screenshot() is not None and not self._is_select_phase_active(allow_ocr=False):
@@ -365,6 +436,7 @@ class Battle:
         turn_cb = on_turn_progress or getattr(self, "on_turn_progress", None)
         battle_turn = 0
         saw_animation_since_turn = False
+        opening_checks = 0
         chance = self.INIT_CHANCE
         waiting = self._update_wait_time()
         total_count = 0
@@ -405,6 +477,7 @@ class Battle:
                 prioritize_skill_3=prioritize_skill_3,
                 defense_for_solo_state=defense_for_solo_state,
                 defense_for_solo_used_this_turn=defense_for_solo_used_this_turn,
+                mirror_turn=turn_budget is not None,
             )
             defense_for_solo_used_this_turn = (
                 defense_for_solo_used_this_turn or limited_defense_succeeded
@@ -662,6 +735,13 @@ class Battle:
 
             if select_ready:
                 is_new_turn = (battle_turn == 0) or saw_animation_since_turn
+                if opening_checks and not is_new_turn:
+                    # Allow two passive observations for a delayed E.G.O transition.
+                    # Never reassign, resubmit, or publish progress during these checks.
+                    opening_checks -= 1
+                    sleep(.4)
+                    continue
+                opening_checks = 0
                 if is_new_turn:
                     battle_turn += 1
                     saw_animation_since_turn = False
@@ -675,7 +755,9 @@ class Battle:
                         except Exception as exc:
                             log.debug(f"[Battle] Missing turn evidence: {exc}")
 
-                if not (opening_action and is_new_turn and opening_action(turn_budget)):
+                if opening_action and is_new_turn and opening_action(turn_budget):
+                    opening_checks = 2
+                else:
                     perform_battle_operation()
                 chance = self.INIT_CHANCE
                 fail_count = 0
