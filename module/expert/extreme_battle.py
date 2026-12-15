@@ -704,7 +704,25 @@ def _fielded_bar(frame: np.ndarray | None) -> tuple[int, int] | None:
     return (sum(layout), len(layout)) if layout else None
 
 
-def _fielded_layout(frame: np.ndarray | None) -> list[bool] | None:
+def _outer_seven_posts(frame: np.ndarray) -> bool:
+    """F13's two bright portraits resembled the posts of a four-slot bar."""
+    if frame.ndim != 3:
+        return False
+    scale = frame.shape[0] / 1440
+
+    def stripes(cx: int) -> np.ndarray:
+        patch = frame[round(1244*scale):round(1395*scale), round((cx-8)*scale):round((cx+9)*scale)]
+        b, g, r = cv2.split(patch.astype(np.int16))
+        gold = (r >= 95) & (r >= g+17) & (g >= b+20) & (r <= 1.56*g) & (g <= 2.2*b)
+        return gold.mean(axis=0)
+
+    # In both F13 frames the real posts have at least 3 continuous gold
+    # stripes at 720p, while the false posts never reach 42% coverage.
+    return (all((stripes(x) >= .75).sum() >= round(6*scale) for x in (626, 1798))
+            and all(stripes(x).max() < .45 for x in (869, 1555)))
+
+
+def _fielded_layout(frame: np.ndarray | None, *, check_inactive_posts: bool = False) -> list[bool] | None:
     """True marks a portrait, False an extra action in the same row."""
     if not isinstance(frame, np.ndarray) or frame.ndim not in (2, 3) or frame.dtype != np.uint8:
         return None
@@ -731,6 +749,10 @@ def _fielded_layout(frame: np.ndarray | None) -> list[bool] | None:
         delta = round((width - 7) * _LATTICE_PITCH_1440 / 2)
         if post(626 - delta) and post(1798 + delta):
             widths.append(width)
+    # This tie-break may only suppress input. Never infer an actionable
+    # roster, targeting plan or health reading from an ambiguous layout.
+    if check_inactive_posts and widths == [4, 7] and _outer_seven_posts(frame):
+        widths = [7]
     if len(widths) != 1:
         return None
     width = widths[0]
@@ -2832,6 +2854,31 @@ def _dim_solo_controls(frame: np.ndarray | None, scale: float) -> bool:
     return True
 
 
+def _inactive_full_bar(frame: np.ndarray | None, scale: float) -> bool:
+    """A lit seven-slot gear can outlast START. Only suppress input, never credit a turn."""
+    if (not isinstance(frame, np.ndarray) or frame.dtype != np.uint8 or not .5 <= scale <= 1
+            or frame.shape != (round(1440 * scale), round(2560 * scale), 3)):
+        return False
+    # F11/F12/F13 paired captures, 1440p reference. The inner disc is 75-78%
+    # gold when lit and under 2% on the unassigned board. Both buttons keep
+    # their labels but turn dark (63-65%, versus 2-11% on the selected one).
+    def coverage(left: int, top: int, right: int, bottom: int, *,
+                 low: tuple[int, int, int] = (50, 135, 207),
+                 high: tuple[int, int, int] = (181, 232, 255)) -> float:
+        area = frame[round(top*scale):round(bottom*scale), round(left*scale):round(right*scale)]
+        return cv2.countNonZero(cv2.inRange(area, low, high)) / (area.shape[0] * area.shape[1])
+
+    if (not .60 <= coverage(1810, 1088, 1868, 1143) <= .90
+            or coverage(1792, 985, 1886, 1029) > .04
+            or not .25 <= coverage(1756, 1029, 1928, 1204, low=(0, 85, 180), high=(80, 175, 255)) <= .5):
+        return False
+    for y in (1090, 1170):
+        if (not .10 <= coverage(1968, y-26, 2064, y+26) <= .34
+                or not .52 <= coverage(1980, y-31, 2094, y+30, low=(0, 0, 25), high=(29, 29, 88)) <= .87):
+            return False
+    return _fielded_layout(frame, check_inactive_posts=True) == [True] * 7
+
+
 def _click_winrate_and_start(
     scale: float,
     *,
@@ -2861,6 +2908,8 @@ def _click_winrate_and_start(
     auto.mouse_click(int(round(340 * scale)), int(round(110 * scale)))
     time.sleep(0.15)
     cur_frame = _safe_color_screenshot(retries=1)
+    if not click_winrate and _inactive_full_bar(cur_frame, scale):
+        return False
     if _dim_solo_controls(cur_frame, scale):
         # Reassign only. A fresh, lit bar must be seen by the caller before Enter.
         if (press_start or not click_winrate or trial_status_layout(cur_frame)
@@ -2891,6 +2940,8 @@ def _click_winrate_and_start(
         return True
     if click_winrate:
         cur_frame = _safe_color_screenshot(retries=1)
+        if _inactive_full_bar(cur_frame, scale):
+            return False
         previous = gear_center
         gear_center = _detect_orange_gear_center(cur_frame, scale)
         if cur_frame is None or gear_center is None or guided_winrate_target(cur_frame) is not None:
@@ -2901,7 +2952,10 @@ def _click_winrate_and_start(
     auto.mouse_click(*gear_pos)
     time.sleep(0.35)
     # The click can already have started playback. Do not submit again then.
-    remaining = _detect_orange_gear_center(_safe_color_screenshot(retries=1), scale)
+    after_click = _safe_color_screenshot(retries=1)
+    if _inactive_full_bar(after_click, scale):
+        return False
+    remaining = _detect_orange_gear_center(after_click, scale)
     if remaining is None:
         return True
     if compact and remaining != gear_center:
@@ -2923,6 +2977,10 @@ def _submission_state(frame: np.ndarray | None, scale: float, *, verify_only: bo
     # it, then let the main loop reacquire the board before another input.
     if _dismiss_battle_detail_drawer_if_present(frame, scale):
         return "unverified"
+    # A dim pair with the gear still lit also occurred in an old, stationary
+    # save. Skip only the immediate repeated input, not the departure check.
+    if not verify_only and _inactive_full_bar(frame, scale):
+        return "dim_controls"
     if _dim_solo_controls(frame, scale):
         return "pending" if verify_only else "unverified"
     if verify_only:
@@ -3156,7 +3214,7 @@ def _submit_battle_turn(
     """提交本回合动作并返回是否真正离开选牌界面（橙色齿轮消失）。
     - 若 Enter 未离开选牌界面，自动回退鼠标点选胜率/伤害 + START 齿轮；
     - preserve_manual_chain=True 且 same_turn_streak < 2 时首轮仅点 START 齿轮以保护手动 E.G.O；
-    - 若提交后仍停留在选牌界面，返回 False 驱动外层 submit_failed_streak 升级补链，绝不依赖易被遮挡的 TURN 文字。
+    - 七格按钮变暗时省略即时重复输入。复核时仍在选牌则返回 False，保留常规补链。
     """
     if preserve_manual_chain and not _manual_chain_ready(scale):
         log.warning("[ExtremeBattle] 手动连线后未确认选牌界面，跳过本次提交")
@@ -3171,7 +3229,9 @@ def _submit_battle_turn(
         return True
 
     allow_winrate = not (preserve_manual_chain and same_turn_streak < 2)
-    if same_turn_streak >= 1 or preserve_manual_chain:
+    if state == "dim_controls":
+        log.info("[ExtremeBattle] 七格按钮变暗，跳过重复提交，复核是否离开选牌")
+    elif same_turn_streak >= 1 or preserve_manual_chain:
         # A rejected manual chain is still on screen. Use the visible gear
         # directly instead of repeating the same Enter before the fallback.
         _click_winrate_and_start(

@@ -870,3 +870,113 @@ def test_acquire_ego_gift_uses_adaptive_threshold_fallback(monkeypatch) -> None:
     assert call_log[0][1]["threshold"] == 0.72
     assert call_log[1][1]["threshold"] == 0.65
 
+
+
+def _inactive_bar_sample() -> np.ndarray:
+    """Synthetic 1440p right control stack with an orange ring, lit hub and dim buttons."""
+    board = np.zeros((1440, 2560, 3), np.uint8)
+    board[1059:1171, 1776:1900] = (22, 118, 240)
+    board[1094:1138, 1810:1868] = (92, 185, 255)
+    for y in (1090, 1170):
+        board[y-31:y+30, 1980:2094] = (2, 7, 55)
+        board[y-6:y+6, 1968:2064] = (85, 177, 242)
+    return board
+
+
+@pytest.mark.parametrize("scale", [1., .75, .5])
+@pytest.mark.parametrize("fault", [
+    "none", "start", "rim", "hub", "win", "damage", "word", "short", "shift", "missing",
+])
+def test_inactive_bar_requires_both_dim_controls_and_no_start(monkeypatch, scale, fault):
+    import cv2
+
+    f = _inactive_bar_sample()
+    if fault == "start":
+        f[995:1018, 1804:1879] = (97, 185, 255)
+    if fault == "rim":
+        f[1044:1090, 1750:1930] = f[1142:1190, 1750:1930] = 0
+    if fault == "hub":
+        f[1088:1143, 1810:1868] = 0
+    if fault in ("win", "damage"):
+        y = 1090 if fault == "win" else 1170
+        f[y-26:y-6, 1980:2094] = (4, 25, 190)
+        f[y+6:y+26, 1980:2094] = (4, 25, 190)
+    if fault == "word":
+        f[1163:1177, 1968:2064] = 0
+    if fault == "shift":
+        f = np.roll(f, 90, axis=1)
+    f = cv2.resize(f, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    monkeypatch.setattr(eb, "_fielded_layout", lambda frame, **kw: [True] * (6 if fault == "short" else 7))
+    assert eb._inactive_full_bar(None if fault == "missing" else f, scale) is (fault == "none")
+
+
+@pytest.mark.parametrize("where", ["first", "second", "after_click", "last", "manual", "retry", "departed", "lost"])
+def test_fading_gear_skips_redundant_inputs_but_still_checks_departure(monkeypatch, where):
+    import module.expert.screen_state as state
+
+    f = _inactive_bar_sample()
+    active = f.copy()
+    active[988:1024, 1800:1880] = (97, 185, 255)
+    actions, held = [], []
+    monkeypatch.setattr(eb, "_fielded_layout", lambda frame, **kw: [True] * 7)
+    monkeypatch.setattr(eb, "_dismiss_battle_detail_drawer_if_present", lambda *a: False)
+    monkeypatch.setattr(eb, "_manual_chain_ready", lambda *_: True)
+    monkeypatch.setattr(eb, "_default_ocr_text", lambda _: "胜率 伤害")
+    monkeypatch.setattr(state, "guided_winrate_target", lambda *_: None)
+    monkeypatch.setattr(eb.auto.input_handler, "key_press", actions.append)
+    monkeypatch.setattr(eb.auto, "mouse_click", lambda x, y: actions.append((x, y)))
+    monkeypatch.setattr(eb.time, "sleep", lambda s: None)
+    # The dim bar also occurred in a stuck save. It must remain recoverable.
+    assert eb._detect_screen_phase(active, 1.) == eb._detect_screen_phase(f, 1.) == "select"
+    assert eb._submission_state(f, 1., verify_only=True) == "pending"
+    if where == "after_click":
+        frames = iter([active, f])
+        monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **kw: next(frames))
+        eb._click_winrate_and_start(1., click_winrate=False)
+        assert len(actions) == 2 and "return" not in actions
+        return
+    monkeypatch.setattr(eb, "_click_winrate_and_start", lambda *a, **kw: actions.append("gear"))
+    pending = f.copy()
+    frames = iter({"first": [f, pending], "second": [active, f, pending], "manual": [f, pending],
+                   "last": [active, active, pending], "retry": [f, f, pending],
+                   "departed": [f, np.zeros_like(f)], "lost": [f, None]}[where])
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **kw: next(frames))
+    result = eb._submit_battle_turn(1., same_turn_streak=3 if where == "retry" else 0,
+                                    preserve_manual_chain=where == "manual", on_pending=held.append)
+    assert result is (where == "departed")
+    assert not list(frames)
+    assert held == [] if where in ("departed", "lost") else len(held) == 1 and held[0] is pending
+    assert actions == {"second": ["return"] * 2, "last": ["return", "return", "gear"]}.get(where, ["return"])
+
+
+@pytest.mark.parametrize("scale", [1., .75, .5])
+@pytest.mark.parametrize("issue", ["none", "gray", "inner_gold", "outer_white", "hidden", "extra", "competing"])
+def test_inactive_bar_verifies_both_gold_posts_when_portraits_look_like_four_slots(scale, issue):
+    import cv2
+
+    board = _inactive_bar_sample()
+    for i in range(7):
+        cx = round(1206.5 + (i - 3) * 162.125)
+        board[1364:1405, cx-67:cx-39] = 165
+        board[1360:1409, cx+19:cx+42] = 160
+    for x in (626, 1798):
+        board[1240:1399, x-6:x+6] = (94, 156, 208)
+    for x in (869, 1555):
+        board[1240:1399, x-5:x+5] = 140
+    if issue == "inner_gold":
+        board[1240:1399, 865:874] = (94, 156, 208)
+    elif issue == "outer_white":
+        board[1240:1399, 620:634] = 175
+    elif issue == "hidden":
+        board[1360:1410, 720:800] = 0
+    elif issue == "extra":
+        board[1360:1410, 976:1040] = 0
+        board[1364:1405, 977:1007] = 37
+    elif issue == "competing":
+        for x in (707, 1717):
+            board[1240:1399, x-6:x+6] = 130
+    if issue == "gray":
+        board = cv2.cvtColor(board, cv2.COLOR_BGR2GRAY)
+    f = cv2.resize(board, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    assert eb._inactive_full_bar(f, scale) is (issue == "none")
+    assert eb.count_fielded_portraits(f) is None

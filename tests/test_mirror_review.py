@@ -3305,3 +3305,22 @@ def test_manual_chain_does_not_submit_on_lowered_six_target_board(monkeypatch):
     monkeypatch.setattr(ss, "trial_status_layout", lambda f: False)
     assert not eb._submit_battle_turn(1., preserve_manual_chain=True)
     assert eb._submission_state(frame, 1.) == "unverified"
+
+
+def test_resolving_turn_persistent_dim_bar_can_still_rebuild(tracked_extreme, monkeypatch):
+    test = tracked_extreme
+    eb = test.eb
+    phases = iter(["select", "select", "victory"])
+    states = iter(["dim_controls", "pending", "departed"])
+    actions = []
+    monkeypatch.setattr(eb, "_detect_screen_phase", lambda *a, **kw: next(phases))
+    monkeypatch.setattr(eb, "_read_wave_turn", lambda *_: ("1/3", "1"))
+    monkeypatch.setattr(eb, "_submit_battle_turn", eb._ORIG_SUBMIT_BATTLE_TURN)
+    monkeypatch.setattr(eb, "_submission_state", lambda *a, **kw: next(states))
+    monkeypatch.setattr(eb, "_click_winrate_and_start", lambda *a, **kw: actions.append(kw) or True)
+    test.mirror._fight()
+    assert actions == [dict(use_damage=False, press_start=False)]
+    assert test.actions == ["p", "return", "return"]
+    assert test.mirror.progress_heartbeat.progress_seq == 0
+    assert test.events[0]["verified_advances"] == 0
+    assert test.events[0]["battle_restarts"] == 0
