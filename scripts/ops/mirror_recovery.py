@@ -551,12 +551,15 @@ def _restore_history(advisor, saved):
     gifts = saved.get("owned_gifts")
 
     def valid_stat(key, value):
+        if key == "boss_hp_pct":
+            return type(value) is int and 0 < value <= 32767 and value % 10 == 0
         # Damage dealt and HP modifiers include half percentages. Older saves use integers.
         if key in ("damage_dealt_pct", "max_hp_pct") and type(value) is float:
             return math.isfinite(value) and abs(value) <= 32767
         return type(value) is int and abs(value) <= 32767
 
-    if (not isinstance(ledger, dict) or ledger.keys() != advisor.trial_ledger.keys()
+    expected = advisor.trial_ledger.keys()
+    if (not isinstance(ledger, dict) or ledger.keys() not in (expected, expected | {"boss_hp_pct"})
             or not all(valid_stat(key, value) for key, value in ledger.items())
             or not isinstance(gifts, list) or not all(isinstance(g, str) for g in gifts)
             or any(advisor.trial_ledger.values()) or advisor.owned_gifts):

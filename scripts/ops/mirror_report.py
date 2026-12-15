@@ -234,10 +234,19 @@ def analyze(summary: dict, decisions: list[dict], *, settlement: dict | None = N
         notes.append(f"沿用正确出战队列 {trial['retained']} 次，未核实操作栏 {trial['bar_unconfirmed']} 次。"
                      "长按和技能图标变化分别记录，均不计作已施放。")
     cores = {}
+    trial_hp = {}
     if (summary.get("mode") == "endless_15f" and summary.get("team") == 2
             and summary.get("gift_systems") == ["bleed", "charge"]):
         from module.expert.gift_routes import core_progress
 
+        ledger = summary.get("trial_ledger")
+        if isinstance(ledger, dict):
+            normal, boss = ledger.get("max_hp_pct"), ledger.get("boss_hp_pct")
+            if (type(normal) in (int, float) and 0 <= normal <= 32767
+                    and type(boss) is int and 0 < boss <= 32767 and boss % 10 == 0):
+                trial_hp = dict(max_hp_pct=normal, boss_hp_pct=boss)
+                notes.append(f"苦难记录中体力上限累计增加 {normal:g}%，另有首领战专属加成 {boss}%。"
+                             "仅统计已核到的词条，实际体力以敌方面板为准。")
         cores = core_progress(summary.get("owned_gifts") or [], include_alternative=True)
         for name, info in cores.items():
             info["receipts"] = sum(1 for shop in shops for item in (shop.get("fusion_prompts") or [])
@@ -245,6 +254,7 @@ def analyze(summary: dict, decisions: list[dict], *, settlement: dict | None = N
         notes.append("本段合成回执按实际产物计数，素材记录和配方选择均不能证明合成或战斗触发。")
     return {
         **({"core_gifts": cores} if cores else {}),
+        **({"trial_hp": trial_hp} if trial_hp else {}),
         **({"farm_trial": trial} if trial else {}),
         **({"gift_systems": summary["gift_systems"]} if summary.get("gift_systems") else {}),
         "outcome": summary.get("outcome"),

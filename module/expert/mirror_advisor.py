@@ -21,6 +21,7 @@ from module.expert.self_audit import (
     SelfAuditWatchdog,
     count_alive_sinners_from_bar,
 )
+from module.expert.trial_text import TrialMatch, complete_trial
 from module.logger import log
 
 _VALID_ARCHETYPES = frozenset(
@@ -178,6 +179,11 @@ class MirrorExpertAdvisor:
         if recorder is not None:
             recorder.record(stage=stage, metadata=metadata, screenshot=screenshot)
 
+    def _high_trial(self, floor: int, text: str) -> TrialMatch | None:
+        if self.hard_mode and self.archetype == "bleed" and self.secondary_archetype == "charge":
+            return complete_trial(floor, text)
+        return None
+
     def choose_trial_gift_order(
         self,
         floor: int,
@@ -206,6 +212,15 @@ class MirrorExpertAdvisor:
                 for idx, card in enumerate(cards)
             ],
         }
+        # Avoid making a card with a truncated description look safer than a
+        # neighbor whose risk could be reconstructed. Score the whole board alike.
+        choices = request["choices"]
+        matches = [self._high_trial(floor, c["trial_text"]) for c in choices]
+        evidence = []
+        if all(matches) and len({m.boss_hp_pct for m in matches if m}) == 1:
+            for choice, match in zip(choices, matches):
+                evidence.append(dict(code=match.code, raw=choice["trial_text"], boss_hp_pct=match.boss_hp_pct))
+                choice["trial_text"] = match.text
         try:
             result = engine.score_trial_choices(request)
         except Exception as exc:
@@ -243,7 +258,8 @@ class MirrorExpertAdvisor:
             )
         self.record_stage(
             f"mirror_trial_f{request['floor']}",
-            {"request": request, "result": result, "pick_count": pick_count},
+            {"request": request, "result": result, "pick_count": pick_count,
+             **({"catalog_matches": evidence} if evidence else {})},
             screenshot=screenshot,
         )
         return ordered_indices[: max(1, int(pick_count))]
@@ -263,12 +279,15 @@ class MirrorExpertAdvisor:
         engine = self._get_engine()
         if engine is None or not trial_text.strip():
             return
+        match = self._high_trial(floor, trial_text) if has_trial else None
         try:
-            effects = engine.parse_trial_effects(trial_text)
+            effects = engine.parse_trial_effects(match.text if match else trial_text)
         except Exception:
             return
 
         before = dict(self.trial_ledger)
+        if match and effects:
+            self.trial_ledger["boss_hp_pct"] = before.get("boss_hp_pct", 0) + match.boss_hp_pct
         for eff in effects:
             kind = eff.get("kind")
             value = eff.get("value") or 0
