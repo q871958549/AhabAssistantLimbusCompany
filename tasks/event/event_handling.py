@@ -249,12 +249,24 @@ class EventHandling:
                 pair = cls._sinner_intro_pair(frame, scale, question, affinity)
                 clock = cls.intro_clock(screenshot) if pair else None
                 return (question, pair, clock) if clock is not None else None
-            if mansion or not .90 <= float(scores[-2]) <= 1:
+            # On the gear event the two icons merge with 嫉妒. Even a
+            # confident 720p heading can say 嫉炉, so verify the printed pair.
+            envy = question == "应该让谁去呢？" and affinity.replace(" ", "") in {
+                "必嫉妒/暴食有利", "每必嫉妒/暴食有利", "必嫉炉/暴食有利",
+            }
+            if envy or mansion or not .90 <= float(scores[-2]) <= 1:
                 # The icon before the pair can join the first word. Read
                 # only the printed names, never infer them from the icon.
                 if not .80 <= float(scores[-2]) <= 1 or "/" not in affinity:
                     return None
-                strip = frame[round(245 * scale):round(349 * scale), round(1785 * scale):round(2120 * scale)]
+                if envy:
+                    if len(words) != 2 or float(scores[-1]) < .95:
+                        return None
+                    strip = frame[round(232 * scale):round(350 * scale), round(1778 * scale):round(2105 * scale)]
+                    if scale != 1:
+                        strip = np.asarray(Image.fromarray(strip).resize((327, 118)))
+                else:
+                    strip = frame[round(245 * scale):round(349 * scale), round(1785 * scale):round(2120 * scale)]
                 if strip.ndim == 2:
                     strip = cv2.cvtColor(strip, cv2.COLOR_GRAY2RGB)
                 pair = ocr.run(strip)
@@ -262,6 +274,8 @@ class EventHandling:
                         or not .90 <= float(pair.scores[0]) <= 1):
                     return None
                 clean = str(pair.txts[0]).replace(" ", "")
+                if envy and clean != "嫉妒/暴食有利":
+                    return None
                 if mansion and (clean != "色欲/暴食有利" or not affinity.replace(" ", "").endswith(clean)):
                     return None
                 sin = r"(?:暴怒|色欲|怠惰|暴食|忧郁|傲慢|嫉妒)"

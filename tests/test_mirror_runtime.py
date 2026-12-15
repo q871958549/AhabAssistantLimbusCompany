@@ -3754,6 +3754,42 @@ def test_weak_icon_row_must_be_corroborated_without_the_symbol(monkeypatch, valu
     assert result == (("应该让谁去呢？", value, 725) if valid else None)
 
 
+@pytest.mark.parametrize("height,heading,score", [
+    (1440, "必嫉妒/暴食有利", .8772), (1080, "每必嫉妒/暴食有利", .84881), (720, "必嫉炉/暴食有利", .91041),
+])
+@pytest.mark.parametrize("case", [
+    "ok", "frozen", "back", "missing", "weak", "different first", "different second", "typo", "extra", "weak title",
+])
+def test_gear_event_requires_the_printed_pair_and_advancing_clock(monkeypatch, height, heading, score, case):
+    import numpy as np
+
+    from module.ocr import ocr
+    from tasks.event import event_handling as e
+
+    frame = np.zeros((height, height * 16 // 9), dtype=np.uint8)
+    times = iter([412, {"frozen": 412, "back": 385, "missing": None}.get(case, 432)])
+    monkeypatch.setattr(type(e), "intro_clock", staticmethod(lambda _: next(times)))
+
+    def recognize(crop):
+        if crop.shape[1] > 400:
+            words = [heading, "应该让谁去呢？"]
+            scores = [score, .92 if case == "weak title" else .99]
+            if case == "extra":
+                words.insert(0, "其他")
+                scores.insert(0, .99)
+            return SimpleNamespace(txts=words, scores=scores)
+        assert crop.shape == (118, 327, 3)
+        pair = {"different first": "怠惰/暴食有利", "different second": "嫉妒/傲慢有利",
+                "typo": "嫉炉/暴食有利"}.get(case, "嫉妒/暴食有利")
+        return SimpleNamespace(txts=[pair], scores=[.89 if case == "weak" else .92])
+
+    monkeypatch.setattr(ocr, "run", recognize)
+    prev, current = e.check_question(frame), e.check_question(frame)
+    if case == "ok":
+        assert current == ("应该让谁去呢？", "嫉妒/暴食有利", 432)
+    assert bool(prev and current and e.question_advanced(prev, current)) == (case == "ok")
+
+
 @pytest.mark.parametrize("height", [720, 1080, 1440])
 @pytest.mark.parametrize("case", ["ok", "no_arrow", "rectangle", "side", "margin", "partial", "confirm", "weak", "clock"])
 def test_narration_requires_triangle_empty_side_and_finished_text(monkeypatch, height, case):
