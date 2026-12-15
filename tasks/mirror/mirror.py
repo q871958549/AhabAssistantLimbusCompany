@@ -2468,7 +2468,7 @@ class Mirror:
                         and auto.find_element("event/skip_assets.png", threshold=.81, model="clam")):
                     result_advanced = True
                     auto.mouse_click_blank(coordinate=(round(35 * scale), round(315 * scale)), times=1)
-                    log.info("已复核判定成功和画面变化，推进结果页后重新识别")
+                    log.info("已复核判定结果和画面变化，推进结果页后重新识别")
                     continue
                 last_result = (iteration, result) if result else None
             # The REC timer can run indefinitely on the question. The old

@@ -4098,6 +4098,39 @@ def test_completed_roll_excludes_unfinished_or_obscured_checks(monkeypatch, case
 
 
 @pytest.mark.parametrize("height", [1440, 1080, 720])
+@pytest.mark.parametrize("case", ["ok", "equal", "higher", "missing", "weak", "swapped", "off_row",
+                                  "no_boxes", "teaching", "paused", "unknown"])
+def test_failed_roll_requires_both_columns_and_consistent_outcome(monkeypatch, height, case):
+    import numpy as np
+    from PIL import Image
+
+    from module.ocr import ocr
+    from tasks.event import event_handling as e
+
+    image = Image.new("L", (2560, 1440))
+    image.paste(111 if case == "paused" else 215, (1990, 742, 2110, 780))
+    words = ["判定值", "结果", "22", {"equal": "22", "higher": "23"}.get(case, "10"), "判定失败"]
+    if case == "missing":
+        words.pop(2)
+    if case == "unknown":
+        words[-1] = "判定结束"
+    scores = [.99] * len(words)
+    if case == "weak":
+        scores[2] = .88
+    boxes = np.zeros((5, 4, 2))
+    boxes[2], boxes[3] = [97, 120], [624, 121]
+    if case == "swapped":
+        boxes[[2, 3]] = boxes[[3, 2]]
+    if case == "off_row":
+        boxes[3, :, 1] = 48
+    result = SimpleNamespace(txts=words, scores=scores, boxes=None if case == "no_boxes" else boxes * height / 1440)
+    monkeypatch.setattr(ocr, "run", lambda _: result)
+    monkeypatch.setattr(type(e), "intro_clock", staticmethod(lambda *a, **kw: 622))
+    got = e.completed_roll(image.resize((height*16//9, height)), teaching=case == "teaching")
+    assert got == (("22", "10", 622, False) if case == "ok" else None)
+
+
+@pytest.mark.parametrize("height", [1440, 1080, 720])
 @pytest.mark.parametrize("case", ["ok", "threshold_only", "misplaced", "missing_box", "dark", "weak",
                                   "conflict", "multiple", "nondigit", "missing", "unknown", "declared"])
 def test_missing_roll_threshold_requires_right_hand_roll_and_fresh_left_read(monkeypatch, height, case):
@@ -4138,7 +4171,7 @@ def test_missing_roll_threshold_requires_right_hand_roll_and_fresh_left_read(mon
     assert len(calls) == (2 if case in ("ok", "weak", "conflict", "multiple", "nondigit", "missing") else 1)
 
 
-@pytest.mark.parametrize("case", ["blink", "lit", "dark", "changed", "frozen", "back", "gap", "pending", "missing"])
+@pytest.mark.parametrize("case", ["blink", "lit", "failed", "dark", "changed", "frozen", "back", "gap", "pending", "missing"])
 def test_roll_advance_uses_one_blank_after_two_matching_frames(monkeypatch, case):
     from tasks.mirror import mirror
 
@@ -4158,6 +4191,8 @@ def test_roll_advance_uses_one_blank_after_two_matching_frames(monkeypatch, case
         i = len(frames)
         if case == "missing":
             return None
+        if case == "failed":
+            return "22", "10", 622 if i == 8 else 864, i == 9
         stamp = {"frozen": 5, "back": 500-i, "gap": i*400}.get(case, i*15)
         lit = case != "dark" and (case != "blink" or i == 9)
         return "14", "17" if case == "changed" and i % 2 else "16", stamp, lit
@@ -4172,7 +4207,7 @@ def test_roll_advance_uses_one_blank_after_two_matching_frames(monkeypatch, case
     monkeypatch.setattr(mirror.event_handling, "completed_roll", completed)
     monkeypatch.setattr(run, "_is_event_skip_button_active", lambda *a: False)
     run.event_handling()
-    assert clicks == ([(9, {"coordinate": (35, 315), "times": 1})] if case in ("blink", "lit") else [])
+    assert clicks == ([(9, {"coordinate": (35, 315), "times": 1})] if case in ("blink", "lit", "failed") else [])
 
 
 @pytest.mark.parametrize("stage", ["panel", "map", "battle", "result", "unverified", "missing_skip", "disconnected"])

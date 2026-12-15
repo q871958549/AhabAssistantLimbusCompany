@@ -520,7 +520,7 @@ class EventHandling:
 
     @classmethod
     def completed_roll(cls, image, *, teaching=False):
-        """Identify a lit success panel with the actual roll, never a projected range."""
+        """Read a completed check with the actual roll, never a projected range."""
         from module.ocr import ocr
 
         if not isinstance(image, Image.Image) or image.height < 720 or abs(image.width / image.height - 16 / 9) > .02:
@@ -550,11 +550,23 @@ class EventHandling:
                     words = (*words[:2], "20", *words[3:])
                     scores = (*scores[:2], number.scores[0], *scores[3:])
             if (words is None or scores is None or len(words) not in (4, 5) or len(scores) != len(words)
-                    or words[1] != "结果" or words[-1] != "判定成功"
+                    or words[1] != "结果" or words[-1] not in ("判定成功", "判定失败")
                     or not re.fullmatch("判定[阈闻阅闯阀]?值", words[0])
                     or not all(re.fullmatch("[1-9][0-9]?", s) for s in words[2:-1])
                     or not all(.95 <= float(scores[i]) <= 1 for i in (1, -2, -1))):
                 return None
+            failed = words[-1] == "判定失败"
+            if failed:
+                # A failed check needs both printed numbers in their original
+                # columns. Do not infer a missing threshold or advance a lesson.
+                if teaching or len(words) != 5 or not .95 <= float(scores[2]) <= 1:
+                    return None
+                boxes = np.asarray(panel.boxes)
+                if boxes.shape != (5, 4, 2):
+                    return None
+                (lx, ly), (rx, ry) = boxes[2:4].mean(axis=1) * 1440 / image.height
+                if not (50 <= lx <= 170 and 560 <= rx <= 680 and 78 <= ly <= 165 and 78 <= ry <= 165):
+                    return None
             if len(words) == 5:
                 if not .80 <= float(scores[2]) <= 1:
                     return None
@@ -576,7 +588,7 @@ class EventHandling:
                         or not .95 <= float(left.scores[0]) <= 1 or not re.fullmatch("[1-9][0-9]?", left.txts[0])):
                     return None
                 threshold = left.txts[0]
-            if int(words[-2]) < int(threshold):
+            if (int(words[-2]) < int(threshold)) != failed:
                 return None
             if teaching:
                 # Only after the exact teaching prompt. This result has no
