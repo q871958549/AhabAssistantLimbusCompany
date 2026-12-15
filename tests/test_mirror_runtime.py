@@ -1616,6 +1616,54 @@ def test_sapling_board_verifies_both_turns_and_adjacent_rejected_landing(tmp_pat
         assert len(frames) == 3
 
 
+@pytest.mark.parametrize("case", ["ok", "different", "paused", "busy", "frozen", "lost", "replacement", "modal"])
+def test_stopped_dance_requires_the_saved_pack_and_two_idle_frames(monkeypatch, tmp_path, case):
+    from PIL import Image
+
+    from tasks.event import event_handling
+
+    _stale_check_fixture(tmp_path)
+    for file, key in [("last_progress.json", "floor"), ("cycle_summary.json", "max_floor"),
+                      ("handoff_packet.json", "max_floor")]:
+        row = read_json(tmp_path / file)
+        row[key] = 2
+        if file == "handoff_packet.json":
+            row["last_progress"]["floor"] = 2
+        write_json(tmp_path / file, row)
+    monkeypatch.setattr(recovery, "_selected_pack", lambda *_: "湖" if case == "different" else "地狱鸡")
+    monkeypatch.setattr(recovery, "current_game_start", lambda: 51)
+    info = recovery.checkpoint(tmp_path, "endless_15f", 2, "full_3")
+    first = _live("unknown") | dict(display=":2", floor_hint=None, ocr_items=[])
+    if case == "paused":
+        first["scene"] = "pause_dialog"
+    seen = []
+
+    def capture(*, save_path, **kwargs):
+        seen.append(save_path)
+        data = dict(first, saved_path=str(save_path), ocr_items=[dict(text="SKIP", cx=2271, cy=1297)])
+        if len(seen) == 2:
+            if case == "busy":
+                data["processes"] = dict(limbus=[dict(pid=100)], ops_runners=[dict(pid=200)])
+            if case == "modal":
+                data["danger_flags"] = ["has_abandon_button"]
+            if case == "replacement":
+                monkeypatch.setattr(recovery, "current_game_start", lambda: 200)
+        if case != "lost":
+            Image.new("L", (1280, 720)).save(save_path)
+        return data, 0
+
+    monkeypatch.setattr(recovery, "inspect_screen", capture)
+    monkeypatch.setattr(event_handling, "check_question", lambda _: (
+        "鸡群的舞会", "narration", 700 if case == "frozen" else 700 + len(seen)))
+    if case in ("modal", "busy"):
+        with pytest.raises(recovery.RecoveryDenied):
+            recovery.pending_event_ready(info, ":2", initial=first)
+    else:
+        assert recovery.pending_event_ready(info, ":2", initial=first) is (case == "ok")
+    if case in ("different", "paused"):
+        assert not seen
+
+
 @pytest.mark.parametrize("change", ["ok", "other", "no_label", "shift", "weak", "menu", "changed", "modal"])
 def test_pending_event_needs_two_matching_fresh_panels(monkeypatch, tmp_path, change):
     _stale_check_fixture(tmp_path)

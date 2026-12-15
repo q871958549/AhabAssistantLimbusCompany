@@ -6,6 +6,7 @@ import logging
 import math
 import os
 import re
+import tempfile
 import time
 from copy import copy
 from pathlib import Path
@@ -335,7 +336,7 @@ def _checkpoint_from(source, mode, team, preset, s, h):
     count = prior.get("attempt", 0) if prior.get("floor") == floor else 0
     if count >= MAX_SAME_FLOOR or (skip_skill and count):
         raise RecoveryDenied("同一层续局次数已达上限")
-    pack = _selected_pack(source, floor) if floor > 5 else None
+    pack = _selected_pack(source, floor) if floor > 5 or (event_stop and floor == 2 and mode == "endless_15f") else None
     if panel == "aim_stop":
         pack = prior["confirmed_pack"]
     # A cycle cutoff can land during playback, after the last recorded
@@ -501,7 +502,10 @@ def replayed_dance_page(prior, beat, target):
         end = step["timestamp"] - step["duration_sec"]
     if end < beat["started_at"]:
         return False
+    return _live_dance_page(target, idle=False)
 
+
+def _live_dance_page(target, *, idle):
     from PIL import Image
 
     from tasks.event import event_handling
@@ -510,13 +514,20 @@ def replayed_dance_page(prior, beat, target):
     for i in (1, 2):
         path = target / f"reload_event_{i}.png"
         screen, code = inspect_screen(display=":2", save_path=path, quiet=False)
+        if idle:
+            if code or screen.get("display") != ":2":
+                return False
+            check_screen(screen)
         if (code or screen.get("source") != "live_display" or screen.get("saved_path") != str(path)
                 or screen.get("scene") != "unknown" or screen.get("danger_flags") != []
                 or screen.get("floor_hint") is not None or screen.get("wave_hint") is not None
                 or not any(o["text"] == "SKIP" for o in screen.get("ocr_items", []))):
             return False
-        with Image.open(path) as image:
-            page = event_handling.check_question(image.convert("L"))
+        try:
+            with Image.open(path) as image:
+                page = event_handling.check_question(image.convert("L"))
+        except OSError:
+            return False
         if (not page or page[1] != "narration" or "鸡群的舞会" not in page[0]
                 or (first and (first[:2] != page[:2] or not 0 < page[2] - first[2] <= 300))):
             return False
@@ -838,6 +849,16 @@ def pending_event_ready(info, display, *, initial=None, out_dir=None):
                 return False
         else:
             prompt = prompt or _moving_intro(screen)
+            # Full-screen OCR drops the dots and varies the punctuation.
+            # Recheck the actual page, including both timers, before letting
+            # the supervised cycle resume. Never mix two types of evidence.
+            if (i == 1 and not prompt and screen.get("scene") == "unknown" and display == ":2"
+                    and screen.get("display") == display and info.get("mode") == "endless_15f"
+                    and info.get("floor") == 2 and info.get("confirmed_pack") == "地狱鸡"
+                    and screen.get("floor_hint") is None and not screen.get("wave_hint")):
+                with tempfile.TemporaryDirectory(prefix="aalc-event-") as tmp:
+                    return (_live_dance_page(out_dir or Path(tmp), idle=True)
+                            and start == current_game_start())
         if not prompt or (first and type(first) is not type(prompt)):
             return False
         if first:
