@@ -1217,7 +1217,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
     try:
         if pending_charge:
             preview, dialog, shape, game = pending_charge
-            m.shop.finish_pending_charge(m.floor, preview, dialog, shape,
+            m.shop.finish_pending_charge(m.floor, preview, dialog, shape, bonus_only=bool(resume.get("charge_bonus")),
                                          check_owner=lambda: recovery.verify_charge_owner(game))
         if hollow:
             from tasks.mirror.hollow_farm import TrialStopped

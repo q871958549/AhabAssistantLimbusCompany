@@ -760,6 +760,17 @@ def _charge_fusion_text(crop, expected):
             and set(words) == expected and all(.94 <= score <= 1 for score in scores))
 
 
+def _judgment_reward(shot):
+    """A specific free follow-up with the third/fourth-position Slash effect."""
+    if getattr(shot, "mode", None) != "L" or shot.size != (2560, 1440):
+        return False
+    image = np.asarray(shot)
+    return (_charge_fusion_text(image[848:956, 636:1008], {"宣判之刻"})
+            and _charge_fusion_text(image[251:408, 990:1550], {"获得E.G.O饰品！"})
+            and _charge_fusion_text(image[480:680, 1040:1910], {
+                "[第3、第4顺位人格专属]", "单方面攻击时，斩击技能造成的伤害+10%"}))
+
+
 def _charge_confirmation(preview, shot, shape):
     """The first button opens a separate 3/5 confirmation. Never resubmit the first button."""
     from tasks.mirror.fusion_preview import matches_confirmation
@@ -1972,8 +1983,8 @@ class Shop:
         if retry() is False:
             raise self.RestartGame()
 
-    def _clear_fusion_bonus(self, previous: str | None) -> bool:
-        """Handle a separate, free afterimage after a system recipe, before dragging the list."""
+    def _clear_fusion_bonus(self, previous: str | None, *, check_owner=None) -> bool:
+        """Handle the known free reward and an optional afterimage, never a second paid operation."""
         button = "mirror/road_in_mir/ego_gift_get_confirm_assets.png"
         pos = auto.find_element(button, model="clam", threshold=.90)
         if not pos:
@@ -1983,8 +1994,8 @@ class Shop:
         text = _fusion_field
 
         prior = None
-        sent = False
-        for attempt in range(6):
+        sent = set()
+        for attempt in range(9):
             if attempt:
                 auto.sleep(.30)
                 if auto.take_screenshot() is None:
@@ -2001,8 +2012,6 @@ class Shop:
                 continue
             if not (1180 <= pos[0] <= 1228 and 1040 <= pos[1] <= 1086):
                 break
-            if sent:
-                continue
             if prior is not None:
                 # The confirmation button pulses. The header, gift name,
                 # artwork and description above it must be pixel-identical.
@@ -2011,19 +2020,28 @@ class Shop:
                         np.asarray(old)[309:947, 600:1966], np.asarray(auto.screenshot)[309:947, 600:1966])
                         or text((1060, 1005, 1500, 1135)) != "确认"):
                     break
+                if check_owner:
+                    check_owner()
                 auto.mouse_click(int(pos[0]), int(pos[1]))
-                sent = True
+                sent.add(name)
+                prior = None
+                if name == "宣判之刻":
+                    self.expert_advisor.record_acquired_gift(name, source="fusion_bonus")
                 log.info(f"已核实合成后另赠的{name}，仅确认一次，不计为配方成品")
                 continue
             name = _fusion_receipt_name(auto.screenshot)
-            if previous and name == previous:
+            if (previous and name == previous) or name in sent:
                 # The first receipt may still be fading. Never acknowledge it twice.
                 prior = None
                 continue
-            if (name not in tiers or not previous or text((915, 149, 1614, 280)) != "合成EGO饰品"
-                    or text((1060, 1005, 1500, 1135)) != "确认"
-                    or text((1040, 480, 1910, 680)) !=
-                    f"视作{tiers[name]}级EGO饰品可在商店中进行售卖或作为合成材料使用"):
+            if (not previous or text((915, 149, 1614, 280)) != "合成EGO饰品"
+                    or text((1060, 1005, 1500, 1135)) != "确认"):
+                break
+            if name == "宣判之刻" and previous == "第五类永动机" and not sent:
+                if not _judgment_reward(auto.screenshot):
+                    break
+            elif (name not in tiers or sent - {"宣判之刻"} or text((1040, 480, 1910, 680)) !=
+                  f"视作{tiers[name]}级EGO饰品可在商店中进行售卖或作为合成材料使用"):
                 break
             prior = (name, pos, auto.screenshot)
         raise FusionDialogBlocked("未核实残影奖励或返回合成页，保留画面，停止后续合成")
@@ -2198,7 +2216,7 @@ class Shop:
             raise FusionDialogBlocked("材料已确认，未核实永动机获得页，不重复确认")
         raise FusionDialogBlocked("已提交一次充能配方，未核实永动机回执，不重复提交")
 
-    def finish_pending_charge(self, floor, preview, dialog, shape, *, check_owner):
+    def finish_pending_charge(self, floor, preview, dialog, shape, *, check_owner, bonus_only=False):
         """Continue the outstanding question only. No selection, refresh, or repeat purchase."""
         if not (self.endless_rich_shop and self.system == "bleed" and self.second_system
                 and self.second_system_select == "charge" and self.second_system_setting == 1
@@ -2207,8 +2225,21 @@ class Shop:
             raise FusionDialogBlocked("原店、楼层或体系不符，未继续合成")
         self._decision_floor = floor
         try:
-            name = self._finish_charge_preview(preview, shape, pending=dialog, check_owner=check_owner)
-            self.expert_advisor.record_acquired_gift(name, source="fusion")
+            if bonus_only:
+                # The actual machine was acknowledged before the stop. Only
+                # its independent free reward is still on screen.
+                name = "第五类永动机"
+                shot = auto.take_screenshot()
+                if (shape != "orbit" or name not in self.expert_advisor.owned_gifts
+                        or _fusion_receipt_name(preview) != name or _fusion_receipt_name(shot) != "宣判之刻"
+                        or not _judgment_reward(shot) or not np.array_equal(
+                            np.asarray(dialog)[309:947, 600:1966], np.asarray(shot)[309:947, 600:1966])):
+                    raise FusionDialogBlocked("额外饰品或原合成回执不一致")
+                if not self._clear_fusion_bonus(name, check_owner=check_owner):
+                    raise FusionDialogBlocked("额外饰品的确认按钮未核实")
+            else:
+                name = self._finish_charge_preview(preview, shape, pending=dialog, check_owner=check_owner)
+                self.expert_advisor.record_acquired_gift(name, source="fusion")
             self._resumed_charge = (name, f"charge_{shape}")
             log.info(f"原店已核实合成回执：{name}")
             button = "mirror/road_in_mir/ego_gift_get_confirm_assets.png"
@@ -2219,7 +2250,7 @@ class Shop:
                     continue
                 if auto.find_element(button, model="clam", threshold=.9):
                     check_owner()
-                    self._clear_fusion_bonus(name)
+                    self._clear_fusion_bonus(name, check_owner=check_owner)
                     continue
                 if (_fusion_field((915, 149, 1614, 280)) != "合成EGO饰品"
                         or _fusion_field((923, 1135, 1083, 1210)) != "关闭"

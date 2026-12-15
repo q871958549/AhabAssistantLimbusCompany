@@ -387,9 +387,14 @@ def _checkpoint_from(source, mode, team, preset, s, h):
     pack = _selected_pack(source, floor) if floor > 5 or (event_stop and floor == 2 and mode == "endless_15f") else None
     shop = {}
     if s.get("outcome") == FUSION_STOP:
-        if (mode, team, preset) != ("endless_15f", 2, "full_3") or count or not pack or floor <= 5:
+        if (mode, team, preset) != ("endless_15f", 2, "full_3") or floor <= 5:
             raise RecoveryDenied("无法核实充能合成中断的原局")
-        shop = _fusion_stop(source, s, h)
+        if count == 1 and not pack and prior.get("pending_charge") == "orbit":
+            pack, shop = _charge_bonus_stop(source, s, h, prior)
+        elif count or not pack:
+            raise RecoveryDenied("无法核实充能合成中断的原局")
+        else:
+            shop = _fusion_stop(source, s, h)
     if shop_stop:
         if count or not pack or floor <= 5 or prior.get("skip_skill_floor") == floor:
             raise RecoveryDenied("商店超时缺少首轮无限层卡包记录")
@@ -511,7 +516,7 @@ def restore_advisor(advisor, source: Path, out_dir: Path, info: dict) -> bool:
         return False
     _restore_fusion_history(advisor, source, info["floor"])
     _restore_selected_pack(advisor, source, info["floor"])
-    if (info.get("aim_stop") or info.get("paused_quote") or (
+    if (info.get("aim_stop") or info.get("paused_quote") or info.get("charge_bonus") or (
             info.get("event_stop") and info.get("confirmed_pack"))) and not advisor.current_pack_name:
         advisor.current_pack_name = info["confirmed_pack"]
         advisor.confirmed_pack = (info["floor"], info["confirmed_pack"])
@@ -1598,6 +1603,71 @@ def _fusion_panel(info, screen, *, paused):
     return None
 
 
+def _charge_bonus_stop(source, saved, beat, prior):
+    """One interrupted follow-up, linked to the paid shop and a real T-5 receipt."""
+    try:
+        if (prior != read_json(source / "recovery.json") or prior.get("fusion_stop") is not True
+                or prior.get("resumed_scene") != "shop" or not prior.get("confirmed_pack")
+                or not re.fullmatch(r"run_[0-9]{8}_[0-9]{6}", prior["source"])
+                or prior["source"] >= source.name or saved["advisor_source"] != prior["source"]
+                or not 0 <= beat["started_at"] - prior["confirmed_at"] <= 30
+                or saved["error_detail"] != "未核实残影奖励或返回合成页，保留画面，停止后续合成"
+                or saved["start_floor"] != prior["floor"] or beat["scene"] != "start" or beat["progress_seq"] != 1
+                or saved.get("battle_events") or saved.get("floor_decisions") or saved.get("opening_cost") != 0
+                or saved.get("modules_after") is not None or saved.get("starlight_after") is not None
+                or saved["gift_systems"] != ["bleed", "charge"] or saved["modules_before"] != beat["modules_before"]
+                or not 0 <= saved["interrupted_at"] - beat["started_at"] <= 60):
+            raise RecoveryDenied("额外奖励与刚完成的合成不符")
+        origin = source.parent / prior["source"]
+        old = read_json(origin / "cycle_summary.json")
+        if ((old.get("recovery") or {}).get("floor") == prior["floor"] or old.get("outcome") != FUSION_STOP
+                or old.get("trial_ledger") != saved["trial_ledger"]
+                or "第五类永动机" in old["owned_gifts"]
+                or saved["owned_gifts"] != [*old["owned_gifts"], "第五类永动机"]
+                or any(saved[key] != old[key] for key in ("modules_before", "entry_starlight", "max_floor"))):
+            raise RecoveryDenied("额外奖励前的原店账本不符")
+        expected = checkpoint(origin, "endless_15f", 2, "full_3")
+        if any(prior.get(key) != val for key, val in expected.items()):
+            raise RecoveryDenied("原店记录在合成后发生变化")
+        stamp = (source / "unverified_after.png").stat().st_mtime
+        if not 0 <= stamp - saved["interrupted_at"] <= 10:
+            raise RecoveryDenied("额外奖励缺少原始画面")
+        return prior["confirmed_pack"], dict(
+            fusion_stop=True, charge_bonus=True, pause_at=stamp,
+            paid_shop_balance=expected["paid_shop_balance"], paid_items=expected["paid_items"])
+    except (KeyError, TypeError, OSError, AttributeError, ValueError) as exc:
+        raise RecoveryDenied("缺少原合成记录") from exc
+
+
+def _charge_bonus_pair(source, info, recordings):
+    from PIL import Image
+
+    from tasks.mirror.in_shop import _fusion_receipt_name, _judgment_reward
+
+    try:
+        dialog = Image.open(source / "unverified_after.png").convert("L")
+        if _fusion_receipt_name(dialog) != "宣判之刻" or not _judgment_reward(dialog):
+            raise RecoveryDenied("未核实原额外奖励的名称与效果")
+        found = []
+        for p in recordings.glob(f"session_*/*_mirror_charge_reward_f{info['floor']}.json"):
+            stamp = p.stat().st_mtime
+            if not info["started_at"] <= stamp <= info["interrupted_at"]:
+                continue
+            meta = read_json(p)
+            image = p.with_suffix(".png")
+            if (meta.get("image_file") != image.name or abs(image.stat().st_mtime - stamp) > 2
+                    or meta.get("metadata") != dict(floor=info["floor"], shape="orbit", name="第五类永动机")):
+                continue
+            reward = Image.open(image).convert("L")
+            if _fusion_receipt_name(reward) == "第五类永动机":
+                found.append(reward)
+    except (OSError, KeyError, ValueError, TypeError) as exc:
+        raise RecoveryDenied("无法读取原永动机获得页") from exc
+    if len(found) != 1:
+        raise RecoveryDenied("无法唯一关联永动机获得页")
+    return found[0], dialog, "orbit"
+
+
 def _pending_charge_panel(screen):
     """Recognize only the intermediate three-item question, never a purchase or a reward."""
     if (screen.get("scene") != "unknown" or screen.get("capture_error") or screen.get("danger_flags")
@@ -1700,17 +1770,27 @@ def resume_paid_fusion(auto, source, out_dir, info, initial, display):
                 or refused["error_detail"] != "没有确认回到大厅，保留当前画面"):
             raise RecoveryDenied("原店之后出现其他运行记录")
         evidence.append(prior / "unverified_before.png")
-    if _pending_charge_panel(initial):
+    if info.get("charge_bonus") or _pending_charge_panel(initial):
         if (len(evidence) != 1 or initial.get("source") != "live_display" or initial.get("display") != display
                 or not initial.get("display_alive") or initial["processes"]["ops_runners"]
                 or current_game_start(candidates=initial["processes"]["limbus"]) != game
                 or read_json(source / "last_progress.json") != read_json(source.parent.parent / "latest_progress.json")
                 or checkpoint(source, info["mode"], info["team"], info["preset"]) != info):
             raise RecoveryDenied("无法关联原店材料确认页面")
-        preview, dialog, shape = _charge_pair(source, info, Path(__file__).resolve().parents[2] / "recordings")
+        bonus = info.get("charge_bonus")
+        if bonus:
+            words = _words(initial)
+            if (prior != source or initial.get("scene") != "unknown" or initial.get("danger_flags")
+                    or initial.get("capture_error") or initial.get("image_size") != [2560, 1440]
+                    or any(words.count(k) != 1 for k in ("获得E.G.O饰品！", "合成E.G.O饰品", "宣判之刻", "确认"))
+                    or any(k in "".join(words) for k in ("是否", "取消", "购买", "放弃", "重试", "消耗"))):
+                raise RecoveryDenied("未确认原店的额外赠品页")
+        load_pair = _charge_bonus_pair if bonus else _charge_pair
+        preview, dialog, shape = load_pair(source, info, Path(__file__).resolve().parents[2] / "recordings")
         # This is a landing on a pending question. It grants no gift and
         # sends no input until the shop has restored the original history.
-        info.update(pending_charge=shape)
+        if not bonus:
+            info.update(pending_charge=shape)
         record_resume(info, out_dir, "shop")
         return preview, dialog, shape, game
     for path in evidence:

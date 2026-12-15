@@ -1617,6 +1617,63 @@ def test_finish_free_charge_only_once_after_matching_question_and_receipt(monkey
     assert not actions
 
 
+@pytest.mark.parametrize("case", [
+    "ok", "two", "other_reward", "wrong_previous", "changed", "missing_machine", "bad_effect", "still_visible",
+])
+def test_charge_bonus_never_submits_another_recipe(monkeypatch, case):
+    mod, shop, auto, clicks, actions, _ = _load_in_shop(monkeypatch)
+    names = []
+    machine = "第五类永动机"
+    shop.expert_advisor = SimpleNamespace(owned_gifts=[] if case == "missing_machine" else [machine],
+                                         record_acquired_gift=lambda name, **kw: names.append(name))
+    shop.system, shop.second_system_select = "bleed", "charge"
+    shop.second_system_setting, shop.shop_fuse_use_starlight = 1, False
+    shop.endless_rich_shop = True
+    shop.paid_shop_floor = shop.exit_only_floor = 13
+    gift, bonus, residual, menu = [Image.new("L", (2560, 1440), n) for n in range(4)]
+    auto.screenshots_queue = [bonus.copy(), bonus.copy()]
+    if case == "changed":
+        auto.screenshots_queue[-1].putpixel((1234, 876), 33)
+    if case == "two":
+        auto.screenshots_queue.extend([residual.copy(), residual.copy()])
+    if case == "still_visible":
+        auto.screenshots_queue.extend([bonus.copy() for _ in range(10)])
+    auto.screenshots_queue.extend([menu.copy() for _ in range(3)])
+
+    def title(shot):
+        return {0: "绝缘子" if case == "wrong_previous" else machine,
+                1: "血雾" if case == "other_reward" else "宣判之刻", 2: "微茫的残影"}.get(shot.getpixel((0, 0)))
+
+    def find(path, **kw):
+        if "ego_gift_get_confirm" in path:
+            return (1204, 1063) if title(auto.screenshot) else None
+        if "gifts_list_block" in path:
+            return 2248, 484
+        pytest.fail(f"unexpected request {path}")
+
+    monkeypatch.setattr(auto, "find_element", find)
+    monkeypatch.setattr(mod, "_fusion_receipt_name", title)
+    monkeypatch.setattr(mod, "_judgment_reward", lambda _: case != "bad_effect")
+    monkeypatch.setattr(mod, "_fusion_field", lambda b: {
+        915: "合成EGO饰品", 923: "关闭", 990: "", 1060: "确认",
+        1040: "视作2级EGO饰品可在商店中进行售卖或作为合成材料使用"}[b[0]])
+    monkeypatch.setattr(shop, "_finish_charge_preview", lambda *a, **k: pytest.fail("never resubmit"))
+
+    def run():
+        shop.finish_pending_charge(13, gift, bonus, "orbit", check_owner=lambda: None, bonus_only=True)
+
+    if case in ("ok", "two"):
+        run()
+        assert clicks == [(1204, 1063)] * (2 if case == "two" else 1) + [(1000, 1170)]
+        assert shop._resumed_charge == (machine, "charge_orbit")
+    else:
+        with pytest.raises(mod.FusionDialogBlocked):
+            run()
+        assert clicks == ([(1204, 1063)] if case == "still_visible" else [])
+    assert names == (["宣判之刻"] if case in ("ok", "two", "still_visible") else [])
+    assert not actions
+
+
 @pytest.mark.parametrize("overlay", ["before_scroll", "after_scroll", "unknown"])
 def test_bonus_overlay_invalidates_obscured_recipe_matches(monkeypatch, overlay):
     mod, shop, auto, clicks, actions, _ = _load_in_shop(monkeypatch)

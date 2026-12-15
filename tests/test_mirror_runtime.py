@@ -549,6 +549,59 @@ def test_pending_charge_landing_requires_exact_question_and_no_input(tmp_path, m
         assert not (target / "recovery.json").exists()
 
 
+@pytest.mark.parametrize("fault", [
+    "ok", "changed_ledger", "wrong_owner", "wrong_balance", "already_claimed", "wrong_name", "prior_battle",
+    "late", "wrong_pack", "missing_capture", "other_purchase", "missing_resume",
+])
+def test_charge_bonus_stop_needs_original_transaction_and_machine(tmp_path, monkeypatch, fault):
+    import os
+
+    origin = tmp_path / "run_20261216_050731"
+    source = tmp_path / "run_20261216_054019"
+    before = dict(source=origin.name, mode="endless_15f", team=2, preset="full_3", floor=13, attempt=1,
+                  paid_shop_balance=2422, paid_items=[["蜜拉卡", 142]], confirmed_pack="血腥味", fusion_stop=True,
+                  entry_starlight=1221, modules_before=108)
+    prior = dict(before, pending_charge="orbit", confirmed_at=100, resumed_scene="shop")
+    if fault == "wrong_pack":
+        prior["confirmed_pack"] = "其他"
+    if fault == "wrong_balance":
+        prior["paid_shop_balance"] = 2412
+    if fault != "missing_resume":
+        write_json(source / "recovery.json", prior)
+    machine = "第五类永动机"
+    old = dict(owned_gifts=["蜜拉卡"], trial_ledger={"clash_power": 3}, modules_before=108, max_floor=13,
+               outcome=recovery.FUSION_STOP, entry_starlight=1221)
+    saved = dict(old, recovery=prior, advisor_source=origin.name, start_floor=13, opening_cost=0,
+                 gift_systems=["bleed", "charge"], owned_gifts=["蜜拉卡", machine],
+                 error_detail="未核实残影奖励或返回合成页，保留画面，停止后续合成", interrupted_at=110)
+    if fault == "changed_ledger":
+        saved["trial_ledger"] = {}
+    if fault == "wrong_owner":
+        saved["advisor_source"] = "run_20261216_044238"
+    if fault == "wrong_name":
+        saved["owned_gifts"] = ["蜜拉卡", "绝缘子"]
+    if fault == "already_claimed":
+        old["owned_gifts"].append(machine)
+    if fault == "prior_battle":
+        saved["battle_events"] = [{"floor": 13}]
+    if fault == "other_purchase":
+        saved["floor_decisions"] = [{"floor": 13}]
+    write_json(origin / "cycle_summary.json", old)
+    if fault != "missing_capture":
+        path = source / "unverified_after.png"
+        source.mkdir(exist_ok=True)
+        path.touch()
+        os.utime(path, (111, 111))
+    monkeypatch.setattr(recovery, "checkpoint", lambda *a: before.copy())
+    beat = dict(scene="start", progress_seq=1, modules_before=108, started_at=132 if fault == "late" else 101)
+    if fault == "ok":
+        pack, result = recovery._charge_bonus_stop(source, saved, beat, prior)
+        assert pack == "血腥味" and result["charge_bonus"] and result["paid_shop_balance"] == 2422
+    else:
+        with pytest.raises(recovery.RecoveryDenied):
+            recovery._charge_bonus_stop(source, saved, beat, prior)
+
+
 def _live(scene, *words):
     return dict(
         source="live_display",
