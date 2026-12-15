@@ -151,9 +151,53 @@ class EventHandling:
             # Snow behind the fixed zero prefix can obscure it. Only on this
             # known prompt, require REC and a complete SS.hh in separate crops.
             clock = cls._gift_clock(frame, scale)
+        if (clock is None and question == "让谁去交谈？" and affinity == "忧郁/傲慢有利"
+                and float(scores[-1]) >= .95):
+            # Bright scenery can erase the changing digits completely. Keep
+            # two independent visual observations, never invent a clock value.
+            clock = cls._obscured_recording(frame, scale)
         if clock is None:
             return None
         return question, affinity, clock
+
+    @staticmethod
+    def _obscured_recording(frame, scale):
+        from module.ocr import ocr
+
+        def crop(x1, y1, x2, y2):
+            patch = frame[round(y1*scale):round(y2*scale), round(x1*scale):round(x2*scale)]
+            return cv2.cvtColor(patch, cv2.COLOR_RGB2GRAY) if patch.ndim == 3 else patch
+
+        timer = crop(273, 242, 400, 322)
+        if (timer > 215).mean() < .50:
+            return None
+        try:
+            for area, choices in (
+                ((1160, 244, 1270, 319), {"REC"}),
+                ((153, 242, 273, 322), {"00:00", "00:0"}),
+                ((1785, 245, 2120, 349), {"忧郁/傲慢有利"}),
+            ):
+                result = ocr.run(crop(*area))
+                if (result.txts is None or result.scores is None or len(result.txts) != 1
+                        or len(result.scores) != 1 or not .95 <= result.scores[0] <= 1
+                        or str(result.txts[0]).replace(" ", "") not in choices):
+                    return None
+        except (AttributeError, TypeError, ValueError, RuntimeError, cv2.error):
+            return None
+        return timer.copy(), crop(1120, 255, 1180, 306).copy()
+
+    @staticmethod
+    def question_advanced(previous, current):
+        if previous[:2] != current[:2]:
+            return False
+        before, after = previous[2], current[2]
+        if type(before) is int and type(after) is int:
+            return after > before
+        if (previous[:2] != ("让谁去交谈？", "忧郁/傲慢有利")
+                or not isinstance(before, tuple) or not isinstance(after, tuple)
+                or len(before) != 2 or len(after) != 2):
+            return False
+        return all(a.shape == b.shape and 2.0 <= cv2.absdiff(a, b).mean() <= 20.0 for a, b in zip(before, after))
 
     @staticmethod
     def _step_forward_heading(frame, scale):

@@ -3147,6 +3147,48 @@ def test_event_advances_one_verified_question_without_escape_or_repeating(monkey
     assert clicks == ([(expected, {"coordinate": (35, 315), "times": 1})] if expected else [])
 
 
+@pytest.mark.parametrize("case", ["ok", "frozen", "clock", "rec", "bright", "weak", "wrong", "different",
+                                  "obscured", "occupied", "confirm", "mixed", "jump"])
+def test_bright_dialogue_needs_fixed_prompt_and_two_moving_regions(monkeypatch, case):
+    import numpy as np
+
+    from module.ocr import ocr
+    from tasks.event import event_handling as e
+
+    frame = np.zeros((1440, 2560), dtype=np.uint8)
+    if case != "bright":
+        frame[242:322, 273:400] = 225
+    if case == "occupied":
+        frame[550:910, 1480:2160] = 99
+    following = frame.copy()
+    if case not in ("frozen", "clock"):
+        following[242:322, 273:400] += 8
+    if case not in ("frozen", "rec"):
+        following[255:306, 1120:1180] += 32 if case == "jump" else 8
+
+    def recognize(crop):
+        values = {
+            860: ["忧郁/傲慢有利", "让谁去交谈？"],
+            110: ["RE" if case == "obscured" else "REC"],
+            120: ["00:0"],
+            335: ["忧郁/嫉妒有利" if case == "wrong" else "忧郁/傲慢有利"],
+        }[crop.shape[1]]
+        if crop.shape[1] == 860 and case == "confirm":
+            values.insert(0, "确认")
+        score = .89 if case == "weak" and crop.shape[1] == 120 else .98
+        return SimpleNamespace(txts=values, scores=[score]*len(values))
+
+    monkeypatch.setattr(ocr, "run", recognize)
+    monkeypatch.setattr(type(e), "intro_clock", staticmethod(lambda _: None))
+    previous = e.check_question(frame)
+    current = e.check_question(following)
+    if case == "mixed":
+        current = (*previous[:2], 812)
+    if case == "different":
+        current = ("应该让谁去呢？", *current[1:])
+    assert bool(previous and current and e.question_advanced(previous, current)) == (case == "ok")
+
+
 @pytest.mark.parametrize("stage", ["panel", "map", "battle", "result", "unverified", "missing_skip", "disconnected"])
 def test_event_deadline_checks_a_single_fresh_frame_without_submitting(monkeypatch, stage):
     from tasks.mirror import mirror

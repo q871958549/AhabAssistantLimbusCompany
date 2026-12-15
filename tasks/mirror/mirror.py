@@ -2444,7 +2444,7 @@ class Mirror:
                     and skip_pos and not skip_is_active and not has_first_option and not has_choices_header):
                 question = event_handling.check_question(auto.screenshot)
                 if (question and prior_question and prior_question[0] == iteration - 1
-                        and question[:2] == prior_question[1][:2] and question[2] > prior_question[1][2]
+                        and event_handling.question_advanced(prior_question[1], question)
                         and not event_handling.pending_sinner_check(auto)
                         and auto.find_element("event/skip_assets.png", threshold=.81, model="clam")):
                     advanced_question = True
