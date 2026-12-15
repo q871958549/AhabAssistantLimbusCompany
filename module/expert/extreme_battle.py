@@ -2467,9 +2467,35 @@ def _unlit_battle_gear(frame: np.ndarray, scale: float) -> tuple[int, int] | Non
     return gear
 
 
+def _compact_lit_gear(frame: np.ndarray, scale: float) -> tuple[int, int] | None:
+    """With three to five actions the lit START gear sits left of the normal search area."""
+    if scale < .5 or frame.shape[0] < 1408 * scale or frame.shape[1] < 2076 * scale or frame.shape[2] != 3:
+        return None
+
+    def ink(left, top, right, bottom, *, orange=False):
+        patch = frame[round(top * scale):round(bottom * scale), round(left * scale):round(right * scale)]
+        low, high = ((0, 85, 180), (80, 175, 255)) if orange else ((50, 135, 207), (181, 232, 255))
+        return cv2.countNonZero(cv2.inRange(patch, low, high)) / (patch.shape[0] * patch.shape[1])
+
+    # The stack shifts by 76 px per action, including repeat slots. Require
+    # both posts, a lit hub inside its orange ring and two separate labels.
+    for width, x in ((3, 1534), (4, 1610), (5, 1686)):
+        if not .45 <= ink(x-31, 1091, x+31, 1151) <= .85:
+            continue
+        if (not .23 <= ink(x-86, 1028, x+94, 1208, orange=True) <= .52
+                or not all(.10 <= ink(x+127, y-26, x+225, y+26) <= .38 for y in (1090, 1170))):
+            continue
+        bar = _fielded_bar(frame)
+        if bar and bar[1] == width:
+            return round(x * scale), round(1121 * scale)
+    return None
+
+
 def _detect_orange_gear_center(frame: np.ndarray | None, scale: float) -> tuple[int, int] | None:
     if frame is None or getattr(frame, "size", 0) == 0 or frame.ndim < 3:
         return None
+    if compact := _compact_lit_gear(frame, scale):
+        return compact
     h, w = frame.shape[:2]
     x1 = max(0, min(w - 1, int(round(1750 * scale))))
     x2 = max(x1 + 1, min(w, int(round(2080 * scale))))
@@ -2493,6 +2519,19 @@ def _assignment_target(
     card: tuple[int, int] | None, gear: tuple[int, int] | None,
 ) -> tuple[int, int] | None:
     """Locate the two-button stack without using the centroid of unrelated orange effects."""
+    from module.expert.screen_state import _safe_ocr
+
+    if gear and gear[0] / scale < 1700:
+        x = gear[0] + round(80 * scale)
+        y = round(1000 * scale)
+        tokens, centers = _safe_ocr(frame[y:round(1280 * scale), x:x+round(310 * scale)])
+        if tokens != ["胜率", "伤害"] or len(centers) != 2:
+            return None
+        if not all(abs(cx / scale - 96) <= 12 and abs(cy / scale - expected) <= 12
+                   for (cx, cy), expected in zip(centers, (90, 170))):
+            return None
+        cx, cy = centers[int(use_damage)]
+        return x + cx, y + cy
     if card:
         # The card template straddles the left edge of both controls.
         return round(card[0] + 50 * scale), round(card[1] + (42 if use_damage else -50) * scale)
@@ -2505,8 +2544,6 @@ def _assignment_target(
         return gear[0] + round(dx * scale), gear[1] + round(dy * scale)
 
     # Special layouts may lack both templates. Only accept a unique visible label.
-    from module.expert.screen_state import _safe_ocr
-
     x, y = round(1900 * scale), round(1000 * scale)
     tokens, centers = _safe_ocr(frame[y:, x:round(2260 * scale)])
     if len(tokens) != len(centers):
@@ -2558,12 +2595,14 @@ def _click_winrate_and_start(
     gear_center = _detect_orange_gear_center(cur_frame, scale)
     if cur_frame is None or gear_center is None or guided_winrate_target(cur_frame) is not None:
         return False
-    if click_winrate:
-        card = button(cur_frame, "win_rate_card")
-        target = _assignment_target(cur_frame, scale, use_damage=use_damage, card=card,
-                                    gear=None if card else button(cur_frame, "gear_right"))
+    compact = gear_center[0] / scale < 1700
+    if click_winrate or compact:
+        card = None if compact else button(cur_frame, "win_rate_card")
+        gear = gear_center if compact else (None if card else button(cur_frame, "gear_right"))
+        target = _assignment_target(cur_frame, scale, use_damage=use_damage, card=card, gear=gear)
         if target is None:
             return False
+    if click_winrate:
         auto.mouse_click(*target)
         time.sleep(0.55)
 
@@ -2571,15 +2610,21 @@ def _click_winrate_and_start(
         return True
     if click_winrate:
         cur_frame = _safe_color_screenshot(retries=1)
+        previous = gear_center
         gear_center = _detect_orange_gear_center(cur_frame, scale)
         if cur_frame is None or gear_center is None or guided_winrate_target(cur_frame) is not None:
             return False
-    gear_pos = button(cur_frame, "gear_right") or gear_center
+        if (compact or gear_center[0] / scale < 1700) and previous != gear_center:
+            return False
+    gear_pos = gear_center if compact else button(cur_frame, "gear_right") or gear_center
     auto.mouse_click(*gear_pos)
     time.sleep(0.35)
     # The click can already have started playback. Do not submit again then.
-    if _detect_orange_gear_center(_safe_color_screenshot(retries=1), scale) is None:
+    remaining = _detect_orange_gear_center(_safe_color_screenshot(retries=1), scale)
+    if remaining is None:
         return True
+    if compact and remaining != gear_center:
+        return False
     try:
         auto.input_handler.key_press("return")
     except Exception:

@@ -2302,6 +2302,90 @@ def test_historical_invalid_turns_are_neither_readable_nor_repeat_submissions(tm
 
 
 @pytest.mark.parametrize("scale", [0.5, 0.75, 1.0])
+@pytest.mark.parametrize("width,x", [(3, 1534), (4, 1610), (5, 1686)])
+def test_short_action_bar_tracks_gear_and_both_buttons(monkeypatch, scale, width, x):
+    import cv2
+    import numpy as np
+
+    from module.expert import extreme_battle as eb
+    from module.expert import screen_state as ss
+
+    # The bar width includes bonus actions, independent of the survivor count.
+    monkeypatch.setattr(eb, "_fielded_bar", lambda _: (2 if width == 3 else 1, width))
+    board = np.zeros((1440, 2560, 3), np.uint8)
+    gold = (106, 198, 251)
+    board[1035:1105, x-86:x+94] = (23, 110, 248)
+    board[1105:1145, x-31:x+31] = gold
+    for y in (1090, 1170):
+        board[y-5:y+5, x+127:x+225] = gold
+    frame = cv2.resize(board, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    gear = (round(x * scale), round(1121 * scale))
+    assert eb._detect_orange_gear_center(frame, scale) == gear
+    monkeypatch.setattr(eb, "_dismiss_battle_detail_drawer_if_present", lambda *_: False)
+    monkeypatch.setattr(eb, "_default_ocr_text", lambda _: "胜率 伤害")
+    monkeypatch.setattr(eb.time, "sleep", lambda *_: None)
+    assert eb._submission_state(frame, scale) == "select"
+    assert eb._submission_state(frame, scale, verify_only=True) == "pending"
+    points = [(round(96*scale), round(y*scale)) for y in (90, 170)]
+    clicks = []
+    monkeypatch.setattr(eb, "auto", SimpleNamespace(mouse_click=lambda *xy: clicks.append(xy)))
+    monkeypatch.setattr(ss, "_safe_ocr", lambda _: (["胜率", "伤害"], points))
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **kw: frame)
+    for damage, y in [(False, 1090), (True, 1170)]:
+        assert eb._click_winrate_and_start(scale, use_damage=damage, press_start=False)
+        assert abs(clicks[-1][0]/scale - (x+176)) < 3 and abs(clicks[-1][1]/scale - y) < 3
+    clicks.clear()
+    sequence = iter([frame, np.zeros_like(frame)])
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **kw: next(sequence))
+    assert eb._click_winrate_and_start(scale, click_winrate=False)
+    assert clicks == [(round(340*scale), round(110*scale)), gear]
+
+    for x1, y1, x2, y2 in [(x-33, 1090, x+33, 1152), (x-90, 1030, x+97, 1090),
+                           (x+125, 1060, x+227, 1118), (x+125, 1142, x+227, 1198)]:
+        hidden = frame.copy()
+        hidden[round(y1*scale):round(y2*scale), round(x1*scale):round(x2*scale)] = 0
+        assert eb._compact_lit_gear(hidden, scale) is None
+    monkeypatch.setattr(eb, "_fielded_bar", lambda _: (1, width+1))
+    assert eb._compact_lit_gear(frame, scale) is None
+
+
+@pytest.mark.parametrize("case", ["missing", "reversed", "shifted", "extra", "changed", "after start", "guide"])
+def test_compact_reassignment_never_uses_unverified_controls(monkeypatch, case):
+    import numpy as np
+
+    from module.expert import extreme_battle as eb
+    from module.expert import screen_state as ss
+
+    frame = np.zeros((1440, 2560, 3), np.uint8)
+    gear = (1610, 1121)
+    sequence = iter([gear, (1686, 1121) if case == "changed" else gear, (1830, 1100)])
+    tokens, points = ["胜率", "伤害"], [(96, 90), (96, 170)]
+    if case == "missing":
+        tokens.pop()
+    if case == "reversed":
+        tokens.reverse()
+    if case == "shifted":
+        points[1] = (42, 170)
+    if case == "extra":
+        tokens.append("胜率")
+    actions = []
+    monkeypatch.setattr(eb, "auto", SimpleNamespace(mouse_click=lambda *xy: actions.append(xy),
+                                                   input_handler=SimpleNamespace(key_press=actions.append)))
+    monkeypatch.setattr(eb.time, "sleep", lambda *_: None)
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **kw: frame)
+    monkeypatch.setattr(eb, "_detect_orange_gear_center", lambda *_: next(sequence))
+    monkeypatch.setattr(ss, "guided_winrate_target", lambda _: (1, 1) if case == "guide" else None)
+    monkeypatch.setattr(ss, "_safe_ocr", lambda _: (tokens, points))
+    assert not eb._click_winrate_and_start(1)
+    expected = [(340, 110)]
+    if case in ("changed", "after start"):
+        expected.append((1786, 1090))
+    if case == "after start":
+        expected.append(gear)
+    assert actions == expected
+
+
+@pytest.mark.parametrize("scale", [0.5, 0.75, 1.0])
 @pytest.mark.parametrize("gear_x", [1754, 1982])
 def test_shifted_board_requires_both_labels_when_orange_is_missing(monkeypatch, scale, gear_x):
     import cv2
