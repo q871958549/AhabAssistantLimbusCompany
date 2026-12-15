@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 import time
 from collections.abc import Callable
+from copy import copy
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -286,21 +287,66 @@ def _wave_fraction(text: str) -> str:
     return fractions[0] if 1 <= current <= total <= 10 else ""
 
 
-def _read_dimmed_turn(crop: np.ndarray, wave: str, ocr_fn: Callable[[np.ndarray], Any] | None) -> str:
+def _read_turn_digits(crop: np.ndarray) -> str:
+    """Recognize an isolated upright TURN value when text detection skipped its box."""
+    if crop.shape[0] < 90 or abs(crop.shape[1] / crop.shape[0] - 220 / 180) > 0.03:
+        return ""
+    # The input is the tight 15,15..235,195 HUD. Keep the entire number
+    # well inside its panel, including the left edge of multi-digit turns.
+    panel = cv2.resize(crop, (220, 180))[102:157, 81:175]
+    if panel.ndim == 3:
+        panel = cv2.cvtColor(panel, cv2.COLOR_BGR2GRAY)
+    _, _, stats, _ = cv2.connectedComponentsWithStats((panel > 150).astype(np.uint8))
+    glyphs = sorted(stats[1:].tolist())
+    if not 1 <= len(glyphs) <= 3:
+        return ""
+    if any(not (8 <= y <= 14 and 7 <= w <= 18 and 32 <= h <= 38 and 110 <= area <= 480)
+           for _, y, w, h, area in glyphs):
+        return ""
+    if any(not 3 <= b[0] - a[0] - a[2] <= 9 for a, b in zip(glyphs, glyphs[1:])):
+        return ""
+    left, right = glyphs[0][0], glyphs[-1][0] + glyphs[-1][2]
+    if abs((left + right) / 2 - 46) > 3:
+        return ""
+    # RapidOCR persists detector/classifier flags. Only bypass those stages
+    # on a local copy, and require both crops to agree on every digit.
+    try:
+        reader = copy(ocr.engine)
+        agreed = ""
+        for view in (panel[7:50, left-5:right+5], 255 - panel[:, left-10:right+10]):
+            result = reader(cv2.cvtColor(view, cv2.COLOR_GRAY2BGR), use_det=False, use_cls=False)
+            if (not result.txts or len(result.txts) != 1 or result.scores is None
+                    or len(result.scores) != 1 or not 0.98 <= float(result.scores[0]) <= 1):
+                return ""
+            value = result.txts[0]
+            if (not re.fullmatch(r"[1-9][0-9]{0,2}", value) or len(value) != len(glyphs)
+                    or any((g[2] <= 11) != (digit == "1") for g, digit in zip(glyphs, value))
+                    or (agreed and agreed != value)):
+                return ""
+            agreed = value
+        return agreed
+    except (AttributeError, TypeError, RuntimeError, ValueError, cv2.error):
+        return ""
+
+
+def _read_dimmed_turn(crop: np.ndarray, wave: str, ocr_fn: Callable[[np.ndarray], Any] | None,
+                      original: str, padded: str) -> str:
     """亮色战斗背景会吞掉回合数字。仅接受同一帧两档亮度都能读到的相同标记。"""
     current, total = map(int, wave.split("/"))
     if not 1 <= current <= total:
         return ""
     agreed = ""
     first_label = ""
+    hud = rf"(?:WAVE\s+{re.escape(wave)}|{re.escape(wave)}\s+WAVE)\s+TURN"
     for alpha in (0.5, 0.26):
         label = _default_ocr_text(cv2.convertScaleAbs(crop, alpha=alpha), ocr_fn=ocr_fn)
         if _wave_fraction(label) != wave:
             return ""
+        if not agreed and all(re.fullmatch(hud, s.strip(), re.I) for s in (original, padded, label)):
+            return _read_turn_digits(crop)
         # On grayscale a thin digit can disappear at 26% brightness.
         # Retry only a bare TURN, never a disagreement or an extra number.
         if agreed and crop.ndim == 2:
-            hud = rf"(?:WAVE\s+{re.escape(wave)}|{re.escape(wave)}\s+WAVE)\s+TURN"
             complete = rf"{hud}\s*{agreed}"
             if re.fullmatch(hud, label.strip(), re.I) and re.fullmatch(complete, first_label.strip(), re.I):
                 brighter = _default_ocr_text(cv2.convertScaleAbs(crop, alpha=0.65), ocr_fn=ocr_fn)
@@ -355,7 +401,7 @@ def _read_wave_turn(
         if (labeled and wave == padded_wave and not turn_m and not turn
                 and re.search(r"\bTURN\b", txt, re.IGNORECASE)
                 and re.search(r"\bTURN\b", padded, re.IGNORECASE)):
-            number = _read_dimmed_turn(crop, wave, ocr_fn)
+            number = _read_dimmed_turn(crop, wave, ocr_fn, txt, padded)
             if not number and _fielded_bar(frame_bgr) == (1, 5):
                 # A single survivor can leave TURN readable but the digit
                 # undetected in both large crops. Keep the same frame.

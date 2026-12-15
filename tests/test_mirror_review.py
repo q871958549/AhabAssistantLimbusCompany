@@ -1848,6 +1848,74 @@ def test_grayscale_turn_recovers_only_a_missing_digit_with_two_matching_reads(fi
     assert frame.min() == 200
 
 
+@pytest.mark.parametrize(("second", "score", "expected"), [
+    ("9", .99, "9"), ("9", .97, ""), ("8", .99, ""), ("99", .99, ""),
+    ("9", float("nan"), ""), ("9", 1.1, ""), ("9?", .99, ""),
+])
+def test_turn_digit_needs_two_confident_upright_reads(monkeypatch, second, score, expected):
+    import numpy as np
+
+    import module.expert.extreme_battle as eb
+
+    calls = []
+
+    class Engine:
+        use_det = use_cls = True
+
+        def __call__(self, pixels, *, use_det, use_cls):
+            self.use_det, self.use_cls = use_det, use_cls
+            calls.append((pixels.shape, use_det, use_cls))
+            return SimpleNamespace(txts=("9" if len(calls) == 1 else second,), scores=(score,))
+
+    monkeypatch.setattr(eb, "ocr", SimpleNamespace(engine=Engine()))
+    frame = np.zeros((206, 247), np.uint8)
+    frame[128:163, 135:150] = 200
+    frame[134:146, 140:145] = 0
+    labels = iter(["WAVE 1/1 TURN", "1/1 WAVE TURN", "WAVE 1/1 TURN"])
+    wave, turn = eb._read_wave_turn(frame, ocr_fn=lambda _: next(labels))
+    assert (wave, turn) == ("1/1", expected)
+    assert eb.ocr.engine.use_det and eb.ocr.engine.use_cls
+    assert all(not det and not cls for _, det, cls in calls)
+    if expected:
+        assert [shape for shape, *_ in calls] == [(43, 25, 3), (55, 35, 3)]
+    budget = cycle.BattleTimeBudget(0)
+    for n in ("2", "7", turn, "11"):
+        budget.observe(wave, n, 100)
+    assert budget.advances == (2 if expected else 0)
+
+
+@pytest.mark.parametrize("bad", ["WAVE 1/1 TURN ?", "WAVE 1/1 TURN 0", "WAVE 1/2 TURN", "ENEMY 1/1 TURN"])
+def test_turn_digit_never_overrides_an_ambiguous_marker(monkeypatch, bad):
+    import numpy as np
+
+    import module.expert.extreme_battle as eb
+
+    monkeypatch.setattr(eb, "_read_turn_digits", lambda _: pytest.fail("unexpected digit read"))
+    labels = iter(["WAVE 1/1 TURN", "1/1 WAVE TURN", bad])
+    assert eb._read_wave_turn(np.zeros((206, 247), np.uint8), ocr_fn=lambda _: next(labels)) == ("1/1", "")
+
+
+def test_turn_digits_reject_clipped_noise_and_missing_leading_one(monkeypatch):
+    import numpy as np
+
+    import module.expert.extreme_battle as eb
+
+    crop = np.zeros((180, 220, 3), np.uint8)
+    crop[113:148, 112:121] = 210
+    crop[113:148, 127:141] = 210
+    crop[119:133, 131:137] = 0
+    reader = SimpleNamespace(txts=("12",), scores=(.999,))
+    monkeypatch.setattr(eb, "ocr", SimpleNamespace(engine=lambda *_a, **_kw: reader))
+    assert eb._read_turn_digits(crop) == "12"
+    for wrong in ("2", "02", "22", "11", "1/2"):
+        reader.txts = (wrong,)
+        assert eb._read_turn_digits(crop) == ""
+    reader.txts = ("12",)
+    assert eb._read_turn_digits(np.roll(crop, 8, axis=1)) == ""
+    crop[125, 95] = 255
+    assert eb._read_turn_digits(crop) == ""
+
+
 @pytest.mark.parametrize(("labels", "expected"), [
     (["1/4 WAVE TURN 4"], ("1/4", "4")),
     (["1/4 WAVE TURN", "1/4 WAVE TURN 4"], ("1/4", "4")),
