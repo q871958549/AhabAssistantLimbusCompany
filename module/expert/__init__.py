@@ -2,23 +2,21 @@
 
 from __future__ import annotations
 
-import importlib
 import json
 from pathlib import Path
 from typing import Any
-
-from . import aalc_core as _compiled_core_type  # noqa: F401  # 仅作类型与路径提示，运行时按需导入
 
 DEFAULT_KB_PATH = Path(__file__).resolve().parents[2] / "assets" / "knowledge" / "llc_knowledge.json"
 
 
 def _load_native_core():
     try:
-        return importlib.import_module("module.expert.aalc_core")
+        from . import aalc_core
     except ImportError as exc:
         raise RuntimeError(
             "未加载到 Rust 原生扩展 `module.expert.aalc_core`，请先执行 `.venv/bin/python scripts/build_rust_core.py`"
         ) from exc
+    return aalc_core
 
 
 class ExpertEngine:

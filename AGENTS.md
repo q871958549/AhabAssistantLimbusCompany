@@ -1,5 +1,9 @@
 # AALC development and operations
 
+## Architecture and contributions
+- Follow [architecture and coding rules](docs/ARCHITECTURE.md) for changes on `linux-support`. Keep decisions separate from input, and add a regression case before extracting behavior from a large loop.
+- Run `.venv/bin/python -m pytest -q tests/test_architecture.py` for dependency changes. Remove retired exceptions in the same change. Review upstream overlap before proposing a contribution. Routine fork delivery never includes opening upstream PRs.
+
 ## Cross-client handover
 - For analysis only, report evidence without edits or delivery. Honor a task-specific no-push instruction. A previous task never grants permission to publish a release.
 - Before resuming, verify the branch, working tree, running job and latest cycle report. A live runner keeps ownership. Reuse its results and never start a second run from a stale handover.
@@ -46,7 +50,7 @@ Keep the local gaming window lean (`64K`) and escalate only on the triggers in s
 - Core regression tests: `.venv/bin/pytest tests/test_ops_handover.py tests/test_golden_replay_and_isolation.py tests/test_golden_battle_perception.py tests/test_expert_battle_evolution.py`
 - Rust unit tests: `cd rust && cargo test --workspace --exclude aalc-py`
 - Rebuild PyO3 extension (`module/expert/aalc_core.so`): `.venv/bin/python scripts/build_rust_core.py`
-- Offline 13-scenario replay: `.venv/bin/python -m module.expert.replay_harness`
+- Offline replay suite: `.venv/bin/python -m module.expert.replay_harness`
 - Dry-run frame overlay calibration: `.venv/bin/python -m module.expert.calibration --dryrun`
 - Digest large logs before reading: `aalc-triage <log_or_dir>`
 
