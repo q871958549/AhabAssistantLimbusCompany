@@ -67,8 +67,10 @@ def repeated_stall(events: list[dict[str, Any]]) -> bool:
 def watch_battles(mirror: Any, events: list[dict[str, Any]], *, on_record=None) -> None:
     """Count one dispatch including any fallback as a single battle."""
     fight = mirror._fight
+    interrupted_fight = None
 
     def watched_fight():
+        nonlocal interrupted_fight
         before = mirror.battle_total_time
         before_seq = mirror.progress_heartbeat.progress_seq
         budget = BattleTimeBudget(time.time())
@@ -78,6 +80,16 @@ def watch_battles(mirror: Any, events: list[dict[str, Any]], *, on_record=None) 
             mirror._consecutive_battle_stalls = 0
         mirror._battle_budget = budget
         heartbeat = mirror.progress_heartbeat
+        if interrupted_fight:
+            floor, seq, previous = interrupted_fight
+            interrupted_fight = None
+            # Only the immediately following battle dispatch can inherit the
+            # unanswered retry. Never bridge a map, event or floor transition.
+            latest = heartbeat.transitions[-1] if getattr(heartbeat, "transitions", None) else {}
+            if (mirror.floor == floor and latest.get("floor") == floor == heartbeat.floor
+                    and latest.get("scene") in ("battle", "extreme_battle")
+                    and heartbeat.scene in ("battle", "extreme_battle") and before_seq in (seq, seq + 1)):
+                budget.inherit_retry(previous)
         heartbeat.battle_budget = budget
         cycle_limit = None
         interrupted = False
@@ -110,6 +122,8 @@ def watch_battles(mirror: Any, events: list[dict[str, Any]], *, on_record=None) 
             if hasattr(mirror, "_consecutive_battle_stalls"):
                 mirror._consecutive_battle_stalls = 0
         stalled = budget.expired or (not interrupted and not confirmed and (flagged or (elapsed >= 1200 and updates == 0)))
+        if stalled and not budget.expired and not interrupted:
+            interrupted_fight = (mirror.floor, heartbeat.progress_seq, budget)
         events.append({
             "floor": int(mirror.floor or 0),
             "elapsed_sec": round(elapsed, 2),

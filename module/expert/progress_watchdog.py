@@ -186,6 +186,30 @@ class BattleTimeBudget:
     _before_retry: int = 0
     _retry_first_visible: int | None = None
     _wave_rosters: list[dict[str, int]] = field(default_factory=list)
+    _handover_retry: tuple[int, int, int] | None = None
+    _verified_handover: bool = False
+
+    def inherit_retry(self, previous: BattleTimeBudget) -> None:
+        """Carry an unanswered retry confirmation, never its clock or old HUD readings."""
+        if (previous._retry_armed and not previous.expired and not previous.exit_scene
+                and previous.last_marker and previous.started < self.started and not self.recent_markers):
+            self._handover_retry = previous.last_marker
+
+    def _check_handover(self, marker: tuple[int, int, int]) -> None:
+        if not self._handover_retry or self.last_marker == marker:
+            return
+        origin, self._handover_retry = self._handover_retry, None
+        first = self.last_marker
+        if (not first or self.advances or self._retry_armed or first[0] != 1 or first[2] > 3
+                or first[1] != origin[1] or marker[0] != 1 or not self._next(first, marker)
+                or (origin[0] == 1 and first[2] >= origin[2])):
+            return
+        self.last_restart_from = origin
+        self.restarts = 1
+        self._verified_handover = True
+        # The first observed roster already belonged to the new attempt.
+        for row in self._wave_rosters:
+            row["attempt"] = 2
 
     def _record_roster(self, visible: int | None) -> None:
         """First/last readable bar for an accepted wave, separate for each attempt."""
@@ -202,6 +226,7 @@ class BattleTimeBudget:
 
     def expect_retry(self) -> None:
         """A defeat confirmation permits a possible rollback, never a fresh time budget."""
+        self._handover_retry = None
         self._retry_armed = self.last_marker is not None
         self._retry_first = None
         self._retry_first_visible = None
@@ -250,6 +275,7 @@ class BattleTimeBudget:
             self.last_marker = marker
             self._record_roster(visible)
             return
+        self._check_handover(marker)
         prior, count, previous = self.last_marker
         if self._retry_armed:
             # F13 returned from 3/4 TURN 33 to 1/4 TURN 1, then TURN 2.
@@ -441,18 +467,21 @@ class ProgressHeartbeat:
         """A fresh dispatch may restart its local counter while the same battle continues."""
         previous, current = self._last_turn_budget, self.battle_budget
         if (not previous or not current or previous is current or previous.exit_scene or previous.expired
-                or current.expired or current.exit_scene or current.restarts or not current.advances
+                or current.expired or current.exit_scene or not current.advances
                 or not previous.last_marker or not current.last_marker or not current.recent_markers
                 or not previous.started < current.started <= current.last_advance <= now
                 or current.last_advance <= self.last_progress_at):
             return False
-        # Require the old board on re-entry AND a later, independently accepted HUD reading.
         # A submit, a duplicated callback, or a pending OCR jump cannot rebase the counter.
         wave, total, turn = current.last_marker
+        if (current.recent_markers[-1] != current.last_marker
+                or action != f"observed wave={wave}/{total} game_turn={turn}"):
+            return False
+        if current.restarts:
+            return (current.restarts == 1 and current._verified_handover
+                    and previous._retry_armed and current.last_restart_from == previous.last_marker)
         return (current.recent_markers[0] == previous.last_marker
-                and current.recent_markers[-1] == current.last_marker
-                and current._next(previous.last_marker, current.last_marker)
-                and action == f"observed wave={wave}/{total} game_turn={turn}")
+                and current._next(previous.last_marker, current.last_marker))
 
     def record_turn_progress(
         self,

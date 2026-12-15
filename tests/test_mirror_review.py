@@ -1276,6 +1276,86 @@ def test_redispatch_needs_verified_forward_turn_without_resetting_battle_clock(t
         assert not beat.record_turn_progress("extreme_battle", floor=12, turn=3, now=1921)
 
 
+@pytest.mark.parametrize("case", [
+    "retry", "direct", "no retry", "event", "floor", "extra dispatch", "no stall", "exited",
+    "wrong total", "wrong wave", "late", "duplicate", "jump", "reversed", "stale", "expired",
+])
+def test_retry_redispatch_needs_two_fresh_first_wave_readings(tmp_path, monkeypatch, case):
+    now = 100
+    monkeypatch.setattr(cycle, "time", SimpleNamespace(time=lambda: now))
+    beat = cycle.ProgressHeartbeat(tmp_path / "last_progress.json", now=now)
+    mirror = SimpleNamespace(floor=12, battle_total_time=0, progress_heartbeat=beat)
+    events = []
+
+    def fight():
+        nonlocal now
+        budget = mirror._battle_budget
+        if not events:
+            budget.observe("3/3", "16", 101)
+            budget.observe("3/3", "17", 108)
+            assert beat.record_turn_progress("extreme_battle", floor=12, turn=15, now=109,
+                                             action="observed wave=3/3 game_turn=17")
+            if case != "no retry":
+                budget.expect_retry()
+            if case == "exited":
+                budget.exit_scene = "mirror_map"
+            mirror._last_battle_stalled = case != "no stall"
+            mirror.battle_total_time += 950
+            now = 1050
+            return
+        mirror._last_battle_stalled = False
+        wave = {"wrong total": "1/4", "wrong wave": "2/3"}.get(case, "1/3")
+        first = {"late": "4", "reversed": "2"}.get(case, "1")
+        second = {"late": "5", "reversed": "1", "duplicate": first, "jump": "9"}.get(case, "2")
+        budget.observe(wave, first, 1053, visible=7)
+        budget.observe(wave, first, 1054, visible=7)
+        assert not budget.restarts and not budget.advances
+        if case not in ("event", "floor"):
+            assert not beat.record_turn_progress("extreme_battle", floor=12, turn=2, now=1054)
+        budget.observe(wave, second, 1060, visible=6)
+        if case == "expired":
+            budget.expired = True
+            budget.deadline_kind = "stage_timeout"
+        assert bool(budget.restarts) == (case in ("retry", "direct", "stale", "expired"))
+        if case not in ("event", "floor"):
+            action = f"observed wave={wave} game_turn={second}"
+            accepted = beat.record_turn_progress("extreme_battle", floor=12, turn=3, action=action,
+                                                 now=1059 if case == "stale" else 1061)
+            assert accepted == (case in ("retry", "direct"))
+            if accepted:
+                assert not beat.record_turn_progress("extreme_battle", floor=12, turn=3, action=action, now=1062)
+                assert not beat.record_turn_progress("extreme_battle", floor=12, turn=4, now=1910)
+        mirror.battle_total_time += 20
+        now = 1072
+
+    mirror._fight = fight
+    cycle.watch_battles(mirror, events)
+    mirror._fight()
+    if case == "floor":
+        mirror.floor = 13
+    if case == "event":
+        beat.mark_progress("event", floor=12, now=1051)
+        beat.touch("extreme_battle", floor=12, now=1051.5)
+    elif case != "direct":
+        if case == "extra dispatch":
+            beat.mark_progress("battle", floor=12, now=1050.5)
+        beat.mark_progress("extreme_battle", floor=mirror.floor, now=1051)
+    now = 1052
+    if case == "expired":
+        with pytest.raises(cycle.RepeatedBattleStall):
+            mirror._fight()
+    else:
+        mirror._fight()
+    assert events[0]["battle_restarts"] == 0
+    assert all(review._valid_battle_budget(event) for event in events)
+    if case in ("retry", "direct"):
+        retry = events[1]
+        assert retry["progress_updates"] == retry["verified_advances"] == retry["attempt_advances"] == 1
+        assert retry["last_restart_from"] == (3, 3, 17)
+        assert retry["wave_rosters"] == [dict(attempt=2, wave=1, first_turn=1, first_visible=7,
+                                                last_turn=2, last_visible=6)]
+
+
 def test_fallback_reports_observed_turn_separately_from_submission_and_clears_on_exit(tmp_path):
     beat = cycle.ProgressHeartbeat(tmp_path / "last_progress.json")
     mirror = SimpleNamespace(floor=13, battle_total_time=0, progress_heartbeat=beat)
