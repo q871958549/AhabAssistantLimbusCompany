@@ -32,6 +32,8 @@ class EventHandling:
     HUNTER_QUESTION = ("应该让谁上前？", "傲慢有利")
     HUNTER_LINES = ("套索精准地瞄准了我们。", "一瞬间，充满力量的套索向罪人们挥来。")
     TEACHING_QUESTION = ("Who will put his teaching into practice?", "暴食有利")
+    PRAYER_QUESTION = ("应该让谁去呢？", "暴食/色欲有利")
+    PRAYER_LINES = ("低头祈祷时听到了喇叭的乐声。我并没有抬头，而是继续欣赏着那声", "音，因为祈祷正应如此。")
 
     def __init__(self):
         self.last_action_time = float("-inf")
@@ -270,6 +272,9 @@ class EventHandling:
         except (AttributeError, TypeError, ValueError, RuntimeError, cv2.error):
             return None
         clock = cls.intro_clock(screenshot)
+        if (clock is None and (question, affinity) == cls.PRAYER_QUESTION and len(words) == 2
+                and .95 <= float(scores[-1]) <= 1):
+            clock = cls._prayer_motion(frame, scale, question=True)
         if clock is None and question == "让哪位罪人带上礼物？":
             # Snow behind the fixed zero prefix can obscure it. Only on this
             # known prompt, require REC and a complete SS.hh in separate crops.
@@ -398,6 +403,40 @@ class EventHandling:
             return None
         return crop(153, 242, 308, 322).copy(), crop(1155, 248, 1178, 290).copy()
 
+    @classmethod
+    def _prayer_motion(cls, frame, scale, *, question=False):
+        """The arch obscures the timer. Require the exact page, REC and two moving patches."""
+        from module.ocr import ocr
+
+        def crop(x1, y1, x2, y2):
+            patch = frame[round(y1*scale):round(y2*scale), round(x1*scale):round(x2*scale)]
+            return cv2.cvtColor(patch, cv2.COLOR_RGB2GRAY) if patch.ndim == 3 else patch
+
+        def matches(box, words):
+            result = ocr.run(crop(*box))
+            return (result.txts is not None and result.scores is not None
+                    and tuple(str(w).replace(" ", "").replace("?", "？") for w in result.txts) == words
+                    and len(result.scores) == len(words) and all(.95 <= float(s) <= 1 for s in result.scores))
+
+        timer = crop(273, 242, 400, 322)
+        if not .55 <= (timer > 215).mean() <= .69:
+            return None
+        try:
+            if (not matches((1169, 242, 1268, 320), ("REC",))
+                    or not matches((1785, 245, 2120, 349), (cls.PRAYER_QUESTION[1],))):
+                return None
+            if question:
+                if (any(np.percentile(crop(x, 338, x+42, 378), 10) < 135 for x in (1532, 2200))
+                        or any(crop(x, 300, x+42, 340).max() >= 25 for x in (1402, 2320))
+                        or not matches((1630, 325, 2150, 460), (cls.PRAYER_QUESTION[0],))):
+                    return None
+            elif (not matches((1500, 785, 1647, 914), ("10",))
+                  or not matches((129, 645, 1313, 876), cls.PRAYER_LINES)):
+                return None
+        except (AttributeError, TypeError, ValueError, RuntimeError, cv2.error):
+            return None
+        return timer.copy(), crop(1155, 248, 1178, 290).copy()
+
     @staticmethod
     def _recording_changed(before, after):
         return (isinstance(before, tuple) and isinstance(after, tuple) and len(before) == len(after) == 2
@@ -413,7 +452,8 @@ class EventHandling:
                     and cls._recording_changed(before, after))
         if type(before) is int and type(after) is int:
             return after > before
-        return (previous[:2] in (("让谁去交谈？", "忧郁/傲慢有利"), cls.TEACHING_QUESTION, cls.HUNTER_QUESTION)
+        return (previous[:2] in (("让谁去交谈？", "忧郁/傲慢有利"), cls.TEACHING_QUESTION, cls.HUNTER_QUESTION,
+                                 cls.PRAYER_QUESTION)
                 and cls._recording_changed(before, after))
 
     @staticmethod
@@ -537,6 +577,15 @@ class EventHandling:
         try:
             panel = ocr.run(crop(1510, 720, 2232, 1076))
             words, scores = panel.txts, panel.scores
+            prayer = None
+            if (not teaching and words is not None and len(words) == 5 and words[-1] == "判定成功"
+                    and words[2] in ("10 ", "10个")):
+                # At 720p the arrow can join the threshold as 个. Only the
+                # verified prayer narration and an independent 10 allow this.
+                prayer = cls._prayer_motion(np.asarray(image), image.height / 1440)
+                if prayer is None:
+                    return None
+                words = (*words[:2], "10", *words[3:])
             if teaching and words is not None:
                 words = tuple(str(word).strip() for word in words)
                 # At 720p the up arrow sometimes merges with the red 20.
@@ -568,7 +617,7 @@ class EventHandling:
                 if not (50 <= lx <= 170 and 560 <= rx <= 680 and 78 <= ly <= 165 and 78 <= ry <= 165):
                     return None
             if len(words) == 5:
-                if not .80 <= float(scores[2]) <= 1:
+                if prayer is None and not .80 <= float(scores[2]) <= 1:
                     return None
                 threshold = words[2]
             else:
@@ -599,7 +648,9 @@ class EventHandling:
                 return (threshold, words[-2], motion, marker) if motion is not None else None
         except (AttributeError, TypeError, ValueError, RuntimeError, cv2.error):
             return None
-        clock = cls.intro_clock(image, result=True)
+        clock = prayer if prayer is not None else cls.intro_clock(image, result=True)
+        if clock is None and not failed and threshold == "10":
+            clock = cls._prayer_motion(np.asarray(image), image.height / 1440)
         return (threshold, words[-2], clock, marker) if clock is not None else None
 
     @classmethod
@@ -608,7 +659,11 @@ class EventHandling:
             return False
         if teaching:
             return cls._recording_changed(previous[2], current[2])
-        return 0 < current[2] - previous[2] <= 300 and (current[3] or previous[3])
+        if not (current[3] or previous[3]):
+            return False
+        if type(previous[2]) is int and type(current[2]) is int:
+            return 0 < current[2] - previous[2] <= 300
+        return previous[0] == "10" and cls._recording_changed(previous[2], current[2])
 
     @staticmethod
     def _needle_layout(patch):

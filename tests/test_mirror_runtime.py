@@ -3971,6 +3971,67 @@ def test_event_advances_one_verified_question_without_escape_or_repeating(monkey
     assert clicks == [(n, {"coordinate": (35, 315), "times": 1}) for n in expected]
 
 
+@pytest.mark.parametrize("stage", ["question", "result"])
+@pytest.mark.parametrize("case", [
+    "ok", "frozen", "clock", "lamp", "jump", "weak", "wrong pair", "wrong page", "wrong rec", "mixed",
+    "bright", "covered", "conflict", "wrong number", "marker", "changed", "unknown pair", "confirm",
+])
+def test_prayer_rec_needs_the_exact_page_and_independent_movement(monkeypatch, stage, case):
+    import numpy as np
+    from PIL import Image
+
+    from module.ocr import ocr
+    from tasks.event import event_handling as e
+
+    question = stage == "question"
+    a = np.zeros((1440, 2560), dtype=np.uint8)
+    a[242:322, 273:400 if case == "bright" else 351] = 225
+    a[338:378, 1532:1574] = a[338:378, 2200:2242] = 190
+    if question:
+        if case == "covered":
+            a[550:910, 1480:2160] = 99
+    else:
+        a[742:780, 1990:2110] = 90 if case == "covered" else 212
+    b = a.copy()
+    if case not in ("clock", "frozen"):
+        b[242:322, 273:400] += 7
+    if case not in ("lamp", "frozen"):
+        b[248:290, 1155:1178] = 29 if case == "jump" else 6
+
+    def recognize(crop):
+        width = crop.shape[1]
+        values = {
+            860: ["慧暴食/色欲有利", e.PRAYER_QUESTION[0]],
+            99: ["RE" if case == "wrong rec" else "REC"],
+            335: ["暴食/傲慢有利" if case == "wrong pair" else e.PRAYER_QUESTION[1]],
+            520: ["让谁去交谈？" if case == "wrong page" else e.PRAYER_QUESTION[0]],
+            722: ["判定阈值", "结果", "10个", "8" if case == "conflict" else "14", "判定成功"],
+            147: ["11" if case == "wrong number" else "10"],
+            1184: ["别的文字"] if case == "wrong page" else list(e.PRAYER_LINES),
+        }[width]
+        if case == "confirm" and width in (860, 722):
+            values.append("确认")
+        if case == "unknown pair" and width == 335:
+            values = []
+        scores = [(.88 if width == 99 and case == "weak" else .99)] * len(values)
+        if width == 860:
+            scores[0] = .86
+        return SimpleNamespace(txts=values, scores=scores)
+
+    monkeypatch.setattr(ocr, "run", recognize)
+    monkeypatch.setattr(type(e), "intro_clock", staticmethod(lambda *a, **kw: None))
+    monkeypatch.setattr(type(e), "_page_marker", staticmethod(lambda *_: case != "marker"))
+    read = e.check_question if question else e.completed_roll
+    first, second = read(Image.fromarray(a)), read(Image.fromarray(b))
+    if case == "mixed":
+        second = (*second[:2], 455, *second[3:])
+    if case == "changed":
+        second = (second[0], "other", *second[2:])
+    changed = e.question_advanced if question else e.roll_advanced
+    expected = case == "ok" or (question and case in ("conflict", "wrong number", "marker"))
+    assert bool(first and second and changed(first, second)) == expected
+
+
 @pytest.mark.parametrize("case", ["ok", "frozen", "clock", "rec", "bright", "weak", "wrong", "different",
                                   "obscured", "occupied", "confirm", "mixed", "jump"])
 def test_bright_dialogue_needs_fixed_prompt_and_two_moving_regions(monkeypatch, case):
