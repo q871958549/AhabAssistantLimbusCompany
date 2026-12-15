@@ -486,6 +486,11 @@ def _upgrade_header(shot) -> tuple[int, int | None]:
         short_pair = fields[:2]
     elif len(amounts) == 3 and amounts[0] == "?" and all(re.fullmatch(r"[1-9][0-9]{2}", t) for t in fields):
         short_pair = fields
+    elif (len(fields) == 2 and re.fullmatch(r"[1-9][0-9]{2}-", fields[0])
+          and re.fullmatch(r"[1-9][0-9]{2}", fields[1])):
+        # The separator after 344 can be attached to it as a dash.
+        # Still require the coin gap, masked pair and both independent fields.
+        short_pair = [fields[0][:-1], fields[1]]
     elif (len(amounts) == 2 and re.fullmatch(r"[1-9][0-9]{2}#", amounts[0])
           and re.fullmatch(r"[1-9][0-9]{2}", amounts[1])):
         short_pair = [amounts[0][:-1], amounts[1]]
@@ -537,6 +542,15 @@ def _upgrade_header(shot) -> tuple[int, int | None]:
     # Retry only a missing field. A conflicting number still vetoes the spend.
     if balance is None:
         balance = read(balance_start, left - 5)
+    if short_pair and scale < 1 and balance == ["hhE"]:
+        # A small, dim balance can be classified upside down as letters.
+        # Reread the same isolated pixels at native size, never replace a number.
+        box = tuple(round(v * scale) for v in (balance_start, 151, left - 5, 257))
+        normalized = shot.crop(box).convert("L").resize((left - 5 - balance_start, 106))
+        result = ocr.run(normalized)
+        if (list(result.txts or ()) == amounts[:1] and result.scores is not None
+                and len(result.scores) == 1 and .98 <= result.scores[0] <= 1):
+            balance = amounts[:1]
     balance = balance or read(left - 171, left - 7, pad=10)
     if balance != amounts[:1] or read(right + 6, 2240) != amounts[1:]:
         return -1, None

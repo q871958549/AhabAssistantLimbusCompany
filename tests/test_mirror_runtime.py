@@ -861,6 +861,7 @@ def test_paused_skill_only_continues_then_cancels_verified_order(tmp_path, monke
                   + ([quote] if case == "stale quote" else []) + [shelf, newer])
 
     def inspect(**kw):
+        assert kw.get("quiet") is False  # Keep the runner's own activity log enabled.
         if "image_path" in kw:
             return saved[kw["image_path"].stem] | dict(source="offline_image"), 0
         return next(frames), 0

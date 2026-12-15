@@ -389,6 +389,30 @@ def test_three_digit_upgrade_excludes_icon_without_discarding_a_digit(monkeypatc
     whole.pop()
     whole[0] += "#"
     assert mod._upgrade_header(auto.screenshot) == expected
+    whole[:] = ["?", pair[0] + "-", pair[1]]
+    assert mod._upgrade_header(auto.screenshot) == expected
+    whole[1] = "344-"
+    assert mod._upgrade_header(auto.screenshot) == (-1, None)
+    whole[1] = pair[0] + "-"
+    balance[:] = ["hhE"]
+    native = SimpleNamespace(txts=pair[:1], scores=(.995,))
+
+    def normalize(image):
+        if image.height == 106 and image.width < 120:
+            return native
+        return masked(image)
+
+    monkeypatch.setattr(mod.ocr, "run", normalize)
+    assert mod._upgrade_header(auto.screenshot) == (expected if scale < 1 else (-1, None))
+    native.scores = (.96,)
+    assert mod._upgrade_header(auto.screenshot) == (-1, None)
+    native.scores = (.995,)
+    native.txts = ["344"]
+    assert mod._upgrade_header(auto.screenshot) == (-1, None)
+    native.txts = pair[:1]
+    balance[:] = ["344"]
+    assert mod._upgrade_header(auto.screenshot) == (-1, None)
+    balance[:] = pair[:1]
     whole[:] = ["?", *pair]
     assert mod._upgrade_header(auto.screenshot) == expected
     for field in (balance, preview, pair, whole):

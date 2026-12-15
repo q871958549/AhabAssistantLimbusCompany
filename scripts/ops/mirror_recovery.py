@@ -795,7 +795,7 @@ def pending_sapling_ready(info, display, *, initial=None):
         if not i and initial is not None:
             screen = initial
         else:
-            screen, rc = inspect_screen(display=display, no_save=True)
+            screen, rc = inspect_screen(display=display, no_save=True, quiet=False)
             if rc:
                 return False
         check_screen(screen)
@@ -1172,7 +1172,7 @@ def recheck_exit_balance(run_dir, summary):
         ended = time.mktime(time.strptime(summary["timestamp"], "%Y-%m-%d %H:%M:%S"))
         if frame.is_symlink() or abs(frame.stat().st_mtime - ended) > 3:
             return summary
-        screen, rc = inspect_screen(image_path=frame, no_save=True)
+        screen, rc = inspect_screen(image_path=frame, no_save=True, quiet=False)
         if (rc or screen.get("source") != "offline_image" or screen.get("scene") != "lobby"
                 or screen.get("danger_flags") or screen.get("capture_error")
                 or not {"驾驶席", "玻璃窗", "背包", "LUNACY"} <= set(_words(screen))
@@ -1388,7 +1388,8 @@ def return_from_paused_skill(auto, source, out_dir, info, initial, display):
     saved = {}
     for kind, name in (("choice", "skill_refusal_choice_frame"), ("quote", "skill_refusal_quote_frame"),
                        ("pause", "unverified_after")):
-        shot, rc = inspect_screen(image_path=source / f"{name}.png", no_save=True)
+        # Quiet probes silence the process-wide runner log, including subsequent battles.
+        shot, rc = inspect_screen(image_path=source / f"{name}.png", no_save=True, quiet=False)
         panel = _skill_panel(info, shot) if not rc and shot["source"] == "offline_image" else None
         if not panel or panel[0] != kind:
             raise RecoveryDenied("无法核实原技能选择、报价或暂停页")
@@ -1501,7 +1502,7 @@ def verify_in_place_shop(source, out_dir, info, initial, display, *, read_resour
                 or previous.get("infinity_menu") is not True
                 or stopped.get("error_detail") != "继续后未确认原局落点"):
             raise RecoveryDenied("原店续局入口记录不连续")
-        saved, rc = inspect_screen(image_path=prior / "recover_menu.png", no_save=True)
+        saved, rc = inspect_screen(image_path=prior / "recover_menu.png", no_save=True, quiet=False)
         if rc or saved.get("source") != "offline_image" or saved.get("danger_flags"):
             raise RecoveryDenied("未确认上次入口画面")
         checked = dict(info)
@@ -1544,7 +1545,7 @@ def _verify_prior_menu(source, out_dir, info, read_resources):
     menu = prior / "recover_menu.png"
     if not menu.is_file() or not info["interrupted_at"] <= menu.stat().st_mtime <= time.time():
         raise RecoveryDenied("上次入口时间不符")
-    saved, rc = inspect_screen(image_path=menu, no_save=True)
+    saved, rc = inspect_screen(image_path=menu, no_save=True, quiet=False)
     if (rc or saved.get("source") != "offline_image" or saved.get("danger_flags")
             or not _infinity_save(info, saved)):
         raise RecoveryDenied("上次入口画面与本局不匹配")
