@@ -129,6 +129,62 @@ def test_fielded_portraits_ignore_extra_actions_and_hidden_bars(scale):
 
 
 @pytest.mark.parametrize("scale", [0.5, 0.75, 1.0])
+@pytest.mark.parametrize("issue", ["none", "post", "badge", "skill", "flat", "mismatch"])
+def test_team_bar_cross_checks_portraits_before_adding_dark_bonus_slots(scale, issue):
+    frame = np.zeros((1440, 2560, 3), np.uint8)
+    centers = [315, 477, 639, 801, 963, 1125, 1288, 1450, 1612, 1774, 1936, 2098]
+    portraits = {315, 639, 801, 1125, 1450, 1774, 1936}
+    for x in (221, 2203):
+        frame[1235:1397, x-4:x+4] = 165
+    for x in centers:
+        frame[1110:1185, x-40:x] = 135
+        frame[1364:1405, x-67:x-36] = 42
+        if x in portraits:
+            frame[1364:1405, x-67:x-36] = 95
+            frame[1360:1409, x+19:x+65] = (220, 150, 30)
+            frame[1360:1409, x+19:x+44] = (170, 60, 10)
+    if issue == "post":
+        frame[:, 2199:2207] = 0
+    elif issue == "badge":
+        frame[1364:1405, 2031:2092] = 0
+    elif issue in {"skill", "flat"}:
+        frame[1110:1185, 2058:2138] = 0 if issue == "skill" else 135
+    elif issue == "mismatch":
+        # Leave the luminance evidence but remove the independent color anchor.
+        panel = frame[1360:1409, 820:866]
+        panel[:] = cv2.cvtColor(panel, cv2.COLOR_BGR2GRAY)[:, :, None]
+    image = cv2.resize(frame, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    cols = detect_battle_columns_bgr(image, scale)
+    if issue in {"post", "badge", "mismatch"}:
+        assert not any(c["bar_adjusted"] for c in cols)
+        return
+    wanted = centers if issue == "none" else centers[:-1]
+    assert [round(c["cx"]) for c in cols] == wanted
+    assert [round(c["cx"]) for c in cols if c["is_portrait"]] == sorted(portraits)
+    for c in cols:
+        assert c["bar_adjusted"] and not c["solo_chain"]
+        assert round(c["owner_portrait_cx"]) == max(x for x in portraits if x <= round(c["cx"]))
+        if not c["is_portrait"]:
+            assert read_column_vitals_bgr(image, c, scale) == (None, None)
+
+
+def test_start_gear_outside_right_post_is_not_a_bonus_skill():
+    frame = np.zeros((1440, 2560, 3), np.uint8)
+    for x in (626, 1798):
+        frame[1235:1397, x-4:x+4] = 165
+    for x in (720, 882, 1044, 1207, 1369, 1531, 1693):
+        frame[1364:1405, x-67:x-36] = 95
+        frame[1360:1409, x+19:x+65] = (220, 150, 30)
+        frame[1360:1409, x+19:x+44] = (170, 60, 10)
+    frame[1110:1185, 1815:1855] = 155
+    frame[1215:1290, 1815:1895] = 155
+    cols = detect_battle_columns_bgr(frame)
+    assert len(cols) == 7 and all(c["is_portrait"] and c["bar_adjusted"] for c in cols)
+    frame[:, 1794:1802] = 0
+    assert len(detect_battle_columns_bgr(frame)) == 8
+
+
+@pytest.mark.parametrize("scale", [0.5, 0.75, 1.0])
 @pytest.mark.parametrize("issue", ["none", "missing_post", "missing_skill", "covered_badge"])
 def test_solo_five_action_bar_needs_both_posts_and_all_skills(scale, issue):
     from module.expert.extreme_battle import count_fielded_portraits

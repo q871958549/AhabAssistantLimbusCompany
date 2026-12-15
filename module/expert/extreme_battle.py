@@ -688,6 +688,12 @@ def count_fielded_portraits(frame: np.ndarray | None) -> int | None:
 
 def _fielded_bar(frame: np.ndarray | None) -> tuple[int, int] | None:
     """Return (portraits, actions) only for an unambiguous bar with both posts."""
+    layout = _fielded_layout(frame)
+    return (sum(layout), len(layout)) if layout else None
+
+
+def _fielded_layout(frame: np.ndarray | None) -> list[bool] | None:
+    """True marks a portrait, False an extra action in the same row."""
     if not isinstance(frame, np.ndarray) or frame.ndim not in (2, 3) or frame.dtype != np.uint8:
         return None
     h, w = frame.shape[:2]
@@ -716,18 +722,20 @@ def _fielded_bar(frame: np.ndarray | None) -> tuple[int, int] | None:
     if len(widths) != 1:
         return None
     width = widths[0]
-    count = 0
+    layout = []
     for i in range(width):
         cx = round(_LATTICE_CENTER_1440 + (i - (width - 1) / 2) * _LATTICE_PITCH_1440)
         hp = strip[134:175, cx - 67:cx - 6]
         sanity = strip[130:179, cx + 19:cx + 65]
         strength = hp.std()
         if strength >= 28 and 53 <= sanity.mean() <= 140 and sanity.std() >= 17:
-            count += 1
+            layout.append(True)
         elif i == 0 or not (12 <= strength <= 24):
             # An obscured badge or incomplete bar cannot establish a count.
             return None
-    return (count, width) if count else None
+        else:
+            layout.append(False)
+    return layout
 
 
 def _paired_hp_digits(frame: np.ndarray, cx: float, scale: float) -> np.ndarray | None:
@@ -910,6 +918,7 @@ def detect_battle_columns_bgr(frame_bgr: np.ndarray | None, scale: float = 1.0) 
 
     active: list[tuple[float, bool]] = []
     paired_only: set[float] = set()
+    skill_centers: set[float] = set()
     for cx in cands:
         has_sp = badge_anchors and any(abs(px - cx) <= 24.0 for px in p_cxs)
         hx1 = max(0, min(w - 1, int(round((cx - 45) * scale))))
@@ -924,12 +933,10 @@ def detect_battle_columns_bgr(frame_bgr: np.ndarray | None, scale: float = 1.0) 
         sy2 = max(sy1 + 1, min(h, int(round(1185 * scale))))
         spatch = frame_bgr[sy1:sy2, sx1:sx2]
 
-        has_skill_hex = (
-            spatch.size > 0
-            and patch.size > 0
-            and float(np.percentile(spatch, 90)) > 65.0
-            and float(patch.std()) > 26.0
-        )
+        visible_skill = spatch.size > 0 and float(np.percentile(spatch, 90)) > 65.0
+        has_skill_hex = visible_skill and patch.size > 0 and float(patch.std()) > 26.0
+        if not has_sp and visible_skill and float(spatch.std()) >= 38:
+            skill_centers.add(cx)
         if not has_sp and has_skill_hex and _paired_hp_digits(frame_bgr, cx, scale) is not None:
             has_sp = True
             paired_only.add(cx)
@@ -957,6 +964,19 @@ def detect_battle_columns_bgr(frame_bgr: np.ndarray | None, scale: float = 1.0) 
             hi = sp_indices[-1]
 
     selected = active[lo : hi + 1]
+    adjusted = False
+    if len(sp_indices) > 1 and (layout := _fielded_layout(frame_bgr)):
+        # A dark repeat icon can fail the portrait contrast test, while
+        # the START gear outside the right post can pass it. The two
+        # detectors must agree on every portrait, not just their count.
+        half = (len(layout) - 1) / 2
+        row = [(_LATTICE_CENTER_1440 + (i - half) * _LATTICE_PITCH_1440, face)
+               for i, face in enumerate(layout)]
+        if [x for x, face in row if face] == [x for x, face in selected if face]:
+            existing = {x for x, _ in selected}
+            checked = [(x, face) for x, face in row if x in existing or x in skill_centers]
+            adjusted = checked != selected
+            selected = checked
     # A single survivor can own an entire row. The dark repeat icons do
     # not meet the portrait variance cutoff. Require both end posts, one
     # matching leftmost portrait and an actual skill in every column.
@@ -986,6 +1006,7 @@ def detect_battle_columns_bgr(frame_bgr: np.ndarray | None, scale: float = 1.0) 
                 "sp_cx": round(cx + sp_offset, 1),
                 "is_portrait": has_sp,
                 "solo_chain": solo,
+                "bar_adjusted": adjusted,
                 "paired_hp_only": cx in paired_only,
                 "owner_portrait_cx": round(resolved_owner, 1),
             }
@@ -3296,7 +3317,12 @@ def run_extreme_battle(
                     )
 
         active_portraits = sum(1 for c in cols if c.get("is_portrait"))
-        consec_hopeless_turns = (consec_hopeless_turns + 1) if (cols and len(bad_cols) == len(cols)) else 0
+        # A correction to the action count must never supply new evidence
+        # for an early settlement, including on the following turn.
+        adjusted_bar = any(c.get("bar_adjusted") for c in cols)
+        consec_hopeless_turns = (consec_hopeless_turns + 1) if (
+            not adjusted_bar and cols and len(bad_cols) == len(cols)
+        ) else 0
         hopeless_reason = _evaluate_hopeless_battle_state(
             total_cols=len(cols),
             active_portraits=active_portraits,
@@ -3309,7 +3335,7 @@ def run_extreme_battle(
         # Keep playing to a real result under the existing battle deadlines.
         # Several poor actions from one survivor aren't independent evidence
         # of a lost fight. Keep the real result and existing timeout guards.
-        allow_prediction = summary.floor != 15 and not any(c.get("solo_chain") for c in cols)
+        allow_prediction = summary.floor != 15 and not adjusted_bar and not any(c.get("solo_chain") for c in cols)
         if hopeless_reason is not None and allow_prediction:
             log.warning(
                 f"[ExtremeBattle F{summary.floor} T{turn}] 判定毫无胜率({hopeless_reason})，"
@@ -3852,7 +3878,9 @@ def run_extreme_battle(
             f"dt={turn_elapsed:.1f}s tier={tier} (wave={wave_str or '?'} game_turn={game_turn_str or '?'})"
         )
 
-        prev_turn_all_unmitigated = bool(cols and len(unmitigated_bad_clashes) >= max(3, len(cols) - 1))
+        prev_turn_all_unmitigated = bool(
+            not adjusted_bar and cols and len(unmitigated_bad_clashes) >= max(3, len(cols) - 1)
+        )
         preserve_chain = bool(ego_equipped or defense_fallbacks or toggled_slots)
         check_deadline()
         eff_streak = max(same_game_turn_streak, submit_failed_streak)

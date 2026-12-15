@@ -1702,6 +1702,19 @@ def test_hopeless_battle_rules_forbid_ego_and_trigger_give_up(monkeypatch) -> No
         assert final.outcome == "victory"
         assert state["give_up_calls"] == 0
 
+    # Reconciling a row with its posts must not start a settlement,
+    # even if the remaining forecasts all look bad.
+    def corrected(*args):
+        return [dict(c, bar_adjusted=True) for c in _fake_cols(*args)]
+
+    monkeypatch.setattr(extreme_battle, "detect_battle_columns_bgr", corrected)
+    for size in (2, 5):
+        state.update(cols=size, equip_calls=0, give_up_calls=0)
+        phases = iter(["select", "victory"])
+        monkeypatch.setattr(extreme_battle, "_detect_screen_phase", lambda *_a, **_kw: next(phases))
+        result = extreme_battle.run_extreme_battle(11, advisor=None, config=cfg_test)
+        assert result.outcome == "victory" and state["give_up_calls"] == 0
+
     # F12: one surviving portrait controls five actions. They aren't
     # five separate losses even when all five show a bad prediction.
     def solo(*args):
