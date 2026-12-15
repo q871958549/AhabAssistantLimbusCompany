@@ -360,6 +360,124 @@ def _checkpoint(path, mode="farm_hard", outcome="timeout", **changes):
     return s | changes
 
 
+@pytest.mark.parametrize("fault", [
+    "ok", "gap", "wrong_team", "unknown_debit", "no_payments", "another_pack", "second_attempt",
+    "different_floor", "other_mode", "late", "no_receipt", "low_modules", "lost_game", "different_type",
+])
+def test_fusion_stop_requires_the_exact_paid_shop_chain(tmp_path, monkeypatch, fault):
+    import os
+
+    from scripts.ops import mirror_decisions
+
+    shop = dict(entry=2602, exit=None, returned=False, unconfirmed=int(fault == "unknown_debit"),
+                debits=[dict(kind="purchase", gift="解除限制的除颤仪", cost=102, before=2602, after=2500),
+                        dict(kind="purchase", gift="洞穿的记忆", cost=280, before=2499 if fault == "gap" else 2500,
+                             after=2220)])
+    if fault == "no_payments":
+        shop["debits"].clear()
+    row = dict(floor=12, last_route=dict(path=["shop"], enter_clicked=True), shops=[dict(purchase=dict(count=2))])
+    write_json(tmp_path / "floor_decisions.json", dict(floors=[dict(floor=12, shops=[shop])]))
+    monkeypatch.setattr(mirror_decisions, "compact_decisions", lambda _: [row])
+    monkeypatch.setattr(recovery, "_selected_pack", lambda *_: None if fault == "another_pack" else "插翅虎")
+    _checkpoint(tmp_path, "endless_15f", recovery.FUSION_STOP, max_floor=12, entry_starlight=1221,
+                modules_before=9 if fault == "low_modules" else 87, team=1 if fault == "wrong_team" else 2,
+                modules_after=None, starlight_after=None, floor_decisions=[row],
+                recovery=dict(floor=12, attempt=1) if fault == "second_attempt" else None,
+                owned_gifts=["解除限制的除颤仪", "洞穿的记忆"], gift_systems=["bleed", "charge"],
+                error_detail="unknown" if fault == "different_type" else "已提交一次充能配方，未核实永动机回执，不重复提交")
+    write_json(tmp_path / "last_progress.json", dict(floor=11 if fault == "different_floor" else 12,
+               scene="lobby" if fault == "lost_game" else "shop", started_at=100, last_progress_at=500,
+               last_touch_at=600, modules_before=87, detail="in_shop step"))
+    if fault != "no_receipt":
+        path = tmp_path / "unverified_after.png"
+        path.touch()
+        os.utime(path, (700, 700) if fault == "late" else (620, 620))
+    if fault != "ok":
+        with pytest.raises(recovery.RecoveryDenied):
+            recovery.checkpoint(tmp_path, "farm_hard" if fault == "other_mode" else "endless_15f", 2, "full_3")
+    else:
+        info = recovery.checkpoint(tmp_path, "endless_15f", 2, "full_3")
+        assert info["paid_shop_balance"] == 2220 and info["skip_skill_floor"] == 12
+
+
+@pytest.mark.parametrize("fault", [
+    "ok", "legacy", "other_run", "other_game", "busy", "moved", "duplicate", "popup", "wrong_item",
+    "wrong_balance", "no_sold", "changed", "different_source", "stale", "changed_after", "unreadable",
+])
+def test_resume_paid_fusion_only_continues_matching_shop(tmp_path, monkeypatch, fault):
+    from copy import deepcopy
+
+    source = tmp_path / "mirror_loop/run_20261216_044238"
+    source.mkdir(parents=True)
+    destination = source.parent / "run_20261216_050005"
+    info = dict(mode="endless_15f", team=2, preset="full_3", floor=12, started_at=50,
+                last_progress_at=80, pause_at=100, source=source.name, paid_shop_balance=2220,
+                paid_items=[["解除限制的除颤仪", 102], ["洞穿的记忆", 280]])
+    (source / "unverified_after.png").touch()
+    if fault in ("legacy", "other_run"):
+        denied = source.parent / "run_20261216_045657"
+        write_json(denied / "cycle_summary.json", dict(mode="endless_15f", team=2, outcome="recovery_denied",
+                   timestamp="2026-12-16 04:57:10", error_detail="没有确认回到大厅，保留当前画面"))
+        (denied / "unverified_before.png").touch()
+        if fault == "other_run":
+            write_json(denied / "last_progress.json", dict(floor=12))
+    write_json(source / "last_progress.json", dict(floor=12))
+    write_json(tmp_path / "latest_progress.json", dict(floor=13 if fault == "stale" else 12))
+    monkeypatch.setattr(recovery, "current_game_start", lambda: 51 if fault == "other_game" else 20)
+    monkeypatch.setattr(recovery, "time", SimpleNamespace(time=lambda: 115, sleep=lambda _: None))
+    monkeypatch.setattr(recovery, "checkpoint", lambda *_: info.copy())
+    common = [("特殊商店", 515, 248), ("2220", 1203, 272), ("治疗罪人", 432, 948), ("合成饰品", 593, 785),
+              ("强化饰品", 354, 783), ("刷新", 2031, 245), ("已购买", 2171, 770),
+              ("102", 2164, 950), ("解除限制的除颤仪", 2179, 997), ("离开", 2270, 1297)]
+
+    def screen(paused):
+        words = common + ([("迷宫进度", 1281, 458), ("放弃", 1085, 928), ("当前进度", 889, 926),
+                           ("游戏设置", 1672, 926), ("继续", 1281, 928)] if paused else [])
+        return dict(_live("pause_dialog" if paused else "shop"), display=":2", image_size=[2560, 1440],
+                    floor_hint=None, danger_flags=["has_abandon_button"] if paused else [],
+                    ocr_items=[dict(text=t, cx=x, cy=y, score=.99) for t, x, y in words])
+
+    start = screen(True)
+    again = deepcopy(start)
+    fields = again["ocr_items"]
+    if fault == "busy":
+        again["processes"]["ops_runners"].append(dict(pid=14))
+    if fault == "moved":
+        fields[-1]["cx"] = 1085
+    if fault == "duplicate":
+        fields.append(fields[-1])
+    if fault == "popup":
+        fields.append(dict(text="确认", cx=1100, cy=500, score=.99))
+    if fault == "wrong_item":
+        fields[8]["text"] = "其他"
+    if fault == "wrong_balance":
+        fields[1]["text"] = "2200"
+    if fault == "no_sold":
+        fields.pop(6)
+    if fault == "different_source":
+        again["source"] = "offline_image"
+    if fault == "changed":
+        fields[-1]["cx"] += 2
+    shots = iter([again, screen(False), screen(fault == "changed_after")])
+
+    def inspect(**kwargs):
+        if kwargs.get("image_path"):
+            return dict(start, source="offline_image"), 0
+        return next(shots), int(fault == "unreadable")
+
+    monkeypatch.setattr(recovery, "inspect_screen", inspect)
+    clicks = []
+    auto = SimpleNamespace(mouse_click=lambda *xy: clicks.append(xy))
+    if fault in ("ok", "legacy"):
+        recovery.resume_paid_fusion(auto, source, destination, info, start, ":2")
+        assert read_json(destination / "recovery.json")["resumed_scene"] == "shop"
+    else:
+        with pytest.raises(recovery.RecoveryDenied):
+            recovery.resume_paid_fusion(auto, source, destination, info, start, ":2")
+        assert not (destination / "recovery.json").exists()
+    assert clicks == ([(1281, 928)] if fault in ("ok", "legacy", "changed_after") else [])
+
+
 def _live(scene, *words):
     return dict(
         source="live_display",

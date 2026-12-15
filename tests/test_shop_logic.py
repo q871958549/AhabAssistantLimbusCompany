@@ -1520,6 +1520,8 @@ def test_dark_charge_recipe_requires_a_free_matching_preview_and_exact_reward(mo
         with pytest.raises(mod.FusionDialogBlocked):
             run()
         assert clicks == ([] if case == "stale" else [(1356, 590), confirm])
+        if case != "stale":
+            assert records == ["mirror_charge_preview_f9", "mirror_charge_unverified_f9"]
     elif case in ("changed_title", "same_frame"):
         with pytest.raises(mod.FusionDialogBlocked):
             run()
@@ -2944,9 +2946,12 @@ def test_charge_materials_are_protected_before_bloody_mist(monkeypatch):
     assert not shop._protected_keywords()
 
 
-def test_paid_shop_resume_does_not_repeat_skill_heal_sale_or_buy(monkeypatch):
+@pytest.mark.parametrize("exit_only", [False, True])
+def test_paid_shop_resume_does_not_repeat_skill_heal_sale_or_buy(monkeypatch, exit_only):
     _, shop, auto, *_ = _load_in_shop(monkeypatch)
     shop.paid_shop_floor = 7
+    if exit_only:
+        shop.exit_only_floor = 7
     shop.fuse_switch = True
     shop.aggressive_also_enhance = True
     attempts = []
@@ -2955,9 +2960,11 @@ def test_paid_shop_resume_does_not_repeat_skill_heal_sale_or_buy(monkeypatch):
     auto.find_map["mirror/shop/shop_coins_assets.png"] = [(200, 300)]
     auto.find_map["mirror/road_in_mir/legend_assets.png"] = [(160, 100)]
     shop.in_shop(7)
-    assert attempts == ["fuse_gift", "enhance_gifts"] and shop.skill_replacement
+    assert attempts == ([] if exit_only else ["fuse_gift", "enhance_gifts"])
+    assert shop.skill_replacement
+    attempts.clear()
     shop.in_shop(8)
-    assert attempts[2:5] == ["replacement_skill", "heal_sinner", "buy_gifts"]
+    assert attempts[:3] == ["replacement_skill", "heal_sinner", "buy_gifts"]
 
 
 def test_skill_quote_recovery_skips_only_affected_floor_including_refresh(monkeypatch):

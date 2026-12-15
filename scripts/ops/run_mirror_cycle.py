@@ -765,7 +765,11 @@ def _run_cycle(args: argparse.Namespace) -> int:
                                               save_path=out_dir / "recover_initial.png" if map_check else None)
         if rc:
             raise recovery.RecoveryDenied("续局前无法读取画面")
-        if resume.get("timeout_shop_slots") and (initial["scene"] != "lobby" or args.display != ":2"):
+        if resume.get("fusion_stop"):
+            recovery.resume_paid_fusion(auto, args.recover_from, out_dir, resume, initial, args.display)
+            args.resume_in_place = True
+            modules_before = resume["modules_before"]
+        elif resume.get("timeout_shop_slots") and (initial["scene"] != "lobby" or args.display != ":2"):
             recovery.verify_in_place_shop_map(args.recover_from, out_dir, resume, initial, args.display,
                                               read_resources=read_lobby_resources)
             modules_before = resume["landing_modules"]
@@ -872,6 +876,8 @@ def _run_cycle(args: argparse.Namespace) -> int:
             r_boxes = list(r_boxes_raw) if r_boxes_raw is not None else []
             _sync_zh_language_from_tokens(r_txts, path_manager)
             if any(k in " ".join(r_txts) for k in ("迷宫进度", "Dungeon Progress")):
+                if resume and resume.get("fusion_stop"):
+                    raise recovery.RecoveryDenied("再次出现进度页，不重复点击继续")
                 cont_pos = None
                 for t_it, b_it in zip(r_txts, r_boxes):
                     if t_it in {"继续", "Continue"}:
@@ -1039,11 +1045,16 @@ def _run_cycle(args: argparse.Namespace) -> int:
             _emit(f"[RECOVERY] 商店已返回地图，经费 {resume['map_coins']}，不推断治疗结果，不重复交易")
         if resume.get("resumed_scene") == "shop" and type(resume.get("paid_shop_balance")) is int:
             m.shop.paid_shop_floor = resume["floor"]
+            if resume.get("fusion_stop"):
+                m.shop.exit_only_floor = resume["floor"]
+                _emit("[RECOVERY] 已确认原店和扣款，合成结果未知，直接离店")
             if resume.get("heal_unconfirmed"):
                 _emit("[RECOVERY] 治疗无回执，经费和技能栏已核对，不重复交易")
         if recovery.restore_advisor(m.expert_advisor, args.recover_from, out_dir, resume):
             advisor_source = resume["source"]
             _emit(f"[RECOVERY] restored advisor history from {advisor_source}")
+        elif resume.get("fusion_stop"):
+            raise recovery.RecoveryDenied("合成中断后无法恢复原局账本，停止操作")
         # An interrupted late boss should get the monitored clash controller on re-entry.
         if args.start_floor >= 5 and not resume.get("event_stop"):
             m._force_extreme_next_battle = True
@@ -1247,7 +1258,14 @@ def _run_cycle(args: argparse.Namespace) -> int:
 
     interrupted_at = time.time() if outcome in recovery.INTERRUPTED else None
     max_floor_seen = max(max_floor_seen, int(getattr(m, "floor", 0) or 0))
-    if outcome not in {"display_lost", "stuck_repeated_battle", "stuck_battle_timeout"} and socket_path.exists():
+    if outcome == recovery.FUSION_STOP and socket_path.exists():
+        # A failed fusion may still have an unidentified modal. Do not let
+        # the normal return-to-lobby routine press Escape or dismiss it.
+        shot = auto.take_screenshot(gray=False)
+        if shot is not None:
+            shot.save(out_dir / "unverified_after.png")
+        modules_after, stam_after_cur, stam_after_max = None, None, None
+    elif outcome not in {"display_lost", "stuck_repeated_battle", "stuck_battle_timeout"} and socket_path.exists():
         time.sleep(1.0)
         modules_after, stam_after_cur, stam_after_max, _ = _lobby_snapshot(out_dir, "after")
     else:

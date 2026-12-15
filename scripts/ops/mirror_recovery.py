@@ -17,7 +17,8 @@ from scripts.ops.inspect_screen import inspect_screen
 from scripts.ops.mirror_state import read_json, write_json
 
 SKILL_REFUSAL = "exception:SkillQuoteRejected"
-INTERRUPTED = {"timeout", "display_lost", "game_lost", "stuck_battle_timeout", SKILL_REFUSAL}
+FUSION_STOP = "exception:FusionDialogBlocked"
+INTERRUPTED = {"timeout", "display_lost", "game_lost", "stuck_battle_timeout", SKILL_REFUSAL, FUSION_STOP}
 MAX_SAME_FLOOR = 2
 
 
@@ -385,6 +386,10 @@ def _checkpoint_from(source, mode, team, preset, s, h):
         raise RecoveryDenied("同一层续局次数已达上限")
     pack = _selected_pack(source, floor) if floor > 5 or (event_stop and floor == 2 and mode == "endless_15f") else None
     shop = {}
+    if s.get("outcome") == FUSION_STOP:
+        if (mode, team, preset) != ("endless_15f", 2, "full_3") or count or not pack or floor <= 5:
+            raise RecoveryDenied("无法核实充能合成中断的原局")
+        shop = _fusion_stop(source, s, h)
     if shop_stop:
         if count or not pack or floor <= 5 or prior.get("skip_skill_floor") == floor:
             raise RecoveryDenied("商店超时缺少首轮无限层卡包记录")
@@ -450,7 +455,8 @@ def _checkpoint_from(source, mode, team, preset, s, h):
         last_progress_at=h["last_progress_at"],
         started_at=h.get("started_at"),
         last_scene=h.get("scene"),
-        skip_skill_floor=floor if skip_skill or shop_stop or prior.get("skip_skill_floor") == floor else None,
+        skip_skill_floor=floor if skip_skill or shop_stop or shop.get("fusion_stop")
+        or prior.get("skip_skill_floor") == floor else None,
         modules_before=before,
         last_wave_turn=marker,
     )
@@ -1520,6 +1526,129 @@ def _returned_to_shelf(info, screen) -> bool | None:
     if info.get("skip_skill_floor") != info["floor"] or info.get("last_scene") != "shop":
         return False
     return _check_shelf(info, screen, info.get("skill_balance"))
+
+
+def _fusion_stop(source, saved, beat):
+    """Only a fully accounted paid shop with a recorded pause can be exited in place."""
+    from scripts.ops.mirror_decisions import compact_decisions
+
+    try:
+        visits = compact_decisions(source)
+        last = visits[-1]
+        shop, = read_json(source / "floor_decisions.json")["floors"][-1]["shops"]
+        stamp = (source / "unverified_after.png").stat().st_mtime
+        if (saved.get("error_detail") != "已提交一次充能配方，未核实永动机回执，不重复提交"
+                or saved.get("gift_systems") != ["bleed", "charge"]
+                or saved.get("modules_after") is not None or saved.get("starlight_after") is not None
+                or type(saved.get("modules_before")) is not int or saved["modules_before"] < 10
+                or saved["modules_before"] != beat["modules_before"] or type(saved["entry_starlight"]) is not int
+                or saved["entry_starlight"] < 1100 or beat["scene"] != "shop" or beat["detail"] != "in_shop step"
+                or not beat["started_at"] <= beat["last_progress_at"] <= beat["last_touch_at"] <= stamp
+                or stamp - beat["last_touch_at"] > 90 or visits != saved["floor_decisions"]
+                or last["floor"] != beat["floor"] or last["last_route"]["path"] != ["shop"]
+                or last["last_route"]["enter_clicked"] is not True or shop["returned"] is not False
+                or shop["exit"] is not None or shop["unconfirmed"] != 0 or shop.get("skill_refusal")):
+            raise RecoveryDenied("未核实原局商店、余额或中断现场")
+        balance = shop["entry"]
+        purchases = []
+        for debit in shop["debits"]:
+            cost = debit["cost"]
+            if (type(balance) is not int or type(cost) is not int or cost <= 0 or debit["before"] != balance
+                    or balance - cost != debit["after"] or cost > balance):
+                raise RecoveryDenied("商店扣款无法逐笔核对")
+            balance -= cost
+            if debit["kind"] == "purchase" and debit.get("gift") in saved["owned_gifts"]:
+                purchases.append([debit["gift"], cost])
+        if purchases and len(purchases) == last["shops"][0]["purchase"]["count"]:
+            return dict(fusion_stop=True, paid_shop_balance=balance, paid_items=purchases, pause_at=stamp)
+    except (OSError, KeyError, TypeError, ValueError, IndexError, AttributeError) as exc:
+        raise RecoveryDenied("合成中断缺少付款或暂停凭据") from exc
+    raise RecoveryDenied("无法核实原店已购买饰品")
+
+
+def _fusion_panel(info, screen, *, paused):
+    """Bind the paid shelf to a visible item, its price, sold marker and the exact remaining balance."""
+    if (screen.get("scene") != ("pause_dialog" if paused else "shop") or screen.get("capture_error")
+            or screen.get("danger_flags") != (["has_abandon_button"] if paused else [])
+            or screen.get("floor_hint") not in (None, info["floor"]) or screen.get("wave_hint")
+            or screen.get("image_size") != [2560, 1440]):
+        return None
+    items = screen["ocr_items"]
+    words = _words(screen)
+
+    def at(text, x, y, tolerance=24):
+        found = [(i["cx"], i["cy"]) for i in items if i["text"].strip() == text
+                 and (i.get("score") or 0) >= .9 and abs(i["cx"]-x) <= tolerance and abs(i["cy"]-y) <= tolerance]
+        return found[0] if len(found) == 1 else None
+
+    if (not at("特殊商店", 515, 248) or not at(str(info["paid_shop_balance"]), 1203, 272)
+            or any("购买" in word and word != "已购买" for word in words)
+            or not {"刷新", "合成饰品", "治疗罪人", "强化饰品"} <= set(words)
+            or any(k in "".join(words) for k in ("是否", "取消", "确认", "确定", "重试", "退出游戏", "获得E", "祈愿"))
+            or not any(at(name, 2179, 997, 44) and at(str(price), 2164, 950, 28)
+                       for name, price in info["paid_items"])
+            or not at("已购买", 2171, 770, 30)):
+        return None
+    if paused:
+        if (words.count("继续") == words.count("放弃") == 1 and at("迷宫进度", 1281, 458)
+                and at("当前进度", 889, 926) and at("放弃", 1085, 928) and at("游戏设置", 1672, 926)):
+            return at("继续", 1281, 928)
+    elif "放弃" not in words and "继续" not in words and "迷宫进度" not in words:
+        return at("离开", 2270, 1297, 36)
+    return None
+
+
+def resume_paid_fusion(auto, source, out_dir, info, initial, display):
+    """Dismiss only a recognized pause. The normal shop handler can then leave without trading."""
+    game = current_game_start()
+    prior = _previous_run(out_dir)
+    if (source.parent != out_dir.parent or source.name != info["source"] or display != ":2" or not game
+            or game > info["started_at"] or not 0 <= time.time() - info["pause_at"] <= 1800):
+        raise RecoveryDenied("无法关联原商店进程和本局记录")
+    evidence = [source / "unverified_after.png"]
+    if prior != source:
+        # Older controllers made one lobby check before stopping. It must
+        # have left the same pause on screen without starting another cycle.
+        refused = read_json(prior / "cycle_summary.json") if prior else {}
+        if (not prior or _previous_run(prior) != source or (prior / "last_progress.json").exists()
+                or set(refused) != {"mode", "team", "outcome", "error_detail", "timestamp"}
+                or (refused["mode"], refused["team"]) != (info["mode"], info["team"])
+                or refused["outcome"] != "recovery_denied"
+                or refused["error_detail"] != "没有确认回到大厅，保留当前画面"):
+            raise RecoveryDenied("原店之后出现其他运行记录")
+        evidence.append(prior / "unverified_before.png")
+    for path in evidence:
+        if not path.is_file():
+            raise RecoveryDenied("缺少原店截图")
+        shot, rc = inspect_screen(image_path=path, no_save=True, quiet=False)
+        if rc or shot.get("source") != "offline_image" or not _fusion_panel(info, shot, paused=True):
+            raise RecoveryDenied("历史画面无法核实为同一暂停商店")
+
+    def live(shot, paused):
+        if (shot.get("source") != "live_display" or shot.get("display") != display or not shot.get("display_alive")
+                or shot["processes"]["ops_runners"] or len(shot["processes"]["limbus"]) != 1
+                or current_game_start() != game or read_json(source / "last_progress.json")
+                != read_json(source.parent.parent / "latest_progress.json")):
+            raise RecoveryDenied("游戏、控制权或本局进度已变化")
+        position = _fusion_panel(info, shot, paused=paused)
+        if not position:
+            raise RecoveryDenied("未核实已付款商店或暂停菜单，保持现场")
+        return position
+
+    def capture(tag, paused):
+        shot, rc = inspect_screen(display=display, save_path=out_dir / f"recover_fusion_{tag}.png", quiet=False)
+        if rc:
+            raise RecoveryDenied("无法读取原店画面")
+        return live(shot, paused)
+
+    target = live(initial, True)
+    if checkpoint(source, info["mode"], info["team"], info["preset"]) != info or capture("pause", True) != target:
+        raise RecoveryDenied("原商店或继续位置变化")
+    auto.mouse_click(*target)
+    time.sleep(.8)
+    if capture("first", False) != capture("second", False):
+        raise RecoveryDenied("未核实返回原商店，未重复交易")
+    record_resume(info, out_dir, "shop")
 
 
 def _check_shelf(info, screen, balance):

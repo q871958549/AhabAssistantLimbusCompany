@@ -806,6 +806,7 @@ class Shop:
         self.skill_replacement = team_setting.skill_replacement
         self.skip_skill_floor = None
         self.paid_shop_floor = None
+        self.exit_only_floor = None
         self.skill_replacement_select = team_setting.skill_replacement_select
         self.skill_replacement_mode = team_setting.skill_replacement_mode
         self.max_keyword_refresh = team_setting.max_keyword_refresh
@@ -2095,11 +2096,13 @@ class Shop:
             auto.mouse_click(1000, 1170)
             return False
         auto.mouse_click(int(confirm[0]), int(confirm[1]))
+        last_reward = None
         for _ in range(6):
             auto.sleep(.4)
             shot = auto.take_screenshot()
             if shot is None:
                 continue
+            last_reward = shot
             pos = auto.find_element(receipt, model="clam", threshold=.9)
             if not pos:
                 continue
@@ -2112,6 +2115,12 @@ class Shop:
                 return self._remember_fusion(name, "system", f"charge_{icon.shape}")
             if name:
                 break
+        if last_reward is not None and callable(record):
+            try:
+                record(f"mirror_charge_unverified_f{self._decision_floor}",
+                       dict(floor=self._decision_floor, shape=icon.shape), screenshot=last_reward)
+            except (OSError, ValueError, RuntimeError) as exc:
+                log.warning(f"未能保存充能回执画面 {exc}")
         raise FusionDialogBlocked("已提交一次充能配方，未核实永动机回执，不重复提交")
 
     def fuse_system_gifts(self):
@@ -3546,6 +3555,8 @@ class Shop:
         if layer == self.paid_shop_floor:
             log.info(f"第 {layer} 层原店已核对扣款，跳过技能、治疗、售卖和购物")
             skill = heal = sell = buy = True
+            if layer == self.exit_only_floor:
+                fuse = enhance = True
             self.skill_replacement = False
         if layer == self.skip_skill_floor:
             log.info(f"第 {layer} 层续局跳过未核实的技能替换，刷新后也不重试")
