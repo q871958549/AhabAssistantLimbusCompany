@@ -4951,6 +4951,64 @@ def test_timed_out_intro_preserves_only_the_last_unused_probe_pair(monkeypatch, 
                        if phase in {"intro", "after_page", "result", "after_result"} else [])
 
 
+@pytest.mark.parametrize("case", [
+    "ticks", "colon", "partial", "modal", "other", "weak", "shifted", "no_boxes", "no_rec", "panel",
+    "bad_title", "time_disagrees", "low_score", "bad_timer", "still", "backwards", "same_second",
+    "changed_scene", "timer_only", "rec_only", "different_question", "one_missing_digit",
+])
+def test_sloth_envy_question_requires_complete_heading_and_independent_motion(monkeypatch, case):
+    import numpy as np
+
+    from module.ocr import ocr
+    from tasks.event import event_handling as e
+
+    frame = np.zeros((1440, 2560), dtype=np.uint8)
+    if case == "panel":
+        frame[580:875, 1670:2130] = 166
+    words = ["怠惰/嫉妒有利" if case != "other" else "嫉妒/怠惰有利", "让哪位罪人上前？"]
+    boxes = np.array([[[349, 68], [646, 69], [646, 115], [349, 114]],
+                      [[278, 160], [566, 161], [566, 202], [278, 201]]])
+    if case == "modal":
+        words.append("确认")
+    if case == "shifted":
+        boxes[0, :, 0] += 30
+    partial = case in ("partial", "changed_scene", "timer_only", "rec_only", "same_second")
+    stamp = "00:00:03:8" if partial else "00:00:1797"
+    if case in ("ticks", "still"):
+        stamp = "00:00:17:97"
+
+    def read(image):
+        width = image.shape[1]
+        if width == 860:
+            return SimpleNamespace(txts=words, boxes=None if case == "no_boxes" else boxes,
+                                   scores=[.89 if case == "weak" else .93]*len(words))
+        token = {520: "让哪位罪人止前？" if case == "bad_title" else "让哪位罪人上前？",
+                 99: "RE" if case == "no_rec" else "REC",
+                 271: stamp, 288: "00:00:1792" if case == "time_disagrees" else stamp}[width]
+        return SimpleNamespace(txts=[token], scores=[.92 if case == "low_score" and width == 288 else .99])
+
+    monkeypatch.setattr(ocr, "run", read)
+    first = e.check_question(frame)
+    if case in ("modal", "other", "weak", "shifted", "no_boxes", "no_rec", "panel", "bad_title",
+                "time_disagrees", "low_score"):
+        assert first is None
+        return
+    assert first is not None and first[:2] == ("让哪位罪人上前？", "怠惰/嫉妒有利")
+    if partial:
+        if case not in ("rec_only", "same_second"):
+            frame[242:322, 273:400] = 82 if case == "changed_scene" else 11
+        if case not in ("timer_only", "same_second"):
+            frame[255:306, 1120:1180] = 6
+        stamp = "00:00:03:0"
+    else:
+        stamp = {"backwards": "00:00:15:99", "still": stamp, "bad_timer": "00:00:99:21",
+                 "one_missing_digit": "00:00:18:0"}.get(case, "00:00:18:07")
+    second = e.check_question(frame)
+    if case == "different_question":
+        second = ("让哪位罪人上前？", "色欲有利", 1807)
+    assert bool(second and e.question_advanced(first, second)) == (case in ("ticks", "colon", "partial"))
+
+
 @pytest.mark.parametrize("case,expected", [
     ("first", 3), ("later", 12), ("last", 24), ("unknown", 36), ("different_clock", 36),
     ("result", 36), ("choices", 36), ("stalled", 3), ("followup", 36),

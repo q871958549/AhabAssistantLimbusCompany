@@ -30,6 +30,7 @@ class EventHandling:
     NEEDLE_LINES = ("用翅膀拿着针线的鸡两眼闪闪地望向了罪人。", "总得有人来做。可没法对那祈求的眼神视而不见。")
     NEEDLE_QUESTION = ("最为心灵手巧的罪人是谁呢？", "色欲有利")
     HUNTER_QUESTION = ("应该让谁上前？", "傲慢有利")
+    SLOTH_ENVY_QUESTION = ("让哪位罪人上前？", "怠惰/嫉妒有利")
     HUNTER_LINES = ("套索精准地瞄准了我们。", "一瞬间，充满力量的套索向罪人们挥来。")
     TEACHING_QUESTION = ("Who will put his teaching into practice?", "暴食有利")
     PRAYER_QUESTION = ("应该让谁去呢？", "暴食/色欲有利")
@@ -199,6 +200,8 @@ class EventHandling:
                     return None
                 clock = cls.intro_clock(screenshot)
                 return (*cls.NEEDLE_QUESTION, clock) if clock is not None else None
+            if (question, affinity) == cls.SLOTH_ENVY_QUESTION:
+                return cls._sloth_envy_question(result, frame, scale)
             if question in ("让哪位罪人上前？", "让哪位罪人止前？"):
                 if (len(words) != 2 or not .90 <= float(scores[-1]) <= 1
                         or not re.fullmatch("[一-鿿]?色[欲饮]有利", affinity.replace(" ", ""))):
@@ -306,6 +309,44 @@ class EventHandling:
         if clock is None:
             return None
         return question, affinity, clock
+
+    @classmethod
+    def _sloth_envy_question(cls, result, frame, scale):
+        """This heading shares the Lust question, but the two icons shift the text to the right."""
+        from module.ocr import ocr
+
+        boxes = np.asarray(getattr(result, "boxes", None), dtype=float)
+        if (boxes.shape != (2, 4, 2) or not np.isfinite(boxes).all()
+                or not all(.90 <= float(s) <= 1 for s in result.scores)):
+            return None
+        bounds = np.column_stack((boxes.min(axis=1), boxes.max(axis=1))) / scale
+        if np.max(np.abs(bounds - [[349, 68, 646, 115], [278, 160, 566, 202]])) > 12:
+            return None
+
+        def crop(x1, y1, x2, y2):
+            patch = frame[round(y1*scale):round(y2*scale), round(x1*scale):round(x2*scale)]
+            return cv2.cvtColor(patch, cv2.COLOR_RGB2GRAY) if patch.ndim == 3 else patch
+
+        def word(area, confidence):
+            reading = ocr.run(crop(*area))
+            if (reading.txts is None or reading.scores is None or len(reading.txts) != 1
+                    or len(reading.scores) != 1 or not confidence <= float(reading.scores[0]) <= 1):
+                return ""
+            return str(reading.txts[0]).strip().replace("?", "？").replace("：", ":")
+
+        if (word((1630, 325, 2150, 460), .95) != cls.SLOTH_ENVY_QUESTION[0]
+                or word((1169, 242, 1268, 320), .95) != "REC"):
+            return None
+        timer = word((153, 242, 424, 322), .90)
+        if re.fullmatch(r"00:00:[0-5][0-9]:[0-9]", timer):
+            # The speech bubble hides a digit. Never infer that digit: two
+            # independent moving regions must pass the existing REC check.
+            return (*cls.SLOTH_ENVY_QUESTION,
+                    (crop(273, 242, 400, 322).copy(), crop(1120, 255, 1180, 306).copy()))
+        stamp = re.fullmatch(r"00:00:([0-5][0-9]):?([0-9]{2})", timer)
+        if stamp and word((139, 241, 427, 333), .95) == timer:
+            return (*cls.SLOTH_ENVY_QUESTION, int(stamp[1]) * 100 + int(stamp[2]))
+        return None
 
     @staticmethod
     def _joined_attempt_heading(result: object, scale: float) -> bool:
@@ -485,7 +526,7 @@ class EventHandling:
         if type(before) is int and type(after) is int:
             return after > before
         return (previous[:2] in (("让谁去交谈？", "忧郁/傲慢有利"), cls.TEACHING_QUESTION, cls.HUNTER_QUESTION,
-                                 cls.PRAYER_QUESTION)
+                                 cls.PRAYER_QUESTION, cls.SLOTH_ENVY_QUESTION)
                 and cls._recording_changed(before, after))
 
     @staticmethod
