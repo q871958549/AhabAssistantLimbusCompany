@@ -10,6 +10,7 @@ import re
 from pathlib import Path
 
 from scripts.ops.mirror_decisions import DEBIT_KINDS, compact_decisions
+from scripts.ops.mirror_shop_history import observed_window, shop_history
 from scripts.ops.mirror_state import read_json, write_json
 
 TURN = re.compile(rb"\[ExtremeBattle F(\d+) T(\d+)\] cols=(.*?)\(wave=([\d?/]+) game_turn=([\d?]+)\)")
@@ -442,7 +443,13 @@ def _review_history(run, summary):
             prior = _previous_run(run)
             if not prior or prior.is_symlink():
                 break
-            if summary["recovery"].get("pending_retry") is True:
+            receipt = summary["recovery"]
+            if receipt.get("landing_source") and ("paid_shop_balance" in receipt or receipt.get("timeout_shop_slots")):
+                link = shop_history(run, summary)
+                if not link:
+                    break
+                prior, timing = link
+            elif summary["recovery"].get("pending_retry") is True:
                 link = _retry_handoff(run, summary, prior)
                 if not link:
                     break
@@ -497,7 +504,9 @@ def _review_sources(run_dir: Path) -> list | None:
     names = ("cycle_summary.json", "floor_decisions.json", "last_progress.json", "reward_offer.png",
              "reward_pending_total.png", "verified_reward.png", "lobby_after.png", "resume_before.png",
              "recovery.json", "handoff_packet.json", "recover_skill_shelf.png", "unverified_after.png",
-             "skill_refusal_choice_frame.png", "skill_refusal_quote_frame.png")
+             "skill_refusal_choice_frame.png", "skill_refusal_quote_frame.png", "recover_lobby.png",
+             "lobby_before.png", "recover_menu.png", "recover_dialog.png", "recover_after.png",
+             "recover_map.png", "verified_opening.png", "stuck_watchdog.png")
     stamps = []
     for path in [run_dir.with_suffix(".log"), *(run_dir / name for name in names),
                  *sorted(run_dir.glob("recover_battle_*.png"))]:
@@ -592,6 +601,7 @@ def review_cycle(run_dir: Path, summary: dict, *, reuse: bool = False) -> dict:
         earlier, chain = _review_history(run_dir, summary)
         evidence = [p for p, _ in earlier] + chain
         evidence.extend(p.parent / t["denied_run"] for p, t in earlier if t and "denied_run" in t)
+        evidence.extend(p.parent / name for p, t in earlier if t for name in t.get("entrance_checks", []))
         sources = _all_review_sources(run_dir, evidence)
         previous = read_json(dest)
         if reuse and sources is not None and previous.get("run") == run_dir.name:
@@ -609,7 +619,14 @@ def review_cycle(run_dir: Path, summary: dict, *, reuse: bool = False) -> dict:
                 parts = []
                 for p, timing in earlier:
                     part = _reload_segment(p)
-                    if timing and "pack" in timing:
+                    if timing and "entrance_checks" in timing:
+                        part["shop_stop"] = timing
+                        message = (f"第 {timing['floor']} 层商店最后一次进展到续局相隔 "
+                                   f"{timing['last_progress_to_resume_sec']} 秒，期间的入口核验不计作战斗。")
+                        if timing.get("unattributed_drop"):
+                            message += f"经费减少 {timing['unattributed_drop']}，用途未确认，未计入已核实支出。"
+                        report["review"].append(message)
+                    elif timing and "pack" in timing:
                         part["battle_stop"] = timing
                     elif timing:
                         part["skill_stop" if "skill_balance" in timing else "event_stop"] = timing
@@ -657,6 +674,9 @@ def review_cycle(run_dir: Path, summary: dict, *, reuse: bool = False) -> dict:
             if evidence:
                 parts = [*report.get("before_recovery", []), *report.get("before_reload", []), report]
                 linked = report["linked_evidence"] = _linked_evidence(parts)
+                if window := observed_window(evidence[0], run_dir, summary):
+                    linked["observed_window_sec"] = window
+                    report["review"].append(f"开局心跳到结算大厅共 {window} 秒，包含中断。本次运行段单独计时。")
                 slow = linked["slowest_battle"]
                 if slow:
                     notes = f"接续共 {len(parts)} 段，已记录的战斗中第 {slow['floor']} 层最慢，用时 {slow['elapsed_sec']} 秒。"
