@@ -596,7 +596,7 @@ def test_battle_resume_carries_the_actual_pack_without_recording_another_pick(tm
 def test_restore_scoring_history_only_after_verified_landing(tmp_path, mode, scene):
     current, prior = tmp_path / "current", tmp_path / "prior"
     advisor = _advisor(tmp_path)
-    ledger = dict(advisor.trial_ledger, offense_level=2, max_hp_pct=5, damage_taken_pct=-12)
+    ledger = dict(advisor.trial_ledger, offense_level=2, max_hp_pct=5, damage_taken_pct=-12, damage_dealt_pct=7.5)
     fields = dict(trial_ledger=ledger, owned_gifts=["烟霾与铁丝网", "染血铁钉", "烟霾与铁丝网", "回合开始时，使敌方"],
                   opening_cost=930, health_gate={"status": "warning"})
     if scene == "shop":
@@ -614,6 +614,18 @@ def test_restore_scoring_history_only_after_verified_landing(tmp_path, mode, sce
     advisor.trial_ledger["max_hp_pct"] += 15
     assert read_json(prior / "cycle_summary.json")["trial_ledger"]["max_hp_pct"] == 5
     assert read_json(current / "recovery.json") == info
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("damage_dealt_pct", float("inf")), ("damage_dealt_pct", float("nan")),
+    ("damage_dealt_pct", 32767.5), ("damage_dealt_pct", True),
+    ("damage_dealt_pct", "7.5"), ("coin_power", 1.5), ("damage_taken_pct", -7.5),
+])
+def test_restore_rejects_invalid_trial_numbers(tmp_path, field, value):
+    advisor = _advisor(tmp_path)
+    ledger = dict(advisor.trial_ledger, **{field: value})
+    assert not recovery._restore_history(advisor, dict(trial_ledger=ledger, owned_gifts=["染血铁钉"]))
+    assert not any(advisor.trial_ledger.values()) and not advisor.owned_gifts
 
 
 @pytest.mark.parametrize("change", [

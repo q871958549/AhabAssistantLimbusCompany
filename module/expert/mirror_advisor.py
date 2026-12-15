@@ -73,7 +73,7 @@ def _is_valid_gift_name(name: str) -> bool:
     return not any(marker in cleaned for marker in _GIFT_DESC_MARKERS)
 
 
-def _empty_trial_ledger() -> dict[str, int]:
+def _empty_trial_ledger() -> dict[str, int | float]:
     return {
         "coin_power": 0,
         "clash_power": 0,
@@ -257,7 +257,8 @@ class MirrorExpertAdvisor:
         before = dict(self.trial_ledger)
         for eff in effects:
             kind = eff.get("kind")
-            val = int(eff.get("value") or 0)
+            value = eff.get("value") or 0
+            val = float(value) if kind == "damage_dealt_pct" else int(value)
             if kind in (
                 "coin_power",
                 "clash_power",

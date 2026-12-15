@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum TrialEffect {
     CoinPower(i32),
@@ -10,7 +10,7 @@ pub enum TrialEffect {
     OffenseLevel(i32),
     DefenseLevel(i32),
     MaxHpPct(i32),
-    DamageDealtPct(i32),
+    DamageDealtPct(f64),
     DamageTakenPct(i32),
     Revive,
     UnbreakableCoins,
@@ -33,7 +33,7 @@ pub struct TrialLedger {
     #[serde(default)]
     pub max_hp_pct: i32,
     #[serde(default)]
-    pub damage_dealt_pct: i32,
+    pub damage_dealt_pct: f64,
     #[serde(default)]
     pub damage_taken_pct: i32,
     #[serde(default)]
@@ -64,7 +64,7 @@ impl TrialLedger {
     }
 }
 
-fn extract_first_signed_int(segment: &str) -> Option<i32> {
+fn extract_first_signed_number(segment: &str) -> Option<f64> {
     let bytes = segment.as_bytes();
     let mut idx = 0;
     while idx < bytes.len() {
@@ -79,9 +79,16 @@ fn extract_first_signed_int(segment: &str) -> Option<i32> {
                 idx += 1;
             }
             if idx > digit_start {
-                if let Ok(parsed) = segment[start..idx].parse::<i32>() {
-                    return Some(parsed);
+                if bytes.get(idx) == Some(&b'.') && bytes.get(idx + 1).is_some_and(u8::is_ascii_digit) {
+                    idx += 1;
+                    while bytes.get(idx).is_some_and(u8::is_ascii_digit) {
+                        idx += 1;
+                    }
                 }
+                return segment[start..idx]
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| (i32::MIN as f64..=i32::MAX as f64).contains(v));
             }
             continue;
         }
@@ -154,10 +161,20 @@ fn join_wrapped_stats(section: &str) -> String {
     for row in section.lines().map(str::trim) {
         // Keep titles and separate effects apart. Join only observed label
         // continuations, never an unrelated number (e.g. the selection count).
-        let signed =
-            row.starts_with(['+', '-']) && row.as_bytes().get(1).is_some_and(u8::is_ascii_digit);
-        let value = signed && (joined.ends_with("体力上限") || joined.ends_with("防御等级"));
-        let damage = joined.ends_with("造成") && row.starts_with("的伤害");
+        let signed = row.starts_with(['+', '-']) && row.as_bytes().get(1).is_some_and(u8::is_ascii_digit);
+        let damage_value = joined.ends_with("造成的伤害")
+            && row
+                .split([',', '，', ';', '；'])
+                .next()
+                .and_then(|v| v.trim().strip_suffix('%'))
+                .is_some_and(|v| v.parse::<f64>().is_ok());
+        let value = signed
+            && (joined.ends_with("体力上限")
+                || joined.ends_with("防御等级")
+                || joined.ends_with("攻击等级")
+                || damage_value);
+        let damage = (joined.ends_with("造成") && row.starts_with("的伤害"))
+            || (joined.ends_with('造') && row.starts_with("成的伤害"));
         if !joined.is_empty() && !value && !damage {
             joined.push('\n');
         }
@@ -178,7 +195,7 @@ pub fn parse_trial_effects(text: &str) -> Vec<TrialEffect> {
             continue;
         }
         let lower = line.to_ascii_lowercase();
-        let val = extract_first_signed_int(line);
+        let val = extract_first_signed_number(line);
 
         if line.contains("不可破坏") || line.contains("不可摧毁") || lower.contains("unbreakable") {
             effects.push(TrialEffect::UnbreakableCoins);
@@ -187,7 +204,8 @@ pub fn parse_trial_effects(text: &str) -> Vec<TrialEffect> {
             effects.push(TrialEffect::Revive);
         }
 
-        if let Some(n) = val {
+        if let Some(value) = val {
+            let n = value as i32;
             if line.contains("硬币威力") || lower.contains("coin power") {
                 effects.push(TrialEffect::CoinPower(n));
             } else if line.contains("拼点威力") || lower.contains("clash power") {
@@ -202,9 +220,11 @@ pub fn parse_trial_effects(text: &str) -> Vec<TrialEffect> {
                 effects.push(TrialEffect::DefenseLevel(n));
             } else if line.contains("体力上限") || lower.contains("max hp") {
                 effects.push(TrialEffect::MaxHpPct(n));
-            } else if line.contains("造成伤害") || line.contains("造成的伤害") || lower.contains("damage dealt") {
-                effects.push(TrialEffect::DamageDealtPct(n));
-            } else if line.contains("受到伤害") || line.contains("受到的伤害") || lower.contains("damage taken") {
+            } else if line.contains("造成伤害") || line.contains("造成的伤害") || lower.contains("damage dealt")
+            {
+                effects.push(TrialEffect::DamageDealtPct(value));
+            } else if line.contains("受到伤害") || line.contains("受到的伤害") || lower.contains("damage taken")
+            {
                 effects.push(TrialEffect::DamageTakenPct(n));
             }
         }
@@ -234,7 +254,7 @@ pub fn parse_trial_effects(text: &str) -> Vec<TrialEffect> {
             let tier = parse_roman_tier(line);
             if line.contains("破坏力") {
                 effects.push(TrialEffect::CoinPower(if tier >= 5 { 2 } else { 1 }));
-                effects.push(TrialEffect::DamageDealtPct(5 * i32::from(tier)));
+                effects.push(TrialEffect::DamageDealtPct(5.0 * f64::from(tier)));
             } else if line.contains("最终威力") {
                 effects.push(TrialEffect::FinalPower(1 + i32::from(tier) / 3));
             } else if line.contains("拼点威力") {
@@ -243,7 +263,7 @@ pub fn parse_trial_effects(text: &str) -> Vec<TrialEffect> {
                 effects.push(TrialEffect::BasePower(1 + i32::from(tier) / 3));
             } else if line.contains("锐利") {
                 effects.push(TrialEffect::OffenseLevel(i32::from(tier) / 2 + 1));
-                effects.push(TrialEffect::DamageDealtPct(5 * i32::from(tier)));
+                effects.push(TrialEffect::DamageDealtPct(5.0 * f64::from(tier)));
                 if tier >= 6 {
                     effects.push(TrialEffect::ClashPower(1));
                 }
@@ -282,8 +302,8 @@ pub fn evaluate_trial_threat(floor: u8, ledger: &TrialLedger, effects: &[TrialEf
         match effect {
             TrialEffect::CoinPower(v) if *v > 0 => {
                 // Coin power scales super-linearly when already stacked across 15 floors.
-                let stack_penalty = 5.5 * f64::from(next.coin_power.max(0)).powi(2)
-                    - 5.5 * f64::from(ledger.coin_power.max(0)).powi(2);
+                let stack_penalty =
+                    5.5 * f64::from(next.coin_power.max(0)).powi(2) - 5.5 * f64::from(ledger.coin_power.max(0)).powi(2);
                 score += 26.0 * f64::from(*v) + stack_penalty;
             }
             TrialEffect::FinalPower(v) if *v > 0 => {
@@ -308,8 +328,8 @@ pub fn evaluate_trial_threat(floor: u8, ledger: &TrialLedger, effects: &[TrialEf
             TrialEffect::MaxHpPct(v) if *v > 0 => {
                 score += 0.22 * f64::from(*v);
             }
-            TrialEffect::DamageDealtPct(v) if *v > 0 => {
-                score += 0.35 * f64::from(*v);
+            TrialEffect::DamageDealtPct(v) if *v > 0.0 => {
+                score += 0.35 * v;
             }
             TrialEffect::DamageTakenPct(v) => {
                 // Negative = enemies take less damage (+threat); positive = enemies take more damage (beneficial)
@@ -330,11 +350,37 @@ pub fn evaluate_trial_threat(floor: u8, ledger: &TrialLedger, effects: &[TrialEf
 
 #[cfg(test)]
 mod ocr_tests {
-    use super::{parse_trial_effects, TrialEffect::*};
+    use super::{evaluate_trial_threat, parse_trial_effects, TrialEffect::*, TrialLedger};
+
+    #[test]
+    fn wrapped_damage_keeps_fraction_for_scoring_and_accumulation() {
+        let growth = parse_trial_effects("追加的苦难\n生长VIII\n攻击等级+3，体力上限\n+45%，造成的伤害\n+7.5%");
+        let sharp =
+            parse_trial_effects("追加的苦难\n锐利VIII\n攻击等级+6，体力上限\n+30%，造成的伤害\n+7.5%\n00000000");
+        assert_eq!(growth, [OffenseLevel(3), MaxHpPct(45), DamageDealtPct(7.5)]);
+        let initial = TrialLedger::default();
+        let ledger = initial.apply(&growth).apply(&sharp);
+        assert_eq!(
+            (ledger.offense_level, ledger.max_hp_pct, ledger.damage_dealt_pct),
+            (9, 75, 15.0)
+        );
+        assert_eq!(evaluate_trial_threat(5, &initial, &[DamageDealtPct(7.5)]), 2.625);
+        assert_eq!(
+            parse_trial_effects("追加的苦难\n拼点威力+2，攻击等级\n+1，体力上限+25%，造\n成的伤害+7.5%"),
+            [ClashPower(2), OffenseLevel(1), MaxHpPct(25), DamageDealtPct(7.5)]
+        );
+        for stray in ["+2", "+2，体力上限+30%", "选择\n+7.5%", "+1/2%", "7.5%"] {
+            let text = format!("追加的苦难\n造成的伤害\n{stray}");
+            assert!(!parse_trial_effects(&text)
+                .iter()
+                .any(|e| matches!(e, DamageDealtPct(_))));
+        }
+    }
 
     #[test]
     fn clipped_label_requires_an_enemy_level_row_and_ignores_gift_stats() {
-        let card = "获得E.G.O饰品\n返利礼券\n拼点威力+4\n追加的苦\n敌方等级增加\n+2\n锐利IV\n攻击等级+3，体力上限\n+15%";
+        let card =
+            "获得E.G.O饰品\n返利礼券\n拼点威力+4\n追加的苦\n敌方等级增加\n+2\n锐利IV\n攻击等级+3，体力上限\n+15%";
         assert_eq!(parse_trial_effects(card), [OffenseLevel(3), MaxHpPct(15)]);
         for invalid in [
             card.replace("敌方等级增加", "描述"),
@@ -353,10 +399,7 @@ mod ocr_tests {
             [OffenseLevel(2), DefenseLevel(3), MaxHpPct(10)]
         );
         let damage = "追加的苦难\n顽强II\n受到的伤害-25%，造成\n的伤害+25%";
-        assert_eq!(
-            parse_trial_effects(damage),
-            [DamageTakenPct(-25), DamageDealtPct(25)]
-        );
+        assert_eq!(parse_trial_effects(damage), [DamageTakenPct(-25), DamageDealtPct(25.0)]);
         assert_eq!(
             parse_trial_effects("体力上限\n+7.5%"),
             parse_trial_effects("体力上限+7.5%")

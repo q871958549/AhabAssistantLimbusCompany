@@ -53,6 +53,26 @@ def test_rust_analyze_rgb_rois_and_parse_trial_effects():
     assert {"coin_power", "offense_level", "unbreakable_coins"} <= kinds
 
 
+def test_wrapped_damage_is_preserved_in_next_trial_request(monkeypatch, tmp_path):
+    monkeypatch.setattr("module.expert.mirror_advisor.cfg.experimental_rust_expert", True, raising=False)
+    recorder = GameplayRecorder(root_dir=tmp_path, session_name="damage_trial", enabled=False)
+    advisor = MirrorExpertAdvisor(archetype="bleed", hard_mode=True, recorder=recorder)
+    growth = "追加的苦难\n生长VIII\n攻击等级+3，体力上限\n+45%，造成的伤害\n+7.5%"
+    sharp = "追加的苦难\n锐利VIII\n攻击等级+6，体力上限\n+30%，造成的伤害\n+7.5%"
+    advisor.record_picked_trial("盛情款待", growth, floor=8, has_trial=True)
+    assert advisor.trial_ledger["damage_dealt_pct"] == 7.5
+    order = advisor.choose_trial_gift_order(
+        floor=9, cards=[{"gift_name": "甲", "trial_text": sharp},
+                        {"gift_name": "乙", "trial_text": sharp.replace("+7.5%", "+2.5%")}],
+        pick_count=1,
+    )
+    assert order[0] == 1
+    advisor.record_picked_trial("重叠的创可贴", sharp, floor=8, has_trial=True)
+    assert advisor.trial_ledger["damage_dealt_pct"] == 15
+    assert advisor.trial_ledger["offense_level"] == 9
+    assert advisor.trial_ledger["max_hp_pct"] == 75
+
+
 def test_mirror_expert_advisor_accumulates_trial_ledger_across_floors(monkeypatch, tmp_path):
     monkeypatch.setattr("module.expert.mirror_advisor.cfg.experimental_rust_expert", True, raising=False)
     monkeypatch.setattr("module.expert.mirror_advisor.cfg.experimental_record_keyframes", True, raising=False)

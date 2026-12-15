@@ -457,8 +457,15 @@ def _selected_pack(source, floor):
 def _restore_history(advisor, saved):
     ledger = saved.get("trial_ledger")
     gifts = saved.get("owned_gifts")
+
+    def valid_stat(key, value):
+        # Only damage dealt has fractional modifiers (e.g. +7.5%).
+        if key == "damage_dealt_pct" and type(value) is float:
+            return math.isfinite(value) and abs(value) <= 32767
+        return type(value) is int and abs(value) <= 32767
+
     if (not isinstance(ledger, dict) or ledger.keys() != advisor.trial_ledger.keys()
-            or any(type(value) is not int or abs(value) > 32767 for value in ledger.values())
+            or not all(valid_stat(key, value) for key, value in ledger.items())
             or not isinstance(gifts, list) or not all(isinstance(g, str) for g in gifts)
             or any(advisor.trial_ledger.values()) or advisor.owned_gifts):
         return False
