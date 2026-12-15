@@ -15,6 +15,84 @@ def _advisor(monkeypatch, tmp_path):
     return MirrorExpertAdvisor(archetype="bleed", hard_mode=True, memory_path=tmp_path / "memory.json")
 
 
+@pytest.mark.parametrize("lines", [
+    ["O", "迎宝", "Spring", "Cultivation", "BokGak"],
+    ["切槎球宝", "spring Cultivation", "BokGak"],
+    ["buJdg", "Cultivation", "Spring Cultivation", "BokGak"],
+])
+def test_spring_subtitle_uses_the_configured_chinese_weight_in_one_read(monkeypatch, lines):
+    monkeypatch.setattr(packs.path_manager, "current_language", "zh_cn")
+    monkeypatch.setattr(packs.cfg, "set_win_size", 1440)
+    boxes = []
+    monkeypatch.setattr(packs.auto, "find_text_element",
+                        lambda _, my_crop, only_text: boxes.append(my_crop) or lines)
+    monkeypatch.setattr(packs.auto, "find_language_text", lambda *a: pytest.fail("full title was present"))
+    pos, crop = (543, 450), (263, 370, 623, 970)
+    weights = {"琢春": -99, "切琢": -4}
+    assert packs._read_zh_farm_pack(pos, crop, weights, -5) == ("切磋琢春", -99)
+    assert packs._read_infinity_pack(pos, weights, {}, -5) == ("切磋琢春", -99)
+    assert boxes == [crop, packs._pack_title_box(pos, 1440)]
+
+
+def test_spring_logo_does_not_override_a_direct_match_or_change_other_languages(monkeypatch):
+    weights = {"切琢": -4, "体检": 5}
+    for text in ("Spring", "Cultivation", "Midspring Cultivation", "Spring Cultivations", "BokGak"):
+        assert packs._spring_pack([text], weights) is None
+    assert packs._spring_pack(["Spring Cultivation"], {}) is None
+    assert packs._spring_pack(["Spring Cultivation"], weights) == ("切磋琢春", -4)
+    monkeypatch.setattr(packs.auto, "find_text_element", lambda *a, **kw: ["Spring Cultivation", "体检"])
+    assert packs._read_zh_farm_pack((543, 450), (1, 2, 3, 4), weights, -5) == ("体检", 5)
+    monkeypatch.setattr(packs.path_manager, "current_language", "en")
+    monkeypatch.setattr(packs.cfg, "set_win_size", 1440)
+    assert packs._read_infinity_pack((543, 450), weights, {"spring": 1}, -5) == ("spring", 1)
+
+
+@pytest.mark.parametrize("floor", [5, 8, 15])
+def test_last_all_negative_page_does_not_reward_the_unknown_weight(monkeypatch, tmp_path, floor):
+    actor = _advisor(monkeypatch, tmp_path)
+    names = ["甲", "乙", "丙"]
+    scores = [-26, -20, -28]
+    actor._engine = SimpleNamespace(rank_theme_packs=lambda req: {
+        "ranked": [{"index": i, "score": s} for i, s in enumerate(scores)], "should_refresh": True,
+    })
+    actor.watchdog.memory = {}
+    monkeypatch.setattr(actor.watchdog, "audit_pack_decision", lambda *a: None)
+    monkeypatch.setattr(actor, "_lookup_pack_base_danger", lambda _: None)
+
+    def pick(weights, left=0, hard=True):
+        return actor.choose_theme_pack(floor, hard, names, weights, left)[0]
+
+    assert pick([-4, -3, -5]) == 1
+    assert pick([-4, -3, -5], left=2) == 2
+    assert pick([-4, -3, -5], hard=False) == 2
+    assert pick([-4, -99, -5]) == 0
+    assert pick([1, -3, -5]) == 0
+    assert pick([0, -3, -5]) == 0
+    scores[:] = [-26, -26, -26]
+    assert pick([-4, -3, -5]) == 1
+    actor.mass_revives = {(floor, "乙"): 1100}
+    assert pick([-4, -3, -5]) == 0
+    actor.mass_revives = {}
+    actor.watchdog.memory["pack_danger_overrides"] = {"乙": 36}
+    assert pick([-4, -3, -5]) == 0
+    actor.watchdog.memory = {}
+    scores[2] = -10
+    assert pick([-4, -3, -5]) == 2
+
+
+def test_last_negative_hand_respects_a_verified_same_floor_loss(monkeypatch, tmp_path):
+    advisor = _advisor(monkeypatch, tmp_path)
+    advisor.watchdog.memory = {"extreme_battles": [
+        {"floor": 15, "pack_name": "无尽的死路", "archetype": "bleed", "outcome": "defeat"},
+    ]}
+    advisor._engine = SimpleNamespace(rank_theme_packs=lambda req: {
+        "ranked": [{"index": i, "score": -71} for i in range(2)],
+    })
+    names = ["充满祝福的嘉年华", "无尽的死路"]
+    assert advisor.choose_theme_pack(15, True, names, [-5, -2], 0) == (0, False)
+    assert advisor.choose_theme_pack(14, True, names, [-5, -2], 0) == (1, False)
+
+
 def test_farm_title_retry_restores_known_danger_without_a_second_full_read(monkeypatch, tmp_path):
     advisor = _advisor(monkeypatch, tmp_path)
     advisor.watchdog.memory["pack_danger_overrides"] = {"电闪雷鸣": 16.0}

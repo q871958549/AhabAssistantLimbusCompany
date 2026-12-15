@@ -29,10 +29,21 @@ def _pack_keyword(lines, weights):
     return None
 
 
+def _spring_pack(lines, weights):
+    # The Chinese rerun card retains its full English subtitle, sometimes
+    # split across lines. Neither "Spring" nor the BokGak badge identifies it.
+    if not re.search(r"(?<![a-z])spring\s*cultivation(?![a-z])", " ".join(lines), re.I):
+        return None
+    for key in ("切磋琢春", "琢春", "切琢"):
+        if key in weights:
+            return "切磋琢春", weights[key]
+    return None
+
+
 def _read_zh_farm_pack(pack, crop, weights, unknown_weight):
     """Retry an unmatched card on its title band, keeping logo clues if both reads miss."""
     lines = auto.find_text_element("", my_crop=crop, only_text=True) or []
-    if match := _pack_keyword(lines, weights):
+    if match := _pack_keyword(lines, weights) or _spring_pack(lines, weights):
         return match
     try:
         result = auto.find_language_text(weights, {}, _pack_title_box(pack, cfg.set_win_size))
@@ -95,6 +106,10 @@ def _read_infinity_pack(pack, zh, en, unknown_weight):
         result = auto.find_language_text(zh, en, crop)
         match = (result.text, result.value) if isinstance(result, TextMatchResult) else None
         lines = auto.find_text_element("", my_crop=crop, only_text=True) or []
+    if not match and path_manager.current_language == "zh_cn":
+        spring = _spring_pack(lines, zh)
+        if spring:
+            return spring
     name, weight = match or ("unknown", unknown_weight)
     try:
         title = _read_infinity_title(lines, pack)

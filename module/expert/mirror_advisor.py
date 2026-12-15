@@ -321,10 +321,15 @@ class MirrorExpertAdvisor:
         rust_scores = {int(item["index"]): float(item["score"]) for item in ranked}
         rust_reasons = {int(item["index"]): str(item.get("reason") or "") for item in ranked}
         combined: list[tuple[float, int]] = []
+        # The -5 fallback is neutral while deciding whether to refresh. On
+        # a forced all-negative page that would penalize -3 more than -5.
+        # Compare risk first, then use the actual weights to break ties.
+        forced_avoid = (hard_mode and not request["refreshes_left"] and bool(legacy_weights)
+                        and min(legacy_weights) <= -5 < max(legacy_weights) < 0)
         for idx, legacy_w in enumerate(legacy_weights):
             # 融合用户自定义卡包权重与 Rust 15 牢风险模型；默认未知权重 -5 视为中立 0，避免把安全包拖到刷新线以下
             legacy_scale = 4.0 if resolved_floor >= 11 else 6.0
-            if legacy_w == -5:
+            if legacy_w == -5 or (forced_avoid and legacy_w > -5):
                 legacy_delta = 0.0
             elif legacy_w < -5:
                 legacy_delta = float(legacy_w + 5) * legacy_scale
@@ -383,7 +388,8 @@ class MirrorExpertAdvisor:
             primary, secondary = priority[idx]
             known = hard_mode and resolved_floor >= 6 and self._lookup_pack_base_danger(pack_names[idx]) is not None
             lost = recent.get(_battle_pack_title(pack_names[idx])) == "defeat"
-            return -score, -legacy_weights[idx], not known, lost, -primary, -secondary, idx
+            costly = forced_avoid and (lost or (resolved_floor, pack_names[idx]) in self.mass_revives)
+            return -score, costly, -legacy_weights[idx], not known, lost, -primary, -secondary, idx
 
         combined.sort(key=rank_key)
 
