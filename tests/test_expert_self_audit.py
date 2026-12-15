@@ -597,3 +597,153 @@ def test_hud_starlight_ocr_rejects_letter_corrupted_tokens() -> None:
     assert Mirror._parse_hud_int("本 640") == 640
     assert Mirror._parse_hud_int("1,250") == 1250
     assert Mirror._parse_hud_int("50%") is None
+
+
+def _opening_page(monkeypatch, frames, system="poise"):
+    import tasks.mirror.mirror as mirror_mod
+
+    mirror = Mirror.__new__(Mirror)
+    mirror.system = "bleed"
+    mirror.opening_items = True
+    mirror.opening_items_system = {"poise": 4, "bleed": 1, "slash": 7}[system]
+    mirror.opening_items_select = 3
+    mirror.observe_ego_gift = False
+    mirror.observe_bbox = (0, 0, 10, 10)
+    clicks = []
+    pages = iter(frames)
+
+    def capture():
+        fake.page = next(pages)
+        return fake.page
+
+    def find(name, **kwargs):
+        if kwargs.get("take_screenshot"):
+            capture()
+        page = fake.page
+        if "feature_theme_pack" in name:
+            return page == "pack"
+        if "ego_gift_get_confirm" in name:
+            return page == "received"
+        if page not in {"initial", "ready", "pending", "loading", "partial", "drag", "unknown"}:
+            return False
+        if "activate_gift_search_off" in name:
+            return (100, 300) if page != "unknown" else False
+        if name.endswith(f"/{system}_gift_assets.png"):
+            return (200, 400)
+        if "slash_gift_1.png" in name:
+            return (500, 500) if page == "drag" else False
+        if "select_init_ego_gifts_confirm" in name:
+            return False if page == "pending" else (940, 890)
+        if page in {"ready", "partial", "pending", "unknown"} and f"select_init_gift/{system}_ego_gift_" in name:
+            row = int(Path(name).stem[-1])
+            if page != "partial" or row == 2 or row == 3 and kwargs.get("threshold") == 0.7:
+                return (600, 240 + row * 160)
+        return False
+
+    def click(name, **kwargs):
+        if not find(name, **kwargs):
+            return False
+        clicks.append(Path(name).stem)
+        return True
+
+    def click_pos(pos):
+        clicks.append("observe" if pos[0] == 100 else f"{system}_ego_gift_{int((pos[1] - 240) / 160)}")
+
+    fake = SimpleNamespace(take_screenshot=capture, find_element=find, click_element=click,
+                           mouse_action_with_pos=click_pos,
+                           mouse_to_blank=lambda **kw: None, sleep=lambda *_: None,
+                           mouse_drag=lambda *a, **kw: clicks.append("drag"))
+    monkeypatch.setattr(mirror_mod, "auto", fake)
+    monkeypatch.setattr(mirror_mod, "cfg", SimpleNamespace(set_win_size=1080))
+    monkeypatch.setattr(mirror_mod, "retry", lambda: True)
+    return mirror, clicks
+
+
+@pytest.mark.parametrize("system", ["poise", "bleed"])
+@pytest.mark.parametrize("transition", [[], ["loading"], ["loading", "ready", "ready"]])
+def test_starting_gifts_wait_for_the_requested_rows_and_submit_once(monkeypatch, system, transition):
+    frames = ["initial", *transition, "ready", "pending", "ready", "ready", "received", "pack"]
+    mirror, clicks = _opening_page(monkeypatch, frames, system)
+    mirror.select_init_ego_gift()
+    assert clicks == [
+        f"{system}_gift_assets", *(f"{system}_ego_gift_{i}" for i in (2, 3, 1)),
+        "select_init_ego_gifts_confirm_assets", "ego_gift_get_confirm_assets",
+    ]
+
+
+def test_starting_gifts_reuse_rows_and_keep_observation_and_fallback(monkeypatch):
+    mirror, clicks = _opening_page(monkeypatch, ["unknown", "partial", "pending", "ready", "pack"])
+    mirror.observe_ego_gift = True
+    mirror.observe_ego_gift_selected = [1]
+    mirror.select_init_ego_gift()
+    assert clicks == [
+        "poise_ego_gift_2", "poise_ego_gift_3", "poise_ego_gift_1", "observe", "select_init_ego_gifts_confirm_assets",
+    ]
+
+
+def test_starting_gifts_retry_a_missed_tab_but_never_select_unverified_rows(monkeypatch):
+    mirror, clicks = _opening_page(monkeypatch, ["initial", "loading", "initial", "ready", "ready", "pack"])
+    mirror.select_init_ego_gift()
+    assert clicks == [
+        "poise_gift_assets", "poise_gift_assets", "poise_ego_gift_2", "poise_ego_gift_3",
+        "poise_ego_gift_1", "select_init_ego_gifts_confirm_assets",
+    ]
+
+
+def test_starting_gifts_honor_stop_on_unrecognized_panel(monkeypatch):
+    import tasks.mirror.mirror as mirror_mod
+
+    mirror, clicks = _opening_page(monkeypatch, ["unknown", "ready"])
+    monkeypatch.setattr(mirror_mod, "retry", lambda: False)
+    assert mirror.select_init_ego_gift() is False
+    assert not clicks
+
+
+@pytest.mark.parametrize("wanted,shown,rows,accept", [
+    ("poise", "poise", (1, 2, 3), True),
+    ("bleed", "bleed", (1, 2, 3), True),
+    ("bleed", "sinking", (1, 2, 3), False),
+    ("poise", "poise", (2,), False),
+    ("poise", "poise", (3, 2, 1), False),
+])
+def test_starting_gift_templates_cannot_reuse_an_icon_or_another_system(monkeypatch, wanted, shown, rows, accept):
+    import cv2
+
+    import tasks.mirror.mirror as mirror_mod
+    from utils.image_utils import ImageUtils
+
+    root = Path(__file__).resolve().parents[1] / "assets/images/default/share/mirror/road_to_mir/select_init_gift"
+
+    def icon(system, row):
+        return cv2.imread(str(root / f"{system}_ego_gift_{row}.png"), cv2.IMREAD_GRAYSCALE)
+
+    panel = np.zeros((860, 400), dtype=np.uint8)
+    for index, row in enumerate(rows):
+        src = icon(shown, row)
+        y = 100 + index * 212
+        panel[y:y + src.shape[0], 80:80 + src.shape[1]] = src
+
+    def find(row, threshold=0.8):
+        if not isinstance(row, int):
+            return (600, 840)
+        center, score = ImageUtils.match_template(panel, icon(wanted, row), None)
+        return center if score >= threshold else None
+
+    monkeypatch.setattr(mirror_mod, "cfg", SimpleNamespace(set_win_size=1440))
+    monkeypatch.setattr(mirror_mod, "auto", SimpleNamespace(find_element=find))
+    hits = Mirror._initial_gift_positions([(i, i) for i in (2, 3, 1)])
+    assert bool(hits) is accept
+    if accept:
+        assert hits[1][1] < hits[2][1] < hits[3][1]
+
+
+@pytest.mark.parametrize("page", [None, "drag", "ready"])
+def test_starting_gifts_cannot_bypass_the_retry_limit(monkeypatch, page):
+    from tasks.mirror.mirror import cannotOperateGameError
+
+    mirror, clicks = _opening_page(monkeypatch, [page] * 30, "slash" if page == "drag" else "poise")
+    with pytest.raises(cannotOperateGameError):
+        mirror.select_init_ego_gift()
+    assert clicks.count("select_init_ego_gifts_confirm_assets") == (1 if page == "ready" else 0)
+    if page != "ready":
+        assert set(clicks) <= {"drag"}

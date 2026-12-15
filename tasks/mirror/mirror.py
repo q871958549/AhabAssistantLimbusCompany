@@ -1792,22 +1792,41 @@ class Mirror:
             if loop_count < 0:
                 raise cannotOperateGameError("无法进入镜牢，不能进行下一步,请手动操作重试")
 
-    def _click_init_gift_row(self, gift_id: int) -> bool:
-        """锚点兜底：以确认按钮为锚点，按实测偏移点选饰品行（随分辨率缩放）"""
-        confirm_pos = auto.find_element("mirror/road_to_mir/select_init_ego_gifts_confirm_assets.png")
-        if not confirm_pos:
-            return False
-        row_dy = {1: -490, 2: -330, 3: -170}
-        if gift_id not in row_dy:
-            return False
-        s = cfg.set_win_size / 1080
-        auto.mouse_click(confirm_pos[0] - 340 * s, confirm_pos[1] + row_dy[gift_id] * s)
-        auto.sleep(cfg.mouse_action_interval)
-        return True
+    @staticmethod
+    def _initial_gift_positions(gifts):
+        """先核对三行位置，再按优先级选择。相似图标可能命中同一行。"""
+        scale = cfg.set_win_size / 1080
+
+        def aligned(rows):
+            ordered = sorted(rows.items())
+            return all(80 * scale <= (b[1] - a[1]) / (j - i) <= 240 * scale
+                       for (i, a), (j, b) in zip(ordered, ordered[1:]))
+
+        hits = {i: pos for i, target in gifts if (pos := auto.find_element(target))}
+        if not hits:
+            return {}
+        # 沉沦图标能以 0.845 匹配流血，呼吸第二、三行互相可达 0.877。
+        if len(hits) == 1 or not aligned(hits):
+            hits = {i: pos for i, target in gifts if i in hits and (pos := auto.find_element(target, threshold=0.9))}
+            if not hits or not aligned(hits):
+                return {}
+        for i, target in gifts:
+            if i not in hits and (pos := auto.find_element(target, threshold=0.7)) and aligned({**hits, i: pos}):
+                hits[i] = pos
+        if len(hits) == 2:
+            # 只有两行已定位且第三行与按钮的实测偏移一致时，才允许补齐。
+            anchor = auto.find_element("mirror/road_to_mir/select_init_ego_gifts_confirm_assets.png")
+            if anchor:
+                missing = next(i for i, _ in gifts if i not in hits)
+                dy = {1: -490, 2: -330, 3: -170}[missing]
+                hits[missing] = (anchor[0] - 340 * scale, anchor[1] + dy * scale)
+        return hits if len(hits) == 3 and aligned(hits) else {}
 
     def select_init_ego_gift(self):
         scroll = False
-        select_system = False
+        tab_requested = False
+        rows_requested = False
+        submitted = False
         loop_count = 30
         auto.model = "clam"
 
@@ -1815,9 +1834,13 @@ class Mirror:
         if self.opening_items:
             team_system = all_systems[self.opening_items_system]
         start_gift_order = start_gift[self.opening_items_select] if self.opening_items else [1, 2, 3]
+        gifts = [(i, f"mirror/road_to_mir/select_init_gift/{team_system}_ego_gift_{i}.png")
+                 for i in start_gift_order]
+        observe = self.observe_ego_gift and bool(self.observe_ego_gift_selected)
+        search_on = "mirror/road_to_mir/activate_gift_search_on_assets.png"
+        search_off = "mirror/road_to_mir/activate_gift_search_off_assets.png"
         log.debug("开始选择初始EGO")
-        while True:
-            # 安全计数放在循环顶部，任何 continue 都跳不过它，保证有限轮内出结果
+        while loop_count > 0:
             loop_count -= 1
             if loop_count < 10 and auto.model != "aggressive":
                 auto.model = "aggressive"
@@ -1833,56 +1856,60 @@ class Mirror:
             if auto.take_screenshot() is None:
                 continue
 
+            if (auto.find_element("mirror/theme_pack/feature_theme_pack_assets.png")
+                    or auto.find_element("mirror/road_to_mir/observe_ego_gift/bleed.png", my_crop=self.observe_bbox)
+                    or auto.find_element("mirror/road_to_mir/observe_ego_gift/burn.png", my_crop=self.observe_bbox)):
+                return
+
             if auto.click_element("mirror/road_in_mir/ego_gift_get_confirm_assets.png"):
+                submitted = True
                 auto.mouse_to_blank()
                 continue
 
-            # 如果未启用观测或启用了但未选择饰品，关闭观测饰品按钮
-            if not self.observe_ego_gift or len(self.observe_ego_gift_selected)==0:
-                auto.click_element("mirror/road_to_mir/activate_gift_search_on_assets.png")
-            # 如果已经进入观测饰品页面,则跳过初始EGO选择
-            if auto.find_element("mirror/theme_pack/feature_theme_pack_assets.png") or auto.find_element("mirror/road_to_mir/observe_ego_gift/bleed.png",my_crop=self.observe_bbox) or auto.find_element(
-                    "mirror/road_to_mir/observe_ego_gift/burn.png",my_crop=self.observe_bbox):
-                break
+            # 确认后的旧帧不能再次点选，重复点击会取消已选中的饰品。
+            toggle = not submitted and auto.find_element(search_off if observe else search_on)
+            if submitted or not (toggle or auto.find_element(search_on if observe else search_off)):
+                if retry() is False:
+                    return False
+                auto.sleep(0.2)
+                continue
+
+            if rows_requested:
+                if auto.click_element("mirror/road_to_mir/select_init_ego_gifts_confirm_assets.png"):
+                    submitted = True
+                    auto.sleep(1)
+                elif retry() is False:
+                    return False
+                continue
 
             if team_system in ("slash", "pierce", "blunt") and not scroll:
-                while slash_button := auto.find_element("mirror/road_to_mir/slash_gift_1.png"):
+                if auto.find_element("mirror/road_to_mir/blunt_gift_1_assets.png"):
+                    scroll = True
+                elif slash_button := auto.find_element("mirror/road_to_mir/slash_gift_1.png"):
                     auto.mouse_drag(slash_button[0], slash_button[1], drag_time=0.2, dx=0, dy=-400)
                     auto.sleep(0.5)
-                    if auto.find_element(
-                        "mirror/road_to_mir/blunt_gift_1_assets.png",
-                        take_screenshot=True,
-                    ):
-                        scroll = True
-                        break
+                    continue
 
-            if auto.click_element(f"mirror/road_to_mir/{team_system}_gift_assets.png") and not select_system:
-                select_system = True
+            positions = self._initial_gift_positions(gifts)
+            if not positions:
+                if not tab_requested and auto.click_element(f"mirror/road_to_mir/{team_system}_gift_assets.png"):
+                    tab_requested = True
+                    continue
+                if retry() is False:
+                    return False
+                tab_requested = False
                 continue
 
-            # 按优先级逐个尝试点饰品，识别降级：阈值 0.8→0.7→锚点坐标
+            # 复用同帧坐标，保留原有顺序。
+            if toggle and not observe:
+                auto.mouse_action_with_pos(toggle)
             for gift_id in start_gift_order:
-                target = f"mirror/road_to_mir/select_init_gift/{team_system}_ego_gift_{gift_id}.png"
-                if auto.click_element(target):
-                    continue
-                if auto.click_element(target, threshold=0.7):
-                    continue
-                self._click_init_gift_row(gift_id)
+                auto.mouse_action_with_pos(positions[gift_id])
 
-            # 如果选择观测饰品且选择了饰品，则开启观测饰品按钮
-            if self.observe_ego_gift and self.observe_ego_gift_selected:
-                auto.click_element("mirror/road_to_mir/activate_gift_search_off_assets.png")
-
-            if auto.click_element("mirror/road_to_mir/select_init_ego_gifts_confirm_assets.png"):
-                auto.sleep(1)
-                continue
-
-            if retry() is False:
-                return False
-            if loop_count < 0:
-                log.error("无法进入镜牢,尝试回到初始界面")
-                back_init_menu()
-                break
+            if toggle and observe:
+                auto.mouse_action_with_pos(toggle)
+            rows_requested = True
+        raise cannotOperateGameError("初始饰品选择未核实，停止重复操作并保留当前画面")
 
     def select_observe_ego_gift(self):
         """
