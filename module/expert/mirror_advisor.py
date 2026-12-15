@@ -108,6 +108,7 @@ class MirrorExpertAdvisor:
         self._recorder = recorder
         self.decision_ledger = None
         self.mass_revives: dict[tuple[int, str], int] = {}
+        self.pack_retries: dict[tuple[int, str], int] = {}
         self.memory_path = Path(memory_path) if memory_path else DEFAULT_LEARNED_MEMORY_PATH
         self.watchdog = SelfAuditWatchdog(
             hard_mode=self.hard_mode,
@@ -435,6 +436,22 @@ class MirrorExpertAdvisor:
             if not should_refresh and refreshes_left > 0 and max_legacy < preferred_threshold and best_score < -18.0:
                 should_refresh = True
 
+        # Consult battle history only on a forced, neutral tie. Leave the
+        # regular risk score, explicit preferences and refresh decision intact.
+        original = best_idx
+        if (hard_mode and resolved_floor >= 11 and not request["refreshes_left"]
+                and legacy_weights[original] in (-5, 0)
+                and self.pack_retries.get((resolved_floor, pack_names[original]), 0) > 0):
+            for score, i in combined:
+                key = resolved_floor, pack_names[i]
+                if (score == best_score and legacy_weights[i] == legacy_weights[original]
+                        and self.pack_retries.get(key) == 0 and key not in self.mass_revives
+                        and recent.get(_battle_pack_title(pack_names[i])) != "defeat"):
+                    best_idx = i
+                    log.info(f"第 {resolved_floor} 层同分，避开上次多次重试或重试后超时的「{pack_names[original]}」，"
+                             f"选用曾无重试过关的「{pack_names[i]}」")
+                    break
+
         if self.decision_ledger is not None:
             self.decision_ledger.record(
                 resolved_floor, "pack", refresh=should_refresh, left=request["refreshes_left"],
@@ -458,6 +475,9 @@ class MirrorExpertAdvisor:
                 "secondary_reward_system": secondary_reward_system,
                 "new_team_rewards": priority,
                 "initial_revive_cost": revive_cost,
+                **({"retry_tiebreak": {"original": pack_names[original],
+                    "retries": self.pack_retries[resolved_floor, pack_names[original]]}}
+                   if original != best_idx else {}),
                 "decision": decision,
                 "best_index": best_idx,
                 "should_refresh": should_refresh,

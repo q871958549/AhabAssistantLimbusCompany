@@ -115,21 +115,103 @@ def compact_decisions(run_dir: Path, *, all_floors: bool = False) -> list[dict]:
 
 
 def recent_mass_revives(run_dir: Path, team: int) -> dict[tuple[int, str], int]:
-    """A costly win is still a win. Use only same-team, same-floor shop evidence."""
-    if run_dir.parent.name != "mirror_loop" or team not in (1, 2):
-        return {}
+    return recent_pack_history(run_dir, team)[0]
+
+
+def _picked_title(row):
+    pick, exit_info = row.get("last_pack"), row.get("pack_exit")
+    if not isinstance(pick, dict) or not isinstance(exit_info, dict):
+        return None
+    name = exit_info.get("title")
+    if (pick.get("refresh") is False and exit_info.get("left_screen") is True
+            and isinstance(name, str) and name == pick.get("candidate") and name == name.strip()
+            and 1 < len(name) < 48 and name.lower() not in ("unknown", "未知")):
+        return name
+    return None
+
+
+def _resumed_shop_title(run, summary, floor):
+    """Only link a verified pre-battle shop continuation to its original card."""
+    from scripts.ops.mirror_recovery import RecoveryDenied, checkpoint
+
+    receipt = summary.get("recovery")
+    source = summary.get("advisor_source")
+    if (not isinstance(receipt, dict) or receipt.get("resumed_scene") != "shop"
+            or not isinstance(source, str) or not re.fullmatch(r"run_\d{8}_\d{6}", source)
+            or source >= run.name or receipt.get("source") != source or receipt.get("floor") != floor
+            or summary.get("start_floor") != floor or receipt != read_json(run / "recovery.json")):
+        return None
+    prior = run.parent / source
+    if prior.is_symlink():
+        return None
+    saved = read_json(prior / "cycle_summary.json")
+    if (saved.get("outcome") != "exception:SkillQuoteRejected" or not isinstance(saved.get("battle_events"), list)
+            or any(not isinstance(e, dict) or e.get("floor") == floor for e in saved["battle_events"])):
+        return None
+    try:
+        original = checkpoint(prior, "endless_15f", summary["team"], "full_3")
+    except (RecoveryDenied, KeyError, ValueError, TypeError, AttributeError):
+        return None
+    if (original.get("last_scene") == "shop" and original.get("entry_starlight") == summary.get("entry_starlight")
+            and all(receipt.get(k) == v for k, v in original.items())):
+        return original.get("confirmed_pack")
+    return None
+
+
+def _record_pack_retries(history, run, summary, rows):
+    from scripts.ops.mirror_review import _valid_battle_budget
+
+    events = summary.get("battle_events")
+    if (summary.get("outcome") in (None, "running") or not isinstance(events, list)
+            or any(not isinstance(e, dict) or type(e.get("floor")) is not int for e in events)):
+        return
+    picks = {r["floor"]: _picked_title(r) for r in rows}
+    for row in rows:
+        floor = row["floor"]
+        if floor < 11:
+            continue
+        fights = [e for e in events if e["floor"] == floor]
+        if not fights or not all(type(e.get("verified_advances")) is int and e["verified_advances"] > 0
+                                 and type(e.get("battle_restarts")) is int and _valid_battle_budget(e)
+                                 for e in fights):
+            continue
+        title = picks[floor]
+        if not row.get("last_pack") and not row.get("pack_exit"):
+            title = _resumed_shop_title(run, summary, floor)
+        if not title:
+            continue
+        key = floor, title
+        retries = sum(e["battle_restarts"] for e in fights)
+        # A timeout alone is not a defeat. A neutral alternative must have
+        # reached the next floor with no retry, not just reported a victory.
+        if retries >= 2 or any(e["battle_restarts"] and e.get("deadline_kind") == "hard_limit" for e in fights):
+            history[key] = retries
+        elif (not retries and picks.get(floor + 1) and type(summary.get("max_floor")) is int
+              and summary["max_floor"] > floor
+              and all(e.get("stalled") is False and not e.get("interrupted_by") for e in fights)):
+            history[key] = 0
+        elif retries:
+            history.pop(key, None)
+
+
+def recent_pack_history(run_dir: Path, team: int) -> tuple[dict[tuple[int, str], int], dict[tuple[int, str], int]]:
+    """Collect verified shop costs and battle retries in the same pass over recent runs."""
+    if run_dir.parent.name != "mirror_loop" or type(team) is not int or team not in (1, 2):
+        return {}, {}
     try:
         runs = sorted(p for p in run_dir.parent.glob("run_*") if p.name < run_dir.name
                       and re.fullmatch(r"run_\d{8}_\d{6}", p.name) and not p.is_symlink())
     except OSError:
-        return {}
-    costs = {}
+        return {}, {}
+    costs, history = {}, {}
     for prior in runs[-48:]:
         summary = read_json(prior / "cycle_summary.json")
-        if (summary.get("mode") != "endless_15f" or summary.get("team") != team
+        if (summary.get("mode") != "endless_15f" or type(summary.get("team")) is not int or summary.get("team") != team
                 or summary.get("starlight_preset") != "full_3"):
             continue
-        for row in compact_decisions(prior, all_floors=True):
+        rows = compact_decisions(prior, all_floors=True)
+        _record_pack_retries(history, prior, summary, rows)
+        for row in rows:
             choice, exited = row.get("last_pack"), row.get("pack_exit")
             if (row["floor"] < 11 or not isinstance(choice, dict) or not isinstance(exited, dict)
                     or choice.get("refresh") is not False or exited.get("left_screen") is not True):
@@ -148,7 +230,7 @@ def recent_mass_revives(run_dir: Path, team: int) -> dict[tuple[int, str], int]:
                 costs[key] = receipt["spent"]
             elif lost == 0 and not receipt and not shops[0].get("unconfirmed"):
                 costs.pop(key, None)
-    return costs
+    return costs, history
 
 
 def _compact(floors: list[dict], *, all_floors: bool = False) -> list[dict]:

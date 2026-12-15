@@ -7,7 +7,13 @@ from types import SimpleNamespace
 from module.expert.mirror_advisor import MirrorExpertAdvisor
 from scripts.ops import mirror_loop as loop
 from scripts.ops import mirror_review
-from scripts.ops.mirror_decisions import FILE, DecisionLedger, compact_decisions, recent_mass_revives
+from scripts.ops.mirror_decisions import (
+    FILE,
+    DecisionLedger,
+    compact_decisions,
+    recent_mass_revives,
+    recent_pack_history,
+)
 from scripts.ops.mirror_state import write_json
 
 
@@ -74,6 +80,109 @@ def test_expensive_win_does_not_override_floor_team_or_promote_a_worse_offer(mon
     history.append(dict(pack_name=names[1], archetype="bleed", floor=12, outcome="defeat"))
     assert pick() == (0, True)
     assert pick(left=0) == (0, False)
+
+
+def test_pack_history_requires_verified_retries_or_a_clear_and_the_actual_card(tmp_path):
+    root = tmp_path / "mirror_loop"
+    current = root / "run_20261215_190000"
+
+    def visit(n, *, retries=0, hard=False, next_card=False, name="嘉年华", evidence=True, confirmed=True, **change):
+        d = root / f"run_20261215_18{n:02}00"
+        event = dict(floor=13, last_wave_turn=[1, 1, 8], verified_advances=6, battle_restarts=retries,
+                     attempt_advances=2 if retries else 6, last_restart_from=[1, 1, 5] if retries and evidence else None,
+                     deadline_kind="hard_limit" if hard else None, deadline_reached=hard, stalled=hard,
+                     hard_limit_remaining_sec=0 if hard else 350, last_advance_age_sec=10)
+        summary = dict(mode="endless_15f", team=2, starlight_preset="full_3", battle_events=[event],
+                       outcome="stuck_battle_timeout" if hard else "timeout", max_floor=14 if next_card else 13)
+        write_json(d / "cycle_summary.json", summary | change)
+        book = DecisionLedger(d)
+        book.record(13, "pack", candidate=name, refresh=False)
+        book.record(13, "pack_exit", title=name, left_screen=confirmed)
+        if next_card:
+            book.record(14, "pack", candidate="下一个卡包", refresh=False)
+            book.record(14, "pack_exit", title="下一个卡包", left_screen=True)
+        return d
+
+    visit(0, retries=2, team=1)
+    visit(1, retries=2, starlight_preset="value")
+    visit(2, retries=2, evidence=False)
+    visit(3, retries=2, confirmed=False)
+    visit(4, hard=True)
+    visit(5, retries=2, outcome="running")
+    visit(6, next_card=True, max_floor=13)
+    visit(7, battle_events=[dict(floor=13, verified_advances=None)])
+    assert recent_pack_history(current, 2) == ({}, {})
+    visit(8, retries=1, hard=True)
+    visit(9, next_card=True, name="仲春夜之梦2")
+    assert recent_pack_history(current, 2)[1] == {(13, "嘉年华"): 1, (13, "仲春夜之梦2"): 0}
+    visit(10, retries=3)
+    assert recent_pack_history(current, 2)[1][13, "嘉年华"] == 3
+    visit(11, next_card=True)
+    assert recent_pack_history(current, 2)[1][13, "嘉年华"] == 0
+
+
+def test_pack_history_requires_matching_shop_resume_before_crediting_a_clear(monkeypatch, tmp_path):
+    from scripts.ops import mirror_recovery as recovery
+
+    root = tmp_path / "mirror_loop"
+    prior, resumed, current = (root / f"run_20261214_23{n:02}00" for n in (2, 15, 25))
+    original = dict(source=prior.name, confirmed_pack="仲春夜之梦2", floor=13, last_scene="shop", entry_starlight=1233)
+    monkeypatch.setattr(recovery, "checkpoint", lambda *args: original)
+    receipt = original | dict(resumed_scene="shop")
+    common = dict(mode="endless_15f", team=2, starlight_preset="full_3", entry_starlight=1233)
+    write_json(prior / "cycle_summary.json", common | dict(outcome="exception:SkillQuoteRejected", battle_events=[]))
+    event = dict(floor=13, last_wave_turn=[1, 1, 8], verified_advances=6, battle_restarts=0,
+                 attempt_advances=6, last_restart_from=None, deadline_kind=None, deadline_reached=False,
+                 stalled=False, hard_limit_remaining_sec=350, last_advance_age_sec=15)
+    summary = common | dict(outcome="timeout", start_floor=13, max_floor=14, battle_events=[event],
+                            advisor_source=prior.name, recovery=receipt)
+    write_json(resumed / "cycle_summary.json", summary)
+    book = DecisionLedger(resumed)
+    book.record(13, "route", direction="M")
+    book.record(14, "pack", candidate="下一层", refresh=False)
+    book.record(14, "pack_exit", title="下一层", left_screen=True)
+    assert recent_pack_history(current, 2)[1] == {}
+    write_json(resumed / "recovery.json", receipt)
+    assert recent_pack_history(current, 2)[1] == {(13, "仲春夜之梦2"): 0}
+    write_json(prior / "cycle_summary.json", common | dict(outcome="exception:SkillQuoteRejected", battle_events=[event]))
+    assert recent_pack_history(current, 2)[1] == {}
+    write_json(prior / "cycle_summary.json", common | dict(outcome="exception:SkillQuoteRejected", battle_events=[]))
+    original["confirmed_pack"] = "其他卡包"
+    assert recent_pack_history(current, 2)[1] == {}
+
+
+def test_last_page_prefers_a_clean_same_floor_clear_over_repeated_retries(monkeypatch, tmp_path):
+    monkeypatch.setattr(MirrorExpertAdvisor, "record_stage", lambda *a, **kw: None)
+    monkeypatch.setattr(MirrorExpertAdvisor, "_lookup_pack_base_danger", lambda *a: None)
+    scores = [-57, -57, -57, -197]
+    engine = SimpleNamespace(rank_theme_packs=lambda req: {
+        "ranked": [{"index": i, "score": score} for i, score in enumerate(scores)],
+    })
+    a = MirrorExpertAdvisor(archetype="bleed", hard_mode=True, engine=engine, memory_path=tmp_path / "memo")
+    names = ["充满祝福的嘉年华", "未验证", "仲春夜之梦2", "5号线"]
+    rewards = [[dict(system="bleed", owned=False)], [], [], []]
+
+    def pick(floor=13, hard=True, left=0, weights=None):
+        return a.choose_theme_pack(floor, hard, names, weights or [-5]*4, left, pack_rewards=rewards)
+
+    assert pick() == (0, False)
+    a.pack_retries = {(13, names[0]): 3, (13, names[3]): 0}
+    assert pick() == (0, False)
+    a.pack_retries[13, names[2]] = 0
+    assert pick() == (2, False) and a.current_pack_name == names[2]
+    assert pick(left=1) == (0, True)
+    assert pick(floor=12) == (0, False)
+    assert pick(hard=False) == (0, False)
+    assert pick(weights=[2, -5, 2, -5]) == (0, False)
+    scores[2] = -58
+    assert pick() == (0, False)
+    scores[2] = -57
+    a.mass_revives[13, names[2]] = 900
+    assert pick() == (0, False)
+    a.mass_revives.clear()
+    a.watchdog.memory["extreme_battles"] = [
+        dict(archetype="bleed", floor=13, pack_name=names[2], outcome="defeat")]
+    assert pick() == (0, False)
 
 
 def test_decisions_record_pack_evidence_without_treating_a_refresh_as_execution(monkeypatch, tmp_path):
