@@ -272,7 +272,7 @@ class MirrorExpertAdvisor:
         for eff in effects:
             kind = eff.get("kind")
             value = eff.get("value") or 0
-            val = float(value) if kind == "damage_dealt_pct" else int(value)
+            val = float(value) if kind in ("damage_dealt_pct", "max_hp_pct") else int(value)
             if kind in (
                 "coin_power",
                 "clash_power",

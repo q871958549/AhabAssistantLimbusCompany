@@ -9,7 +9,7 @@ pub enum TrialEffect {
     BasePower(i32),
     OffenseLevel(i32),
     DefenseLevel(i32),
-    MaxHpPct(i32),
+    MaxHpPct(f64),
     DamageDealtPct(f64),
     DamageTakenPct(i32),
     Revive,
@@ -31,7 +31,7 @@ pub struct TrialLedger {
     #[serde(default)]
     pub defense_level: i32,
     #[serde(default)]
-    pub max_hp_pct: i32,
+    pub max_hp_pct: f64,
     #[serde(default)]
     pub damage_dealt_pct: f64,
     #[serde(default)]
@@ -156,6 +156,29 @@ fn parse_roman_tier(raw: &str) -> u8 {
     1
 }
 
+fn continues_hp_label(previous: &str, row: &str) -> bool {
+    let delimiters = ['\n', ',', '，', ';', '；'];
+    let suffix = match previous.rsplit(delimiters).next().map(str::trim) {
+        Some("体力") => "上限",
+        Some("体力上") => "限",
+        _ => return false,
+    };
+    let Some(number) = row
+        .split(delimiters)
+        .next()
+        .and_then(|s| s.trim().strip_prefix(suffix))
+        .and_then(|s| s.trim().strip_prefix(['+', '-']))
+        .and_then(|s| s.strip_suffix('%'))
+    else {
+        return false;
+    };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
+    match number.split_once('.') {
+        Some((whole, fraction)) => digits(whole) && digits(fraction),
+        None => digits(number),
+    }
+}
+
 fn join_wrapped_stats(section: &str) -> String {
     let mut joined = String::with_capacity(section.len());
     for row in section.lines().map(str::trim) {
@@ -175,7 +198,7 @@ fn join_wrapped_stats(section: &str) -> String {
                 || damage_value);
         let damage = (joined.ends_with("造成") && row.starts_with("的伤害"))
             || (joined.ends_with('造') && row.starts_with("成的伤害"));
-        if !joined.is_empty() && !value && !damage {
+        if !joined.is_empty() && !value && !damage && !continues_hp_label(&joined, row) {
             joined.push('\n');
         }
         joined.push_str(row);
@@ -219,7 +242,7 @@ pub fn parse_trial_effects(text: &str) -> Vec<TrialEffect> {
             } else if line.contains("防御等级") || lower.contains("defense level") {
                 effects.push(TrialEffect::DefenseLevel(n));
             } else if line.contains("体力上限") || lower.contains("max hp") {
-                effects.push(TrialEffect::MaxHpPct(n));
+                effects.push(TrialEffect::MaxHpPct(value));
             } else if line.contains("造成伤害") || line.contains("造成的伤害") || lower.contains("damage dealt")
             {
                 effects.push(TrialEffect::DamageDealtPct(value));
@@ -270,12 +293,12 @@ pub fn parse_trial_effects(text: &str) -> Vec<TrialEffect> {
             } else if line.contains("肉体强化") {
                 effects.push(TrialEffect::OffenseLevel(i32::from(tier) / 2 + 1));
                 effects.push(TrialEffect::DefenseLevel(2));
-                effects.push(TrialEffect::MaxHpPct(5));
+                effects.push(TrialEffect::MaxHpPct(5.0));
             } else if line.contains("强韧") {
                 effects.push(TrialEffect::DefenseLevel(i32::from(tier) / 2 + 1));
-                effects.push(TrialEffect::MaxHpPct(10));
+                effects.push(TrialEffect::MaxHpPct(10.0));
             } else if line.contains("生长") {
-                effects.push(TrialEffect::MaxHpPct(15 + 3 * i32::from(tier)));
+                effects.push(TrialEffect::MaxHpPct(15.0 + 3.0 * f64::from(tier)));
                 effects.push(TrialEffect::OffenseLevel(1));
             }
         }
@@ -325,8 +348,8 @@ pub fn evaluate_trial_threat(floor: u8, ledger: &TrialLedger, effects: &[TrialEf
             TrialEffect::DefenseLevel(v) if *v > 0 => {
                 score += 1.6 * f64::from(*v);
             }
-            TrialEffect::MaxHpPct(v) if *v > 0 => {
-                score += 0.22 * f64::from(*v);
+            TrialEffect::MaxHpPct(v) if *v > 0.0 => {
+                score += 0.22 * v;
             }
             TrialEffect::DamageDealtPct(v) if *v > 0.0 => {
                 score += 0.35 * v;
@@ -357,17 +380,17 @@ mod ocr_tests {
         let growth = parse_trial_effects("追加的苦难\n生长VIII\n攻击等级+3，体力上限\n+45%，造成的伤害\n+7.5%");
         let sharp =
             parse_trial_effects("追加的苦难\n锐利VIII\n攻击等级+6，体力上限\n+30%，造成的伤害\n+7.5%\n00000000");
-        assert_eq!(growth, [OffenseLevel(3), MaxHpPct(45), DamageDealtPct(7.5)]);
+        assert_eq!(growth, [OffenseLevel(3), MaxHpPct(45.0), DamageDealtPct(7.5)]);
         let initial = TrialLedger::default();
         let ledger = initial.apply(&growth).apply(&sharp);
         assert_eq!(
             (ledger.offense_level, ledger.max_hp_pct, ledger.damage_dealt_pct),
-            (9, 75, 15.0)
+            (9, 75.0, 15.0)
         );
         assert_eq!(evaluate_trial_threat(5, &initial, &[DamageDealtPct(7.5)]), 2.625);
         assert_eq!(
             parse_trial_effects("追加的苦难\n拼点威力+2，攻击等级\n+1，体力上限+25%，造\n成的伤害+7.5%"),
-            [ClashPower(2), OffenseLevel(1), MaxHpPct(25), DamageDealtPct(7.5)]
+            [ClashPower(2), OffenseLevel(1), MaxHpPct(25.0), DamageDealtPct(7.5)]
         );
         for stray in ["+2", "+2，体力上限+30%", "选择\n+7.5%", "+1/2%", "7.5%"] {
             let text = format!("追加的苦难\n造成的伤害\n{stray}");
@@ -381,7 +404,7 @@ mod ocr_tests {
     fn clipped_label_requires_an_enemy_level_row_and_ignores_gift_stats() {
         let card =
             "获得E.G.O饰品\n返利礼券\n拼点威力+4\n追加的苦\n敌方等级增加\n+2\n锐利IV\n攻击等级+3，体力上限\n+15%";
-        assert_eq!(parse_trial_effects(card), [OffenseLevel(3), MaxHpPct(15)]);
+        assert_eq!(parse_trial_effects(card), [OffenseLevel(3), MaxHpPct(15.0)]);
         for invalid in [
             card.replace("敌方等级增加", "描述"),
             card.replace("+2", "未知"),
@@ -396,7 +419,7 @@ mod ocr_tests {
         let defense = "追加的苦难\n肉体强化II\n攻击等级+2，防御等级\n+3，体力上限+10%";
         assert_eq!(
             parse_trial_effects(defense),
-            [OffenseLevel(2), DefenseLevel(3), MaxHpPct(10)]
+            [OffenseLevel(2), DefenseLevel(3), MaxHpPct(10.0)]
         );
         let damage = "追加的苦难\n顽强II\n受到的伤害-25%，造成\n的伤害+25%";
         assert_eq!(parse_trial_effects(damage), [DamageTakenPct(-25), DamageDealtPct(25.0)]);
@@ -406,5 +429,31 @@ mod ocr_tests {
         );
         assert!(parse_trial_effects("体力上限\n选择\n+2").is_empty());
         assert!(parse_trial_effects("获得E.G.O饰品\n饰品\n造成\n的伤害+25%").is_empty());
+    }
+
+    #[test]
+    fn split_hp_labels_keep_percentages_without_borrowing_other_numbers() {
+        let growth =
+            parse_trial_effects("追加的苦难\n拼点威力+1，攻击等级\n+3，防御等级+3，体力\n上限+72.5%，造成的伤害");
+        let armor = parse_trial_effects("追加的苦难\n防御等级+7，体力上\n限+35%，造成的伤害");
+        assert_eq!(
+            growth,
+            [ClashPower(1), OffenseLevel(3), DefenseLevel(3), MaxHpPct(72.5)]
+        );
+        assert_eq!(armor, [DefenseLevel(7), MaxHpPct(35.0)]);
+        assert_eq!(TrialLedger::default().apply(&growth).apply(&armor).max_hp_pct, 107.5);
+        assert_eq!(parse_trial_effects("体力上限\n+7.5%"), [MaxHpPct(7.5)]);
+        assert_eq!(parse_trial_effects("Max HP +32.5%"), [MaxHpPct(32.5)]);
+        for tail in [
+            "上限+2",
+            "选择\n上限+2%",
+            "上限+2/5%",
+            "上限+7.5.0%",
+            "上限+3e2%",
+            "上限35%",
+        ] {
+            assert!(parse_trial_effects(&format!("追加的苦难\n体力\n{tail}")).is_empty());
+        }
+        assert!(parse_trial_effects("获得E.G.O饰品\n体力\n上限+35%\n追加的苦难\n选择").is_empty());
     }
 }

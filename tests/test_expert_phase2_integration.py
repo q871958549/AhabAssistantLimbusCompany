@@ -73,6 +73,26 @@ def test_wrapped_damage_is_preserved_in_next_trial_request(monkeypatch, tmp_path
     assert advisor.trial_ledger["max_hp_pct"] == 75
 
 
+def test_split_hp_from_two_picks_is_scored_without_rounding(monkeypatch, tmp_path):
+    monkeypatch.setattr("module.expert.mirror_advisor.cfg.experimental_rust_expert", True, raising=False)
+    recorder = GameplayRecorder(root_dir=tmp_path, session_name="hp_trial", enabled=False)
+    advisor = MirrorExpertAdvisor(archetype="bleed", hard_mode=True, recorder=recorder)
+    growth = "追加的苦难\n拼点威力+1，攻击等级\n+3，防御等级+3，体力\n上限+72.5%，造成的伤害"
+    armor = "追加的苦难\n拼点威力+1，攻击等级\n+6，防御等级+7，体力上\n限+35%，造成的伤害"
+    advisor.record_picked_trial("强压的重担", growth, floor=10, has_trial=True)
+    advisor.record_picked_trial("翻新的商品", armor, floor=10, has_trial=True)
+    assert advisor.trial_ledger["max_hp_pct"] == 107.5
+    assert advisor.trial_ledger["clash_power"] == 2
+    assert advisor.trial_ledger["offense_level"] == 9
+    assert advisor.trial_ledger["defense_level"] == 10
+    order = advisor.choose_trial_gift_order(
+        floor=11, cards=[{"gift_name": "甲", "trial_text": growth},
+                         {"gift_name": "乙", "trial_text": growth.replace("72.5%", "72%")}],
+        pick_count=1,
+    )
+    assert order == [1]
+
+
 def test_mirror_expert_advisor_accumulates_trial_ledger_across_floors(monkeypatch, tmp_path):
     monkeypatch.setattr("module.expert.mirror_advisor.cfg.experimental_rust_expert", True, raising=False)
     monkeypatch.setattr("module.expert.mirror_advisor.cfg.experimental_record_keyframes", True, raising=False)

@@ -17,7 +17,7 @@ mod tests {
         let effects = parse_trial_effects("硬币威力 +1，攻击等级 +5，体力上限 +30%，不可破坏硬币");
         assert!(effects.contains(&TrialEffect::CoinPower(1)));
         assert!(effects.contains(&TrialEffect::OffenseLevel(5)));
-        assert!(effects.contains(&TrialEffect::MaxHpPct(30)));
+        assert!(effects.contains(&TrialEffect::MaxHpPct(30.0)));
         assert!(effects.contains(&TrialEffect::UnbreakableCoins));
     }
 
@@ -29,7 +29,7 @@ mod tests {
             ..Default::default()
         };
         let coin = [TrialEffect::CoinPower(1)];
-        let hp = [TrialEffect::MaxHpPct(30)];
+        let hp = [TrialEffect::MaxHpPct(30.0)];
 
         let threat_coin_f3 = evaluate_trial_threat(3, &empty, &coin);
         let threat_coin_f13_empty = evaluate_trial_threat(13, &empty, &coin);

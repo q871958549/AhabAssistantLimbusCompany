@@ -540,8 +540,8 @@ def _restore_history(advisor, saved):
     gifts = saved.get("owned_gifts")
 
     def valid_stat(key, value):
-        # Only damage dealt has fractional modifiers (e.g. +7.5%).
-        if key == "damage_dealt_pct" and type(value) is float:
+        # Damage dealt and HP modifiers include half percentages. Older saves use integers.
+        if key in ("damage_dealt_pct", "max_hp_pct") and type(value) is float:
             return math.isfinite(value) and abs(value) <= 32767
         return type(value) is int and abs(value) <= 32767
 
