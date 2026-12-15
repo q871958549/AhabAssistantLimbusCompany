@@ -179,12 +179,94 @@ def test_team_guard_checks_active_header_and_ordered_identities():
     )]
     assert roster_matches(rows)
     confirm = dict(text="确认", cx=2290, cy=1170, score=.99)
-    assert roster_matches([dict(rows[0], cx=254, cy=530), *rows[1:], confirm])
+    # A visible dropdown row is never the selected title. Both teams
+    # actually carry these same two level-65 IDs.
+    sidebar = dict(rows[0], cx=254, cy=530)
+    assert not roster_matches([sidebar, *rows[1:], confirm])
+    assert roster_matches([*rows, sidebar, confirm])
+    assert not roster_matches([dict(rows[0], text="流血·镜像迷宫"), *rows[1:], sidebar, confirm])
     assert not roster_matches([*rows, dict(confirm, cx=1410, cy=850)])
     assert not roster_matches([dict(rows[0], text="编队#90"), *rows[1:]])
     assert not roster_matches([dict(rows[0], cy=800), *rows[1:]])
     assert not roster_matches([dict(r, cx=990) if r["text"] == "食指父辈" else r for r in rows])
     assert not roster_matches(rows[:-1])
+
+
+@pytest.mark.parametrize("issue", [
+    "valid", "sidebar_overlap", "duplicate_title", "other_title", "missing_title", "weak_title",
+    "save_failed", "covered_save_failed",
+    "sidebar_only", "two_confirm", "missing_confirm", "misplaced_confirm", "weak_confirm",
+    "unknown_modal", "other_partner", "next_slot", "weak_partner", "missing_partner",
+    "shifted_owners", "bad_level", "wrong_row", "wrong_scale",
+])
+def test_trial_verifies_selected_header_fifth_card_and_entry_on_one_frame(monkeypatch, issue):
+    import sys
+    from types import SimpleNamespace
+
+    from tasks.mirror.hollow_farm import HollowFarm, TrialStopped
+
+    def item(text, x, y, score=.98):
+        return dict(text=text, cx=x, cy=y, score=score)
+
+    rows = [item("编队 #9", 510, 250), item("LV.65", 660, 556, .89), item("食指父辈", 633, 629),
+            item("Lv.65", 924, 556), item("环指子辈", 894, 629), item("LV.16", 1723, 555),
+            item("LCB", 1724, 594), item("罪人", 1721, 627), item("确认", 2293, 1173),
+            item("编队#9", 260, 623 if issue == "sidebar_overlap" else 1011)]
+    if issue == "duplicate_title":
+        rows.append(item("流血·镜像迷宫", 555, 251))
+    elif issue == "other_title":
+        rows[0]["text"] = "流血·镜像迷宫"
+    elif issue == "missing_title":
+        rows.pop(0)
+    elif issue == "weak_title":
+        rows[0]["score"] = .87
+    elif issue == "sidebar_only":
+        rows[0].update(cx=260, cy=694)
+    elif issue == "two_confirm":
+        rows.append(item("确认", 2295, 1172))
+    elif issue == "missing_confirm":
+        rows.pop(8)
+    elif issue == "misplaced_confirm":
+        rows[8].update(cx=1300)
+    elif issue == "weak_confirm":
+        rows[8].update(score=.83)
+    elif issue in ("unknown_modal", "covered_save_failed"):
+        rows.append(item("是否继续", 1300, 765))
+    elif issue == "other_partner":
+        rows[6:8] = [item("脑叶公司", 1692, 563), item("黄蜂【变调】", 1656, 629)]
+    elif issue == "next_slot":
+        rows[6].update(cx=1988)
+        rows[7].update(cx=1986)
+    elif issue == "weak_partner":
+        rows[6].update(score=.68)
+    elif issue == "missing_partner":
+        rows.pop(7)
+    elif issue == "shifted_owners":
+        for row in rows[1:5]:
+            row["cx"] += 170
+    elif issue == "bad_level":
+        rows[3]["text"] = "LV.17"
+    elif issue == "wrong_row":
+        rows[1].update(cy=339)
+    shots, reads, notes, captures = [], [], [], []
+    frame = SimpleNamespace(size=(1920, 1080) if issue == "wrong_scale" else (2560, 1440))
+    auto = SimpleNamespace(take_screenshot=lambda gray: shots.append(gray) or frame)
+    monkeypatch.setitem(sys.modules, "module.automation", SimpleNamespace(auto=auto))
+    def save(name, image):
+        captures.append((name, image))
+        if issue.endswith("save_failed"):
+            raise OSError("unavailable")
+
+    trial = HollowFarm(lambda image: reads.append(image) or rows, lambda *r: notes.append(r), save)
+    if issue in ("valid", "sidebar_overlap", "save_failed"):
+        trial.verify_roster()
+        assert notes == [("roster_verified", 0, None)]
+        assert captures == [("roster_verified", frame)]
+    else:
+        with pytest.raises(TrialStopped):
+            trial.verify_roster()
+        assert not notes and captures == [("roster_unknown", frame)]
+    assert shots == [False] and reads == ([] if issue == "wrong_scale" else [frame])
 
 
 def test_ego_unknown_confidence_and_modals_are_not_clickable():

@@ -82,32 +82,32 @@ def blocked_ui(rows: list[dict]) -> bool:
     return any(word in text for word in ("是否", "确认", "确定", "取消", "放弃", "购买", "终止", "服务器", "重试", "CONNECTING"))
 
 
-def roster_matches(rows: list[dict]) -> bool:
-    """Check the active title separately from names in the drop-down, at 2560x1440."""
-    # The deployment confirmation is a regular button in the lower right, outside any modal.
-    if blocked_ui([r for r in rows if not (r["text"] == "确认" and 2180 < r["cx"] < 2410
-                                            and 1110 < r["cy"] < 1250 and (r.get("score") or 0) >= .9)]):
+def roster_matches(rows: list[dict], *, deployment: bool = False) -> bool:
+    """Verify the active roster at 2560x1440. Only the deployment view can start a trial."""
+    buttons = [r for r in rows if r["text"] == "确认" and 2180 < r["cx"] < 2410
+               and 1110 < r["cy"] < 1250 and (r.get("score") or 0) >= .9]
+    if len(buttons) > 1 or (deployment and not buttons) or blocked_ui([r for r in rows if r not in buttons]):
         return False
-    headers = [row for row in rows if row["text"].replace(" ", "") == f"编队#{FORMATION_NUMBER}"
-               and ((280 < row["cx"] < 1020 and 110 < row["cy"] < 402)
-                    or (90 < row["cx"] < 440 and 280 < row["cy"] < 765))
-               and (row.get("score") or 0) >= .9]
-    if len(headers) != 1:
+    # The selected title is above the first card (510, 250). Entries in
+    # the scrolling team list are at x=260, including the same team name.
+    headers = [r for r in rows if 410 <= r["cx"] <= 900 and 207 <= r["cy"] <= 287]
+    if (len(headers) != 1 or headers[0]["text"].replace(" ", "") != f"编队#{FORMATION_NUMBER}"
+            or not .90 <= (headers[0].get("score") or 0) <= 1):
         return False
-    cards = [r for r in rows if 395 <= r["cx"] <= 1180 and 270 <= r["cy"] <= 825 and (r.get("score") or 0) >= .83]
-    for name in ("食指父辈", "环指子辈"):
-        matches = [r for r in cards if name in r["text"].replace(" ", "")]
-        if len(matches) != 1:
+
+    def at(text: str, x: int, y: int, radius: int) -> bool:
+        return sum(abs(r["cx"]-x) <= radius and abs(r["cy"]-y) <= 32
+                   and .83 <= (r.get("score") or 0) <= 1
+                   and r["text"].upper().replace(" ", "").replace(".", "") == text for r in rows) == 1
+
+    # Both team 2 and team 9 carry the same first two identities. Check
+    # each named card against its own level line, not a nearby 65.
+    for name, x in (("食指父辈", 633), ("环指子辈", 894)):
+        if not at(name, x, 629, 70) or not at("LV65", x + 28, 556, 70):
             return False
-        center = matches[0]["cx"]
-        if name == "食指父辈":
-            left = center
-        elif not 210 <= center - left <= 320:
-            return False
-        if not any(abs(r["cx"] - center) < 90 and r["text"].upper().replace(" ", "").replace(".", "") == "LV65"
-                   for r in cards):
-            return False
-    return True
+    # The second Fell Bullet slot is Meursault. Its neighbors may also
+    # be LCB identities, so only the fifth column establishes the partner.
+    return not deployment or (at("LCB", 1724, 594, 70) and at("罪人", 1721, 627, 70))
 
 
 def first_attempt(marker: tuple[int, int, int] | None, layout: list[bool] | None, ego: str | None) -> bool:

@@ -1,6 +1,7 @@
 """Inputs for the isolated Hard 5 trial. Unknown menus are left for review."""
 from __future__ import annotations
 
+import logging
 import re
 import time
 from collections.abc import Callable
@@ -112,9 +113,14 @@ class HollowFarm:
         from module.automation import auto
 
         image = auto.take_screenshot(gray=False)
-        if image is None or image.size != (2560, 1440) or not roster_matches(self.read(image)):
-            self.capture("roster_unknown", image)
-            raise TrialStopped("未确认第九编队及两名65级蜘蛛巢人格，未进入镜牢")
+        verified = (image is not None and image.size == (2560, 1440)
+                    and roster_matches(self.read(image), deployment=True))
+        try:
+            self.capture("roster_verified" if verified else "roster_unknown", image)
+        except OSError as exc:
+            logging.warning("第九编队选队画面保存失败，保留核验结果 %s", exc)
+        if not verified:
+            raise TrialStopped("未核实第九编队选队页、两名65级蜘蛛巢人格或基础默尔索，未提交队伍")
         self.record("roster_verified", 0, None)
 
     def prepare(self, floor: int, route: dict | None) -> None:
