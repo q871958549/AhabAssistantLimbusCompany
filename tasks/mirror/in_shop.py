@@ -778,12 +778,12 @@ class Shop:
         self._decision_floor = None
         self._upgrade_context = None
 
-    def _record_debit(self, kind, before, after, gift="", *, quote=None, shelf_changed=False):
+    def _record_debit(self, kind, before, after, gift="", *, quote=None, shelf_changed=False, selection=None):
         ledger = getattr(getattr(self, "expert_advisor", None), "decision_ledger", None)
         if ledger is not None and self._decision_floor is not None:
             ledger.record(self._decision_floor, kind, before=before, after=after, gift=gift, quote=quote,
                           shelf_changed=shelf_changed,
-                          selection=self._upgrade_context if kind == "enhance" else None)
+                          selection=self._upgrade_context if kind == "enhance" else selection)
 
     def _record_fusion_prompt(self, shot, method, *, recipe=None):
         """Retain one observation per prompt, not one per dismissal attempt."""
@@ -2935,7 +2935,7 @@ class Shop:
             return None
         return title, int(price)
 
-    def _skill_quote_error(self, offer, before):
+    def _skill_quote_error(self, offer, before, *, requested_sinner=None):
         """Explain the first failed check without repeating OCR or submitting a purchase."""
         if not offer:
             return "技能选项或原价未读清"
@@ -2947,6 +2947,10 @@ class Shop:
             return "未识别到购买按钮"
         if self._shop_field((438, 206, 1090, 338)) != title:
             return "技能替换对象不符"
+        if requested_sinner is not None:
+            matches = [i for i, name in enumerate(all_sinners_name_zh) if name in title[2:-3]]
+            if matches != [requested_sinner]:
+                return "技能替换对象不符"
         old = self._shop_field((1935, 225, 2057, 325))
         if not re.fullmatch(r"[0-9]{1,5}", old):
             return "当前余额未读清"
@@ -2991,7 +2995,7 @@ class Shop:
         log.info("当前人格一技能数量为零，取消本次替换选择")
         return True
 
-    def _replace_selected_skill(self, *, before=None, slot=0, ordinary=False):
+    def _replace_selected_skill(self, *, before=None, slot=0, ordinary=False, requested_sinner=None):
         """Return whether a confirmation was sent, independently of the debit evidence."""
         modes = {3: (1, 0), 4: (0, 1)}.get(self.skill_replacement_mode, (self.skill_replacement_mode,))
         for mode in modes:
@@ -3023,7 +3027,7 @@ class Shop:
             # infer a purchase prompt from its position, or repeat the first click.
             buy = auto.find_element(confirm, model="clam", take_screenshot=True)
             if buy:
-                if reason := self._skill_quote_error(offer, before):
+                if reason := self._skill_quote_error(offer, before, requested_sinner=requested_sinner):
                     ledger = getattr(getattr(self, "expert_advisor", None), "decision_ledger", None)
                     if ledger is not None and self._decision_floor is not None:
                         ledger.record(self._decision_floor, "skill_refusal", reason=reason, slot=slot, before=before,
@@ -3050,9 +3054,18 @@ class Shop:
                     self.replacement = 3 if ordinary else self.replacement + 1
                 if offer and after != expected:
                     after = None
-                self._record_debit("skill_replacement", before, after)
+                selection = None
+                if buy and offer and purchased and after is not None:
+                    selection = {"sinner": offer[0][2:-3], "source": "search" if requested_sinner is not None else "shelf"}
+                self._record_debit("skill_replacement", before, after, selection=selection)
             return True
         return False
+
+    def _skill_sinner_indices(self):
+        # Formation stores rank by portrait index, not portrait index by rank.
+        limit = {0: 1, 1: 3, 2: 7}.get(self.skill_replacement_select, 12)
+        ranks = self.sinner_team[:12]
+        return [ranks.index(rank) for rank in range(1, limit + 1) if ranks.count(rank) == 1]
 
     def id_skill_replacement(self, image_path, *, slot=0):
         """
@@ -3073,18 +3086,10 @@ class Shop:
                 module_position[0] + 150 * my_scale,
                 module_position[1] + 100 * my_scale,
             )
-            sinner_nums = {0: 1, 1: 3, 2: 7}.get(self.skill_replacement_select, 12)
-            sinner_en = [
-                all_sinners_name[self.sinner_team.index(i + 1)]
-                for i in range(sinner_nums)
-                if (i + 1) in self.sinner_team
-            ]
-            sinner_zh = [
-                all_sinners_name_zh[self.sinner_team.index(i + 1)]
-                for i in range(sinner_nums)
-                if (i + 1) in self.sinner_team
-            ]
-            if auto.find_language_text(sinner_zh, sinner_en, my_crop=bbox):
+            indices = self._skill_sinner_indices()
+            sinner_en = [all_sinners_name[i] for i in indices]
+            sinner_zh = [all_sinners_name_zh[i] for i in indices]
+            if indices and auto.find_language_text(sinner_zh, sinner_en, my_crop=bbox):
                 before = self._visible_shelf_balance()
                 auto.mouse_click(module_position[0], module_position[1] - 100 * my_scale)
                 auto.sleep(0.5)
@@ -3124,8 +3129,7 @@ class Shop:
             ]
         ]  # 人格图像位置硬编码
         sinner_y = 1299 * my_scale
-        sinner_nums = {0: 1, 1: 3, 2: 7}.get(self.skill_replacement_select, 12)
-        sinner_indices = [i for i in range(sinner_nums) if (i + 1) in self.sinner_team]
+        sinner_indices = self._skill_sinner_indices()
         before = self._visible_shelf_balance()
         if not sinner_indices or not auto.click_element(image_path, model="clam"):
             return
@@ -3136,7 +3140,7 @@ class Shop:
                 return
             auto.mouse_click(sinner_x[i], sinner_y)
             auto.sleep(0.5)
-            if self._replace_selected_skill(before=before):
+            if self._replace_selected_skill(before=before, requested_sinner=i):
                 return
         # 如果所有优先罪人都没有技能可替换，则点击返回按钮退出该界面
         auto.click_element(back, model="normal", take_screenshot=True)

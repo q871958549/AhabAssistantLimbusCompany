@@ -2393,6 +2393,8 @@ def test_skill_purchase_needs_distinct_matching_quote_and_rechecks_animation(mon
     visit = compact_decisions(tmp_path)[0]["shops"][0]
     assert visit["skill_replacement"] == {"count": 1, "spent": 84}
     assert visit["unconfirmed"] == 0
+    receipt = shop.expert_advisor.decision_ledger.floors[1]["shops"][0]["debits"][0]
+    assert receipt["selection"] == {"sinner": "李箱", "source": "shelf"}
 
 
 @pytest.mark.parametrize(("box", "value"), [
@@ -2728,6 +2730,58 @@ def test_search_opens_once_and_stops_when_panel_disappears(monkeypatch):
     shop.replacement_skill()
     assert buttons == [search]
     assert clicks == [(198, 1299), (353, 1299)]
+
+
+@pytest.mark.parametrize("setting,limit", [(0, 1), (1, 3), (2, 7), (3, 12)])
+def test_skill_search_follows_deployment_priorities_not_portrait_numbers(monkeypatch, setting, limit):
+    _, shop, auto, clicks, _, _ = _load_in_shop(monkeypatch)
+    shop.sinner_team = [11, 6, 8, 1, 10, 7, 3, 5, 12, 2, 9, 4]
+    shop.skill_replacement_select = setting
+    search = "mirror/shop/ID_skill_search_assets.png"
+    auto.click_map[search] = [True]
+    auto.find_map["mirror/shop/ID_skill_replace_search_return_assets.png"] = [(20, 30)]
+    shop.selected_id_skill_replacement(search)
+    order = [663, 1581, 1121, 1889, 1277, 353, 968, 510, 1737, 818, 198, 1428]
+    assert clicks == [(x, 1299) for x in order[:limit]]
+
+
+def test_skill_search_omits_unselected_and_ambiguous_ranks(monkeypatch):
+    _, shop, auto, clicks, _, _ = _load_in_shop(monkeypatch)
+    shop.sinner_team = [2, 4, 7, 1, 0, 3, 0, 6, 5, 8, 0, 0]
+    shop.skill_replacement_select = 1
+    assert shop._skill_sinner_indices() == [3, 0, 5]
+    shop.sinner_team[11] = 2
+    assert shop._skill_sinner_indices() == [3, 5]
+    shop.sinner_team = [0] * 12
+    shop.selected_id_skill_replacement("mirror/shop/ID_skill_search_assets.png")
+    assert not clicks
+
+
+@pytest.mark.parametrize("title", ["替换良秀的技能", "替换李箱的技能", "替换良秀李箱的技能"])
+def test_skill_search_checks_target_even_when_both_panels_agree(monkeypatch, tmp_path, title):
+    mod, shop, auto, clicks, _, _ = _load_in_shop(monkeypatch)
+    fields, _ = _two_skill_panels(shop, auto, monkeypatch, tmp_path)
+    monkeypatch.setattr(mod, "all_sinners_name_zh", ["李箱", "浮士", "堂吉", "良秀"] + ["其他"] * 8)
+    fields[(438, 206, 1090, 338)] = title
+    shop.sinner_team = [0, 0, 0, 1] + [0] * 8
+    search = "mirror/shop/ID_skill_search_assets.png"
+    auto.click_map[search] = [True]
+    auto.find_map["mirror/shop/ID_skill_replace_search_return_assets.png"] = [(20, 30)]
+    amounts = iter([1764, 1680])
+    monkeypatch.setattr(shop, "_skill_purchased", lambda *a, **kw: len(clicks) >= 3)
+    monkeypatch.setattr(shop, "_get_cost", lambda **kw: next(amounts))
+    visit = shop.expert_advisor.decision_ledger.floors[1]["shops"][0]
+    if title == "替换良秀的技能":
+        shop.selected_id_skill_replacement(search)
+        assert clicks == [(663, 1299), (2133, 429), (1510, 1084)]
+        assert visit["debits"][0]["selection"] == {"sinner": "良秀", "source": "search"}
+        assert visit["debits"][0]["cost"] == 84
+    else:
+        with pytest.raises(mod.SkillQuoteRejected):
+            shop.selected_id_skill_replacement(search)
+        assert clicks == [(663, 1299), (2133, 429)]
+        assert visit["skill_refusal"]["reason"] == "技能替换对象不符"
+        assert not visit["debits"]
 
 
 def test_special_skill_debit_requires_label_on_the_requested_card(monkeypatch, tmp_path):
