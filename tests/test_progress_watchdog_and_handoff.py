@@ -584,7 +584,15 @@ def test_try_expert_trial_pick_closed_loop_recording(monkeypatch: pytest.MonkeyP
     assert mirror._last_gift_pick_exited is False
     assert len(recorded_calls) == 0, f"Expected 0 recorded trials on failed exit, got {len(recorded_calls)}"
 
-    # Case 2: Page exits cleanly (card disappears)
+    # Case 2: two observed selections, then a clean exit.
+    from utils.image_utils import ImageUtils
+
+    ratios = iter(["0/2", "1/2", "2/2"])
+    monkeypatch.setattr(ImageUtils, "load_image", lambda *_: object())
+    monkeypatch.setattr(ImageUtils, "get_bbox", lambda *_: (2220, 1100, 2350, 1200))
+    monkeypatch.setattr(auto, "find_text_element", lambda *a, **kw:
+                        [next(ratios)] if kw["my_crop"][0] > 2000 else ["TestGift"])
+    monkeypatch.setattr(auto, "take_screenshot", lambda **kw: object())
     monkeypatch.setattr(auto, "click_element", lambda *a, **kw: True)
     monkeypatch.setattr(auto, "find_element", lambda target, **kw: None)
 
@@ -593,6 +601,97 @@ def test_try_expert_trial_pick_closed_loop_recording(monkeypatch: pytest.MonkeyP
     assert page_exited is True
     assert mirror._last_gift_pick_exited is True
     assert len(recorded_calls) == 2, f"Expected 2 recorded trials on successful exit, got {len(recorded_calls)}"
+
+
+@pytest.mark.parametrize("initial,counts,submitted,receipt,expected", [
+    ("2/2", [], True, True, []),
+    ("1/1", [], True, False, []),
+    ("0/2", ["1/2", "2/2"], False, False, []),
+    ("0/2", ["1/2", "2/2"], True, False, ["护腕", "虔诚"]),
+    ("0/2", ["0/2", "1/2"], True, True, []),
+    ("0/2", ["1/2", "2/3"], True, True, []),
+    ("0/2", ["1/2", ""], True, True, []),
+    ("0/2", ["0/2", "0/2"], True, True, []),
+    ("0/2", ["1/3", "2/3"], True, True, []),
+    ("0/2", ["2/2"], True, False, []),
+    ("1/2", ["2/2"], True, False, ["护腕"]),
+    ("1/2", [""], True, False, []),
+    ("", [""], True, False, []),
+    ("", [""], True, True, ["护腕"]),
+    ("", [""], False, True, []),
+    ("", ["1/1"], True, True, ["护腕"]),
+    ("", ["1/1"], True, False, []),
+])
+def test_trial_attributes_only_new_choices_after_confirmation(monkeypatch, initial, counts, submitted, receipt, expected):
+    from unittest.mock import MagicMock
+
+    from tasks.mirror import mirror
+
+    run = mirror.Mirror.__new__(mirror.Mirror)
+    run.floor = 5
+    advisor = run.expert_advisor = MagicMock()
+    advisor.is_enabled = True
+    advisor.choose_trial_gift_order.return_value = [0, 1]
+    frames = iter([initial, *counts])
+    cards = [(286, 591), (815, 591)]
+    clicked = []
+
+    def read(text, *, my_crop, only_text=False):
+        if not only_text:
+            return False
+        if my_crop[0] > 2000:
+            return [next(frames)]
+        return ["护腕" if my_crop[0] < 700 else "虔诚", "追加的苦难", "基础威力+1"]
+
+    def click(target, **kw):
+        if isinstance(target, list):
+            return False
+        return receipt if "ego_gift_get_confirm" in target else submitted
+
+    monkeypatch.setattr(mirror.cfg, "not_skip_whitegossypium", True)
+    monkeypatch.setattr(mirror.ImageUtils, "load_image", lambda *_: object())
+    monkeypatch.setattr(mirror.ImageUtils, "get_bbox", lambda *_: (2220, 1100, 2350, 1200))
+    monkeypatch.setattr(mirror.auto, "find_text_element", read)
+    monkeypatch.setattr(mirror.auto, "mouse_click", lambda *pos: clicked.append(pos))
+    monkeypatch.setattr(mirror.auto, "click_element", click)
+    monkeypatch.setattr(mirror.auto, "sleep", lambda *_: None)
+    monkeypatch.setattr(mirror.auto, "take_screenshot", lambda: object())
+    monkeypatch.setattr(mirror.auto, "find_element", lambda *a, **kw: None)
+    assert run._try_expert_trial_pick(cards, 1) == (True, True)
+    assert [call.args[0] for call in advisor.record_picked_trial.call_args_list] == expected
+    if initial in ("1/1", "2/2"):
+        assert not clicked
+        advisor.choose_trial_gift_order.assert_not_called()
+
+
+@pytest.mark.parametrize("missing", ["selected", "restored", "exit"])
+def test_truncated_trial_capture_stops_before_using_stale_controls(monkeypatch, missing):
+    from unittest.mock import MagicMock
+
+    from tasks.mirror import mirror
+
+    run = mirror.Mirror.__new__(mirror.Mirror)
+    run.floor = 5
+    run.expert_advisor = MagicMock()
+    run.expert_advisor.choose_trial_gift_order.return_value = [0, 1]
+    ratios = iter(["1/2", "0/2"] if missing == "restored" else ["0/1", "1/1"])
+    frames = iter([None] if missing == "selected" else [object(), None])
+    inputs = []
+    def read(*a, my_crop, **kw):
+        return [next(ratios)] if my_crop[0] > 2000 else ["护腕"]
+
+    monkeypatch.setattr(mirror.cfg, "not_skip_whitegossypium", True)
+    monkeypatch.setattr(mirror.ImageUtils, "load_image", lambda *_: object())
+    monkeypatch.setattr(mirror.ImageUtils, "get_bbox", lambda *_: (2220, 1100, 2350, 1200))
+    monkeypatch.setattr(mirror.auto, "find_text_element", read)
+    monkeypatch.setattr(mirror.auto, "mouse_click", lambda *a: inputs.append("card"))
+    monkeypatch.setattr(mirror.auto, "sleep", lambda *a: None)
+    monkeypatch.setattr(mirror.auto, "click_element", lambda target, **kw: inputs.append(target) or True)
+    monkeypatch.setattr(mirror.auto, "take_screenshot", lambda: next(frames))
+    assert run._try_expert_trial_pick([(286, 591), (815, 591)], 1) == (True, False)
+    assert inputs == {"selected": ["card"], "restored": ["card", "card"],
+                      "exit": ["card", "mirror/road_in_mir/acquire_ego_gift_select_assets.png"]}[missing]
+    run.expert_advisor.record_picked_trial.assert_not_called()
 
 
 def test_mirror_loop_code_drift_hot_reload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -900,7 +999,7 @@ def test_try_expert_trial_pick_toggle_recovery(monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr(auto, "find_language_text", lambda *a, **kw: None)
     monkeypatch.setattr(mirror, "_extract_trial_card_fields", lambda texts: ("TestGift", "TestTrial", True))
     monkeypatch.setattr(auto, "sleep", lambda *a: None)
-    monkeypatch.setattr(auto, "take_screenshot", lambda *a, **kw: None)
+    monkeypatch.setattr(auto, "take_screenshot", lambda *a, **kw: object())
 
     acquire_card = [(286, 591), (815, 591), (1344, 591), (1873, 591)]
 

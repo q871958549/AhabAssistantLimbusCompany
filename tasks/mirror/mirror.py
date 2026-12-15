@@ -2757,24 +2757,31 @@ class Mirror:
         ratio_init = _read_gift_ratio()
         cur_selected, req_count = ratio_init if ratio_init is not None else (0, 1)
 
+        # An earlier attempt may already have filled the selection. Do not
+        # compute a new recommendation and then credit it to that earlier input.
+        already_full = 0 < cur_selected == req_count <= len(acquire_card)
         req_count = min(req_count, len(cards))
-        ordered = advisor.choose_trial_gift_order(
+        ordered = [] if already_full else advisor.choose_trial_gift_order(
             floor=self.floor or 1,
             cards=cards,
             pick_count=req_count,
             screenshot=auto.screenshot,
         )
-        if not ordered:
+        if not ordered and not already_full:
             return False, True
 
         picked_indices: list[int] = []
+        self._last_gift_pick_exited = False
+        uncounted_single = None
+        last_count = ratio_init
         for idx in ordered:
             if cur_selected >= req_count:
                 break
             card = cards[idx]
             auto.mouse_click(card["button"][0], card["button"][1])
             auto.sleep(cfg.mouse_action_interval)
-            auto.take_screenshot()
+            if auto.take_screenshot() is None:
+                return True, False
             new_ratio = _read_gift_ratio()
             if new_ratio is not None:
                 new_cur, _ = new_ratio
@@ -2782,31 +2789,44 @@ class Mirror:
                     # 该卡片先前已被选中，点击导致反选 (1/2 -> 0/2)！立即补点恢复
                     auto.mouse_click(card["button"][0], card["button"][1])
                     auto.sleep(cfg.mouse_action_interval)
-                    auto.take_screenshot()
+                    if auto.take_screenshot() is None:
+                        return True, False
                     # 恢复后 cur_selected 保持不变，继续考察下一张卡
                     continue
+                if (ratio_init is not None and last_count == (cur_selected, ratio_init[1])
+                        and new_ratio == (cur_selected + 1, ratio_init[1]) and new_cur <= ratio_init[1]):
+                    picked_indices.append(idx)
                 cur_selected = new_cur
             else:
                 cur_selected += 1
-            picked_indices.append(idx)
+            if ratio_init is None and req_count == 1 and new_ratio in (None, (1, 1)):
+                uncounted_single = idx
+            last_count = new_ratio
 
         clicked_confirm = auto.click_element("mirror/road_in_mir/acquire_ego_gift_select_assets.png", model="normal")
         if not clicked_confirm and select_bbox:
             clicked_confirm = bool(auto.click_element(["选择", "Select"], find_type="text", my_crop=select_bbox))
 
         auto.sleep(1.5)
-        auto.take_screenshot()
+        if auto.take_screenshot() is None:
+            return True, False
         page_exited = False
-        if auto.click_element("mirror/road_in_mir/ego_gift_get_confirm_assets.png"):
+        receipt = auto.click_element("mirror/road_in_mir/ego_gift_get_confirm_assets.png")
+        if receipt:
             page_exited = True
         elif not auto.find_element("mirror/road_in_mir/acquire_ego_gift_card.png", threshold=0.68):
             page_exited = True
 
         self._last_gift_pick_exited = page_exited
 
-        if page_exited:
-            record_targets = picked_indices if picked_indices else ordered[:req_count]
-            for idx in record_targets:
+        if clicked_confirm and page_exited:
+            # With no counter at all, one attempted choice needs the separate
+            # reward acknowledgement. A vanished card alone does not qualify.
+            if uncounted_single is not None and receipt:
+                picked_indices.append(uncounted_single)
+            elif ratio_init is None or last_count != (ratio_init[1], ratio_init[1]):
+                return True, page_exited
+            for idx in picked_indices:
                 card = cards[idx]
                 advisor.record_picked_trial(
                     card["gift_name"],
