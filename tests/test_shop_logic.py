@@ -2879,6 +2879,80 @@ def test_skill_search_follows_deployment_priorities_not_portrait_numbers(monkeyp
     assert clicks == [(x, 1299) for x in order[:limit]]
 
 
+def _early_dual_shop(shop, floor=1):
+    shop.sinner_team = [11, 6, 8, 1, 10, 7, 3, 5, 12, 2, 9, 4]
+    shop.skill_replacement_select = 3
+    shop.endless_rich_shop = True
+    shop.system, shop.second_system_select, shop.second_system_setting = "bleed", "charge", 1
+    shop._decision_floor = floor
+    route = dict(direction="D", available={"D": "shop"}, path=["shop"], map_alive=12, enter_clicked=True)
+    ledger = SimpleNamespace(floors={floor: dict(routes=[route])})
+    shop.expert_advisor = SimpleNamespace(decision_ledger=ledger, owned_gifts=["烟霾与铁丝网"])
+    return route
+
+
+@pytest.mark.parametrize("condition,limit", [
+    ("first", 7), ("fifth", 7), ("one_core", 7), ("both", 12), ("later", 12), ("missing", 12),
+    ("unknown", 12), ("wounded", 12), ("conflict", 12), ("different_node", 12), ("unclicked", 12),
+    ("farm", 12), ("slash", 12), ("single", 12), ("custom", 12), ("strict", 3),
+])
+def test_frontline_skill_budget_only_for_intact_early_dual_roster(monkeypatch, condition, limit):
+    _, shop, auto, clicks, _, _ = _load_in_shop(monkeypatch)
+    route = _early_dual_shop(shop, {"fifth": 5, "later": 6}.get(condition, 1))
+    if condition == "one_core":
+        shop.expert_advisor.owned_gifts.append("血雾")
+    if condition == "both":
+        shop.expert_advisor.owned_gifts.extend(["血雾+", "第一类永动机"])
+    if condition == "missing":
+        shop.expert_advisor.decision_ledger.floors.clear()
+    if condition == "unknown":
+        route["map_alive"] = None
+    if condition == "wounded":
+        route["map_alive"] = 11
+    if condition == "conflict":
+        route["confirmed_alive"] = 11
+    if condition == "different_node":
+        route["available"]["D"] = "normal_battle"
+    if condition == "unclicked":
+        route["enter_clicked"] = False
+    if condition == "farm":
+        shop.endless_rich_shop = False
+    if condition == "slash":
+        shop.second_system_select = "slash"
+    if condition == "single":
+        shop.second_system = False
+    if condition == "custom":
+        shop.shopping_strategy = True
+    if condition == "strict":
+        shop.skill_replacement_select = 1
+    search = "mirror/shop/ID_skill_search_assets.png"
+    auto.click_map[search] = [True]
+    auto.find_map["mirror/shop/ID_skill_replace_search_return_assets.png"] = [(20, 30)]
+    shop.selected_id_skill_replacement(search)
+    order = [663, 1581, 1121, 1889, 1277, 353, 968, 510, 1737, 818, 198, 1428]
+    assert clicks == [(x, 1299) for x in order[:limit]]
+
+
+@pytest.mark.parametrize("name,allowed", [("李箱", False), ("良秀", True), ("良秀李箱", False)])
+def test_frontline_skill_budget_checks_shelf_and_actual_quote(monkeypatch, tmp_path, name, allowed):
+    mod, shop, auto, clicks, _, _ = _load_in_shop(monkeypatch)
+    fields, _ = _two_skill_panels(shop, auto, monkeypatch, tmp_path)
+    _early_dual_shop(shop)
+    monkeypatch.setattr(mod, "all_sinners_name_zh", ["李箱", "浮士", "堂吉", "良秀"] + ["其他"] * 8)
+    shelf = "mirror/shop/skill_replacement_assets.png"
+    auto.find_map[shelf] = [(1548, 636)]
+    auto.lang_texts = [name]
+    monkeypatch.setattr(shop, "_skill_card_sold", lambda pos: False)
+    monkeypatch.setattr(shop, "_visible_shelf_balance", lambda: 1764)
+    monkeypatch.setattr(shop, "_replace_selected_skill", lambda **kw: None)
+    shop.id_skill_replacement(shelf)
+    assert bool(clicks) == ("良秀" in name)
+    title = f"替换{name}的技能"
+    fields[(438, 206, 1090, 338)] = title
+    assert (shop._skill_quote_error((title, 84), 1764) is None) is allowed
+    assert shop.skill_replacement_select == 3
+
+
 def test_skill_search_omits_unselected_and_ambiguous_ranks(monkeypatch):
     _, shop, auto, clicks, _, _ = _load_in_shop(monkeypatch)
     shop.sinner_team = [2, 4, 7, 1, 0, 3, 0, 6, 5, 8, 0, 0]

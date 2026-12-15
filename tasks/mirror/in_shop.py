@@ -2985,9 +2985,10 @@ class Shop:
             return "未识别到购买按钮"
         if self._shop_field((438, 206, 1090, 338)) != title:
             return "技能替换对象不符"
-        if requested_sinner is not None:
+        if requested_sinner is not None or self._reserve_for_frontline():
             matches = [i for i, name in enumerate(all_sinners_name_zh) if name in title[2:-3]]
-            if matches != [requested_sinner]:
+            allowed = [requested_sinner] if requested_sinner is not None else self._skill_sinner_indices()
+            if len(matches) != 1 or matches[0] not in allowed:
                 return "技能替换对象不符"
         old = self._shop_field((1935, 225, 2057, 325))
         if not re.fullmatch(r"[0-9]{1,5}", old):
@@ -3099,9 +3100,35 @@ class Shop:
             return True
         return False
 
+    def _reserve_for_frontline(self) -> bool:
+        """Keep early funds for both core gifts when all seven preferred starters are available."""
+        floor = self._decision_floor
+        if (not self.endless_rich_shop or self.shopping_strategy or self.system != "bleed"
+                or not self.second_system or self.second_system_select != "charge"
+                or self.second_system_setting != 1 or type(floor) is not int or not 1 <= floor <= 5):
+            return False
+        advisor = getattr(self, "expert_advisor", None)
+        ledger = getattr(advisor, "decision_ledger", None)
+        routes = getattr(ledger, "floors", {}).get(floor, {}).get("routes", [])
+        if not routes:
+            return False
+        route = routes[-1]
+        direction = route.get("direction")
+        if (route.get("enter_clicked") is not True or route.get("map_alive") != 12
+                or route.get("confirmed_alive") not in (None, 12) or direction not in ("U", "M", "D")
+                or (route.get("available") or {}).get(direction) != "shop"
+                or (route.get("path") or [])[:1] != ["shop"]):
+            return False
+        from module.expert.gift_routes import core_progress
+
+        observed = getattr(advisor, "owned_gifts", None)
+        return isinstance(observed, list) and any(not item["seen"] for item in core_progress(observed).values())
+
     def _skill_sinner_indices(self):
         # Formation stores rank by portrait index, not portrait index by rank.
         limit = {0: 1, 1: 3, 2: 7}.get(self.skill_replacement_select, 12)
+        if limit > 7 and self._reserve_for_frontline():
+            limit = 7
         ranks = self.sinner_team[:12]
         return [ranks.index(rank) for rank in range(1, limit + 1) if ranks.count(rank) == 1]
 
