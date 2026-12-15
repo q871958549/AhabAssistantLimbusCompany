@@ -152,9 +152,16 @@ class EventHandling:
                 clock = cls.intro_clock(screenshot)
                 return ("让哪位罪人上前？", "色欲有利", clock) if clock is not None else None
             mansion = question == "应该让谁完成？"
-            if ((not mansion and question not in {"应该让谁去呢？", "让谁去交谈？", "让哪位罪人靠近？", "让哪位罪人带上礼物？"})
-                    or not affinity.endswith("有利") or not .90 <= float(scores[-1]) <= 1):
+            if not affinity.endswith("有利") or not .90 <= float(scores[-1]) <= 1:
                 return None
+            if not mansion and question not in {"应该让谁去呢？", "让谁去交谈？", "让哪位罪人靠近？", "让哪位罪人带上礼物？"}:
+                if (len(words) != 2 or not all(.95 <= float(score) <= 1 for score in scores)
+                        or not re.fullmatch(r"(?:应该让谁|让谁|让哪位罪人)[一-鿿]{2,10}？", question)
+                        or any(k in question for k in ("消耗", "花费", "放弃", "扣除", "终止", "狂气", "支付", "领取"))):
+                    return None
+                pair = cls._sinner_intro_pair(frame, scale, question, affinity)
+                clock = cls.intro_clock(screenshot) if pair else None
+                return (question, pair, clock) if clock is not None else None
             if mansion or not .90 <= float(scores[-2]) <= 1:
                 # The icon before the pair can join the first word. Read
                 # only the printed names, never infer them from the icon.
@@ -190,6 +197,38 @@ class EventHandling:
         if clock is None:
             return None
         return question, affinity, clock
+
+    @staticmethod
+    def _sinner_intro_pair(frame, scale, question, affinity):
+        """Verify a two-affinity check before any portraits have appeared."""
+        from module.ocr import ocr
+
+        def crop(x1, y1, x2, y2):
+            return frame[round(y1*scale):round(y2*scale), round(x1*scale):round(x2*scale)]
+
+        # The title sits on a lit card with dark gutters. A pause dialog
+        # leaves the text visible underneath but covers or dims the card.
+        for x in (1532, 2200):
+            if np.percentile(crop(x, 338, x+42, 378), 10) < 135:
+                return None
+        for x in (1402, 2320):
+            if crop(x, 300, x+42, 340).max() >= 25:
+                return None
+
+        def label(box):
+            result = ocr.run(crop(*box))
+            if (result.txts is None or result.scores is None or len(result.txts) != 1 or len(result.scores) != 1
+                    or not .95 <= float(result.scores[0]) <= 1):
+                return ""
+            return str(result.txts[0]).strip().replace("?", "？")
+
+        if label((1160, 244, 1270, 319)) != "REC" or label((1630, 325, 2150, 460)) != question:
+            return None
+        clean = label((1785, 245, 2120, 349)).replace(" ", "")
+        sin = r"(?:暴怒|色欲|怠惰|暴食|忧郁|傲慢|嫉妒)"
+        if not re.fullmatch(f"{sin}/{sin}有利", clean) or not affinity.replace(" ", "").endswith(clean):
+            return None
+        return clean
 
     @staticmethod
     def _obscured_recording(frame, scale):

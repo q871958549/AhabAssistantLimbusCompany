@@ -3038,6 +3038,46 @@ def test_answer_prompt_needs_an_identical_separate_heading_and_clock(monkeypatch
     assert event_handling.check_question(image) == ((name, pair, 1628) if case in {"ok", "typo"} else None)
 
 
+@pytest.mark.parametrize("case", [
+    "ok", "icon", "missing_rec", "wrong_pair", "different", "weak", "dark", "gutter", "panel",
+    "timer", "purchase", "unrelated", "ambiguous", "unsafe", "wrong_location",
+])
+def test_unnamed_sinner_question_needs_both_readings_and_card(monkeypatch, case):
+    import numpy as np
+
+    from module.ocr import ocr
+    from tasks.event import event_handling
+
+    title = {"purchase": "应该让谁购买加成？", "unsafe": "应该让谁花费资源？",
+             "unrelated": "要继续探索吗？"}.get(case, "应该让谁把它扯下？")
+    pair = "暴怒/暴食有利"
+    image = np.zeros((1440, 2560), dtype=np.uint8)
+    if case != "dark":
+        image[335:390, 1520:2260] = 170
+    if case == "gutter":
+        image[310:328, 2320:2330] = 165
+    if case == "panel":
+        image[575:920, 1540:2250] = 92
+
+    def recognize(crop):
+        text = {
+            860: [("必" if case == "icon" else "")+pair, title],
+            110: ["RE" if case == "missing_rec" else "REC"],
+            520: ["应该让谁把它拿起？" if case == "different" else title],
+            335: ["暴怒/嫉妒有利" if case == "wrong_pair" else pair],
+        }[crop.shape[1]]
+        if case == "ambiguous" and crop.shape[1] == 860:
+            text.append(title)
+        if case == "wrong_location" and crop.shape[1] == 335:
+            text = [title]
+        score = .94 if case == "weak" and crop.shape[1] == 520 else .99
+        return SimpleNamespace(txts=text, scores=[score]*len(text))
+
+    monkeypatch.setattr(ocr, "run", recognize)
+    monkeypatch.setattr(type(event_handling), "intro_clock", staticmethod(lambda _: None if case == "timer" else 1902))
+    assert event_handling.check_question(image) == ((title, pair, 1902) if case in {"ok", "icon"} else None)
+
+
 @pytest.mark.parametrize("case", ["ok", "masked", "narrow", "other", "wrong", "weak", "split", "clock", "unknown"])
 def test_choice_requires_exact_ink_and_independent_weak_pair(monkeypatch, case):
     import numpy as np
