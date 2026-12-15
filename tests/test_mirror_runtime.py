@@ -5164,3 +5164,47 @@ def test_lobby_requires_fresh_navigation_and_resource_bar(monkeypatch, visible, 
         assert len(reads) == int(has_frame)
     if "取消" in visible:
         assert actions == ["escape"]
+
+
+@pytest.mark.parametrize("case", ["matching", "gutter", "panel", "dim", "wrong_name", "equivocal", "weak_title",
+                                  "weak_pair", "wrong_question", "wrong_position", "missing_clock", "other_affinity",
+                                  "extra", "purchase", "wrong_rec", "conflict", "invalid"])
+def test_attempt_question_rechecks_the_full_affinity_text_and_recording(monkeypatch, case):
+    import numpy as np
+
+    from module.ocr import ocr
+    from tasks.event import event_handling as e
+
+    title, pair = "让哪位罪人尝试？", "暴怒/色欲有利"
+    frame = np.zeros((1440, 2560), dtype=np.uint8)
+    frame[338:378, 1532:2242] = 80 if case == "dim" else 170
+    if case == "panel":
+        frame[550:920, 1550:2210] = 140
+    if case == "gutter":
+        frame[300:340, 1402:1444] = 40
+
+    def read(crop):
+        width = crop.shape[1]
+        if width == 860:
+            words = ["茗" + pair, title]
+            if case == "extra":
+                words.insert(0, "附加")
+            if case in ("wrong_name", "other_affinity", "purchase"):
+                words[0] = {"wrong_name": "茶" + pair, "other_affinity": "茗暴食/色欲有利", "purchase": "购买"}[case]
+            if case == "wrong_question":
+                words[-1] = "让哪位罪人前往？"
+            scores = [.81 if case == "equivocal" else .86956, .92 if case == "weak_title" else .98596]
+            boxes = np.array([[[274,59],[651,59],[651,124],[274,124]],
+                              [[279,161],[566,161],[566,201],[279,202]]], dtype=float)
+            if case == "wrong_position":
+                boxes[0] += 90
+            if case == "invalid":
+                boxes[0, 1, 0] = np.nan
+            return SimpleNamespace(txts=words, scores=scores, boxes=boxes)
+        word = {110: "RE" if case == "wrong_rec" else "REC", 520: title,
+                335: "暴怒/傲慢有利" if case == "conflict" else pair}[width]
+        return SimpleNamespace(txts=[word], scores=[.94 if case == "weak_pair" and width == 335 else .99])
+
+    monkeypatch.setattr(ocr, "run", read)
+    monkeypatch.setattr(type(e), "intro_clock", staticmethod(lambda _: None if case == "missing_clock" else 1985))
+    assert e.check_question(frame) == ((title, pair, 1985) if case == "matching" else None)

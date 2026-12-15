@@ -238,7 +238,12 @@ class EventHandling:
                 clock = cls.intro_clock(screenshot)
                 return (question, pair, clock) if clock is not None else None
             if not mansion and question not in {"应该让谁去呢？", "让谁去交谈？", "让哪位罪人靠近？", "让哪位罪人带上礼物？"}:
-                if question == "让哪位罪人追击？" and (len(words) != 2 or affinity.startswith("必业")):
+                if question == "让哪位罪人尝试？" and affinity == "茗暴怒/色欲有利":
+                    # The lust icon is attached to the printed line in the amber dusk event.
+                    # Only that layout may go on to the independent REC, question and pair reads.
+                    if not cls._joined_attempt_heading(result, scale):
+                        return None
+                elif question == "让哪位罪人追击？" and (len(words) != 2 or affinity.startswith("必业")):
                     if not cls._pursuit_icons(result, scale):
                         return None
                 elif len(words) != 2 or not all(.95 <= float(score) <= 1 for score in scores):
@@ -301,6 +306,19 @@ class EventHandling:
         if clock is None:
             return None
         return question, affinity, clock
+
+    @staticmethod
+    def _joined_attempt_heading(result: object, scale: float) -> bool:
+        scores = getattr(result, "scores", ())
+        if len(scores) != 2 or not .85 <= float(scores[0]) <= 1 or not .95 <= float(scores[1]) <= 1:
+            return False
+        boxes = np.asarray(getattr(result, "boxes", None), dtype=float)
+        if boxes.shape != (2, 4, 2) or not np.isfinite(boxes).all():
+            return False
+        # Relative to the 860x297 heading crop on the 1440p question card.
+        bounds = np.column_stack((boxes.min(axis=1), boxes.max(axis=1))) / scale
+        expected = np.array([[274, 59, 651, 124], [279, 161, 566, 202]])
+        return bool(np.max(np.abs(bounds - expected)) <= 14)
 
     @staticmethod
     def _pursuit_icons(result, scale):
