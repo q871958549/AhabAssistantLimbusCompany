@@ -1361,6 +1361,113 @@ def test_fusion_uses_the_receipt_not_the_selected_recipe(monkeypatch, tmp_path, 
     assert visit["purchase"]["spent"] == 0
 
 
+@pytest.mark.parametrize("case", [
+    "known", "fading", "unknown", "previous", "wrong_level", "wrong_header", "wrong_action", "additional_text",
+    "other_view", "wrong_anchor", "second_missing", "different", "stuck", "lost", "no_confirmation",
+    "same_frame", "second_action", "header_lingers",
+])
+def test_verified_post_recipe_bonus_is_not_a_second_fusion(monkeypatch, case):
+    mod, shop, auto, clicks, actions, _ = _load_in_shop(monkeypatch)
+    shop._decision_floor = 8
+    shop.endless_rich_shop = True
+    button = "mirror/road_in_mir/ego_gift_get_confirm_assets.png"
+    evidence = []
+    shop.expert_advisor = SimpleNamespace(record_stage=lambda *a, **kw: evidence.append(a[0]))
+    frames = [Image.new("L", (2560, 1440), n) for n in range(1, 6)]
+    if case != "different":
+        frames[1].paste(1, (600, 309, 1966, 947))
+    if case == "same_frame":
+        frames[1] = frames[0]
+    auto.screenshot = frames[0]
+    auto.screenshots_queue = frames[1:]
+    if case == "second_missing":
+        auto.screenshots_queue[0] = None
+    if case == "lost":
+        auto.screenshots_queue[1] = None
+
+    def find(name, **kw):
+        if name == button and case != "no_confirmation":
+            if case == "wrong_anchor":
+                return 1204, 800
+            if auto.screenshot.getpixel((0, 0)) <= (3 if case == "fading" else 2) or case == "stuck":
+                return 1204, 1063
+        if name == "mirror/shop/gifts_list_block.png":
+            return 2248, 484
+
+    def identify(shot):
+        if case == "unknown":
+            return None
+        return "微茫的残影"
+
+    def read(crop):
+        text = {
+            699: "商店" if case == "wrong_header" or (case == "other_view" and crop[0, 0] > 2) else "合成E.G.O饰品",
+            560: "获得E.G.O饰品！" if case == "header_lingers" else "",
+            870: "视作3级E.G.O饰品，可在商店中进行售卖或作为合成材料使用。" if case == "wrong_level"
+            else "视作2级E.G.O饰品，可在商店中进行售卖或作为合成材料使用。",
+            440: "购买" if case == "wrong_action" or (case == "second_action" and crop[0, 0] == 2) else "确认",
+        }[crop.shape[1]]
+        return SimpleNamespace(txts=[text, "购买"] if case == "additional_text" else [text])
+
+    monkeypatch.setattr(auto, "find_element", find)
+    monkeypatch.setattr(mod, "_fusion_receipt_name", identify)
+    monkeypatch.setattr(mod.ocr, "run", read)
+    previous = "微茫的残影" if case == "previous" else "绝缘子"
+    if case in ("known", "fading", "no_confirmation", "previous"):
+        assert shop._clear_fusion_bonus(previous) == (case != "no_confirmation")
+    else:
+        with pytest.raises(mod.FusionDialogBlocked):
+            shop._clear_fusion_bonus(previous)
+    did_click = case in ("known", "fading", "stuck", "lost", "other_view", "header_lingers")
+    assert clicks == ([(1204, 1063)] if did_click else [])
+    assert not actions
+
+
+@pytest.mark.parametrize("overlay", ["before_scroll", "after_scroll", "unknown"])
+def test_bonus_overlay_invalidates_obscured_recipe_matches(monkeypatch, overlay):
+    mod, shop, auto, clicks, actions, _ = _load_in_shop(monkeypatch)
+    shop.system, shop.second_system_select = "bleed", "charge"
+    shop.endless_rich_shop, shop._decision_floor = True, 8
+    monkeypatch.setattr(shop, "enter_fuse", lambda: True)
+    frames = [Image.new("L", (64, 36), n) for n in range(6)]
+    auto.screenshots_queue = frames[:]
+    blocked = frames[3 if overlay == "after_scroll" else 2]
+    drags, receipts, probes = [], [], []
+    monkeypatch.setattr(auto, "mouse_drag", lambda *a, **kw: drags.append(auto.screenshot))
+    monkeypatch.setattr(mod, "fusion_result", ["mirror/shop/fusion_result/charge_1.png"])
+    auto.find_map["mirror/shop/gifts_list_block.png"] = [(2248, 484)]
+    auto.find_map["mirror/shop/fuse_label.png"] = [[(100, 200), (100, 720)]]
+    auto.find_map[mod.fusion_result[0]] = [(530, 408), None]
+    auto.click_map["mirror/road_in_mir/ego_gift_get_confirm_assets.png"] = [True]
+    monkeypatch.setattr(shop, "_record_fusion_prompt",
+                        lambda shot, method, recipe: receipts.append((method, recipe)) or "绝缘子")
+    gaps = []
+    monkeypatch.setattr(shop, "_record_recipe_gap", lambda shot, *a: gaps.append(shot))
+
+    def check(previous):
+        probes.append(previous)
+        if auto.screenshot is blocked:
+            assert previous == "绝缘子"
+            if overlay == "unknown":
+                raise mod.FusionDialogBlocked
+            auto.screenshots_queue = frames[4:]
+            return True
+        return False
+
+    monkeypatch.setattr(shop, "_clear_fusion_bonus", check)
+    if overlay == "unknown":
+        with pytest.raises(mod.FusionDialogBlocked):
+            shop.fuse_gift()
+        assert not gaps
+    else:
+        shop.fuse_system_gifts()
+        assert gaps == [frames[4]]
+        assert probes[-1] is None
+    assert all(s is not blocked for s in drags)
+    assert clicks == [(530, 408)]
+    assert receipts == [("system", "charge_1.png")]
+
+
 @pytest.mark.parametrize("method,high_tier", [("normal", False), ("normal", True), ("aggressive", True)])
 def test_random_fusion_records_only_the_displayed_result_once(monkeypatch, tmp_path, method, high_tier):
     from scripts.ops.mirror_decisions import DecisionLedger, compact_decisions

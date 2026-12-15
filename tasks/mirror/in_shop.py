@@ -730,6 +730,10 @@ class SkillQuoteRejected(RuntimeError):
     """The selection was made but no purchase was submitted."""
 
 
+class FusionDialogBlocked(RuntimeError):
+    """A post-fusion overlay could not be cleared with a single verified acknowledgement."""
+
+
 class Shop:
     def __init__(self, team_setting: TeamSetting):
         self.system = all_systems[team_setting.team_system]  # 队伍体系
@@ -1896,6 +1900,65 @@ class Shop:
         if retry() is False:
             raise self.RestartGame()
 
+    def _clear_fusion_bonus(self, previous: str | None) -> bool:
+        """Handle a separate, free afterimage after a system recipe, before dragging the list."""
+        button = "mirror/road_in_mir/ego_gift_get_confirm_assets.png"
+        pos = auto.find_element(button, model="clam", threshold=.90)
+        if not pos:
+            return False
+        tiers = {"黯淡的残影": 1, "微茫的残影": 2, "闪耀的残影": 3, "辉煌的残影": 4}
+
+        def text(bounds):
+            x1, y1, x2, y2 = bounds
+            lines = ocr.run(np.asarray(auto.screenshot)[y1:y2, x1:x2]).txts or ()
+            return re.sub(r"[\s.,，。]", "", "".join(lines))
+
+        prior = None
+        sent = False
+        for attempt in range(6):
+            if attempt:
+                auto.sleep(.30)
+                if auto.take_screenshot() is None:
+                    break
+                pos = auto.find_element(button, model="clam", threshold=.90)
+            if getattr(auto.screenshot, "size", None) != (2560, 1440):
+                break
+            if not pos:
+                # Discard both the old scroll bar and any labels read behind the modal.
+                if (text((915, 149, 1614, 280)) == "合成EGO饰品"
+                        and "获得" not in text((990, 251, 1550, 408))
+                        and auto.find_element("mirror/shop/gifts_list_block.png", model="clam")):
+                    return True
+                continue
+            if not (1180 <= pos[0] <= 1228 and 1040 <= pos[1] <= 1086):
+                break
+            if sent:
+                continue
+            if prior is not None:
+                # The confirmation button pulses. The header, gift name,
+                # artwork and description above it must be pixel-identical.
+                name, anchor, old = prior
+                if (anchor != pos or old is auto.screenshot or not np.array_equal(
+                        np.asarray(old)[309:947, 600:1966], np.asarray(auto.screenshot)[309:947, 600:1966])
+                        or text((1060, 1005, 1500, 1135)) != "确认"):
+                    break
+                auto.mouse_click(int(pos[0]), int(pos[1]))
+                sent = True
+                log.info(f"已核实合成后另赠的{name}，仅确认一次，不计为配方成品")
+                continue
+            name = _fusion_receipt_name(auto.screenshot)
+            if previous and name == previous:
+                # The first receipt may still be fading. Never acknowledge it twice.
+                prior = None
+                continue
+            if (name not in tiers or not previous or text((915, 149, 1614, 280)) != "合成EGO饰品"
+                    or text((1060, 1005, 1500, 1135)) != "确认"
+                    or text((1040, 480, 1910, 680)) !=
+                    f"视作{tiers[name]}级EGO饰品可在商店中进行售卖或作为合成材料使用"):
+                break
+            prior = (name, pos, auto.screenshot)
+        raise FusionDialogBlocked("未核实残影奖励或返回合成页，保留画面，停止后续合成")
+
     def _record_recipe_gap(self, list_view, labels, below):
         """Compare the existing views around the drag. Acquisition history is not inventory."""
         advisor = getattr(self, "expert_advisor", None)
@@ -1949,9 +2012,16 @@ class Shop:
             return False
 
         max_fuse_rounds = 20
+        previous = None
         for _fuse_round in range(max_fuse_rounds):
             list_view = None
-            if list_block := auto.find_element("mirror/shop/gifts_list_block.png", take_screenshot=True):
+            list_block = auto.find_element("mirror/shop/gifts_list_block.png", take_screenshot=True)
+            check_bonus = (_fuse_round > 0 and self.endless_rich_shop and self._decision_floor is not None
+                           and self.system == "bleed" and self.second_system and self.second_system_select == "charge")
+            if check_bonus and self._clear_fusion_bonus(previous):
+                previous = None
+                continue
+            if list_block:
                 list_view = getattr(auto, "screenshot", None)
                 auto.mouse_drag(list_block[0], list_block[1], drag_time=1, dy=-500)
             points = auto.find_element(
@@ -1960,6 +2030,9 @@ class Shop:
                 threshold=0.85,
                 take_screenshot=True,
             )
+            if check_bonus and self._clear_fusion_bonus(previous):
+                previous = None
+                continue
             if len(points) < 2:
                 self._record_recipe_gap(list_view, points, [])
                 auto.mouse_click_blank(times=1)
@@ -2012,7 +2085,7 @@ class Shop:
                 auto.mouse_to_blank()
                 shot = getattr(auto, "screenshot", None)
                 if auto.click_element("mirror/road_in_mir/ego_gift_get_confirm_assets.png"):
-                    self._record_fusion_prompt(shot, "system", recipe=recipe)
+                    previous = self._record_fusion_prompt(shot, "system", recipe=recipe)
                     break
 
                 if chance < 0:
