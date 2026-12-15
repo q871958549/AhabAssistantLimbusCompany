@@ -162,9 +162,9 @@ def test_turn_does_not_repress_or_claim_a_cast(monkeypatch, case):
     from module import expert
     from tasks.mirror import hollow_farm as trial
 
-    observed = []
+    observed, captures = [], []
     keys, presses = [], []
-    monkeypatch.setattr(trial, "time", SimpleNamespace(sleep=lambda seconds: None))
+    monkeypatch.setattr(trial, "time", SimpleNamespace(sleep=lambda seconds: None, monotonic=lambda: 1.0))
     monkeypatch.setitem(sys.modules, "module.automation", SimpleNamespace(auto=SimpleNamespace(key_press=keys.append)))
     frame = np.zeros((1440, 2560, 3), np.uint8)
     changed = frame.copy()
@@ -178,7 +178,7 @@ def test_turn_does_not_repress_or_claim_a_cast(monkeypatch, case):
     fake = SimpleNamespace(
         _safe_color_screenshot=lambda retries: next(shots),
         _fielded_layout=lambda image: layout,
-        _detect_orange_gear_center=lambda image, scale: (1840, 1200),
+        _compact_lit_gear=lambda image, scale, *, opening_slots: (1306 + 76 * opening_slots, 1121),
         _LATTICE_CENTER_1440=1206.5, _LATTICE_PITCH_1440=162.125, _SLOT_PORTRAIT_Y_1440=1305,
         _long_press_portrait=lambda x, y, sec: presses.append((x, y)),
         _is_ego_wheel_open=lambda image: (image is wheel, ""),
@@ -193,7 +193,8 @@ def test_turn_does_not_repress_or_claim_a_cast(monkeypatch, case):
         rows.pop()
     if case == "modal":
         rows.append(dict(text="确认购买", cx=1400, cy=780, score=.98))
-    ctrl = trial.HollowFarm(lambda image: rows, lambda action, *a: observed.append(action), lambda *a: None)
+    ctrl = trial.HollowFarm(lambda image: rows, lambda action, *a: observed.append(action),
+                            lambda label, frame: captures.append(label))
     ctrl.ego = ego
     ctrl.start_battle()
     budget = SimpleNamespace(last_marker=None if case == "unknown" else (1, 1, 1))
@@ -211,6 +212,134 @@ def test_turn_does_not_repress_or_claim_a_cast(monkeypatch, case):
     assert not ctrl.play_turn(budget)
     assert keys.count("enter") <= 1
     assert "cast" not in observed
+    ctrl.sample_playback(frame)
+    assert any(tag.startswith("playback_") for tag in captures) == (case in ("boss", "solo"))
+
+
+def _opening_frame(width):
+    import numpy as np
+
+    # Aligned with the two-slot frame and the lit three-to-five slot fixtures.
+    board = np.zeros((1440, 2560, 3), np.uint8)
+    x = {1: 1382, 2: 1458}[width]
+    gold = (106, 198, 251)
+    board[1035:1105, x-86:x+94] = (23, 110, 248)
+    board[1105:1145, x-31:x+31] = gold
+    for y in (1090, 1170):
+        board[y-5:y+5, x+127:x+225] = gold
+    for post in ((1112, 1312) if width == 1 else (1031, 1393)):
+        board[1244:1395, post-2:post+3] = gold
+    for cx in ((1206,) if width == 1 else (1125, 1288)):
+        board[1364:1405, cx-67:cx-40] = 170
+        board[1360:1409, cx+19:cx+42] = 160
+    return board
+
+
+@pytest.mark.parametrize("width,x", [(1, 1382), (2, 1458)])
+def test_hollow_checks_short_board_without_promoting_unrelated_orange_pixels(width, x):
+    from module.expert import extreme_battle as eb
+
+    board = _opening_frame(width)
+    assert eb._fielded_layout(board) == [True] * width
+    assert eb._compact_lit_gear(board, 1.0) is None
+    assert eb._compact_lit_gear(board, 1.0, opening_slots=width) == (x, 1121)
+    assert eb._compact_lit_gear(board, 1.0, opening_slots=3-width) is None
+    for y1, y2, x1, x2 in [(1090, 1152, x-33, x+33), (1030, 1090, x-90, x+97),
+                           (1060, 1118, x+125, x+227), (1142, 1198, x+125, x+227),
+                           (1240, 1410, 1020, 1120), (1360, 1410, 1150, 1360)]:
+        hidden = board.copy()
+        hidden[y1:y2, x1:x2] = 0
+        hidden[1060:1140, 1800:1910] = (23, 110, 248)
+        assert eb._compact_lit_gear(hidden, 1.0, opening_slots=width) is None
+    if width == 2:
+        # A solo survivor's second action is not a second combatant.
+        board[1364:1405, 1288-67:1288-40] = 38
+        assert eb._fielded_layout(board) == [True, False]
+        assert eb._compact_lit_gear(board, 1.0, opening_slots=width) is None
+
+
+@pytest.mark.parametrize("width,x", [(1, 1382), (2, 1458)])
+def test_unassigned_opening_only_accepts_anchored_buttons_before_win_rate(monkeypatch, width, x):
+    from module.expert import extreme_battle as eb
+    from module.expert import screen_state as ss
+
+    frame = _opening_frame(width)
+    frame[1010:1220, x-100:x+95] = 0
+    assert eb._compact_lit_gear(frame, 1.0, opening_slots=width) is None
+    labels = ["胜率", "伤害"]
+    monkeypatch.setattr(ss, "_safe_ocr", lambda _: (labels, [(96, 90), (96, 170)]))
+    assert not eb._opening_assignment_visible(frame, width)
+    card = ss._get_template("assets/images/default/share/battle/win_rate_card.png")
+    frame[1053:1053+card.shape[0], x+101:x+101+card.shape[1]] = card
+    assert eb._opening_assignment_visible(frame, width)
+    assert not eb._opening_assignment_visible(frame, 3-width)
+    assert eb._compact_lit_gear(frame, 1.0, opening_slots=width) is None
+    labels.reverse()
+    assert not eb._opening_assignment_visible(frame, width)
+    labels.reverse()
+    frame[1140:1200, x+130:x+235] = 0
+    assert not eb._opening_assignment_visible(frame, width)
+
+
+@pytest.mark.parametrize("stage", ["before", "after"])
+def test_unknown_opening_controls_stop_without_falling_through_to_a_second_assignment(monkeypatch, stage):
+    import sys
+    from types import SimpleNamespace
+
+    from module.expert import extreme_battle as eb
+    from tasks.mirror import hollow_farm as trial
+
+    frame = _opening_frame(1)
+    invalid = frame.copy()
+    invalid[1010:1220] = 0
+    invalid[1060:1140, 1800:1910] = (23, 110, 248)
+    shots = iter([invalid] if stage == "before" else [frame, invalid])
+    keys = []
+    monkeypatch.setattr(trial, "time", SimpleNamespace(sleep=lambda seconds: None))
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda retries: next(shots))
+    monkeypatch.setitem(sys.modules, "module.automation", SimpleNamespace(auto=SimpleNamespace(key_press=keys.append)))
+    ctrl = trial.HollowFarm(None, lambda *a: None, lambda *a: None)
+    ctrl.ego = HOLLOW
+    with pytest.raises(trial.TrialStopped):
+        ctrl.play_turn(SimpleNamespace(last_marker=(1, 1, 1)))
+    assert keys == ([] if stage == "before" else ["p"])
+
+
+def test_trial_evidence_only_samples_existing_frames_during_first_changed_submission(monkeypatch):
+    from types import SimpleNamespace
+
+    from tasks.mirror import hollow_farm as trial
+
+    now = 10.
+    monkeypatch.setattr(trial, "time", SimpleNamespace(monotonic=lambda: now))
+    shots = []
+    ctrl = trial.HollowFarm(None, None, lambda name, frame: shots.append((name, frame)))
+    ctrl.ego = HOLLOW
+    ctrl.sample_playback("idle")
+    ctrl.start_battle()
+    ctrl.sample_playback("ordinary")
+    assert not shots
+    ctrl.track_submission()
+    ctrl.sample_playback(None)
+    ctrl.sample_playback("a")
+    ctrl.sample_playback("duplicate")
+    now += 1.
+    ctrl.sample_playback("b")
+    now += 9.
+    ctrl.sample_playback("late")
+    ctrl.start_battle()
+    ctrl.track_submission()
+    ctrl.sample_playback("next")
+    assert [shot for _, shot in shots] == ["a", "b"]
+    ctrl.ego = FELL_BULLET
+    ctrl.start_battle()
+    ctrl.track_submission()
+    ctrl.sample_playback("boss")
+    ctrl.start_battle()
+    now += 1.
+    ctrl.sample_playback("other fight")
+    assert [shot for _, shot in shots] == ["a", "b", "boss"]
+    assert len({n for n, _ in shots}) == 3
 
 
 def test_review_differentiates_a_hold_and_a_visual_change():

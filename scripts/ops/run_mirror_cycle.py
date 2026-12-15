@@ -1150,6 +1150,8 @@ def _run_cycle(args: argparse.Namespace) -> int:
             if missing_shots >= 3 or (time.monotonic() - missing_display_since) >= 30.0:
                 raise _DisplayLostError(f"isolated display {args.display} vanished")
         shot = orig_take(*a, **kw)
+        if hollow and getattr(m, "_battle_budget", None) is not None:
+            m.farm_strategy.sample_playback(shot)
         if getattr(m, "_awaiting_farm_total", False):
             capture_delayed_total(m, out_dir, shot)
         if not socket_path.exists():

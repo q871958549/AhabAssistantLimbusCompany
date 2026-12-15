@@ -9,7 +9,6 @@ import cv2
 import numpy as np
 
 from module.expert.hollow_farm import (
-    FELL_BULLET,
     blocked_ui,
     choose_lineup,
     exact_ego_target,
@@ -32,6 +31,8 @@ class HollowFarm:
         self.ego: str | None = None
         self.attempted = False
         self.floor = 0
+        self._sampled: set[str] = set()
+        self._playback: tuple[str, float, int] | None = None
 
     def verify_roster(self) -> None:
         from module.automation import auto
@@ -79,6 +80,26 @@ class HollowFarm:
 
     def start_battle(self) -> None:
         self.attempted = False
+        self._playback = None
+
+    def track_submission(self) -> None:
+        """Sample the first changed submission per E.G.O, without adding a screen read."""
+        if self.ego and self.ego not in self._sampled:
+            self._playback = (self.ego, time.monotonic(), 0)
+
+    def sample_playback(self, frame: Any) -> None:
+        if self._playback is None or frame is None:
+            return
+        ego, start, index = self._playback
+        elapsed = time.monotonic() - start
+        if elapsed > 8.0 or self.ego != ego:
+            self._playback = None
+            return
+        if elapsed < index:
+            return
+        self.capture(f"playback_{ego}_{index}", frame)
+        self._sampled.add(ego)
+        self._playback = (ego, start, index+1) if index < 5 else None
 
     def play_turn(self, budget: Any) -> bool:
         """One opportunity per encounter. Return True only after submitting the turn."""
@@ -91,19 +112,26 @@ class HollowFarm:
         marker = budget.last_marker
         frame = battle._safe_color_screenshot(retries=1)
         layout = battle._fielded_layout(frame)
-        if (not first_attempt(marker, layout, self.ego) or frame.shape[:2] != (1440, 2560)
-                or not battle._detect_orange_gear_center(frame, 1.0)):
+        if not first_attempt(marker, layout, self.ego) or frame is None or frame.shape[:2] != (1440, 2560):
             self.record("bar_unconfirmed", self.floor, self.ego)
             self.capture("bar", frame)
             return False
+        width = len(layout)
+        if not (battle._compact_lit_gear(frame, 1.0, opening_slots=width)
+                or battle._opening_assignment_visible(frame, width)):
+            self.record("bar_unconfirmed", self.floor, self.ego)
+            self.capture(f"controls_{self.ego}", frame)
+            raise TrialStopped("困五首回合未确认胜率和伤害按钮，保留当前画面")
 
         # Lock in ordinary targeting first. Replacing the lower action happens after Win Rate.
         auto.key_press("p")
         time.sleep(.35)
         current = battle._safe_color_screenshot(retries=1)
-        if battle._fielded_layout(current) != layout or not battle._detect_orange_gear_center(current, 1.0):
+        if not battle._compact_lit_gear(current, 1.0, opening_slots=width):
+            self.capture(f"assignment_{self.ego}", current)
             raise TrialStopped("自动选牌后未确认相同战斗栏")
-        for index in range(2 if self.ego == FELL_BULLET else 1):
+        changed = False
+        for index in range(width):
             x = round(battle._LATTICE_CENTER_1440 + (index - (len(layout) - 1) / 2) * battle._LATTICE_PITCH_1440)
             battle._long_press_portrait(x, battle._SLOT_PORTRAIT_Y_1440, .65)
             time.sleep(.35)
@@ -115,13 +143,13 @@ class HollowFarm:
             if blocked_ui(rows):
                 raise TrialStopped("轮盘出现未核实的提示，保持原界面")
             if not any("侵蚀" in r["text"] or "更多信息" in r["text"] for r in rows):
-                if battle._fielded_layout(wheel) == layout and battle._detect_orange_gear_center(wheel, 1.0):
+                if battle._compact_lit_gear(wheel, 1.0, opening_slots=width):
                     break
                 raise TrialStopped("轮盘和战斗栏均未确认")
             target = exact_ego_target(rows, self.ego)
             if not target:
                 battle._dismiss_ego_wheel_if_open(wheel, 1.0, known_open=True)
-                if not self._ready(battle, layout):
+                if index + 1 < width and not self._ready(battle, layout):
                     raise TrialStopped("无法确认已回选牌界面")
                 continue
 
@@ -141,6 +169,7 @@ class HollowFarm:
                 raise TrialStopped("长按后未确认原战斗栏")
             # A changed skill graphic is evidence of a change, never proof of corrosion or damage.
             if lower_slot_changed(current, after, x):
+                changed = True
                 self.record("skill_changed", self.floor, self.ego)
                 battle._ensure_ego_slot_chained(x, 1.0)
             break
@@ -148,13 +177,15 @@ class HollowFarm:
             raise TrialStopped("未确认困五选牌界面，停止提交")
         auto.key_press("enter")
         self.record("submitted", self.floor, self.ego)
+        if changed:
+            self.track_submission()
         return True
 
     @staticmethod
     def _ready(battle: Any, layout: list[bool]) -> bool:
         frame = battle._safe_color_screenshot(retries=1)
-        return bool(frame is not None and battle._fielded_layout(frame) == layout
-                    and battle._detect_orange_gear_center(frame, 1.0) and not battle._is_ego_wheel_open(frame)[0])
+        return bool(battle._compact_lit_gear(frame, 1.0, opening_slots=len(layout))
+                    and not battle._is_ego_wheel_open(frame)[0])
 
 
 def lower_slot_changed(before: np.ndarray, after: np.ndarray, x: int) -> bool:

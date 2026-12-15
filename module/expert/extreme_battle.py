@@ -2579,9 +2579,14 @@ def _unlit_battle_gear(frame: np.ndarray, scale: float) -> tuple[int, int] | Non
     return gear
 
 
-def _compact_lit_gear(frame: np.ndarray, scale: float) -> tuple[int, int] | None:
-    """With three to five actions the lit START gear sits left of the normal search area."""
-    if scale < .5 or frame.shape[0] < 1408 * scale or frame.shape[1] < 2076 * scale or frame.shape[2] != 3:
+def _compact_lit_gear(
+    frame: np.ndarray | None, scale: float, *, opening_slots: int | None = None,
+) -> tuple[int, int] | None:
+    """Locate a lit short bar. One/two slots require an explicit first-turn lineup."""
+    if (frame is None or frame.ndim != 3 or scale < .5 or frame.shape[0] < 1408 * scale
+            or frame.shape[1] < 2076 * scale or frame.shape[2] != 3):
+        return None
+    if opening_slots is not None and opening_slots not in (1, 2):
         return None
 
     def ink(left, top, right, bottom, *, orange=False):
@@ -2591,16 +2596,39 @@ def _compact_lit_gear(frame: np.ndarray, scale: float) -> tuple[int, int] | None
 
     # The stack shifts by 76 px per action, including repeat slots. Require
     # both posts, a lit hub inside its orange ring and two separate labels.
-    for width, x in ((3, 1534), (4, 1610), (5, 1686)):
+    # The card's left edge on the archived two-action board is x=1558,
+    # 77 px left of the three-action board. Never treat extra actions as owners.
+    for width in ((opening_slots,) if opening_slots is not None else (3, 4, 5)):
+        x = 1534 + (width - 3) * 76
         if not .45 <= ink(x-31, 1091, x+31, 1151) <= .85:
             continue
         if (not .23 <= ink(x-86, 1028, x+94, 1208, orange=True) <= .52
                 or not all(.10 <= ink(x+127, y-26, x+225, y+26) <= .38 for y in (1090, 1170))):
             continue
         bar = _fielded_bar(frame)
-        if bar and bar[1] == width:
+        if bar and bar[1] == width and (opening_slots is None or bar[0] == opening_slots):
             return round(x * scale), round(1121 * scale)
     return None
+
+
+def _opening_assignment_visible(frame: np.ndarray | None, width: int) -> bool:
+    """Before Win Rate the hub can be dark. Verify the card edge and both labels at 1440p."""
+    from module.expert.screen_state import _match_template_presence
+
+    if (width not in (1, 2) or frame is None or frame.shape != (1440, 2560, 3)
+            or _fielded_bar(frame) != (width, width)):
+        return False
+    x = 1534 + (width - 3) * 76
+    card = _match_template_presence(
+        frame, "assets/images/default/share/battle/win_rate_card.png",
+        threshold=.8, roi=(x + 90, 1040, x + 140, 1216),
+    )[2]
+    if not card:
+        return False
+    gold = cv2.inRange(frame[1050:1210, x+127:x+225], (50, 135, 207), (181, 232, 255))
+    if not all(.10 <= (gold[y-26:y+26] > 0).mean() <= .38 for y in (40, 120)):
+        return False
+    return _assignment_target(frame, 1.0, use_damage=False, card=card, gear=(x, 1121)) is not None
 
 
 def _detect_orange_gear_center(frame: np.ndarray | None, scale: float) -> tuple[int, int] | None:
