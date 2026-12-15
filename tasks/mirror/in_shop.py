@@ -750,6 +750,16 @@ def _fusion_field(bounds):
     return re.sub(r"[\s.,，。]", "", "".join(lines))
 
 
+def _charge_fusion_text(crop, expected):
+    """Read exact tokens without removing decimal points from the probability."""
+    result = ocr.run(crop)
+    words = getattr(result, "txts", None)
+    scores = getattr(result, "scores", None)
+    return (words is not None and scores is not None
+            and len(words) == len(scores) == len(expected)
+            and set(words) == expected and all(.94 <= score <= 1 for score in scores))
+
+
 class Shop:
     def __init__(self, team_setting: TeamSetting):
         self.system = all_systems[team_setting.team_system]  # 队伍体系
@@ -2062,14 +2072,26 @@ class Shop:
                 or "获得" in _fusion_field((990, 251, 1550, 408))):
             raise FusionDialogBlocked("无法确认充能合成界面，未提交合成")
         checked = auto.take_screenshot()
-        if (checked is None or auto.find_element(receipt, model="clam") or checked.size != preview.size
+        if (checked is None or checked is preview or auto.find_element(receipt, model="clam")
+                or checked.size != preview.size
                 or not np.array_equal(np.asarray(checked)[1136:1200, 932:1084],
                                       np.asarray(preview)[1136:1200, 932:1084])):
             raise FusionDialogBlocked("合成窗口已发生变化，未提交合成")
-        ready = ready and matches_preview(current, checked, icon)
-        confirm = auto.find_element("mirror/shop/enhance_and_fuse_and_sell_confirm_assets.png", model="clam")
-        if not ready or not confirm or not (1440 <= confirm[0] <= 1620 and 1140 <= confirm[1] <= 1200):
-            log.warning("未确认三份材料、同一充能预览或合成按钮，关闭当前合成页")
+        frame, prior = np.asarray(checked), np.asarray(preview)
+        if not np.array_equal(frame[149:280, 915:1614], prior[149:280, 915:1614]):
+            raise FusionDialogBlocked("复核时合成标题变化，未提交合成")
+        matched = ready and matches_preview(current, checked, icon)
+        odds = frame[887:973, 589:994]
+        guaranteed = (matched and np.array_equal(odds, prior[887:973, 589:994])
+                      and _charge_fusion_text(odds, {"IV", "确定", "100%"}))
+        # The checkmark is 51 px to the right of the shared template's anchor.
+        # Only widen the template search here, then verify the exact action and position.
+        confirm = auto.find_element("mirror/shop/enhance_and_fuse_and_sell_confirm_assets.png",
+                                    model="normal", threshold=.90) if guaranteed else None
+        if (not confirm or abs(confirm[0] - 1531) > 12 or abs(confirm[1] - 1169) > 12
+                or not _charge_fusion_text(frame[1123:1211, 1540:1680], {"合成"})):
+            log.warning(f"关闭充能合成页，初选={ready} 复核={matched} 四阶必成={guaranteed} "
+                        f"按钮位置={confirm} 未确认合成操作")
             auto.mouse_click(1000, 1170)
             return False
         auto.mouse_click(int(confirm[0]), int(confirm[1]))

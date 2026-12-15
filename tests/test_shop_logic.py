@@ -1443,6 +1443,9 @@ def test_split_fusion_title_is_sorted_only_on_one_line(monkeypatch, case):
 @pytest.mark.parametrize("case", [
     "ok", "alternate", "already_seen", "no_history", "wrong_team", "no_label", "starlight", "absent",
     "stale", "no_preview", "changed_preview", "no_button", "modal", "wrong_receipt", "no_receipt",
+    "shifted_x", "shifted_y", "wrong_verb", "extra_verb", "dim_verb", "unknown_odds", "extra_odds",
+    "decimal_odds", "wrong_tier", "not_guaranteed", "dim_odds", "missing_score", "changed_odds",
+    "changed_title", "same_frame",
 ])
 def test_dark_charge_recipe_requires_a_free_matching_preview_and_exact_reward(monkeypatch, case):
     from tasks.mirror import fusion_preview as fp
@@ -1474,9 +1477,29 @@ def test_dark_charge_recipe_requires_a_free_matching_preview_and_exact_reward(mo
         923: "关闭", 990: "", 1060: "确认"}[b[0]])
     gift = {"alternate": "第五类永动机", "wrong_receipt": "绝缘子"}.get(case, "第一类永动机")
     monkeypatch.setattr(mod, "_fusion_receipt_name", lambda shot: gift)
+
+    def read(crop):
+        if crop.shape == (88, 140):
+            words = {"wrong_verb": ["售卖"], "extra_verb": ["合成", "购买"]}.get(case, ["合成"])
+            return SimpleNamespace(txts=words, scores=[.93 if case == "dim_verb" else .99] * len(words))
+        assert crop.shape == (86, 405)
+        words = {
+            "unknown_odds": [], "extra_odds": ["IV", "确定", "100%", "5"],
+            "decimal_odds": ["IV", "确定", "10.0%"], "wrong_tier": ["III", "确定", "100%"],
+            "not_guaranteed": ["IV", "概率", "100%"],
+        }.get(case, ["IV", "100%", "确定"])
+        return SimpleNamespace(txts=words, scores=None if case == "missing_score"
+                               else [.93 if case == "dim_odds" else .99] * len(words))
+
+    monkeypatch.setattr(mod.ocr, "run", read)
     confirm = (1531, 1169)
     def find(path, **kw):
         if "enhance_and_fuse" in path:
+            assert kw == {"model": "normal", "threshold": .90}
+            if case == "shifted_x":
+                return 1480, 1169
+            if case == "shifted_y":
+                return 1531, 1190
             return confirm if case != "no_button" else None
         if case == "modal" or (confirm in clicks and case != "no_receipt"):
             return (1204, 1063)
@@ -1484,6 +1507,10 @@ def test_dark_charge_recipe_requires_a_free_matching_preview_and_exact_reward(mo
 
     monkeypatch.setattr(auto, "find_element", find)
     auto.screenshot = Image.new("L", (2560, 1440))
+    if case != "same_frame":
+        auto.screenshots_queue = [auto.screenshot.copy() for _ in range(5 if case == "no_preview" else 3)]
+        if case in ("changed_odds", "changed_title"):
+            auto.screenshots_queue[-1].putpixel((970, 942 if case == "changed_odds" else 209), 255)
     attempted = {"orbit"} if case == "alternate" else set()
     def run():
         return shop._try_charge_preview(auto.screenshot.copy(), [], attempted)
@@ -1493,7 +1520,11 @@ def test_dark_charge_recipe_requires_a_free_matching_preview_and_exact_reward(mo
         with pytest.raises(mod.FusionDialogBlocked):
             run()
         assert clicks == ([] if case == "stale" else [(1356, 590), confirm])
-    elif case in ("no_preview", "changed_preview", "no_button"):
+    elif case in ("changed_title", "same_frame"):
+        with pytest.raises(mod.FusionDialogBlocked):
+            run()
+        assert clicks == [(1356, 590)]
+    elif case not in ("ok", "alternate"):
         assert run() is False and clicks == [(1356, 590), (1000, 1170)]
     else:
         assert run() == gift
