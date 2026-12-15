@@ -272,9 +272,9 @@ def _has_zero_corrosion(text: str) -> bool:
     return bool(re.search(r"(?<!\d)0%", text or ""))
 
 
-# On the grayscale HUD, RapidOCR can read the alternating red ENEMY label
-# as AWENE. Padding that same frame cannot reveal the hidden wave.
-_ENEMY_COUNTER = re.compile(r"ENEMY|\bAWENE\b", re.IGNORECASE)
+# The alternating red ENEMY label can be dimmed or partially clipped.
+# Padding that same frame cannot reveal the hidden wave.
+_ENEMY_COUNTER = re.compile(r"ENEMY|\b(?:AWENE|NEM)\b", re.IGNORECASE)
 
 
 def _wave_fraction(text: str) -> str:
@@ -383,8 +383,14 @@ def _read_wave_turn(
         if (not number and not re.search(r"\bWAVE\b", txt, re.IGNORECASE)
                 and re.search(r"\bTURN\b", txt, re.IGNORECASE) and h >= 184 * scale and w >= 211 * scale):
             row = frame_bgr[round(107 * scale):round(184 * scale), round(20 * scale):round(211 * scale)]
-            match = re.fullmatch(r"TURN\s*([1-9][0-9]{0,2})", _default_ocr_text(row, ocr_fn=ocr_fn).strip(), re.I)
+            row_text = _default_ocr_text(row, ocr_fn=ocr_fn).strip()
+            match = re.fullmatch(r"TURN\s*([1-9][0-9]{0,2})", row_text, re.I)
             number = match.group(1) if match else ""
+            # At 720p the red label can disappear altogether (6/12 TURN).
+            # Recover digits only if neither read offered a conflicting value.
+            if row_text.upper() == "TURN" and re.fullmatch(
+                    r"\d{1,2}/\d{1,2}\s+TURN", _ENEMY_COUNTER.sub(" ", txt).strip(), re.I):
+                number = _read_turn_digits(crop)
         return "", number
     # The tight crop can merge the WAVE digits with the left edge of the HUD.
     # Retry the same frame with its original padding. Never combine conflicting reads.
@@ -790,6 +796,26 @@ def _read_paired_vitals(frame: np.ndarray, cx: float, scale: float) -> tuple[int
     raw_sp = _default_ocr_text(padded).strip()
     sp = int(raw_sp) if re.fullmatch(r"-?[0-9]{1,2}", raw_sp) and abs(int(raw_sp)) <= 45 else None
     return int(text), sp
+
+
+def _confirm_hp_drop(frame: np.ndarray, col: dict[str, Any], hp: int, scale: float,
+                     marker: tuple[str, str]) -> bool:
+    """Recheck a sudden drop on a second selection frame before waiting another turn."""
+    if not (15 <= hp <= 25 and all(marker) and col.get("is_portrait") and not col.get("paired_hp_only")):
+        return False
+    # Only the standard seven-person bar, with no bonus actions. Verify the
+    # exact portrait position before reading the orange glyphs separately.
+    index = col.get("col_idx", -1)
+    cx = _LATTICE_CENTER_1440 + (index - 3) * _LATTICE_PITCH_1440
+    if (not 0 <= index <= 6 or abs(col.get("cx", 0) - cx) > 1 or _fielded_bar(frame) != (7, 7)
+            or _detect_orange_gear_center(frame, scale) is None):
+        return False
+    check = _safe_color_screenshot(retries=1)
+    if (check is None or check is frame or check.shape != frame.shape or _fielded_bar(check) != (7, 7)
+            or _detect_orange_gear_center(check, scale) is None or _read_wave_turn(check, scale) != marker):
+        return False
+    paired = _read_paired_vitals(check, cx, scale)
+    return paired is not None and paired[0] == hp
 
 
 def detect_battle_columns_bgr(frame_bgr: np.ndarray | None, scale: float = 1.0) -> list[dict[str, Any]]:
@@ -2616,6 +2642,22 @@ def _resolve_lower_pointer(frame, target, scale, check_deadline):
     return "uncertain"
 
 
+def _same_rejected_selection(prior: dict[str, Any], before: np.ndarray, after: np.ndarray,
+                             scale: float, wave: str, game_turn: str) -> bool:
+    """Only deduplicate a rejected input. Never add wave or progress evidence here."""
+    if not game_turn or prior.get("game_turn") != game_turn or not prior.get("wave"):
+        return False
+    if wave:
+        return prior["wave"] == wave
+    # ENEMY periodically replaces WAVE. The current retry's selection
+    # before auto-assignment must itself show the full rejected marker.
+    bar = _fielded_bar(before)
+    return bool(bar and bar == _fielded_bar(after)
+                and _detect_orange_gear_center(before, scale) is not None
+                and _detect_orange_gear_center(after, scale) is not None
+                and _read_wave_turn(before, scale) == (prior["wave"], game_turn))
+
+
 def _manual_chain_ready(scale: float) -> bool:
     """Confirm the controls are back before Enter can act on a manual selection."""
     from module.expert.screen_state import detect_battle_detail_drawer_bgr, trial_status_layout
@@ -3036,6 +3078,7 @@ def run_extreme_battle(
                 log.info("核实原回合已完成目标指派，直接提交一次，不重排胜率")
                 time.sleep(1.8)
                 continue
+        selection = frame
         assigned = False
         if eff_pre_streak == 0:
             auto.input_handler.key_press("p")
@@ -3117,6 +3160,12 @@ def run_extreme_battle(
                     low_hp_confirm_streak[k] = low_hp_confirm_streak.get(k, 0) + 1
                 streak = low_hp_confirm_streak[k]
                 if streak < 2:
+                    if (num_cols == 7 and not submit_failed_streak
+                            and _confirm_hp_drop(frame, col_dict, raw_hp, scale, (wave_str, game_turn_str))):
+                        low_hp_confirm_streak[k] = 0
+                        last_valid_col_hp[k] = raw_hp
+                        log.info(f"[ExtremeBattle F{summary.floor} T{turn}] 同回合二次核实残血 cx={col_dict['cx']} HP={raw_hp}")
+                        return raw_hp
                     log.info(
                         f"[ExtremeBattle F{summary.floor} T{turn}] 疑似多槽/单帧低血离群值"
                         f"(cx={col_dict.get('cx')}, hp={raw_hp}, prev={prev_hp}, cols={num_cols})，"
@@ -3246,9 +3295,9 @@ def run_extreme_battle(
         # manual edits on a rejected turn can break it again. Keep the first
         # attempt's tactics. Re-evaluate after animation even if the HUD lags.
         prior = summary.turn_logs[-1] if summary.turn_logs else {}
-        retry_assignment = bool(submit_failed_streak and miss_count == 0 and not guide_clicked and wave_str and game_turn_str
-                                and prior.get("turn") == turn - 1 and prior.get("wave") == wave_str
-                                and prior.get("game_turn") == game_turn_str)
+        retry_assignment = bool(submit_failed_streak and miss_count == 0 and not guide_clicked
+                                and prior.get("turn") == turn - 1
+                                and _same_rejected_selection(prior, selection, frame, scale, wave_str, game_turn_str))
         if retry_assignment or (tier == "guard" and not bad_cols and (turn_min_hp is None or turn_min_hp > eff_heal_hp)):
             turn_elapsed = round(time.monotonic() - turn_t0, 2)
             summary.turn_logs.append(

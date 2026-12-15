@@ -2060,6 +2060,77 @@ def test_wide_lit_board_requires_both_labels_at_the_same_column(monkeypatch, sca
             assert result is None
 
 
+@pytest.mark.parametrize("case", [
+    "ok", "wrong wave", "wrong turn", "no gear", "no bar", "extra action", "stale",
+    "other slot", "paired only", "unreadable", "different hp", "very low",
+])
+def test_verify_critical_drop_on_another_selection_frame(tracked_extreme, monkeypatch, case):
+    import numpy as np
+
+    eb = tracked_extreme.eb
+    frame = np.zeros((48, 64, 3), dtype=np.uint8)
+    fresh = frame if case == "stale" else frame.copy()
+    col = dict(is_portrait=True, col_idx=3 if case == "other slot" else 4, cx=1368.6,
+               paired_hp_only=case == "paired only")
+    marker = ("1/1", "5")
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **kw: fresh)
+    monkeypatch.setattr(eb, "_fielded_bar", lambda f: None if case == "no bar" and f is frame else
+                        (7, 8) if case == "extra action" and f is fresh else (7, 7))
+    monkeypatch.setattr(eb, "_detect_orange_gear_center", lambda f, _: None if case == "no gear" else (1858, 1130))
+    monkeypatch.setattr(eb, "_read_wave_turn", lambda *_: {"wrong turn": ("1/1", "6"), "wrong wave": ("", "5")}.get(case, marker))
+    monkeypatch.setattr(eb, "_read_paired_vitals", lambda *_: {"unreadable": None, "different hp": (19, 45)}.get(case, (16, 45)))
+    assert eb._confirm_hp_drop(frame, col, 6 if case == "very low" else 16, 1, marker) == (case == "ok")
+
+
+@pytest.mark.parametrize("verified", [True, False])
+def test_f11_protects_confirmed_drop_in_same_turn(tracked_extreme, monkeypatch, verified):
+    eb = tracked_extreme.eb
+    phases = iter(["select", "select", "victory"])
+    turns = iter(["4", "5"])
+    slots = [dict(col_idx=i, cx=x, owner_portrait_cx=x, is_portrait=True, ribbon_x=x + 40)
+             for i, x in enumerate([720, 882, 1044, 1206, 1368.6, 1531, 1693])]
+    readings = iter([100, 16])
+    checks, clicks = [], []
+    monkeypatch.setattr(eb, "_detect_screen_phase", lambda *a, **kw: next(phases))
+    monkeypatch.setattr(eb, "_read_wave_turn", lambda *_: ("1/1", next(turns)))
+    monkeypatch.setattr(eb, "detect_battle_columns_bgr", lambda *_: slots)
+    monkeypatch.setattr(eb, "_classify_ribbon_at_cx_bgr", lambda *a, **kw: "favorable")
+    monkeypatch.setattr(eb, "read_column_vitals_bgr", lambda f, c, s: (next(readings) if c["col_idx"] == 4 else 200, 45))
+    monkeypatch.setattr(eb, "_confirm_hp_drop", lambda f, c, hp, s, t: checks.append((c["col_idx"], hp, t)) or verified)
+    monkeypatch.setattr(eb.auto, "mouse_click", lambda *p: clicks.append(p), raising=False)
+    result = eb.run_extreme_battle(11, config=eb.ExtremeBattleConfig(enable_post_p_tactics=False, proactive_heal_hp=70))
+    assert checks == [(4, 16, ("1/1", "5"))]
+    assert result.turn_logs[1]["defense_fallbacks"] == ([1368.6] if verified else [])
+    assert len(clicks) == int(verified)
+
+
+@pytest.mark.parametrize("case", ["ok", "missing", "wrong wave", "wrong turn", "new turn", "changed bar", "no gear"])
+def test_masked_retry_requires_full_current_selection_without_claiming_progress(tracked_extreme, monkeypatch, case):
+    eb = tracked_extreme.eb
+    before, after = object(), object()
+    prior = dict(wave="1/1", game_turn="5")
+    monkeypatch.setattr(eb, "_fielded_bar", lambda f: (6, 7) if f is after and case == "changed bar" else (7, 7))
+    monkeypatch.setattr(eb, "_detect_orange_gear_center", lambda f, _: None if case == "no gear" else (1858, 1130))
+    monkeypatch.setattr(eb, "_read_wave_turn", lambda *_: {
+        "missing": ("", "5"), "wrong wave": ("2/2", "5"), "wrong turn": ("1/1", "6")
+    }.get(case, ("1/1", "5")))
+    assert eb._same_rejected_selection(prior, before, after, 1, "", "6" if case == "new turn" else "5") == (case == "ok")
+
+
+@pytest.mark.parametrize("hud,row,expected", [
+    ("6/12 NEM TURN", "TURN", "4"), ("6/12 TURN", "TURN", "4"), ("NEM 7/10 TURN", "TURN", "4"),
+    ("6/12 NEM TURN", "TURN 3 4", ""), ("6/12 TURN", "", ""), ("6/12 TURN", "TURN 0", ""),
+    ("6/12 NEM TURN B", "TURN", ""), ("6/12 3 TURN", "TURN", ""),
+])
+def test_masked_crab_counter_can_recover_only_a_turn(tracked_extreme, monkeypatch, hud, row, expected):
+    import numpy as np
+
+    eb = tracked_extreme.eb
+    monkeypatch.setattr(eb, "_read_turn_digits", lambda _: "4")
+    monkeypatch.setattr(eb, "_default_ocr_text", lambda f, **kw: row if f.shape[0] == 77 else hud)
+    assert eb._read_wave_turn(np.zeros((200, 250, 3), np.uint8)) == ("", expected)
+
+
 @pytest.mark.parametrize(("assigned", "ready"), [(True, True), (False, True), (True, False)])
 def test_same_rejected_turn_never_repeats_low_hp_toggle(tracked_extreme, monkeypatch, assigned, ready):
     eb = tracked_extreme.eb
