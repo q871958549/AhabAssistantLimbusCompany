@@ -2092,6 +2092,36 @@ def _empty_entrance():
     return d
 
 
+@pytest.mark.parametrize("default", [True, False])
+@pytest.mark.parametrize("case", ["ok", "error", "rotated", "weak", "ambiguous"])
+def test_upright_probe_does_not_leave_orientation_disabled_for_later_frames(default, case):
+    session = object()
+
+    class Engine:
+        def __init__(self):
+            self.use_cls = default
+            self.session = session
+
+        def __call__(self, pixels, *, use_cls):
+            assert self.session is session and use_cls is False
+            self.use_cls = use_cls
+            assert engine.use_cls is default
+            if case == "error":
+                raise RuntimeError("bad crop")
+            if case == "ambiguous":
+                return SimpleNamespace(txts=("9", "9"), scores=(.99, .99))
+            return SimpleNamespace(txts=("6G" if case == "rotated" else "99",),
+                                   scores=(.92 if case == "weak" else .99,))
+
+    engine = Engine()
+    if case == "error":
+        with pytest.raises(RuntimeError, match="bad crop"):
+            recovery.upright_digits(engine, None)
+    else:
+        assert recovery.upright_digits(engine, None) == ("99" if case == "ok" else None)
+    assert engine.use_cls is default
+
+
 @pytest.mark.parametrize("case", ["match", "wrong", "weak", "split", "other", "moved", "saved", "missing"])
 def test_menu_prediction_cannot_replace_independent_digit_reads(tmp_path, monkeypatch, case):
     from PIL import Image

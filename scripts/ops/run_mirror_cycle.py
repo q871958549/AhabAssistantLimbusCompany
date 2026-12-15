@@ -470,10 +470,7 @@ def read_lobby_resources(shot_override: Any = None) -> tuple[int | None, int | N
             for bounds in ((854, 1245, 976, 1315), (876, 1250, 963, 1310)):
                 try:
                     patch = shot.crop(tuple(round(v * scale) for v in bounds)).convert("RGB")
-                    read = ocr.engine(np.asarray(patch), use_cls=False)
-                    if (read.txts is None or read.scores is None or len(read.txts) != 1
-                            or len(read.scores) != 1 or not .95 <= float(read.scores[0]) <= 1
-                            or read.txts[0] != str(votes[1])):
+                    if recovery.upright_digits(ocr.engine, np.asarray(patch)) != str(votes[1]):
                         break
                 except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
                     break

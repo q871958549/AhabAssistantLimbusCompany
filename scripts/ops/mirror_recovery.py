@@ -7,6 +7,7 @@ import math
 import os
 import re
 import time
+from copy import copy
 from pathlib import Path
 
 import psutil
@@ -1002,6 +1003,19 @@ def loss_candidate(summary):
     )
 
 
+def upright_digits(engine, pixels):
+    """Read one fixed upright number without changing later OCR calls."""
+    # RapidOCR remembers use_cls on the engine. A shallow copy keeps its
+    # model sessions but isolates this override, even if inference fails.
+    upright = copy(engine)
+    result = upright(pixels, use_cls=False)
+    if (result.txts is None or result.scores is None or len(result.txts) != 1
+            or len(result.scores) != 1 or not .95 <= float(result.scores[0]) <= 1
+            or not re.fullmatch("[0-9]+", result.txts[0])):
+        return None
+    return result.txts[0]
+
+
 def _menu_digits(path, size):
     """Independently read the upright balance twice when full-frame OCR inverted the digits."""
     import numpy as np
@@ -1019,12 +1033,10 @@ def _menu_digits(path, size):
             values = []
             for box in ((2255, 182, 2366, 270), (2238, 184, 2381, 267)):
                 crop = shot.crop(tuple(round(v*scale) for v in box)).convert("RGB")
-                result = ocr.engine(np.asarray(crop), use_cls=False)
-                if (result.txts is None or result.scores is None or len(result.txts) != 1
-                        or len(result.scores) != 1 or not .95 <= result.scores[0] <= 1
-                        or not re.fullmatch("[1-9][0-9]{2}", result.txts[0])):
+                digits = upright_digits(ocr.engine, np.asarray(crop))
+                if not digits or not re.fullmatch("[1-9][0-9]{2}", digits):
                     return None
-                values.append(int(result.txts[0]))
+                values.append(int(digits))
             return values[0] if values[0] == values[1] else None
     except (OSError, ValueError, TypeError, AttributeError, RuntimeError):
         return None
