@@ -783,10 +783,19 @@ class Shop:
     class RestartGame(Exception):
         pass
 
+    @staticmethod
+    def _upgrade_balance_after():
+        """Read only the current side of the header on a visible upgrade panel."""
+        if (auto.screenshot is None or not auto.find_element("mirror/shop/sort_button_assets.png")
+                or not auto.find_element("mirror/shop/power_up_assets.png")):
+            return -1
+        return _upgrade_header(auto.screenshot)[0]
+
     def ego_gift_to_power_up(self):
         """Upgrade the currently selected gift at most twice (0 -> + -> ++), stopping cleanly on ++/dimmed/low Cost."""
         auto.model = "clam"
         scale = cfg.set_win_size / 1440
+        verified_balance = None
         for _ in range(2):
             if auto.take_screenshot() is None:
                 continue
@@ -805,10 +814,15 @@ class Shop:
                 return True
 
             upgrade_panel = auto.find_element("mirror/shop/sort_button_assets.png")
+            if verified_balance is not None and not upgrade_panel:
+                return False
             if upgrade_panel:
                 cur_cost, expected = _upgrade_header(auto.screenshot)
             else:
                 cur_cost, expected = self._read_cost_quiet(report_health=False), None
+            if verified_balance is not None and (cur_cost != verified_balance or expected is None):
+                log.warning("第二次强化的起始余额或报价未核实，停止重复操作")
+                return False
             if cur_cost < 0 and (self.endless_rich_shop or upgrade_panel):
                 log.warning("强化页余额不明，停止本轮强化")
                 return False
@@ -859,18 +873,27 @@ class Shop:
             auto.sleep(0.4)
             if retry() is False:
                 raise self.RestartGame()
-            if expected is not None and not (
-                auto.find_element("mirror/shop/sort_button_assets.png")
-                and auto.find_element("mirror/shop/power_up_assets.png")
-            ):
-                after_cost = -1
-            else:
+            if expected is None:
                 after_cost = self._read_cost_quiet(report_health=False)
+            else:
+                after_cost = self._upgrade_balance_after()
+                if self.endless_rich_shop and after_cost < 0:
+                    # A transition can hide the post-purchase balance. Read
+                    # one more frame, never re-submit or replace a conflicting read.
+                    previous = auto.screenshot
+                    fresh = auto.take_screenshot()
+                    if (fresh is not None and fresh is not previous and fresh is auto.screenshot
+                            and not auto.find_element("mirror/shop/power_up_confirm_assets.png")):
+                        after_cost = self._upgrade_balance_after()
+                        if after_cost == cur_cost - expected:
+                            log.info("强化扣款已在下一帧核实，未重复提交")
             if self.endless_rich_shop:
                 self._record_debit("enhance", cur_cost, after_cost, quote=expected)
                 if after_cost < 0 or after_cost >= cur_cost or (expected is not None and cur_cost - after_cost != expected):
                     log.warning("强化后未确认扣款，停止重复操作")
                     return False
+                if expected is not None:
+                    verified_balance = after_cost
                 log.info(f"饰品强化已扣款 {cur_cost - after_cost}，剩余 {after_cost}")
             if 0 <= after_cost < MIN_ENHANCE_COST:
                 return False

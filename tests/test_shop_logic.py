@@ -475,13 +475,81 @@ def test_upgrade_without_corresponding_debit_never_repeats(monkeypatch, tmp_path
     auto.find_map["mirror/shop/sort_button_assets.png"] = [(610, 115), None if lost_panel else (610, 115)]
     auto.find_map["mirror/shop/power_up_assets.png"] = [(300, 350)]
     auto.find_map["mirror/shop/power_up_confirm_assets.png"] = [(650, 410), None]
-    monkeypatch.setattr(mod, "_upgrade_header", lambda shot: (3506, 52))
-    monkeypatch.setattr(shop, "_read_cost_quiet", lambda **kw: remaining)
+    headers = iter([(3506, 52), (remaining, 104)])
+    monkeypatch.setattr(mod, "_upgrade_header", lambda shot: next(headers))
+    monkeypatch.setattr(shop, "_read_cost_quiet", lambda **kw: pytest.fail("no shelf fallback"))
     assert shop.ego_gift_to_power_up() is False
     assert clicks == [(300, 350), (650, 410)]
     visit = compact_decisions(tmp_path)[0]["shops"][0]
     assert visit["unconfirmed"] == 1 and visit["enhance"]["count"] == 0
     assert visit["unconfirmed_actions"][0]["quote"] == 52
+
+
+@pytest.mark.parametrize("state", [
+    "late", "unchanged", "conflict", "missing", "modal", "lost", "stale", "no_frame", "preview",
+])
+def test_delayed_upgrade_reads_once_without_repeating_input(monkeypatch, tmp_path, state):
+    from scripts.ops.mirror_decisions import compact_decisions
+
+    mod, shop, auto, clicks, *_ = _load_in_shop(monkeypatch)
+    _track_shop(shop, auto, tmp_path, 852)
+    shop.endless_rich_shop = True
+    auto.screenshot = _make_shelf_img(draw_arrow=False, fill=210)
+    sort, confirm = (610, 115), (650, 410)
+    auto.find_map["mirror/shop/sort_button_assets.png"] = [sort, sort, None if state == "lost" else sort]
+    auto.find_map["mirror/shop/power_up_assets.png"] = [(300, 350)]
+    auto.find_map["mirror/shop/power_up_confirm_assets.png"] = [confirm, None, confirm if state == "modal" else None]
+    selected = iter([False, True])
+    monkeypatch.setattr(mod, "_is_selected_gift_maxed", lambda: next(selected))
+    observed, captures = [], []
+
+    def capture(**kw):
+        captures.append(len(observed))
+        if len(observed) == 2 and state == "no_frame":
+            return None
+        if state != "stale":
+            auto.screenshot = auto.screenshot.copy()
+        return auto.screenshot
+
+    def header(shot):
+        observed.append(shot)
+        if len(observed) == 1:
+            return 852, 35
+        if len(observed) == 2:
+            return {"unchanged": (852, 35), "conflict": (818, 70)}.get(state, (-1, None))
+        return {"missing": (-1, None), "preview": (852, 35)}.get(state, (817, 70))
+
+    monkeypatch.setattr(auto, "take_screenshot", capture)
+    monkeypatch.setattr(mod, "_upgrade_header", header)
+    monkeypatch.setattr(shop, "_read_cost_quiet", lambda **kw: pytest.fail("no shelf fallback"))
+    assert shop.ego_gift_to_power_up() is (state == "late")
+    assert clicks == [(300, 350), confirm]
+    assert captures.count(2) == int(state not in ("unchanged", "conflict"))
+    assert len(observed) == (3 if state in ("late", "missing", "preview") else 2)
+    visit, = compact_decisions(tmp_path)[0]["shops"]
+    assert visit["unconfirmed"] == int(state != "late")
+    assert visit["enhance"] == ({"count": 1, "spent": 35} if state == "late" else {"count": 0, "spent": 0})
+
+
+@pytest.mark.parametrize("next_quote", [(817, 70), (852, 35), (817, None), (816, 70)])
+def test_second_upgrade_requires_continuous_balance_and_new_quote(monkeypatch, tmp_path, next_quote):
+    from scripts.ops.mirror_decisions import compact_decisions
+
+    mod, shop, auto, clicks, *_ = _load_in_shop(monkeypatch)
+    _track_shop(shop, auto, tmp_path, 852)
+    shop.endless_rich_shop = True
+    auto.screenshot = _make_shelf_img(draw_arrow=False, fill=210)
+    auto.find_map["mirror/shop/sort_button_assets.png"] = [(610, 115)]
+    auto.find_map["mirror/shop/power_up_assets.png"] = [(300, 350)]
+    auto.find_map["mirror/shop/power_up_confirm_assets.png"] = [(650, 410), None] * 2
+    headers = iter([(852, 35), (817, 70), next_quote, (747, None)])
+    monkeypatch.setattr(mod, "_upgrade_header", lambda shot: next(headers))
+    both = next_quote == (817, 70)
+    assert shop.ego_gift_to_power_up() is both
+    assert clicks == [(300, 350), (650, 410)] * (2 if both else 1)
+    visit, = compact_decisions(tmp_path)[0]["shops"]
+    assert visit["unconfirmed"] == 0
+    assert visit["enhance"] == ({"count": 2, "spent": 105} if both else {"count": 1, "spent": 35})
 
 
 def test_infinity_checks_rim_and_uses_center_instead_of_bottom_right_badge(monkeypatch):
