@@ -3104,6 +3104,33 @@ def test_choice_requires_exact_ink_and_independent_weak_pair(monkeypatch, case):
     assert observed == ((name, pair, 3291) if case in {"ok", "masked", "narrow"} else None)
 
 
+@pytest.mark.parametrize("case", [
+    "ok", "joined", "weak", "split_pair", "other", "partial", "punctuation", "order", "timer", "taken", "modal",
+])
+def test_bilingual_pride_check_requires_all_english_words_and_chinese_affinity(monkeypatch, case):
+    import numpy as np
+
+    from module.ocr import ocr
+    from tasks.event import event_handling
+
+    name = "Who will help the child?"
+    wide = ["傲慢有利", "Whowillhelp the child?" if case == "joined" else name]
+    if case == "modal":
+        wide.insert(0, "购买")
+    words = {"partial": ["Who"], "punctuation": ["Who will", "help the child"],
+             "order": ["child?", "will help the", "Who"]}.get(case, ["Who", "will help the", "child?"])
+    pair = {"other": ["色欲有利"], "split_pair": ["傲慢", "有利"]}.get(case, ["傲慢有利"])
+    reads = iter([SimpleNamespace(txts=wide, scores=[.98, .92]),
+                  SimpleNamespace(txts=words, scores=[.89 if case == "weak" else .91]*len(words)),
+                  SimpleNamespace(txts=pair, scores=[.99]*len(pair))])
+    monkeypatch.setattr(ocr, "run", lambda _: next(reads))
+    monkeypatch.setattr(type(event_handling), "intro_clock", staticmethod(lambda _: None if case == "timer" else 1693))
+    image = np.zeros((1440, 2560), dtype=np.uint8)
+    if case == "taken":
+        image[566:944, 1560:2190] = 84
+    assert event_handling.check_question(image) == ((name, "傲慢有利", 1693) if case in {"ok", "joined"} else None)
+
+
 @pytest.mark.parametrize("case", ["ok", "typo", "bad_title", "wrong", "weak", "no_clock", "unknown", "occupied"])
 def test_single_affinity_question_needs_separate_title_and_affinity(monkeypatch, case):
     import numpy as np

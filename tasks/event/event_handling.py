@@ -110,6 +110,13 @@ class EventHandling:
             affinity = str(words[-2]).strip()
             if any(k in "".join(map(str, words)) for k in ("确认", "是否", "取消", "放弃", "购买", "退出")):
                 return None
+            if question.replace(" ", "") == "Whowillhelpthechild？":
+                if (len(words) != 2 or affinity != "傲慢有利"
+                        or not .95 <= float(scores[0]) <= 1 or not .90 <= float(scores[1]) <= 1
+                        or not cls._single_affinity_heading(frame, scale, child=True)):
+                    return None
+                clock = cls.intro_clock(screenshot)
+                return ("Who will help the child?", affinity, clock) if clock is not None else None
             if question in ("谁将给出我们的答案？", "该如何抉择？", "该如何快择？", "该如何扶择？"):
                 # Preserve the observed pair as the key for the next frame.
                 # An OCR variant must never choose a sinner or a skill.
@@ -147,7 +154,7 @@ class EventHandling:
                     return None
                 # The single icon shifts the name. Both the title and the
                 # printed affinity must be legible away from the icon.
-                if not cls._step_forward_heading(frame, scale):
+                if not cls._single_affinity_heading(frame, scale):
                     return None
                 clock = cls.intro_clock(screenshot)
                 return ("让哪位罪人上前？", "色欲有利", clock) if clock is not None else None
@@ -270,14 +277,20 @@ class EventHandling:
         return all(a.shape == b.shape and 2.0 <= cv2.absdiff(a, b).mean() <= 20.0 for a, b in zip(before, after))
 
     @staticmethod
-    def _step_forward_heading(frame, scale):
+    def _single_affinity_heading(frame, scale, *, child=False):
         from module.ocr import ocr
 
-        for box, expected in (((1630, 325, 2150, 460), "让哪位罪人上前？"), ((1810, 245, 2055, 349), "色欲有利")):
+        # The English line can be split at spaces. Require every fragment,
+        # including the question mark, and re-read the Chinese affinity.
+        title = ((1580, 338, 2180, 448), "Whowillhelpthechild？", 3, .90) if child else (
+            (1630, 325, 2150, 460), "让哪位罪人上前？", 1, .95)
+        pair = ((1810, 245, 2055, 349), "傲慢有利" if child else "色欲有利", 1, .95)
+        for box, expected, limit, confidence in (title, pair):
             x1, y1, x2, y2 = (round(x*scale) for x in box)
             read = ocr.run(frame[y1:y2, x1:x2])
-            if (read.txts is None or read.scores is None or len(read.txts) != 1 or len(read.scores) != 1
-                    or not .95 <= float(read.scores[0]) <= 1 or str(read.txts[0]).strip().replace("?", "？") != expected):
+            if (read.txts is None or read.scores is None or not 1 <= len(read.txts) == len(read.scores) <= limit
+                    or not all(confidence <= float(score) <= 1 for score in read.scores)
+                    or "".join(map(str, read.txts)).replace(" ", "").replace("?", "？") != expected):
                 return False
         return True
 
