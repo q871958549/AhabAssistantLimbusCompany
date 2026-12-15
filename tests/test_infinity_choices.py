@@ -1,5 +1,6 @@
 from types import SimpleNamespace
 
+import pytest
 from PIL import Image
 
 from module.expert.mirror_advisor import MirrorExpertAdvisor
@@ -132,6 +133,84 @@ def test_keyboard_map_does_not_promote_disconnected_or_ambiguous_nodes(monkeypat
     assert roads._keyboard_options(bus, cols, [(2, mid, mid)]) == ([], {})
     cols[0].append(("shop", (950, 720)))
     assert roads._keyboard_options(bus, cols, [(1, mid, mid)]) == ([], {})
+
+
+@pytest.mark.parametrize("lang,lines,expected", [
+    ("zh_cn", ["Midspring", "仲春夜之梦2", "已持有"], ("仲春夜之梦2", 0)),
+    ("zh_cn", ["WARP快 车谋杀案复刻"], ("WARP快车", -9)),
+    ("zh_cn", ["WARP快", "车谋杀案"], ("车谋杀案", -5)),
+    ("zh_cn", ["历与作品"], ("刀与作品", -14)),
+    ("zh_cn", ["永劫的锁"], ("永劫的锁", -5)),
+    ("en", ["FAMILY", "recollection"], ("FAMILY recollection", -5)),
+    ("en", ["Family Recollection"], ("Family Recollection", -8)),
+    ("en", [], ("unknown", -5)),
+])
+def test_infinity_title_and_preference_share_one_read(monkeypatch, lang, lines, expected):
+    monkeypatch.setattr(packs.path_manager, "current_language", lang)
+    monkeypatch.setattr(packs.cfg, "set_win_size", 1440)
+    reads = []
+    monkeypatch.setattr(packs.auto, "find_text_element",
+                        lambda _, my_crop, only_text: reads.append(my_crop) or lines)
+    monkeypatch.setattr(packs.auto, "find_language_text", lambda *a: pytest.fail("already read"))
+    zh = {"仲春": 0, "仲春夜": 8, "WARP快车": -9, "刀与作品": -14}
+    assert packs._read_infinity_pack((543, 450), zh, {"family recollection": -8}, -5) == expected
+    assert reads == [(256, 871, 655, 1034)]
+
+
+def test_infinity_keeps_language_detection_and_distinct_railway_retry(monkeypatch):
+    monkeypatch.setattr(packs.path_manager, "current_language", None)
+    monkeypatch.setattr(packs.cfg, "set_win_size", 1440)
+    reads = []
+
+    def detect(zh, en, crop):
+        assert zh and en
+        packs.path_manager.current_language = "zh_cn"
+        return False
+
+    def read(_, my_crop, only_text):
+        reads.append(my_crop)
+        return ["RON", "LV"] if len(reads) == 1 else ["5号线"]
+
+    monkeypatch.setattr(packs.auto, "find_language_text", detect)
+    monkeypatch.setattr(packs.auto, "find_text_element", read)
+    assert packs._read_infinity_pack((1382, 453), {"5号线": -20}, {"ron": 7}, -5) == ("5号线", -20)
+    assert reads == [(1095, 874, 1494, 1037), (1100, 890, 1472, 1004)]
+
+
+@pytest.mark.parametrize("counts,expected", [
+    ([5], [False]), ([0, 5], [False, False]), ([3, 5], [False, True]), ([2, 0, 5], [False, True, False]),
+])
+def test_infinity_waits_for_offers_before_refreshing(monkeypatch, counts, expected):
+    seen, titles, choices, drags = [], [], [], []
+    row = [(543 + i * 421, 450) for i in range(5)]
+    frames = iter(counts)
+
+    def detect(name, **kw):
+        if name.endswith("/theme_pack_features.png"):
+            seen.append(kw.get("take_screenshot"))
+            return list(row[:next(frames)])
+        if name.endswith("/refresh_assets.png"):
+            assert len(titles) == 5
+        return False
+
+    def choose(**kwargs):
+        choices.append(kwargs["pack_names"])
+        return 2, False
+
+    monkeypatch.setattr(packs.path_manager, "current_language", "zh_cn")
+    monkeypatch.setattr(packs.cfg, "set_win_size", 1440)
+    monkeypatch.setattr(packs.theme_list, "get_effective_theme_pack_list", lambda *a: {})
+    monkeypatch.setattr(packs, "read_pack_rewards", lambda *a: [])
+    monkeypatch.setattr(packs, "_read_infinity_pack", lambda p, *a: titles.append(p) or (str(p[0]), -5))
+    monkeypatch.setattr(packs, "auto", SimpleNamespace(
+        check_stop=lambda: None, sleep=lambda _: None, take_screenshot=lambda: True, screenshot=object(),
+        find_element=detect, mouse_drag_down=lambda *a: drags.append(a),
+        click_element=lambda *a, **kw: pytest.fail("unexpected refresh"),
+    ))
+    packs.select_theme_pack(hard_mode=True, floor=12, team_num=2,
+                            expert_advisor=SimpleNamespace(is_enabled=True, choose_theme_pack=choose))
+    assert seen == expected and titles == row
+    assert choices == [[str(x) for x, y in row]] and drags == [row[2]]
 
 
 def test_partial_railway_titles_are_rechecked_before_reward_ties(monkeypatch, tmp_path):

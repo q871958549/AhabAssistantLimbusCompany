@@ -19,16 +19,21 @@ def _pack_title_box(pack, height: int) -> tuple[int, int, int, int]:
             min(round(x + 112 * s), round(2560 * s)), min(round(y + 584 * s), height))
 
 
-def _read_zh_farm_pack(pack, crop, weights, unknown_weight):
-    """Retry an unmatched card on its title band, keeping logo clues if both reads miss."""
-    lines = auto.find_text_element("", my_crop=crop, only_text=True) or []
-    # Preserve the configured keyword order and match within one line, as in
-    # find_language_text. Keep the OCR text so a second full-card read isn't needed.
+def _pack_keyword(lines, weights):
+    """Match configured keys in order, within a single OCR line."""
     normalized = [str(line).replace(" ", "").lower() for line in lines]
     for key, weight in weights.items():
         token = key.replace(" ", "").lower()
         if token and any(token in line for line in normalized):
             return key, weight
+    return None
+
+
+def _read_zh_farm_pack(pack, crop, weights, unknown_weight):
+    """Retry an unmatched card on its title band, keeping logo clues if both reads miss."""
+    lines = auto.find_text_element("", my_crop=crop, only_text=True) or []
+    if match := _pack_keyword(lines, weights):
+        return match
     try:
         result = auto.find_language_text(weights, {}, _pack_title_box(pack, cfg.set_win_size))
         if isinstance(result, TextMatchResult):
@@ -76,6 +81,30 @@ def _read_infinity_title(lines, pack):
     if re.search(r"[一-鿿]|line", alt, re.I):
         return alt
     return title
+
+
+def _read_infinity_pack(pack, zh, en, unknown_weight):
+    """The configured weight and the full title must describe the same card."""
+    crop = _pack_title_box(pack, cfg.set_win_size)
+    language = path_manager.current_language
+    if language in ("zh_cn", "en"):
+        lines = auto.find_text_element("", my_crop=crop, only_text=True) or []
+        match = _pack_keyword(lines, zh if language == "zh_cn" else en)
+    else:
+        # Preserve language discovery and the English-logo guard on first use.
+        result = auto.find_language_text(zh, en, crop)
+        match = (result.text, result.value) if isinstance(result, TextMatchResult) else None
+        lines = auto.find_text_element("", my_crop=crop, only_text=True) or []
+    name, weight = match or ("unknown", unknown_weight)
+    try:
+        title = _read_infinity_title(lines, pack)
+        if title and name == "unknown":
+            weight = next((value for key, value in zh.items() if key and key in title), weight)
+        if title and (name == "unknown" or name in title.lower()):
+            name = title
+    except Exception as exc:
+        log.debug(f"卡包标题补读失败: {exc}")
+    return name, weight
 
 
 def _refresh_count(lines) -> int | None:
@@ -210,15 +239,38 @@ def select_theme_pack(
                     return
             weight_list = []
             pack_name = []
-            if all_theme_pack := auto.find_element(
+            all_theme_pack = auto.find_element(
                 "mirror/theme_pack/theme_pack_features.png",
                 find_type="image_with_multiple_targets",
-                take_screenshot=True,
-            ):
+                take_screenshot=not infinity,
+            )
+            if infinity and all_theme_pack and len(all_theme_pack) < 5:
+                # A partially revealed row still needs the later frame.
+                all_theme_pack = auto.find_element(
+                    "mirror/theme_pack/theme_pack_features.png",
+                    find_type="image_with_multiple_targets",
+                    take_screenshot=True,
+                )
+            if infinity and not all_theme_pack:
+                # The cards can still be sliding into place. Never spend a
+                # refresh before we have seen the offers on this page.
+                loop_count -= 1
+                if loop_count < 0:
+                    back_init_menu()
+                    return
+                if loop_count < 20:
+                    auto.model = "aggressive" if loop_count < 10 else "normal"
+                continue
+            if all_theme_pack:
                 all_theme_pack.sort(key=lambda pos: (pos[0], pos[1]))
                 if floor == 5 and cfg.skip_event_pack:
                     all_theme_pack.pop(0)  # 删除最左边的卡包
                 for pack in all_theme_pack:
+                    if infinity:
+                        name, weight = _read_infinity_pack(pack, theme_pack_list_zh, theme_pack_list_en, unknown_weight)
+                        pack_name.append(name)
+                        weight_list.append(weight)
+                        continue
                     top_left = (
                         max(pack[0] - 210 * scale, 0),
                         max(pack[1] - 60 * scale, 0),
@@ -233,8 +285,6 @@ def select_theme_pack(
                         pack_name.append(name)
                         weight_list.append(weight)
                         continue
-                    if infinity:
-                        crop = _pack_title_box(pack, cfg.set_win_size)
                     result = auto.find_language_text(theme_pack_list_zh, theme_pack_list_en, crop)
                     if isinstance(result, TextMatchResult):
                         theme_pack_weight = result.value
@@ -242,17 +292,10 @@ def select_theme_pack(
                     else:
                         theme_pack_weight = unknown_weight
                         theme_pack_name = "unknown"
-                    if infinity or theme_pack_name == "unknown":
+                    if theme_pack_name == "unknown":
                         try:
                             raw_lines = auto.find_text_element("", my_crop=crop, only_text=True)
-                            title = _read_infinity_title(raw_lines, pack) if infinity else " ".join(raw_lines or [])[:24]
-                            if infinity and theme_pack_name == "unknown" and title:
-                                for key, weight in theme_pack_list_zh.items():
-                                    if key and key in title:
-                                        theme_pack_weight = weight
-                                        break
-                            if title and (theme_pack_name == "unknown" or theme_pack_name in title.lower()):
-                                theme_pack_name = title
+                            theme_pack_name = " ".join(raw_lines or [])[:24] or "unknown"
                         except Exception as exc:
                             log.debug(f"卡包标题补读失败: {exc}")
 
