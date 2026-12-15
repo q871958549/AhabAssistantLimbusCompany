@@ -711,6 +711,44 @@ def test_detect_battle_detail_drawer_bgr_roi_and_empty_frames() -> None:
     assert texts2 == []
 
 
+@pytest.mark.parametrize("scale", [1, .75, .5])
+@pytest.mark.parametrize("case", ["ok", "gray", "dim", "shift", "duplicate", "no stats", "no points", "no tabs"])
+def test_right_sinner_drawer_needs_both_anchored_regions(monkeypatch, scale, case):
+    frame = np.zeros((round(1440 * scale), round(2560 * scale), 3), dtype=np.uint8)
+    tabs = [("总览", 1432), ("技能", 1670), ("E.G.O", 1907), ("理智值", 2144)]
+    for _, x in tabs:
+        frame[round(508 * scale):round(556 * scale), round((x-90)*scale):round((x+90)*scale)] = 22
+        frame[round(508 * scale):round(556 * scale), round((x-10)*scale):round((x+10)*scale)] = 95 if case == "dim" else 209
+    if case == "gray":
+        frame = frame[:, :, 0]
+    calls = []
+
+    def read(roi, **kw):
+        calls.append(roi.shape)
+        if len(calls) == 1:
+            return ["11"], [(40, 80)]
+        if len(calls) == 2:
+            tokens = [name for name, _ in tabs]
+            points = [(round((x - 1290) * scale), round(88 * scale)) for _, x in tabs]
+            if case == "shift":
+                points[0], points[1] = points[1], points[0]
+            if case == "duplicate":
+                tokens.append(tokens[-1])
+                points.append(points[-1])
+            if case == "no tabs":
+                tokens[1] = "确认"
+            return tokens, [] if case == "no points" else points
+        return (["能力值", "伤害" if case == "no stats" else "抗性信息"],
+                [(round(x * scale), round(68 * scale)) for x in (133, 682)])
+
+    monkeypatch.setattr(screen_state_mod, "_safe_ocr", read)
+    matched, texts = screen_state_mod.detect_battle_detail_drawer_bgr(frame)
+    assert matched is (case in ("ok", "gray"))
+    assert ("抗性信息" in texts) is matched
+    if case == "dim":
+        assert len(calls) == 1
+
+
 def test_classify_mirror_screen_returns_battle_detail_drawer(monkeypatch) -> None:
     """classify_mirror_screen 在其余场景全部排除后兜底识别 battle_detail_drawer，且绝不劫持其它场景。"""
     drawer_crop_shape = (576, 1152, 3)

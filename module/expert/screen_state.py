@@ -269,11 +269,47 @@ def has_battle_detail_drawer_markers(texts: Sequence[str]) -> bool:
     return has_companion
 
 
+def _right_sinner_drawer(frame: np.ndarray, ocr_fn) -> list[str]:
+    """A selected ally has tabs on the right and resistance stats at lower left."""
+    h, w = frame.shape[:2]
+    if h < 720 or abs(w / h - 16 / 9) > .02:
+        return []
+    scale = h / 1440
+
+    def crop(x, y, right, bottom):
+        return frame[round(y * scale):round(bottom * scale), round(x * scale):round(right * scale)]
+
+    # Reject ordinary combat and dim overlays before running additional OCR.
+    tabs = {"总览": 1432, "技能": 1670, "E.G.O": 1907, "理智值": 2144}
+    for x in tabs.values():
+        tab = crop(x - 90, 508, x + 90, 556)
+        gray = cv2.cvtColor(tab, cv2.COLOR_BGR2GRAY) if tab.ndim == 3 else tab
+        if not (20 <= gray.mean() <= 80 and .06 <= np.mean(gray > 155) <= .25):
+            return []
+
+    def matches(box, expected, y):
+        tokens, points = _safe_ocr(crop(*box), ocr_fn=ocr_fn)
+        if len(tokens) != len(points):
+            return False
+        for label, x in expected.items():
+            if tokens.count(label) != 1:
+                return False
+            cx, cy = points[tokens.index(label)]
+            if abs(box[0] + cx / scale - x) > 20 or abs(box[1] + cy / scale - y) > 12:
+                return False
+        return True
+
+    stats = {"能力值": 173, "抗性信息": 722}
+    if matches((1290, 444, 2290, 595), tabs, 532) and matches((40, 893, 851, 1016), stats, 961):
+        return [*tabs, *stats]
+    return []
+
+
 def detect_battle_detail_drawer_bgr(
     frame_bgr: np.ndarray | None,
     ocr_fn: Callable[[np.ndarray], Any] | None = None,
 ) -> tuple[bool, list[str]]:
-    """检测左侧详情检查抽屉：裁剪抽屉头部 ROI 后 OCR 并套用确定性标记规则。
+    """先检测左侧敌方详情，再核对右侧角色面板与左下方属性。
 
     ROI 基于 2560x1440 ``stuck_watchdog.png`` 实测：
     ``y: 8%..48%``、``x: 1%..46%`` 可稳定产出
@@ -295,7 +331,10 @@ def detect_battle_detail_drawer_bgr(
         return False, []
 
     texts, _centers = _safe_ocr(crop, ocr_fn=ocr_fn)
-    return has_battle_detail_drawer_markers(texts), texts
+    if has_battle_detail_drawer_markers(texts):
+        return True, texts
+    right = _right_sinner_drawer(frame_bgr, ocr_fn)
+    return bool(right), right or texts
 
 
 def _match_template_presence(
