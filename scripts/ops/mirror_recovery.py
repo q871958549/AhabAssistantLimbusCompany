@@ -392,6 +392,26 @@ def _checkpoint_from(source, mode, team, preset, s, h):
     # selection. Only the interrupted battle itself may support a new wave.
     events = s.get("battle_events")
     last = events[-1] if isinstance(events, list) and events and isinstance(events[-1], dict) else {}
+    # A fallback retry may show TURN 1 just before the absolute deadline.
+    # Keep the last confirmed turn. Only a live, stable TURN 2 may complete
+    # that observation, and only on this same one-wave encounter.
+    beat = h.get("battle") or {}
+    pending_retry = (
+        mode == "endless_15f" and preset == "full_3" and floor >= 11 and pack
+        and s.get("outcome") == "stuck_battle_timeout" and h.get("scene") == "extreme_battle"
+        and re.fullmatch(rf"floor {floor} fallback_turn_submit #\d+", str(h.get("detail", "")))
+        and isinstance(marker, list) and len(marker) == 3 and all(type(n) is int for n in marker)
+        and marker[:2] == [1, 1] and 3 <= marker[2] <= 999 and last.get("floor") == floor
+        and last.get("last_wave_turn") == marker and last.get("deadline_kind") == "hard_limit"
+        and last.get("deadline_reached") is True and last.get("stalled") is True and not last.get("exit_scene")
+        and last.get("hard_limit_remaining_sec") == 0 and not last.get("interrupted_by")
+        and type(last.get("battle_restarts")) is int and last["battle_restarts"] >= 1
+        and last["battle_restarts"] == beat.get("battle_restarts")
+        and last.get("unconfirmed_wave_turn") == beat.get("unconfirmed_wave_turn") == [1, 1, 1]
+        and isinstance(last.get("recent_wave_turns"), list) and last["recent_wave_turns"][-2:] == [marker, [1, 1, 1]]
+        and type(s.get("interrupted_at")) in (float, int) and type(h["last_progress_at"]) in (float, int)
+        and 0 <= s["interrupted_at"] - h["last_progress_at"] <= 180
+    )
     transition = (mode == "endless_15f" and s.get("outcome") == "timeout" and h.get("scene") == "extreme_battle"
                   and last.get("floor") == floor and last.get("interrupted_by") == "cycle_timeout"
                   and last.get("deadline_reached") is False and last.get("last_wave_turn") == marker
@@ -401,6 +421,7 @@ def _checkpoint_from(source, mode, team, preset, s, h):
     return dict(
         source=source.name,
         **({"cycle_playback": True} if transition else {}),
+        **({"pending_retry": True} if pending_retry else {}),
         **(paused or ({"confirmed_pack": pack} if pack else {})),
         **({"event_stop": True} if event_stop else {}),
         **({panel: True} if panel else {}),
@@ -1661,7 +1682,7 @@ def same_battle(info, screen, game_start):
     return screen.get("wave_hint") == f"WAVE {marker[0]}/{marker[1]}"
 
 
-def _battle_hud(path):
+def _battle_hud(path, *, pending_retry=False):
     """The full-screen OCR can keep WAVE and TURN but drop the fraction between them."""
     from PIL import Image
 
@@ -1674,6 +1695,20 @@ def _battle_hud(path):
                 return None
             crop = image.crop((0, 0, round(236 * h / 1440), round(195 * h / 1440)))
             items = _run_ocr_on_image(crop, quiet=False)
+            # On the F13 retry the full header recognized "2" at only 76%.
+            # Require both upright digit crops to agree with the original
+            # token. Never repair an unlabeled, competing or ENEMY reading.
+            if (pending_retry and len(items) == 4
+                    and [r.get("text") for r in items[:3]] == ["WAVE", "1/1", "TURN"]
+                    and all(.90 <= (r.get("score") or 0) <= 1 for r in items[:3])
+                    and items[3].get("text") == "2" and .70 <= (items[3].get("score") or 0) < .90):
+                import numpy as np
+
+                from module.expert.extreme_battle import _read_turn_digits
+
+                tight = crop.convert("L").resize((236, 195)).crop((15, 15, 235, 195))
+                if _read_turn_digits(np.asarray(tight)) == "2":
+                    return "WAVE 1/1", 2
             # The top row fades out between WAVE and ENEMY, while TURN
             # stays bright. A fade is a reason to wait, never wave evidence.
             header = crop.convert("L").resize((236, 195))
@@ -1708,7 +1743,8 @@ def _battle_hud(path):
 def verify_surviving_battle(info, initial, out_dir, display):
     """Confirm missing HUD fields or a single adjacent wave after a cycle cutoff."""
     start = current_game_start()
-    if same_battle(info, initial, start):
+    pending = info.get("pending_retry") is True
+    if same_battle(info, initial, start) and not pending:
         return True
     marker = info.get("last_wave_turn")
     if (not start or start > (info.get("started_at") or 0) or (info.get("modules_before") or 0) < 10
@@ -1721,7 +1757,7 @@ def verify_surviving_battle(info, initial, out_dir, display):
     next_wave = None
     if info.get("cycle_playback") is True and marker[0] < marker[1]:
         next_wave = f"WAVE {marker[0] + 1}/{marker[1]}"
-    if initial.get("wave_hint") not in (None, next_wave):
+    if initial.get("wave_hint") not in (None, next_wave) and not (pending and initial.get("wave_hint") == "WAVE 1/1"):
         return False
     previous = seen_turn = None
     for i in range(1, 7):
@@ -1730,7 +1766,7 @@ def verify_surviving_battle(info, initial, out_dir, display):
         if rc or screen.get("saved_path") != str(path):
             return False
         check_screen(screen)
-        hud = _battle_hud(path)
+        hud = _battle_hud(path, pending_retry=True) if pending else _battle_hud(path)
         if (not hud or screen["scene"] != "battle" or screen.get("floor_hint") not in (None, info["floor"])
                 or (seen_turn is not None and hud[1] != seen_turn)):
             return False
@@ -1746,7 +1782,8 @@ def verify_surviving_battle(info, initial, out_dir, display):
             if not 1 <= hud[1] - marker[2] <= 3:
                 return False
             expected = dict(info, last_wave_turn=[marker[0] + 1, marker[1], hud[1]])
-        elif hud[1] not in (marker[2], marker[2] + 1):
+        elif (hud[1] not in (marker[2], marker[2] + 1)
+              and not (pending and marker[:2] == [1, 1] and marker[2] >= 3 and hud == ("WAVE 1/1", 2))):
             return False
         if not same_battle(expected, dict(screen, wave_hint=hud[0]), start):
             return False

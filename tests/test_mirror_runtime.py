@@ -1408,6 +1408,70 @@ def test_cycle_cutoff_can_observe_one_new_wave_without_overwriting_the_last_turn
     assert info["last_wave_turn"] == [2, 3, 14]
 
 
+@pytest.mark.parametrize("case", [
+    "ok", "hint", "wrong turn", "changing", "other wave", "lost process", "pack", "stale", "different run",
+    "no retry", "previous turn", "heartbeat", "stage timeout", "exit", "normal submit", "wrong total", "other floor",
+])
+def test_pending_fallback_retry_rechecks_two_live_turns_after_a_hard_limit(monkeypatch, tmp_path, case):
+    from scripts.ops.mirror_decisions import DecisionLedger
+
+    book = DecisionLedger(tmp_path)
+    book.record(13, "pack", candidate="充满祝福的嘉年华", refresh=False)
+    book.record(13, "pack_exit", title="充满祝福的嘉年华", left_screen=case != "pack")
+    marker = [1, 2 if case == "wrong total" else 1, 4]
+    first = [1, 1, 1]
+    event = dict(floor=12 if case == "other floor" else 13, last_wave_turn=marker,
+                 recent_wave_turns=[marker, [1, 1, 3] if case == "previous turn" else first],
+                 deadline_kind="stage_timeout" if case == "stage timeout" else "hard_limit",
+                 deadline_reached=True, stalled=True, hard_limit_remaining_sec=0,
+                 exit_scene="mirror_map" if case == "exit" else None,
+                 unconfirmed_wave_turn=first, battle_restarts=0 if case == "no retry" else 3)
+    _checkpoint(tmp_path, mode="endless_15f", max_floor=13, modules_after=None, battle_events=[event],
+                interrupted_at=700 if case == "stale" else 521, outcome="stuck_battle_timeout")
+    write_json(tmp_path / "last_progress.json", dict(
+        floor=13, scene="extreme_battle", started_at=100, last_progress_at=500,
+        detail="floor 13 turn_submit #31" if case == "normal submit" else "floor 13 fallback_turn_submit #31",
+        battle=dict(last_wave_turn=[1, 1, 5] if case == "different run" else marker,
+                    unconfirmed_wave_turn=None if case == "heartbeat" else first,
+                    battle_restarts=event["battle_restarts"])))
+    info = recovery.checkpoint(tmp_path, "endless_15f", 2, "full_3")
+    screen = _live("battle") | dict(floor_hint=None, wave_hint="WAVE 1/1" if case == "hint" else None)
+    starts = iter([80, 81 if case == "lost process" else 80])
+    monkeypatch.setattr(recovery, "current_game_start", lambda: next(starts))
+    monkeypatch.setattr(recovery, "inspect_screen", lambda save_path, **kw: (
+        dict(screen, saved_path=str(save_path)), 0))
+    live = ("WAVE 1/2" if case == "other wave" else "WAVE 1/1", 1 if case == "wrong turn" else 2)
+    reads = iter([live, ("WAVE 1/1", 3) if case == "changing" else live])
+    monkeypatch.setattr(recovery, "_battle_hud", lambda path, **kw: next(reads))
+    accepted = case in ("ok", "hint")
+    assert recovery.verify_surviving_battle(info, screen, tmp_path, ":2") == accepted
+    if accepted:
+        assert list(reads) == [] and info["verified_hud"] == ["WAVE 1/1", 2]
+        assert info["last_wave_turn"] == [1, 1, 4] and info["attempt"] == 1
+
+
+@pytest.mark.parametrize("case", ["ok", "not pending", "weak", "wrong", "unreadable", "enemy", "extra", "header"])
+def test_retry_second_turn_requires_agreement_from_isolated_digits(monkeypatch, tmp_path, case):
+    from PIL import Image
+
+    from module.expert import extreme_battle
+    from scripts.ops import inspect_screen
+
+    shot = tmp_path / "retry.png"
+    Image.new("RGB", (2560, 1440)).save(shot)
+    labels = [dict(text=t, score=.99) for t in ("ENEMY" if case == "enemy" else "WAVE", "1/1", "TURN", "2")]
+    labels[3]["score"] = .67 if case == "weak" else .76
+    if case == "extra":
+        labels.append(dict(text="2", score=.98))
+    if case == "header":
+        labels[1]["score"] = .83
+    monkeypatch.setattr(inspect_screen, "_run_ocr_on_image", lambda *a, **kw: labels)
+    monkeypatch.setattr(extreme_battle, "_read_turn_digits", lambda crop: {
+        "wrong": "3", "unreadable": ""}.get(case, "2"))
+    assert recovery._battle_hud(shot, pending_retry=case != "not pending") == (
+        ("WAVE 1/1", 2) if case == "ok" else None)
+
+
 def test_battle_hud_requires_unambiguous_labeled_rows(monkeypatch, tmp_path):
     from PIL import Image
 
