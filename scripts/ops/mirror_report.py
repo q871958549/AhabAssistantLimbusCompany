@@ -127,6 +127,32 @@ def settlement_timing(run: Path, summary: dict, heartbeat: dict | None = None) -
         return {}
 
 
+def _opening_costs(events: list[dict]) -> list[dict]:
+    """Only a dispatch can link an opening to a clock. Never join actions by floor."""
+    from module.expert.hollow_farm import FELL_BULLET, HOLLOW
+
+    rows = []
+    for index, event in enumerate(events, 1):
+        opening = event.get("farm_opening")
+        if not isinstance(opening, dict):
+            continue
+        floor, ego = opening.get("floor"), opening.get("ego")
+        elapsed, control = event.get("elapsed_sec"), opening.get("elapsed_sec")
+        actions = opening.get("actions")
+        if (type(floor) is not int or type(event.get("floor")) is not int or event["floor"] != floor
+                or not 1 <= floor <= 5 or ego not in (HOLLOW, FELL_BULLET)
+                or (ego == FELL_BULLET and floor < 4)
+                or not all(type(s) in (int, float) and math.isfinite(s) and s >= 0 for s in (control, elapsed))
+                or control > elapsed + .01 or not isinstance(actions, list) or not all(isinstance(a, str) for a in actions)):
+            continue
+        marker = event.get("last_wave_turn")
+        rows.append(dict(battle=index, floor=floor, ego=ego, control_sec=control, battle_sec=elapsed,
+                         actions=actions, interrupted_by=event.get("interrupted_by"),
+                         last_wave_turn=list(marker) if valid_marker(marker) else None,
+                         verified_advances=event.get("verified_advances"), exit_scene=event.get("exit_scene")))
+    return rows
+
+
 def _farm_trial(summary: dict) -> dict:
     from module.expert.hollow_farm import FELL_BULLET, HOLLOW
 
@@ -146,7 +172,9 @@ def _farm_trial(summary: dict) -> dict:
                      and r.get("floor") in (4, 5) for r in rows)
     turn_only = {ego: sum(r.get("action") == "opening_turn_only" and r.get("ego") == ego for r in rows)
                  for ego in (HOLLOW, FELL_BULLET)}
+    openings = _opening_costs(summary.get("battle_events") or [])
     return {**counts, "formation_number": summary.get("formation_number"),
+            **({"openings": openings} if openings else {}),
             **({"opening_turn_only": turn_only} if any(turn_only.values()) else {}),
             **({"fell_shortfalls": shortfalls} if shortfalls else {}),
             **({"duo": duo} if any(duo.values()) else {}),
@@ -227,6 +255,13 @@ def analyze(summary: dict, decisions: list[dict], *, settlement: dict | None = N
         notes.append(f"战斗控制器记录了 {telemetry['defeats']} 次战败，战后人数读取不改变这一结果。")
     trial = _farm_trial(summary)
     if trial:
+        if rows := trial.get("openings"):
+            for ego in dict.fromkeys(row["ego"] for row in rows):
+                attempts = [row for row in rows if row["ego"] == ego]
+                seconds = sum(row["control_sec"] for row in attempts)
+                notes.append(f"{ego}编队有 {len(attempts)} 段首回合操作记录，共 {seconds:.2f} 秒，已包含在战斗计时中。")
+        if summary.get("outcome") == "hollow_unverified":
+            notes.append("困五因界面或队伍未核实而停止，保留现场。中断时长不算通关用时。")
         if openings := trial.get("opening_turn_only"):
             notes.append(f"未显示波次时核实了 {sum(openings.values())} 次首回合，不计为波次推进。")
         if misses := trial.get("fell_shortfalls"):

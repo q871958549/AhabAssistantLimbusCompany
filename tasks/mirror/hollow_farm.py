@@ -105,6 +105,8 @@ class HollowFarm:
         self._prepared = self._fresh_opening = False
         self._sampled: set[str] = set()
         self._playback: tuple[str, float, int] | None = None
+        self._opening_budget = None
+        self._opening: dict = {}
 
     def verify_roster(self) -> None:
         from module.automation import auto
@@ -163,6 +165,8 @@ class HollowFarm:
         self._fresh_opening, self._prepared = self._prepared, False
         self.attempted = False
         self._playback = None
+        self._opening_budget = None
+        self._opening = {}
 
     def track_submission(self) -> None:
         """Sample the first changed submission per E.G.O, without adding a screen read."""
@@ -185,9 +189,29 @@ class HollowFarm:
 
     def play_turn(self, budget: Any) -> bool:
         """One opportunity per encounter. Return True only after submitting the turn."""
-        if self.attempted or not self.ego or not budget:
+        # A second dispatch may see WAVE 1 TURN 1 again. Only prepare()
+        # can authorize another wheel, even when the roster is retained.
+        if self.attempted or not self._fresh_opening or not self.ego or not budget:
             return False
         self.attempted = True
+        self._opening_budget = budget
+        self._opening = dict(floor=self.floor, ego=self.ego, actions=[])
+        start = time.monotonic()
+        try:
+            return self._play_opening(budget)
+        finally:
+            self._opening["elapsed_sec"] = round(time.monotonic() - start, 3)
+
+    def opening_for(self, budget: Any) -> dict | None:
+        if budget is not None and self._opening_budget is budget:
+            return dict(self._opening, actions=list(self._opening["actions"]))
+        return None
+
+    def _note(self, action: str) -> None:
+        self._opening["actions"].append(action)
+        self.record(action, self.floor, self.ego)
+
+    def _play_opening(self, budget: Any) -> bool:
         from module.automation import auto
         from module.expert import extreme_battle as battle
 
@@ -196,24 +220,24 @@ class HollowFarm:
         layout = battle._fielded_layout(frame)
         # A chain battle can display ENEMY or no upper panel instead of WAVE.
         # Only the first dispatch after a verified deployment can use TURN alone.
-        turn_only = (marker is None and self._fresh_opening and not budget.recent_markers
+        turn_only = (marker is None and not budget.recent_markers
                      and not budget.restarts and not budget.advances and not budget._handover_retry
                      and layout == [True] * max(order_for(self.ego))
                      and _opening_without_wave(battle, auto.screenshot, frame, layout))
         if (frame is None or frame.shape[:2] != (1440, 2560)
                 or not (turn_only or first_attempt(marker, layout, self.ego))):
-            self.record("bar_unconfirmed", self.floor, self.ego)
+            self._note("bar_unconfirmed")
             self.capture("bar", frame)
             return False
         width = len(layout)
         if not (battle._compact_lit_gear(frame, 1.0, opening_slots=width)
                 or battle._opening_assignment_visible(frame, width)):
-            self.record("bar_unconfirmed", self.floor, self.ego)
+            self._note("bar_unconfirmed")
             self.capture(f"controls_{self.ego}", frame)
             raise TrialStopped("困五首回合未确认胜率和伤害按钮，保留当前画面")
 
         if turn_only:
-            self.record("opening_turn_only", self.floor, self.ego)
+            self._note("opening_turn_only")
         # Lock in ordinary targeting first. Replacing the lower action happens after Win Rate.
         auto.key_press("p")
         time.sleep(.35)
@@ -229,11 +253,11 @@ class HollowFarm:
             # still needs Yi Sang's base E.G.O and the exact Fell Bullet label.
             if order in ((1, 5), (5, 1)):
                 indices = [order.index(1)]
-                self.record("owner_right" if indices[0] else "owner_left", self.floor, self.ego)
+                self._note("owner_right" if indices[0] else "owner_left")
         for probe, index in enumerate(indices):
             x = round(battle._LATTICE_CENTER_1440 + (index - (len(layout) - 1) / 2) * battle._LATTICE_PITCH_1440)
             battle._long_press_portrait(x, battle._SLOT_PORTRAIT_Y_1440, .65)
-            self.record("wheel_probe", self.floor, self.ego)
+            self._note("wheel_probe")
             time.sleep(.35)
             wheel = battle._safe_color_screenshot(retries=1)
             self.capture(f"wheel_{self.ego}_{index}", wheel)
@@ -253,7 +277,7 @@ class HollowFarm:
                     raise TrialStopped("无法确认已回选牌界面")
                 continue
 
-            self.record("hold_attempt", self.floor, self.ego)
+            self._note("hold_attempt")
             battle._long_press_portrait(*target, .8)
             time.sleep(.4)
             after = battle._safe_color_screenshot(retries=1)
@@ -270,13 +294,13 @@ class HollowFarm:
             # A changed skill graphic is evidence of a change, never proof of corrosion or damage.
             if lower_slot_changed(current, after, x):
                 changed = True
-                self.record("skill_changed", self.floor, self.ego)
+                self._note("skill_changed")
                 battle._ensure_ego_slot_chained(x, 1.0)
             break
         if not self._ready(battle, layout):
             raise TrialStopped("未确认困五选牌界面，停止提交")
         auto.key_press("enter")
-        self.record("submitted", self.floor, self.ego)
+        self._note("submitted")
         if changed:
             self.track_submission()
         return True

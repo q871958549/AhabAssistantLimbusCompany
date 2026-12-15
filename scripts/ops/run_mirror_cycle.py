@@ -67,6 +67,8 @@ def repeated_stall(events: list[dict[str, Any]]) -> bool:
 
 def watch_battles(mirror: Any, events: list[dict[str, Any]], *, on_record=None) -> None:
     """Count one dispatch including any fallback as a single battle."""
+    from tasks.mirror.hollow_farm import TrialStopped
+
     fight = mirror._fight
     interrupted_fight = None
 
@@ -92,14 +94,14 @@ def watch_battles(mirror: Any, events: list[dict[str, Any]], *, on_record=None) 
                     and heartbeat.scene in ("battle", "extreme_battle") and before_seq in (seq, seq + 1)):
                 budget.inherit_retry(previous)
         heartbeat.battle_budget = budget
-        cycle_limit = None
+        dispatch_error = None
         interrupted = False
         try:
             result = fight()
-        except _CycleTimeout as exc:
+        except (_CycleTimeout, TrialStopped) as exc:
             # Mirror credits elapsed time before its post-fight map check. Only
             # an unfinished dispatch needs to be added to the running total.
-            cycle_limit = exc
+            dispatch_error = exc
             if mirror.battle_total_time == before:
                 mirror.battle_total_time += max(0.0, time.time() - budget.started)
                 interrupted = not budget.exit_scene
@@ -125,9 +127,13 @@ def watch_battles(mirror: Any, events: list[dict[str, Any]], *, on_record=None) 
         stalled = budget.expired or (not interrupted and not confirmed and (flagged or (elapsed >= 1200 and updates == 0)))
         if stalled and not budget.expired and not interrupted:
             interrupted_fight = (mirror.floor, heartbeat.progress_seq, budget)
+        trial = getattr(mirror, "farm_strategy", None)
+        opening = trial.opening_for(budget) if trial else None
+        interruption = "hollow_unverified" if isinstance(dispatch_error, TrialStopped) else "cycle_timeout"
         events.append({
             "floor": int(mirror.floor or 0),
             "elapsed_sec": round(elapsed, 2),
+            **({"farm_opening": opening} if opening else {}),
             "progress_updates": updates,
             **budget.evidence(time.time()),
             "recent_wave_turns": budget.recent_markers,
@@ -136,15 +142,15 @@ def watch_battles(mirror: Any, events: list[dict[str, Any]], *, on_record=None) 
             "exit_scene": budget.exit_scene,
             "fallback_recovered": recovered,
             "stalled": stalled,
-            **({"interrupted_by": "cycle_timeout"} if interrupted else {}),
+            **({"interrupted_by": interruption} if interrupted else {}),
         })
         if on_record is not None:
             try:
                 on_record()
             except (OSError, TypeError, ValueError) as exc:
                 logging.warning("未能保存换版前战斗记录，继续保留内存战报 %s", exc)
-        if cycle_limit is not None:
-            raise cycle_limit
+        if dispatch_error is not None:
+            raise dispatch_error
         if repeated_stall(events):
             raise RepeatedBattleStall(f"floor={mirror.floor} consecutive_stalls=2")
         if budget.expired:
@@ -1229,6 +1235,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
                 provisional_summary.update(outcome="hollow_unverified", error_detail=str(exc), max_floor=m.floor,
                                            elapsed_sec=round(time.monotonic() - run_t0, 2))
                 write_json(out_dir / "cycle_summary.json", provisional_summary)
+                review_cycle(out_dir, provisional_summary)
                 return 22
         else:
             res_ok = bool(m.run())

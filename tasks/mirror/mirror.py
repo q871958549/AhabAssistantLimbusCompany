@@ -1326,12 +1326,15 @@ class Mirror:
                     from module.expert.extreme_battle import _detect_screen_phase
 
                     bgr_chk = cv2.cvtColor(np.asarray(auto.screenshot.convert("RGB")), cv2.COLOR_RGB2BGR)
-                    if _detect_screen_phase(bgr_chk, cfg.set_win_size / 1440.0) == "select":
-                        if self._dispatch_fight():
-                            break
-                        continue
+                    selecting = _detect_screen_phase(bgr_chk, cfg.set_win_size / 1440.0) == "select"
                 except Exception:
-                    pass
+                    selecting = False
+                # Only perception can fall through. A stopped battle must leave
+                # its screen intact and reach the same handler as a direct match.
+                if selecting:
+                    if self._dispatch_fight():
+                        break
+                    continue
 
             # 遇到事件
             if skip_pos := auto.find_element("event/skip_assets.png"):

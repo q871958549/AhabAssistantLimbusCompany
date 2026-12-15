@@ -256,7 +256,8 @@ def test_turn_does_not_repress_or_claim_a_cast(monkeypatch, case):
     observed, captures = [], []
     keys, presses = [], []
     monkeypatch.setattr(trial, "time", SimpleNamespace(sleep=lambda seconds: None, monotonic=lambda: 1.0))
-    monkeypatch.setitem(sys.modules, "module.automation", SimpleNamespace(auto=SimpleNamespace(key_press=keys.append)))
+    monkeypatch.setitem(sys.modules, "module.automation", SimpleNamespace(
+        auto=SimpleNamespace(key_press=keys.append, screenshot=None)))
     frame = np.zeros((1440, 2560, 3), np.uint8)
     changed = frame.copy()
     if case != "same":
@@ -287,8 +288,11 @@ def test_turn_does_not_repress_or_claim_a_cast(monkeypatch, case):
     ctrl = trial.HollowFarm(lambda image: rows, lambda action, *a: observed.append(action),
                             lambda label, frame: captures.append(label))
     ctrl.ego = ego
+    ctrl._prepared = True
     ctrl.start_battle()
-    budget = SimpleNamespace(last_marker=None if case == "unknown" else (1, 1, 1))
+    from module.expert.progress_watchdog import BattleTimeBudget
+
+    budget = BattleTimeBudget(0, last_marker=None if case == "unknown" else (1, 1, 1))
     if case == "modal":
         with pytest.raises(trial.TrialStopped):
             ctrl.play_turn(budget)
@@ -305,6 +309,70 @@ def test_turn_does_not_repress_or_claim_a_cast(monkeypatch, case):
     assert "cast" not in observed
     ctrl.sample_playback(frame)
     assert any(tag.startswith("playback_") for tag in captures) == (case in ("boss", "solo"))
+
+
+@pytest.mark.parametrize("ego", [HOLLOW, FELL_BULLET])
+def test_redispatch_needs_another_verified_deployment_even_with_wave_one(monkeypatch, ego):
+    import sys
+    from types import SimpleNamespace
+
+    from module.expert import extreme_battle as battle
+    from tasks.mirror import hollow_farm as trial
+
+    seen = []
+    monkeypatch.setitem(sys.modules, "module.automation", SimpleNamespace(auto=SimpleNamespace(key_press=seen.append)))
+    monkeypatch.setattr(trial, "time", SimpleNamespace(sleep=lambda _: None, monotonic=lambda: 1.))
+    frame = _opening_frame(1 if ego == HOLLOW else 2)
+    monkeypatch.setattr(battle, "_safe_color_screenshot", lambda retries: frame)
+    monkeypatch.setattr(battle, "_long_press_portrait", lambda *a: seen.append("wheel"))
+    monkeypatch.setattr(battle, "_is_ego_wheel_open", lambda *a: (False, ""))
+    ctrl = trial.HollowFarm(lambda _: [], lambda *a: None, lambda *a: None)
+    ctrl.ego, ctrl.floor = ego, 4
+    for prepared in (True, False, True):
+        if prepared:
+            ctrl._prepared = True
+        ctrl.start_battle()
+        budget = SimpleNamespace(last_marker=(1, 1, 1))
+        assert ctrl.play_turn(budget) is prepared
+        assert not ctrl.play_turn(budget)
+        assert seen == (["p", "wheel", "enter"] if prepared else [])
+        seen.clear()
+
+
+def test_fallback_preserves_an_unverified_battle_instead_of_retrying(monkeypatch):
+    from types import SimpleNamespace
+
+    from PIL import Image
+
+    from module.expert import extreme_battle
+    from tasks.mirror import mirror
+    from tasks.mirror.hollow_farm import TrialStopped
+
+    run = object.__new__(mirror.Mirror)
+    run.floor, run.current_floor_start_time, run.LOOP_COUNT = 1, None, 250
+    run._dismiss_battle_defeat_modal = run._try_escape_hidden_encounter = lambda: False
+    attempts = []
+
+    def stop():
+        attempts.append("dispatch")
+        raise TrialStopped("unknown wheel")
+
+    run._dispatch_fight = stop
+    frame = Image.new("L", (64, 36))
+    controller = SimpleNamespace(screenshot=frame, take_screenshot=lambda: frame,
+                                 click_element=lambda *a, **k: False, find_element=lambda *a, **k: False,
+                                 find_text_element=lambda *a, **k: False)
+    monkeypatch.setattr(mirror, "auto", controller)
+    monkeypatch.setattr(mirror, "cfg", SimpleNamespace(floor_3_exit=False, set_win_size=1440))
+    monkeypatch.setattr(mirror, "ImageUtils", SimpleNamespace(get_bbox=lambda _: (), load_image=lambda _: None))
+    monkeypatch.setattr(mirror, "retry", lambda: None)
+    monkeypatch.setattr(mirror, "battle", SimpleNamespace(fail_times=0, identify_keyword_turn=True))
+    monkeypatch.setattr(mirror, "event_handling", SimpleNamespace(
+        check_continue_visible=lambda _: pytest.fail("a battle stop fell through to the event handler")))
+    monkeypatch.setattr(extreme_battle, "_detect_screen_phase", lambda *_: "select")
+    with pytest.raises(TrialStopped, match="unknown wheel"):
+        run.run()
+    assert attempts == ["dispatch"]
 
 
 def _opening_frame(width):
@@ -465,11 +533,13 @@ def test_unknown_opening_controls_stop_without_falling_through_to_a_second_assig
     invalid[1060:1140, 1800:1910] = (23, 110, 248)
     shots = iter([invalid] if stage == "before" else [frame, invalid])
     keys = []
-    monkeypatch.setattr(trial, "time", SimpleNamespace(sleep=lambda seconds: None))
+    monkeypatch.setattr(trial, "time", SimpleNamespace(sleep=lambda seconds: None, monotonic=lambda: 1.))
     monkeypatch.setattr(eb, "_safe_color_screenshot", lambda retries: next(shots))
     monkeypatch.setitem(sys.modules, "module.automation", SimpleNamespace(auto=SimpleNamespace(key_press=keys.append)))
     ctrl = trial.HollowFarm(None, lambda *a: None, lambda *a: None)
     ctrl.ego = HOLLOW
+    ctrl._prepared = True
+    ctrl.start_battle()
     with pytest.raises(trial.TrialStopped):
         ctrl.play_turn(SimpleNamespace(last_marker=(1, 1, 1)))
     assert keys == ([] if stage == "before" else ["p"])
@@ -510,6 +580,94 @@ def test_trial_evidence_only_samples_existing_frames_during_first_changed_submis
     ctrl.sample_playback("other fight")
     assert [shot for _, shot in shots] == ["a", "b", "boss"]
     assert len({n for n, _ in shots}) == 3
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_dispatch_evidence_stays_with_its_battle_and_does_not_swallow_stop(tmp_path, monkeypatch, interrupted):
+    from types import SimpleNamespace
+
+    from scripts.ops import mirror_report as report
+    from scripts.ops import run_mirror_cycle as cycle
+    from tasks.mirror import hollow_farm as trial
+
+    now = 55.
+    monkeypatch.setattr(trial, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(cycle, "time", SimpleNamespace(time=lambda: now))
+    actions, events, snapshots = [], [], []
+    ctrl = trial.HollowFarm(None, lambda a, f, e: actions.append(dict(action=a, floor=f, ego=e)), None)
+    ctrl.floor, ctrl.ego = 5, HOLLOW
+    run = SimpleNamespace(floor=5, progress_heartbeat=SimpleNamespace(progress_seq=1),
+                          battle_total_time=0, farm_strategy=ctrl)
+
+    def probe(budget):
+        nonlocal now
+        ctrl._note("wheel_probe")
+        now += 2.25
+        if interrupted and ctrl.ego == FELL_BULLET:
+            raise trial.TrialStopped("uncertain wheel")
+        ctrl._note("hold_attempt")
+        ctrl._note("skill_changed")
+        ctrl._note("submitted")
+        return True
+
+    def fight():
+        nonlocal now
+        ctrl.start_battle()
+        budget = run._battle_budget
+        budget.observe("1/1", "1", now)
+        ctrl.play_turn(budget)
+        now += 21.
+        budget.observe("1/1", "2", now)
+        budget.exit_scene = "reward_card"
+        run.battle_total_time += now - budget.started
+        return True
+
+    monkeypatch.setattr(ctrl, "_play_opening", probe)
+    run._fight = fight
+    cycle.watch_battles(run, events, on_record=lambda: snapshots.append(len(events)))
+    ctrl._prepared = True
+    assert run._fight()
+    assert run._fight()  # identical floor and turn, but no new deployment
+    ctrl.ego, ctrl._prepared = FELL_BULLET, True
+    if interrupted:
+        with pytest.raises(trial.TrialStopped, match="uncertain wheel"):
+            run._fight()
+    else:
+        assert run._fight()
+    assert snapshots == [1, 2, 3] and "farm_opening" not in events[1]
+    assert run._battle_budget is None and run.progress_heartbeat.battle_budget is None
+    assert run.battle_total_time == (46.5 if interrupted else 67.5)
+    summary = dict(outcome="hollow_unverified" if interrupted else "completed", battle_events=events,
+                   farm_profile="hollow", formation_number=9, lineup_actions=actions, mode="farm_hard",
+                   elapsed_sec=now-55., battle_total_time=run.battle_total_time)
+    review = report.review_cycle(tmp_path, summary)
+    first, last = review["farm_trial"]["openings"]
+    assert (first["battle"], last["battle"]) == (1, 3)
+    assert (first["ego"], last["ego"]) == (HOLLOW, FELL_BULLET)
+    assert first["control_sec"] == last["control_sec"] == 2.25
+    assert first["last_wave_turn"] == [1, 1, 2] and first["battle_sec"] == 23.25
+    assert first["actions"] == ["wheel_probe", "hold_attempt", "skill_changed", "submitted"]
+    assert last["interrupted_by"] == ("hollow_unverified" if interrupted else None)
+    assert last["exit_scene"] == (None if interrupted else "reward_card")
+    assert last["verified_advances"] == int(not interrupted)
+    assert last["actions"] == (["wheel_probe"] if interrupted else first["actions"])
+    assert last["battle_sec"] == (2.25 if interrupted else 23.25)
+    assert any("未核实而停止" in msg for msg in review["review"]) is interrupted
+    assert report.review_cycle(tmp_path, summary, reuse=True)["farm_trial"] == review["farm_trial"]
+
+
+@pytest.mark.parametrize("change", [
+    dict(floor=5), dict(ego="其他"), dict(elapsed_sec=-1), dict(elapsed_sec=12),
+    dict(actions="hold_attempt"), dict(elapsed_sec=float("nan")), dict(elapsed_sec=True),
+])
+def test_operation_costs_do_not_reconstruct_legacy_or_mismatched_battles(change):
+    from scripts.ops.mirror_report import analyze
+
+    opening = dict(floor=4, ego=HOLLOW, actions=["hold_attempt"], elapsed_sec=2.)
+    summary = dict(farm_profile="hollow", lineup_actions=[dict(action="hold_attempt", ego=HOLLOW, floor=4)],
+                   battle_events=[dict(floor=4, elapsed_sec=10.),
+                                  dict(floor=4, elapsed_sec=10., farm_opening=dict(opening, **change))])
+    assert "openings" not in analyze(summary, [])["farm_trial"]
 
 
 def test_review_differentiates_a_hold_and_a_visual_change():
@@ -651,7 +809,7 @@ def test_missing_wave_is_never_fabricated_or_reused(monkeypatch, state):
         team_formation=lambda *a, **kw: pytest.fail("unexpected redeployment"))
     monkeypatch.setitem(sys.modules, "tasks.teams.team_formation", module)
     monkeypatch.setattr(battle, "deployment_portraits", lambda shot: {})
-    monkeypatch.setattr(trial, "time", SimpleNamespace(sleep=lambda s: None))
+    monkeypatch.setattr(trial, "time", SimpleNamespace(sleep=lambda s: None, monotonic=lambda: 1.))
     monkeypatch.setattr(battle, "_safe_color_screenshot", lambda retries: image)
     monkeypatch.setattr(battle, "_long_press_portrait", lambda *a: None)
     monkeypatch.setattr(battle, "_is_ego_wheel_open", lambda *a: (False, ""))
