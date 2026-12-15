@@ -194,6 +194,31 @@ class EventHandling:
             mansion = question == "应该让谁完成？"
             if not affinity.endswith("有利") or not .90 <= float(scores[-1]) <= 1:
                 return None
+            if question == "谁将被派上前去？":
+                # The two icons merge into the affinity line. Accept only
+                # the observed joined layouts, then re-read the printed
+                # names alone. The full heading is never used to pick anyone.
+                pair = "暴食/色欲有利"
+                if len(words) != 2 or not .95 <= float(scores[-1]) <= 1:
+                    return None
+                if affinity == pair:
+                    if not .95 <= float(scores[0]) <= 1:
+                        return None
+                else:
+                    if (affinity not in {"慧暴食/色欲有利", "必餐暴食/色欲有利", "必茗暴食/色饮有利"}
+                            or not .79 <= float(scores[0]) <= 1):
+                        return None
+                    boxes = np.asarray(getattr(result, "boxes", None), dtype=float)
+                    if boxes.shape != (2, 4, 2) or not np.isfinite(boxes).all():
+                        return None
+                    x, y = (boxes[0] / scale).T
+                    if not (210 <= x.min() <= 240 and 635 <= x.max() <= 665
+                            and 48 <= y.min() <= 78 and 106 <= y.max() <= 130):
+                        return None
+                if cls._sinner_intro_pair(frame, scale, question, pair) != pair:
+                    return None
+                clock = cls.intro_clock(screenshot)
+                return (question, pair, clock) if clock is not None else None
             if not mansion and question not in {"应该让谁去呢？", "让谁去交谈？", "让哪位罪人靠近？", "让哪位罪人带上礼物？"}:
                 if question == "让哪位罪人追击？" and (len(words) != 2 or affinity.startswith("必业")):
                     if not cls._pursuit_icons(result, scale):

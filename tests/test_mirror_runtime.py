@@ -3356,6 +3356,50 @@ def test_unnamed_sinner_question_needs_both_readings_and_card(monkeypatch, case)
     assert event_handling.check_question(image) == ((title, pair, 1902) if case in {"ok", "icon"} else None)
 
 
+@pytest.mark.parametrize("case", [
+    "clean", "large", "medium", "small", "wrong_pair", "different", "prefix", "weak", "dim",
+    "purchase", "extra", "misplaced", "bad_boxes", "no_clock", "no_rec", "busy",
+])
+def test_dispatch_question_needs_matching_printed_names_and_timer(monkeypatch, case):
+    import numpy as np
+
+    from module.ocr import ocr
+    from tasks.event import event_handling as e
+
+    frame = np.zeros((1440, 2560), np.uint8)
+    frame[338:378, 1532:2242] = 170 if case != "dim" else 80
+    if case == "busy":
+        frame[555:915, 1500:2200] = 120
+    title, pair = "谁将被派上前去？", "暴食/色欲有利"
+    joined = {"clean": pair, "medium": "必餐"+pair, "small": "必茗暴食/色饮有利",
+              "prefix": "其他"+pair, "purchase": "购买"+pair}.get(case, "慧"+pair)
+
+    def recognize(crop):
+        width = crop.shape[1]
+        if width == 860:
+            boxes = np.zeros((2, 4, 2))
+            boxes[0] = [(225, 62), (649, 62), (649, 121), (225, 121)]
+            if case == "misplaced":
+                boxes[0, :, 0] += 80
+            if case == "bad_boxes":
+                boxes[0, 0, 1] = np.nan
+            score = {"clean": .99, "medium": .799, "weak": .78}.get(case, .85)
+            words = [joined, title] if case != "extra" else ["另选", joined, title]
+            return SimpleNamespace(txts=words, scores=[score]+[.98]*(len(words)-1), boxes=boxes)
+        word = {110: "OREC" if case == "no_rec" else "REC",
+                520: "谁将被派出去？" if case == "different" else title,
+                335: "暴食/嫉妒有利" if case == "wrong_pair" else pair}[width]
+        return SimpleNamespace(txts=[word], scores=[.99])
+
+    monkeypatch.setattr(ocr, "run", recognize)
+    monkeypatch.setattr(type(e), "intro_clock", staticmethod(lambda _: None if case == "no_clock" else 983))
+    expected = (title, pair, 983) if case in ("clean", "large", "medium", "small") else None
+    assert e.check_question(frame) == expected
+    if expected:
+        assert not e.question_advanced(expected, expected)
+        assert e.question_advanced(expected, (title, pair, 1186))
+
+
 @pytest.mark.parametrize("state", [
     "separate", "merged", "token", "wrong_area", "weak", "literal", "bad_box", "joined_elsewhere",
     "missing_rec", "different", "wrong_pair", "busy", "purchase", "missing_time", "extra",
