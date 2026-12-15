@@ -2274,6 +2274,8 @@ class Mirror:
         intro_at = None
         extended_intro = False
         check_selected = False
+        last_result = None
+        result_advanced = False
         prior_question = None
         advanced_page = None
         page_budget = 2
@@ -2438,6 +2440,21 @@ class Mirror:
                 continue
 
             loop_count -= 1
+            # A completed roll can keep blinking indefinitely. Advance the text
+            # once only after two matching scores and at least one triangle.
+            if (check_selected and not result_advanced and loop_count in (23, 22, 21, 6, 5, 4)
+                    and skip_pos and not skip_is_active and not has_first_option and not has_choices_header):
+                result = event_handling.completed_roll(auto.screenshot)
+                if (result and last_result and last_result[0] == iteration - 1
+                        and last_result[1][:2] == result[:2] and 0 < result[2] - last_result[1][2] <= 300
+                        and (result[3] or last_result[1][3])
+                        and not event_handling.pending_sinner_check(auto)
+                        and auto.find_element("event/skip_assets.png", threshold=.81, model="clam")):
+                    result_advanced = True
+                    auto.mouse_click_blank(coordinate=(round(35 * scale), round(315 * scale)), times=1)
+                    log.info("已复核判定成功和翻页标记，推进结果页后重新识别")
+                    continue
+                last_result = (iteration, result) if result else None
             # The REC timer can run indefinitely on the question. The old
             # recovery's blank click revealed the portraits, then Escape
             # immediately covered them. Only a new narration after a choice

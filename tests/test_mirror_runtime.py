@@ -3660,6 +3660,68 @@ def test_bright_dialogue_needs_fixed_prompt_and_two_moving_regions(monkeypatch, 
     assert bool(previous and current and e.question_advanced(previous, current)) == (case == "ok")
 
 
+@pytest.mark.parametrize("case", ["ok", "projected", "weak", "extra", "conflict", "overlay", "margin", "shape", "clock"])
+def test_completed_roll_excludes_unfinished_or_obscured_checks(monkeypatch, case):
+    from PIL import Image
+
+    from module.ocr import ocr
+    from tasks.event import event_handling as e
+
+    image = Image.new("L", (2560, 1440))
+    image.paste(120 if case == "overlay" else 212, (1990, 742, 2110, 780))
+    if case == "margin":
+        image.paste(65, (33, 314, 38, 318))
+    if case == "shape":
+        image.paste(225, (1210, 990, 1250, 1026))
+    panel = ["判定阈值", "结果", "14", "16", "判定成功"]
+    if case == "projected":
+        panel[1:4] = ["预计数值", "14", "4-16"]
+    if case == "conflict":
+        panel[3] = "9"
+    if case == "extra":
+        panel.append("确认")
+    monkeypatch.setattr(ocr, "run", lambda _: SimpleNamespace(txts=panel, scores=[.90 if case == "weak" else .99]*5))
+    monkeypatch.setattr(type(e), "intro_clock", staticmethod(lambda *a, **kw: None if case == "clock" else 5032))
+    assert e.completed_roll(image) == (("14", "16", 5032, False) if case == "ok" else None)
+
+
+@pytest.mark.parametrize("case", ["blink", "lit", "dark", "changed", "frozen", "back", "gap", "pending", "missing"])
+def test_roll_advance_uses_one_blank_after_two_matching_frames(monkeypatch, case):
+    from tasks.mirror import mirror
+
+    run = object.__new__(mirror.Mirror)
+    run.floor, run.progress_heartbeat, run.defense_for_solo = 2, None, False
+    run.event_total_time = run.event_times = 0
+    frames, clicks = [], []
+
+    def find(name, **kw):
+        if name == "event/perform_the_check_feature_assets.png":
+            return len(frames) == 1
+        if name == "event/skip_assets.png":
+            return (2264, 1296)
+        return name == "mirror/road_in_mir/legend_assets.png" and len(frames) == 29
+
+    def completed(_):
+        i = len(frames)
+        if case == "missing":
+            return None
+        stamp = {"frozen": 5, "back": 500-i, "gap": i*400}.get(case, i*15)
+        lit = case != "dark" and (case != "blink" or i == 9)
+        return "14", "17" if case == "changed" and i % 2 else "16", stamp, lit
+
+    monkeypatch.setattr(mirror, "auto", SimpleNamespace(
+        find_element=find, screenshot=object(), mouse_to_blank=lambda **kw: None, click_element=lambda *a, **kw: False,
+        mouse_click_blank=lambda **kw: clicks.append((len(frames), kw))))
+    monkeypatch.setattr(mirror.cfg, "set_win_size", 1440)
+    monkeypatch.setattr(mirror, "retry", lambda: frames.append(True))
+    monkeypatch.setattr(mirror.event_handling, "decision_event_handling", lambda: True)
+    monkeypatch.setattr(mirror.event_handling, "pending_sinner_check", lambda _: case == "pending")
+    monkeypatch.setattr(mirror.event_handling, "completed_roll", completed)
+    monkeypatch.setattr(run, "_is_event_skip_button_active", lambda *a: False)
+    run.event_handling()
+    assert clicks == ([(9, {"coordinate": (35, 315), "times": 1})] if case in ("blink", "lit") else [])
+
+
 @pytest.mark.parametrize("stage", ["panel", "map", "battle", "result", "unverified", "missing_skip", "disconnected"])
 def test_event_deadline_checks_a_single_fresh_frame_without_submitting(monkeypatch, stage):
     from tasks.mirror import mirror

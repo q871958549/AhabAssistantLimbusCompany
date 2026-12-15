@@ -330,21 +330,14 @@ class EventHandling:
 
         if crop(1400, 185, 2390, 1100).max() >= 20:
             return None
-        arrow = crop(1210, 990, 1250, 1026)
-        if arrow.ndim == 3:
-            arrow = cv2.cvtColor(arrow, cv2.COLOR_RGB2GRAY)
-        mask = cv2.resize(arrow, (40, 36)) > 150
-        y, x = np.indices(mask.shape)
-        expected = (y >= 6) & (y < 30) & (np.abs(x - 19.5) <= (30 - y) * .6)
-        # Pixel rounding at 1080p can move the cue vertically by one row.
-        triangle = min(np.count_nonzero(mask ^ np.roll(expected, dy, axis=0)) for dy in (0, -1, 1)) <= 70
+        triangle = cls._page_marker(crop(1210, 990, 1250, 1026))
+        if triangle is None:
+            return None
         # The chicken dance page ends with six dots. Its triangle blinks.
         # Its REC timer kept running for 30s and returning to the lobby
         # restarted the same page. Never generalize this to unfinished text.
         ellipsis = cls._dance_ellipsis(crop(563, 905, 622, 955))
         if not triangle:
-            if mask.any():
-                return None
             if not ellipsis and not cls._needle_layout(crop(139, 666, 1196, 1010)):
                 return None
         panel = crop(139, 642, 1196, 1010)
@@ -372,6 +365,52 @@ class EventHandling:
             return None
         clock = cls.intro_clock(screenshot)
         return (text, "narration", clock) if clock is not None else None
+
+    @staticmethod
+    def _page_marker(arrow):
+        """True for the triangle, False for its dark phase, None for another shape."""
+        if arrow.ndim == 3:
+            arrow = cv2.cvtColor(arrow, cv2.COLOR_RGB2GRAY)
+        mask = cv2.resize(arrow, (40, 36)) > 150
+        if not mask.any():
+            return False
+        y, x = np.indices(mask.shape)
+        expected = (y >= 6) & (y < 30) & (np.abs(x - 19.5) <= (30 - y) * .6)
+        # Pixel rounding at 1080p can move the cue vertically by one row.
+        if min(np.count_nonzero(mask ^ np.roll(expected, dy, axis=0)) for dy in (0, -1, 1)) <= 70:
+            return True
+        return None
+
+    @classmethod
+    def completed_roll(cls, image):
+        """Identify a lit success panel with the actual roll, never a projected range."""
+        from module.ocr import ocr
+
+        if not isinstance(image, Image.Image) or image.height < 720 or abs(image.width / image.height - 16 / 9) > .02:
+            return None
+
+        def crop(*box):
+            return np.asarray(image.crop(tuple(round(n * image.height / 1440) for n in box)).convert("L"))
+
+        if crop(22, 298, 71, 348).max() >= 20 or (crop(1980, 716, 2175, 817) > 184).mean() < .02:
+            return None
+        marker = cls._page_marker(crop(1210, 990, 1250, 1026))
+        if marker is None:
+            return None
+        try:
+            panel = ocr.run(crop(1510, 720, 2232, 1076))
+            words, scores = panel.txts, panel.scores
+            if (words is None or scores is None or len(words) != 5 or len(scores) != 5
+                    or words[1] != "结果" or words[4] != "判定成功"
+                    or not re.fullmatch("判定[阈闻阅闯]?值", words[0])
+                    or not all(re.fullmatch("[1-9][0-9]?", s) for s in words[2:4])
+                    or not all(.95 <= float(scores[i]) <= 1 for i in (1, 3, 4))
+                    or not .80 <= float(scores[2]) <= 1 or int(words[3]) < int(words[2])):
+                return None
+        except (AttributeError, TypeError, ValueError, RuntimeError, cv2.error):
+            return None
+        clock = cls.intro_clock(image, result=True)
+        return (words[2], words[3], clock, marker) if clock is not None else None
 
     @staticmethod
     def _needle_layout(patch):
