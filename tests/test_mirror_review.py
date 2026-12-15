@@ -2129,6 +2129,117 @@ def test_retry_board_verifies_normal_unlit_gear_and_both_button_positions(monkey
     assert not eb._unlit_retry_board(None, scale)
 
 
+@pytest.mark.parametrize("second", ["dim", "lit", "missing", "drawer", "trial", "lowered"])
+def test_manual_chain_does_not_submit_an_unassigned_gear(monkeypatch, second):
+    import numpy as np
+
+    from module.expert import extreme_battle as eb
+    from module.expert import screen_state as ss
+
+    actions = []
+    monkeypatch.setattr(eb, "time", SimpleNamespace(sleep=lambda _: None))
+    monkeypatch.setattr(eb, "auto", SimpleNamespace(input_handler=SimpleNamespace(key_press=actions.append)))
+    monkeypatch.setattr(eb, "_detect_screen_phase", lambda *args, **kw: "select")
+    dark, next_frame = [np.zeros((48, 64, 3), np.uint8) for _ in range(2)]
+    frames = iter([dark, next_frame if second != "missing" else None])
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **kwargs: next(frames))
+    monkeypatch.setattr(eb, "_dismiss_battle_detail_drawer_if_present", lambda *_: False)
+    monkeypatch.setattr(ss, "detect_battle_detail_drawer_bgr", lambda f: (second == "drawer" and f is next_frame, []))
+    monkeypatch.setattr(ss, "trial_status_layout", lambda f: second == "trial" and f is next_frame)
+    monkeypatch.setattr(eb, "lowered_six_targets", lambda f, s: second == "lowered" and f is next_frame)
+    monkeypatch.setattr(eb, "_detect_orange_gear_center", lambda *a: (1837, 1244))
+    monkeypatch.setattr(eb, "_unlit_retry_board", lambda f, s: f is dark or second == "dim")
+    if second == "lit":
+        assert eb._manual_chain_ready(1.0)
+    else:
+        assert not eb._submit_battle_turn(1.0, preserve_manual_chain=True)
+    assert not actions and list(frames) == []
+
+
+@pytest.mark.parametrize("second", ["pending", "departed", "unverified"])
+def test_pending_frame_is_reused_only_on_confirmed_failed_departure(monkeypatch, second):
+    from module.expert import extreme_battle as eb
+
+    captures, actions = [], []
+    final = object()
+    frames = iter([object(), object(), final])
+    states = iter(["select", "pending", second])
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **kw: next(frames))
+    monkeypatch.setattr(eb, "_manual_chain_ready", lambda scale: True)
+    monkeypatch.setattr(eb, "_submission_state", lambda *args, **kw: next(states))
+    monkeypatch.setattr(eb, "_click_winrate_and_start", lambda *args, **kw: actions.append("gear"))
+    monkeypatch.setattr(eb, "auto", SimpleNamespace(input_handler=SimpleNamespace(key_press=actions.append)))
+    monkeypatch.setattr(eb, "time", SimpleNamespace(sleep=lambda _: None))
+    result = eb._submit_battle_turn(1, same_turn_streak=3, preserve_manual_chain=True, on_pending=captures.append)
+    assert result == (second == "departed") and actions == ["return", "gear"]
+    assert captures == ([final] if second == "pending" else [])
+    assert list(frames) == []
+
+
+@pytest.mark.parametrize("case", [
+    "winrate", "damage", "wrong owner", "guide", "trial", "no template", "moved", "no card",
+    "wrong labels", "drawer", "press only", "stale orange",
+])
+def test_f12_dim_five_actions_only_allow_verified_reassignment(monkeypatch, case):
+    import numpy as np
+
+    from module.expert import extreme_battle as eb
+    from module.expert import screen_state as ss
+
+    board = np.zeros((1440, 2560, 3), np.uint8)
+    for y in (1090, 1170):
+        board[y-5:y+5, 1813:1911] = (106, 198, 251)
+    actions = []
+    monkeypatch.setattr(eb, "auto", SimpleNamespace(mouse_click=lambda *p: actions.append(p)))
+    monkeypatch.setattr(eb, "time", SimpleNamespace(sleep=lambda *_: None))
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **kw: board)
+    monkeypatch.setattr(eb, "_detect_orange_gear_center", lambda *_: (1865, 1138) if case == "stale orange" else None)
+    monkeypatch.setattr(eb, "_fielded_bar", lambda *_: (2, 5) if case == "wrong owner" else (1, 5))
+    monkeypatch.setattr(ss, "guided_winrate_target", lambda *_: (12, 24) if case == "guide" else None)
+    monkeypatch.setattr(ss, "trial_status_layout", lambda *_: case == "trial")
+    monkeypatch.setattr(ss, "detect_battle_detail_drawer_bgr", lambda *_: (case == "drawer", []))
+    monkeypatch.setattr(ss, "_safe_ocr", lambda img: (
+        ["胜率", "重试" if case == "wrong labels" else "伤害"], [(96, 90), (96, 170)]))
+
+    def match(frame, file, **kw):
+        if "gear_right" in file:
+            pt = None if case == "no template" else (1678, 1198 if case == "moved" else 1100)
+        else:
+            pt = None if case == "no card" else (1801, 1128)
+        return bool(pt), .96 if pt else 0, pt
+
+    monkeypatch.setattr(ss, "_match_template_presence", match)
+    allowed = case in ("winrate", "damage", "stale orange")
+    result = eb._click_winrate_and_start(1, use_damage=case == "damage", click_winrate=case != "press only",
+                                         press_start=False)
+    assert result == allowed
+    assert actions == [(340, 110)] + ([(1862, 1170 if case == "damage" else 1090)] if allowed else [])
+    if allowed:
+        monkeypatch.setattr(eb, "_dismiss_battle_detail_drawer_if_present", lambda *_: False)
+        assert not eb._manual_chain_ready(1)
+        assert eb._submission_state(board, 1, verify_only=True) == "pending"
+        assert not eb._click_winrate_and_start(1, click_winrate=False)
+
+
+def test_record_pending_assignment_has_only_attempt_metadata(monkeypatch, tracked_extreme):
+    import numpy as np
+
+    eb = tracked_extreme.eb
+    records = []
+    advisor = SimpleNamespace(record_stage=lambda stage, meta, screenshot: records.append(
+        (stage, meta, screenshot.getpixel((0, 0)))))
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **kw: pytest.fail("unexpected extra capture"))
+    before = np.full((48, 64, 3), [5, 19, 35], dtype=np.uint8)
+    after = before.copy()
+    after[0, 0] = (13, 14, 15)
+    row = dict(turn=3, wave="1/1", game_turn="2", ego_equipped=[882.0])
+    eb._record_pending_assignment(advisor, 12, row, before, after)
+    assert [r[0] for r in records] == ["battle_assigned_f12", "battle_pending_f12"]
+    assert [r[2] for r in records] == [(35, 19, 5), (15, 14, 13)]
+    assert all(r[1] == dict(selection=3, wave="1/1", game_turn="2", ego_slots=[882.0]) for r in records)
+    assert not tracked_extreme.actions
+
+
 @pytest.mark.parametrize("case", ["ok", "stale", "missing", "moved", "modal", "unconfirmed"])
 def test_false_lowered_retry_requires_two_fresh_boards_after_confirm(monkeypatch, tracked_extreme, case):
     import numpy as np

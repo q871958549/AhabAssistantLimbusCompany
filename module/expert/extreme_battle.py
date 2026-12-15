@@ -2708,6 +2708,35 @@ def _assignment_target(
     return matches[0] if len(matches) == 1 else None
 
 
+def _dim_solo_controls(frame: np.ndarray | None, scale: float) -> bool:
+    """F12: one survivor with four bonus actions, a dark gear and two stacked controls."""
+    from module.expert.screen_state import _match_template_presence
+
+    if (not isinstance(frame, np.ndarray) or frame.dtype != np.uint8 or scale < .5
+            or frame.ndim != 3 or frame.shape[2] != 3
+            or frame.shape[0] < 1408 * scale or frame.shape[1] < 2076 * scale):
+        return False
+    # The exact same frame gave (1678, 1100) at 1440p and (1677, 1099)
+    # at 1080p after normalization. An alternate control style centres at 1682.
+    def matches(name: str, box: tuple[int, int, int, int], x: int, y: int, threshold: float) -> bool:
+        point = _match_template_presence(
+            frame, f"assets/images/default/share/battle/{name}.png",
+            threshold=threshold, roi=tuple(round(n * scale) for n in box),
+        )[2]
+        return bool(point and abs(point[0] / scale - x) <= 7 and abs(point[1] / scale - y) <= 7)
+
+    if (not matches("gear_right", (1596, 1010, 1786, 1220), 1680, 1097, .92)
+            or not matches("win_rate_card", (1776, 1040, 1826, 1216), 1801, 1128, .70)
+            or _fielded_bar(frame) != (1, 5)):
+        return False
+    for y in (1090, 1170):
+        label = frame[round((y-26)*scale):round((y+26)*scale), round(1813*scale):round(1911*scale)]
+        ink = cv2.inRange(label, (50, 135, 207), (181, 232, 255))
+        if not .10 <= cv2.countNonZero(ink) / ink.size <= .38:
+            return False
+    return True
+
+
 def _click_winrate_and_start(
     scale: float,
     *,
@@ -2718,7 +2747,12 @@ def _click_winrate_and_start(
     """鼠标直点『胜率/伤害』并可选点『START 齿轮』，绕过 Focused Encounter 或 X11 失焦下的 P+Enter 死锁。
     当 click_winrate=False 时，跳过胜率/伤害点击，直接点击 START 齿轮并回车，保护人工切链与 E.G.O 槽位。
     """
-    from module.expert.screen_state import _match_template_presence, guided_winrate_target
+    from module.expert.screen_state import (
+        _match_template_presence,
+        detect_battle_detail_drawer_bgr,
+        guided_winrate_target,
+        trial_status_layout,
+    )
 
     # The extreme loop captures BGR frames directly. auto.find_element would
     # instead search auto.screenshot, which can still be from a prior turn.
@@ -2732,6 +2766,18 @@ def _click_winrate_and_start(
     auto.mouse_click(int(round(340 * scale)), int(round(110 * scale)))
     time.sleep(0.15)
     cur_frame = _safe_color_screenshot(retries=1)
+    if _dim_solo_controls(cur_frame, scale):
+        # Reassign only. A fresh, lit bar must be seen by the caller before Enter.
+        if (press_start or not click_winrate or trial_status_layout(cur_frame)
+                or guided_winrate_target(cur_frame) is not None or detect_battle_detail_drawer_bgr(cur_frame)[0]):
+            return False
+        target = _assignment_target(cur_frame, scale, use_damage=use_damage, card=None,
+                                    gear=(round(1686 * scale), round(1121 * scale)))
+        if target is None:
+            return False
+        auto.mouse_click(*target)
+        time.sleep(.55)
+        return True
     gear_center = _detect_orange_gear_center(cur_frame, scale)
     if cur_frame is None or gear_center is None or guided_winrate_target(cur_frame) is not None:
         return False
@@ -2782,6 +2828,8 @@ def _submission_state(frame: np.ndarray | None, scale: float, *, verify_only: bo
     # it, then let the main loop reacquire the board before another input.
     if _dismiss_battle_detail_drawer_if_present(frame, scale):
         return "unverified"
+    if _dim_solo_controls(frame, scale):
+        return "pending" if verify_only else "unverified"
     if verify_only:
         # After the last input we only need to check whether START vanished.
         # Do not consume the next phase or use missing button text as success.
@@ -2826,17 +2874,19 @@ def _lowered_controls(frame, scale):
 
 
 def _unlit_retry_board(frame, scale):
-    """Verify an unassigned seven-person board after a confirmed defeat retry."""
+    """Verify an unassigned seven-person board independently of the orange mask."""
     from module.expert.screen_state import _safe_ocr, guided_winrate_target, trial_status_layout
 
     # With the mouse over the skill under the old Confirm button, orange
     # portrait pixels can put the estimated gear at y=1230 instead of 1096.
     # Require the actual template, both labels and both ends of the roster.
-    if (not isinstance(frame, np.ndarray) or frame.ndim != 3 or _fielded_bar(frame) != (7, 7)
-            or trial_status_layout(frame) or guided_winrate_target(frame) is not None or _aim_at_probe(frame, scale)):
+    if not isinstance(frame, np.ndarray) or frame.ndim != 3:
         return False
     gear = _unlit_battle_gear(frame, scale)
     if not gear or abs(gear[0] / scale - 1830) > 8 or abs(gear[1] / scale - 1096) > 8:
+        return False
+    if (_fielded_bar(frame) != (7, 7) or trial_status_layout(frame)
+            or guided_winrate_target(frame) is not None or _aim_at_probe(frame, scale)):
         return False
     panel = frame[round(1010 * scale):round(1220 * scale), round(1940 * scale):round(2110 * scale)]
     texts, centers = _safe_ocr(panel)
@@ -2966,16 +3016,21 @@ def _manual_chain_ready(scale: float) -> bool:
     if frame is None or trial_status_layout(frame) or lowered_six_targets(frame, scale):
         return False
     dismissed = _dismiss_battle_detail_drawer_if_present(frame, scale)
-    if not dismissed and _detect_orange_gear_center(frame, scale) is not None:
+    # On the seven-slot board a portrait glow at (1837, 1244) passed the
+    # orange mask while the real START gear at (1830, 1096) was still dark.
+    if (not dismissed and _detect_orange_gear_center(frame, scale) is not None
+            and not _dim_solo_controls(frame, scale) and not _unlit_retry_board(frame, scale)):
         return True
 
     # Enemy targeting can open its details over an already prepared chain.
     # Recheck without clicking, sending a second Escape, or reselecting skills.
     time.sleep(0.25)
     restored = _safe_color_screenshot(retries=1)
-    if restored is None or detect_battle_detail_drawer_bgr(restored)[0]:
+    if (restored is None or trial_status_layout(restored) or lowered_six_targets(restored, scale)
+            or detect_battle_detail_drawer_bgr(restored)[0]):
         return False
-    if _detect_orange_gear_center(restored, scale) is None:
+    if (_detect_orange_gear_center(restored, scale) is None or _dim_solo_controls(restored, scale)
+            or _unlit_retry_board(restored, scale)):
         return False
     return _detect_screen_phase(restored, scale, check_victory_ocr=False) == "select"
 
@@ -2985,6 +3040,7 @@ def _submit_battle_turn(
     *,
     same_turn_streak: int = 0,
     preserve_manual_chain: bool = False,
+    on_pending: Callable[[np.ndarray], None] | None = None,
 ) -> bool:
     """提交本回合动作并返回是否真正离开选牌界面（橙色齿轮消失）。
     - 若 Enter 未离开选牌界面，自动回退鼠标点选胜率/伤害 + START 齿轮；
@@ -3025,17 +3081,36 @@ def _submit_battle_turn(
                 click_winrate=allow_winrate,
             )
     time.sleep(1.8)
-    state = _submission_state(_safe_color_screenshot(retries=1), scale, verify_only=True)
-    if state == "departed":
-        return True
+    last_check = _safe_color_screenshot(retries=1)
+    state = _submission_state(last_check, scale, verify_only=True)
     if state == "pending" and same_turn_streak >= 3:
         # Confirm the final strike on a second frame without another input.
         time.sleep(0.6)
-        return _submission_state(_safe_color_screenshot(retries=2), scale, verify_only=True) == "departed"
-    return False
+        last_check = _safe_color_screenshot(retries=2)
+        state = _submission_state(last_check, scale, verify_only=True)
+    if state == "pending" and on_pending is not None and last_check is not None:
+        on_pending(last_check)
+    return state == "departed"
 
 
 _ORIG_SUBMIT_BATTLE_TURN = _submit_battle_turn
+
+
+def _record_pending_assignment(
+    advisor: Any, floor: int, row: dict[str, Any], before: np.ndarray, after: np.ndarray,
+) -> None:
+    """Keep existing frames for diagnosis. The E.G.O list only describes attempted changes."""
+    from PIL import Image
+
+    for stage, image in (("assigned", before), ("pending", after)):
+        try:
+            advisor.record_stage(
+                f"battle_{stage}_f{floor}",
+                dict(selection=row["turn"], wave=row["wave"], game_turn=row["game_turn"], ego_slots=row["ego_equipped"]),
+                screenshot=Image.fromarray(cv2.cvtColor(image, cv2.COLOR_BGR2RGB)),
+            )
+        except (OSError, ValueError, TypeError, cv2.error) as exc:
+            log.debug(f"选牌记录未保存: {exc}")
 
 
 def _handle_mid_battle_event_if_present() -> bool:
@@ -3117,6 +3192,7 @@ def run_extreme_battle(
 
     same_game_turn_streak = 0
     submit_failed_streak = 0
+    pending_recorded = False
     ended_cleanly = False
     retry_sent = False
     retry_confirmed = False
@@ -4312,7 +4388,17 @@ def run_extreme_battle(
         check_deadline()
         eff_streak = max(same_game_turn_streak, submit_failed_streak)
         if _submit_battle_turn is _ORIG_SUBMIT_BATTLE_TURN:
-            submitted = _submit_battle_turn(scale, same_turn_streak=eff_streak, preserve_manual_chain=preserve_chain)
+            pending = []
+            trace = (not pending_recorded and ego_equipped and summary.floor >= 11 and turn_budget is not None
+                     and getattr(cfg, "experimental_record_keyframes", False)
+                     and callable(getattr(advisor, "record_stage", None)))
+            submitted = _submit_battle_turn(
+                scale, same_turn_streak=eff_streak, preserve_manual_chain=preserve_chain,
+                on_pending=pending.append if trace else None,
+            )
+            if pending:
+                pending_recorded = True
+                _record_pending_assignment(advisor, summary.floor, summary.turn_logs[-1], assigned_frame, pending.pop())
         else:
             try:
                 submitted = _submit_battle_turn(scale, same_turn_streak=eff_streak, preserve_manual_chain=preserve_chain)
