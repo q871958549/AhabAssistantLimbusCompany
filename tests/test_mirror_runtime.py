@@ -1684,6 +1684,105 @@ def test_enemy_counter_is_never_used_as_evidence_of_a_wave(monkeypatch, tmp_path
     assert info.get("verified_hud") == (["WAVE 1/1", 31] if valid else None)
 
 
+@pytest.mark.parametrize("fault", [
+    None, "game", "receipt", "subsequent", "later", "history", "price", "stop", "pack", "balance",
+    "second", "reconnecting", "other_runner", "modal", "intervening", "landing",
+])
+def test_timed_out_shop_requires_unchanged_special_shelf_and_never_credits_heal(tmp_path, monkeypatch, fault):
+    import os
+
+    from scripts.ops.mirror_decisions import compact_decisions
+
+    source = tmp_path / "loop" / "run_20261215_213601"
+    target = source.parent / "run_20261215_235557"
+    source.mkdir(parents=True)
+    target.mkdir()
+    if fault == "intervening":
+        (source.parent / "run_20261215_235556").mkdir()
+    pack = "明后贯穿而来之楔"
+    visit = dict(entry=2655, exit=None, returned=False, unconfirmed=1,
+                 unconfirmed_actions=[dict(kind="party_heal", before=2331, after=None)],
+                 debits=[dict(kind="skill_replacement", before=2655, cost=84, after=2571),
+                         dict(kind="skill_replacement", before=2571, cost=240, after=2331)])
+    extra = dict(entry=2331, exit=None, returned=False, unconfirmed=0, debits=[])
+    if fault == "receipt":
+        visit["unconfirmed_actions"][0]["kind"] = "purchase"
+    if fault == "price":
+        visit["debits"][0]["cost"] -= 1
+    if fault == "subsequent":
+        extra["entry"] -= 100
+    row = dict(floor=8, packs=[dict(refresh=False, candidate=pack)], pack_exit=dict(title=pack, left_screen=True),
+               routes=[dict(direction="M", path=["shop"], enter_clicked=True)], shops=[visit, extra])
+    write_json(source / "floor_decisions.json", dict(version=1, run=source.name, floors=[row]))
+    outcome = "stuck_stale_heartbeat"
+    _checkpoint(source, mode="endless_15f", outcome=outcome, modules_after=None, entry_starlight=1221,
+                interrupted_at=1000, max_floor=8, stalled_scene="shop", floor_decisions=compact_decisions(source))
+    beat = dict(scene="shop", floor=8, progress_seq=50, started_at=100,
+                last_progress_at=500, modules_before=87, detail="buy_gifts pass 1")
+    write_json(source / "last_progress.json", beat)
+    write_json(tmp_path / "latest_progress.json", {} if fault == "later" else beat)
+    path = source / "stuck_watchdog.png"
+    path.touch()
+    os.utime(path, (1001, 1001))
+    write_json(source / "handoff_packet.json", dict(mode="endless_15f", outcome=outcome, timestamp=1000,
+               max_floor=8, last_progress=dict(beat, is_stale=True), forensic_image_path=str(path)))
+    monkeypatch.setattr(recovery, "current_game_start", lambda: 101 if fault == "game" else 50)
+    old, first, second = _sold_shelf(), _sold_shelf(), _sold_shelf()
+    for shelf in (old, first, second):
+        shelf["ocr_items"][-2]["cx"] = 1249
+    old["source"] = "offline_image"
+    old["ocr_items"].append(dict(text="CONNECTING", cx=2250, cy=140))
+    if fault == "history":
+        old["ocr_items"][-1]["text"] = "购买"
+    monkeypatch.setattr(recovery, "inspect_screen", lambda **kw: (old, 0))
+    if fault in ("game", "receipt", "subsequent", "history", "price", "later"):
+        with pytest.raises(recovery.RecoveryDenied):
+            recovery.checkpoint(source, "endless_15f", 2, "full_3")
+        return
+    info = recovery.checkpoint(source, "endless_15f", 2, "full_3")
+    assert info["skip_skill_floor"] == 8 and "paid_shop_balance" not in info
+    menu, dialog = _infinity_screen(), _infinity_screen(dialog=True)
+    for frame in (menu, dialog):
+        frame["ocr_items"][3]["text"] = "1221"
+        frame["ocr_items"][4]["text"] = "黎" + pack + "[INFINITY]"
+    if fault == "pack":
+        dialog["ocr_items"][4]["text"] = pack + "[INFINITY]"
+    if fault == "balance":
+        first["ocr_items"][-3]["text"] = "2231"
+    if fault == "second":
+        second["ocr_items"][-2]["cx"] = 1558
+    if fault == "reconnecting":
+        second["ocr_items"].append(old["ocr_items"][-1])
+    if fault == "other_runner":
+        second["processes"]["ops_runners"].append(456)
+    if fault == "modal":
+        second["ocr_items"].append(dict(text="确认", cx=1430, cy=1000))
+    if fault == "landing":
+        first = _live("battle", "WAVE") | {"wave_hint": 1}
+    frames = iter([_live("lobby"), menu, dialog, first, second])
+    monkeypatch.setattr(recovery, "inspect_screen", lambda **kw: (next(frames), 0))
+    from PIL import Image
+    for name in ("lobby_before.png", "recover_lobby.png"):
+        Image.new("RGB", (2, 2)).save(target / name)
+    clicks = []
+    auto = SimpleNamespace(take_screenshot=lambda: True, find_element=lambda *a, **kw: True,
+                           click_element=lambda t, **kw: clicks.append(t) or True,
+                           sleep=lambda n: None, mouse_click=lambda *xy: clicks.append(xy), mouse_to_blank=lambda: None)
+    def enter():
+        values = iter([87, 86 if fault == "stop" else 87])
+        recovery.enter_save(auto, info, target, ":2", read_resources=lambda image: (next(values),))
+    if fault:
+        with pytest.raises(recovery.RecoveryDenied):
+            enter()
+        assert "confirmed_at" not in read_json(target / "recovery.json")
+        assert "paid_shop_balance" not in info
+    else:
+        enter()
+        assert info["resumed_scene"] == "shop" and info["paid_shop_balance"] == 2331
+        assert info["heal_unconfirmed"] and info["landing_modules"] == 87
+    assert clicks == ["mirror/road_to_mir/enter_assets.png", (1281, 796)][:len(clicks)]
+
+
 def _stale_check_fixture(tmp_path):
     _checkpoint(tmp_path, mode="endless_15f", outcome="stuck_stale_heartbeat",
                 modules_after=None, entry_starlight=1233, interrupted_at=1000)

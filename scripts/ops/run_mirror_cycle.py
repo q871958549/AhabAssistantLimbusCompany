@@ -594,6 +594,28 @@ def _display_socket_path(display: str) -> Path:
     return Path(f"/tmp/.X11-unix/X{num}")
 
 
+def _configure_mirror_team(base_team, team_num, mode):
+    """Apply Mirror-only overrides to a private copy. Dailies reuse the original teams."""
+    team = base_team.model_copy(deep=True)
+    team.team_number = team_num
+    if team_num == 2:
+        team.team_system = team.opening_items_system = 1  # Bleed
+        team.second_system = True
+        team.second_system_select = 7  # Slash on the legacy farm team
+        if mode == "endless_15f":
+            team.second_system_select = 6  # Charge
+            team.second_system_setting = 1  # Collect both recipes from the first floor.
+            team.only_aggressive_fuse = team.do_not_system_fuse = False
+        team.sinners_be_select = 12
+        team.chosen_sinners = [1] * 12
+        # Ryoshu, the four Le Rouge members, Faust, Hong Lu.
+        team.sinner_order = [11, 6, 8, 1, 10, 7, 3, 5, 12, 2, 9, 4]
+        team.defense_for_solo = False
+    team.second_system_action = [1, 1, 1, 1]
+    team.aggressive_save_systems = True
+    return team
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run one Mirror Dungeon cycle with module gate & telemetry.")
     parser.add_argument("--mode", choices=["farm_normal", "farm_hard", "endless_15f"], default="farm_hard")
@@ -698,6 +720,8 @@ def _run_cycle(args: argparse.Namespace) -> int:
         initial, rc = recovery.inspect_screen(display=args.display, no_save=True, quiet=False)
         if rc:
             raise recovery.RecoveryDenied("续局前无法读取画面")
+        if resume.get("timeout_shop_slots") and (initial["scene"] != "lobby" or args.display != ":2"):
+            raise recovery.RecoveryDenied("商店断线需从空闲大厅核实模块和原存档")
         if resume.get("paused_quote"):
             recovery.return_from_paused_skill(auto, args.recover_from, out_dir, resume, initial, args.display)
             args.resume_in_place = True
@@ -872,7 +896,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
     if resume and not args.resume_in_place:
         if resume.get("skip_skill_floor") == resume["floor"] and modules_before < resume["modules_before"]:
             raise recovery.RecoveryDenied("技能未提交后模块减少，停止续局")
-        recovery.enter_save(auto, resume, out_dir, args.display)
+        recovery.enter_save(auto, resume, out_dir, args.display, read_resources=read_lobby_resources)
         _emit(f"[RECOVERY] source={resume['source']} floor={args.start_floor} team={args.team}")
     if previous_dir:
         if modules_before < previous["modules_after"]:
@@ -899,18 +923,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
 
     team_num = int(args.team)
     base_team = cfg.teams.get(str(team_num)) or cfg.teams.get("1") or next(iter(cfg.teams.values()))
-    team_setting = base_team.model_copy(deep=True)
-    team_setting.team_number = team_num
-    if team_num == 2:
-        team_setting.team_system = 1  # bleed
-        team_setting.opening_items_system = 1
-        team_setting.second_system = True
-        team_setting.second_system_select = 7  # slash
-        team_setting.sinners_be_select = 12
-        team_setting.chosen_sinners = [1] * 12
-        # #1 良秀, #2 红派辛克莱(双槽暖机), #3 红派希斯, #4 红派格里高尔(障眼把戏), #5 红派以实玛利, #6 浮士德(液囊), #7 鸿璐
-        team_setting.sinner_order = [11, 6, 8, 1, 10, 7, 3, 5, 12, 2, 9, 4]
-        team_setting.defense_for_solo = False
+    team_setting = _configure_mirror_team(base_team, team_num, args.mode)
 
     opening_bonus = list(_STARLIGHT_PRESETS[args.starlight_preset])
     opening_cost = 0 if resume or args.resume_in_place else sum(_STARLIGHT_BONUS_COSTS[i] * int(opening_bonus[i]) for i in range(10))
@@ -921,14 +934,12 @@ def _run_cycle(args: argparse.Namespace) -> int:
     team_setting.reward_cards = True
     team_setting.reward_cards_select = 0
     team_setting.shopping_strategy = False
-    team_setting.aggressive_save_systems = True
     if args.mode == "endless_15f":
         # 仅在 15 牢运行时内存开启激进合成后同步强化，不回写磁盘 config.yaml
         team_setting.aggressive_also_enhance = True
         team_setting.do_not_enhance = False
     team_setting.after_level_IV = True
     team_setting.after_level_IV_select = 2
-    team_setting.second_system_action = [1, 1, 1, 1]
     team_setting.do_not_heal = False
     team_setting.skill_replacement = True
     team_setting.max_keyword_refresh = 1
@@ -955,6 +966,8 @@ def _run_cycle(args: argparse.Namespace) -> int:
         m.shop.skip_skill_floor = resume.get("skip_skill_floor")
         if resume.get("resumed_scene") == "shop" and type(resume.get("paid_shop_balance")) is int:
             m.shop.paid_shop_floor = resume["floor"]
+            if resume.get("heal_unconfirmed"):
+                _emit("[RECOVERY] 治疗无回执，经费和技能栏已核对，不重复交易")
         if recovery.restore_advisor(m.expert_advisor, args.recover_from, out_dir, resume):
             advisor_source = resume["source"]
             _emit(f"[RECOVERY] restored advisor history from {advisor_source}")
@@ -991,7 +1004,9 @@ def _run_cycle(args: argparse.Namespace) -> int:
     if args.mode == "endless_15f" and args.starlight_preset == "full_3":
         m.expert_advisor.mass_revives, m.expert_advisor.pack_retries = recent_pack_history(out_dir, args.team)
 
+    gift_systems = [m.shop.system] + ([m.shop.second_system_select] if m.shop.second_system else [])
     provisional_summary = {
+        "gift_systems": gift_systems,
         "recovery": resume,
         "advisor_source": advisor_source,
         "trial_ledger": dict(m.expert_advisor.trial_ledger),
@@ -1105,7 +1120,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
     error_detail = ""
     _emit(
         f"[CYCLE_START] mode={args.mode} team={team_num} preset={args.starlight_preset} "
-        f"opening_cost={opening_cost} observe_gift={bool(args.observe_gift)} "
+        f"opening_cost={opening_cost} gift_systems={'+'.join(gift_systems)} observe_gift={bool(args.observe_gift)} "
         f"modules_before={modules_before} max_minutes={args.max_minutes}"
     )
     try:
@@ -1161,6 +1176,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
         pass
 
     summary = {
+        "gift_systems": gift_systems,
         "recovery": resume,
         "advisor_source": advisor_source,
         "interrupted_at": interrupted_at,

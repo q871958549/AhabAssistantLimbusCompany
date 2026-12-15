@@ -2459,6 +2459,32 @@ def test_rejected_choice_keeps_both_original_frames_and_first_failure(monkeypatc
             assert shot.getpixel((0, 0)) == value
 
 
+def test_charge_materials_are_protected_before_bloody_mist(monkeypatch):
+    from scripts.ops.run_mirror_cycle import _configure_mirror_team
+
+    base = SimpleNamespace(second_system_setting=0, second_system_select=7)
+    base.model_copy = lambda deep: SimpleNamespace(**vars(base))
+    team = _configure_mirror_team(base, 2, "endless_15f")
+    assert team.team_system == team.opening_items_system == 1
+    assert team.second_system_select == 6 and team.second_system_setting == 1
+    assert team.second_system_action == [1] * 4
+    assert [team.sinner_order.index(i) for i in range(1, 8)] == [3, 9, 6, 11, 7, 1, 5]
+    assert _configure_mirror_team(base, 2, "farm_hard").second_system_select == 7
+    assert _configure_mirror_team(base, 1, "endless_15f").second_system_setting == 0
+    assert not hasattr(base, "team_number")
+    _, shop, *_ = _load_in_shop(monkeypatch)
+    shop.system, shop.second_system_select = "bleed", "charge"
+    shop.aggressive_save_systems = team.aggressive_save_systems
+    shop.second_system_setting = team.second_system_setting
+    assert not shop.fuse_IV and shop._protected_keywords() == ("bleed", "charge")
+    shop.second_system_setting = 0
+    assert shop._protected_keywords() == ("bleed",)
+    shop.fuse_IV = True
+    assert shop._protected_keywords() == ("bleed", "charge")
+    shop.aggressive_save_systems = False
+    assert not shop._protected_keywords()
+
+
 def test_paid_shop_resume_does_not_repeat_skill_heal_sale_or_buy(monkeypatch):
     _, shop, auto, *_ = _load_in_shop(monkeypatch)
     shop.paid_shop_floor = 7

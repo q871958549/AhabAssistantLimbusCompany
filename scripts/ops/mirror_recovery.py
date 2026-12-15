@@ -146,15 +146,15 @@ def checkpoint(source: Path, mode: str, team: int, preset: str) -> dict:
     return _checkpoint_from(source, mode, team, preset, s, h)
 
 
-def _event_interruption(source, s, h):
-    """Only a reported event timeout in this still-live game can resume on a check panel."""
+def _watchdog_interruption(source, s, h, *, scene):
+    """Bind a watchdog timeout to the original process, heartbeat and resources."""
     packet = read_json(source / "handoff_packet.json")
     last = packet.get("last_progress") or {}
     stop = packet.get("timestamp")
     start = current_game_start()
     before = s.get("modules_before")
     if (not start or not isinstance(last, dict) or last.get("is_stale") is not True
-            or h.get("scene") != "event" or not h.get("progress_seq")
+            or h.get("scene") != scene or not h.get("progress_seq")
             or (s.get("mode"), s.get("team")) != ("endless_15f", 2)
             or packet.get("outcome") != s.get("outcome") or packet.get("max_floor") != h.get("floor")
             or packet.get("mode") != s.get("mode") or s.get("modules_after") is not None
@@ -164,9 +164,9 @@ def _event_interruption(source, s, h):
             or not all(type(t) in (int, float) for t in (stop, h.get("started_at"), h.get("last_progress_at")))
             or not start <= h["started_at"] <= h["last_progress_at"] <= stop - 480
             or s.get("interrupted_at", stop) != stop):
-        raise RecoveryDenied("未核实当前游戏中的事件超时记录")
+        raise RecoveryDenied("未核实当前游戏中的超时记录")
     origin = {}
-    if "starlight_preset" not in s and "entry_starlight" not in s:
+    if scene == "event" and "starlight_preset" not in s and "entry_starlight" not in s:
         # Older watchdogs dropped the opening. Only recover it from two
         # original screenshots tied to the adjacent in-place handover.
         origin = _reload_origin(source, dict(s, interrupted_at=stop), h, watchdog=True)
@@ -175,7 +175,7 @@ def _event_interruption(source, s, h):
         s = dict(s, **origin, starlight_preset="full_3")
     if (s.get("starlight_preset") != "full_3" or type(s.get("entry_starlight")) is not int
             or s["entry_starlight"] < 1100):
-        raise RecoveryDenied("事件续局缺少开局星芒或加护记录")
+        raise RecoveryDenied("续局缺少开局星芒或加护记录")
     return dict(s, interrupted_at=stop), origin
 
 
@@ -347,9 +347,11 @@ def _paused_skill_stop(source, s, h):
 def _checkpoint_from(source, mode, team, preset, s, h):
     floor = h.get("floor")
     origin = {}
-    event_stop = s.get("outcome") == "stuck_stale_heartbeat"
-    if event_stop:
-        s, origin = _event_interruption(source, s, h)
+    watchdog = s.get("outcome") == "stuck_stale_heartbeat"
+    shop_stop = watchdog and h.get("scene") == "shop"
+    event_stop = watchdog and not shop_stop
+    if watchdog:
+        s, origin = _watchdog_interruption(source, s, h, scene="shop" if shop_stop else "event")
     elif mode == "farm_hard":
         event_stop = _farm_event_timeout(source, s, h)
     panel = None
@@ -362,7 +364,7 @@ def _checkpoint_from(source, mode, team, preset, s, h):
     paused = _paused_skill_stop(source, s, h) if s.get("outcome") == SKILL_REFUSAL and mode == "endless_15f" else None
     skip_skill = bool(paused) or skipped_skill_quote(s)
     if (
-        (not skip_skill and not event_stop and not panel
+        (not skip_skill and not event_stop and not shop_stop and not panel
          and (s.get("outcome") == SKILL_REFUSAL or s.get("outcome") not in INTERRUPTED))
         or (skip_skill and h.get("scene") != "shop")
         or mode not in ("farm_hard", "endless_15f")
@@ -382,6 +384,14 @@ def _checkpoint_from(source, mode, team, preset, s, h):
     if count >= MAX_SAME_FLOOR or (skip_skill and count):
         raise RecoveryDenied("同一层续局次数已达上限")
     pack = _selected_pack(source, floor) if floor > 5 or (event_stop and floor == 2 and mode == "endless_15f") else None
+    shop = {}
+    if shop_stop:
+        if count or not pack or floor <= 5 or prior.get("skip_skill_floor") == floor:
+            raise RecoveryDenied("商店超时缺少首轮无限层卡包记录")
+        shop = _timed_out_shop(source, s, h)
+        # The pack selection crop can clip the first glyph. Require the full title on both save screens.
+        if pack == "明后贯穿而来之楔":
+            pack = "黎明后贯穿而来之楔"
     if paused and pack and pack != paused["confirmed_pack"]:
         raise RecoveryDenied("原店与接续卡包不符")
     if not pack and event_stop and floor == 2 and mode == "endless_15f" and count == 1:
@@ -424,6 +434,7 @@ def _checkpoint_from(source, mode, team, preset, s, h):
         **({"pending_retry": True} if pending_retry else {}),
         **(paused or ({"confirmed_pack": pack} if pack else {})),
         **({"event_stop": True} if event_stop else {}),
+        **shop,
         **({panel: True} if panel else {}),
         **({"crab_hp": s["crab_hp"]} if panel == "crab_stop" else {}),
         **({"opening_source": origin["opening_source"]} if origin else {}),
@@ -439,7 +450,7 @@ def _checkpoint_from(source, mode, team, preset, s, h):
         last_progress_at=h["last_progress_at"],
         started_at=h.get("started_at"),
         last_scene=h.get("scene"),
-        skip_skill_floor=floor if skip_skill or prior.get("skip_skill_floor") == floor else None,
+        skip_skill_floor=floor if skip_skill or shop_stop or prior.get("skip_skill_floor") == floor else None,
         modules_before=before,
         last_wave_turn=marker,
     )
@@ -1514,6 +1525,65 @@ def _check_shelf(info, screen, balance):
     return True
 
 
+def _sold_slots(screen):
+    """Special shop skill cards have three fixed columns, independent of the gift shelf."""
+    width, height = screen["image_size"]
+    slots = []
+    for item in screen["ocr_items"]:
+        if item["text"] != "已购买":
+            continue
+        x, y = item["cx"] * 2560 / width, item["cy"] * 1440 / height
+        hit = [col for col, cx in enumerate((1248, 1558, 1866)) if abs(cx - x) <= 20]
+        if not hit or not 425 <= y <= 490 or (item.get("score") or 0) < .9:
+            return []
+        slots.extend(hit)
+    return sorted(slots) if len(set(slots)) == len(slots) else []
+
+
+def _timed_out_shop(source, saved, beat):
+    """Prove two skill debits, then read-only re-entries during a stalled heal. Never infer a heal."""
+    from scripts.ops.mirror_decisions import compact_decisions
+
+    try:
+        rows = compact_decisions(source)
+        row = read_json(source / "floor_decisions.json")["floors"][-1]
+        path = source / "stuck_watchdog.png"
+        packet = read_json(source / "handoff_packet.json")
+        if (beat.get("detail") != "buy_gifts pass 1" or saved.get("stalled_scene") != "shop"
+                or beat != read_json(source.parent.parent / "latest_progress.json")
+                or not rows or rows != saved.get("floor_decisions") or row["floor"] != beat["floor"]
+                or row["routes"][-1]["path"] != ["shop"] or row["routes"][-1]["enter_clicked"] is not True
+                or packet.get("forensic_image_path") != str(path.resolve())
+                or not 0 <= path.stat().st_mtime - saved["interrupted_at"] <= 15):
+            raise RecoveryDenied("无法关联商店超时的原始画面和路线")
+        first, *repeats = row["shops"]
+        if (not repeats or len(first["debits"]) != 2 or first["unconfirmed"] != 1
+                or any(v["returned"] is not False or v["exit"] is not None
+                       or v.get("skill_refusal") or v.get("fusion_prompts") for v in row["shops"])):
+            raise RecoveryDenied("商店访问记录不完整")
+        balance = first["entry"]
+        for d in first["debits"]:
+            if (d["kind"] != "skill_replacement"
+                    or not all(type(n) is int for n in (balance, d["before"], d["after"], d["cost"]))
+                    or d["before"] != balance or not 0 < d["cost"] <= balance or balance - d["cost"] != d["after"]):
+                raise RecoveryDenied("技能扣款与商店经费不符")
+            balance = d["after"]
+        pending = [{"kind": "party_heal", "before": balance, "after": None}]
+        if (first["unconfirmed_actions"] != pending or any(
+                v["entry"] != balance or v["debits"] != [] or v["unconfirmed"] != 0 or v.get("unconfirmed_actions")
+                for v in repeats)):
+            raise RecoveryDenied("未确认治疗之后出现额外交易")
+        frame, rc = inspect_screen(image_path=path, no_save=True, quiet=False)
+        slots = _sold_slots(frame)
+        if (rc or frame["source"] != "offline_image" or frame["scene"] != "shop" or frame.get("danger_flags")
+                or "CONNECTING" not in _words(frame) or len(slots) != 2
+                or not _paid_shop_labels(frame, balance, slots=slots)):
+            raise RecoveryDenied("超时画面未核实原货架和经费")
+        return dict(timeout_shop_slots=slots, skill_balance=balance, heal_unconfirmed=True)
+    except (OSError, KeyError, TypeError, ValueError, IndexError, AttributeError) as exc:
+        raise RecoveryDenied("商店超时凭据不完整") from exc
+
+
 def _paid_shop_balance(source, info):
     """Only a complete debit chain on the last open visit can justify skipping purchases."""
     try:
@@ -1558,15 +1628,13 @@ def _paid_shop_matches(info, screen, balance):
     return _check_shelf(info, screen, balance) and _paid_shop_labels(screen, balance)
 
 
-def _paid_shop_labels(screen, balance):
+def _paid_shop_labels(screen, balance, *, slots=None):
     if screen.get("scene") != "shop" or type(balance) is not int or "特殊商店" not in _words(screen):
         return False
     width, height = screen["image_size"]
     values = [i["text"] for i in screen["ocr_items"] if 1080 <= i["cx"] * 2560 / width <= 1300
               and 212 <= i["cy"] * 1440 / height <= 325 and (i.get("score") or 0) >= .9]
-    sold = sorted(i["cx"] * 2560 / width for i in screen["ocr_items"]
-                  if i["text"] == "已购买" and 425 <= i["cy"] * 1440 / height <= 490 and (i.get("score") or 0) >= .9)
-    return values == [str(balance)] and len(sold) == 2 and abs(sold[0] - 1558) <= 20 and abs(sold[1] - 1866) <= 20
+    return values == [str(balance)] and _sold_slots(screen) == ([1, 2] if slots is None else slots)
 
 
 def _verify_paid_shop(source, out_dir, info, initial, display, read_resources, balance):
@@ -1718,7 +1786,8 @@ def _verify_prior_menu(source, out_dir, info, read_resources):
     info.update(landing_source=prior.name, landing_modules=modules, infinity_menu=True)
 
 
-def enter_save(auto, info, out_dir, display, *, after_loss=False, after_clear=False, debit_balance=None):
+def enter_save(auto, info, out_dir, display, *, after_loss=False, after_clear=False, debit_balance=None,
+               read_resources=None):
     """After a terminal run only verify a fresh entrance. Otherwise require the matching save."""
 
     def frame(stage):
@@ -1735,12 +1804,18 @@ def enter_save(auto, info, out_dir, display, *, after_loss=False, after_clear=Fa
         auto.sleep(2)
 
     check_empty = after_loss or after_clear or debit_balance is not None
+    slots = info.get("timeout_shop_slots")
+    if slots and (not read_resources or display != ":2" or check_empty or info.get("infinity_menu")
+                  or _previous_run(out_dir) != out_dir.parent / info["source"]):
+        raise RecoveryDenied("商店超时仅允许从原局相邻的空闲大厅续局")
     if not check_empty and info.get("infinity_menu"):
         menu = frame("menu")
     else:
         lobby = frame("lobby")
         if lobby["scene"] != "lobby":
             raise RecoveryDenied("大厅被遮挡")
+        if slots:
+            info["landing_modules"] = _landing_modules(out_dir, info, time.time(), read_resources)
         if not auto.find_element("home/mirror_dungeons_assets.png", take_screenshot=True):
             click("home/drive_assets.png")
         menu = frame("drive")
@@ -1778,6 +1853,15 @@ def enter_save(auto, info, out_dir, display, *, after_loss=False, after_clear=Fa
                 auto.sleep(1)
                 continue
             if shelf:
+                if slots:
+                    second, rc2 = inspect_screen(display=display, save_path=out_dir / "recover_shelf.png", quiet=False)
+                    if rc2 or not all(
+                        _returned_to_shelf(info, shot)
+                        and not any(x in "".join(_words(shot)).upper() for x in ("CONNECTING", "服务器", "重试"))
+                        and _paid_shop_labels(shot, info["skill_balance"], slots=slots) for shot in (d, second)
+                    ):
+                        raise RecoveryDenied("原商店重连后经费或货架不符")
+                    info["paid_shop_balance"] = info["skill_balance"]
                 record_resume(info, out_dir, "shop")
                 return
             check_screen(d)
@@ -1788,7 +1872,7 @@ def enter_save(auto, info, out_dir, display, *, after_loss=False, after_clear=Fa
                 auto.sleep(1)
                 continue
             landed = d["scene"] == "mirror_map" and d.get("floor_hint") == info["floor"] and "探索状态" not in _words(d)
-            if landed or (d["scene"] == "battle" and d.get("wave_hint")):
+            if not slots and (landed or (d["scene"] == "battle" and d.get("wave_hint"))):
                 record_resume(info, out_dir, d["scene"])
                 return
             if d["scene"] not in ("unknown", "loading", "pause_dialog"):

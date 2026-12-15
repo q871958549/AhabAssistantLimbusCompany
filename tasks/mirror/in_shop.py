@@ -1494,6 +1494,15 @@ class Shop:
 
             break
 
+    def _protected_keywords(self):
+        """Do not consume secondary recipe materials while collecting both systems."""
+        if not self.aggressive_save_systems:
+            return ()
+        if (self.second_system and self.second_system_action[0] and self.second_system_select != self.system
+                and (self.second_system_setting == 1 or self.fuse_IV)):
+            return self.system, self.second_system_select
+        return (self.system,)
+
     def fuse_useless_gifts_aggressive(self):
         """合成无用饰品_激进版"""
 
@@ -1585,7 +1594,7 @@ class Shop:
                 if protect_coordinates := auto.find_element(protect_gift, threshold=0.7):
                     gift_list = processing_coordinates(gift_list, protect_coordinates)
 
-            if self.aggressive_save_systems:
+            if protected := self._protected_keywords():
                 protect_coord = []
                 for coord in gift_list:
                     system_bbox = [
@@ -1594,10 +1603,10 @@ class Shop:
                         coord[0] + 100 * scale,
                         coord[1] + 100 * scale,
                     ]
-                    if auto.find_element(
-                        f"mirror/shop/enhance_gifts/{self.system}.png",
+                    if any(auto.find_element(
+                        f"mirror/shop/enhance_gifts/{system}.png",
                         my_crop=system_bbox,
-                    ):
+                    ) for system in protected):
                         protect_coord.append(coord)
                 for coord in protect_coord:
                     gift_list = processing_coordinates(gift_list, coord)
