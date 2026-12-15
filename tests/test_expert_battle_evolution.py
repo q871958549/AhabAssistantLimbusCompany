@@ -421,11 +421,11 @@ def test_extreme_planner_receives_rouge_by_face_even_after_a_swap(monkeypatch, r
 
 
 @pytest.mark.parametrize("swap", [False, True])
-def test_extreme_battle_proactive_heal_probes_seven_and_remembers_healer(monkeypatch, swap) -> None:
+@pytest.mark.parametrize("healer", [5, 6])
+def test_extreme_battle_proactive_heal_probes_seven_and_remembers_healer(monkeypatch, swap, healer) -> None:
     """Extreme tier probes up to 7 unique portrait slots and remembers last_heal_portrait_x on retry."""
     import module.expert.extreme_battle as eb
 
-    healer_cx = 1530.0
     cols = [
         {
             "col_idx": i,
@@ -438,7 +438,7 @@ def test_extreme_battle_proactive_heal_probes_seven_and_remembers_healer(monkeyp
         }
         for i in range(7)
     ]
-    assert abs(cols[5]["owner_portrait_cx"] - healer_cx) < 1e-6
+    healer_cx = cols[healer]["owner_portrait_cx"]
 
     frame = np.full((1440, 2560, 3), 20, dtype=np.uint8)
     frame[1280:1355] = np.random.default_rng(58).integers(0, 256, (75, 2560, 3), dtype=np.uint8)
@@ -500,11 +500,64 @@ def test_extreme_battle_proactive_heal_probes_seven_and_remembers_healer(monkeyp
         advisor=None,
         config=eb.ExtremeBattleConfig(max_turns=4, combat_tier="extreme", proactive_heal_hp=75),
     )
-    # Turn 1 must probe slots 0..5 (6th slot = healer_cx, past old 4-probe cap)
-    # Floor 8 cooldown is 2 turns -> Turn 3 must probe healer_cx FIRST!
+    # On turn 3 the healer should be found immediately, even after moving.
     assert summary.proactive_heals == 2
-    assert probed_history[:6] == [cols[i]["owner_portrait_cx"] for i in range(6)]
-    assert probed_history[6:] == [moved_cx if swap else healer_cx]
+    assert probed_history == [c["cx"] for c in cols[:healer + 1]] + [moved_cx if swap else healer_cx]
+
+
+@pytest.mark.parametrize("scenario", ["injured", "unknown", "defend_first", "defend_last", "toggle_first", "toggle_last"])
+def test_heal_probe_distinguishes_caster_from_injured_and_respects_defense(monkeypatch, scenario):
+    import module.expert.extreme_battle as eb
+
+    frame = np.zeros((1440, 2560, 3), dtype=np.uint8)
+    # The first portrait gets the planner's heal action. The middle column
+    # is another action of that same sinner. Only the last portrait is hurt.
+    cols = [
+        {"col_idx": i, "cx": x, "owner_portrait_cx": x if i != 1 else 720.0,
+         "is_portrait": i != 1, "ribbon_x": x + 55, "hp_cx": x - 40, "sp_cx": x + 40}
+        for i, x in enumerate([720.0, 882.0, 1044.0])
+    ]
+    defending = scenario.startswith("defend")
+    actions = [{"slot_idx": 0, "action": "use_heal_ego"}]
+    if defending:
+        actions.insert(int(scenario == "defend_last"), {"slot_idx": 2, "action": "use_defense"})
+    toggling = scenario.startswith("toggle")
+    if toggling:
+        actions.insert(int(scenario == "toggle_last"), {"slot_idx": 2, "action": "toggle_row", "target_row": 1})
+    phases = iter(["select", "victory"])
+    probes, clicks = [], []
+
+    def equip(x, *args, preferred_keywords, **kwargs):
+        probes.append((x, preferred_keywords))
+        return (toggling and x == 1044.0 and "液囊" in preferred_keywords) or "提灯" in preferred_keywords
+
+    monkeypatch.setattr(eb.cfg, "set_win_size", 1440)
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **kw: frame)
+    monkeypatch.setattr(eb, "_detect_screen_phase", lambda *a, **kw: next(phases, "victory"))
+    monkeypatch.setattr(eb, "_read_wave_turn", lambda *a: ("1/1", "2"))
+    monkeypatch.setattr(eb, "detect_battle_columns_bgr", lambda *a: cols)
+    monkeypatch.setattr(eb, "_rouge_positions", lambda *a: {1044.0})
+    monkeypatch.setattr(eb, "_classify_ribbon_at_cx_bgr", lambda *a, **kw: "优势")
+    hp = [318, None, None if scenario == "unknown" else 40]
+    monkeypatch.setattr(eb, "read_column_vitals_bgr", lambda f, col, sc: (hp[col["col_idx"]], 45))
+    monkeypatch.setattr(eb, "classify_column_sins_bgr", lambda *a, **kw: ("lust", "lust", False))
+    monkeypatch.setattr(eb, "slot_has_s3_glow", lambda *a: False)
+    monkeypatch.setattr(eb, "plan_post_p_board", lambda *a, **kw: {"actions": actions})
+    monkeypatch.setattr(eb, "_equip_ego_on_slot", equip)
+    monkeypatch.setattr(eb, "_ensure_ego_slot_chained", lambda *a, **kw: None)
+    monkeypatch.setattr(eb, "_submit_battle_turn", lambda *a, **kw: True)
+    monkeypatch.setattr(eb.time, "sleep", lambda s: None)
+    monkeypatch.setattr(eb, "auto", SimpleNamespace(
+        input_handler=SimpleNamespace(key_press=lambda *a, **kw: None),
+        find_element=lambda *a, **kw: False, mouse_click=lambda x, y: clicks.append((x, y))))
+    result = eb.run_extreme_battle(
+        floor=13, config=eb.ExtremeBattleConfig(max_turns=1, combat_tier="extreme", enable_resonance_toggle=True))
+    expected = [(720.0, eb._TEAM_HEAL_EGO_KEYWORDS)]
+    if not defending:
+        expected.append((1044.0, eb._TEAM_HEAL_EGO_KEYWORDS if scenario == "unknown" else eb._HEAL_EGO_KEYWORDS))
+    assert probes == expected
+    assert result.proactive_heals == int(scenario == "injured" or toggling)
+    assert [xy for xy in clicks if xy[0] == 1044] == ([(1044, eb._SLOT_PORTRAIT_Y_1440)] if defending else [])
 
 
 def test_hard_floor8_pack_refresh_line_ban_and_rose_event(tmp_path: Path) -> None:

@@ -1973,8 +1973,10 @@ def _rouge_positions(formation, faces):
     return {x for slot, x in _portrait_moves(references, faces).items() if slot in confirmed}
 
 
-def _heal_probes(candidates: list[float], injured: float):
+def _heal_probes(candidates: list[float], injured: float | None):
     """Keep the group search order. Reuse the last open wheel only for its injured owner."""
+    if injured is None:
+        return ((_TEAM_HEAL_EGO_KEYWORDS, candidates),)
     if candidates and candidates[-1] == injured:
         return ((_TEAM_HEAL_EGO_KEYWORDS, candidates[:-1]), (_HEAL_EGO_KEYWORDS, [injured]))
     return ((_TEAM_HEAL_EGO_KEYWORDS, candidates), (_SELF_HEAL_EGO_KEYWORDS, [injured]))
@@ -3682,42 +3684,50 @@ def run_extreme_battle(
 
         def _try_proactive_ego(start_portrait_x: float, keywords: tuple[str, ...], counter_attr: str) -> None:
             nonlocal last_proactive_turn, last_heal_portrait_x, proactive_used
-            cand_portraits: list[float] = []
-
-            def _push_cand(val: float, min_dist: float) -> None:
-                if not any(abs(val - existing) < min_dist for existing in cand_portraits):
-                    cand_portraits.append(val)
-
-            _push_cand(float(start_portrait_x), 1.0)
-            for c in cols:
-                if c.get("is_portrait"):
-                    _push_cand(float(c["owner_portrait_cx"]), 1.0)
-            for c in cols:
-                _push_cand(float(c["cx"]), 90.0)
-
-            if counter_attr == "proactive_heals" and last_heal_portrait_x is not None:
-                cand_portraits = sorted(cand_portraits, key=lambda px: abs(px - last_heal_portrait_x))
+            # Extra action columns have neither a separate wheel nor independent HP.
+            hp_by_owner = {
+                float(c["owner_portrait_cx"]): state.get("hp")
+                for c, state in zip(cols, slot_states) if c.get("is_portrait")
+            }
+            # The Rose Sign can hide a portrait. Retain its wider group
+            # search without assigning the missing portrait anyone else's HP.
+            if rose_gimmick_active:
+                for c in cols:
+                    x = float(c["cx"])
+                    if (c["owner_portrait_cx"] not in defense_fallbacks
+                            and not c.get("solo_chain") and all(abs(x - px) >= 90 for px in hp_by_owner)):
+                        hp_by_owner[x] = None
+            healing = counter_attr == "proactive_heals"
+            cached = last_heal_portrait_x if healing else None
             proactive_used = True
             # 过滤掉本场已确认不含对应 EGO 或连续两次无法展开轮盘的槽位，杜绝每回合盲扫全队
-            skip_set = no_heal_slot_keys if counter_attr == "proactive_heals" else no_sp_slot_keys
+            skip_set = no_heal_slot_keys if healing else no_sp_slot_keys
             cand_portraits = [
-                px for px in cand_portraits
-                if _slot_key(px) not in skip_set and unopenable_slot_fails.get(_slot_key(px), 0) < 2
+                px for px in hp_by_owner
+                if px not in defense_fallbacks and _slot_key(px) not in skip_set
+                and unopenable_slot_fails.get(_slot_key(px), 0) < 2
             ]
             if not cand_portraits:
                 last_proactive_turn = turn
                 return
 
-            # 若已缓存过治疗 EGO 槽位，优先单点探测；否则高层最多扫 6 位、常规最多 2 位
-            if (counter_attr == "proactive_heals" and last_heal_portrait_x is not None
-                    and any(abs(px - last_heal_portrait_x) < 45.0 for px in cand_portraits)):
-                max_probes = 1
+            cand_portraits.sort(key=lambda px: (px != cached, px != start_portrait_x))
+            max_probes = 1 if cached in cand_portraits else (7 if tier == "extreme" else 2)
+            candidates = cand_portraits[:max_probes]
+            if healing and keywords == _HEAL_EGO_KEYWORDS:
+                # The planner nominates a caster, often a healthy non-S3 slot.
+                # A personal heal can only help a confirmed injured owner.
+                injured = min(
+                    (px for px in (cand_portraits if tier == "extreme" else candidates)
+                     if 0 < (hp_by_owner[px] or 0) <= eff_heal_hp),
+                    key=hp_by_owner.get, default=None,
+                )
+                if tier == "guard" and injured is not None:
+                    # Keep the two-wheel budget even when the first slot is hurt.
+                    candidates.sort(key=lambda px: px == injured)
+                probe_passes = _heal_probes(candidates, injured)
             else:
-                max_probes = min(len(cand_portraits), 6) if tier == "extreme" else 2
-            if counter_attr == "proactive_heals" and keywords == _HEAL_EGO_KEYWORDS and tier == "extreme":
-                probe_passes = _heal_probes(cand_portraits[:max_probes], float(start_portrait_x))
-            else:
-                probe_passes = ((keywords, cand_portraits[:max_probes]),)
+                probe_passes = ((keywords, candidates),)
 
             found_ego = False
             for pass_kw, pass_cands in probe_passes:
@@ -3757,7 +3767,7 @@ def run_extreme_battle(
                         ego_equipped.append(px_try)
                         found_ego = True
                         # Only a group-only match can identify a healer for other portraits.
-                        if counter_attr == "proactive_heals" and (tier != "extreme" or pass_kw == _TEAM_HEAL_EGO_KEYWORDS):
+                        if healing and pass_kw == _TEAM_HEAL_EGO_KEYWORDS:
                             last_heal_portrait_x = px_try
                         break
                     # 缓存未命中结果，防止后续回合对同一非治疗/仅带基础 ZAYIN/不可开轮盘罪人反复长按空扫
@@ -3792,7 +3802,10 @@ def run_extreme_battle(
                 engine=engine,
             )
             slot_lookup = {s["slot_idx"]: s for s in slot_states}
-            for dec in post_plan.get("actions") or []:
+            # Reserve defenses first. A heal may use a different portrait
+            # from the nominated caster, so row changes must come last.
+            priority = {"use_defense": 0, "use_heal_ego": 1, "use_sp_ego": 1}
+            for dec in sorted(post_plan.get("actions") or [], key=lambda d: priority.get(d.get("action"), 2)):
                 s_idx = int(dec.get("slot_idx", -1))
                 act = str(dec.get("action") or "keep")
                 target_row = int(dec.get("target_row", 0))
@@ -3802,6 +3815,8 @@ def run_extreme_battle(
                 col_x = float(col["cx"])
                 portrait_x = float(col["owner_portrait_cx"])
                 if act == "toggle_row" and enable_toggle:
+                    if portrait_x in ego_equipped or portrait_x in defense_fallbacks:
+                        continue
                     if col.get("solo_chain") and not col.get("is_portrait"):
                         continue
                     target_y = int(round((1025 if target_row == 1 else 1145) * scale))
