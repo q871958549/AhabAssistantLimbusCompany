@@ -1217,9 +1217,9 @@ class Shop:
 
             if not _can_afford_buying():
                 return
-            # In Infinity a generic high-tier purchase must not consume the
-            # budget before the team's actual build has even been checked.
-            if endless_rich:
+            # Keep must-buys first. The no-refresh trial has only this shelf
+            # to find poise and sinking before generic fusion fodder.
+            if endless_rich or hollow:
                 _buy_team_gifts()
             reserve = upgrade_reserve
             if self.fuse_aggressive_switch or rich_floor:
@@ -1257,7 +1257,7 @@ class Shop:
                             auto.sleep(0.55)
                             _attempt_purchase_selected(need_retry=True, reserve=reserve)
 
-            if not endless_rich:
+            if not (endless_rich or hollow):
                 _buy_team_gifts()
 
             if (
@@ -1312,6 +1312,9 @@ class Shop:
         eff_kw_max = self.max_keyword_refresh
         eff_norm_max = self.max_normal_refresh
         endless_rich = bool(getattr(self, "endless_rich_shop", False))
+        hollow = (self.hollow_farm and self.farm_hard and self.system == "poise" and self.second_system
+                  and self.second_system_select == "sinking" and self.second_system_setting == 1
+                  and self.second_system_action[1] and not self.shopping_strategy)
         dual_order = None
         roll_order = None
         if (endless_rich and self.system == "bleed" and self.second_system and self.second_system_select == "charge"
@@ -1351,6 +1354,12 @@ class Shop:
             for _ in range(3):
                 if not _can_afford_buying():
                     break
+                # An unchanged color frame with no matches can rule out a
+                # second page. Recheck before scrolling or after any selection.
+                if ((hollow or dual_order) and not visited_slots and shelf_frame is not None
+                        and auto.screenshot is shelf_frame and shelf_frame.mode in ("RGB", "RGBA")
+                        and not _shop_shelf_has_more_below(shelf_frame)):
+                    break
                 # The beige arrow cannot be distinguished in a grayscale capture.
                 page = auto.take_screenshot(gray=False)
                 if page is None:
@@ -1366,6 +1375,10 @@ class Shop:
             if retry() is False:
                 raise self.RestartGame()
 
+            # Purchases already verify their own debits. This final balance
+            # is used only to price a refresh. Keep the connection check above.
+            if hollow and self.max_keyword_refresh == self.max_normal_refresh == 0:
+                break
             my_remaining_money = _sync_budget()
             if not _can_afford_buying():
                 if my_remaining_money >= 0:

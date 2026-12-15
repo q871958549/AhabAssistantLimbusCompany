@@ -830,6 +830,81 @@ def test_infinity_buys_team_before_generic_tiers_and_reserves_enhancement_budget
     assert (920, 320) not in clicks
 
 
+@pytest.mark.parametrize("case", ["hollow", "ordinary", "other_system", "must_buy", "unreadable", "same_card"])
+def test_hollow_checks_poise_and_sinking_before_spending_on_generic_tiers(monkeypatch, case):
+    mod, shop, auto, clicks, actions, scrolls = _load_in_shop(monkeypatch)
+    shop.farm_hard = shop.fuse_aggressive_switch = True
+    shop.hollow_farm = case != "ordinary"
+    shop.system = "poise"
+    shop.second_system_select = "sinking" if case != "other_system" else "slash"
+    shop.second_system_setting = 1
+    auto.screenshot = _make_shelf_img(draw_arrow=False, fill=210)
+    poise, sinking, tier, must = (540, 320), (720, 320), (920, 320), (680, 480)
+    if case == "must_buy":
+        auto.find_map[mod.must_purchase[0]] = [must]
+    auto.find_map["mirror/shop/enhance_gifts/shop_poise.png"] = [[poise]]
+    auto.find_map["mirror/shop/enhance_gifts/shop_sinking.png"] = [[sinking]]
+    auto.find_map["mirror/shop/level_IV_to_buy.png"] = [[poise if case == "same_card" else tier]]
+    auto.click_map["mirror/shop/purchase_assets.png"] = [True]
+    reads = iter([500, -1, -1] if case == "unreadable" else [500, 310, 125 if case == "same_card" else 55])
+    monkeypatch.setattr(shop, "_get_cost", lambda **kw: next(reads, 125))
+    shop.buy_gifts()
+    expected = {"ordinary": [tier, poise], "other_system": [tier, poise], "must_buy": [must, poise],
+                "unreadable": [poise]}.get(case, [poise, sinking])
+    assert clicks == expected and actions.count("mirror/shop/purchase_assets.png") == len(expected)
+    assert not scrolls
+
+
+@pytest.mark.parametrize("case", [
+    "empty", "arrow_lost", "other_frame", "missing_after", "keyword", "normal", "grayscale", "dual", "after_buy",
+])
+def test_hollow_skips_only_unused_page_and_refresh_checks(monkeypatch, case):
+    mod, shop, auto, clicks, actions, scrolls = _load_in_shop(monkeypatch)
+    shop.hollow_farm = shop.farm_hard = True
+    shop.system, shop.second_system_select, shop.second_system_setting = "poise", "sinking", 1
+    if case == "dual":
+        shop.hollow_farm = shop.farm_hard = False
+        shop.endless_rich_shop = True
+        shop.system, shop.second_system_select = "bleed", "charge"
+    shop.max_keyword_refresh = int(case == "keyword")
+    shop.max_normal_refresh = int(case == "normal")
+    reads, frames, retries = [], [], []
+
+    def capture(gray=True):
+        frames.append(gray)
+        auto.screenshot = _make_shelf_img(draw_arrow=case == "arrow_lost" and len(frames) == 2)
+        if case == "grayscale" and len(frames) == 2:
+            auto.screenshot = auto.screenshot.convert("L")
+        return auto.screenshot
+
+    original_find = auto.find_element
+    def find(path, **kw):
+        if case == "other_frame" and path.endswith("/shop_sinking.png"):
+            auto.screenshot = _make_shelf_img(draw_arrow=False)
+        return original_find(path, **kw)
+
+    if case == "after_buy":
+        auto.find_map["mirror/shop/enhance_gifts/shop_poise.png"] = [[(540, 320)]]
+        auto.click_map["mirror/shop/purchase_assets.png"] = [True]
+    monkeypatch.setattr(auto, "take_screenshot", capture)
+    monkeypatch.setattr(auto, "find_element", find)
+    monkeypatch.setattr(shop, "_get_cost", lambda **kw: reads.append(1) or (120 if clicks else 230))
+    monkeypatch.setattr(mod, "retry", lambda: retries.append(1) or case != "missing_after")
+    if case == "missing_after":
+        with pytest.raises(shop.RestartGame):
+            shop.buy_gifts()
+        return
+    shop.buy_gifts()
+    assert retries == [1]
+    if case == "after_buy":
+        assert clicks == [(540, 320)] and len(reads) == 2
+        assert frames[-2:] == [False, False] and not scrolls
+        return
+    assert not clicks and not actions and not scrolls
+    assert len(reads) == (2 if case in {"keyword", "normal", "dual"} else 1)
+    assert frames == ([True, False, False] if case in {"arrow_lost", "other_frame", "grayscale"} else [True, False])
+
+
 def test_shop_shelf_has_more_below_detects_down_arrow(monkeypatch) -> None:
     """Detects beige down-arrow in shelf bottom-center ROI."""
     mod, *_ = _load_in_shop(monkeypatch)
