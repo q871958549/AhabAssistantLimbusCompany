@@ -2275,7 +2275,8 @@ class Mirror:
         extended_intro = False
         check_selected = False
         prior_question = None
-        advanced_question = False
+        advanced_page = None
+        page_budget = 2
         last_idle = -1
         while iteration < max_iterations:
             iteration += 1
@@ -2439,17 +2440,26 @@ class Mirror:
             loop_count -= 1
             # The REC timer can run indefinitely on the question. The old
             # recovery's blank click revealed the portraits, then Escape
-            # immediately covered them. Do only the first action, once.
-            if (not check_selected and not advanced_question and loop_count in (23, 22, 6, 5)
+            # immediately covered them. Only a new narration after a choice
+            # can use a second advance. An input alone never proves a page turn.
+            followup = (advanced_page is not None and advanced_page[1] == "narration"
+                        and event_chance < advanced_page[3])
+            if (not check_selected and page_budget and (advanced_page is None or followup)
+                    and loop_count in (23, 22, 6, 5)
                     and skip_pos and not skip_is_active and not has_first_option and not has_choices_header):
                 question = event_handling.check_question(auto.screenshot)
+                if followup and question and (question[1] != "narration" or question[0] == advanced_page[0]
+                                              or question[2] <= advanced_page[2]):
+                    question = None
                 if (question and prior_question and prior_question[0] == iteration - 1
                         and event_handling.question_advanced(prior_question[1], question)
                         and not event_handling.pending_sinner_check(auto)
                         and auto.find_element("event/skip_assets.png", threshold=.81, model="clam")):
-                    advanced_question = True
+                    advanced_page = (*question, event_chance)
+                    page_budget -= 1
+                    prior_question = None
                     auto.mouse_click_blank(coordinate=(round(35 * scale), round(315 * scale)), times=1)
-                    log.info("已核实两帧待判定问题，点一次空白后重新识别")
+                    log.info("已核实连续两帧，点一次空白推进当前页并重新识别")
                     continue
                 prior_question = (iteration, question) if question else None
             # Park only once while consecutive frames offer no action. After

@@ -3490,7 +3490,8 @@ def test_gift_question_needs_rec_and_all_changing_digits(monkeypatch, height, ca
     assert got == ((label, "怠惰/暴食有利", 487) if case == "ok" else None)
 
 
-@pytest.mark.parametrize("case", ["ok", "late", "frozen", "changed", "backward", "missing", "choices", "unverified"])
+@pytest.mark.parametrize("case", ["ok", "late", "frozen", "changed", "backward", "missing", "choices", "unverified",
+                                  "two_pages", "no_choice", "unchanged", "timer_reset", "different_kind", "unstable"])
 def test_event_advances_one_verified_question_without_escape_or_repeating(monkeypatch, case):
     from tasks.mirror import mirror
 
@@ -3498,18 +3499,28 @@ def test_event_advances_one_verified_question_without_escape_or_repeating(monkey
     run.floor, run.progress_heartbeat, run.defense_for_solo = 5, None, False
     run.event_total_time = run.event_times = 0
     shots, clicks = [], []
+    pages = case in {"two_pages", "no_choice", "unchanged", "timer_reset", "different_kind", "unstable"}
 
     def find(name, **kw):
         if name == "mirror/road_in_mir/legend_assets.png" and len(shots) == 27:
             return (10, 12)
         if name == "event/choices_assets.png" and case == "choices":
             return (22, 12)
+        if pages and case != "no_choice" and name == "event/select_to_gain_ego.png" and len(shots) == 10:
+            return [(1500, 400)]
         if name == "event/skip_assets.png" and not (case == "unverified" and "threshold" in kw):
             return (2264, 1296)
         return None
 
     def question(_):
         i = len(shots)
+        if pages:
+            if i < 10 or case == "unchanged":
+                return "前一页。", "narration", 1000 + i
+            if case == "different_kind":
+                return "应该让谁去呢？", "忧郁/嫉妒有利", 1000 + i
+            return ("变化。" if case == "unstable" and i % 2 else "后一页。",
+                    "narration", i if case == "timer_reset" else 1000 + i)
         if case == "missing" or (case == "late" and i < 20):
             return None
         heading = "让谁去交谈？" if case == "changed" and i % 2 else "应该让谁去呢？"
@@ -3517,6 +3528,7 @@ def test_event_advances_one_verified_question_without_escape_or_repeating(monkey
 
     monkeypatch.setattr(mirror, "auto", SimpleNamespace(
         screenshot=object(), find_element=find, click_element=lambda *a, **kw: False, mouse_to_blank=lambda **kw: None,
+        mouse_click=lambda *a: None,
         mouse_click_blank=lambda **kw: clicks.append((len(shots), kw))))
     monkeypatch.setattr(mirror, "retry", lambda: shots.append(True))
     monkeypatch.setattr(mirror, "back_init_menu", lambda: pytest.fail("do not open the pause menu"))
@@ -3524,8 +3536,8 @@ def test_event_advances_one_verified_question_without_escape_or_repeating(monkey
     monkeypatch.setattr(mirror.event_handling, "check_question", question)
     monkeypatch.setattr(run, "_is_event_skip_button_active", lambda *a: False)
     run.event_handling()
-    expected = {"ok": 8, "late": 25}.get(case)
-    assert clicks == ([(expected, {"coordinate": (35, 315), "times": 1})] if expected else [])
+    expected = {"ok": [8], "late": [25], "two_pages": [8, 26]}.get(case, [8] if pages else [])
+    assert clicks == [(n, {"coordinate": (35, 315), "times": 1}) for n in expected]
 
 
 @pytest.mark.parametrize("case", ["ok", "frozen", "clock", "rec", "bright", "weak", "wrong", "different",
