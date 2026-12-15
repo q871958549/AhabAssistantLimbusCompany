@@ -40,6 +40,52 @@ def test_keyword_target_needs_a_reconciled_roll_not_just_the_selection(tmp_path,
     assert book.last_keyword_target == ("charge" if expected else None)
 
 
+@pytest.mark.parametrize("height", [720, 1080, 1440])
+def test_unverified_upgrade_keeps_only_header_pixels_once_per_visit(tmp_path, height):
+    from PIL import Image
+
+    book = DecisionLedger(tmp_path)
+    book.record(3, "shop_open", amount=139)
+    frame = Image.new("RGB", (height * 16 // 9, height), "white")
+    frame.paste("black", (0, 0, height, height))
+    samples = [("quote", frame), ("unreadable", frame.copy()), ("no_panel", frame.copy())]
+    for _ in range(2):
+        book.record(3, "enhance", before=139, after=-1, quote=60, upgrade_samples=samples)
+    book.record(3, "shop_close", amount=79)
+    visit = compact_decisions(tmp_path)[0]["shops"][0]
+    assert visit["unconfirmed"] == 2 and visit["enhance"] == dict(count=0, spent=0)
+    assert visit["unattributed_delta"] == -60
+    first, second = visit["unconfirmed_actions"]
+    reads = first["upgrade_readings"]
+    assert [r["state"] for r in reads] == ["quote", "unreadable", "no_panel"]
+    assert len(list(tmp_path.glob("*.png"))) == 3
+    assert "upgrade_readings" not in second
+    for r in reads:
+        with Image.open(tmp_path / r["header"]) as crop:
+            assert crop.mode == "L" and crop.getextrema() == (255, 255)
+            assert crop.width <= 460 and crop.height <= 150
+
+
+@pytest.mark.parametrize("failure", ["missing", "bad_shape", "write_error", "success"])
+def test_upgrade_evidence_cannot_change_the_balance_or_break_the_run(tmp_path, monkeypatch, failure):
+    from PIL import Image
+
+    book = DecisionLedger(tmp_path)
+    book.record(2, "shop_open", amount=139)
+    shot = Image.new("L", (1230 if failure == "bad_shape" else 1280, 720))
+    if failure == "write_error":
+        def fail_write(*a, **kw):
+            raise OSError("full")
+        monkeypatch.setattr(Image.Image, "save", fail_write)
+    samples = [("quote", None if failure == "missing" else shot)]
+    book.record(2, "enhance", before=139, after=79 if failure == "success" else 80, quote=60,
+                upgrade_samples=samples)
+    visit = compact_decisions(tmp_path)[0]["shops"][0]
+    assert visit["enhance"]["spent"] == (60 if failure == "success" else 0)
+    assert visit["unconfirmed"] == int(failure != "success")
+    assert not list(tmp_path.glob("*.png"))
+
+
 def test_same_floor_revive_cost_requires_chosen_pack_map_and_matching_receipts(tmp_path):
     loop_dir = tmp_path / "mirror_loop"
     current = loop_dir / "run_20261215_045959"

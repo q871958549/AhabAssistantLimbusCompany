@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import logging
 import re
 from pathlib import Path
@@ -15,6 +16,29 @@ DEBIT_KINDS = ("purchase", "enhance", "keyword_refresh", "normal_refresh", "skil
 
 def _balance(value):
     return value if type(value) is int and 0 <= value <= 99999 else None
+
+
+def _upgrade_readings(folder: Path, floor: int, visit: int, samples: list) -> list[dict]:
+    """Retain only the amount strip of existing frames, never a new screenshot or a debit."""
+    result = []
+    for index, (state, image) in enumerate(samples[:3]):
+        item = {"state": state}
+        result.append(item)
+        if image is None:
+            continue
+        try:
+            if not 720 <= image.height <= 1440 or abs(image.width / image.height - 16 / 9) > .02:
+                continue
+            roi = tuple(round(x * image.height / 1440) for x in (1800, 130, 2260, 280))
+            data = io.BytesIO()
+            image.crop(roi).convert("L").save(data, format="PNG")
+            path = folder / f"upgrade_f{floor}_visit{visit}_{index}.png"
+            with path.open("xb") as out:
+                out.write(data.getvalue())
+            item["header"] = path.name
+        except (OSError, ValueError, TypeError, AttributeError) as exc:
+            logging.warning("无法保存强化余额局部画面 %s", exc)
+    return result
 
 
 class DecisionLedger:
@@ -113,6 +137,10 @@ class DecisionLedger:
                     if action == "purchase" and fields.get("gift"):
                         attempt["gift"] = str(fields["gift"])[:40]
                     attempts = visit.setdefault("unconfirmed_actions", [])
+                    if (action == "enhance" and fields.get("upgrade_samples")
+                            and not any("upgrade_readings" in a for a in attempts)):
+                        attempt["upgrade_readings"] = _upgrade_readings(
+                            self.path.parent, floor, len(row["shops"]), fields["upgrade_samples"])
                     attempts.append(attempt)
                     del attempts[:-12]
         self._save()

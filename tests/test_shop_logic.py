@@ -755,6 +755,16 @@ def test_delayed_upgrade_reads_once_without_repeating_input(monkeypatch, tmp_pat
     visit, = compact_decisions(tmp_path)[0]["shops"]
     assert visit["unconfirmed"] == int(state != "late")
     assert visit["enhance"] == ({"count": 1, "spent": 35} if state == "late" else {"count": 0, "spent": 0})
+    if state == "late":
+        assert not list(tmp_path.glob("*.png"))
+    else:
+        states = [s["state"] for s in visit["unconfirmed_actions"][0]["upgrade_readings"]]
+        assert states[0] == "quote"
+        assert states[-1] == {
+            "unchanged": "read", "conflict": "read", "missing": "unreadable",
+            "modal": "confirm", "lost": "no_panel", "stale": "no_fresh_frame",
+            "no_frame": "no_fresh_frame", "preview": "read",
+        }[state]
 
 
 @pytest.mark.parametrize("next_quote", [(817, 70), (852, 35), (817, None), (816, 70)])

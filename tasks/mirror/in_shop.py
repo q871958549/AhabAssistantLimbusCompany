@@ -801,11 +801,12 @@ class Shop:
         self._decision_floor = None
         self._upgrade_context = None
 
-    def _record_debit(self, kind, before, after, gift="", *, quote=None, shelf_changed=False, selection=None):
+    def _record_debit(self, kind, before, after, gift="", *, quote=None, shelf_changed=False, selection=None,
+                      upgrade_samples=None):
         ledger = getattr(getattr(self, "expert_advisor", None), "decision_ledger", None)
         if ledger is not None and self._decision_floor is not None:
             ledger.record(self._decision_floor, kind, before=before, after=after, gift=gift, quote=quote,
-                          shelf_changed=shelf_changed,
+                          shelf_changed=shelf_changed, upgrade_samples=upgrade_samples,
                           selection=self._upgrade_context if kind == "enhance" else selection)
 
     def _record_fusion_prompt(self, shot, method, *, recipe=None):
@@ -860,12 +861,14 @@ class Shop:
         pass
 
     @staticmethod
-    def _upgrade_balance_after():
+    def _upgrade_balance_after() -> tuple[int, str]:
         """Read only the current side of the header on a visible upgrade panel."""
-        if (auto.screenshot is None or not auto.find_element("mirror/shop/sort_button_assets.png")
-                or not auto.find_element("mirror/shop/power_up_assets.png")):
-            return -1
-        return _upgrade_header(auto.screenshot)[0]
+        if auto.screenshot is None or not auto.find_element("mirror/shop/sort_button_assets.png"):
+            return -1, "no_panel"
+        if not auto.find_element("mirror/shop/power_up_assets.png"):
+            return -1, "no_button"
+        value = _upgrade_header(auto.screenshot)[0]
+        return value, "unreadable" if value < 0 else "read"
 
     def ego_gift_to_power_up(self):
         """Upgrade the currently selected gift at most twice (0 -> + -> ++), stopping cleanly on ++/dimmed/low Cost."""
@@ -914,6 +917,8 @@ class Shop:
                     return False
                 return True
 
+            # References only. The ledger crops them only for an unreconciled charge.
+            samples = [("quote", auto.screenshot)] if expected is not None else []
             auto.mouse_click(btn_pos[0], btn_pos[1])
             auto.mouse_to_blank()
             auto.sleep(0.35)
@@ -952,19 +957,24 @@ class Shop:
             if expected is None:
                 after_cost = self._read_cost_quiet(report_health=False)
             else:
-                after_cost = self._upgrade_balance_after()
+                after_cost, reason = self._upgrade_balance_after()
+                samples.append((reason, auto.screenshot))
                 if self.endless_rich_shop and after_cost < 0:
                     # A transition can hide the post-purchase balance. Read
                     # one more frame, never re-submit or replace a conflicting read.
                     previous = auto.screenshot
                     fresh = auto.take_screenshot()
-                    if (fresh is not None and fresh is not previous and fresh is auto.screenshot
-                            and not auto.find_element("mirror/shop/power_up_confirm_assets.png")):
-                        after_cost = self._upgrade_balance_after()
+                    if fresh is None or fresh is previous or fresh is not auto.screenshot:
+                        samples.append(("no_fresh_frame", None))
+                    elif auto.find_element("mirror/shop/power_up_confirm_assets.png"):
+                        samples.append(("confirm", fresh))
+                    else:
+                        after_cost, reason = self._upgrade_balance_after()
+                        samples.append((reason, fresh))
                         if after_cost == cur_cost - expected:
                             log.info("强化扣款已在下一帧核实，未重复提交")
             if self.endless_rich_shop:
-                self._record_debit("enhance", cur_cost, after_cost, quote=expected)
+                self._record_debit("enhance", cur_cost, after_cost, quote=expected, upgrade_samples=samples)
                 if after_cost < 0 or after_cost >= cur_cost or (expected is not None and cur_cost - after_cost != expected):
                     log.warning("强化后未确认扣款，停止重复操作")
                     return False
