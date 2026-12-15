@@ -44,3 +44,15 @@ def keyword_order(observed: list[str]) -> tuple[str, str]:
             (bleed["seen"] or not bleed["unseen"] or len(charge["unseen"]) == 1 < len(bleed["unseen"]))):
         return "charge", "bleed"
     return "bleed", "charge"
+
+
+def missing_pack_materials(observed: list[str], offers: list[list[dict]]) -> list[list[str]]:
+    """Names on eligible cards are hints only. Never mutate the acquisition ledger."""
+    view = core_progress(observed)
+    needed = {system: set(view[core]["unseen"]) for system, core in zip(("bleed", "charge"), CORE_NAMES)}
+    return [
+        sorted({name for offer in lane if offer.get("owned") is False
+                and isinstance(name := offer.get("ingredient"), str)
+                and name in needed.get(offer.get("system"), ())})
+        for lane in offers
+    ]

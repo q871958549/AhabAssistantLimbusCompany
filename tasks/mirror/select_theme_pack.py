@@ -337,7 +337,8 @@ def select_theme_pack(
                     refresh_times = 0
                 if expert_advisor is not None and expert_advisor.is_enabled and pack_name:
                     rewards = []
-                    if infinity:
+                    if infinity or (hard_mode and secondary_reward_system == "charge"
+                                    and getattr(expert_advisor, "secondary_archetype", None) == "charge"):
                         try:
                             rewards = read_pack_rewards(auto.screenshot, all_theme_pack)
                         except Exception as exc:

@@ -65,6 +65,14 @@ def _battle_pack_title(name: str) -> str:
     return {"Customers": "Difficult Customers", "去海边激蟹": "去·海·边·激·蟹"}.get(name, name)
 
 
+def _readable_pack_offer(name: str) -> bool:
+    """Never promote an OCR fragment of the chain battle or ownership banners."""
+    text = re.sub(r"\s+", "", str(name or "")).casefold()
+    return len(text) >= 2 and not any(marker in text for marker in (
+        "unknown", "chainbattle", "battle!", "warning", "长线战斗", "已持有", "选择主题卡包",
+    ))
+
+
 def _is_valid_gift_name(name: str) -> bool:
     """校验传入账本的 E.G.O 饰品名是否为有效名称，过滤效果描述 OCR 片段。"""
     cleaned = str(name or "").strip()
@@ -390,13 +398,16 @@ class MirrorExpertAdvisor:
                         and result.get("outcome") in ("defeat", "victory")):
                     recent[_battle_pack_title(result["pack_name"])] = result["outcome"]
 
-        def rank_key(pair):
+        def safety_key(pair):
             score, idx = pair
-            primary, secondary = priority[idx]
             known = hard_mode and resolved_floor >= 6 and self._lookup_pack_base_danger(pack_names[idx]) is not None
             lost = recent.get(_battle_pack_title(pack_names[idx])) == "defeat"
             costly = forced_avoid and (lost or (resolved_floor, pack_names[idx]) in self.mass_revives)
-            return -score, costly, -legacy_weights[idx], not known, lost, -primary, -secondary, idx
+            return -score, costly, -legacy_weights[idx], not known, lost
+
+        def rank_key(pair):
+            primary, secondary = priority[pair[1]]
+            return (*safety_key(pair), -primary, -secondary, pair[1])
 
         combined.sort(key=rank_key)
 
@@ -457,10 +468,35 @@ class MirrorExpertAdvisor:
                              f"选用曾无重试过关的「{pack_names[i]}」")
                     break
 
+        # Keep the engine's danger and refresh calculations independent of
+        # the image match. A visible ingredient cannot pay down battle risk.
+        materials = []
+        retry_choice = best_idx
+        if (hard_mode and self.archetype == "bleed" and self.secondary_archetype == "charge"
+                and secondary_reward_system == "charge" and pack_rewards
+                and len(pack_rewards) == len(pack_names) == 5):
+            from module.expert.gift_routes import missing_pack_materials
+
+            materials = missing_pack_materials(self.owned_gifts, pack_rewards)
+            if not should_refresh and original == best_idx and not revive_cost and any(materials):
+                danger = {int(item["index"]): item.get("danger_penalty") for item in ranked}
+                baseline = safety_key((best_score, best_idx))
+                best_count = len(materials[best_idx])
+                for pair in combined:
+                    idx = pair[1]
+                    key = resolved_floor, pack_names[idx]
+                    if (len(materials[idx]) <= best_count or safety_key(pair) != baseline
+                            or danger.get(idx) is None or danger[idx] != danger.get(original)
+                            or not _readable_pack_offer(pack_names[idx])
+                            or key in self.mass_revives or self.pack_retries.get(key, 0) > 0):
+                        continue
+                    best_idx, best_count = idx, len(materials[idx])
+
         if self.decision_ledger is not None:
             self.decision_ledger.record(
                 resolved_floor, "pack", refresh=should_refresh, left=request["refreshes_left"],
                 candidate=str(pack_names[best_idx])[:48], missing=list(priority[best_idx]),
+                **({"core_offers": materials[best_idx]} if materials and materials[best_idx] else {}),
                 alternatives=[str(name)[:48] for name in pack_names[:5]],
             )
         self.confirmed_pack = None
@@ -479,10 +515,12 @@ class MirrorExpertAdvisor:
                 "reward_emblems": pack_rewards or [],
                 "secondary_reward_system": secondary_reward_system,
                 "new_team_rewards": priority,
+                **({"core_offers": materials} if materials else {}),
+                **({"ingredient_tiebreak": pack_names[retry_choice]} if retry_choice != best_idx else {}),
                 "initial_revive_cost": revive_cost,
                 **({"retry_tiebreak": {"original": pack_names[original],
                     "retries": self.pack_retries[resolved_floor, pack_names[original]]}}
-                   if original != best_idx else {}),
+                   if original != retry_choice else {}),
                 "decision": decision,
                 "best_index": best_idx,
                 "should_refresh": should_refresh,

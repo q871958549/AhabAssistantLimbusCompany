@@ -390,6 +390,102 @@ def test_pack_reward_emblems_require_correct_layout_and_exclude_partial_labels()
     assert read_pack_rewards(frame.resize((1280, 720)), packs) == []
 
 
+@pytest.mark.parametrize("case", ["exact", "distant", "wrong system", "owned", "dim", "ambiguous"])
+def test_pack_ingredient_needs_both_the_art_and_unowned_badge(monkeypatch, case):
+    import numpy as np
+
+    from tasks.mirror import pack_rewards as vision
+
+    frame = Image.new("L", (2560, 1440))
+    packs = [(543 + i * 421, 450) for i in range(5)]
+    system = "bleed" if case == "wrong system" else "charge"
+    icon = Image.fromarray(vision._templates()[system][1])
+    x = 313 + 2*421 + 3*87
+    frame.paste(icon, (x + 30 - icon.width // 2, 1156 - icon.height // 2))
+    if case == "owned":
+        frame.paste(240, (x - 25, 1178, x + 26, 1193))
+    if case != "dim":
+        art = np.random.default_rng(75).integers(0, 200, (64, 64), dtype=np.uint8)
+        frame.paste(Image.fromarray(art), (x-31, 1092))
+        frame.paste(icon, (x + 30 - icon.width // 2, 1156 - icon.height // 2))
+    sample = np.asarray(frame.crop((x-31, 1092, x+33, 1156)))
+    key = vision._art_hash(sample)
+    refs = {"护腕": key ^ ((1 << (22 if case == "distant" else 6))-1)}
+    if case == "ambiguous":
+        refs["物理屏蔽力场"] = key
+    monkeypatch.setattr(vision, "_ART_HASHES", {"charge": refs})
+    offers = vision.read_pack_rewards(frame, packs)
+    assert len(offers[2]) == 1 and offers[2][0]["slot"] == 3
+    assert offers[2][0].get("ingredient") == ("护腕" if case == "exact" else None)
+
+
+@pytest.mark.parametrize("case", [
+    "early", "late", "owned", "wrong system", "present", "complete", "bad score", "preference",
+    "refresh", "disabled", "no second", "old build", "failed", "costly", "partial", "banner", "danger",
+])
+def test_dual_pack_material_only_breaks_an_existing_safe_tie(monkeypatch, tmp_path, case):
+    advisor = _advisor(monkeypatch, tmp_path)
+    names = ["甲主题", "乙主题", "丙主题", "丁主题", "戊主题"]
+    if case == "banner":
+        names[1] = "O !CHAIN BATTLE! 长线战斗 RO"
+    scores = [-50 if case == "refresh" else -20] * 5
+    if case == "bad score":
+        scores[1] -= 1
+    advisor._engine = SimpleNamespace(rank_theme_packs=lambda req: {
+        "ranked": [dict(index=i, score=s, danger_penalty=-s+int(i == 1 and case == "danger"))
+                   for i, s in enumerate(scores)],
+        "should_refresh": case == "refresh",
+    })
+    monkeypatch.setattr(advisor, "_lookup_pack_base_danger", lambda name: None)
+    saved = []
+    advisor.record_stage = lambda _, meta, **kw: saved.append(meta)
+    advisor.secondary_archetype = "slash" if case == "old build" else "charge"
+    advisor.owned_gifts = ["1B型八角螺栓", "物理屏蔽力场"]
+    if case == "present":
+        advisor.owned_gifts.append("护腕+")
+    if case == "complete":
+        advisor.owned_gifts.append("第一类永动机")
+    original = advisor.owned_gifts.copy()
+    if case == "failed":
+        advisor.pack_retries[12, names[1]] = 2
+    if case == "costly":
+        advisor.mass_revives[12, names[1]] = 400
+    rewards = [[dict(system="bleed", owned=False)], [dict(
+        system="bleed" if case == "wrong system" else "charge", owned=case == "owned",
+        ingredient="护" if case == "partial" else "护腕")], [], [], []]
+    weights = ([2] if case == "preference" else [-5]) + [-5]*4
+    choice = advisor.choose_theme_pack(3 if case == "early" else 12, case != "disabled", names, weights,
+                                       int(case == "refresh"), pack_rewards=rewards,
+                                       secondary_reward_system=None if case == "no second" else "charge")
+    changed = case in ("early", "late")
+    assert choice == (int(changed), case == "refresh")
+    assert advisor.owned_gifts == original
+    if changed:
+        assert saved[-1]["core_offers"][1] == ["护腕"]
+    assert all(not candidate["reward_gifts"] for candidate in saved[-1]["request"]["candidates"])
+
+
+@pytest.mark.parametrize("dual", [True, False])
+def test_early_floor_reads_same_frame_only_for_enabled_charge_route(monkeypatch, dual):
+    row = [(543 + i*421, 450) for i in range(5)]
+    shot, reads, choices, drags = object(), [], [], []
+    monkeypatch.setattr(packs.path_manager, "current_language", "zh_cn")
+    monkeypatch.setattr(packs.cfg, "set_win_size", 1440)
+    monkeypatch.setattr(packs.theme_list, "get_effective_theme_pack_list", lambda *a: {})
+    monkeypatch.setattr(packs, "_read_zh_farm_pack", lambda *a: ("情感评判", 0))
+    monkeypatch.setattr(packs, "read_pack_rewards", lambda frame, anchors: reads.append((frame, anchors)) or [[]]*5)
+    monkeypatch.setattr(packs, "auto", SimpleNamespace(
+        check_stop=lambda: None, sleep=lambda _: None, take_screenshot=lambda: True, screenshot=shot,
+        find_element=lambda name, **kw: row.copy() if name.endswith("/theme_pack_features.png") else False,
+        mouse_drag_down=lambda *a: drags.append(a), click_element=lambda *a, **kw: pytest.fail("unexpected refresh"),
+    ))
+    advisor = SimpleNamespace(is_enabled=True, secondary_archetype="charge" if dual else None,
+                              choose_theme_pack=lambda **kw: choices.append(kw["pack_rewards"]) or (2, False))
+    packs.select_theme_pack(True, 3, 2, expert_advisor=advisor, secondary_reward_system="charge")
+    assert reads == ([(shot, row)] if dual else [])
+    assert choices == [[[]]*5 if dual else []] and drags == [row[2]]
+
+
 def test_reward_priority_uses_only_unowned_systems_without_weakening_pack_safety(monkeypatch, tmp_path):
     advisor = _advisor(monkeypatch, tmp_path)
     saved = []
