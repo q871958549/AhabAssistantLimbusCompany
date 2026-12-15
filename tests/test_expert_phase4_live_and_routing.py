@@ -31,6 +31,26 @@ def test_rust_route_planner_and_mirror_advisor_choose_next_node(monkeypatch, tmp
     assert len(list((tmp_path / "route_test").glob("*.json"))) == 1
 
 
+def test_hard_f3_replay_keeps_both_normal_exits_on_the_equal_middle_branch():
+    engine = ExpertEngine()
+    # Two visible columns on the same map. The next move is scored again after entry.
+    nodes = [
+        dict(id="1-TOP", kind="risky_battle", is_reachable=True, next_ids=["2-TOP", "2-MID"]),
+        dict(id="1-MID", kind="normal_battle", is_reachable=True, next_ids=["2-MID", "2-BOTTOM"]),
+        dict(id="1-BOTTOM", kind="normal_battle", is_reachable=True, next_ids=["2-BOTTOM"]),
+        *[dict(id="2-" + key, kind="normal_battle") for key in ("TOP", "MID", "BOTTOM")],
+    ]
+    request = dict(floor=3, hard_mode=True, avg_hp_pct=.7, nodes=nodes)
+    result = engine.plan_mirror_route(request)
+    assert result["recommended_node_id"] == result["ranked"][0]["id"] == "1-MID"
+    assert result["best_path"] == ["1-MID", "2-MID"]
+    assert [option["total_score"] for option in result["ranked"]] == [24.5, 24.5, -3.5]
+    nodes[4]["kind"] = "focused_battle"
+    assert engine.plan_mirror_route(request)["recommended_node_id"] == "1-BOTTOM"
+    nodes[4]["kind"] = "abnormality_event"
+    assert engine.plan_mirror_route(request)["recommended_node_id"] == "1-MID"
+
+
 def test_rust_tactics_rescue_stagger_and_tank_counter():
     engine = ExpertEngine()
 

@@ -196,6 +196,67 @@ fn best_path_from(
     (local + 0.75 * future_score, path)
 }
 
+/// Break an early Hard tie only when the original exits are still available.
+/// A wider branch is useful because the keyboard controller observes the
+/// next column again after moving. No branch earns points for extra edges.
+fn prefer_equal_exits(
+    req: &RouteDecisionRequest,
+    nodes: &HashMap<&str, &RouteNodeInput>,
+    ranked: &mut [ScoredRouteNode],
+) {
+    if !req.hard_mode || !(1..=5).contains(&req.floor) || ranked.len() < 2 || nodes.len() != req.nodes.len() {
+        return;
+    }
+    let first = &ranked[0];
+    let start = nodes[first.id.as_str()];
+    let ordinary = |kind| matches!(kind, MirrorNodeKind::NormalBattle | MirrorNodeKind::AbnormalityEvent);
+    if !start.is_reachable || !ordinary(start.kind) || first.best_path.len() != 2 {
+        return;
+    }
+    let exit = nodes[first.best_path[1].as_str()];
+    if !ordinary(exit.kind) {
+        return;
+    }
+    let equal_exits = |node: &RouteNodeInput| {
+        let mut seen = HashSet::new();
+        node.next_ids.iter().all(|id| {
+            seen.insert(id)
+                && nodes.get(id.as_str()).is_some_and(|child| {
+                    !child.is_reachable
+                        && child.next_ids.is_empty()
+                        && child.kind == exit.kind
+                        && child.label == exit.label
+                })
+        })
+    };
+    if !equal_exits(start) {
+        return;
+    }
+    let mut preferred = 0;
+    let mut width = start.next_ids.len();
+    for (index, choice) in ranked.iter().enumerate().skip(1) {
+        if choice.total_score != first.total_score {
+            break;
+        }
+        let alternative = nodes[choice.id.as_str()];
+        if alternative.is_reachable
+            && alternative.kind == start.kind
+            && alternative.label == start.label
+            && choice.local_score == first.local_score
+            && alternative.next_ids.len() > width
+            && start.next_ids.iter().all(|id| alternative.next_ids.contains(id))
+            && equal_exits(alternative)
+        {
+            preferred = index;
+            width = alternative.next_ids.len();
+        }
+    }
+    if preferred > 0 {
+        ranked[..=preferred].rotate_right(1);
+        ranked[0].reason.push_str("，同分保留更多同类出口");
+    }
+}
+
 pub fn plan_mirror_route(req: &RouteDecisionRequest) -> RouteDecisionResult {
     if req.nodes.is_empty() {
         return RouteDecisionResult {
@@ -235,6 +296,7 @@ pub fn plan_mirror_route(req: &RouteDecisionRequest) -> RouteDecisionResult {
         .collect();
 
     ranked.sort_by(|a, b| b.total_score.total_cmp(&a.total_score).then_with(|| a.id.cmp(&b.id)));
+    prefer_equal_exits(req, &node_map, &mut ranked);
     let recommended_node_id = ranked.first().map(|r| r.id.clone()).unwrap_or_default();
     let best_path = ranked.first().map(|r| r.best_path.clone()).unwrap_or_default();
 
@@ -242,5 +304,98 @@ pub fn plan_mirror_route(req: &RouteDecisionRequest) -> RouteDecisionResult {
         recommended_node_id,
         best_path,
         ranked,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn branch() -> RouteDecisionRequest {
+        serde_json::from_str(
+            r#"{
+            "floor": 3, "hard_mode": true, "avg_hp_pct": 0.7,
+            "nodes": [
+                {"id":"1-BOTTOM", "kind":"normal_battle", "is_reachable":true, "next_ids":["2-BOTTOM"]},
+                {"id":"1-MID", "kind":"normal_battle", "is_reachable":true, "next_ids":["2-MID","2-BOTTOM"]},
+                {"id":"2-MID", "kind":"normal_battle"},
+                {"id":"2-BOTTOM", "kind":"normal_battle"}
+            ]
+        }"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn same_score_can_keep_the_original_exit_and_an_extra_one() {
+        for kind in [MirrorNodeKind::NormalBattle, MirrorNodeKind::AbnormalityEvent] {
+            let mut req = branch();
+            req.nodes[0].kind = kind;
+            req.nodes[1].kind = kind;
+            let result = plan_mirror_route(&req);
+            assert_eq!(result.recommended_node_id, "1-MID");
+            assert_eq!(result.best_path, ["1-MID", "2-MID"]);
+            assert_eq!(result.ranked[0].total_score, result.ranked[1].total_score);
+            assert_eq!(result.ranked[0].best_path, result.best_path);
+            req.nodes.reverse();
+            assert_eq!(plan_mirror_route(&req).recommended_node_id, "1-MID");
+        }
+    }
+
+    #[test]
+    fn no_tie_break_for_different_risks_or_unverified_links() {
+        let bottom = |r: &RouteDecisionRequest| {
+            assert_eq!(plan_mirror_route(r).recommended_node_id, "1-BOTTOM");
+        };
+        for kind in [
+            MirrorNodeKind::RiskyBattle,
+            MirrorNodeKind::FocusedBattle,
+            MirrorNodeKind::Unknown,
+            MirrorNodeKind::Boss,
+        ] {
+            let mut req = branch();
+            req.nodes[2].kind = kind;
+            bottom(&req);
+        }
+        for links in [
+            vec!["2-MID"],
+            vec!["2-BOTTOM", "2-BOTTOM"],
+            vec!["2-BOTTOM", "unseen"],
+            vec!["2-BOTTOM", "2-MID", "2-MID"],
+        ] {
+            let mut req = branch();
+            req.nodes[1].next_ids = links.into_iter().map(str::to_owned).collect();
+            bottom(&req);
+        }
+        let mut req = branch();
+        req.nodes[1].is_reachable = false;
+        bottom(&req);
+        let mut req = branch();
+        req.nodes[2].label = "unverified".into();
+        bottom(&req);
+        let mut req = branch();
+        req.nodes[1].label = "unverified".into();
+        bottom(&req);
+        let mut req = branch();
+        req.nodes[2].is_reachable = true;
+        bottom(&req);
+        let mut req = branch();
+        req.nodes[2].next_ids.push("unseen".into());
+        bottom(&req);
+        let mut req = branch();
+        let mut extra = req.nodes[2].clone();
+        extra.id = "2-TOP".into();
+        req.nodes.push(extra);
+        req.nodes[1].next_ids = vec!["2-MID".into(), "2-TOP".into()];
+        bottom(&req);
+        let mut req = branch();
+        req.nodes.push(req.nodes[2].clone());
+        bottom(&req);
+        let mut req = branch();
+        req.hard_mode = false;
+        bottom(&req);
+        req.hard_mode = true;
+        req.floor = 13;
+        bottom(&req);
     }
 }
