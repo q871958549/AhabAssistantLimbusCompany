@@ -1075,7 +1075,9 @@ def _run_cycle(args: argparse.Namespace) -> int:
     battle_events: list[dict[str, Any]] = []
     m.expert_advisor.decision_ledger = DecisionLedger(out_dir)
     if args.mode == "endless_15f" and args.starlight_preset == "full_3":
-        m.expert_advisor.mass_revives, m.expert_advisor.pack_retries = recent_pack_history(out_dir, args.team)
+        m.expert_advisor.mass_revives, m.expert_advisor.pack_retries = recent_pack_history(
+            out_dir, args.team, long_pack_floors=m.expert_advisor.long_pack_floors if team_num == 2 else None,
+        )
 
     gift_systems = [m.shop.system] + ([m.shop.second_system_select] if m.shop.second_system else [])
     provisional_summary = {

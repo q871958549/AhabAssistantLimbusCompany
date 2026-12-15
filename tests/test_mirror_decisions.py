@@ -4,6 +4,8 @@ from pathlib import Path
 from subprocess import CompletedProcess
 from types import SimpleNamespace
 
+import pytest
+
 from module.expert.mirror_advisor import MirrorExpertAdvisor
 from scripts.ops import mirror_loop as loop
 from scripts.ops import mirror_review
@@ -149,6 +151,84 @@ def test_pack_history_requires_matching_shop_resume_before_crediting_a_clear(mon
     write_json(prior / "cycle_summary.json", common | dict(outcome="exception:SkillQuoteRejected", battle_events=[]))
     original["confirmed_pack"] = "其他卡包"
     assert recent_pack_history(current, 2)[1] == {}
+
+
+@pytest.mark.parametrize("case", [
+    "observed", "running", "other team", "no retry", "no exit", "short", "untimed", "wrong pack", "cleared",
+])
+def test_long_pack_history_needs_pick_retry_and_absolute_limit(tmp_path, case):
+    root = tmp_path / "mirror_loop"
+    name = "充满祝福的嘉年华"
+    current = root / "run_20261216_011808"
+    def visit(n, floor, clear=False):
+        run = root / f"run_20261215_15{n:02}00"
+        focus = floor == 11 and not clear
+        retry = not clear and not (focus and case == "no retry")
+        event = dict(floor=floor, last_wave_turn=[1, 1, 8], verified_advances=6, battle_restarts=int(retry),
+                     attempt_advances=2 if retry else 6, last_restart_from=[1, 1, 5] if retry else None,
+                     deadline_kind=None if clear else "hard_limit", deadline_reached=not clear, stalled=not clear,
+                     hard_limit_remaining_sec=350 if clear else 0, last_advance_age_sec=10,
+                     elapsed_sec=100 if clear or (focus and case == "short") else 1800.2)
+        if focus and case == "untimed":
+            event["verified_advances"] = None
+        summary = dict(mode="endless_15f", team=1 if focus and case == "other team" else 2,
+                       starlight_preset="full_3", battle_events=[event], max_floor=floor+int(clear),
+                       outcome="running" if focus and case == "running" else "timeout" if clear else "stuck_battle_timeout")
+        write_json(run / "cycle_summary.json", summary)
+        book = DecisionLedger(run)
+        book.record(floor, "pack", candidate=name, refresh=False)
+        book.record(floor, "pack_exit", title="其他" if focus and case == "wrong pack" else name,
+                    left_screen=not (focus and case == "no exit"))
+        if clear:
+            book.record(floor+1, "pack", candidate="新卡包", refresh=False)
+            book.record(floor+1, "pack_exit", title="新卡包", left_screen=True)
+    visit(0, 11)
+    visit(1, 13)
+    if case == "cleared":
+        visit(2, 11, clear=True)
+    limits = set()
+    recent_pack_history(current, 2, long_pack_floors=limits)
+    assert (13, name) in limits
+    assert ((11, name) in limits) == (case == "observed")
+
+
+@pytest.mark.parametrize("case", [
+    "observed", "one floor", "other floor", "clean", "different weight", "bad alternative", "unreadable",
+    "higher danger", "retry", "earlier page", "disabled", "other team",
+])
+def test_remaining_neutral_tie_avoids_repeated_full_battle_budgets(monkeypatch, tmp_path, case):
+    slow = "充满祝福的嘉年华"
+    other = "长线战斗" if case == "unreadable" else "血腥味"
+    scores = [-50, -50, -185]
+    if case == "higher danger":
+        scores[0] -= 1
+    engine = SimpleNamespace(rank_theme_packs=lambda req: {
+        "ranked": [dict(index=i, score=v, danger_penalty=-v) for i, v in enumerate(scores)],
+    })
+    a = MirrorExpertAdvisor(archetype="bleed", hard_mode=True, engine=engine, memory_path=tmp_path / "memo")
+    a.secondary_archetype = "slash" if case == "other team" else "charge"
+    a.long_pack_floors = {(11, slow), (13, slow)}
+    saved = []
+    a.record_stage = lambda _, meta, **kw: saved.append(meta)
+    if case == "one floor":
+        a.long_pack_floors.remove((11, slow))
+    if case == "clean":
+        a.pack_retries[12, slow] = 0
+    if case == "bad alternative":
+        a.mass_revives[12, other] = 1100
+    if case == "retry":
+        a.pack_retries[12, other] = 2
+    rewards = [[], [dict(system="bleed", owned=False, ingredient="蜜拉卡")], []]
+    weights = [-5, 1 if case == "different weight" else -5, -5]
+    selected = a.choose_theme_pack(13 if case == "other floor" else 12, case != "disabled",
+                                   [other, slow, "1号线"], weights, int(case == "earlier page"),
+                                   pack_rewards=rewards, secondary_reward_system="charge")
+    if case == "observed":
+        assert selected == (0, False) and saved[0]["duration_tiebreak"] == slow
+    elif case != "disabled":
+        assert selected[0] == 1 and "duration_tiebreak" not in saved[0]
+    else:
+        assert "duration_tiebreak" not in saved[0]
 
 
 def test_last_page_prefers_a_clean_same_floor_clear_over_repeated_retries(monkeypatch, tmp_path):

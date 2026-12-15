@@ -119,6 +119,7 @@ class MirrorExpertAdvisor:
         self.decision_ledger = None
         self.mass_revives: dict[tuple[int, str], int] = {}
         self.pack_retries: dict[tuple[int, str], int] = {}
+        self.long_pack_floors: set[tuple[int, str]] = set()
         self.memory_path = Path(memory_path) if memory_path else DEFAULT_LEARNED_MEMORY_PATH
         self.watchdog = SelfAuditWatchdog(
             hard_mode=self.hard_mode,
@@ -492,11 +493,39 @@ class MirrorExpertAdvisor:
                         continue
                     best_idx, best_count = idx, len(materials[idx])
 
+        # Only a forced, neutral tie between equally rated packs is eligible.
+        # Repeated full budgets on BOTH adjacent floors are a time cost, not
+        # evidence of defeat. A clean clear on this floor takes precedence.
+        timed_choice = best_idx
+        if (hard_mode and self.secondary_archetype == "charge" and self.archetype == "bleed"
+                and 12 <= resolved_floor <= 14 and not request["refreshes_left"] and not should_refresh
+                and legacy_weights[best_idx] == -5 and best_idx == retry_choice == original
+                and self.pack_retries.get((resolved_floor, pack_names[best_idx])) != 0
+                and recent.get(_battle_pack_title(pack_names[best_idx])) != "victory"
+                and all((f, pack_names[best_idx]) in self.long_pack_floors
+                        for f in (resolved_floor - 1, resolved_floor + 1))):
+            baseline = safety_key((best_score, best_idx))
+            danger = {int(item["index"]): item.get("danger_penalty") for item in ranked}
+            for pair in combined:
+                idx = pair[1]
+                name = pack_names[idx]
+                key = resolved_floor, name
+                if (safety_key(pair) != baseline or danger.get(idx) is None or danger[idx] != danger.get(best_idx)
+                        or not _readable_pack_offer(name) or name in ("血味", "仲春夜之梦")
+                        or key in self.mass_revives or self.pack_retries.get(key, 0) > 0
+                        or recent.get(_battle_pack_title(name)) == "defeat"
+                        or any((f, name) in self.long_pack_floors for f in range(resolved_floor-1, resolved_floor+2))):
+                    continue
+                best_idx = idx
+                break
+
+        duration_note = {"duration_tiebreak": pack_names[timed_choice]} if timed_choice != best_idx else {}
         if self.decision_ledger is not None:
             self.decision_ledger.record(
                 resolved_floor, "pack", refresh=should_refresh, left=request["refreshes_left"],
                 candidate=str(pack_names[best_idx])[:48], missing=list(priority[best_idx]),
                 **({"core_offers": materials[best_idx]} if materials and materials[best_idx] else {}),
+                **duration_note,
                 alternatives=[str(name)[:48] for name in pack_names[:5]],
             )
         self.confirmed_pack = None
@@ -516,7 +545,8 @@ class MirrorExpertAdvisor:
                 "secondary_reward_system": secondary_reward_system,
                 "new_team_rewards": priority,
                 **({"core_offers": materials} if materials else {}),
-                **({"ingredient_tiebreak": pack_names[retry_choice]} if retry_choice != best_idx else {}),
+                **({"ingredient_tiebreak": pack_names[retry_choice]} if retry_choice != timed_choice else {}),
+                **duration_note,
                 "initial_revive_cost": revive_cost,
                 **({"retry_tiebreak": {"original": pack_names[original],
                     "retries": self.pack_retries[resolved_floor, pack_names[original]]}}

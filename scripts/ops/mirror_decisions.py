@@ -158,7 +158,7 @@ def _resumed_shop_title(run, summary, floor):
     return None
 
 
-def _record_pack_retries(history, run, summary, rows):
+def _record_pack_retries(history, run, summary, rows, *, long_pack_floors=None):
     from scripts.ops.mirror_review import _valid_battle_budget
 
     events = summary.get("battle_events")
@@ -182,6 +182,15 @@ def _record_pack_retries(history, run, summary, rows):
             continue
         key = floor, title
         retries = sum(e["battle_restarts"] for e in fights)
+        # Distinguish actual spend of the 30-minute battle budget from a
+        # timeout elsewhere in the run. A long battle is not a recorded loss.
+        if (long_pack_floors is not None and summary.get("outcome") == "stuck_battle_timeout"
+                and summary.get("max_floor") == floor and picks[floor] == title
+                and events[-1] is fights[-1] and fights[-1].get("deadline_kind") == "hard_limit"
+                and fights[-1]["battle_restarts"] > 0 and not fights[-1].get("exit_scene")
+                and type(fights[-1].get("elapsed_sec")) in (int, float)
+                and 1800 <= fights[-1]["elapsed_sec"] < float("inf")):
+            long_pack_floors.add(key)
         # A timeout alone is not a defeat. A neutral alternative must have
         # reached the next floor with no retry, not just reported a victory.
         if retries >= 2 or any(e["battle_restarts"] and e.get("deadline_kind") == "hard_limit" for e in fights):
@@ -190,11 +199,15 @@ def _record_pack_retries(history, run, summary, rows):
               and summary["max_floor"] > floor
               and all(e.get("stalled") is False and not e.get("interrupted_by") for e in fights)):
             history[key] = 0
+            if long_pack_floors is not None:
+                long_pack_floors.discard(key)
         elif retries:
             history.pop(key, None)
 
 
-def recent_pack_history(run_dir: Path, team: int) -> tuple[dict[tuple[int, str], int], dict[tuple[int, str], int]]:
+def recent_pack_history(
+    run_dir: Path, team: int, *, long_pack_floors: set[tuple[int, str]] | None = None,
+) -> tuple[dict[tuple[int, str], int], dict[tuple[int, str], int]]:
     """Collect verified shop costs and battle retries in the same pass over recent runs."""
     if run_dir.parent.name != "mirror_loop" or type(team) is not int or team not in (1, 2):
         return {}, {}
@@ -204,13 +217,19 @@ def recent_pack_history(run_dir: Path, team: int) -> tuple[dict[tuple[int, str],
     except OSError:
         return {}, {}
     costs, history = {}, {}
-    for prior in runs[-48:]:
+    # Handoffs and entrance checks can separate adjacent floor observations
+    # by more than 48 directories. Keep the original window for other signals.
+    recent = set(runs[-48:])
+    for prior in runs[-96:] if long_pack_floors is not None else runs[-48:]:
         summary = read_json(prior / "cycle_summary.json")
         if (summary.get("mode") != "endless_15f" or type(summary.get("team")) is not int or summary.get("team") != team
                 or summary.get("starlight_preset") != "full_3"):
             continue
         rows = compact_decisions(prior, all_floors=True)
-        _record_pack_retries(history, prior, summary, rows)
+        _record_pack_retries(history if prior in recent else {}, prior, summary, rows,
+                             long_pack_floors=long_pack_floors)
+        if prior not in recent:
+            continue
         for row in rows:
             choice, exited = row.get("last_pack"), row.get("pack_exit")
             if (row["floor"] < 11 or not isinstance(choice, dict) or not isinstance(exited, dict)

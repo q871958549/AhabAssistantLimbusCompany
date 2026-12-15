@@ -64,7 +64,8 @@ def _pack_title(lines) -> str:
                and not any(k in t for k in ("长线战斗", "已持有", "选择主题卡包"))]
     if chinese:
         # The dark title on the flat card often turns 刀 into 办 or 历.
-        return re.sub(r"^[办历刃]与作品", "刀与作品", chinese[-1][:48])
+        title = re.sub(r"^[办历刃]与作品", "刀与作品", chinese[-1][:48])
+        return "血腥味" if title.lstrip("·") == "血腥味" else title
     latin = " ".join(t for t in tokens if len(t) > 1 and t.upper() not in ("WARNING", "OWNED"))
     if "BATTLE" in latin.upper() or "CHAIN" in latin.upper():
         return ""
@@ -78,7 +79,8 @@ def _pack_title(lines) -> str:
 
 def _read_infinity_title(lines, pack):
     title = _pack_title(lines)
-    if re.search(r"[一-鿿]|line", title, re.I) or path_manager.current_language != "zh_cn":
+    clipped = {"血味": "血腥味", "仲春夜之梦": "仲春夜之梦2"}.get(title)
+    if (not clipped and re.search(r"[一-鿿]|line", title, re.I)) or path_manager.current_language != "zh_cn":
         return title
     # On flat cards the name is higher. A logo and the LV marker can
     # otherwise hide the railway number and be scored as an unknown pack.
@@ -87,6 +89,11 @@ def _read_infinity_title(lines, pack):
     if not 0 <= lane < 5 or abs(pack[0] / scale - (543 + 421 * lane)) > 20:
         return title
     cx = 443 + 421 * lane
+    if clipped:
+        # A narrow, taller crop recovered the middle glyph on the F12 flat card.
+        box = tuple(round(v * scale) for v in (cx - 169, 886, cx + 169, 1031))
+        alt = _pack_title(auto.find_text_element("", my_crop=box, only_text=True))
+        return clipped if alt == clipped else title
     box = tuple(round(v * scale) for v in (cx - 185, 890, cx + 187, 1004))
     alt = _pack_title(auto.find_text_element("", my_crop=box, only_text=True))
     if re.search(r"[一-鿿]|line", alt, re.I):

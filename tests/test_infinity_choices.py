@@ -342,6 +342,22 @@ def test_infinity_waits_for_offers_before_refreshing(monkeypatch, counts, expect
     assert choices == [[str(x) for x, y in row]] and drags == [row[2]]
 
 
+@pytest.mark.parametrize("raw,again,expected", [
+    ("血味", "·血腥味", "血腥味"), ("·血腥味", None, "血腥味"),
+    ("血味", "血腥味复刻", "血味"), ("血味", "", "血味"),
+    ("仲春夜之梦", "仲春夜之梦2", "仲春夜之梦2"),
+    ("仲春夜之梦", "仲春夜之梦", "仲春夜之梦"),
+])
+def test_f12_clipped_pack_needs_independent_title_read(monkeypatch, raw, again, expected):
+    monkeypatch.setattr(packs.path_manager, "current_language", "zh_cn")
+    monkeypatch.setattr(packs.cfg, "set_win_size", 1440)
+    boxes = []
+    monkeypatch.setattr(packs.auto, "find_text_element",
+                        lambda *a, my_crop, **kw: boxes.append(my_crop) or [again])
+    assert packs._read_infinity_title([raw], (544, 444)) == expected
+    assert boxes == ([(274, 886, 612, 1031)] if again is not None else [])
+
+
 def test_partial_railway_titles_are_rechecked_before_reward_ties(monkeypatch, tmp_path):
     monkeypatch.setattr(packs.path_manager, "current_language", "zh_cn")
     monkeypatch.setattr(packs.cfg, "set_win_size", 1440)
