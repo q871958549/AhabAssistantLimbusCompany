@@ -197,12 +197,12 @@
     {
       "id": 9003,
       "name": "尘归尘",
-      "tier": 2,
+      "tier": 1,
       "archetype": "burn",
       "tags": [
         "burn"
       ],
-      "price": 180,
+      "price": 148,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -261,12 +261,12 @@
     {
       "id": 9008,
       "name": "染血铁钉",
-      "tier": 2,
+      "tier": 1,
       "archetype": "bleed",
       "tags": [
         "bleed"
       ],
-      "price": 180,
+      "price": 147,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -301,10 +301,10 @@
     {
       "id": 9011,
       "name": "狐雨",
-      "tier": 2,
+      "tier": 3,
       "archetype": "universal",
       "tags": [],
-      "price": 180,
+      "price": 252,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -382,10 +382,10 @@
     {
       "id": 9017,
       "name": "石版字符",
-      "tier": 2,
+      "tier": 1,
       "archetype": "universal",
       "tags": [],
-      "price": 180,
+      "price": 165,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -706,12 +706,12 @@
     {
       "id": 9042,
       "name": "烟霾与铁丝网",
-      "tier": 2,
+      "tier": 3,
       "archetype": "bleed",
       "tags": [
         "bleed"
       ],
-      "price": 180,
+      "price": 261,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -725,7 +725,7 @@
       "tags": [
         "charge"
       ],
-      "price": 180,
+      "price": 195,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -790,12 +790,12 @@
     {
       "id": 9048,
       "name": "锈蚀的美工刀",
-      "tier": 2,
+      "tier": 3,
       "archetype": "bleed",
       "tags": [
         "bleed"
       ],
-      "price": 180,
+      "price": 244,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -804,12 +804,12 @@
     {
       "id": 9049,
       "name": "荆棘之路",
-      "tier": 2,
+      "tier": 1,
       "archetype": "sinking",
       "tags": [
         "sinking"
       ],
-      "price": 180,
+      "price": 160,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -818,12 +818,12 @@
     {
       "id": 9050,
       "name": "红染棉花",
-      "tier": 2,
+      "tier": 4,
       "archetype": "bleed",
       "tags": [
         "bleed"
       ],
-      "price": 180,
+      "price": 382,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -837,7 +837,7 @@
       "tags": [
         "poise"
       ],
-      "price": 180,
+      "price": 196,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -921,7 +921,7 @@
       "tags": [
         "charge"
       ],
-      "price": 180,
+      "price": 184,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -984,12 +984,12 @@
     {
       "id": 9062,
       "name": "简历",
-      "tier": 2,
+      "tier": 1,
       "archetype": "charge",
       "tags": [
         "charge"
       ],
-      "price": 180,
+      "price": 155,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -1066,10 +1066,10 @@
     {
       "id": 9068,
       "name": "盛情款待",
-      "tier": 2,
+      "tier": 3,
       "archetype": "universal",
       "tags": [],
-      "price": 180,
+      "price": 267,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -1083,7 +1083,7 @@
       "tags": [
         "charge"
       ],
-      "price": 120,
+      "price": 161,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -1120,12 +1120,12 @@
     {
       "id": 9072,
       "name": "避雷针",
-      "tier": 2,
+      "tier": 3,
       "archetype": "charge",
       "tags": [
         "charge"
       ],
-      "price": 180,
+      "price": 247,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -1148,12 +1148,12 @@
     {
       "id": 9074,
       "name": "无头肖像",
-      "tier": 2,
+      "tier": 1,
       "archetype": "sinking",
       "tags": [
         "sinking"
       ],
-      "price": 180,
+      "price": 151,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -1162,12 +1162,12 @@
     {
       "id": 9075,
       "name": "充能式手套",
-      "tier": 2,
+      "tier": 4,
       "archetype": "charge",
       "tags": [
         "charge"
       ],
-      "price": 180,
+      "price": 394,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -1344,7 +1344,7 @@
         "bleed",
         "slash"
       ],
-      "price": 120,
+      "price": 164,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -1358,7 +1358,7 @@
       "tags": [
         "bleed"
       ],
-      "price": 420,
+      "price": 418,
       "enhanceable": true,
       "clash_power_bonus": 2.0,
       "damage_bonus": 1.0,
@@ -1482,7 +1482,7 @@
       "tags": [
         "charge"
       ],
-      "price": 280,
+      "price": 262,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -1496,7 +1496,7 @@
       "tags": [
         "charge"
       ],
-      "price": 420,
+      "price": 406,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -1575,12 +1575,12 @@
     {
       "id": 9106,
       "name": "被扣留的颂歌",
-      "tier": 2,
+      "tier": 1,
       "archetype": "bleed",
       "tags": [
         "bleed"
       ],
-      "price": 180,
+      "price": 149,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -1617,12 +1617,12 @@
     {
       "id": 9109,
       "name": "安息之地",
-      "tier": 2,
+      "tier": 3,
       "archetype": "bleed",
       "tags": [
         "bleed"
       ],
-      "price": 180,
+      "price": 255,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 1.0,
@@ -1659,12 +1659,12 @@
     {
       "id": 9112,
       "name": "剧毒外皮",
-      "tier": 2,
+      "tier": 1,
       "archetype": "tremor",
       "tags": [
         "tremor"
       ],
-      "price": 180,
+      "price": 147,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -1967,12 +1967,12 @@
     {
       "id": 9134,
       "name": "巡逻用手电筒",
-      "tier": 3,
+      "tier": 2,
       "archetype": "charge",
       "tags": [
         "charge"
       ],
-      "price": 280,
+      "price": 210,
       "enhanceable": true,
       "clash_power_bonus": 1.0,
       "damage_bonus": 1.0,
@@ -2021,12 +2021,12 @@
     {
       "id": 9138,
       "name": "虚饰的和平",
-      "tier": 2,
+      "tier": 1,
       "archetype": "slash",
       "tags": [
         "slash"
       ],
-      "price": 180,
+      "price": 148,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 1.0,
@@ -2115,10 +2115,10 @@
     {
       "id": 9145,
       "name": "撕裂的弹带",
-      "tier": 3,
+      "tier": 2,
       "archetype": "universal",
       "tags": [],
-      "price": 280,
+      "price": 190,
       "enhanceable": true,
       "clash_power_bonus": 1.0,
       "damage_bonus": 1.0,
@@ -2304,7 +2304,7 @@
       "tags": [
         "bleed"
       ],
-      "price": 180,
+      "price": 204,
       "enhanceable": true,
       "clash_power_bonus": 1.0,
       "damage_bonus": 0.0,
@@ -2313,12 +2313,12 @@
     {
       "id": 9160,
       "name": "撕裂的血囊",
-      "tier": 2,
+      "tier": 3,
       "archetype": "bleed",
       "tags": [
         "bleed"
       ],
-      "price": 180,
+      "price": 259,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -2332,7 +2332,7 @@
       "tags": [
         "bleed"
       ],
-      "price": 280,
+      "price": 259,
       "enhanceable": true,
       "clash_power_bonus": 1.0,
       "damage_bonus": 1.0,
@@ -2341,12 +2341,12 @@
     {
       "id": 9162,
       "name": "失血性休克",
-      "tier": 2,
+      "tier": 4,
       "archetype": "bleed",
       "tags": [
         "bleed"
       ],
-      "price": 180,
+      "price": 405,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -2624,7 +2624,7 @@
       "tags": [
         "charge"
       ],
-      "price": 180,
+      "price": 198,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -2664,7 +2664,7 @@
       "tier": 2,
       "archetype": "universal",
       "tags": [],
-      "price": 180,
+      "price": 200,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -2854,12 +2854,12 @@
     {
       "id": 9200,
       "name": "决斗教材第三卷",
-      "tier": 3,
+      "tier": 4,
       "archetype": "pierce",
       "tags": [
         "pierce"
       ],
-      "price": 280,
+      "price": 407,
       "enhanceable": true,
       "clash_power_bonus": 1.0,
       "damage_bonus": 1.0,
@@ -3823,7 +3823,7 @@
       "tags": [
         "bleed"
       ],
-      "price": 180,
+      "price": 217,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 1.0,
@@ -4140,10 +4140,10 @@
     {
       "id": 9705,
       "name": "锐利的针与线",
-      "tier": 2,
+      "tier": 3,
       "archetype": "universal",
       "tags": [],
-      "price": 180,
+      "price": 271,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -5558,12 +5558,12 @@
     {
       "id": 19003,
       "name": "尘归尘+",
-      "tier": 2,
+      "tier": 1,
       "archetype": "burn",
       "tags": [
         "burn"
       ],
-      "price": 180,
+      "price": 148,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -5763,12 +5763,12 @@
     {
       "id": 19042,
       "name": "烟霾与铁丝网+",
-      "tier": 2,
+      "tier": 3,
       "archetype": "bleed",
       "tags": [
         "bleed"
       ],
-      "price": 180,
+      "price": 261,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -5782,7 +5782,7 @@
       "tags": [
         "charge"
       ],
-      "price": 180,
+      "price": 195,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -5833,12 +5833,12 @@
     {
       "id": 19048,
       "name": "锈蚀的美工刀+",
-      "tier": 2,
+      "tier": 3,
       "archetype": "bleed",
       "tags": [
         "bleed"
       ],
-      "price": 180,
+      "price": 244,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -5847,12 +5847,12 @@
     {
       "id": 19049,
       "name": "荆棘之路+",
-      "tier": 2,
+      "tier": 1,
       "archetype": "sinking",
       "tags": [
         "sinking"
       ],
-      "price": 180,
+      "price": 160,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -5861,12 +5861,12 @@
     {
       "id": 19050,
       "name": "红染棉花+",
-      "tier": 2,
+      "tier": 4,
       "archetype": "bleed",
       "tags": [
         "bleed"
       ],
-      "price": 180,
+      "price": 382,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -5880,7 +5880,7 @@
       "tags": [
         "poise"
       ],
-      "price": 180,
+      "price": 196,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -5945,12 +5945,12 @@
     {
       "id": 19062,
       "name": "简历+",
-      "tier": 2,
+      "tier": 1,
       "archetype": "charge",
       "tags": [
         "charge"
       ],
-      "price": 180,
+      "price": 155,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -6006,7 +6006,7 @@
       "tags": [
         "charge"
       ],
-      "price": 120,
+      "price": 161,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -6029,12 +6029,12 @@
     {
       "id": 19072,
       "name": "避雷针+",
-      "tier": 2,
+      "tier": 3,
       "archetype": "charge",
       "tags": [
         "charge"
       ],
-      "price": 180,
+      "price": 247,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -6057,12 +6057,12 @@
     {
       "id": 19074,
       "name": "无头肖像+",
-      "tier": 2,
+      "tier": 1,
       "archetype": "sinking",
       "tags": [
         "sinking"
       ],
-      "price": 180,
+      "price": 151,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -6071,12 +6071,12 @@
     {
       "id": 19075,
       "name": "充能式手套+",
-      "tier": 2,
+      "tier": 4,
       "archetype": "charge",
       "tags": [
         "charge"
       ],
-      "price": 180,
+      "price": 394,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -6131,7 +6131,7 @@
         "bleed",
         "slash"
       ],
-      "price": 120,
+      "price": 164,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -6199,7 +6199,7 @@
       "tags": [
         "charge"
       ],
-      "price": 280,
+      "price": 262,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -6250,12 +6250,12 @@
     {
       "id": 19106,
       "name": "被扣留的颂歌+",
-      "tier": 2,
+      "tier": 1,
       "archetype": "bleed",
       "tags": [
         "bleed"
       ],
-      "price": 180,
+      "price": 149,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -6306,12 +6306,12 @@
     {
       "id": 19112,
       "name": "剧毒外皮+",
-      "tier": 2,
+      "tier": 1,
       "archetype": "tremor",
       "tags": [
         "tremor"
       ],
-      "price": 180,
+      "price": 147,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -6474,12 +6474,12 @@
     {
       "id": 19134,
       "name": "巡逻用手电筒+",
-      "tier": 3,
+      "tier": 2,
       "archetype": "charge",
       "tags": [
         "charge"
       ],
-      "price": 280,
+      "price": 210,
       "enhanceable": true,
       "clash_power_bonus": 1.0,
       "damage_bonus": 1.0,
@@ -6500,12 +6500,12 @@
     {
       "id": 19138,
       "name": "虚饰的和平+",
-      "tier": 2,
+      "tier": 1,
       "archetype": "slash",
       "tags": [
         "slash"
       ],
-      "price": 180,
+      "price": 148,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 1.0,
@@ -6582,10 +6582,10 @@
     {
       "id": 19145,
       "name": "撕裂的弹带+",
-      "tier": 3,
+      "tier": 2,
       "archetype": "universal",
       "tags": [],
-      "price": 280,
+      "price": 190,
       "enhanceable": true,
       "clash_power_bonus": 1.0,
       "damage_bonus": 1.0,
@@ -6969,12 +6969,12 @@
     {
       "id": 29003,
       "name": "尘归尘++",
-      "tier": 2,
+      "tier": 1,
       "archetype": "burn",
       "tags": [
         "burn"
       ],
-      "price": 180,
+      "price": 148,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -7174,12 +7174,12 @@
     {
       "id": 29042,
       "name": "烟霾与铁丝网++",
-      "tier": 2,
+      "tier": 3,
       "archetype": "bleed",
       "tags": [
         "bleed"
       ],
-      "price": 180,
+      "price": 261,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -7193,7 +7193,7 @@
       "tags": [
         "charge"
       ],
-      "price": 180,
+      "price": 195,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -7244,12 +7244,12 @@
     {
       "id": 29048,
       "name": "锈蚀的美工刀++",
-      "tier": 2,
+      "tier": 3,
       "archetype": "bleed",
       "tags": [
         "bleed"
       ],
-      "price": 180,
+      "price": 244,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -7258,12 +7258,12 @@
     {
       "id": 29049,
       "name": "荆棘之路++",
-      "tier": 2,
+      "tier": 1,
       "archetype": "sinking",
       "tags": [
         "sinking"
       ],
-      "price": 180,
+      "price": 160,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -7272,12 +7272,12 @@
     {
       "id": 29050,
       "name": "红染棉花++",
-      "tier": 2,
+      "tier": 4,
       "archetype": "bleed",
       "tags": [
         "bleed"
       ],
-      "price": 180,
+      "price": 382,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -7291,7 +7291,7 @@
       "tags": [
         "poise"
       ],
-      "price": 180,
+      "price": 196,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -7356,12 +7356,12 @@
     {
       "id": 29062,
       "name": "简历++",
-      "tier": 2,
+      "tier": 1,
       "archetype": "charge",
       "tags": [
         "charge"
       ],
-      "price": 180,
+      "price": 155,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -7417,7 +7417,7 @@
       "tags": [
         "charge"
       ],
-      "price": 120,
+      "price": 161,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -7440,12 +7440,12 @@
     {
       "id": 29072,
       "name": "避雷针++",
-      "tier": 2,
+      "tier": 3,
       "archetype": "charge",
       "tags": [
         "charge"
       ],
-      "price": 180,
+      "price": 247,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -7468,12 +7468,12 @@
     {
       "id": 29074,
       "name": "无头肖像++",
-      "tier": 2,
+      "tier": 1,
       "archetype": "sinking",
       "tags": [
         "sinking"
       ],
-      "price": 180,
+      "price": 151,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -7482,12 +7482,12 @@
     {
       "id": 29075,
       "name": "充能式手套++",
-      "tier": 2,
+      "tier": 4,
       "archetype": "charge",
       "tags": [
         "charge"
       ],
-      "price": 180,
+      "price": 394,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -7542,7 +7542,7 @@
         "bleed",
         "slash"
       ],
-      "price": 120,
+      "price": 164,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -7610,7 +7610,7 @@
       "tags": [
         "charge"
       ],
-      "price": 280,
+      "price": 262,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -7661,12 +7661,12 @@
     {
       "id": 29106,
       "name": "被扣留的颂歌++",
-      "tier": 2,
+      "tier": 1,
       "archetype": "bleed",
       "tags": [
         "bleed"
       ],
-      "price": 180,
+      "price": 149,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 1.0,
@@ -7717,12 +7717,12 @@
     {
       "id": 29112,
       "name": "剧毒外皮++",
-      "tier": 2,
+      "tier": 1,
       "archetype": "tremor",
       "tags": [
         "tremor"
       ],
-      "price": 180,
+      "price": 147,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 0.0,
@@ -7885,12 +7885,12 @@
     {
       "id": 29134,
       "name": "巡逻用手电筒++",
-      "tier": 3,
+      "tier": 2,
       "archetype": "charge",
       "tags": [
         "charge"
       ],
-      "price": 280,
+      "price": 210,
       "enhanceable": true,
       "clash_power_bonus": 1.0,
       "damage_bonus": 1.0,
@@ -7911,12 +7911,12 @@
     {
       "id": 29138,
       "name": "虚饰的和平++",
-      "tier": 2,
+      "tier": 1,
       "archetype": "slash",
       "tags": [
         "slash"
       ],
-      "price": 180,
+      "price": 148,
       "enhanceable": true,
       "clash_power_bonus": 0.0,
       "damage_bonus": 1.0,
@@ -7993,10 +7993,10 @@
     {
       "id": 29145,
       "name": "撕裂的弹带++",
-      "tier": 3,
+      "tier": 2,
       "archetype": "universal",
       "tags": [],
-      "price": 280,
+      "price": 190,
       "enhanceable": true,
       "clash_power_bonus": 1.0,
       "damage_bonus": 1.0,

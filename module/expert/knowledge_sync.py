@@ -26,23 +26,62 @@ _ARCHETYPE_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("blunt", ("打击技能", "打击伤害", "Blunt")),
 )
 
-# Fixed recipes are keyed to the localized gift names, never the icon alone.
-# Tier data is absent from the localized descriptions. Cross-checked against
-# https://limbuscompany.wiki.gg/wiki/Fusions and the game IDs in the local catalogue.
-_CORE_TIERS = {
-    "锈蚀的笼头": 1, "虔诚": 3, "血雾": 4,
-    "护腕": 1, "1B型八角螺栓": 2, "物理屏蔽力场": 3, "第一类永动机": 4,
-    "追忆": 3, "福袋": 4, "黑色乐谱": 4,
+# The locale lacks tiers. Match mirror IDs and names together because event
+# gifts can share a title. Base prices never replace the in-game shop quote.
+# https://blog.limbus.wiki/docs/mirror-dungeon-5/ego_gifts_list/
+# https://www.limbuscompany.tools/ego-gifts
+_MIRROR_GIFTS = {
+    9003: ("尘归尘", 1, 148),
+    9008: ("染血铁钉", 1, 147),
+    9011: ("狐雨", 3, 252),
+    9017: ("石版字符", 1, 165),
+    9042: ("烟霾与铁丝网", 3, 261),
+    9043: ("员工证", 2, 195),
+    9048: ("锈蚀的美工刀", 3, 244),
+    9049: ("荆棘之路", 1, 160),
+    9050: ("红染棉花", 4, 382),
+    9051: ("石冢", 2, 196),
+    9057: ("夜视镜", 2, 184),
+    9062: ("简历", 1, 155),
+    9068: ("盛情款待", 3, 267),
+    9069: ("护腕", 1, 161),
+    9072: ("避雷针", 3, 247),
+    9074: ("无头肖像", 1, 151),
+    9075: ("充能式手套", 4, 394),
+    9089: ("锈蚀的笼头", 1, 164),
+    9090: ("血雾", 4, 418),
+    9099: ("物理屏蔽力场", 3, 262),
+    9100: ("第一类永动机", 4, 406),
+    9106: ("被扣留的颂歌", 1, 149),
+    9109: ("安息之地", 3, 255),
+    9112: ("剧毒外皮", 1, 147),
+    9134: ("巡逻用手电筒", 2, 210),
+    9138: ("虚饰的和平", 1, 148),
+    9145: ("撕裂的弹带", 2, 190),
+    9159: ("蜜拉卡", 2, 204),
+    9160: ("撕裂的血囊", 3, 259),
+    9161: ("虔诚", 3, 259),
+    9162: ("失血性休克", 4, 405),
+    9182: ("1B型八角螺栓", 2, 198),
+    9185: ("返利礼券", 2, 200),
+    9200: ("决斗教材第三卷", 4, 407),
+    9415: ("污秽", 2, 217),
+    9705: ("锐利的针与线", 3, 271),
 }
+_CORE_TIERS = {"追忆": 3, "福袋": 4, "黑色乐谱": 4}
 
 
 def _core_metadata(gift: dict[str, Any]) -> None:
     name = gift["name"].rstrip("+")
+    # The two upgrade levels add 10000 and 20000 to the base ID.
+    gift_id = gift["id"]
+    if 0 <= gift_id < 30000 and (row := _MIRROR_GIFTS.get(gift_id % 10000)) and row[0] == name:
+        gift.update(tier=row[1], price=row[2])
+        if name == "物理屏蔽力场":
+            gift.update(archetype="charge", tags=["charge"])
     if name in _CORE_TIERS:
         tier = _CORE_TIERS[name]
         gift.update(tier=tier, price={1: 120, 2: 180, 3: 280, 4: 420}[tier])
-    if name == "物理屏蔽力场":
-        gift.update(archetype="charge", tags=["charge"])
 
 
 _CURATED_RECIPES: tuple[dict[str, Any], ...] = (

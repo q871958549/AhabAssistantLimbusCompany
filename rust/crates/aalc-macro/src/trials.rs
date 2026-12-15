@@ -74,7 +74,20 @@ pub fn evaluate_trial_choices(req: &TrialDecisionRequest, kb: &KnowledgeBase) ->
                 });
 
             if let Some(meta) = kb.find_gift(&choice.gift_name) {
-                gift_value = f64::from(meta.tier.max(choice.gift_tier).max(1)) * 8.0
+                // A corrected III/IV catalogue entry must not add a rarity
+                // premium to an enemy power increase. Keep its actual effects
+                // and the independent trial penalty in the comparison.
+                let tier = meta.tier.max(choice.gift_tier).max(1);
+                let off_team_attack = (req.secondary_archetype.is_some() || req.hollow_farm)
+                    && meta.archetype != req.archetype
+                    && Some(meta.archetype) != req.secondary_archetype
+                    && effects.iter().any(|e| matches!(e, TrialEffect::OffenseLevel(v) if *v > 0));
+                let valued_tier = if power_risk || off_team_attack {
+                    tier.min(2)
+                } else {
+                    tier
+                };
+                gift_value = f64::from(valued_tier) * 8.0
                     + meta.clash_power_bonus * 16.0
                     + meta.damage_bonus * 6.0;
                 if meta.archetype == req.archetype {
@@ -157,6 +170,53 @@ pub fn evaluate_trial_choices(req: &TrialDecisionRequest, kb: &KnowledgeBase) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn premium_tiers_cannot_offset_power_risk_on_specialized_teams() {
+        let kb = KnowledgeBase::from_json_str(
+            r#"{"version":"test","gifts":[
+              {"id":9050,"name":"红染棉花","tier":4,"archetype":"bleed","price":382},
+              {"id":9008,"name":"染血铁钉","tier":2,"archetype":"bleed","price":147}
+            ],"recipes":[],"dangerous_packs":[]}"#,
+        )
+        .unwrap();
+        let mut req = TrialDecisionRequest {
+            floor: 3,
+            archetype: Archetype::Bleed,
+            secondary_archetype: Some(Archetype::Charge),
+            hollow_farm: false,
+            owned_gifts: Vec::new(),
+            ledger: TrialLedger::default(),
+            choices: vec![
+                TrialChoiceOption {
+                    index: 0,
+                    gift_name: "红染棉花".into(),
+                    gift_tier: 4,
+                    trial_text: "基础威力+1".into(),
+                },
+                TrialChoiceOption {
+                    index: 1,
+                    gift_name: "染血铁钉".into(),
+                    gift_tier: 2,
+                    trial_text: String::new(),
+                },
+            ],
+        };
+        let result = evaluate_trial_choices(&req, &kb);
+        assert_eq!(result.recommended_index, 1);
+        let penalty = result.ranked[1].threat_penalty;
+        req.secondary_archetype = None;
+        let normal = evaluate_trial_choices(&req, &kb);
+        assert_eq!(normal.recommended_index, 0);
+        assert_eq!(normal.ranked[0].threat_penalty, penalty);
+        req.hollow_farm = true;
+        req.archetype = Archetype::Poise;
+        assert_eq!(evaluate_trial_choices(&req, &kb).recommended_index, 1);
+        req.choices[0].trial_text = "攻击等级+2".into();
+        assert_eq!(evaluate_trial_choices(&req, &kb).recommended_index, 1);
+        req.choices[0].trial_text.clear();
+        assert_eq!(evaluate_trial_choices(&req, &kb).recommended_index, 0);
+    }
 
     #[test]
     fn ownership_requires_the_badge_above_the_matching_gift_name() {

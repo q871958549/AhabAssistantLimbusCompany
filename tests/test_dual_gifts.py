@@ -33,6 +33,34 @@ def test_localized_gift_catalogue_and_regeneration_agree(tmp_path):
         assert all(gifts[i]["archetype"] == "charge" for i in (9069, 9182, 9099, 9100))
 
 
+def test_mirror_tiers_survive_localization_and_upgrades_without_repricing_other_ids(tmp_path):
+    from module.expert.knowledge_sync import _core_metadata
+
+    catalog = json.loads(DEFAULT_KB_PATH.read_text(encoding="utf-8"))["gifts"]
+    expected = {
+        1: {9003, 9008, 9017, 9049, 9062, 9069, 9074, 9089, 9106, 9112, 9138},
+        2: {9043, 9051, 9057, 9134, 9145, 9159, 9182, 9185, 9415},
+        3: {9011, 9042, 9048, 9068, 9072, 9099, 9109, 9160, 9161, 9705},
+        4: {9050, 9075, 9090, 9100, 9162, 9200},
+    }
+    tiers = {i: tier for tier, ids in expected.items() for i in ids}
+    rows = [g for g in catalog if g["id"] % 10000 in tiers and g["id"] < 30000]
+    assert {g["id"] for g in rows if g["id"] < 10000} == set(tiers)
+    (tmp_path / "EGOgift_MirrorDungeon.json").write_text(json.dumps({"dataList": [
+        dict(id=g["id"], name=g["name"], desc=g["summary"]) for g in rows]}))
+    regenerated = build_knowledge_base(tmp_path)["gifts"]
+    assert len(regenerated) == len(rows)
+    for group in (rows, regenerated):
+        assert all(g["tier"] == tiers[g["id"] % 10000] for g in group)
+        prices = {g["id"]: g["price"] for g in group}
+        assert (prices[9182], prices[9043], prices[9200]) == (198, 195, 407)
+        assert prices[9050] == prices[19050] == prices[29050]
+    for entry in (dict(id=9050, name="其他饰品"), dict(id=9900, name="红染棉花"),
+                  dict(id=39050, name="红染棉花"), dict(id=9706, name="锐利的针与线")):
+        _core_metadata(entry)
+        assert "tier" not in entry and "price" not in entry
+
+
 def plan(owned, offers=(), **overrides):
     req = dict(floor=3, cost=500, archetype="bleed", secondary_archetype="charge", owned_gifts=owned,
                shop_items=[dict(slot=i, name=n, price=180, tier=2) for i, n in enumerate(offers)])
