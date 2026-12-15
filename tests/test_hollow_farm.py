@@ -522,13 +522,15 @@ def test_review_differentiates_a_hold_and_a_visual_change():
     assert report["farm_trial"][HOLLOW] == {"hold_attempt": 1, "skill_changed": 0}
     assert report["farm_trial"][FELL_BULLET]["hold_attempt"] == 0
     assert "duo" not in report["farm_trial"]
+    assert "opening_turn_only" not in report["farm_trial"]
     rows.extend([dict(action="wheel_probe", floor=2, ego=HOLLOW),
                  dict(action="owner_left", floor=5, ego=HOLLOW)])
     rows.extend(dict(action=a, floor=4, ego=FELL_BULLET) for a in (
-        "owner_right", "wheel_probe", "hold_attempt", "submitted",
+        "opening_turn_only", "owner_right", "wheel_probe", "hold_attempt", "submitted",
         "wheel_probe", "wheel_probe", "submitted"))
     trial = analyze(summary, [])["farm_trial"]
     assert trial["duo"] == dict(owner_left=0, owner_right=1, wheel_probe=3)
+    assert trial["opening_turn_only"] == {HOLLOW: 0, FELL_BULLET: 1}
     assert trial[FELL_BULLET] == dict(hold_attempt=1, skill_changed=0)
     assert "farm_trial" not in analyze({}, [])
 
@@ -579,3 +581,104 @@ def test_verified_formation_is_reused_and_badges_must_agree(monkeypatch, state):
             ctrl.prepare(2, None)
         assert not notes
     assert calls == ([] if state in ("retained", "unmatched") else [(order_for(HOLLOW), True)])
+
+@pytest.mark.parametrize("case,expect", [
+    ("zero", True), ("turn_only", True), ("count_first", True), ("different_count", False),
+    ("wrong_turn", False), ("positive_kills", False), ("wave", False), ("ambiguous", False),
+    ("digit_mismatch", False), ("visible_panel", False), ("same_shot", False),
+    ("fresh_missing", False), ("bad_shape", False), ("lost_slot", False), ("stable", True),
+    ("stable_bad_digit", False),
+])
+def test_wave_less_turn_one_requires_two_local_readings(monkeypatch, case, expect):
+    from types import SimpleNamespace
+
+    from tasks.mirror.hollow_farm import _opening_without_wave
+
+    board = _opening_frame(1)
+    previous = board[:, :, 0].copy()
+    # In the two real frames the PIL/OpenCV grayscale conversions differ by one.
+    board[51:58, 84:102] = 1 if case.startswith("stable") else 21
+    if case == "visible_panel":
+        previous[60:68, 59:91] = 163
+    if case == "lost_slot":
+        previous.fill(0)
+    fresh = board if case != "fresh_missing" else None
+    if case == "bad_shape":
+        previous = previous[1:, :]
+    if case == "same_shot":
+        previous = fresh
+    enemy = "0/8 ENEMY TURN 1"
+    rows = {
+        "zero": (enemy, enemy), "count_first": (enemy, "ENEMY 0/8 TURN 1"),
+        "turn_only": ("TURN 1", "TURN 1"), "visible_panel": ("TURN 1", "TURN 1"),
+        "wrong_turn": (enemy, "0/8 ENEMY TURN 11"), "positive_kills": ("1/8 ENEMY TURN 1",) * 2,
+        "wave": ("2/3 WAVE TURN 1",) * 2, "ambiguous": ("0/8 TURN 1",) * 2,
+        "different_count": (enemy, "0/12 ENEMY TURN 1"),
+    }
+    reads = iter((enemy,) if case.startswith("stable") else rows.get(case, (enemy, enemy)))
+    digits = iter(("11" if case == "stable_bad_digit" else "1",) if case.startswith("stable")
+                  else ("1", "11" if case == "digit_mismatch" else "1"))
+    from module.expert import extreme_battle
+
+    probe = SimpleNamespace(_default_ocr_text=lambda _: next(reads),
+                            _fielded_layout=extreme_battle._fielded_layout,
+                            _read_turn_digits=lambda _: next(digits))
+    assert _opening_without_wave(probe, previous, fresh, [True]) is expect
+
+
+@pytest.mark.parametrize("state", ["prepared", "duo", "restart", "handover", "reentry", "later",
+                                   "prior", "changed", "extra", "unprepared", "no_frame"])
+def test_missing_wave_is_never_fabricated_or_reused(monkeypatch, state):
+    import sys
+    from types import SimpleNamespace
+
+    from module.expert import extreme_battle as battle
+    from module.expert.progress_watchdog import BattleTimeBudget
+    from tasks.mirror import hollow_farm as trial
+
+    keys, notes = [], []
+    duo = state == "duo"
+    image = _opening_frame(2 if duo or state == "extra" else 1)
+    frame = None if state == "no_frame" else image[:, :, 0].copy()
+    auto = SimpleNamespace(take_screenshot=lambda: True, screenshot=frame,
+                           find_element=lambda *a: (2400, 100), key_press=keys.append)
+    monkeypatch.setitem(sys.modules, "module.automation", SimpleNamespace(auto=auto))
+    slots = {0, 4} if duo else {1}
+    module = SimpleNamespace(
+        _find_selected_badges=lambda scale: list(slots),
+        _map_selected_matches_to_slots=lambda *a: slots,
+        read_battle_sinner_counts=lambda scale: (len(slots), 12),
+        team_formation=lambda *a, **kw: pytest.fail("unexpected redeployment"))
+    monkeypatch.setitem(sys.modules, "tasks.teams.team_formation", module)
+    monkeypatch.setattr(battle, "deployment_portraits", lambda shot: {})
+    monkeypatch.setattr(trial, "time", SimpleNamespace(sleep=lambda s: None))
+    monkeypatch.setattr(battle, "_safe_color_screenshot", lambda retries: image)
+    monkeypatch.setattr(battle, "_long_press_portrait", lambda *a: None)
+    monkeypatch.setattr(battle, "_is_ego_wheel_open", lambda *a: (False, ""))
+    monkeypatch.setattr(battle, "_default_ocr_text", lambda patch: "0/8 ENEMY TURN 1")
+    monkeypatch.setattr(battle, "_read_turn_digits", lambda patch: "2" if state == "changed" else "1")
+    ctrl = trial.HollowFarm(lambda img: [], lambda a, *args: notes.append(a), lambda *a: None)
+    if state == "unprepared":
+        ctrl.floor, ctrl.ego = 1, HOLLOW
+    else:
+        ctrl.prepare(5, dict(direction="M", available={"M": "boss"}, enter_clicked=True, path=["boss"]) if duo else None)
+    ctrl.start_battle()
+    if state == "reentry":
+        ctrl.start_battle()
+    budget = BattleTimeBudget(0)
+    if state == "restart":
+        budget.restarts = 1
+    elif state == "handover":
+        budget._handover_retry = (1, 1, 9)
+    elif state == "prior":
+        budget.recent_markers.append((1, 1, 1))
+    elif state == "later":
+        budget.observe("1/1", "2", 1.0)
+    prior = budget.evidence(1.0)
+    accepted = state in ("prepared", "duo")
+    assert ctrl.play_turn(budget) is accepted
+    assert not ctrl.play_turn(budget)
+    assert keys == (["p", "enter"] if accepted else [])
+    assert ("opening_turn_only" in notes) is accepted
+    assert "hold_attempt" not in notes
+    assert prior == budget.evidence(1.0)

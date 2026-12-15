@@ -1,6 +1,7 @@
 """Inputs for the isolated Hard 5 trial. Unknown menus are left for review."""
 from __future__ import annotations
 
+import re
 import time
 from collections.abc import Callable
 from typing import Any
@@ -55,6 +56,39 @@ def read_map_sins(frame) -> dict[str, int]:
     return counts
 
 
+def _opening_without_wave(battle: Any, previous: Any, frame: np.ndarray | None,
+                          layout: list[bool]) -> bool:
+    """Two already captured 1440p views of TURN 1. Never infer a wave from ENEMY."""
+    if previous is None or frame is None or frame.shape != (1440, 2560, 3) or frame.dtype != np.uint8:
+        return False
+    before = np.asarray(previous)
+    if before.shape != (1440, 2560) or before.dtype != np.uint8 or battle._fielded_layout(before) != layout:
+        return False
+    # OCR reads the red ENEMY as ENEMT in color on the archived F4 opening.
+    # Compare both HUDs in grayscale. Reject later kills and changes of denominator.
+    first = before[15:195, 15:235]
+    fresh = cv2.cvtColor(frame[15:195, 15:235], cv2.COLOR_BGR2GRAY)
+    # The two grayscale conversions of a static HUD differ by at most one
+    # level in both samples. Read the full text on the first view and
+    # independently verify the isolated numeral on the new one in that case.
+    stable = cv2.norm(first, fresh, cv2.NORM_INF) <= 1
+    counts = []
+    for crop in ((first,) if stable else (first, fresh)):
+        text = battle._default_ocr_text(crop).strip().upper()
+        match = re.fullmatch(r"(?:0/([1-9]\d?)\s+ENEMY|ENEMY\s+0/([1-9]\d?))\s+TURN\s+1", text)
+        if match:
+            counts.append(match[1] or match[2])
+        elif text == "TURN 1" and crop[20:93, 8:192].max() < 100:
+            # The absent upper box peaked at 88 in the captured opening.
+            # A visible panel with unreadable text must not pass this branch.
+            counts.append(None)
+        else:
+            return False
+        if battle._read_turn_digits(fresh if stable else crop) != "1":
+            return False
+    return stable or counts[0] == counts[1]
+
+
 class TrialStopped(RuntimeError):
     """Do not navigate away from an unverified roster or battle panel."""
 
@@ -68,6 +102,7 @@ class HollowFarm:
         self.attempted = False
         self.floor = 0
         self._deployment: dict[int, np.ndarray] = {}
+        self._prepared = self._fresh_opening = False
         self._sampled: set[str] = set()
         self._playback: tuple[str, float, int] | None = None
 
@@ -82,6 +117,7 @@ class HollowFarm:
 
     def prepare(self, floor: int, route: dict | None) -> None:
         """Verify exact selected slots. Do not clear a retained correct formation."""
+        self._prepared = self._fresh_opening = False
         from module.automation import auto
         from tasks.teams.team_formation import (
             _find_selected_badges,
@@ -118,11 +154,13 @@ class HollowFarm:
 
             self._deployment = deployment_portraits(auto.screenshot)
         self.floor, self.ego = floor, ego
+        self._prepared = True
         if shortfall:
             self.record("fell_shortfall", floor, ego)
         self.record("retained" if retained else "formed", floor, ego)
 
     def start_battle(self) -> None:
+        self._fresh_opening, self._prepared = self._prepared, False
         self.attempted = False
         self._playback = None
 
@@ -156,7 +194,14 @@ class HollowFarm:
         marker = budget.last_marker
         frame = battle._safe_color_screenshot(retries=1)
         layout = battle._fielded_layout(frame)
-        if not first_attempt(marker, layout, self.ego) or frame is None or frame.shape[:2] != (1440, 2560):
+        # A chain battle can display ENEMY or no upper panel instead of WAVE.
+        # Only the first dispatch after a verified deployment can use TURN alone.
+        turn_only = (marker is None and self._fresh_opening and not budget.recent_markers
+                     and not budget.restarts and not budget.advances and not budget._handover_retry
+                     and layout == [True] * max(order_for(self.ego))
+                     and _opening_without_wave(battle, auto.screenshot, frame, layout))
+        if (frame is None or frame.shape[:2] != (1440, 2560)
+                or not (turn_only or first_attempt(marker, layout, self.ego))):
             self.record("bar_unconfirmed", self.floor, self.ego)
             self.capture("bar", frame)
             return False
@@ -167,6 +212,8 @@ class HollowFarm:
             self.capture(f"controls_{self.ego}", frame)
             raise TrialStopped("困五首回合未确认胜率和伤害按钮，保留当前画面")
 
+        if turn_only:
+            self.record("opening_turn_only", self.floor, self.ego)
         # Lock in ordinary targeting first. Replacing the lower action happens after Win Rate.
         auto.key_press("p")
         time.sleep(.35)

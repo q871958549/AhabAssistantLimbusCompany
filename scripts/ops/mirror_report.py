@@ -144,7 +144,10 @@ def _farm_trial(summary: dict) -> dict:
     duo = {action: probes.count(action) for action in ("owner_left", "owner_right", "wheel_probe")}
     shortfalls = sum(r.get("action") == "fell_shortfall" and r.get("ego") == HOLLOW
                      and r.get("floor") in (4, 5) for r in rows)
+    turn_only = {ego: sum(r.get("action") == "opening_turn_only" and r.get("ego") == ego for r in rows)
+                 for ego in (HOLLOW, FELL_BULLET)}
     return {**counts, "formation_number": summary.get("formation_number"),
+            **({"opening_turn_only": turn_only} if any(turn_only.values()) else {}),
             **({"fell_shortfalls": shortfalls} if shortfalls else {}),
             **({"duo": duo} if any(duo.values()) else {}),
             "retained": sum(r.get("action") == "retained" for r in rows),
@@ -224,6 +227,8 @@ def analyze(summary: dict, decisions: list[dict], *, settlement: dict | None = N
         notes.append(f"战斗控制器记录了 {telemetry['defeats']} 次战败，战后人数读取不改变这一结果。")
     trial = _farm_trial(summary)
     if trial:
+        if openings := trial.get("opening_turn_only"):
+            notes.append(f"未显示波次时核实了 {sum(openings.values())} 次首回合，不计为波次推进。")
         if misses := trial.get("fell_shortfalls"):
             notes.append(f"凶弹开战前地图资源偏低，改用空洞编队 {misses} 次。入场资源增益另核。")
         notes.append(f"沿用正确出战队列 {trial['retained']} 次，未核实操作栏 {trial['bar_unconfirmed']} 次。"
