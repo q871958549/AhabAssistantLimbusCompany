@@ -630,6 +630,91 @@ def _confirmed_stop(run: Path, summary: dict, session_start: float, *, paid: boo
         return False
 
 
+def _defeat_and_lobby(result: tuple, after: tuple, amount: int) -> bool:
+    blockers = ("战斗胜利", "探索完成", "获得奖励", "购买", "是否", "取消", "放弃", "消耗", "领取", "退出")
+    tip = "当敌人的理智值被消耗至陷入恐慌时，他们将会受到各种"
+    for frame in (result, after):
+        for item in frame[0]:
+            text = item["text"].replace(" ", "")
+            if (frame is result and text == tip and item["score"] >= .95
+                    and abs(item["cx"] - 1926) < 40 and abs(item["cy"] - 749) < 24):
+                continue
+            if any(word in text for word in blockers):
+                return False
+    for name, x, y in (("战斗失败", 2130, 331), ("确认", 2295, 1141)):
+        matches = [item for item in result[0] if item["text"].replace(" ", "") == name]
+        if (len(matches) != 1 or not .90 <= matches[0]["score"] <= 1 or _field(result, x, y, 70, 35) != name):
+            return False
+    return (result[1] == after[1] == (2560, 1440) and _field(after, 922, 1282, 80, 36) == str(amount)
+            and _field(after, 1963, 1311, 70, 35) == "驾驶席" and _field(after, 1648, 1322, 70, 35) == "玻璃窗")
+
+
+def confirmed_second_floor_loss(run: Path, summary: dict, game: float) -> bool:
+    """A fresh formation 9 loss with no claim can permit a new empty-menu check only."""
+    from scripts.ops.inspect_screen import classify_screen
+    from scripts.ops.mirror_recovery import empty_menu_value
+    from scripts.ops.mirror_review import _valid_battle_budget
+
+    try:
+        amount, stars = summary["modules_before"], summary["entry_starlight"]
+        if (not game or run.is_symlink() or run.parent.name != "ops"
+                or not re.fullmatch(r"farm_\d{8}_\d{6}", run.name)
+                or summary["outcome"] != "hopeless_forfeit_failed" or summary.get("error_detail")
+                or summary["mode"] != "farm_hard" or summary["team"] != 1 or summary["starlight_preset"] != "value"
+                or summary["farm_profile"] != "hollow" or summary["formation_number"] != 9
+                or summary["gift_systems"] != ["poise", "sinking"] or summary["opening_cost"] != 30
+                or summary["start_floor"] != 0 or summary.get("recovery") or summary["max_floor"] != 2
+                or type(amount) is not int or amount < 10 or summary["modules_after"] != amount
+                or summary.get("modules_consumed") is not None or summary.get("starlight_after") is not None
+                or summary.get("pass_coins") is not None or type(stars) is not int or not 30 <= stars < 1100
+                or summary["lineup_actions"][0] != dict(action="roster_verified", floor=0, ego=None)):
+            return False
+        fights = summary["battle_events"]
+        last = fights[-1]
+        if (not any(e["floor"] == 1 and e.get("exit_scene") == "reward_card" for e in fights[:-1])
+                or last["floor"] != 2 or last["stalled"] is not True or last["exit_scene"] is not None
+                or not _valid_battle_budget(last) or last["deadline_reached"] is not False
+                or last["fallback_recovered"] is not False or last.get("interrupted_by")
+                or last["farm_opening"]["floor"] != 2 or last["farm_opening"]["ego"] != "空洞"
+                or last["farm_opening"]["actions"][-1] != "submitted"):
+            return False
+
+        def conflicting() -> bool:
+            prohibited = ("verified_reward.png", "lobby_stop.png", "resume_before.png", "recovery.json")
+            return (any((run / f).exists() or (run / f).is_symlink() for f in prohibited)
+                    or any(run.glob("reward*.png"))
+                    or any(p > run and p.is_dir() and (p / "cycle_summary.json").exists()
+                           for p in run.parent.glob("farm_*")))
+
+        files = [run / f for f in ("lobby_before.png", "recover_menu.png", "recover_empty.png",
+                                    "hollow_roster_verified.png", "starlight_entry.png", "last_progress.json",
+                                    "unverified_receipt.png", "lobby_after.png", "cycle_summary.json")]
+        if conflicting() or any(p.is_symlink() or not p.is_file() for p in files):
+            return False
+        stamps = [(_digest(p), p.stat().st_mtime_ns) for p in files]
+        home, menu, empty, roster, entry, final, loss, lobby, saved = [p.stat().st_mtime for p in files]
+        beat = read_json(files[5])
+        if (read_json(files[-1]) != summary or beat["floor"] != 2 or beat["scene"] != "battle"
+                or beat["modules_before"] != amount or not game <= home < menu < empty <= beat["started_at"]
+                <= roster <= entry < beat["last_progress_at"] <= final < loss < lobby <= saved
+                or final - beat["last_progress_at"] > 2 or saved - final > 120 or lobby - loss > 30
+                or abs(time.mktime(time.strptime(summary["timestamp"], "%Y-%m-%d %H:%M:%S")) - saved) > 3):
+            return False
+        if (not _opening(_ocr(files[4]), stars)
+                or not _unchanged_drive_balance((files[0], files[7]), amount)):
+            return False
+        for path in files[1:3]:
+            items, size = _ocr(path)
+            info = classify_screen(items)
+            if info["danger_flags"] or empty_menu_value(dict(info, ocr_items=items, image_size=size)) != stars:
+                return False
+        return (_defeat_and_lobby(_ocr(files[6]), _ocr(files[7]), amount)
+                and not conflicting() and not any(p.is_symlink() for p in files)
+                and stamps == [(_digest(p), p.stat().st_mtime_ns) for p in files])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError, IndexError, OverflowError):
+        return False
+
+
 def confirmed_first_boss_loss(run: Path, summary: dict, game: float) -> bool:
     """Verify the defeat page and the unchanged post-login balance. No reward is inferred."""
     from scripts.ops.mirror_review import _valid_battle_budget
@@ -677,22 +762,7 @@ def confirmed_first_boss_loss(run: Path, summary: dict, game: float) -> bool:
                     or _field(page, 2105, 402, 170, 36) != r["confirmed_pack"].replace(" ", "") + "[HARD]"):
                 return False
         result, after = _ocr(files[4]), _ocr(files[5])
-        blockers = ("战斗胜利", "探索完成", "获得奖励", "购买", "是否", "取消", "放弃", "消耗", "领取", "退出")
-        tip = "当敌人的理智值被消耗至陷入恐慌时，他们将会受到各种"
-        for frame in (result, after):
-            for item in frame[0]:
-                text = item["text"].replace(" ", "")
-                if (frame is result and text == tip and item["score"] >= .95
-                        and abs(item["cx"] - 1926) < 40 and abs(item["cy"] - 749) < 24):
-                    continue
-                if any(word in text for word in blockers):
-                    return False
-        for name, x, y in (("战斗失败", 2130, 331), ("确认", 2295, 1141)):
-            matches = [item for item in result[0] if item["text"].replace(" ", "") == name]
-            if (len(matches) != 1 or not .90 <= matches[0]["score"] <= 1 or _field(result, x, y, 70, 35) != name):
-                return False
-        return (result[1] == after[1] == (2560, 1440) and _field(after, 922, 1282, 80, 36) == str(amount)
-                and _field(after, 1963, 1311, 70, 35) == "驾驶席" and _field(after, 1648, 1322, 70, 35) == "玻璃窗"
+        return (_defeat_and_lobby(result, after, amount)
                 and hashes == [_digest(p) for p in files])
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError, IndexError, OverflowError):
         return False

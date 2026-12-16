@@ -145,6 +145,107 @@ def test_archived_balance_can_recheck_only_a_single_weak_mixed_token(tmp_path, m
         assert not widths
 
 
+@pytest.mark.parametrize("issue", [
+    "ok", "running", "different_game", "lost_game", "wrong_floor", "active", "timeout", "reward",
+    "wrong_side", "spent", "wrong_price", "zero", "second_claim", "missing", "stale", "changed", "old_entry",
+    "changed_after", "uncertain", "busy", "old_summary", "ambiguous", "prompt", "next", "weak", "wrong_open",
+    "failed_budget", "stale_menu", "recovered", "second_debit", "low", "save", "symlink",
+])
+def test_fresh_hollow_f2_requires_same_game_loss_unchanged_lobbies_and_empty_menu(tmp_path, monkeypatch, issue):
+    import time
+
+    from scripts.ops import mirror_recovery as r
+    from scripts.ops import mirror_review
+
+    run = tmp_path / "ops" / "farm_20261216_111251"
+    run.mkdir(parents=True)
+    loss = dict(floor=2, stalled=True, exit_scene=None, deadline_reached=False, interrupted_by=None,
+                fallback_recovered=False, battle_restarts=0, verified_advances=0, attempt_advances=0,
+                farm_opening=dict(ego="空洞", floor=2, actions=["wheel_probe", "target_unverified", "submitted"]))
+    if issue == "timeout":
+        loss["deadline_reached"] = True
+    if issue == "active":
+        loss["stalled"] = False
+    if issue == "wrong_side":
+        loss["farm_opening"]["ego"] = "凶弹"
+    s = dict(mode="farm_hard", farm_profile="hollow", formation_number=9, team=1, starlight_preset="value",
+             start_floor=0, max_floor=2, modules_before=110, modules_after=110, modules_consumed=None,
+             outcome="hopeless_forfeit_failed", error_detail="", starlight_after=None, entry_starlight=884,
+             gift_systems=["poise", "sinking"], opening_cost=30, lineup_actions=[dict(action="roster_verified",
+             floor=0, ego=None)], battle_events=[dict(floor=1, exit_scene="reward_card"), loss],
+             timestamp=time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(223)))
+    s.update({"running": dict(outcome="running"), "spent": dict(modules_after=105),
+              "zero": dict(modules_consumed=0), "wrong_floor": dict(max_floor=3),
+              "recovered": dict(recovery={"floor": 1}), "reward": dict(starlight_after=964),
+              "wrong_price": dict(opening_cost=0), "low": dict(modules_after=9, modules_before=9)}.get(issue, {}))
+    progress = dict(floor=2, scene="battle", started_at=50., last_progress_at=128., modules_before=110)
+    write_json(run / "cycle_summary.json", s)
+    write_json(run / "last_progress.json", progress)
+    files = ["lobby_before.png", "recover_menu.png", "recover_empty.png", "hollow_roster_verified.png",
+             "starlight_entry.png", "last_progress.json", "unverified_receipt.png", "lobby_after.png",
+             "cycle_summary.json"]
+    for f, at in zip(files, (42, 45, 47, 53, 60, 128, 210, 222, 223), strict=True):
+        (run / f).touch()
+        os.utime(run / f, (at, at))
+    if issue == "missing":
+        (run / "unverified_receipt.png").unlink()
+    if issue == "symlink":
+        (run / "recover_empty.png").unlink()
+        (run / "recover_empty.png").symlink_to(run / "recover_menu.png")
+    if issue == "stale":
+        os.utime(run / "unverified_receipt.png", (90, 90))
+    if issue == "stale_menu":
+        os.utime(run / "recover_empty.png", (100, 100))
+    if issue in ("second_claim", "save"):
+        (run / ("reward_offer.png" if issue == "second_claim" else "resume_before.png")).touch()
+    if issue == "next":
+        later = run.parent / "farm_20261216_115151"
+        write_json(later / "cycle_summary.json", dict(outcome="running"))
+    menu = _screen([("西西弗之镜", 1348, 271), ("探索状态", 2243, 220), ("探索前", 2214, 315),
+                    ("进入", 2200, 990), ("星芒", 1800, 326), ("884", 2317, 230)])
+    result = _screen([("战斗失败", 2130, 331), ("确认", 2295, 1141)])
+    if issue in ("prompt", "ambiguous"):
+        result[0].append(dict(result[0][1], text="购买" if issue == "prompt" else "确认"))
+    if issue == "weak":
+        result[0][0]["score"] = .72
+    home = _screen([("111" if issue == "uncertain" else "110", 922, 1282),
+                    ("驾驶席", 1963, 1311), ("玻璃窗", 1648, 1322)])
+    images = {"lobby_before.png": home, "lobby_after.png": home, "unverified_receipt.png": result,
+              "recover_menu.png": menu, "recover_empty.png": menu,
+              "starlight_entry.png": _start(889 if issue == "wrong_open" else 884)}
+    if issue == "old_entry":
+        menu[0][-1]["text"] = "885"
+    if issue == "busy":
+        menu[0].append(dict(text="继续", cx=1200, cy=630, score=.99))
+
+    def read(path):
+        if issue == "changed" and path.name == "unverified_receipt.png":
+            path.write_bytes(b"new")
+        return images[path.name]
+
+    monkeypatch.setattr(credit, "_ocr", read)
+    monkeypatch.setattr(credit, "_offer_region", lambda p, box: ["111" if issue == "second_debit" else "110"])
+    monkeypatch.setattr(mirror_review, "_valid_battle_budget", lambda event: issue != "failed_budget")
+    monkeypatch.setattr(r, "current_game_start", lambda: 44 if issue == "different_game" else 10)
+    if issue == "old_summary":
+        s["timestamp"] = "old"
+    assert farm.next_launch(s, run_dir=run) is None and not r.loss_candidate(s)
+    checked = r.recheck_exit_balance(run, s)
+    if issue == "changed_after":
+        checked["entry_starlight"] = 770
+    if issue == "lost_game":
+        monkeypatch.setattr(r, "current_game_start", lambda: 30)
+    assert r.loss_candidate(checked) is (issue == "ok")
+    if issue == "ok":
+        assert not r.loss_candidate(dict(checked))
+        screen = dict(scene="mirror_map", image_size=menu[1], source="live_display", display_alive=True,
+                      processes=dict(ops_runners=[], limbus=[1]), ocr_items=menu[0])
+        assert r.check_empty_entrance(checked, screen) == 884
+        menu[0][-1]["text"] = "964"
+        with pytest.raises(r.RecoveryDenied):
+            r.check_empty_entrance(checked, screen)
+
+
 @pytest.fixture
 def failed_receipt(tmp_path, monkeypatch):
     paid, nxt = tmp_path / "farm_01", tmp_path / "farm_02"

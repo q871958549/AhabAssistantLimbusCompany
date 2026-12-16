@@ -1469,8 +1469,8 @@ class _DebitedLoss(_VerifiedLoss):
     """In-memory evidence for a stopped, debited run, not a reward receipt."""
 
 
-class _FirstBossLoss(_VerifiedLoss):
-    """The first boss ended with a defeat page, no debit and an observed lobby."""
+class _TrialLoss(_VerifiedLoss):
+    """A verified early formation 9 defeat, no debit and an observed lobby."""
 
 
 def recheck_exit_balance(run_dir, summary):
@@ -1482,14 +1482,16 @@ def recheck_exit_balance(run_dir, summary):
         confirmed_fallback_stop,
         confirmed_first_boss_loss,
         confirmed_paid_defeat,
+        confirmed_second_floor_loss,
         paid_defeat_candidate,
     )
 
     if (summary.get("mode") == "farm_hard" and summary.get("outcome") == "hopeless_forfeit_failed"
-            and summary.get("max_floor") == 1 and summary.get("farm_profile") == "hollow"):
+            and summary.get("max_floor") in (1, 2) and summary.get("farm_profile") == "hollow"):
         game = current_game_start()
-        if game and confirmed_first_boss_loss(run_dir, summary, game) and current_game_start() == game:
-            return _FirstBossLoss(summary, game)
+        verify = confirmed_first_boss_loss if summary["max_floor"] == 1 else confirmed_second_floor_loss
+        if game and verify(run_dir, summary, game) and current_game_start() == game:
+            return _TrialLoss(summary, game)
         return summary
 
     if paid_defeat_candidate(summary):
@@ -1544,7 +1546,7 @@ def recheck_exit_balance(run_dir, summary):
 
 def loss_candidate(summary):
     """A failed run may warrant a read-only check of the entrance, never a presumed clear."""
-    if isinstance(summary, (_DebitedLoss, _FirstBossLoss)):
+    if isinstance(summary, (_DebitedLoss, _TrialLoss)):
         return bool(summary.game and summary == summary.original and current_game_start() == summary.game)
     balance = summary.get("entry_starlight")
     modules = summary.get("modules_after")
