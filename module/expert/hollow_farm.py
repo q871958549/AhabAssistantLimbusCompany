@@ -74,6 +74,17 @@ def verified_slots(slots: set[int], count: int | None, ego: str) -> bool:
     return slots == expected and count in (None, len(expected))
 
 
+def retain_after_miss(floor: int, route: dict | None, slots: set[int], count: int | None) -> bool:
+    """Avoid dismantling a verified duo for F2 after the last solo opening failed."""
+    if (floor != 2 or not _entered(route, "normal_battle") or count != 2
+            or not verified_slots(slots, count, BOSS_PAIR)):
+        return False
+    reserves = route.get("map_sins")
+    pride = reserves.get("pride") if isinstance(reserves, dict) else None
+    return (type(pride) is int and 2 <= pride <= 9 and route.get("grand_welcome_seen") is False
+            and type(route.get("map_alive")) is int and route["map_alive"] == 12)
+
+
 def exact_ego_target(rows: list[dict], ego: str) -> tuple[int, int] | None:
     """The 1440p wheel shows names on a band below the art. Require a matching base and one other card."""
     if ego not in _BASE:

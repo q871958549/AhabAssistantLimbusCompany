@@ -20,6 +20,7 @@ from module.expert.hollow_farm import (
     first_attempt,
     lineup_plan,
     order_for,
+    retain_after_miss,
     roster_matches,
     verified_slots,
 )
@@ -154,6 +155,7 @@ class HollowFarm:
         self._restart_boss_route: dict | None = None
         self._prepared = self._fresh_opening = False
         self._sampled: set[str] = set()
+        self._missed_hollow = False
         self._hold_samples: set[tuple[str, str]] = set()
         self._hold_tags: tuple[str, ...] = ()
         self._playback: tuple[str, float, int] | None = None
@@ -209,6 +211,10 @@ class HollowFarm:
 
         self._deployment = {}
         slots, count = lineup()
+        keep_duo = (self._missed_hollow and plan == HOLLOW
+                    and retain_after_miss(floor, route, slots, count))
+        if keep_duo:
+            plan = BOSS_PAIR
         retained = verified_slots(slots, count, plan)
         pair = plan in (BOSS_PAIR, PRIDE_PAIR)
         if not retained:
@@ -228,7 +234,9 @@ class HollowFarm:
         self.floor = floor
         self.ego = None if pair else plan
         self._prepared = self.ego is not None
-        if pair:
+        if keep_duo:
+            self.record("retained_after_miss", floor, None)
+        elif pair:
             self.record("boss_pair" if plan == BOSS_PAIR else "pride_pair", floor, None)
         elif shortfall:
             self.record("fell_shortfall", floor, plan)
@@ -312,6 +320,13 @@ class HollowFarm:
 
     def opening_for(self, budget: Any) -> dict | None:
         if budget is not None and self._opening_budget is budget:
+            if (self._opening.get("ego") == HOLLOW and self._opening.get("floor") == 1
+                    and getattr(budget, "exit_scene", None) in ("mirror_map", "reward_card", "gift_card")
+                    and not getattr(budget, "expired", True)):
+                actions = self._opening["actions"]
+                self._missed_hollow = (len(actions) >= 2 and actions[-1] == "submitted"
+                                       and actions[-2] in ("wheel_not_open", "target_unverified",
+                                                           "wheel_open_after_hold", "slot_unchanged"))
             # Flush away from the input path. The first wheel in a run may
             # belong to a different fight than the first sampled submission.
             self._playback = None

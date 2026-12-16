@@ -248,6 +248,98 @@ def test_low_pride_pair_uses_no_wheel_then_returns_to_solo_without_reusing_a_bos
     assert not verified_slots({0, 4, 6}, 2, FELL_BULLET)
 
 
+@pytest.mark.parametrize("case", [
+    "target_unverified", "slot_unchanged", "wheel_open_after_hold", "wheel_not_open", "changed",
+    "no_submit", "no_exit", "expired", "no_opening", "swapped_budget", "next_success", "no_pair", "wrong_pair",
+    "lost", "unknown", "wrong_path", "not_entered", "grand", "unknown_grant", "short", "missing_cost",
+    "first", "third", "boss", "fell", "missing_count",
+])
+def test_missed_hollow_can_retain_the_existing_pair_only_on_a_verified_second_floor_fight(monkeypatch, case):
+    import importlib
+    from types import SimpleNamespace
+
+    import module.automation
+    from scripts.ops.mirror_report import analyze
+    from tasks.mirror.hollow_farm import HollowFarm
+
+    teams = importlib.import_module("tasks.teams.team_formation")
+    state = {"slots": {1}, "count": 1}
+    ui = SimpleNamespace(take_screenshot=lambda: True, find_element=lambda name: (50, 50), screenshot=None)
+    monkeypatch.setattr(module.automation, "auto", ui)
+    monkeypatch.setattr(teams, "_find_selected_badges", lambda scale: list(state["slots"]))
+    monkeypatch.setattr(teams, "_map_selected_matches_to_slots", lambda *args: state["slots"])
+    monkeypatch.setattr(teams, "read_battle_sinner_counts", lambda scale: (state["count"], 12))
+    inputs, records = [], []
+
+    def select(order, *, clear_first):
+        inputs.append(order)
+        desired = {i for i, rank in enumerate(order) if rank}
+        state["slots"] = desired if clear_first else state["slots"] | desired
+        state["count"] = len(state["slots"])
+
+    monkeypatch.setattr(teams, "team_formation", select)
+    trial = HollowFarm(lambda _: pytest.fail("unexpected wheel"), lambda a, f, e: records.append(
+        dict(action=a, floor=f, ego=e)), lambda *a: True)
+    route = dict(direction="M", available={"M": "normal_battle"}, path=["normal_battle", "normal_battle"],
+                 enter_clicked=True, map_alive=12, grand_welcome_seen=False, map_sins={"wrath": 0, "pride": 5})
+    boss = dict(route, available={"M": "boss"}, path=["boss"])
+
+    def prior(reason):
+        trial.prepare(1, route)
+        trial.start_battle()
+        budget = SimpleNamespace(exit_scene=None if case == "no_exit" else "mirror_map", expired=case == "expired")
+
+        def dispatch(_):
+            trial._note("wheel_probe")
+            if reason in ("slot_unchanged", "wheel_open_after_hold", "skill_changed"):
+                trial._note("hold_attempt")
+            trial._note(reason)
+            if case != "no_submit":
+                trial._note("submitted")
+            return True
+
+        monkeypatch.setattr(trial, "_play_opening", dispatch)
+        assert trial.play_turn(budget)
+        trial.opening_for(object() if case == "swapped_budget" else budget)
+
+    misses = ("target_unverified", "slot_unchanged", "wheel_open_after_hold", "wheel_not_open")
+    if case != "no_opening":
+        prior(case if case in misses else "skill_changed" if case == "changed" else "target_unverified")
+    if case == "next_success":
+        prior("skill_changed")
+    trial.prepare(1, boss)
+    trial.start_battle()
+    assert not trial.play_turn(object()) and state["slots"] == {0, 1}
+    inputs.clear()
+    if case in ("wrong_pair", "no_pair"):
+        state["slots"] = {0, 4} if case == "wrong_pair" else {1}
+        state["count"] = len(state["slots"])
+    if case == "missing_count":
+        state["count"] = None
+    floor = {"first": 1, "third": 3, "fell": 4}.get(case, 2)
+    changes = {
+        "lost": dict(map_alive=11), "unknown": dict(map_alive=None), "wrong_path": dict(path=["shop"]),
+        "not_entered": dict(enter_clicked=False), "grand": dict(grand_welcome_seen=True),
+        "unknown_grant": dict(grand_welcome_seen=None), "missing_cost": dict(map_sins={}),
+        "short": dict(map_sins={"pride": 1}), "boss": boss, "fell": dict(boss, map_sins={"pride": 6, "wrath": 2}),
+    }
+    trial.prepare(floor, route | changes.get(case, {}))
+    if case in misses:
+        assert trial.ego is None and not inputs and state["slots"] == {0, 1}
+        trial.start_battle()
+        assert not trial.play_turn(object())
+        trial.prepare(3, route)
+        assert trial.ego == HOLLOW and state["slots"] == {1}
+    elif case == "short":
+        assert trial.ego is None and records[-2]["action"] == "pride_pair"
+    else:
+        assert trial.ego == (FELL_BULLET if case == "fell" else HOLLOW)
+    report = analyze(dict(mode="farm_hard", farm_profile="hollow", outcome="running", lineup_actions=records), [])
+    assert report["farm_trial"].get("retained_after_miss", 0) == int(case in misses)
+    assert report["farm_trial"]["first_boss_pairs"] == 1
+    assert any("保留一层双人" in s for s in report["review"]) == (case in misses)
+
+
 @pytest.mark.parametrize("direction", ["M", "U", "D"])
 def test_first_boss_keeps_the_two_levelled_sinners_off_the_corrosion_wheel(direction):
     from module.expert.hollow_farm import first_attempt
