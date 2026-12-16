@@ -30,6 +30,7 @@ class EventHandling:
     NEEDLE_LINES = ("用翅膀拿着针线的鸡两眼闪闪地望向了罪人。", "总得有人来做。可没法对那祈求的眼神视而不见。")
     NEEDLE_QUESTION = ("最为心灵手巧的罪人是谁呢？", "色欲有利")
     HUNTER_QUESTION = ("应该让谁上前？", "傲慢有利")
+    PAIRED_ICON_QUESTIONS = ("让哪位罪人追击？", "让谁来拥抱呢？", "应该让谁来安慰它？")
     SLOTH_ENVY_QUESTION = ("让哪位罪人上前？", "怠惰/嫉妒有利")
     HUNTER_LINES = ("套索精准地瞄准了我们。", "一瞬间，充满力量的套索向罪人们挥来。")
     TEACHING_QUESTION = ("Who will put his teaching into practice?", "暴食有利")
@@ -246,8 +247,8 @@ class EventHandling:
                     # Only that layout may go on to the independent REC, question and pair reads.
                     if not cls._joined_attempt_heading(result, scale):
                         return None
-                elif question in ("让哪位罪人追击？", "让谁来拥抱呢？") and (len(words) != 2 or affinity.startswith("必业")):
-                    if not cls._gluttony_pride_icons(result, scale, question):
+                elif question in cls.PAIRED_ICON_QUESTIONS and (len(words) != 2 or affinity.startswith("必业")):
+                    if not cls._paired_affinity_icons(result, scale, question):
                         return None
                 elif len(words) != 2 or not all(.95 <= float(score) <= 1 for score in scores):
                     return None
@@ -362,7 +363,7 @@ class EventHandling:
         return bool(np.max(np.abs(bounds - expected)) <= 14)
 
     @staticmethod
-    def _gluttony_pride_icons(result, scale, question):
+    def _paired_affinity_icons(result, scale, question):
         """Only the two icons left of the printed affinities may add OCR text."""
         words, scores = result.txts, result.scores
         if len(words) not in (2, 3) or not .95 <= float(scores[-1]) <= 1:
@@ -377,6 +378,13 @@ class EventHandling:
         if not (210 <= x.min() <= 240 and 48 <= y.min() <= 78 and 106 <= y.max() <= 130):
             return False
         if len(words) == 3:
+            if question == "应该让谁来安慰它？":
+                # The two icons read as 基业. Do not ignore a third token elsewhere on the card.
+                bounds = np.column_stack((boxes.min(axis=1), boxes.max(axis=1))) / scale
+                expected = [[224, 62, 339, 121], [351, 68, 645, 115], [260, 163, 585, 201]]
+                return (words[0] == "基业" and 0 < float(scores[0]) <= .75
+                        and words[1] == "色欲/傲慢有利" and .95 <= float(scores[1]) <= 1
+                        and np.max(np.abs(bounds - expected)) <= 12)
             hug = question == "让谁来拥抱呢？"
             if hug:
                 # In both captures the stray text is exactly over the two icons.
@@ -391,8 +399,8 @@ class EventHandling:
         return (question == "让哪位罪人追击？" and 635 <= x.max() <= 665 and words[0] == "必业暴食/傲慢有利"
                 and .94 <= float(scores[0]) <= 1)
 
-    @staticmethod
-    def _sinner_intro_pair(frame, scale, question, affinity):
+    @classmethod
+    def _sinner_intro_pair(cls, frame, scale, question, affinity):
         """Verify a two-affinity check before any portraits have appeared."""
         from module.ocr import ocr
 
@@ -415,7 +423,7 @@ class EventHandling:
                 return ""
             return str(result.txts[0]).strip().replace("?", "？")
 
-        paired_icons = question in ("让哪位罪人追击？", "让谁来拥抱呢？")
+        paired_icons = question in cls.PAIRED_ICON_QUESTIONS
         # The flashing dot on this page can read as an extra O.
         rec_box = (1176, 235, 1264, 324) if paired_icons else (1160, 244, 1270, 319)
         if label(rec_box) != "REC" or label((1630, 325, 2150, 460)) != question:
