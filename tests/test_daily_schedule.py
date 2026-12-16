@@ -74,7 +74,7 @@ def test_final_lobby_rechecks_only_delayed_rendering(monkeypatch, issue, expecte
 
 def _finish(plan):
     write_json(ref.STATE, dict(day=plan.day, total=3, verified=True, spent=156))
-    plan.save(exp=True, thread_remaining=0, rewards=True)
+    plan.save(exp=True, exp_count=3, thread_remaining=0, rewards=True)
     plan.finish(78, 11)
 
 
@@ -178,14 +178,14 @@ def test_fresh_mirror_inherits_exact_lock_and_waits_for_verified_daily(env, monk
 
 def test_resume_rechecks_real_thread_bonus_and_never_repeats_exp(env):
     readings = iter([3, 1, 1, 0])
-    modules = iter([61, 58, 58, 54, 54, 52])
+    modules = iter([67, 64, 64, 61, 61, 58, 58, 54, 54, 52])
     steps = dict(modules=lambda: next(modules), experience=lambda: env.calls.append("exp"),
                  remaining=lambda: next(readings), thread=lambda n: env.calls.append(n))
     with pytest.raises(RuntimeError, match="只补剩余"):
         daily.DailyPlan().battles(**steps)
     daily.DailyPlan().battles(**steps)
     daily.DailyPlan().battles(**steps)
-    assert env.calls == ["exp", 3, 1]
+    assert env.calls == ["exp"] * 3 + [3, 1]
     assert daily.DailyPlan().status() == "pending"
 
 
@@ -290,7 +290,7 @@ def test_farm_waits_without_lock_and_rechecks_the_same_clear(env, monkeypatch, r
 
 @pytest.mark.parametrize("bad", [None, 3, False, 4, -1])
 def test_thread_debit_with_unreadable_or_stale_bonus_never_repeats_batch(env, bad):
-    daily.DailyPlan().save(exp=True)
+    daily.DailyPlan().save(exp=True, exp_count=3)
     state = SimpleNamespace(balance=60, bonus=3)
 
     def submit(n):
@@ -315,7 +315,7 @@ def test_thread_debit_with_unreadable_or_stale_bonus_never_repeats_batch(env, ba
 @pytest.mark.parametrize("current,bonus", [(60, 0), (62, 0), (58, 3), (62, 3), (59, 4), (None, 0)])
 def test_conflicting_thread_receipts_remain_pending_without_input(env, current, bonus):
     plan = daily.DailyPlan()
-    plan.save(exp=True, thread_before=60, thread_remaining=3)
+    plan.save(exp=True, exp_count=3, thread_before=60, thread_remaining=3)
     with pytest.raises(RuntimeError):
         plan.battles(modules=lambda: current, remaining=lambda: bonus,
                      experience=lambda: pytest.fail("EXP"), thread=lambda n: pytest.fail("unverified payment"))
@@ -325,7 +325,7 @@ def test_conflicting_thread_receipts_remain_pending_without_input(env, current, 
 @pytest.mark.parametrize("left,after", [(3, 60), (2, 58), (1, 56), (0, 54)])
 def test_interrupted_thread_batch_reconciles_before_topping_up(env, left, after):
     plan = daily.DailyPlan()
-    plan.save(exp=True, thread_before=60, thread_remaining=3)
+    plan.save(exp=True, exp_count=3, thread_before=60, thread_remaining=3)
     modules = iter([after, after, 54])
     counts = iter([left, 0])
     daily.DailyPlan().battles(modules=lambda: next(modules), experience=lambda: pytest.fail("EXP"),
@@ -336,10 +336,56 @@ def test_interrupted_thread_batch_reconciles_before_topping_up(env, left, after)
 
 def test_same_day_remaining_bonus_cannot_increase(env):
     plan = daily.DailyPlan()
-    plan.save(exp=True, thread_remaining=1)
+    plan.save(exp=True, exp_count=3, thread_remaining=1)
     with pytest.raises(RuntimeError, match="次数增加"):
         plan.battles(modules=lambda: 52, remaining=lambda: 3, experience=lambda: None, thread=env.calls.append)
     assert not env.calls and daily.DailyPlan().data["thread_remaining"] == 1
+
+
+def test_one_clear_receipt_resumes_only_two_then_stops(env):
+    plan = daily.DailyPlan()
+    receipt = dict(day=plan.day, total=3, verified=True, spent=156)
+    write_json(ref.STATE, receipt)
+    plan.save(exp=True, exp_before=126, exp_after=123, exp_returned=True,
+              completed=True, thread_remaining=0, rewards=True, refill=receipt)
+    assert plan.status() == "pending" and plan.exp_count() == 1
+    with pytest.raises(RuntimeError):
+        plan.finish(119, 17)
+    values = iter([119, 116, 116, 113])
+    steps = dict(modules=lambda: next(values), experience=lambda: env.calls.append("exp"),
+                 remaining=lambda: pytest.fail("thread"), thread=lambda n: pytest.fail("thread"))
+    for _ in range(2):
+        plan = daily.DailyPlan()
+        plan.reconcile_experience(lambda: pytest.fail("no outstanding debit"))
+        plan.battles(**steps)
+    plan.finish(113, 18)
+    assert daily.DailyPlan().status() == "complete" and env.calls == ["exp", "exp"]
+    assert daily.DailyPlan().data["exp_receipts"] == [
+        dict(number=1, before=126, after=123), dict(number=2, before=119, after=116),
+        dict(number=3, before=116, after=113),
+    ]
+
+
+@pytest.mark.parametrize("balance", [None, True, 42, 44, 40, 36, -1])
+def test_returned_but_unverified_exp_does_not_repeat_or_hide_spend(env, balance):
+    plan = daily.DailyPlan()
+    plan.save(exp_count=2, exp=False, exp_before=42, exp_returned=True, thread_remaining=0)
+    with pytest.raises(RuntimeError):
+        plan.reconcile_experience(lambda: balance)
+    with pytest.raises(RuntimeError, match="尚有待复核"):
+        plan.battles(modules=lambda: 42, experience=lambda: pytest.fail("duplicate"), remaining=None, thread=None)
+    assert plan.exp_count() == 2
+    daily.DailyPlan().reconcile_experience(lambda: 39)
+    daily.DailyPlan().reconcile_experience(lambda: pytest.fail("already counted"))
+    assert daily.DailyPlan().exp_count() == 3
+
+
+@pytest.mark.parametrize("bad", [-1, 4, True, None, "3", 3])
+def test_invalid_daily_exp_counter_cannot_launch(env, bad):
+    plan = daily.DailyPlan()
+    plan.save(exp=False, exp_count=bad, thread_remaining=0)
+    with pytest.raises(RuntimeError):
+        plan.battles(modules=lambda: 72, experience=lambda: pytest.fail("bad count"), remaining=None, thread=None)
 
 
 def test_interrupted_exp_reconciled_before_conversion(env):
@@ -349,7 +395,8 @@ def test_interrupted_exp_reconciled_before_conversion(env):
         daily.DailyPlan().reconcile_experience(lambda: 42)
     plan.save(exp_returned=True)
     daily.DailyPlan().reconcile_experience(lambda: 42)
-    assert daily.DailyPlan().data["exp"] is True
+    assert daily.DailyPlan().exp_count() == 1
+    assert daily.DailyPlan().data["exp"] is False
     env.day = "2026-12-15"
     with pytest.raises(RuntimeError, match="换日"):
         plan.save(completed=True)
@@ -361,7 +408,8 @@ def test_completion_requires_each_step(env, missing):
     plan = daily.DailyPlan()
     write_json(ref.STATE, dict(day="yesterday" if missing == "day" else plan.day,
                                verified=missing != "price", total=2 if missing == "refill" else 3))
-    plan.save(exp=missing != "exp", thread_remaining=1 if missing == "thread" else 0, rewards=missing != "rewards")
+    plan.save(exp=missing != "exp", exp_count=2 if missing == "exp" else 3,
+              thread_remaining=1 if missing == "thread" else 0, rewards=missing != "rewards")
     with pytest.raises(RuntimeError):
         plan.finish(None if missing == "balance" else 72, 20 if missing == "conversion" else 12)
     assert daily.DailyPlan().status() == "pending"
@@ -474,19 +522,19 @@ def test_full_scheduled_path_verifies_lobby_and_retries_only_unfinished_steps(en
         assert daily.DailyPlan().status() == "complete"
         assert daily.DailyPlan().data["refill"]["spent"] == 156
         if failed_at == "legacy":
-            assert env.calls == ["recheck", "convert"]
+            assert env.calls == ["exp", "exp", "recheck", "convert"]
         else:
-            assert env.calls == ["refill", "convert", "exp", "thread", "recheck", "rewards", "convert"]
+            assert env.calls == ["refill", "convert", "exp", "exp", "exp", "thread", "recheck", "rewards", "convert"]
         return
     if failed_at:
         assert daily.tick() != 0 and daily.DailyPlan().status() == "pending"
         state.fail = None
     assert daily.tick() == daily.tick() == 0
-    assert [c for c in env.calls if c != "convert"] == ["refill", "exp", "thread", "rewards"]
+    assert [c for c in env.calls if c != "convert"] == ["refill", "exp", "exp", "exp", "thread", "rewards"]
     assert env.calls.count("convert") == 2 + int(failed_at == "final")
     if failed_at == "after_thread":
         assert env.calls[-2:] == ["rewards", "convert"]
-    assert daily.DailyPlan().data["stamina"] == 12 and state.modules == 106
+    assert daily.DailyPlan().data["stamina"] == 12 and state.modules == 100
 
 
 def test_mission_and_mail_failure_are_not_reported_as_complete(monkeypatch):

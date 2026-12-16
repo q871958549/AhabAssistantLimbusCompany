@@ -84,6 +84,7 @@ def main() -> int:
 
 def run_daily(args) -> int:
     from scripts.ops.daily_refill import confirm_after_battles, needs_post_battle_quote, refill
+    from scripts.ops.daily_schedule import EXP_TARGET
     from scripts.ops.inspect_screen import inspect_screen
     from scripts.ops.run_mirror_cycle import read_lobby_resources
 
@@ -123,7 +124,7 @@ def run_daily(args) -> int:
     cfg.config.buy_enkephalin = False
     cfg.config.skip_enkephalin = True
     cfg.config.daily_task = True
-    cfg.config.set_EXP_count = 1
+    cfg.config.set_EXP_count = EXP_TARGET
     cfg.config.set_thread_count = 3
     cfg.config.get_reward = True
     cfg.config.claim_mission_rewards = True
@@ -191,7 +192,7 @@ def run_daily(args) -> int:
         ):
             return 4
         if not args.refill_only:
-            _emit("Daily_task_wrapper: EXP x1, Thread x3")
+            _emit(f"Daily EXP target={EXP_TARGET} confirmed={plan.exp_count() if plan else 0}, Thread target=3")
             if plan:
                 plan.battles(modules=lobby_modules, experience=onetime_EXP_process,
                              thread=onetime_thread_process, remaining=remaining_bonus)

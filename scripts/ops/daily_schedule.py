@@ -22,6 +22,8 @@ RUNNER = OPS / "mirror-runner.lock"
 LOOP = OPS / "mirror_loop" / "loop.lock"
 TIMER = "aalc-daily.timer"
 DEFER = os.EX_TEMPFAIL
+EXP_TARGET = 3
+EXP_MODULES = 3
 
 
 def enabled():
@@ -51,9 +53,8 @@ class DailyPlan:
     def status(self):
         if self.day < read_json(STATE / "schedule.json").get("first_day", ""):
             return "not_due"
-        if self.data.get("completed") is True and not daily_refill.needs_post_battle_quote(
-            self.data.get("refill", {}), self.day
-        ):
+        if (self.data.get("completed") is True and self.exp_count() == EXP_TARGET
+                and not daily_refill.needs_post_battle_quote(self.data.get("refill", {}), self.day)):
             return "complete"
         return "pending"
 
@@ -62,18 +63,41 @@ class DailyPlan:
         return (self.status() == "complete" and
                 time.time() - self.data.get("updated_at", 0) >= 3 * 3600)
 
+    def exp_count(self):
+        # The old one-clear receipt retained exp_before even after a confirmed debit.
+        if type(self.data.get("exp", False)) is not bool:
+            raise RuntimeError("经验本完成标记异常")
+        count = self.data.get("exp_count", int(self.data.get("exp") is True))
+        if type(count) is not int or not 0 <= count <= EXP_TARGET:
+            raise RuntimeError("经验本次数记录异常，禁止重复开战")
+        if "exp_count" in self.data and (self.data.get("exp") is True) != (count == EXP_TARGET):
+            raise RuntimeError("经验本完成标记与次数不一致")
+        return count
+
+    def _exp_pending(self):
+        return (self.data.get("exp_before") is not None and self.data.get("exp_after") is None
+                and self.data.get("exp") is not True)
+
+    def _confirm_experience(self, after):
+        before = self.data["exp_before"]
+        if (type(before) is not int or type(after) is not int or after < 0
+                or before - after != EXP_MODULES or self.data.get("exp_returned") is not True):
+            raise RuntimeError("未核实经验本模块扣减，不能重复开战")
+        count = self.exp_count() + 1
+        receipts = self.data.get("exp_receipts", [])
+        self.save(exp_count=count, exp=count == EXP_TARGET, exp_after=after, completed=False,
+                  exp_receipts=[*receipts, dict(number=count, before=before, after=after)])
+
     def reconcile_experience(self, modules):
         """Resume a completed dispatch before making any more modules."""
         pending = self.data.get("exp_before")
-        if pending is None or self.data.get("exp") is True:
+        if not self._exp_pending():
             return
         current = modules()
-        if current == pending:
+        if type(current) is int and type(pending) is int and 0 <= current == pending and not self.data.get("exp_returned"):
             self.save(exp_before=None, exp_returned=False)
-        elif self.data.get("exp_returned") is True and 0 <= current < pending:
-            self.save(exp=True, exp_after=current)
         else:
-            raise RuntimeError("经验本中断后模块变化未核实，不能重复开战")
+            self._confirm_experience(current)
 
     def _thread_balance(self, modules, remaining, *, retry):
         """A stale bonus after a debit must not send the same batch again."""
@@ -98,18 +122,26 @@ class DailyPlan:
     def battles(self, *, modules, experience, remaining, thread):
         """Checkpoint EXP and Thread separately before returning control to the dungeon."""
         self.check_day()
-        if self.data.get("exp") is not True:
-            before = modules()
-            if self.data.get("exp_before") is not None:
+        if self.data.get("thread_before") is not None and self.exp_count() < EXP_TARGET:
+            self._thread_balance(modules, remaining, retry=True)
+        while self.exp_count() < EXP_TARGET:
+            self.check_day()
+            if self._exp_pending():
                 raise RuntimeError("尚有待复核的经验本，禁止重复开战")
-            self.save(exp_before=before, exp_returned=False)
+            before = modules()
+            if type(before) is not int or before < EXP_MODULES:
+                raise RuntimeError("未核实经验本开始前的可用模块")
+            # Keep the first debit as evidence when upgrading the old boolean receipt.
+            if self.exp_count() == 1 and "exp_receipts" not in self.data:
+                old, new = self.data.get("exp_before"), self.data.get("exp_after")
+                if type(old) is int and type(new) is int and old - new == EXP_MODULES and new >= 0:
+                    self.data["exp_receipts"] = [dict(number=1, before=old, after=new)]
+            self.save(exp_count=self.exp_count(), exp=False, exp_before=before, exp_after=None,
+                      exp_returned=False, completed=False)
             if experience() is False:
                 raise RuntimeError("经验本未成功进入")
             self.save(exp_returned=True)
-            after = modules()
-            if not 0 <= after < before:
-                raise RuntimeError("未核实经验本模块扣减")
-            self.save(exp=True, exp_after=after)
+            self._confirm_experience(modules())
         if self.data.get("thread_remaining") == 0 and self.data.get("thread_before") is None:
             return
         count = self._thread_balance(modules, remaining, retry=True)
@@ -128,7 +160,7 @@ class DailyPlan:
         if (receipt.get("day") != self.day or receipt.get("verified") is not True
                 or daily_refill.needs_post_battle_quote(receipt, self.day)
                 or type(receipt.get("total")) is not int or not 3 <= receipt["total"] <= 10
-                or self.data.get("exp") is not True or self.data.get("thread_remaining") != 0
+                or self.exp_count() != EXP_TARGET or self.data.get("thread_remaining") != 0
                 or type(self.data.get("thread_remaining")) is not int or self.data.get("thread_before") is not None
                 or self.data.get("rewards") is not True
                 or type(modules) is not int or modules < 0 or type(stamina) is not int or not 0 <= stamina < 20):

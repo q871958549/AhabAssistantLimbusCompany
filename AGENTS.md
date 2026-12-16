@@ -35,7 +35,7 @@ Keep the local gaming window lean (`64K`) and escalate only on the triggers in s
   `.venv/bin/python scripts/ops/relaunch_and_login.py`
   Exit codes: `0=LOBBY_READY`, `1=LAUNCH_DETECT_TIMEOUT`, `2=MAINTENANCE_OR_OLD_CLIENT`, `3=BROKEN_CUSTOM_LANG`, `4=LOGIN_TIMEOUT`.
   If exit code is `2`, run `.venv/bin/python scripts/launch_isolated_limbus.py --ensure-updated` then retry.
-- **Daily Tasks** (top up to 3 refills, auto-convert modules, 1x EXP, 3x Thread, missions+mail):
+- **Daily Tasks** (top up to 3 refills, auto-convert modules, 3x EXP, 3x Thread, missions+mail):
   `.venv/bin/python scripts/ops/run_daily_once.py` (idle lobby only, `--refill-only` after completed dailies, `--no-refill` for free stamina only)
 - **Mirror Dungeon Cycle** (launch detached; read `logs/ops/<run>/cycle_summary.json` after exit & append summary to `.agents/mirror_marathon_log.md`):
   - Starlight farm (`< 1100` Starlight, Hard 5F, `value=30`, alternate `--team 1` / `2`):
