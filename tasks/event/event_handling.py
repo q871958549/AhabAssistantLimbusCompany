@@ -30,7 +30,24 @@ class EventHandling:
     NEEDLE_LINES = ("用翅膀拿着针线的鸡两眼闪闪地望向了罪人。", "总得有人来做。可没法对那祈求的眼神视而不见。")
     NEEDLE_QUESTION = ("最为心灵手巧的罪人是谁呢？", "色欲有利")
     HUNTER_QUESTION = ("应该让谁上前？", "傲慢有利")
-    PAIRED_ICON_QUESTIONS = ("让哪位罪人追击？", "让谁来拥抱呢？", "应该让谁来安慰它？")
+    GLARE_QUESTION = ("应该让谁完成？", "暴食/嫉妒有利")
+    # Coarse strokes of the three REC letters. In a near-white scene the
+    # moving background can mask the C in a normal contrast OCR pass.
+    REC_LETTERS = tuple(tuple(int(v == "#") for v in row) for row in (
+        ".........................",
+        "..####.....####.....##...",
+        "..#####...######...####..",
+        "..#...#...##......##..##.",
+        "..#...#...##......##.....",
+        "..#####...#####...##.....",
+        "..####....#####...##.....",
+        "..#.##....##......##.....",
+        "..#..##...##......##..##.",
+        "..#..##...#####...#####..",
+        "..#...#...#####....####..",
+        ".........................",
+    ))
+    PAIRED_ICON_QUESTIONS = ("让哪位罪人追击？", "让谁来拥抱呢？", "应该让谁来安慰它？", "应该让谁阅读？")
     SLOTH_ENVY_QUESTION = ("让哪位罪人上前？", "怠惰/嫉妒有利")
     HUNTER_LINES = ("套索精准地瞄准了我们。", "一瞬间，充满力量的套索向罪人们挥来。")
     TEACHING_QUESTION = ("Who will put his teaching into practice?", "暴食有利")
@@ -216,6 +233,21 @@ class EventHandling:
             mansion = question == "应该让谁完成？"
             if not affinity.endswith("有利") or not .90 <= float(scores[-1]) <= 1:
                 return None
+            if mansion and affinity in (cls.GLARE_QUESTION[1], "必姿" + cls.GLARE_QUESTION[1]):
+                return cls._glare_question(result, frame, scale)
+            if (question, affinity) in (("应该让谁完成？", "色欲/忧郁有利"), ("应该让谁上前？", "暴怒/忧郁有利")):
+                # Same question as other events, different printed affinities.
+                # Check the two separate lines before reading each one again.
+                boxes = np.asarray(getattr(result, "boxes", None), dtype=float)
+                if (len(words) != 2 or not all(.95 <= float(s) <= 1 for s in scores)
+                        or boxes.shape != (2, 4, 2) or not np.isfinite(boxes).all()):
+                    return None
+                bounds = np.column_stack((boxes.min(axis=1), boxes.max(axis=1))) / scale
+                if (np.max(np.abs(bounds - [[351, 68, 645, 115], [298, 161, 546, 202]])) > 12
+                        or cls._sinner_intro_pair(frame, scale, question, affinity) != affinity):
+                    return None
+                clock = cls.intro_clock(screenshot)
+                return (question, affinity, clock) if clock is not None else None
             if question == "谁将被派上前去？":
                 # The two icons merge into the affinity line. Accept only
                 # the observed joined layouts, then re-read the printed
@@ -301,7 +333,7 @@ class EventHandling:
         if clock is None and question == "让哪位罪人带上礼物？":
             # Snow behind the fixed zero prefix can obscure it. Only on this
             # known prompt, require REC and a complete SS.hh in separate crops.
-            clock = cls._gift_clock(frame, scale)
+            clock = cls._gift_clock(frame, scale, heading=result if affinity == "怠情/暴食有利" else None)
         if (clock is None and question == "让谁去交谈？" and affinity == "忧郁/傲慢有利"
                 and float(scores[-1]) >= .95):
             # Bright scenery can erase the changing digits completely. Keep
@@ -385,25 +417,27 @@ class EventHandling:
                 return (words[0] == "基业" and 0 < float(scores[0]) <= .75
                         and words[1] == "色欲/傲慢有利" and .95 <= float(scores[1]) <= 1
                         and np.max(np.abs(bounds - expected)) <= 12)
-            hug = question == "让谁来拥抱呢？"
-            if hug:
+            short = question in ("让谁来拥抱呢？", "应该让谁阅读？")
+            if short:
                 # In both captures the stray text is exactly over the two icons.
                 # Keep the actual printed pair and the question in their own rows.
                 bounds = np.column_stack((boxes[1:].min(axis=1), boxes[1:].max(axis=1))) / scale
                 if np.max(np.abs(bounds - [[350, 69, 645, 114], [298, 161, 546, 203]])) > 12:
                     return False
-            noise = ("必业", "茶茶") if hug else ("沙业", "茶茶")
+            noise = ("必业", "茶茶") if short else ("沙业", "茶茶")
             return (325 <= x.max() <= 348 and words[0] in noise
                     and 0 < float(scores[0]) <= .75 and words[1] == "暴食/傲慢有利"
                     and .95 <= float(scores[1]) <= 1)
-        return (question == "让哪位罪人追击？" and 635 <= x.max() <= 665 and words[0] == "必业暴食/傲慢有利"
+        if question == "应该让谁阅读？":
+            bounds = np.column_stack((boxes.min(axis=1), boxes.max(axis=1))) / scale
+            if np.max(np.abs(bounds - [[222, 56, 650, 120], [298, 160, 548, 202]])) > 12:
+                return False
+        return (question in ("让哪位罪人追击？", "应该让谁阅读？")
+                and 635 <= x.max() <= 665 and words[0] == "必业暴食/傲慢有利"
                 and .94 <= float(scores[0]) <= 1)
 
-    @classmethod
-    def _sinner_intro_pair(cls, frame, scale, question, affinity):
-        """Verify a two-affinity check before any portraits have appeared."""
-        from module.ocr import ocr
-
+    @staticmethod
+    def _lit_question_card(frame: np.ndarray, scale: float) -> bool:
         def crop(x1, y1, x2, y2):
             return frame[round(y1*scale):round(y2*scale), round(x1*scale):round(x2*scale)]
 
@@ -411,10 +445,73 @@ class EventHandling:
         # leaves the text visible underneath but covers or dims the card.
         for x in (1532, 2200):
             if np.percentile(crop(x, 338, x+42, 378), 10) < 135:
-                return None
+                return False
         for x in (1402, 2320):
             if crop(x, 300, x+42, 340).max() >= 25:
+                return False
+        return True
+
+    @classmethod
+    def _glare_question(cls, result: object, frame: np.ndarray, scale: float) -> tuple | None:
+        """Require the two printed fields and a position-aligned REC clock and lamp."""
+        from module.ocr import ocr
+
+        boxes = np.asarray(getattr(result, "boxes", None), dtype=float)
+        if (len(result.txts) != 2 or boxes.shape != (2, 4, 2) or not np.isfinite(boxes).all()
+                or not .95 <= float(result.scores[1]) <= 1 or not cls._lit_question_card(frame, scale)):
+            return None
+        merged = result.txts[0].startswith("必姿")
+        heading = [224, 60, 650, 120] if merged else [351, 68, 645, 115]
+        bounds = np.column_stack((boxes.min(axis=1), boxes.max(axis=1))) / scale
+        if (np.max(np.abs(bounds - [heading, [298, 161, 546, 202]])) > 12
+                or not (.82 if merged else .90) <= float(result.scores[0]) <= 1):
+            return None
+
+        def crop(x1, y1, x2, y2):
+            part = frame[round(y1*scale):round(y2*scale), round(x1*scale):round(x2*scale)]
+            if part.ndim == 3:
+                part = cv2.cvtColor(part, cv2.COLOR_RGB2GRAY)
+            return cv2.resize(part, (x2-x1, y2-y1)) if scale != 1 else part
+
+        for rect, word, score in (((1630, 325, 2150, 460), cls.GLARE_QUESTION[0], .95),
+                                  ((1785, 245, 2120, 349), cls.GLARE_QUESTION[1], .90)):
+            label = ocr.run(crop(*rect))
+            if (not label.txts or not label.scores or len(label.txts) != 1 or len(label.scores) != 1
+                    or label.txts[0].replace("?", "？") != word or not score <= label.scores[0] <= 1):
                 return None
+        # High-pass the REC strip to remove glare. The two 1440p samples
+        # score .64/.69 overall and at least .51 on every individual letter.
+        def edges(patch):
+            return patch - cv2.GaussianBlur(patch, (0, 0), 2.)
+
+        strip = edges(crop(1080, 210, 1300, 350).astype(np.float32))
+        ref = edges(cv2.resize(np.asarray(cls.REC_LETTERS, np.float32), (51, 23), interpolation=cv2.INTER_CUBIC))
+        _, score, _, (x, y) = cv2.minMaxLoc(cv2.matchTemplate(strip, ref, cv2.TM_CCOEFF_NORMED))
+        if score < .62 or not 95 <= x <= 121 or not 41 <= y <= 67:
+            return None
+        hit = strip[y:y+23, x:x+51]
+        for i in (0, 17, 35):
+            if not cv2.matchTemplate(hit[:, i:i+16], ref[:, i:i+16], cv2.TM_CCOEFF_NORMED)[0, 0] >= .50:
+                return None
+        # Compensate for the whole monitor shaking. Mere translation must
+        # not make a static timer look like a page ready for advancement.
+        dx, dy = x-102, y-61
+        if (crop(273+dx, 242+dy, 400+dx, 322+dy) > 215).mean() < .50:
+            return None
+        timer = crop(340+dx, 270+dy, 382+dx, 296+dy)
+        lamp = crop(1126+dx, 275+dy, 1182+dx, 296+dy)
+        return (*cls.GLARE_QUESTION, (timer.copy(), lamp.copy()))
+
+    @classmethod
+    def _sinner_intro_pair(cls, frame, scale, question, affinity):
+        """Verify a two-affinity check before any portraits have appeared."""
+        from module.ocr import ocr
+
+        if not cls._lit_question_card(frame, scale):
+            return None
+
+        def crop(x1, y1, x2, y2):
+            return frame[round(y1*scale):round(y2*scale), round(x1*scale):round(x2*scale)]
 
         def label(box):
             result = ocr.run(crop(*box))
@@ -429,6 +526,9 @@ class EventHandling:
         if label(rec_box) != "REC" or label((1630, 325, 2150, 460)) != question:
             return None
         pair_box = (1792, 238, 2120, 343) if paired_icons else (1785, 245, 2120, 349)
+        if (question, affinity) == ("应该让谁上前？", "暴怒/忧郁有利"):
+            # The standard crop includes a scanline that can turn 忧 into 优.
+            pair_box = (1788, 248, 2110, 344)
         clean = label(pair_box).replace(" ", "")
         sin = r"(?:暴怒|色欲|怠惰|暴食|忧郁|傲慢|嫉妒)"
         if not re.fullmatch(f"{sin}/{sin}有利", clean) or not affinity.replace(" ", "").endswith(clean):
@@ -542,7 +642,7 @@ class EventHandling:
         if type(before) is int and type(after) is int:
             return after > before
         return (previous[:2] in (("让谁去交谈？", "忧郁/傲慢有利"), cls.TEACHING_QUESTION, cls.HUNTER_QUESTION,
-                                 cls.PRAYER_QUESTION, cls.SLOTH_ENVY_QUESTION)
+                                 cls.PRAYER_QUESTION, cls.SLOTH_ENVY_QUESTION, cls.GLARE_QUESTION)
                 and cls._recording_changed(before, after))
 
     @staticmethod
@@ -781,7 +881,7 @@ class EventHandling:
                 and np.all((ends - starts >= 2) & (ends - starts <= 5)))
 
     @staticmethod
-    def _gift_clock(frame, scale):
+    def _gift_clock(frame: np.ndarray, scale: float, *, heading: object | None = None) -> int | None:
         from module.ocr import ocr
 
         def token(left, top, right, bottom, minimum):
@@ -798,6 +898,22 @@ class EventHandling:
             if token(1160, 244, 1270, 319, .95) != "REC":
                 return None
             stamp = re.fullmatch(r"([0-5][0-9])\.([0-9]{2})", token(270, 243, 408, 322, .80))
+            if not stamp and heading is not None:
+                # Snow obscures the fixed prefix. The alternate crop must
+                # recover all four changing digits, never complete a partial time.
+                boxes = np.asarray(getattr(heading, "boxes", None), dtype=float)
+                if (len(heading.txts) != 2 or boxes.shape != (2, 4, 2) or not np.isfinite(boxes).all()
+                        or not .90 <= float(heading.scores[0]) <= 1 or not .95 <= float(heading.scores[1]) <= 1):
+                    return None
+                bounds = np.column_stack((boxes.min(axis=1), boxes.max(axis=1))) / scale
+                if np.max(np.abs(bounds - [[280, 63, 648, 118], [241, 161, 604, 201]])) > 12:
+                    return None
+                if not EventHandling._lit_question_card(frame, scale):
+                    return None
+                if (token(1785, 245, 2120, 349, .90) != "怠情/暴食有利"
+                        or token(1630, 325, 2150, 460, .95).replace("?", "？") != "让哪位罪人带上礼物？"):
+                    return None
+                stamp = re.fullmatch(r"([0-5][0-9])[:.]([0-9]{2})", token(269, 248, 419, 315, .80))
             return int(stamp[1]) * 100 + int(stamp[2]) if stamp else None
         except (AttributeError, TypeError, ValueError, RuntimeError, cv2.error):
             return None

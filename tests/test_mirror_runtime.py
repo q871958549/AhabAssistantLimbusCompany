@@ -4443,11 +4443,11 @@ def test_dispatch_question_needs_matching_printed_names_and_timer(monkeypatch, c
 
 @pytest.mark.parametrize("title,state", [
     (title, state)
-    for title in ("让哪位罪人追击？", "让谁来拥抱呢？", "应该让谁来安慰它？")
+    for title in ("让哪位罪人追击？", "让谁来拥抱呢？", "应该让谁来安慰它？", "应该让谁阅读？")
     for state in ("separate", "merged", "token", "wrong_area", "weak", "literal", "bad_box", "joined_elsewhere",
                   "missing_rec", "different", "wrong_pair", "busy", "purchase", "missing_time", "extra",
                   "tea", "swapped")
-] + [(title, state) for title in ("让谁来拥抱呢？", "应该让谁来安慰它？")
+] + [(title, state) for title in ("让谁来拥抱呢？", "应该让谁来安慰它？", "应该让谁阅读？")
      for state in ("shifted_pair", "shifted_question")])
 def test_paired_icons_recheck_both_printed_fields(monkeypatch, state, title):
     import numpy as np
@@ -4459,7 +4459,7 @@ def test_paired_icons_recheck_both_printed_fields(monkeypatch, state, title):
     frame[338:378, 1532:2242] = 170
     if state == "busy":
         frame[550:920, 1550:2210] = 140
-    hug = title == "让谁来拥抱呢？"
+    hug = title in ("让谁来拥抱呢？", "应该让谁阅读？")
     comfort = title == "应该让谁来安慰它？"
     pair = "色欲/傲慢有利" if comfort else "暴食/傲慢有利"
 
@@ -4484,6 +4484,8 @@ def test_paired_icons_recheck_both_printed_fields(monkeypatch, state, title):
             boxes = np.zeros((len(terms), 4, 2))
             right = 650 if merged else 341
             boxes[0] = [(227, 64), (right, 64), (right, 118), (227, 118)]
+            if merged and title == "应该让谁阅读？":
+                boxes[1] = [(298, 160), (548, 160), (548, 202), (298, 202)]
             if not merged:
                 boxes[1] = [(350, 69), (645, 69), (645, 114), (350, 114)]
                 boxes[2] = [(298, 161), (546, 164), (546, 203), (298, 200)]
@@ -4503,8 +4505,122 @@ def test_paired_icons_recheck_both_printed_fields(monkeypatch, state, title):
 
     monkeypatch.setattr(ocr, "run", recognize)
     monkeypatch.setattr(type(e), "intro_clock", staticmethod(lambda _: None if state == "missing_time" else 1378))
-    allowed = state == "separate" or (not comfort and (state == "tea" or (not hug and state == "merged")))
+    allowed = state == "separate" or (not comfort and (state == "tea" or (title != "让谁来拥抱呢？" and state == "merged")))
     assert e.check_question(frame) == ((title, pair, 1378) if allowed else None)
+
+
+@pytest.mark.parametrize("title,pair", [("应该让谁完成？", "色欲/忧郁有利"), ("应该让谁上前？", "暴怒/忧郁有利")])
+@pytest.mark.parametrize("case", [
+    "ok", "no_clock", "wrong_rec", "wrong_title", "extra", "wrong_affinity", "low", "offset", "covered",
+    "different_pair", "dark", "button", "frozen",
+])
+def test_extended_affinity_questions_verify_the_card_and_clock(monkeypatch, title, pair, case):
+    import numpy as np
+
+    from module.ocr import ocr
+    from tasks.event import event_handling as e
+
+    frame = np.zeros((1440, 2560), np.uint8)
+    if case != "dark":
+        frame[338:378, 1532:2242] = 170
+    if case == "button":
+        frame[530:728, 1500:1660] = 175
+    if case == "covered":
+        frame[303:326, 1406:1420] = 72
+    heading = ["色欲/暴食有利" if case == "different_pair" and title == "应该让谁完成？"
+               else "错误/有利" if case == "different_pair" else pair, title]
+    boxes = np.array([[(351, 68), (645, 68), (645, 115), (351, 115)],
+                      [(298, 161), (546, 161), (546, 202), (298, 202)]])
+    if case == "offset":
+        boxes[0, :, 0] += 50
+    if case == "extra":
+        heading.insert(0, "购买")
+
+    def read(crop):
+        width = crop.shape[1]
+        if width == 860:
+            return SimpleNamespace(txts=heading, scores=[.99]*len(heading), boxes=boxes)
+        if width == 520:
+            word = "应该让谁阅读？" if case == "wrong_title" else title
+        elif width < 160:
+            word = "RE" if case == "wrong_rec" else "REC"
+        else:
+            word = "暴食/色欲有利" if case == "wrong_affinity" else pair
+        return SimpleNamespace(txts=[word], scores=[.84 if case == "low" else .99])
+
+    monkeypatch.setattr(ocr, "run", read)
+    monkeypatch.setattr(type(e), "intro_clock", staticmethod(lambda _: None if case == "no_clock" else 1481))
+    result = e.check_question(frame)
+    if case in ("ok", "frozen"):
+        assert result == (title, pair, 1481)
+        assert not e.question_advanced(result, result)
+        assert not e.question_advanced(result, (title, pair, 1480))
+        assert e.question_advanced(result, (title, pair, 1519))
+    else:
+        assert result is None
+
+
+@pytest.mark.parametrize("case", [
+    "ok", "no_rec", "lost_letter", "covered", "no_glare", "shifted_heading", "caption", "different_pair",
+    "extra", "weak", "other", "frozen", "rec_only", "digits_only", "shake_only", "popup",
+])
+def test_completed_question_in_glare_needs_all_letters_and_independent_motion(monkeypatch, case):
+    import cv2
+    import numpy as np
+
+    from module.ocr import ocr
+    from tasks.event import event_handling as e
+
+    title = "应该让谁完成？"
+    pair = "暴食/嫉妒有利"
+    heading = ["必姿"+pair, title]
+    if case == "extra":
+        heading.insert(0, "购买")
+    if case == "other":
+        heading[0] = "未知"+pair
+    boxes = np.array([[(224, 60), (650, 60), (650, 120), (224, 120)],
+                      [(298, 161), (546, 161), (546, 202), (298, 202)]])
+    if case == "shifted_heading":
+        boxes[0, :, 0] -= 35
+
+    def read(crop):
+        width = crop.shape[1]
+        if width == 860:
+            return SimpleNamespace(txts=heading, scores=[.84]+[.99]*(len(heading)-1), boxes=boxes)
+        word = {520: "应该让谁上前？" if case == "caption" else title,
+                335: "暴食/傲慢有利" if case == "different_pair" else pair}.get(width, "")
+        return SimpleNamespace(txts=[word], scores=[.86 if case == "weak" else .99])
+
+    def shot(second):
+        frame = np.zeros((1440, 2560), np.uint8)
+        frame[338:378, 1532:2242] = 170 if case != "covered" else 60
+        if case == "popup":
+            frame[607:886, 1500:1870] = 120
+        dx = 10 if second else 0
+        frame[242:322, 273+dx:400+dx] = 230 if case != "no_glare" else 20
+        frame[230:330, 1100+dx:1260+dx] = 200
+        frame[260:310, 1110+dx:1176+dx] = 228
+        glyphs = cv2.resize(np.asarray(e.REC_LETTERS, np.float32), (51, 23), interpolation=cv2.INTER_CUBIC)
+        if case == "lost_letter":
+            glyphs[:, 34:] = 0
+        if case != "no_rec":
+            frame[271:294, 1182+dx:1233+dx] = 200+glyphs*20
+        if second and case in ("ok", "digits_only"):
+            frame[270:296, 340+dx:382+dx] = 223
+        if second and case in ("ok", "rec_only"):
+            frame[275:296, 1126+dx:1175+dx] = 223
+        return frame
+
+    monkeypatch.setattr(ocr, "run", read)
+    monkeypatch.setattr(type(e), "intro_clock", staticmethod(lambda *_: None))
+    a = e.check_question(shot(False))
+    b = e.check_question(shot(case != "frozen"))
+    if case in ("ok", "digits_only", "rec_only", "frozen", "shake_only"):
+        assert a is not None and b is not None and a[:2] == b[:2] == (title, pair)
+        assert not e.question_advanced(a, a)
+        assert e.question_advanced(a, b) == (case == "ok")
+    else:
+        assert a is None and b is None
 
 
 @pytest.mark.parametrize("case", ["ok", "masked", "narrow", "other", "wrong", "weak", "split", "clock", "unknown"])
@@ -4707,6 +4823,54 @@ def test_chicken_dance_needs_both_complete_text_and_six_terminal_dots(monkeypatc
     monkeypatch.setattr(type(event_handling), "intro_clock", staticmethod(lambda _: None if case == "no_clock" else 224))
     got = event_handling.check_question(cv2.resize(frame, (height * 16 // 9, height)))
     assert got == (("".join(words), "narration", 224) if case in {"ok", "full", "triangle"} else None)
+
+
+@pytest.mark.parametrize("case", [
+    "ok", "colon", "weak", "partial", "extra", "other", "wrong_title", "no_rec", "unrelated",
+    "wrong_affinity", "occluded", "offset", "range", "different_clock",
+])
+def test_snow_gift_fallback_requires_heading_rec_and_complete_moving_digits(monkeypatch, case):
+    import numpy as np
+
+    from module.ocr import ocr
+    from tasks.event import event_handling as e
+
+    frame = np.zeros((1440, 2560), np.uint8)
+    frame[338:378, 1532:2242] = 170
+    if case == "occluded":
+        frame[300:340, 1402:1444] = 250
+    question = "让哪位罪人带上礼物？"
+    affinity = "怠情/暴食有利"
+    boxes = np.array([[(280, 63), (648, 63), (648, 118), (280, 118)],
+                      [(241, 161), (604, 161), (604, 201), (241, 201)]])
+    if case == "offset":
+        boxes[1, :, 0] += 50
+
+    def recognize(crop):
+        width = crop.shape[1]
+        if width == 860:
+            return SimpleNamespace(txts=["怠情/色欲有利" if case == "unrelated" else affinity,
+                                         "让谁去交谈？" if case == "other" else question],
+                                   scores=[.94, .99], boxes=boxes)
+        words = {
+            520: "应该让谁完成？" if case == "wrong_title" else question,
+            335: "色欲/暴食有利" if case == "wrong_affinity" else affinity,
+            110: "RE" if case == "no_rec" else "REC",
+            138: "06.80" if case == "different_clock" else "06:8",
+            150: {"partial": "06:8", "colon": "06:80", "range": "60:50"}.get(case, "06.70"),
+        }
+        tokens = [words[width]]
+        if case == "extra" and width == 150:
+            tokens.append("0")
+        return SimpleNamespace(txts=tokens, scores=[.79 if case == "weak" and width == 150 else .99]*len(tokens))
+
+    monkeypatch.setattr(ocr, "run", recognize)
+    monkeypatch.setattr(type(e), "intro_clock", staticmethod(lambda _: None))
+    result = e.check_question(frame)
+    if case in ("ok", "colon", "different_clock"):
+        assert result == (question, affinity, 670 if case == "ok" else 680)
+    else:
+        assert result is None
 
 
 @pytest.mark.parametrize("height", [720, 1080, 1440])
