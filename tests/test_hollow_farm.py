@@ -920,6 +920,61 @@ def test_solo_recovery_requires_two_new_matching_boards_and_same_game(tmp_path, 
         assert len(set(calls)) == 2
 
 
+@pytest.mark.parametrize("case", ["still", "moving", "far", "other", "portrait", "skill", "buttons", "resources"])
+def test_solo_board_only_aligns_moving_enemy_panel(monkeypatch, case):
+    import numpy as np
+
+    from module.expert import extreme_battle as eb
+    from scripts.ops.mirror_recovery import _unassigned_solo_frame
+
+    monkeypatch.setattr(eb, "_opening_assignment_visible", lambda *a: True)
+    monkeypatch.setattr(eb, "_compact_lit_gear", lambda *a, **kw: None)
+    monkeypatch.setattr(eb, "_read_wave_turn", lambda *a: ("1/1", "1"))
+    monkeypatch.setattr(eb, "_is_ego_wheel_open", lambda *_: (False, ""))
+    old = np.random.default_rng(1).integers(0, 256, (1440, 2560, 3), dtype=np.uint8)
+    new = old.copy()
+    if case != "still":
+        dx = 13 if case == "far" else 6
+        new[691:805, 1910+dx:2210+dx] = old[687:801, 1910:2210]
+    boxes = dict(other=(1920, 691, 2100, 789), portrait=(1150, 1250, 1260, 1370),
+                 skill=(1160, 1100, 1260, 1190), buttons=(1460, 1040, 1660, 1220),
+                 resources=(2423, 258, 2559, 915))
+    if case in boxes:
+        x, y, x2, y2 = boxes[case]
+        new[y:y2, x:x2] = np.roll(new[y:y2, x:x2], 4, axis=0)
+    assert _unassigned_solo_frame(new, old) is (case in ("still", "moving"))
+
+
+@pytest.mark.parametrize("case", ["ok", "other", "later", "started", "stale", "changed", "wrong_team"])
+def test_solo_bridge_only_accepts_first_read_only_rejection(tmp_path, monkeypatch, case):
+    import os
+
+    import cv2
+
+    from scripts.ops import mirror_recovery as r
+    from scripts.ops.mirror_state import write_json
+
+    path = tmp_path / "farm_02"
+    info = dict(interrupted_at=60.)
+    summary = path / "cycle_summary.json"
+    write_json(summary, dict(mode="farm_hard", team=2 if case == "wrong_team" else 1, outcome="recovery_denied",
+                             error_detail="other" if case == "other" else "九队首领战操作栏与中断时不一致，保留现场",
+                             timestamp="stamp"))
+    frame = path / "recover_battle_1.png"
+    frame.touch()
+    os.utime(frame, (62, 62))
+    os.utime(summary, (63, 63))
+    if case == "stale":
+        info["interrupted_at"] = 62.
+    if case == "started":
+        (path / "last_progress.json").touch()
+    if case == "later":
+        (path / "recover_battle_2.png").touch()
+    monkeypatch.setattr(cv2, "imread", lambda p: p)
+    monkeypatch.setattr(r, "_unassigned_solo_frame", lambda *a: case != "changed")
+    assert r._rejected_solo_probe(path, info, None) is (case == "ok")
+
+
 @pytest.mark.parametrize("stage", ["before", "after"])
 def test_unknown_opening_controls_stop_without_falling_through_to_a_second_assignment(monkeypatch, stage):
     import sys

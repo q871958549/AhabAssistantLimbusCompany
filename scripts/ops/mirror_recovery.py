@@ -2534,13 +2534,38 @@ def _unassigned_solo_frame(frame, reference):
             or battle._compact_lit_gear(frame, 1., opening_slots=1)
             or battle._read_wave_turn(frame, 1.) != ("1/1", "1") or battle._is_ego_wheel_open(frame)[0]):
         return False
-    for x1, y1, x2, y2 in ((1150, 1250, 1260, 1370), (1160, 1100, 1260, 1190),
-                           (1460, 1040, 1660, 1220), (1910, 687, 2210, 801), (2423, 258, 2559, 915)):
-        a, b = reference[y1:y2, x1:x2], frame[y1:y2, x1:x2]
+    for x1, y1, x2, y2, drift in ((1150, 1250, 1260, 1370, 0), (1160, 1100, 1260, 1190, 0),
+                                  (1460, 1040, 1660, 1220, 0), (1910, 687, 2210, 801, 12),
+                                  (2423, 258, 2559, 915, 0)):
+        a = reference[y1:y2, x1:x2]
+        dx = dy = 0
+        if drift:
+            # The floating enemy name and HP moved together by (6,4).
+            # Only align this panel. All HUD controls stay at fixed positions.
+            patch = frame[y1-drift:y2+drift, x1-drift:x2+drift]
+            _, _, _, (x, y) = cv2.minMaxLoc(cv2.matchTemplate(patch, a, cv2.TM_CCOEFF_NORMED))
+            dx, dy = x - drift, y - drift
+        b = frame[y1+dy:y2+dy, x1+dx:x2+dx]
         if (np.std(a) < 12 or cv2.absdiff(a, b).mean() > 8
                 or cv2.matchTemplate(a, b, cv2.TM_CCOEFF_NORMED)[0, 0] < .95):
             return False
     return True
+
+
+def _rejected_solo_probe(path, info, reference):
+    """Only a read-only rejection at the first comparison may bridge a run."""
+    import cv2
+
+    frame, summary = path / "recover_battle_1.png", path / "cycle_summary.json"
+    if (path.is_symlink() or frame.is_symlink() or summary.is_symlink()
+            or set(path.iterdir()) != {frame, summary} or not frame.is_file() or not summary.is_file()):
+        return False
+    s = read_json(summary)
+    return (set(s) == {"mode", "team", "outcome", "error_detail", "timestamp"}
+            and s["mode"] == "farm_hard" and s["team"] == 1 and s["outcome"] == "recovery_denied"
+            and s["error_detail"] == "九队首领战操作栏与中断时不一致，保留现场"
+            and info["interrupted_at"] < frame.stat().st_mtime <= summary.stat().st_mtime <= time.time()
+            and _unassigned_solo_frame(cv2.imread(str(frame)), reference))
 
 
 def verify_hollow_controls(source, info, initial, out_dir, display):
@@ -2556,8 +2581,10 @@ def verify_hollow_controls(source, info, initial, out_dir, display):
             or initial["scene"] != "battle" or initial.get("floor_hint") not in (None, 1)
             or initial.get("wave_hint") not in (None, "WAVE 1/1")
             or source.parent != out_dir.parent or source.name != info["source"] or out_dir <= source
-            or not 0 <= time.time() - info["interrupted_at"] <= 1800
-            or any(source < p < out_dir for p in source.parent.glob("farm_*") if p.is_dir())):
+            or not 0 <= time.time() - info["interrupted_at"] <= 1800):
+        return False
+    between = [p for p in source.parent.glob("farm_*") if source < p < out_dir and p.is_dir()]
+    if len(between) > 1:
         return False
     lobby = _ocr(source / "lobby_before.png")
     roster, size = _ocr(source / "hollow_roster_verified.png")
@@ -2567,6 +2594,8 @@ def verify_hollow_controls(source, info, initial, out_dir, display):
         return False
     reference = cv2.imread(str(source / "hollow_controls_空洞.png"))
     if not _unassigned_solo_frame(reference, reference):
+        return False
+    if between and not _rejected_solo_probe(between[0], info, reference):
         return False
     for index in (1, 2):
         path = out_dir / f"recover_battle_{index}.png"
