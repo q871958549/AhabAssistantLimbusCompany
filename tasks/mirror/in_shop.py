@@ -2,7 +2,7 @@
 import json
 import re
 import time
-from functools import cache
+from functools import cache, cached_property
 
 import numpy as np
 from PIL import Image, ImageOps
@@ -66,7 +66,7 @@ def _blocked_purchase(for_system: str | None, *, button: tuple[int, int] | None)
                 or (check_white and auto.find_language_text("白棉花", ["white", "gossypium"], all_text=True)))
 
 
-def _fusion_receipt_name(shot) -> str | None:
+def _fusion_receipt_name(shot, *, verify_bonus=False) -> str | None:
     """Read the actual reward on the confirmation frame, never infer it from materials."""
     if shot is None:
         return None
@@ -76,15 +76,19 @@ def _fusion_receipt_name(shot) -> str | None:
 
         def read(left, top, right, bottom):
             crop = arr[h * top // 1440 : h * bottom // 1440, w * left // 2560 : w * right // 2560]
-            return {str(t).strip() for t in (ocr.run(crop).txts or ()) if str(t).strip()}
+            result = ocr.run(crop)
+            return result, {str(t).strip() for t in (result.txts or ()) if str(t).strip()}
 
-        headers = read(990, 251, 1550, 408)
+        header, headers = read(990, 251, 1550, 408)
         if not any(re.sub(r"[\s.!！。]", "", header) == "获得EGO饰品" for header in headers):
             return None
         # Stop before the description column, which can extend below the name.
-        names = read(636, 848, 1008, 956)
+        title, names = read(636, 848, 1008, 956)
         if len(names) == 1 and names <= _gift_names():
-            return names.pop()
+            name = names.pop()
+            if verify_bonus and name == "宣判之刻" and not _judgment_reward(shot, header=header, title=title):
+                return None
+            return name
     except (AttributeError, ImportError, KeyError, OSError, TypeError, ValueError) as exc:
         log.debug(f"合成回执无法读取: {exc}")
     return None
@@ -752,7 +756,10 @@ def _fusion_field(bounds):
 
 def _charge_fusion_text(crop, expected):
     """Read exact tokens without removing decimal points from the probability."""
-    result = ocr.run(crop)
+    return _charge_tokens(ocr.run(crop), expected)
+
+
+def _charge_tokens(result, expected):
     words = getattr(result, "txts", None)
     scores = getattr(result, "scores", None)
     return (words is not None and scores is not None
@@ -760,27 +767,45 @@ def _charge_fusion_text(crop, expected):
             and set(words) == expected and all(.94 <= score <= 1 for score in scores))
 
 
-def _judgment_reward(shot):
+def _judgment_reward(shot, *, header=None, title=None):
     """A specific free follow-up with the third/fourth-position Slash effect."""
     if getattr(shot, "mode", None) != "L" or shot.size != (2560, 1440):
         return False
     image = np.asarray(shot)
-    return (_charge_fusion_text(image[848:956, 636:1008], {"宣判之刻"})
-            and _charge_fusion_text(image[251:408, 990:1550], {"获得E.G.O饰品！"})
+    # Older, already running recovery workers call this on the saved frame directly.
+    if header is None and title is None:
+        header = ocr.run(image[251:408, 990:1550])
+        title = ocr.run(image[848:956, 636:1008])
+    return (_charge_tokens(title, {"宣判之刻"})
+            and _charge_tokens(header, {"获得E.G.O饰品！"})
             and _charge_fusion_text(image[480:680, 1040:1910], {
                 "[第3、第4顺位人格专属]", "单方面攻击时，斩击技能造成的伤害+10%"}))
+
+
+class _ChargePreview:
+    """Keep OCR local to one saved preview. Never reuse it for the live question."""
+    def __init__(self, shot):
+        self.shot = shot
+        self.pixels = np.asarray(shot)
+
+    @cached_property
+    def guaranteed(self):
+        return _charge_fusion_text(self.pixels[887:973, 589:994], {"IV", "确定", "100%"})
+
+    @cached_property
+    def fuse(self):
+        return _charge_fusion_text(self.pixels[1123:1211, 1540:1680], {"合成"})
 
 
 def _charge_confirmation(preview, shot, shape):
     """The first button opens a separate 3/5 confirmation. Never resubmit the first button."""
     from tasks.mirror.fusion_preview import matches_confirmation
 
-    if not matches_confirmation(preview, shot, shape):
+    if (not matches_confirmation(preview.shot, shot, shape)
+            or not preview.guaranteed or not preview.fuse):
         return None
     frame = np.asarray(shot)
     fields = (
-        (np.asarray(preview)[887:973, 589:994], {"IV", "确定", "100%"}),
-        (np.asarray(preview)[1123:1211, 1540:1680], {"合成"}),
         (frame[304:463, 655:1332], {"选择饰品", "3/5"}),
         (frame[302:466, 1796:2196], {"预期"}),
         (frame[861:1105, 520:2020], {"是否合成E.G.O饰品？"}),
@@ -2018,7 +2043,7 @@ class Shop:
         if retry() is False:
             raise self.RestartGame()
 
-    def _clear_fusion_bonus(self, previous: str | None, *, check_owner=None) -> bool:
+    def _clear_fusion_bonus(self, previous: str | None, *, check_owner=None, pending_judgment=None) -> bool:
         """Handle the known free reward and an optional afterimage, never a second paid operation."""
         button = "mirror/road_in_mir/ego_gift_get_confirm_assets.png"
         pos = auto.find_element(button, model="clam", threshold=.90)
@@ -2064,7 +2089,12 @@ class Shop:
                     self.expert_advisor.record_acquired_gift(name, source="fusion_bonus")
                 log.info(f"已核实合成后另赠的{name}，仅确认一次，不计为配方成品")
                 continue
-            name = _fusion_receipt_name(auto.screenshot)
+            allow_judgment = previous == "第五类永动机" and not sent
+            name = _fusion_receipt_name(auto.screenshot, verify_bonus=allow_judgment)
+            if attempt == 0 and pending_judgment is not None:
+                if (name != "宣判之刻" or not np.array_equal(
+                        np.asarray(pending_judgment)[309:947, 600:1966], np.asarray(auto.screenshot)[309:947, 600:1966])):
+                    raise FusionDialogBlocked("额外饰品或原合成回执不一致")
             if (previous and name == previous) or name in sent:
                 # The first receipt may still be fading. Never acknowledge it twice.
                 prior = None
@@ -2072,8 +2102,8 @@ class Shop:
             if (not previous or text((915, 149, 1614, 280)) != "合成EGO饰品"
                     or text((1060, 1005, 1500, 1135)) != "确认"):
                 break
-            if name == "宣判之刻" and previous == "第五类永动机" and not sent:
-                if not _judgment_reward(auto.screenshot):
+            if name == "宣判之刻":
+                if not allow_judgment:
                     break
             elif (name not in tiers or sent - {"宣判之刻"} or text((1040, 480, 1910, 680)) !=
                   f"视作{tiers[name]}级EGO饰品可在商店中进行售卖或作为合成材料使用"):
@@ -2168,27 +2198,27 @@ class Shop:
                 or not np.array_equal(np.asarray(checked)[1136:1200, 932:1084],
                                       np.asarray(preview)[1136:1200, 932:1084])):
             raise FusionDialogBlocked("合成窗口已发生变化，未提交合成")
-        frame, prior = np.asarray(checked), np.asarray(preview)
+        evidence = _ChargePreview(checked)
+        frame, prior = evidence.pixels, np.asarray(preview)
         if not np.array_equal(frame[149:280, 915:1614], prior[149:280, 915:1614]):
             raise FusionDialogBlocked("复核时合成标题变化，未提交合成")
         matched = ready and matches_preview(current, checked, icon)
         odds = frame[887:973, 589:994]
-        guaranteed = (matched and np.array_equal(odds, prior[887:973, 589:994])
-                      and _charge_fusion_text(odds, {"IV", "确定", "100%"}))
+        guaranteed = matched and np.array_equal(odds, prior[887:973, 589:994]) and evidence.guaranteed
         # The checkmark is 51 px to the right of the shared template's anchor.
         # Only widen the template search here, then verify the exact action and position.
         confirm = auto.find_element("mirror/shop/enhance_and_fuse_and_sell_confirm_assets.png",
                                     model="normal", threshold=.90) if guaranteed else None
         if (not confirm or abs(confirm[0] - 1531) > 12 or abs(confirm[1] - 1169) > 12
-                or not _charge_fusion_text(frame[1123:1211, 1540:1680], {"合成"})):
+                or not evidence.fuse):
             log.warning(f"关闭充能合成页，初选={ready} 复核={matched} 四阶必成={guaranteed} "
                         f"按钮位置={confirm} 未确认合成操作")
             auto.mouse_click(1000, 1170)
             return False
         auto.mouse_click(int(confirm[0]), int(confirm[1]))
-        return self._finish_charge_preview(checked, icon.shape)
+        return self._finish_charge_preview(evidence, icon.shape)
 
-    def _finish_charge_preview(self, preview, shape, *, pending=None, check_owner=None):
+    def _finish_charge_preview(self, preview: _ChargePreview, shape, *, pending=None, check_owner=None):
         from tasks.mirror.fusion_preview import CHARGE_RESULTS, eligible_charge_shapes
 
         expected = CHARGE_RESULTS.get(shape)
@@ -2207,6 +2237,8 @@ class Shop:
             if shot is None:
                 continue
             last_reward = shot
+            if not np.array_equal(preview.pixels, np.asarray(preview.shot)):
+                break
             pos = auto.find_element(receipt, model="clam", threshold=.9)
             if pending is not None and not confirmed and (pos or not _same_charge_dialog(pending, shot)):
                 break
@@ -2270,14 +2302,13 @@ class Shop:
                 name = "第五类永动机"
                 shot = auto.take_screenshot()
                 if (shape != "orbit" or name not in self.expert_advisor.owned_gifts
-                        or _fusion_receipt_name(preview) != name or _fusion_receipt_name(shot) != "宣判之刻"
-                        or not _judgment_reward(shot) or not np.array_equal(
-                            np.asarray(dialog)[309:947, 600:1966], np.asarray(shot)[309:947, 600:1966])):
+                        or _fusion_receipt_name(preview) != name or dialog is None
+                        or shot is None or shot is not auto.screenshot):
                     raise FusionDialogBlocked("额外饰品或原合成回执不一致")
-                if not self._clear_fusion_bonus(name, check_owner=check_owner):
+                if not self._clear_fusion_bonus(name, check_owner=check_owner, pending_judgment=dialog):
                     raise FusionDialogBlocked("额外饰品的确认按钮未核实")
             else:
-                name = self._finish_charge_preview(preview, shape, pending=dialog, check_owner=check_owner)
+                name = self._finish_charge_preview(_ChargePreview(preview), shape, pending=dialog, check_owner=check_owner)
                 self.expert_advisor.record_acquired_gift(name, source="fusion")
             self._resumed_charge = (name, f"charge_{shape}")
             log.info(f"原店已核实合成回执：{name}")

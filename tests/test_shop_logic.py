@@ -1467,7 +1467,8 @@ def test_verified_post_recipe_bonus_is_not_a_second_fusion(monkeypatch, case):
         if name == "mirror/shop/gifts_list_block.png":
             return 2248, 484
 
-    def identify(shot):
+    def identify(shot, *, verify_bonus):
+        assert not verify_bonus
         if case == "unknown":
             return None
         return "微茫的残影"
@@ -1618,7 +1619,7 @@ def test_dark_charge_recipe_requires_a_free_matching_preview_and_exact_reward(mo
 @pytest.mark.parametrize("case", [
     "complete", "live", "wrong_preview", "wrong_item", "other_question", "extra_cost", "unsteady",
     "old", "moved", "unverified", "unknown_reward", "no_reward", "ownership_lost",
-    "wrong_board", "wrong_history", "already_acquired", "wrong_machine",
+    "wrong_board", "wrong_history", "already_acquired", "wrong_machine", "mutated_preview", "bad_saved_odds",
 ])
 def test_finish_free_charge_only_once_after_matching_question_and_receipt(monkeypatch, case):
     from tasks.mirror import fusion_preview as fp
@@ -1657,15 +1658,19 @@ def test_finish_free_charge_only_once_after_matching_question_and_receipt(monkey
             return (1204, 1063)
         return None
 
+    reads = []
+
     def read(crop):
+        reads.append((crop.shape, int(crop[0, 0])))
         lines = {
-            (86, 405): ["IV", "100%", "确定"], (88, 140): ["合成" if not clicks and auto.screenshot is question
-                                                              and crop[0, 0] == 1 else "确认"],
+            (86, 405): ["IV", "100%", "确定"], (88, 140): ["合成" if crop[0, 0] == 1 else "确认"],
             (159, 677): ["选择饰品", "3/5"], (164, 400): ["预期"], (88, 129): ["取消"],
             (244, 1500): ["是否购买E.G.O饰品？" if case == "other_question" else "是否合成E.G.O饰品？"],
         }[crop.shape]
         if case == "extra_cost" and crop.shape == (244, 1500):
             lines.append("消耗星芒")
+        if case == "bad_saved_odds" and crop.shape == (86, 405):
+            lines[1] = "10.0%"
         weak = case == "unverified" and auto.screenshot is verify
         return SimpleNamespace(txts=lines, scores=[.85 if weak else .99] * len(lines))
 
@@ -1689,22 +1694,35 @@ def test_finish_free_charge_only_once_after_matching_question_and_receipt(monkey
         with pytest.raises(mod.FusionDialogBlocked):
             run()
         assert len(clicks) == 3
-    elif case == "live":
+    elif case in ("live", "mutated_preview"):
         shop._decision_floor = 13
-        assert shop._finish_charge_preview(preview, "orbit") == "第五类永动机"
-        assert clicks == [marker, (1204, 1063)]
+        evidence = mod._ChargePreview(preview)
+        auto.screenshot = preview
+        assert evidence.guaranteed and evidence.fuse
+        if case == "mutated_preview":
+            preview.putpixel((589, 887), 254)
+            with pytest.raises(mod.FusionDialogBlocked):
+                shop._finish_charge_preview(evidence, "orbit")
+            assert not clicks
+        else:
+            assert shop._finish_charge_preview(evidence, "orbit") == "第五类永动机"
+            assert clicks == [marker, (1204, 1063)]
     else:
         with pytest.raises(mod.FusionDialogBlocked):
             run()
         assert clicks == ([marker] if case in ("unknown_reward", "wrong_machine", "no_reward") else [])
     if case in ("complete", "live"):
         assert records == ["mirror_charge_reward_f13"]
+        assert reads.count(((86, 405), 0)) == reads.count(((88, 140), 1)) == 1
+        assert reads.count(((88, 140), 0)) == 2  # independent live confirmation frames
     assert names == (["第五类永动机"] if case in ("complete", "live") else [])
     assert not actions
 
 
 @pytest.mark.parametrize("case", [
     "ok", "two", "other_reward", "wrong_previous", "changed", "missing_machine", "bad_effect", "still_visible",
+    "wrong_saved", "residual_first", "weak_title", "weak_header", "weak_effect", "extra_line", "loose_header",
+    "missing_dialog", "no_score", "owner_lost",
 ])
 def test_charge_bonus_never_submits_another_recipe(monkeypatch, case):
     mod, shop, auto, clicks, actions, _ = _load_in_shop(monkeypatch)
@@ -1718,6 +1736,11 @@ def test_charge_bonus_never_submits_another_recipe(monkeypatch, case):
     shop.paid_shop_floor = shop.exit_only_floor = 13
     gift, bonus, residual, menu = [Image.new("L", (2560, 1440), n) for n in range(4)]
     auto.screenshots_queue = [bonus.copy(), bonus.copy()]
+    if case == "wrong_saved":
+        bonus.putpixel((1234, 876), 33)
+    if case == "residual_first":
+        auto.screenshots_queue = [residual.copy(), residual.copy()]
+        bonus = residual.copy()
     if case == "changed":
         auto.screenshots_queue[-1].putpixel((1234, 876), 33)
     if case == "two":
@@ -1726,36 +1749,60 @@ def test_charge_bonus_never_submits_another_recipe(monkeypatch, case):
         auto.screenshots_queue.extend([bonus.copy() for _ in range(10)])
     auto.screenshots_queue.extend([menu.copy() for _ in range(3)])
 
-    def title(shot):
-        return {0: "绝缘子" if case == "wrong_previous" else machine,
-                1: "血雾" if case == "other_reward" else "宣判之刻", 2: "微茫的残影"}.get(shot.getpixel((0, 0)))
+    titles = {0: "绝缘子" if case == "wrong_previous" else machine,
+              1: "血雾" if case == "other_reward" else "宣判之刻", 2: "微茫的残影"}
 
     def find(path, **kw):
         if "ego_gift_get_confirm" in path:
-            return (1204, 1063) if title(auto.screenshot) else None
+            return (1204, 1063) if auto.screenshot.getpixel((0, 0)) in titles else None
         if "gifts_list_block" in path:
             return 2248, 484
         pytest.fail(f"unexpected request {path}")
 
     monkeypatch.setattr(auto, "find_element", find)
-    monkeypatch.setattr(mod, "_fusion_receipt_name", title)
-    monkeypatch.setattr(mod, "_judgment_reward", lambda _: case != "bad_effect")
+    reads = []
+
+    def read(crop):
+        value = int(crop[0, 0])
+        field = {560: "header", 372: "title", 870: "effect"}[crop.shape[1]]
+        reads.append((field, value))
+        words = {
+            "header": ["获得E.G.O饰品" if value == 1 and case == "loose_header" else "获得E.G.O饰品！"],
+            "title": [titles[value]],
+            "effect": ["[第3、第4顺位人格专属]", "错误效果" if case == "bad_effect"
+                       else "单方面攻击时，斩击技能造成的伤害+10%"],
+        }[field]
+        if case == "extra_line" and field == "header" and value == 1:
+            words.append("消耗星芒")
+        scores = [.93 if value == 1 and case == f"weak_{field}" else .99] * len(words)
+        return SimpleNamespace(txts=words, scores=None if case == "no_score" else scores)
+
+    monkeypatch.setattr(mod, "_gift_names", lambda: {machine, "宣判之刻", "血雾", "绝缘子", "微茫的残影"})
+    monkeypatch.setattr(mod.ocr, "run", read)
     monkeypatch.setattr(mod, "_fusion_field", lambda b: {
         915: "合成EGO饰品", 923: "关闭", 990: "", 1060: "确认",
         1040: "视作2级EGO饰品可在商店中进行售卖或作为合成材料使用"}[b[0]])
     monkeypatch.setattr(shop, "_finish_charge_preview", lambda *a, **k: pytest.fail("never resubmit"))
 
+    def owner():
+        if case == "owner_lost":
+            raise mod.FusionDialogBlocked("owner changed")
+
     def run():
-        shop.finish_pending_charge(13, gift, bonus, "orbit", check_owner=lambda: None, bonus_only=True)
+        dialog = None if case == "missing_dialog" else bonus
+        shop.finish_pending_charge(13, gift, dialog, "orbit", check_owner=owner, bonus_only=True)
 
     if case in ("ok", "two"):
         run()
         assert clicks == [(1204, 1063)] * (2 if case == "two" else 1) + [(1000, 1170)]
         assert shop._resumed_charge == (machine, "charge_orbit")
+        assert [field for field, value in reads if value == 1] == ["header", "title", "effect"]
     else:
         with pytest.raises(mod.FusionDialogBlocked):
             run()
         assert clicks == ([(1204, 1063)] if case == "still_visible" else [])
+        if case == "still_visible":
+            assert reads.count(("effect", 1)) == 1
     assert names == (["宣判之刻"] if case in ("ok", "two", "still_visible") else [])
     assert not actions
 

@@ -1830,11 +1830,11 @@ def _charge_bonus_stop(source, saved, beat, prior):
 def _charge_bonus_pair(source, info, recordings):
     from PIL import Image
 
-    from tasks.mirror.in_shop import _fusion_receipt_name, _judgment_reward
+    from tasks.mirror.in_shop import _fusion_receipt_name
 
     try:
         dialog = Image.open(source / "unverified_after.png").convert("L")
-        if _fusion_receipt_name(dialog) != "宣判之刻" or not _judgment_reward(dialog):
+        if _fusion_receipt_name(dialog, verify_bonus=True) != "宣判之刻":
             raise RecoveryDenied("未核实原额外奖励的名称与效果")
         found = []
         for p in recordings.glob(f"session_*/*_mirror_charge_reward_f{info['floor']}.json"):
