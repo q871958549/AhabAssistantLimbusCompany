@@ -458,7 +458,9 @@ def _frozen_hollow_checkpoint(source, s, h):
                 or (between and not _rejected_solo_probe(between[0], old, ref))
                 or not all(np.array_equal(still, cv2.imread(str(files[i]))) for i in (1, 3, 5))):
             return None
-        return dict(interrupted_at=report, confirmed_pack=pack, original_farm=first.name,
+        # This pack's selection key omits 之物. Both save screens must show the full title.
+        title = "当斩之物" if pack == "当斩" else pack
+        return dict(interrupted_at=report, confirmed_pack=title, original_farm=first.name,
                     frozen_hashes=[_digest(p) for p in files])
     except (KeyError, TypeError, ValueError, AttributeError, OSError, IndexError, RecoveryDenied):
         return None
@@ -2441,7 +2443,7 @@ def enter_save(auto, info, out_dir, display, *, after_loss=False, after_clear=Fa
     if slots and (not read_resources or display != ":2" or check_empty or info.get("infinity_menu")
                   or _previous_run(out_dir) != out_dir.parent / info["source"]):
         raise RecoveryDenied("商店超时仅允许从原局相邻的空闲大厅续局")
-    if not check_empty and info.get("infinity_menu"):
+    if not check_empty and (info.get("infinity_menu") or info.get("hollow_menu")):
         menu = frame("menu")
     else:
         lobby = frame("lobby")
@@ -2659,17 +2661,54 @@ def _rejected_solo_probe(path, info, reference):
             and _unassigned_solo_frame(cv2.imread(str(frame)), reference))
 
 
+def _verify_hollow_menu(prior, info, initial):
+    """Only bridge a single rejection before the entrance button, in the same relaunched game."""
+    from scripts.ops.mirror_credit import _field, _ocr
+
+    check_save(info, initial, dialog=False)
+    names = ("lobby_before.png", "recover_lobby.png", "recover_drive.png", "recover_menu.png", "cycle_summary.json")
+    files = [prior / name for name in names]
+    if (prior.is_symlink() or set(prior.iterdir()) != set(files)
+            or any(f.is_symlink() or not f.is_file() for f in files)):
+        raise RecoveryDenied("上次入口核验已有其他操作或缺失画面")
+    times = [f.stat().st_mtime for f in files]
+    stop = read_json(files[-1])
+    if (not info["landing_game"] <= times[0] <= times[-1] <= time.time()
+            or sorted(times) != times or times[-1] - times[0] > 60
+            or set(stop) != {"mode", "team", "outcome", "error_detail", "timestamp"}
+            or (stop["mode"], stop["team"], stop["outcome"]) != ("farm_hard", 1, "recovery_denied")
+            or stop["error_detail"] != "一层困难卡包或重登进程与原局不符"):
+        raise RecoveryDenied("上次中断不在九队原存档入口")
+    saved, rc = inspect_screen(image_path=files[3], no_save=True, quiet=False)
+    if rc or saved.get("source") != "offline_image" or saved.get("danger_flags"):
+        raise RecoveryDenied("无法验证历史入口")
+    _save_fields(info, saved, dialog=False)
+    amounts = []
+    for path in files[:2]:
+        frame = _ocr(path)
+        text = _field(frame, 922, 1282, 80, 36)
+        if not text or not text.isdecimal() or _field(frame, 1963, 1311, 70, 35) != "驾驶席":
+            raise RecoveryDenied("未核实重登大厅资源")
+        amounts.append(int(text))
+    if amounts[0] != amounts[1]:
+        raise RecoveryDenied("上次入口的两次模块数不符")
+    verify_hollow_balance(info, amounts[0])
+    info.update(hollow_menu=True, landing_source=prior.name)
+
+
 def verify_hollow_restart(source, info, initial, out_dir, display):
-    """Only an independently relaunched game in the lobby can return to the saved farm."""
+    """Check a relaunched game at the lobby or its verified, untouched save menu."""
     from module.expert.hollow_farm import roster_matches
     from scripts.ops.mirror_credit import _field, _ocr
 
     check_screen(initial)
     game = current_game_start(candidates=initial["processes"]["limbus"])
-    if (display != ":2" or initial["scene"] != "lobby" or not info.get("hollow_restart")
+    later = [p for p in source.parent.glob("farm_*") if p > source and p != out_dir and p.is_dir()]
+    if (display != ":2" or not info.get("hollow_restart")
             or not game or not info["interrupted_at"] < game <= time.time() <= info["interrupted_at"] + 1800
             or source.name != info["source"] or source.parent != out_dir.parent or not source < out_dir
-            or any(p.is_dir() and p > source and p != out_dir for p in source.parent.glob("farm_*"))):
+            or (later and (len(later) != 1 or later[0] >= out_dir or initial["scene"] != "mirror_map"))
+            or (not later and initial["scene"] != "lobby")):
         raise RecoveryDenied("未核实重登后的空闲大厅与最近的九队存档")
     first = source.parent / info["original_farm"]
     lobby = _ocr(first / "lobby_before.png")
@@ -2679,6 +2718,8 @@ def verify_hollow_restart(source, info, initial, out_dir, display):
             or not roster_matches(roster, deployment=True) or current_game_start() != game):
         raise RecoveryDenied("未确认首场第九编队与大厅凭据")
     info["landing_game"] = game
+    if later:
+        _verify_hollow_menu(later[0], info, initial)
 
 
 def verify_hollow_balance(info, balance):

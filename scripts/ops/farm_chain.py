@@ -304,8 +304,20 @@ def follow(run_dir, stamp):
             elif frozen:
                 game = recovery.current_game_start()
                 if (not game or not info.get("hollow_restart") or game <= info["interrupted_at"]
-                        or daily_schedule.DailyPlan().status() != "complete" or not free_lobby(stamp)):
-                    _emit("九队选牌无反馈，仅允许重登后在空闲大厅核对原局")
+                        or daily_schedule.DailyPlan().status() != "complete" or not still_authorized(stamp)
+                        or not loop._runner_slot_available() or loop.wd.scan_procs()[0]):
+                    _emit("九队选牌无反馈，仅允许重登后核对原局")
+                    return 0
+                # The locked child rechecks the lobby or reconciles the matched menu and both lobby frames.
+                live, rc = inspect_screen(display=":2", no_save=True)
+                try:
+                    recovery.check_screen(live)
+                    if live["scene"] != "lobby":
+                        recovery.check_save(dict(info, landing_game=game), live, dialog=False)
+                except recovery.RecoveryDenied:
+                    _emit("未确认空闲大厅或九队原局入口")
+                    return 0
+                if rc:
                     return 0
             elif free_lobby(stamp):
                 # A fresh run reconciles interrupted EXP/Thread charges before

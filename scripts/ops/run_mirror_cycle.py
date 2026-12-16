@@ -790,6 +790,9 @@ def _run_cycle(args: argparse.Namespace) -> int:
             raise recovery.RecoveryDenied("续局前无法读取画面")
         if resume.get("hollow_restart"):
             recovery.verify_hollow_restart(args.recover_from, resume, initial, out_dir, args.display)
+            if resume.get("hollow_menu"):
+                modules_before = resume["landing_modules"]
+                _sync_zh_language_from_tokens(recovery._words(initial), path_manager)
         elif resume.get("hollow_controls"):
             if not recovery.verify_hollow_controls(args.recover_from, resume, initial, out_dir, args.display):
                 raise recovery.RecoveryDenied("九队首领战操作栏与中断时不一致，保留现场")
@@ -922,7 +925,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
                 auto.mouse_click(cont_pos[0], cont_pos[1])
                 _emit(f"[RESUME_IN_PLACE] Dismissed pause dialog via 继续 pos={cont_pos}")
                 time.sleep(0.8)
-    if not args.resume_in_place and not (resume and resume.get("infinity_menu")):
+    if not args.resume_in_place and not (resume and (resume.get("infinity_menu") or resume.get("hollow_menu"))):
         modules_before, stam_cur, stam_max, shot_before = _lobby_snapshot(out_dir, "before")
 
         if modules_before is not None and modules_before >= args.min_modules and stam_cur is not None and stam_cur >= 20:

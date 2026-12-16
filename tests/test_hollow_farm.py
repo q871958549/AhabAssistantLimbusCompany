@@ -892,16 +892,17 @@ def test_restarted_farm_requires_itemized_daily_receipts(monkeypatch, issue):
 
 
 @pytest.mark.parametrize("dialog", [False, True])
-@pytest.mark.parametrize("issue", ["none", "wrong_pack", "same_name_elsewhere", "wrong_process", "stars"])
+@pytest.mark.parametrize("issue", ["none", "wrong_pack", "short_key", "same_name_elsewhere", "wrong_process", "stars"])
 def test_frozen_save_checks_pack_in_active_row_on_both_screens(monkeypatch, dialog, issue):
     from scripts.ops import mirror_recovery as r
 
     monkeypatch.setattr(r, "current_game_start", lambda: 18 if issue == "wrong_process" else 17)
-    info = dict(floor=1, mode="farm_hard", hollow_restart=True, confirmed_pack="当斩", landing_game=17,
+    info = dict(floor=1, mode="farm_hard", hollow_restart=True, confirmed_pack="当斩之物", landing_game=17,
                 entry_starlight=784)
+    title = {"wrong_pack": "另一主题", "short_key": "当斩"}.get(issue, "当斩之物")
     labels = [("探索状态", 1880, 311), ("西西弗之镜第1层", 2158, 311), ("进入", 2230, 980),
               ("785" if issue == "stars" else "784", 2330, 220),
-              ("另一主题[HARD]" if issue == "wrong_pack" else "当斩 [HARD]", 2100,
+              (title + " [HARD]", 2100,
                900 if issue == "same_name_elsewhere" else 404)]
     if dialog:
         labels.extend([("迷宫进度", 1280, 500), ("继续", 1280, 790), ("终止探索", 1280, 900), ("取消", 1280, 1000)])
@@ -913,6 +914,52 @@ def test_frozen_save_checks_pack_in_active_row_on_both_screens(monkeypatch, dial
     else:
         with pytest.raises(r.RecoveryDenied):
             r.check_save(info, screen, dialog=dialog)
+
+
+@pytest.mark.parametrize("case", ["ok", "stale", "later_input", "balance", "other", "danger", "mismatch", "team"])
+def test_hollow_saved_menu_bridge_needs_both_lobbies_and_untouched_entrance(tmp_path, monkeypatch, case):
+    import os
+
+    from scripts.ops import mirror_credit as c
+    from scripts.ops import mirror_recovery as r
+    from scripts.ops.mirror_state import write_json
+
+    info = dict(landing_game=15 if case != "stale" else 50)
+    for i, name in enumerate(("lobby_before.png", "recover_lobby.png", "recover_drive.png", "recover_menu.png")):
+        path = tmp_path / name
+        path.touch()
+        os.utime(path, (20+i, 20+i))
+    path = tmp_path / "cycle_summary.json"
+    write_json(path, dict(mode="farm_hard", team=2 if case == "team" else 1, outcome="recovery_denied",
+                          timestamp="t", error_detail="一层困难卡包或重登进程与原局不符"))
+    os.utime(path, (25, 25))
+    if case == "later_input":
+        (tmp_path / "recover_dialog.png").touch()
+    monkeypatch.setattr(r, "inspect_screen", lambda **kw: (dict(source="offline_image", danger_flags=case == "danger",
+                                                                matches=case != "mismatch"), 0))
+    reads = []
+
+    def fields(info, screen, *, dialog):
+        assert not dialog
+        if not screen["matches"]:
+            raise r.RecoveryDenied("pack mismatch")
+        reads.append(screen["source"])
+
+    monkeypatch.setattr(r, "_save_fields", fields)
+    monkeypatch.setattr(c, "_ocr", lambda path: path.name)
+    monkeypatch.setattr(c, "_field", lambda name, x, *a: ("驾驶席" if case != "other" else "未知") if x == 1963
+                        else "115" if case == "balance" and name == "recover_lobby.png" else "113")
+    monkeypatch.setattr(r, "verify_hollow_balance", lambda info, n: info.update(landing_modules=n))
+    initial = dict(source="live_display", display_alive=True, processes=dict(limbus=[1], ops_runners=[]),
+                   ocr_items=[], matches=True)
+    if case != "ok":
+        with pytest.raises(r.RecoveryDenied):
+            r._verify_hollow_menu(tmp_path, info, initial)
+        assert "hollow_menu" not in info
+        return
+    r._verify_hollow_menu(tmp_path, info, initial)
+    assert info["landing_modules"] == 113 and info["hollow_menu"]
+    assert reads == ["live_display", "offline_image"]
 
 
 @pytest.mark.parametrize("issue", [
