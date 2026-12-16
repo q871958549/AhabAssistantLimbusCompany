@@ -21,6 +21,43 @@ def _start(amount):
                     ("可用", 1885, 96), ("65", 2019, 93)])
 
 
+@pytest.mark.parametrize("case", [
+    "ok", "strong", "conflict", "numeric", "low_numeric", "wrong_title", "wrong_anchor", "duplicate",
+    "other_size", "symlink", "unreadable", "modal", "bad_prediction", "unrelated", "different",
+])
+def test_archived_balance_can_recheck_only_a_single_weak_mixed_token(tmp_path, monkeypatch, case):
+    from module import ocr as ocr_module
+    from scripts.ops import mirror_recovery as recovery
+
+    path = tmp_path / "starlight_entry.png"
+    Image.new("RGB", (1280 if case == "other_size" else 2560, 1440)).save(path)
+    if case == "symlink":
+        path.rename(tmp_path / "another.png")
+        path.symlink_to(tmp_path / "another.png")
+    screen = _start(784)
+    items = screen[0]
+    text = {"numeric": "782", "low_numeric": "784", "unrelated": "abc"}.get(case, "h82")
+    items[2].update(text=text, score=.95 if case == "strong" else .71)
+    if case == "wrong_title":
+        items.pop(0)
+    elif case == "wrong_anchor":
+        items[2]["cx"] = 1738
+    elif case == "duplicate":
+        items.append(dict(items[2]))
+    elif case == "modal":
+        items.append(dict(text="是否购买", cx=1280, cy=690, score=.99))
+    readings, widths = iter({"conflict": ["784", "782"], "unreadable": [None, "784"],
+                             "different": ["782", "782"]}.get(case, ["784", "784"])), []
+    monkeypatch.setattr(ocr_module, "ocr", SimpleNamespace(engine=object()))
+    monkeypatch.setattr(recovery, "upright_digits", lambda engine, frame: widths.append(frame.shape[1]) or next(readings))
+    assert not credit._opening(screen, 784)
+    assert credit._archived_opening(path, screen, 785 if case == "bad_prediction" else 784) is (case == "ok")
+    if case == "ok":
+        assert len(set(widths)) == 2
+    elif case in {"numeric", "low_numeric", "other_size", "wrong_title", "modal", "symlink", "strong"}:
+        assert not widths
+
+
 @pytest.fixture
 def failed_receipt(tmp_path, monkeypatch):
     paid, nxt = tmp_path / "farm_01", tmp_path / "farm_02"

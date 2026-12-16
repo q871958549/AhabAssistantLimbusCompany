@@ -77,6 +77,44 @@ def _opening(screen, balance):
             and _field(screen, 1667, 94, 106, 32) == str(balance))
 
 
+def _archived_opening(path, screen, balance):
+    """Offline accounting only. Never replace a numeric reading or authorize game input."""
+    if _opening(screen, balance):
+        return True
+    items, (width, height) = screen
+    if (type(balance) is not int or not 100 <= balance <= 999 or path.is_symlink()
+            or height < 720 or abs(width / height - 16 / 9) > .02):
+        return False
+    if (any(word in i["text"] for i in items for word in ("确认", "取消", "是否", "放弃", "购买"))
+            or _field(screen, 495, 89, 175, 35) != "西西弗的星之恩惠"
+            or _field(screen, 1488, 95, 62, 30) != "拥有" or _field(screen, 1885, 96, 62, 30) != "可用"):
+        return False
+    candidates = [i for i in items if abs(i["cx"] * 2560 / width - 1667) < 106
+                  and abs(i["cy"] * 1440 / height - 94) < 32]
+    if len(candidates) != 1:
+        return False
+    token = candidates[0]
+    if (not 0 < (token.get("score") or 0) < .85 or abs(token["cx"] * 2560 / width - 1667) > 25
+            or not re.fullmatch(r"[A-Za-z][0-9]{2}", token["text"])):
+        return False
+
+    # Full-page OCR read the upright 784 as h82. Use
+    # two independent crops of the owned balance, never the available bonus.
+    import numpy as np
+
+    from module.ocr import ocr
+    from scripts.ops.mirror_recovery import upright_digits
+
+    with Image.open(path) as image:
+        if image.size != (width, height):
+            return False
+        for box in ((1560, 60, 1775, 125), (1623, 53, 1725, 131)):
+            digits = image.crop(tuple(round(x * height / 1440) for x in box)).convert("RGB")
+            if upright_digits(ocr.engine, np.asarray(digits)) != str(balance):
+                return False
+    return True
+
+
 def _opening_run(run, summary, earlier, window):
     """Follow only adjacent, verified saves back to the original bonus screen."""
     from scripts.ops.mirror_recovery import checkpoint
@@ -258,7 +296,8 @@ def verified_debit_interval(run, following, window, state, *, save=False, refuse
         proof = dict(version=2, run=run.name, following=following.name, opening=start, closing=end,
                      hashes=hashes, times=[p.stat().st_mtime_ns for p in paths])
         if read_json(cache) != proof:
-            if farm_debit_balance(run, prior, window["start"]) != end or not _opening(_ocr(opening), end):
+            if (farm_debit_balance(run, prior, window["start"]) != end
+                    or not _archived_opening(opening, _ocr(opening), end)):
                 return None
             for p in menus:
                 items, size = _ocr(p)
@@ -651,7 +690,8 @@ def verified_farm_interval(run, following, window, state, *, save=False, earlier
         if read_json(cache) == proof:
             return interval
         entry, offer, award, *next_entries = map(_ocr, paths)
-        if not (_opening(entry, start) and all(_opening(frame, end) for frame in next_entries)
+        if not (_archived_opening(paths[0], entry, start)
+                and all(_archived_opening(p, frame, end) for p, frame in zip(paths[3:], next_entries, strict=True))
                 and _receipt_dialog(*award, pending_total=True)
                 and _field(offer, 994, 872, 90, 30) == "星芒"
                 and _field(offer, 994, 940, 90, 28) in (str(delta), f"{delta:+d}")
