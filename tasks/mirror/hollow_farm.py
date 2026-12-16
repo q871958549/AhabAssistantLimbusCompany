@@ -93,6 +93,51 @@ def _opening_without_wave(battle: Any, previous: Any, frame: np.ndarray | None,
     return stable or counts[0] == counts[1]
 
 
+def _wheel_target(frame: np.ndarray, rows: list[dict], ego: str, read: Callable) -> tuple[int, int] | None:
+    """Recover an isolated punctuation fragment, never infer a skill from its slot."""
+    target = exact_ego_target(rows, ego)
+    if target or ego != HOLLOW or frame.shape != (1440, 2560, 3) or blocked_ui(rows):
+        return target
+    titles = [r for r in rows if 1350 <= r["cx"] <= 1790 and 661 <= r["cy"] <= 728]
+    if (len(titles) != 1 or titles[0]["text"] not in ("(", "（")
+            or not 0 < (titles[0].get("score") or 0) < .8):
+        return None
+    x, y = titles[0]["cx"], titles[0]["cy"]
+    if not (isinstance(x, int) and isinstance(y, int) and 1450 <= x <= 1650 and 686 <= y <= 704):
+        return None
+    words = "".join(r["text"].replace(" ", "") for r in rows)
+    if ("空洞" in words or "不足" in words or words.count("[无法拼点]") != 1
+            or "无法" in words.replace("[无法拼点]", "")):
+        return None
+    for name, dx, dy in (("表象放射器", -620, 0), ("侵蚀概率", -80, -340),
+                         ("更多信息", 155, -397), ("[无法拼点]", -82, 176)):
+        hits = [r for r in rows if r["text"].replace(" ", "") == name and abs(r["cx"] - x - dx) <= 50]
+        if (len(hits) != 1 or abs(hits[0]["cy"] - y - dy) > 15
+                or not .9 <= (hits[0].get("score") or 0) <= 1):
+            return None
+
+    # Dimmed cards can still have legible names. Require bright lettering, then
+    # an intact localized name and its independently segmented words on this frame.
+    label = frame[y-13:y+13, x-107:x+107]
+    if (label.mean(axis=2) > 150).mean() < .06:
+        return None
+
+    def matches(row, text, cx, cy):
+        value = row["text"].replace(" ", "").replace("（", "(").replace("）", ")").lower()
+        return (value == text and .93 <= (row.get("score") or 0) <= 1
+                and abs(row["cx"] - cx) <= 8 and abs(row["cy"] - cy) <= 5)
+
+    line = read(frame[y-36:y+36, x-165:x+165])
+    if len(line) != 1 or not matches(line[0], "空洞(letrou)", 165, 36):
+        return None
+    pieces = read(frame[y-24:y+24, x-130:x+130])
+    if (len(pieces) != 2 or not matches(pieces[0], "空洞(le", 98, 24)
+            or not matches(pieces[1], "trou)", 174, 24)):
+        return None
+    card = dict(line[0], cx=x-165+line[0]["cx"], cy=y-36+line[0]["cy"])
+    return exact_ego_target([*rows, card], ego)
+
+
 class TrialStopped(RuntimeError):
     """Do not navigate away from an unverified roster or battle panel."""
 
@@ -330,7 +375,7 @@ class HollowFarm:
                     self._note("wheel_not_open")
                     break
                 raise TrialStopped("轮盘和战斗栏均未确认")
-            target = exact_ego_target(rows, self.ego)
+            target = _wheel_target(wheel, rows, self.ego, self.read)
             if not target:
                 self._note("target_unverified")
                 battle._dismiss_ego_wheel_if_open(wheel, 1.0, known_open=True)

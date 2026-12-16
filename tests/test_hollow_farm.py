@@ -356,6 +356,78 @@ def test_only_the_named_card_can_be_held(fault):
     assert exact_ego_target(rows, FELL_BULLET) is None
 
 
+@pytest.mark.parametrize("case", [
+    "verified", "already_read", "disabled", "missing", "dim", "wrong_size", "different_ego", "wrong_owner",
+    "duplicate", "no_header", "no_caption", "weak_caption", "modal", "other_fragment", "conflicting_title",
+    "weak", "shifted", "wrong_word", "extra", "missing_piece", "low_piece", "reversed", "split_warning",
+])
+def test_fragmented_hollow_needs_a_bright_title_and_two_matching_reads(case):
+    import numpy as np
+
+    from tasks.mirror.hollow_farm import _wheel_target
+
+    frame = np.zeros((1440, 2560, 3), dtype=np.uint8)
+    frame[685:705, 1490:1650] = (145, 190, 223) if case != "dim" else (50, 65, 100)
+    rows = [dict(text=t, cx=x, cy=y, score=s) for t, x, y, s in (
+        ("更多信息", 1727, 295, .99), ("侵蚀概率", 1497, 354, .99),
+        ("表象放射器", 941, 695, .998), ("(", 1572, 694, .65), ("[无法拼点]", 1490, 870, .97))]
+    if case == "wrong_size":
+        frame = frame[:1080]
+    if case == "already_read":
+        rows[3].update(text="空洞(le trou)", score=.95)
+    if case in {"other_fragment", "wrong_owner"}:
+        rows[3 if case == "other_fragment" else 2]["text"] = "乌瞰刀"
+    if case == "no_header":
+        rows.pop(1)
+    if case == "missing":
+        rows.pop(3)
+    if case == "weak_caption":
+        rows[-1]["score"] = .76
+    if case == "no_caption":
+        rows.pop()
+    if case in {"duplicate", "conflicting_title", "modal", "disabled"}:
+        rows.append(dict(rows[3], text={"duplicate": "(", "conflicting_title": "别的卡",
+                                        "modal": "确认购买", "disabled": "资源不足"}[case]))
+    if case == "split_warning":
+        rows.extend([dict(rows[-1], text=t) for t in ("无", "法使用")])
+    calls = []
+
+    def read(patch):
+        calls.append(patch.shape)
+        assert np.shares_memory(patch, frame)
+        if patch.shape[:2] == (72, 330):
+            line = dict(text="空洞（le trou)", cx=166, cy=36, score=.963)
+            if case == "weak":
+                line["score"] = .84
+            if case == "shifted":
+                line["cx"] += 38
+            if case == "wrong_word":
+                line["text"] = "空洞(le truc)"
+            return [line, line] if case == "extra" else [line]
+        assert patch.shape[:2] == (48, 260)
+        pair = [dict(text="空洞(le", cx=98, cy=23, score=.99),
+                dict(text="trou)", cx=174, cy=24, score=.997)]
+        if case == "missing_piece":
+            pair.pop()
+        if case == "low_piece":
+            pair[0]["score"] = .88
+        if case == "reversed":
+            pair.reverse()
+        return pair
+
+    original = [dict(r) for r in rows]
+    result = _wheel_target(frame, rows, FELL_BULLET if case == "different_ego" else HOLLOW, read)
+    assert rows == original
+    if case == "already_read":
+        assert result == (1572, 420) and not calls
+    elif case == "verified":
+        assert result == (1573, 420) and len(calls) == 2
+    else:
+        assert result is None
+        if case in {"missing", "wrong_size", "different_ego", "dim", "modal", "disabled", "duplicate", "no_header"}:
+            assert not calls
+
+
 @pytest.mark.parametrize("title", ["空洞（le trou)", "空洞(Le Trou)", "空洞（le trou）", "空洞"])
 @pytest.mark.parametrize("case", [
     "real", "no_caption", "modal", "unavailable", "funds", "weak", "wrong_owner", "duplicate",
