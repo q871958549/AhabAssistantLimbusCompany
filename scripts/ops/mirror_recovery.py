@@ -2688,8 +2688,17 @@ def enter_save(auto, info, out_dir, display, *, after_loss=False, after_clear=Fa
         check_screen(screen)
         return screen
 
-    def click(target):
-        if auto.take_screenshot() is None or not auto.click_element(target, offset=False, model="normal"):
+    def click(target, *, verify_drive=False):
+        if auto.take_screenshot() is None:
+            raise RecoveryDenied(f"未确认导航按钮 {target}")
+        if verify_drive and not auto.find_element(target, model="normal"):
+            # Drive can still show the old window after the first transition.
+            # Recheck the live page once before any Mirror input. Do not tap Drive again.
+            ready = frame("drive_ready")
+            if (ready["scene"] != "lobby" or not {"玻璃窗", "驾驶席"} <= set(_words(ready))
+                    or auto.take_screenshot() is None or not auto.find_element(target, model="normal")):
+                raise RecoveryDenied(f"未确认导航按钮 {target}")
+        if not auto.click_element(target, offset=False, model="normal"):
             raise RecoveryDenied(f"未确认导航按钮 {target}")
         auto.mouse_to_blank()
         auto.sleep(2)
@@ -2707,11 +2716,14 @@ def enter_save(auto, info, out_dir, display, *, after_loss=False, after_clear=Fa
             raise RecoveryDenied("大厅被遮挡")
         if slots:
             info["landing_modules"] = _landing_modules(out_dir, info, time.time(), read_resources)
-        if not auto.find_element("home/mirror_dungeons_assets.png", take_screenshot=True):
+        drove = not auto.find_element("home/mirror_dungeons_assets.png", take_screenshot=True)
+        if drove:
             click("home/drive_assets.png")
         menu = frame("drive")
         if menu["scene"] == "lobby":
-            click("home/mirror_dungeons_assets.png")
+            verify = (drove and debit_balance is not None and display == ":2"
+                      and {"玻璃窗", "驾驶席"} <= set(_words(menu)))
+            click("home/mirror_dungeons_assets.png", verify_drive=verify)
             menu = frame("menu")
     if check_empty:
         options = dict(after_clear=after_clear, debit_balance=debit_balance)

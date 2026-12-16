@@ -319,6 +319,35 @@ def farm_debit_balance(run, summary, session_start):
     return None
 
 
+def _drive_only_files(refused, following, report, menu):
+    """An unsuccessful trip to Drive must end before any Mirror menu or opening."""
+    files = tuple(refused / f for f in ("lobby_before.png", "recover_lobby.png", "recover_drive.png",
+                                        "cycle_summary.json"))
+    if set(refused.iterdir()) != set(files):
+        raise ValueError("导航核验目录含其他操作")
+    paths = (*files, following / "lobby_before.png")
+    times = [p.stat().st_mtime_ns for p in (report, *paths, menu)]
+    if times != sorted(set(times)):
+        raise ValueError("导航画面与下一局时间不符")
+    return paths
+
+
+def _unchanged_drive_balance(paths, modules):
+    from scripts.ops.inspect_screen import classify_screen
+
+    for p in paths:
+        if p.suffix != ".png":
+            continue
+        shot = _ocr(p)
+        screen = classify_screen(shot[0])
+        if (screen["scene"] != "lobby" or screen["danger_flags"]
+                or _field(shot, 1648, 1322, 70, 35) != "玻璃窗"
+                or _field(shot, 1963, 1311, 70, 35) != "驾驶席"
+                or _offer_region(p, (845, 1230, 1022, 1331)) != [str(modules)]):
+            return False
+    return True
+
+
 def verified_debit_interval(run, following, window, state, *, save=False, refused=None):
     """Reconcile a failed receipt only after two empty menus and the next actual opening."""
     from scripts.ops.inspect_screen import classify_screen
@@ -343,23 +372,33 @@ def verified_debit_interval(run, following, window, state, *, save=False, refuse
             files = (*files[:-1], run / "reward_pending_total.png", files[-1])
         menu, empty, opening = (following / f for f in ("recover_menu.png", "recover_empty.png", "starlight_entry.png"))
         menus = (menu, empty)
+        drive = ()
+        if extra:
+            middle = [p for p in run.parent.glob("farm_*") if p.is_dir() and run < p < following]
+            if middle != ([refused] if refused else []):
+                return None
         if refused is not None:
-            # A rejected preflight is not another run. Keep it in the chain
-            # only if its own empty menu also corroborates the same balance.
+            # Distinguish a failed navigation (never entered) from a rejected
+            # empty-menu reading, which must also corroborate the balance.
             rejection = read_json(refused / "cycle_summary.json")
             if (refused.parent != run.parent or refused.is_symlink() or not run.name < refused.name < following.name
                     or rejection.get("mode") != "farm_hard" or rejection.get("team") != nxt["team"]
                     or rejection.get("outcome") != "recovery_denied"
-                    or rejection.get("error_detail") != "五层入口余额与扣款前报价不符，停止换队"
                     or any((refused / f).exists() for f in ("last_progress.json", "starlight_entry.png",
                                                            "reward_offer.png", "recover_empty.png"))):
                 return None
-            attempt = refused / "recover_menu.png"
-            if not (files[-1].stat().st_mtime < attempt.stat().st_mtime
-                    <= (refused / "cycle_summary.json").stat().st_mtime < menu.stat().st_mtime):
+            if rejection.get("error_detail") == "五层入口余额与扣款前报价不符，停止换队":
+                attempt = refused / "recover_menu.png"
+                if not (files[-1].stat().st_mtime < attempt.stat().st_mtime
+                        <= (refused / "cycle_summary.json").stat().st_mtime < menu.stat().st_mtime):
+                    return None
+                menus = (attempt, *menus)
+            elif (extra and rejection.get("error_detail") == "未确认导航按钮 home/mirror_dungeons_assets.png"
+                  and set(rejection) == {"mode", "team", "outcome", "error_detail", "timestamp"}):
+                drive = _drive_only_files(refused, following, files[-1], menu)
+            else:
                 return None
-            menus = (attempt, *menus)
-        paths = (*files, *menus, opening)
+        paths = (*files, *drive, *menus, opening)
         if any(p.is_symlink() or not p.is_file() for p in paths):
             return None
         first, final = files[0].stat().st_mtime, opening.stat().st_mtime
@@ -369,10 +408,12 @@ def verified_debit_interval(run, following, window, state, *, save=False, refuse
             return None
         cache = state / run.name / "debit_credit.json"
         hashes = [_digest(p) for p in paths]
-        proof = dict(version=2, run=run.name, following=following.name, opening=start, closing=end,
+        proof = dict(version=3, run=run.name, following=following.name, opening=start, closing=end,
+                     next_modules=nxt["modules_before"],
                      hashes=hashes, times=[p.stat().st_mtime_ns for p in paths])
         if read_json(cache) != proof:
-            if (farm_debit_balance(run, prior, window["start"]) != end
+            if (not _unchanged_drive_balance(drive, nxt["modules_before"])
+                    or farm_debit_balance(run, prior, window["start"]) != end
                     or not _archived_opening(opening, _ocr(opening), end)):
                 return None
             for p in menus:
@@ -381,7 +422,9 @@ def verified_debit_interval(run, following, window, state, *, save=False, refuse
                 frame = dict(panel, ocr_items=items, image_size=size)
                 if panel.get("danger_flags") or empty_menu_value(frame, expected=end, image=p) != end:
                     return None
-            if hashes != [_digest(p) for p in paths]:
+            if (hashes != [_digest(p) for p in paths] or proof["times"] != [p.stat().st_mtime_ns for p in paths]
+                    or any(p.is_symlink() for p in paths)
+                    or (drive and _drive_only_files(refused, following, files[-1], menu) != drive)):
                 return None
             if save:
                 write_json(cache, proof)

@@ -3392,6 +3392,51 @@ def test_failed_receipt_never_reopens_the_paid_save(monkeypatch, tmp_path, case)
     assert clicks == ["home/drive_assets.png", "home/mirror_dungeons_assets.png"]
 
 
+@pytest.mark.parametrize("case", ["ready", "delayed", "modal", "missing", "different", "busy", "old"])
+def test_debited_farm_never_reclicks_drive_while_the_lobby_is_changing(monkeypatch, tmp_path, case):
+    prior = _checkpoint(tmp_path, team=2, start_floor=0, opening_cost=30, entry_starlight=875,
+                        modules_after=82, outcome="exception:cannotOperateGameError",
+                        error_detail="无法核实奖励回执，保留当前画面")
+    first, second = _empty_entrance(), _empty_entrance()
+    first["ocr_items"][-1]["text"], second["ocr_items"][-1]["text"] = "995", "995"
+    delayed = _live("lobby", "玻璃窗", "驾驶席")
+    ready = _live("lobby", "玻璃窗", "驾驶席")
+    if case == "old":
+        ready["source"] = "offline_image"
+    if case == "busy":
+        ready["processes"]["ops_runners"] = [123]
+    if case == "modal":
+        ready["ocr_items"].append(dict(text="确认"))
+    if case == "different":
+        ready["scene"] = "battle"
+    frames = [_live("lobby"), delayed]
+    if case != "ready":
+        frames.append(ready)
+    frames += [first, second]
+    clicks, reads = [], []
+
+    def inspect(**kwargs):
+        reads.append(kwargs["save_path"].stem)
+        return frames.pop(0), 0
+
+    def find(*args, **kwargs):
+        return len(reads) == 2 and case == "ready" or len(reads) == 3 and case != "missing"
+
+    monkeypatch.setattr(recovery, "inspect_screen", inspect)
+    auto = SimpleNamespace(take_screenshot=lambda: True, find_element=find,
+                           mouse_to_blank=lambda: None, sleep=lambda n: None,
+                           click_element=lambda target, **kw: clicks.append(target) or True)
+    if case in {"ready", "delayed"}:
+        assert recovery.enter_save(auto, prior, tmp_path, ":2", debit_balance=995) == 995
+        assert clicks == ["home/drive_assets.png", "home/mirror_dungeons_assets.png"]
+        assert not frames
+    else:
+        with pytest.raises(recovery.RecoveryDenied):
+            recovery.enter_save(auto, prior, tmp_path, ":2", debit_balance=995)
+        assert clicks == ["home/drive_assets.png"]
+    assert reads.count("recover_drive_ready") == int(case != "ready")
+
+
 def _loss(path):
     return _checkpoint(path, outcome="hopeless_forfeit_failed", battle_events=[dict(floor=5, stalled=True)])
 

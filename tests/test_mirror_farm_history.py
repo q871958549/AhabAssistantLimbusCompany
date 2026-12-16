@@ -224,6 +224,7 @@ def test_shop_credit_verifies_all_four_images_and_counts_only_the_real_segments(
     "wrong_opening", "crop", "last_crop", "wrong_award", "missing_total", "visible_total", "dim_delta",
     "partial_panel", "bright_panel", "modal", "wrong_floor", "second_charge", "wrong_lobby",
     "reordered", "swapped", "second_opening", "other_error", "wrong_next", "wrong_next_opening",
+    "drive", "drive_order", "drive_acted", "drive_amount", "drive_menu", "drive_modal", "drive_wrong",
 ])
 def test_returned_shop_needs_both_old_menus_and_item_receipt_before_an_empty_entrance_check(
     tmp_path, monkeypatch, issue,
@@ -306,6 +307,8 @@ def test_returned_shop_needs_both_old_menus_and_item_receipt_before_an_empty_ent
         return frames[path]
 
     def region(path, box):
+        if box[0] == 845:
+            return ["106" if issue == "drive_amount" and path.name == "recover_drive.png" else "109"]
         if path.name == "starlight_entry.png":
             return ["774"] if (issue, box[0]) in {("crop", 1560), ("last_crop", 1623)} else ["784"]
         if path == receipt:
@@ -315,12 +318,46 @@ def test_returned_shop_needs_both_old_menus_and_item_receipt_before_an_empty_ent
     monkeypatch.setattr(credit, "_ocr", ocr)
     monkeypatch.setattr(credit, "_offer_region", region)
     window = dict(start=96 if issue == "wrong_session" else 40, end=500)
-    expected = issue in ("ok", "wrong_next", "wrong_next_opening")
+    expected = issue in ("ok", "wrong_next", "wrong_next_opening") or issue.startswith("drive")
     assert farm_chain.next_launch(final, run_dir=last) is None
     assert credit.farm_debit_balance(last, final, window["start"]) == (884 if expected else None)
     if not expected:
         return
     state = tmp_path / "proof"
+    if issue.startswith("drive"):
+        refused = first.parent / "farm_20261216_033000"
+        refused.mkdir()
+        denial = dict(mode="farm_hard", team=1, outcome="recovery_denied", timestamp="t",
+                      error_detail="未确认导航按钮 home/mirror_dungeons_assets.png")
+        if issue == "drive_wrong":
+            denial["error_detail"] = "unknown"
+        write_json(refused / "cycle_summary.json", denial)
+        _stamp(refused / "cycle_summary.json", 404)
+        tabs = [("玻璃窗", 1648, 1322), ("驾驶席", 1963, 1311)]
+        for j, name in enumerate(("lobby_before", "recover_lobby", "recover_drive")):
+            view = frame(refused / f"{name}.png", 403 + j * .25, tabs)
+        if issue == "drive_modal":
+            view.append(dict(text="确认", cx=640, cy=480, score=.99))
+        if issue == "drive_acted":
+            (refused / "last_progress.json").touch()
+        if issue == "drive_menu":
+            (refused / "recover_menu.png").touch()
+        frame(following / "lobby_before.png", 403 if issue == "drive_order" else 405, tabs)
+        assert credit.verified_debit_interval(last, following, window, state) is None
+        result = credit.verified_debit_interval(last, following, window, state, save=True, refused=refused)
+        assert bool(result) == (issue == "drive")
+        if result:
+            from scripts.ops import mirror_validation as validation
+
+            assert result["source"] == first.name and result["delta"] == 100
+            monkeypatch.setattr(validation, "STATE", state)
+            window["renderer"] = "Direct3D 11"
+            rows = validation.compare(first.parent, [window])
+            assert sum(r["settlements"] for r in rows) == 1
+            assert window["verified_farm_sequences"][0]["elapsed_sec"] == 320
+            (refused / "recover_menu.png").touch()
+            assert credit.verified_debit_interval(last, following, window, state, refused=refused) is None
+        return
     result = credit.verified_debit_interval(last, following, window, state, save=True)
     if issue == "ok":
         assert result["source"] == first.name and result["cancelled_quote_source"] == check.name
