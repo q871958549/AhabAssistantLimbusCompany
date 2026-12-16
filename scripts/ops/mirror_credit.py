@@ -317,9 +317,45 @@ def verified_debit_interval(run, following, window, state, *, save=False, refuse
         return None
 
 
+def fusion_predecessor(run: Path, summary: dict, final: dict) -> tuple[Path, list[Path]] | None:
+    """Resolve one verified paid fusion handoff without authorizing input."""
+    from scripts.ops.mirror_recovery import _previous_run, checkpoint
+
+    receipt = summary["recovery"]
+    checks = []
+    prior = _previous_run(run)
+    for _ in range(2):
+        if not prior or prior.name == receipt["source"]:
+            break
+        # A refusal before any action may leave an initial image but no heartbeat.
+        denied = read_json(prior / "cycle_summary.json")
+        if (prior.is_symlink() or set(denied) != {"mode", "team", "outcome", "error_detail", "timestamp"}
+                or (denied["mode"], denied["team"], denied["outcome"]) != ("endless_15f", 2, "recovery_denied")
+                or denied["error_detail"] not in ("没有确认回到大厅，保留当前画面", "游戏、控制权或本局进度已变化",
+                                                 "历史画面无法核实为同一暂停商店")
+                or {p.name for p in prior.iterdir()} - {"cycle_summary.json", "review-case.json",
+                                                        "cycle_review.json", "unverified_before.png"}):
+            return None
+        checks.append(prior)
+        prior = _previous_run(prior)
+    if (not prior or prior.is_symlink() or prior.name != receipt["source"]
+            or any((run / name).is_symlink() for name in ("last_progress.json", "recovery.json", "cycle_summary.json"))
+            or summary.get("advisor_source") != prior.name or summary.get("opening_cost") != 0
+            or receipt != read_json(run / "recovery.json") or receipt.get("resumed_scene") != "shop"
+            or receipt.get("fusion_stop") is not True or summary["start_floor"] != receipt["floor"]):
+        return None
+    expected = checkpoint(prior, "endless_15f", 2, "full_3")
+    start = read_json(run / "last_progress.json")["started_at"]
+    if (any(receipt.get(k) != v for k, v in expected.items())
+            or not 0 <= start - receipt["confirmed_at"] <= 30
+            or not 0 <= receipt["confirmed_at"] - (prior / "cycle_summary.json").stat().st_mtime <= 1800
+            or any(expected[k] != final[k] for k in ("modules_before", "entry_starlight"))):
+        return None
+    return prior, checks[::-1]
+
+
 def _paid_push_origin(run: Path, summary: dict, session_start: float) -> bool:
     """Bind a debited end to the actual first lobby and bonus page, including verified shop reloads."""
-    from scripts.ops.mirror_recovery import _previous_run, checkpoint
     from scripts.ops.mirror_report import _reload_chain
 
     if (run.is_symlink() or run.parent.name != "mirror_loop" or not re.fullmatch(r"run_\d{8}_\d{6}", run.name)
@@ -327,34 +363,11 @@ def _paid_push_origin(run: Path, summary: dict, session_start: float) -> bool:
                    for p in run.parent.glob("run_*"))):
         return False
     final = summary
-    while receipt := summary.get("recovery"):
-        prior = _previous_run(run)
-        for _ in range(2):
-            if not prior or prior.name == receipt["source"]:
-                break
-            # A refusal before any action may leave an initial image but no heartbeat.
-            denied = read_json(prior / "cycle_summary.json")
-            if (prior.is_symlink() or set(denied) != {"mode", "team", "outcome", "error_detail", "timestamp"}
-                    or (denied["mode"], denied["team"], denied["outcome"]) != ("endless_15f", 2, "recovery_denied")
-                    or denied["error_detail"] not in ("没有确认回到大厅，保留当前画面", "游戏、控制权或本局进度已变化",
-                                                     "历史画面无法核实为同一暂停商店")
-                    or {p.name for p in prior.iterdir()} - {"cycle_summary.json", "review-case.json",
-                                                            "cycle_review.json", "unverified_before.png"}):
-                return False
-            prior = _previous_run(prior)
-        if (not prior or prior.is_symlink() or prior.name != receipt["source"]
-                or any((run / name).is_symlink() for name in ("last_progress.json", "recovery.json", "cycle_summary.json"))
-                or summary.get("advisor_source") != prior.name or summary.get("opening_cost") != 0
-                or receipt != read_json(run / "recovery.json") or receipt.get("resumed_scene") != "shop"
-                or receipt.get("fusion_stop") is not True or summary["start_floor"] != receipt["floor"]):
+    while summary.get("recovery"):
+        link = fusion_predecessor(run, summary, final)
+        if not link:
             return False
-        expected = checkpoint(prior, "endless_15f", 2, "full_3")
-        start = read_json(run / "last_progress.json")["started_at"]
-        if (any(receipt.get(k) != v for k, v in expected.items())
-                or not 0 <= start - receipt["confirmed_at"] <= 30
-                or not 0 <= receipt["confirmed_at"] - (prior / "cycle_summary.json").stat().st_mtime <= 1800
-                or any(expected[k] != final[k] for k in ("modules_before", "entry_starlight"))):
-            return False
+        prior, _ = link
         run, summary = prior, read_json(prior / "cycle_summary.json")
     chain = _reload_chain(run, summary)
     if chain:

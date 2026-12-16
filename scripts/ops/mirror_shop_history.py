@@ -127,20 +127,101 @@ def shop_history(run: Path, summary: dict) -> tuple[Path, dict] | None:
     return source, timing
 
 
+def fusion_history(run: Path, summary: dict) -> tuple[Path, dict] | None:
+    """Join a paid shop only when the handoff, the balance and the new visit agree."""
+    from scripts.ops.mirror_credit import fusion_predecessor
+    from scripts.ops.mirror_recovery import FUSION_STOP, RecoveryDenied, checkpoint
+
+    if (run.is_symlink() or summary.get("team") != 2 or summary.get("mode") != "endless_15f"
+            or summary.get("gift_systems") != ["bleed", "charge"]):
+        return None
+    try:
+        link = fusion_predecessor(run, summary, summary)
+        if not link:
+            return None
+        source, checks = link
+        receipt = summary["recovery"]
+        floor, balance = receipt["floor"], receipt["paid_shop_balance"]
+        beat = read_json(source / "last_progress.json")
+        saved = read_json(source / "cycle_summary.json")
+        packet = read_json(source / "handoff_packet.json")
+        live = read_json(run / "last_progress.json")
+        last, resumed = beat["last_progress_at"], receipt["confirmed_at"]
+        bonus_only = receipt.get("charge_bonus") is True
+        if bonus_only and (receipt.get("attempt") != 2 or beat["scene"] != "start"
+                           or saved.get("battle_events") != [] or saved.get("battle_total_time") != 0):
+            return None
+        if (saved["outcome"] != FUSION_STOP or packet["outcome"] != FUSION_STOP
+                or packet["mode"] != summary["mode"] or packet["max_floor"] != floor
+                or live["modules_before"] != summary["modules_before"]
+                or any(packet["last_progress"][key] != beat[key] for key in
+                       ("floor", "scene", "progress_seq", "modules_before", "last_progress_at", "started_at"))
+                or round(resumed - last, 2) != receipt["gap_sec"]):
+            return None
+        files = [source / "unverified_after.png", source / "cycle_summary.json",
+                 *(p / "cycle_summary.json" for p in checks), run / "resume_before.png"]
+        if any(f.is_symlink() or not f.is_file() for f in files):
+            return None
+        pause, end, *refused, entry = [p.stat().st_mtime for p in files]
+        ordered = [last, pause, end, packet["timestamp"], *refused, resumed, entry, live["started_at"]]
+        if (not all(type(t) in (float, int) and math.isfinite(t) and t > 0 for t in ordered)
+                or ordered != sorted(ordered) or packet["timestamp"] - end > 5 or pause != receipt["pause_at"]):
+            return None
+        # A reward-only stop has no new shop row. Require the linked charge
+        # checkpoint, including the exact acquired item and original debits.
+        rows = compact_decisions(run, all_floors=True)
+        if not rows:
+            if (summary.get("outcome") != FUSION_STOP or summary.get("battle_events") != []
+                    or summary.get("battle_total_time") != 0 or not receipt.get("pending_charge")
+                    or not checkpoint(run, "endless_15f", 2, "full_3").get("charge_bonus")):
+                return None
+        elif (rows[0]["floor"] != floor or not rows[0]["shops"]
+              or rows[0]["shops"][0]["entry"] != balance):
+            return None
+        return source, dict(floor=floor, paid_balance=balance, last_progress_to_resume_sec=receipt["gap_sec"],
+                            fusion_pause_sec=round(resumed - pause, 2), charge_bonus=bonus_only,
+                            entrance_checks=[p.name for p in checks])
+    except (RecoveryDenied, OSError, ValueError, TypeError, KeyError, IndexError, AttributeError):
+        return None
+
+
+def _debit_window(last: Path, summary: dict) -> bool:
+    """Time a stopped push ending at the lobby, without certifying rewards or a clear."""
+    from scripts.ops.mirror_credit import paid_defeat_candidate
+
+    if (not paid_defeat_candidate(summary) or summary.get("mode") != "endless_15f" or summary.get("team") != 2
+            or summary.get("starlight_preset") != "full_3" or summary.get("gift_systems") != ["bleed", "charge"]
+            or summary.get("starlight_after") is not None or type(summary.get("modules_after")) is not int
+            or type(summary.get("modules_before")) is not int or summary["modules_before"] - summary["modules_after"] != 5
+            or type((summary.get("telemetry") or {}).get("defeats")) is not int or summary["telemetry"]["defeats"] != 1):
+        return False
+    beat = read_json(last / "last_progress.json")
+    evidence = [last / name for name in ("unverified_receipt.png", "lobby_after.png", "cycle_summary.json")]
+    if (beat.get("floor") != summary["max_floor"] or beat.get("scene") != "extreme_battle"
+            or beat.get("modules_before") != summary["modules_before"] or read_json(evidence[-1]) != summary
+            or any(p.is_symlink() or not p.is_file() for p in evidence)):
+        return False
+    page, lobby, end = [p.stat().st_mtime for p in evidence]
+    return beat["last_progress_at"] <= page < lobby <= end <= page + 30
+
+
 def observed_window(first: Path, last: Path, summary: dict) -> float | None:
     """Report from the original opening heartbeat to the settlement lobby, including interruptions."""
     start = read_json(first / "cycle_summary.json")
-    if (start.get("start_floor") != 0 or start.get("advisor_source") or start.get("recovery")
-            or summary.get("outcome") != "completed" or summary.get("max_floor") != 15
-            or type(summary.get("modules_after")) is not int or summary["modules_after"] >= summary["modules_before"]):
-        return None
     try:
+        clear = summary.get("outcome") == "completed" and summary.get("max_floor") == 15
+        if (start.get("start_floor") != 0 or start.get("advisor_source") or start.get("recovery")
+                or not (clear or _debit_window(last, summary))
+                or type(summary.get("modules_after")) is not int or summary["modules_after"] >= summary["modules_before"]):
+            return None
         begin = read_json(first / "last_progress.json")["started_at"]
+        if (first / "verified_opening.png").is_symlink() or (last / "lobby_after.png").is_symlink():
+            return None
         opening = (first / "verified_opening.png").stat().st_mtime
         landing = (last / "lobby_after.png").stat().st_mtime
         final = read_json(last / "last_progress.json")
         if 0 < begin <= opening <= final["started_at"] <= final["last_progress_at"] <= landing:
             return round(landing - begin, 2)
-    except (OSError, KeyError, TypeError, ValueError):
+    except (OSError, KeyError, TypeError, ValueError, AttributeError):
         return None
     return None

@@ -10,7 +10,7 @@ import re
 from pathlib import Path
 
 from scripts.ops.mirror_decisions import DEBIT_KINDS, compact_decisions
-from scripts.ops.mirror_shop_history import observed_window, shop_history
+from scripts.ops.mirror_shop_history import fusion_history, observed_window, shop_history
 from scripts.ops.mirror_state import read_json, write_json
 
 TURN = re.compile(rb"\[ExtremeBattle F(\d+) T(\d+)\] cols=(.*?)\(wave=([\d?/]+) game_turn=([\d?]+)\)")
@@ -221,6 +221,8 @@ def analyze(summary: dict, decisions: list[dict], *, settlement: dict | None = N
         stale_scene = "event"
     fighting = summary.get("battle_total_time") or 0
     events = summary.get("battle_events") or []
+    durations = [e.get("elapsed_sec") for e in events]
+    timed = durations and all(type(t) in (int, float) and 0 <= t < math.inf for t in durations)
     slow = max(events, key=lambda e: e.get("elapsed_sec") or 0, default={})
     stalled = sum(bool(e.get("stalled") or e.get("deadline_reached")) for e in events)
     restarts = sum(e.get("battle_restarts") or 0 for e in events)
@@ -352,6 +354,7 @@ def analyze(summary: dict, decisions: list[dict], *, settlement: dict | None = N
         **({"settlement_timing": settlement} if settlement else {}),
         "slowest_battle": slowest,
         "battle_samples": len(events),
+        **({"battle_sample_sec": round(sum(durations), 2)} if timed else {}),
         "battle_observations": {
             k: telemetry.get(k) for k in ("defeats", "roster_reads", "roster_samples", "casualty_samples")
         },
@@ -575,7 +578,12 @@ def _review_history(run, summary):
             if not prior or prior.is_symlink():
                 break
             receipt = summary["recovery"]
-            if receipt.get("landing_source") and ("paid_shop_balance" in receipt or receipt.get("timeout_shop_slots")):
+            if receipt.get("fusion_stop") is True:
+                link = fusion_history(run, summary)
+                if not link:
+                    break
+                prior, timing = link
+            elif receipt.get("landing_source") and ("paid_shop_balance" in receipt or receipt.get("timeout_shop_slots")):
                 link = shop_history(run, summary)
                 if not link:
                     break
@@ -617,6 +625,8 @@ def _reload_segment(run: Path) -> dict:
         segment["core_gifts"] = data["core_gifts"]
     if saved.get("battle_events"):
         segment.update({k: data[k] for k in ("battle_samples", "slowest_battle", "stalls", "restarts")})
+        if "battle_sample_sec" in data:
+            segment["battle_sample_sec"] = data["battle_sample_sec"]
     else:
         # Legacy heartbeats retain only a suffix. Neither the first visible
         # fight nor the longest visible one is necessarily the first/longest overall.
@@ -639,7 +649,7 @@ def _review_sources(run_dir: Path) -> list | None:
              "recovery.json", "handoff_packet.json", "recover_skill_shelf.png", "unverified_after.png",
              "skill_refusal_choice_frame.png", "skill_refusal_quote_frame.png", "recover_lobby.png",
              "lobby_before.png", "recover_menu.png", "recover_dialog.png", "recover_after.png",
-             "recover_map.png", "verified_opening.png", "stuck_watchdog.png")
+             "recover_map.png", "verified_opening.png", "stuck_watchdog.png", "unverified_receipt.png")
     stamps = []
     for path in [run_dir.with_suffix(".log"), *(run_dir / name for name in names),
                  *sorted(run_dir.glob("recover_battle_*.png"))]:
@@ -676,7 +686,8 @@ def _linked_evidence(parts: list[dict]) -> dict:
     rows = [row for part in parts for row in part["decisions"]]
     shops = [shop for row in rows for shop in row["shops"]]
     charges = [shop[k] for shop in shops for k in DEBIT_KINDS if k in shop]
-    missing = [p["run"] for p in parts if not p.get("battle_samples")]
+    fighting = [p for p in parts if not (p.get("shop_stop") or {}).get("charge_bonus")]
+    missing = [p["run"] for p in fighting if not p.get("battle_samples")]
     result = {
         "segments": len(parts),
         "battle_samples": sum(p.get("battle_samples", 0) for p in parts),
@@ -690,8 +701,10 @@ def _linked_evidence(parts: list[dict]) -> dict:
         "unconfirmed_debits": sum(p.get("unconfirmed_debits") or 0 for p in parts) if shops else None,
         "shop_discrepancies": [dict(gap, run=p["run"]) for p in parts for gap in p["shop_discrepancies"]],
     }
+    if fighting and not missing and all("battle_sample_sec" in p for p in fighting):
+        result["battle_sample_sec"] = round(sum(p["battle_sample_sec"] for p in fighting), 2)
     for key in ("stalls", "restarts"):
-        values = [p.get(key) for p in parts]
+        values = [p.get(key) for p in fighting]
         result[key] = sum(values) if not missing and all(type(v) is int and v >= 0 for v in values) else None
     if parts and (cores := parts[-1].get("core_gifts")):
         # A resumed advisor inherits names, never receipts. Attribute each prompt
@@ -774,6 +787,9 @@ def review_cycle(run_dir: Path, summary: dict, *, reuse: bool = False) -> dict:
                                    f"{timing['last_progress_to_resume_sec']} 秒，期间的入口核验不计作战斗。")
                         if timing.get("unattributed_drop"):
                             message += f"经费减少 {timing['unattributed_drop']}，用途未确认，未计入已核实支出。"
+                        if "fusion_pause_sec" in timing:
+                            message += (f"合成暂停画面至续接 {timing['fusion_pause_sec']} 秒，"
+                                        f"原店经费 {timing['paid_balance']}，不重复统计扣款。")
                         report["review"].append(message)
                     elif timing and "pack" in timing:
                         part["battle_stop"] = timing
@@ -833,7 +849,12 @@ def review_cycle(run_dir: Path, summary: dict, *, reuse: bool = False) -> dict:
                     report["review"].append(f"已核实的双体系各段合成回执共计{counts}。战斗触发需另验。")
                 if window := observed_window(evidence[0], run_dir, summary):
                     linked["observed_window_sec"] = window
-                    report["review"].append(f"开局心跳到结算大厅共 {window} 秒，包含中断。本次运行段单独计时。")
+                    label = "结算大厅" if summary.get("outcome") == "completed" else "战败后回到大厅"
+                    report["review"].append(f"开局心跳到{label}共 {window} 秒，包含中断。本次运行段单独计时。")
+                if "battle_sample_sec" in linked:
+                    report["review"].append(
+                        f"合并 {linked['battle_samples']} 段战斗计时，共 {linked['battle_sample_sec']} 秒。"
+                    )
                 slow = linked["slowest_battle"]
                 if slow:
                     notes = f"接续共 {len(parts)} 段，已记录的战斗中第 {slow['floor']} 层最慢，用时 {slow['elapsed_sec']} 秒。"

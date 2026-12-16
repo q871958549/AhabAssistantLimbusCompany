@@ -16,6 +16,133 @@ def stamp(path: Path, at: int) -> None:
     os.utime(path, (at, at))
 
 
+def fusion_runs(root: Path) -> tuple[Path, Path, Path, dict]:
+    from scripts.ops.mirror_recovery import FUSION_STOP, checkpoint
+
+    first, probe, final = [root / "mirror_loop" / f"run_20260101_00000{i}" for i in range(3)]
+    for path in (first, probe, final):
+        path.mkdir(parents=True)
+    common = dict(mode="endless_15f", team=2, gift_systems=["bleed", "charge"], starlight_preset="full_3",
+                  entry_starlight=1221, modules_before=108, starlight_after=None)
+    before = dict(scene="shop", floor=12, progress_seq=12, started_at=100, last_progress_at=490,
+                  last_touch_at=499, detail="in_shop step", modules_before=108)
+    write_json(first / "last_progress.json", before)
+    stamp(first / "verified_opening.png", 105)
+    ledger = DecisionLedger(first)
+    ledger.record(12, "pack", refresh=False, candidate="插翅虎")
+    ledger.record(12, "pack_exit", left_screen=True, title="插翅虎")
+    ledger.record(12, "route", path=["shop"], enter_clicked=True, direction="U")
+    ledger.record(12, "shop_open", amount=2600)
+    ledger.record(12, "purchase", before=2600, after=2420, gift="护腕")
+    stamp(first / "unverified_after.png", 500)
+    saved = dict(**common, start_floor=0, max_floor=12, outcome=FUSION_STOP, owned_gifts=["护腕"],
+                 error_detail="已提交一次充能配方，未核实永动机回执，不重复提交", modules_after=None,
+                 elapsed_sec=400, opening_cost=930, floor_decisions=compact_decisions(first),
+                 battle_events=[dict(floor=11, elapsed_sec=200, battle_restarts=0, stalled=False)])
+    write_json(first / "cycle_summary.json", saved)
+    os.utime(first / "cycle_summary.json", (501, 501))
+    write_json(first / "handoff_packet.json", dict(timestamp=501, last_progress=before, max_floor=12,
+                                                  outcome=FUSION_STOP, mode="endless_15f"))
+    write_json(probe / "cycle_summary.json", dict(mode="endless_15f", team=2, outcome="recovery_denied",
+                                                 timestamp="t", error_detail="历史画面无法核实为同一暂停商店"))
+    os.utime(probe / "cycle_summary.json", (520, 520))
+    receipt = dict(checkpoint(first, "endless_15f", 2, "full_3"), confirmed_at=560, resumed_scene="shop", gap_sec=70)
+    write_json(final / "recovery.json", receipt)
+    stamp(final / "resume_before.png", 561)
+    stamp(final / "unverified_receipt.png", 677)
+    stamp(final / "lobby_after.png", 680)
+    write_json(final / "last_progress.json", dict(started_at=562, last_progress_at=675, floor=14,
+                                                 scene="extreme_battle", modules_before=108))
+    ledger = DecisionLedger(final)
+    ledger.record(12, "shop_open", amount=2420)
+    ledger.record(12, "shop_close", amount=2420)
+    s = dict(**common, max_floor=14, start_floor=12, advisor_source=first.name, recovery=receipt,
+             modules_after=103, elapsed_sec=125, opening_cost=0, pass_coins=30, last_map_starlight=415,
+             telemetry=dict(defeats=1, hopeless_aborts=0), outcome="exception:cannotOperateGameError",
+             error_detail="无法核实奖励回执，保留当前画面",
+             battle_events=[dict(floor=14, elapsed_sec=85, stalled=True, battle_restarts=1)])
+    write_json(final / "cycle_summary.json", s)
+    os.utime(final / "cycle_summary.json", (680, 680))
+    return first, probe, final, s
+
+
+def test_fusion_receipt_includes_original_clock_and_single_shop_charge(tmp_path):
+    first, probe, final, summary = fusion_runs(tmp_path)
+    review = review_cycle(final, summary)
+    assert review == review_cycle(final, summary, reuse=True)
+    assert review["elapsed_sec"] == 125 and review["resources"]["starlight_after"] is None
+    assert review["outcome"] == summary["outcome"]
+    part, = review["before_recovery"]
+    assert part["run"] == first.name
+    assert part["shop_stop"]["entrance_checks"] == [probe.name]
+    assert part["shop_stop"]["paid_balance"] == 2420
+    linked = review["linked_evidence"]
+    assert linked["observed_window_sec"] == 580
+    assert linked["segments"] == linked["battle_samples"] == 2
+    assert linked["battle_sample_sec"] == 285 and linked["slowest_battle"]["elapsed_sec"] == 200
+    assert linked["confirmed_debits"] == dict(count=1, spent=180)
+    assert linked["restarts"] == 1
+
+
+@pytest.mark.parametrize("case", ["source", "late", "denial", "active", "relabeled", "symlink", "modules",
+                                  "paid", "broken_shelf", "clock", "receipt", "changed_source", "new_profile", "bonus"])
+def test_fusion_review_drops_conflicting_links_even_on_reuse(tmp_path, case):
+    first, probe, final, summary = fusion_runs(tmp_path)
+    initial = review_cycle(final, summary)
+    assert "linked_evidence" in initial
+    if case == "source":
+        summary["advisor_source"] = probe.name
+    elif case == "late":
+        stamp(final / "resume_before.png", 569)
+    elif case == "denial":
+        os.utime(probe / "cycle_summary.json", (562, 562))
+    elif case == "active":
+        write_json(probe / "last_progress.json", dict(floor=12))
+    elif case == "relabeled":
+        write_json(probe / "cycle_summary.json", {})
+    elif case == "symlink":
+        (first / "unverified_after.png").unlink()
+        (first / "unverified_after.png").symlink_to(final / "resume_before.png")
+    elif case == "modules":
+        summary["modules_before"] = 113
+    elif case == "paid":
+        summary["recovery"]["paid_shop_balance"] = 123
+        write_json(final / "recovery.json", summary["recovery"])
+    elif case == "broken_shelf":
+        DecisionLedger(final).record(12, "shop_open", amount=2400)
+    elif case == "clock":
+        write_json(first / "handoff_packet.json", {})
+    elif case == "receipt":
+        write_json(final / "recovery.json", {})
+    elif case == "changed_source":
+        DecisionLedger(first).record(12, "shop_open", amount=2420)
+    elif case == "new_profile":
+        summary["gift_systems"] = ["bleed", "slash"]
+    elif case == "bonus":
+        summary["recovery"]["charge_bonus"] = True
+        write_json(final / "recovery.json", summary["recovery"])
+    checked = review_cycle(final, summary, reuse=True)
+    assert checked["run"] == final.name and "linked_evidence" not in checked
+    assert "before_recovery" not in checked
+
+
+@pytest.mark.parametrize("case", ["no_offer", "unverified", "amount", "stale", "no_loss"])
+def test_unverified_exit_never_yields_a_whole_run_duration(tmp_path, case):
+    _, _, last, summary = fusion_runs(tmp_path)
+    if case == "no_offer":
+        (last / "unverified_receipt.png").unlink()
+    elif case == "unverified":
+        summary["modules_after"] = None
+    elif case == "amount":
+        summary["modules_after"] = 100
+    elif case == "stale":
+        stamp(last / "lobby_after.png", 480)
+    elif case == "no_loss":
+        summary["telemetry"]["defeats"] = 0
+    review = review_cycle(last, summary)
+    assert "observed_window_sec" not in review["linked_evidence"]
+
+
 def example(tmp_path: Path, *, timeout: bool) -> tuple[Path, Path, Path, dict]:
     root = tmp_path / "mirror_loop"
     source, landing, denied, run = [root / f"run_20260101_00000{i}" for i in range(4)]
