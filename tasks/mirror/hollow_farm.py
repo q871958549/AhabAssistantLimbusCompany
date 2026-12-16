@@ -154,6 +154,8 @@ class HollowFarm:
         self._restart_boss_route: dict | None = None
         self._prepared = self._fresh_opening = False
         self._sampled: set[str] = set()
+        self._hold_samples: set[tuple[str, str]] = set()
+        self._hold_tags: tuple[str, ...] = ()
         self._playback: tuple[str, float, int] | None = None
         self._opening_budget = None
         self._opening: dict = {}
@@ -255,6 +257,7 @@ class HollowFarm:
         self._playback = None
         self._opening_budget = None
         self._opening = {}
+        self._hold_tags = ()
         self._stills.clear()
 
     def track_submission(self) -> None:
@@ -294,12 +297,32 @@ class HollowFarm:
         finally:
             self._opening["elapsed_sec"] = round(time.monotonic() - start, 3)
 
+    def _unverified_hold(self, reason: str, index: int, assigned: np.ndarray) -> None:
+        """Keep one comparison per failure mode, from the exact slot held in this fight."""
+        self._note(reason)
+        ego = self.ego
+        wheel = self._stills.get(f"wheel_{ego}_{index}")
+        held = self._stills.get(f"held_{ego}")
+        self._stills.clear()
+        if not ego or (ego, reason) in self._hold_samples or wheel is None or held is None:
+            return
+        self._hold_samples.add((ego, reason))
+        self._hold_tags = tuple(f"{reason}_{ego}_{index}_{stage}" for stage in ("assigned", "wheel", "held"))
+        self._stills.update(zip(self._hold_tags, (assigned, wheel, held), strict=True))
+
     def opening_for(self, budget: Any) -> dict | None:
         if budget is not None and self._opening_budget is budget:
             # Flush away from the input path. The first wheel in a run may
             # belong to a different fight than the first sampled submission.
             self._playback = None
             sampled = bool(self._opening.get("playback"))
+            if self._hold_tags:
+                # File creation is exclusive. A partial write or an earlier file
+                # must never supply a missing frame for this turn.
+                if all(self.capture(tag, self._stills[tag]) for tag in self._hold_tags):
+                    self._opening["hold_frames"] = [f"hollow_{tag}.png" for tag in self._hold_tags]
+                self._hold_tags = ()
+                self._stills.clear()
             for name, frame in self._stills.items():
                 tag = f"selection_{name}" if sampled else name
                 saved = self.capture(tag, frame)
@@ -393,6 +416,7 @@ class HollowFarm:
             if battle._is_ego_wheel_open(after)[0]:
                 if blocked_ui(self.read(after)):
                     raise TrialStopped("长按后出现未核实提示")
+                self._unverified_hold("wheel_open_after_hold", index, current)
                 battle._dismiss_ego_wheel_if_open(after, 1.0, known_open=True)
                 break
             if battle._fielded_layout(after) != layout:
@@ -404,6 +428,8 @@ class HollowFarm:
                     self._stills[f"assigned_{self.ego}"] = current
                 self._note("skill_changed")
                 battle._ensure_ego_slot_chained(x, 1.0)
+            else:
+                self._unverified_hold("slot_unchanged", index, current)
             break
         if not self._ready(battle, layout):
             raise TrialStopped("未确认困五选牌界面，停止提交")

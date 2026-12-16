@@ -628,7 +628,9 @@ def test_farm_config_only_mutates_a_private_copy():
         _configure_mirror_team(original, 2, "endless_15f", hollow=True)
 
 
-@pytest.mark.parametrize("case", ["solo", "boss", "missing", "modal", "same", "partial", "unknown", "still_board"])
+@pytest.mark.parametrize("case", [
+    "solo", "boss", "missing", "modal", "same", "partial", "unknown", "still_board", "still_open",
+])
 def test_turn_does_not_repress_or_claim_a_cast(monkeypatch, case):
     import sys
     from types import SimpleNamespace
@@ -648,7 +650,7 @@ def test_turn_does_not_repress_or_claim_a_cast(monkeypatch, case):
     if case != "same":
         changed[1090:1190, 1000:1450] = 180
     wheel = frame.copy()
-    shots = iter([frame, frame, wheel, changed, frame])
+    shots = iter([frame, frame, wheel, wheel if case == "still_open" else changed, frame])
     layout = [True, True] if case == "boss" else [True]
     if case == "partial":
         layout = None
@@ -700,6 +702,19 @@ def test_turn_does_not_repress_or_claim_a_cast(monkeypatch, case):
     ctrl.sample_playback(frame, budget=budget)
     assert any(tag.startswith("playback_") for tag in captures) == (case in ("boss", "solo"))
     opening = ctrl.opening_for(budget)
+    if case in ("same", "still_open"):
+        from scripts.ops.mirror_report import analyze
+
+        reason = "wheel_open_after_hold" if case == "still_open" else "slot_unchanged"
+        assert opening["actions"] == ["wheel_probe", "hold_attempt", reason, "submitted"]
+        assert opening["hold_frames"] == [
+            f"hollow_{reason}_空洞_0_{stage}.png" for stage in ("assigned", "wheel", "held")]
+        assert len(captures) == 3
+        opening["floor"] = 2
+        report = analyze(dict(mode="farm_hard", farm_profile="hollow", outcome="completed", lineup_actions=[],
+                              battle_events=[dict(floor=2, elapsed_sec=20, farm_opening=opening)]), [])
+        assert report["farm_trial"]["openings"][0]["hold_frames"] == opening["hold_frames"]
+        assert any(("轮盘仍在" if case == "still_open" else "未检测到下排技能变化") in s for s in report["review"])
     if case in ("missing", "still_board"):
         from scripts.ops.mirror_report import analyze
 
@@ -783,6 +798,90 @@ def test_changed_opening_keeps_same_fight_proof_after_a_prior_failed_hold(tmp_pa
     assert [pixels(row["image"]) for row in second["playback"]] == [23, 24]
     assert pixels(f"hollow_wheel_{ego}_0.png") == 10
     assert mirror_report.review_cycle(tmp_path, summary, reuse=True)["farm_trial"] == report["farm_trial"]
+
+
+@pytest.mark.parametrize("ego,index", [(HOLLOW, 0), (FELL_BULLET, 0), (FELL_BULLET, 1)])
+@pytest.mark.parametrize("case", ["ok", "partial", "unrelated", "duplicate", "wrong_action", "wrong_slot"])
+def test_hold_evidence_cannot_mix_battles_or_reuse_an_earlier_wheel(tmp_path, monkeypatch, ego, index, case):
+    from types import SimpleNamespace
+
+    import numpy as np
+    from PIL import Image
+
+    from scripts.ops import mirror_report, run_mirror_cycle
+
+    mirror = SimpleNamespace()
+    run_mirror_cycle._attach_hollow_farm(mirror, tmp_path, [])
+    ctrl = mirror.farm_strategy
+    ctrl.floor, ctrl.ego = 4, ego
+    reason = "wheel_open_after_hold"
+    expected = [f"hollow_{reason}_{ego}_{index}_{tag}.png" for tag in ("assigned", "wheel", "held")]
+    if case == "partial":
+        Image.new("RGB", (4, 4), "red").save(tmp_path / expected[1])
+    events = []
+    for i in range(3):
+        ctrl._prepared = True
+        ctrl.start_battle()
+        budget = object()
+
+        def dispatch(_budget):
+            def picture(n):
+                return np.full((10, 20, 3), 10*i+n, np.uint8)
+
+            ctrl._note("wheel_probe")
+            ctrl._stills[f"wheel_{ego}_{index}"] = picture(2)
+            if not i:
+                ctrl._note("target_unverified")
+            else:
+                ctrl._note("hold_attempt")
+                ctrl._stills[f"held_{ego}"] = picture(3)
+                ctrl._unverified_hold(reason, index, picture(1))
+            ctrl._note("submitted")
+            return True
+
+        monkeypatch.setattr(ctrl, "_play_opening", dispatch)
+        assert ctrl.play_turn(budget)
+        assert len(list(tmp_path.glob("*_assigned.png"))) == int(i == 2)
+        entry = ctrl.opening_for(budget)
+        assert entry == ctrl.opening_for(budget)
+        assert not any(k in entry for k in ("playback", "selection"))
+        events.append(dict(floor=4, elapsed_sec=35., farm_opening=entry))
+        if i == 1:
+            if case != "partial":
+                assert entry["hold_frames"] == expected
+                with Image.open(tmp_path / expected[1]) as img:
+                    assert img.getpixel((0, 0))[0] == 12
+            else:
+                assert "hold_frames" not in entry
+        else:
+            assert "hold_frames" not in entry
+    with Image.open(tmp_path / f"hollow_wheel_{ego}_{index}.png") as img:
+        assert img.getpixel((0, 0))[0] == 2
+    middle = events[1]["farm_opening"]
+    if case == "duplicate":
+        middle["hold_frames"][-1] = middle["hold_frames"][0]
+    elif case == "unrelated":
+        middle["hold_frames"][-1] = f"../hollow_held_{ego}.png"
+    elif case == "wrong_action":
+        middle["actions"][-2] = "skill_changed"
+    elif case == "wrong_slot":
+        middle["hold_frames"][1] = f"hollow_{reason}_{ego}_{1-index}_wheel.png"
+    summary = dict(mode="farm_hard", outcome="completed", farm_profile="hollow", lineup_actions=[],
+                   battle_events=events, elapsed_sec=165., battle_total_time=105.)
+    rows = mirror_report.analyze(summary, [])["farm_trial"]["openings"]
+    assert [row["battle"] for row in rows if row.get("hold_frames")] == ([2] if case == "ok" else [])
+
+
+def test_old_hold_without_comparison_has_no_assumed_wheel_or_skill_result():
+    from scripts.ops.mirror_report import analyze
+
+    opening = dict(floor=2, ego=HOLLOW, actions=["wheel_probe", "hold_attempt", "submitted"],
+                   elapsed_sec=5.3, hold_frames=["hollow_held_空洞.png"])
+    report = analyze(dict(mode="farm_hard", farm_profile="hollow", outcome="completed", lineup_actions=[],
+                          battle_events=[dict(floor=2, elapsed_sec=35., farm_opening=opening)]), [])
+    assert "hold_frames" not in report["farm_trial"]["openings"][0]
+    assert any("长按后没有技能变化记录" in s for s in report["review"])
+    assert not any("轮盘仍在" in s for s in report["review"])
 
 
 def test_hollow_capture_failure_or_existing_file_never_counts_as_new_evidence(tmp_path, monkeypatch):

@@ -130,7 +130,18 @@ def settlement_timing(run: Path, summary: dict, heartbeat: dict | None = None) -
 
 def _opening_frames(opening: dict) -> dict:
     """Only list frames recorded with this submission. No casting inference."""
+    from module.expert.hollow_farm import HOLLOW
+
     ego = opening["ego"]
+    actions = opening["actions"]
+    if (len(actions) >= 3 and actions[-3] == "hold_attempt" and actions[-1] == "submitted"
+            and actions[-2] in ("wheel_open_after_hold", "slot_unchanged")
+            and actions.count("hold_attempt") == 1 and "skill_changed" not in actions):
+        for index in ((0,) if ego == HOLLOW else (0, 1)):
+            expected = [f"hollow_{actions[-2]}_{ego}_{index}_{stage}.png" for stage in ("assigned", "wheel", "held")]
+            if opening.get("hold_frames") == expected:
+                return {"hold_frames": expected}
+        return {}
     samples = opening.get("playback")
     if (opening["actions"][-3:] != ["hold_attempt", "skill_changed", "submitted"]
             or not isinstance(samples, list) or not 1 <= len(samples) <= 6):
@@ -312,6 +323,12 @@ def analyze(summary: dict, decisions: list[dict], *, settlement: dict | None = N
                 if missed:
                     notes.append(f"{ego}轮盘未核实目标卡 {missed} 次，这些轮盘未执行卡片长按。")
                 for row in attempts:
+                    if row["actions"][-3:] == ["hold_attempt", "wheel_open_after_hold", "submitted"]:
+                        notes.append(f"第{row['battle']}场{ego}长按后轮盘仍在，已退出轮盘。")
+                    elif row["actions"][-3:] == ["hold_attempt", "slot_unchanged", "submitted"]:
+                        notes.append(f"第{row['battle']}场{ego}长按后未检测到下排技能变化。")
+                    elif row["actions"][-2:] == ["hold_attempt", "submitted"]:
+                        notes.append(f"第{row['battle']}场{ego}长按后没有技能变化记录，原因待核。")
                     if row.get("playback"):
                         notes.append(f"第{row['battle']}场{ego}提交后留有{len(row['playback'])}帧，实际施放待核。")
         if summary.get("outcome") == "hollow_unverified":
