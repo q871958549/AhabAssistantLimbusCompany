@@ -10,6 +10,7 @@ import re
 from pathlib import Path
 
 from scripts.ops.mirror_decisions import DEBIT_KINDS, compact_decisions
+from scripts.ops.mirror_farm_history import farm_history, farm_window
 from scripts.ops.mirror_shop_history import fusion_history, observed_window, shop_history
 from scripts.ops.mirror_state import read_json, write_json
 
@@ -566,6 +567,8 @@ def _review_history(run, summary):
     """Keep resumed attempts separate from uninterrupted code reloads and the final settlement."""
     from scripts.ops.mirror_recovery import _previous_run
 
+    if summary.get("mode") == "farm_hard":
+        return farm_history(run, summary), []
     reloads = _reload_chain(run, summary)
     earlier = []
     try:
@@ -649,7 +652,9 @@ def _review_sources(run_dir: Path) -> list | None:
              "recovery.json", "handoff_packet.json", "recover_skill_shelf.png", "unverified_after.png",
              "skill_refusal_choice_frame.png", "skill_refusal_quote_frame.png", "recover_lobby.png",
              "lobby_before.png", "recover_menu.png", "recover_dialog.png", "recover_after.png",
-             "recover_map.png", "verified_opening.png", "stuck_watchdog.png", "unverified_receipt.png")
+             "recover_map.png", "verified_opening.png", "stuck_watchdog.png", "unverified_receipt.png",
+             "starlight_entry.png", "hollow_controls_空洞.png", "hollow_assignment_空洞.png",
+             "hollow_roster_verified.png", "recover_drive.png")
     stamps = []
     for path in [run_dir.with_suffix(".log"), *(run_dir / name for name in names),
                  *sorted(run_dir.glob("recover_battle_*.png"))]:
@@ -781,7 +786,9 @@ def review_cycle(run_dir: Path, summary: dict, *, reuse: bool = False) -> dict:
                 parts = []
                 for p, timing in earlier:
                     part = _reload_segment(p)
-                    if timing and "entrance_checks" in timing:
+                    if timing and timing.get("farm_pause"):
+                        part["farm_pause"] = timing
+                    elif timing and "entrance_checks" in timing:
                         part["shop_stop"] = timing
                         message = (f"第 {timing['floor']} 层商店最后一次进展到续局相隔 "
                                    f"{timing['last_progress_to_resume_sec']} 秒，期间的入口核验不计作战斗。")
@@ -847,7 +854,19 @@ def review_cycle(run_dir: Path, summary: dict, *, reuse: bool = False) -> dict:
                 if "core_receipts" in linked:
                     counts = "、".join(f"{name} {len(rows)} 次" for name, rows in linked["core_receipts"].items())
                     report["review"].append(f"已核实的双体系各段合成回执共计{counts}。战斗触发需另验。")
-                if window := observed_window(evidence[0], run_dir, summary):
+                if summary.get("mode") == "farm_hard" and report.get("before_recovery"):
+                    prior = [p["farm_pause"] for p in parts[:-1]]
+                    linked["interrupted_openings"] = len(prior)
+                    linked["daily_exp_modules"] = sum(row["daily_exp_modules"] for row in prior)
+                    linked["runner_elapsed_sec"] = round(sum(row["runner_sec"] for row in prior) + data["elapsed_sec"], 2)
+                    report["review"].append(
+                        f"困五各段脚本共 {linked['runner_elapsed_sec']} 秒，首回合中断 {len(prior)} 次，"
+                        f"期间经验本扣除 {linked['daily_exp_modules']} 模块，单独核算。"
+                    )
+                    window = farm_window(evidence[0], run_dir, summary)
+                else:
+                    window = observed_window(evidence[0], run_dir, summary)
+                if window:
                     linked["observed_window_sec"] = window
                     label = "结算大厅" if summary.get("outcome") == "completed" else "战败后回到大厅"
                     report["review"].append(f"开局心跳到{label}共 {window} 秒，包含中断。本次运行段单独计时。")
