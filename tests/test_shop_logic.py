@@ -1317,6 +1317,71 @@ def test_fuse_gift_runs_system_fusion_first_and_includes_second_system(monkeypat
     assert (600, 400) in clicks
 
 
+@pytest.mark.parametrize("mode", ["farm_hard", "endless_rich_shop", "ordinary"])
+@pytest.mark.parametrize("thumb,size", [
+    ((2248, 484), (2560, 1440)), ((2248, 604), (2560, 1440)), ((2248, 484), (1920, 1080)),
+    ((1890, 484), (2560, 1440)), (None, (2560, 1440)),
+])
+def test_fixed_fusion_skips_only_a_verified_top_drag_and_still_reads_fresh_labels(monkeypatch, mode, thumb, size):
+    _, shop, auto, clicks, confirmations, _ = _load_in_shop(monkeypatch)
+    if mode != "ordinary":
+        setattr(shop, mode, True)
+    monkeypatch.setattr(shop, "enter_fuse", lambda: True)
+    before, after = (Image.new("L", size, i) for i in (10, 20))
+    auto.screenshots_queue = [before, after]
+    auto.find_map["mirror/shop/gifts_list_block.png"] = [thumb]
+    auto.find_map["mirror/shop/fuse_label.png"] = [[(1269, 462)]]
+    drags, reads = [], []
+    monkeypatch.setattr(auto, "mouse_drag", lambda x, y, **kw: drags.append((x, y, kw)))
+    monkeypatch.setattr(shop, "_record_recipe_gap", lambda first, *a: reads.append((first, auto.screenshot)))
+    shop.fuse_system_gifts()
+    skip = mode != "ordinary" and size == (2560, 1440) and thumb == (2248, 484)
+    assert drags == ([] if skip or not thumb else [(*thumb, {"drag_time": 1, "dy": -500})])
+    assert reads == [(before if thumb else None, after)]
+    assert not clicks and not confirmations
+
+
+@pytest.mark.parametrize("mode", ["farm_hard", "endless_rich_shop"])
+@pytest.mark.parametrize("matches,selected,below", [
+    ([(1740, 590)], (1740, 590), False),
+    ([(733, 580), (1356, 860)], None, True),
+    ([(733, 580)], None, False),
+    ([(1356, 731)], None, False),
+    ([(1356, 455)], None, False),
+    ([(1356, 590), (1548, 590)], None, False),
+    ([(1356, 865), (1548, 590)], None, True),
+])
+def test_fixed_recipe_requires_an_unambiguous_panel_match_between_labels(monkeypatch, mode, matches, selected, below):
+    mod, shop, auto, clicks, _, _ = _load_in_shop(monkeypatch)
+    setattr(shop, mode, True)
+    shop.system, shop.second_system_select = "bleed", "charge"
+    monkeypatch.setattr(shop, "enter_fuse", lambda: True)
+    name = "mirror/shop/fusion_result/charge_hard_1.png"
+    monkeypatch.setattr(mod, "fusion_result", [name])
+    auto.screenshot = Image.new("L", (2560, 1440))
+    auto.find_map["mirror/shop/fuse_label.png"] = [[(1269, 731), (1269, 462)], [(1269, 462)]]
+    auto.click_map["mirror/road_in_mir/ego_gift_get_confirm_assets.png"] = [True]
+    scans, gaps = [], []
+    orig = auto.find_element
+
+    def find(path, **kwargs):
+        if path != name:
+            return orig(path, **kwargs)
+        box = kwargs.get("my_crop")
+        scans.append(box)
+        if kwargs.get("find_type") != "image_with_multiple_targets":
+            return matches[0]
+        left, top, right, bottom = box
+        return [(x, y) for x, y in matches if left < x < right and top < y < bottom]
+
+    monkeypatch.setattr(auto, "find_element", find)
+    monkeypatch.setattr(shop, "_record_recipe_gap", lambda first, labels, lower: gaps.append(lower))
+    shop.fuse_system_gifts()
+    assert clicks == ([selected] if selected else [])
+    assert scans == [shop._fusion_list_bounds()]
+    assert gaps == [["charge_hard_1.png"] if below else []]
+
+
 @pytest.mark.parametrize("mode", ["farm_hard", "endless_rich_shop"])
 def test_ops_never_substitutes_inventory_badges_for_recipes(monkeypatch, mode):
     mod, shop, auto, clicks, confirmations, _ = _load_in_shop(monkeypatch)

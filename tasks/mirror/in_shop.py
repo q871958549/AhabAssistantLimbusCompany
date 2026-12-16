@@ -779,6 +779,20 @@ class FusionDialogBlocked(RuntimeError):
     """An unverified fusion or its receipt must not receive another input."""
 
 
+def _fixed_recipe_match(matches: list[tuple[int, int]], labels: list[tuple[int, int]]) -> tuple[int, int] | None:
+    """Keep an inventory hit for diagnostics, never promote a weaker recipe over it."""
+    if not matches or len(labels) != 2:
+        return None
+    top, bottom = labels[0][1], labels[1][1]
+    # Multi-target matches are sorted by confidence in screen coordinates.
+    best = matches[0]
+    if best[1] > bottom:
+        return best
+    if top < best[1] < bottom and sum(top < y < bottom for _, y in matches) == 1:
+        return best
+    return None
+
+
 def _fusion_field(bounds):
     x1, y1, x2, y2 = bounds
     result = ocr.run(np.asarray(auto.screenshot)[y1:y2, x1:x2])
@@ -2418,7 +2432,10 @@ class Shop:
                 continue
             if list_block:
                 list_view = getattr(auto, "screenshot", None)
-                auto.mouse_drag(list_block[0], list_block[1], drag_time=1, dy=-500)
+                # F9/F11 at 1440p: the thumb remained here before and after
+                # dragging to the top. Still read the labels on a new frame.
+                if not self._fusion_list_bounds() or list_block != (2248, 484):
+                    auto.mouse_drag(list_block[0], list_block[1], drag_time=1, dy=-500)
             points = self._fusion_labels(.85, fresh=True)
             if check_bonus and self._clear_fusion_bonus(previous):
                 previous = None
@@ -2434,9 +2451,15 @@ class Shop:
 
             recipe = None
             below = []
+            bounds = self._fusion_list_bounds()
             # 如果找到能合成的公式饰品，则合成
             for gift in system_gifts:
-                if pos := auto.find_element(gift):
+                if bounds:
+                    matches = auto.find_element(gift, find_type="image_with_multiple_targets", my_crop=bounds)
+                    pos = _fixed_recipe_match(matches, points)
+                else:
+                    pos = auto.find_element(gift)
+                if pos:
                     if pos[1] > dividing_line:
                         below.append(gift.rsplit("/", 1)[-1])
                         continue
