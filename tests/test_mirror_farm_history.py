@@ -219,6 +219,118 @@ def test_shop_credit_verifies_all_four_images_and_counts_only_the_real_segments(
         assert credit.verified_farm_interval(last, following, window, state, earlier=earlier) is None
 
 
+@pytest.mark.parametrize("issue", [
+    "ok", "intermediate", "no_receipt", "weak", "wrong_session", "changed_menu", "weak_menu",
+    "wrong_opening", "crop", "last_crop", "wrong_award", "missing_total", "visible_total", "dim_delta",
+    "partial_panel", "bright_panel", "modal", "wrong_floor", "second_charge", "wrong_lobby",
+    "reordered", "swapped", "second_opening", "other_error", "wrong_next", "wrong_next_opening",
+])
+def test_returned_shop_needs_both_old_menus_and_item_receipt_before_an_empty_entrance_check(
+    tmp_path, monkeypatch, issue,
+):
+    from PIL import Image
+
+    from scripts.ops import farm_chain
+    from scripts.ops import mirror_credit as credit
+
+    first, check, last, final = _quote_run(tmp_path)
+    final.update(outcome="exception:cannotOperateGameError", error_detail="奖励确认后回执仍在，停止重复提交",
+                 pass_coins=30)
+    if issue == "other_error":
+        final["error_detail"] = "无法核实奖励回执，保留当前画面"
+    if issue == "second_charge":
+        final["opening_cost"] = 30
+    write_json(last / "cycle_summary.json", final)
+    _stamp(last / "cycle_summary.json", 402)
+    _stamp(last / "last_progress.json", 395)
+    following = first.parent / "farm_20261216_040000"
+    write_json(following / "last_progress.json", dict(started_at=420))
+    write_json(following / "cycle_summary.json", dict(mode="farm_hard", team=1, outcome="running", start_floor=0,
+                                                    starlight_preset="value", entry_starlight=884, modules_before=109))
+    frames = {}
+
+    def frame(p, at, tokens, *, bright=False):
+        image = Image.new("L", (1280, 720), 18)
+        if bright:
+            image.putpixel((1087, 329), 170)
+        image.save(p)
+        _stamp(p, at)
+        items = [dict(text=t, cx=x/2, cy=y/2, score=.99) for t, x, y in tokens]
+        frames[p] = (items, image.size)
+        return items
+
+    def menu(path, at, value):
+        return frame(path, at, [("西西弗之镜", 1348, 271), ("探索状态", 2243, 220), ("探索前", 2214, 315),
+                                ("进入", 2200, 990), ("星芒", 1800, 326), (value, 2317, 230)])
+
+    def opening(path, at, value):
+        return frame(path, at, [("西西弗的星之恩惠", 495, 89), ("拥有", 1488, 95),
+                                ("可用", 1885, 96), (value, 1670, 98)])
+
+    frame(first / "lobby_before.png", 95, [("114", 922, 1282), ("驾驶席", 1963, 1311)])
+    menu(first / "recover_menu.png", 96, "773" if issue == "changed_menu" else "784")
+    original = menu(first / "recover_empty.png", 101 if issue == "reordered" else 97, "784")
+    if issue == "weak_menu":
+        original[-1]["score"] = .81
+    opening(first / "starlight_entry.png", 105, "783" if issue == "wrong_opening" else "h82")[-1]["score"] = .71
+    frame(last / "reward_offer.png", 396, [
+        ("探索结束奖励", 1280, 244), ("星芒", 994, 873), ("100", 993, 940),
+        ("领取", 1723, 1090), ("-5", 1938, 1090), ("120", 1936, 728)])
+    receipt = last / "reward_pending_total.png"
+    if issue != "no_receipt":
+        received = frame(receipt, 398, [
+            ("探索完成", 474, 257), ("获得奖励", 1281, 503), ("确认", 1311, 944),
+            ("4层[HARD]" if issue == "wrong_floor" else "5层[HARD]", 471, 843),
+            ("总进度", 474, 974), ("90%" if issue == "missing_total" else "100%", 470, 1076),
+            ("119" if issue == "wrong_award" else "120", 1310, 749)], bright=issue == "bright_panel")
+        if issue == "weak":
+            received[-1]["score"] = .5
+        extra = {"partial_panel": ("星芒奖励", 2175, 357), "dim_delta": ("91", 2175, 659),
+                 "visible_total": ("=875", 2040, 962), "modal": ("取消", 1480, 740)}
+        if issue in extra:
+            t, x, y = extra[issue]
+            received.append(dict(text=t, cx=x/2, cy=y/2, score=.4))
+    frame(last / "lobby_after.png", 400, [("108" if issue == "wrong_lobby" else "109", 922, 1282),
+                                         ("驾驶席", 1963, 1311)])
+    if issue == "intermediate":
+        (check / "last_progress.json").touch()
+    if issue == "second_opening":
+        (last / "starlight_entry.png").touch()
+    menu(following / "recover_menu.png", 406, "884")
+    menu(following / "recover_empty.png", 410, "883" if issue == "wrong_next" else "884")
+    opening(following / "starlight_entry.png", 425, "882" if issue == "wrong_next_opening" else "884")
+
+    def ocr(path):
+        if issue == "swapped" and path == receipt:
+            _stamp(first / "recover_menu.png", 97)
+        return frames[path]
+
+    def region(path, box):
+        if path.name == "starlight_entry.png":
+            return ["774"] if (issue, box[0]) in {("crop", 1560), ("last_crop", 1623)} else ["784"]
+        if path == receipt:
+            return ["120"]
+        return ["-5", "领取"] if box[0] == 1530 else ["CLEAR", "5层", "[HARD]"]
+
+    monkeypatch.setattr(credit, "_ocr", ocr)
+    monkeypatch.setattr(credit, "_offer_region", region)
+    window = dict(start=96 if issue == "wrong_session" else 40, end=500)
+    expected = issue in ("ok", "wrong_next", "wrong_next_opening")
+    assert farm_chain.next_launch(final, run_dir=last) is None
+    assert credit.farm_debit_balance(last, final, window["start"]) == (884 if expected else None)
+    if not expected:
+        return
+    state = tmp_path / "proof"
+    result = credit.verified_debit_interval(last, following, window, state, save=True)
+    if issue == "ok":
+        assert result["source"] == first.name and result["cancelled_quote_source"] == check.name
+        assert result["delta"] == 100 and result["opened"] == 105 and result["reopened"] == 425
+        (check / "last_progress.json").touch()
+        assert credit.verified_debit_interval(last, following, window, state) is None
+    else:
+        assert result is None
+
+
 def _farm(tmp_path, monkeypatch):
     first, mid, denied, last = [tmp_path / f"farm_20261216_0{i}0000" for i in range(4)]
     for p in (first, mid, denied, last):

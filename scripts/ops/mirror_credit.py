@@ -77,10 +77,11 @@ def _opening(screen, balance):
             and _field(screen, 1667, 94, 106, 32) == str(balance))
 
 
-def _archived_opening(path, screen, balance):
-    """Offline accounting only. Never replace a numeric reading or authorize game input."""
-    if _opening(screen, balance):
-        return True
+_OWNED_CROPS = ((1560, 60, 1775, 125), (1623, 53, 1725, 131))
+
+
+def _owned_field_visible(path, screen, balance):
+    """Check the anchors and reject numeric conflicts before any cropped reads."""
     items, (width, height) = screen
     if (type(balance) is not int or not 100 <= balance <= 999 or path.is_symlink()
             or height < 720 or abs(width / height - 16 / 9) > .02):
@@ -94,9 +95,18 @@ def _archived_opening(path, screen, balance):
     if len(candidates) != 1:
         return False
     token = candidates[0]
-    if (not 0 < (token.get("score") or 0) < .85 or abs(token["cx"] * 2560 / width - 1667) > 25
-            or not re.fullmatch(r"[A-Za-z][0-9]{2}", token["text"])):
+    return (_opening(screen, balance)
+            or (0 < (token.get("score") or 0) < .85 and abs(token["cx"] * 2560 / width - 1667) <= 25
+                and bool(re.fullmatch(r"[A-Za-z][0-9]{2}", token["text"]))))
+
+
+def _archived_opening(path, screen, balance):
+    """Offline accounting only. Never replace a numeric reading or authorize game input."""
+    if _opening(screen, balance):
+        return True
+    if not _owned_field_visible(path, screen, balance):
         return False
+    width, height = screen[1]
 
     # Full-page OCR read the upright 784 as h82. Use
     # two independent crops of the owned balance, never the available bonus.
@@ -108,7 +118,7 @@ def _archived_opening(path, screen, balance):
     with Image.open(path) as image:
         if image.size != (width, height):
             return False
-        for box in ((1560, 60, 1775, 125), (1623, 53, 1725, 131)):
+        for box in _OWNED_CROPS:
             digits = image.crop(tuple(round(x * height / 1440) for x in box)).convert("RGB")
             if upright_digits(ocr.engine, np.asarray(digits)) != str(balance):
                 return False
@@ -164,12 +174,16 @@ def farm_debit_candidate(summary):
     """A missing or lingering receipt may warrant a balance check, never another claim."""
     before, after = summary.get("modules_before"), summary.get("modules_after")
     start = summary.get("entry_starlight")
+    resume = summary.get("recovery")
+    fresh = not resume and summary.get("start_floor") == 0 and summary.get("opening_cost") == 30
+    shop = (isinstance(resume, dict) and resume.get("farm_quote_hashes") and summary.get("team") == 2
+            and summary.get("start_floor") == 4 and summary.get("opening_cost") == 0
+            and summary.get("error_detail") == _LINGERING_RECEIPT)
     return (summary.get("mode") == "farm_hard" and summary.get("team") in (1, 2)
             and summary.get("starlight_preset") == "value" and summary.get("max_floor") == 5
             and summary.get("outcome") == "exception:cannotOperateGameError"
             and summary.get("error_detail") in ("无法核实奖励回执，保留当前画面", _LINGERING_RECEIPT)
-            and not summary.get("recovery") and summary.get("start_floor") == 0
-            and summary.get("opening_cost") == 30 and type(start) is int and 30 <= start < 1100
+            and (fresh or bool(shop)) and type(start) is int and 30 <= start < 1100
             and summary.get("starlight_after") is None and type(before) is int and type(after) is int
             and before - after == 5 and after >= 10)
 
@@ -186,30 +200,88 @@ def _offer_region(path, box):
                 for i in _run_ocr_on_image(region, quiet=False) if .90 <= (i.get("score") or 0) <= 1]
 
 
+def _debit_origin(run, summary):
+    """Bind the resumed fight to its sole paid opening before using either segment."""
+    from scripts.ops.mirror_farm_history import farm_history
+
+    if not summary.get("recovery"):
+        return run, ()
+    history = farm_history(run, summary)
+    if len(history) != 1 or any((run / f).exists() or (run / f).is_symlink() for f in
+                                ("lobby_before.png", "starlight_entry.png", "reward_after_receipt.png")):
+        raise ValueError("无法核实原商店或存在重复开局和结算证据")
+    first, _ = history[0]
+    old = read_json(first / "cycle_summary.json")
+    if (old.get("opening_cost") != 30 or old.get("start_floor") != 0 or old.get("recovery")
+            or old.get("modules_after") is not None or any(first.glob("reward*.png"))
+            or any((first / f).exists() for f in ("verified_reward.png", "lobby_after.png"))):
+        raise ValueError("原局开销或结算状态不符")
+    extra = (first / "recover_menu.png", first / "recover_empty.png", first / "last_progress.json",
+             first / "cycle_summary.json", run / "recovery.json", run / "resume_before.png")
+    return first, extra
+
+
+def _shop_opening(menus, opening, amount):
+    """Two prior empty menus, the opening labels and two independent owned-balance crops must agree."""
+    from scripts.ops.inspect_screen import classify_screen
+    from scripts.ops.mirror_recovery import empty_menu_value
+
+    for p in menus:
+        items, size = _ocr(p)
+        panel = classify_screen(items)
+        if panel.get("danger_flags") or empty_menu_value(dict(panel, ocr_items=items, image_size=size)) != amount:
+            return False
+    return (_owned_field_visible(opening, _ocr(opening), amount)
+            and all(_offer_region(opening, box) == [str(amount)] for box in _OWNED_CROPS))
+
+
+def _item_only_receipt(page, award, receipt):
+    """A complete item overlay with no star panel can support a probe, never a star credit."""
+    items, (w, h) = award
+    token = _field(page, 1936, 728, 60, 32)
+    if (not re.fullmatch(r"[1-9][0-9]{1,2}", token or "")
+            or _field(award, 1310, 749, 72, 38) != token
+            or any(1920 <= i["cx"] * 2560 / w <= 2430 and 330 <= i["cy"] * 1440 / h <= 1040 for i in items)
+            or _offer_region(receipt, (1210, 705, 1410, 800)) != [token]):
+        return False
+    # Never reinterpret a partially drawn, unreadable star amount as an absent panel.
+    with Image.open(receipt) as image:
+        if image.size != (w, h) or h < 720 or abs(w / h - 16/9) > .02:
+            return False
+        box = tuple(round(x * h / 1440) for x in (2000, 340, 2300, 980))
+        return image.crop(box).convert("L").getextrema()[1] <= 50
+
+
 def farm_debit_balance(run, summary, session_start):
     """Re-read both lobbies and the actual offer. The predicted balance is for comparison only."""
     if not session_start or not farm_debit_candidate(summary):
         return None
     try:
-        files = tuple(run / name for name in ("lobby_before.png", "starlight_entry.png", "last_progress.json",
-                                              "reward_offer.png", "lobby_after.png", "cycle_summary.json"))
+        origin, extra = _debit_origin(run, summary)
+        files = (origin / "lobby_before.png", origin / "starlight_entry.png", run / "last_progress.json",
+                 run / "reward_offer.png", run / "lobby_after.png", run / "cycle_summary.json")
         before, opening, progress, offer, after, report = files
+        files += extra
         receipt = run / "reward_pending_total.png"
         lingering = summary["error_detail"] == _LINGERING_RECEIPT
         if lingering:
             files = (*files, receipt)
         if (run.is_symlink() or any(p.is_symlink() or not p.is_file() for p in files)
                 or (not lingering and (receipt.exists() or receipt.is_symlink()))
-                or any((run / f).exists() for f in ("verified_reward.png", "resume_before.png"))):
+                or (run / "verified_reward.png").exists() or (origin / "resume_before.png").exists()):
             return None
         beat = read_json(progress)
+        started = read_json(origin / "last_progress.json")["started_at"]
         if (read_json(report) != summary or beat.get("floor") != 5
                 or beat.get("modules_before") != summary["modules_before"]
-                or not (session_start <= before.stat().st_mtime <= beat["started_at"]
+                or not (session_start <= before.stat().st_mtime <= started
                         <= opening.stat().st_mtime <= beat["last_progress_at"] <= progress.stat().st_mtime
                         <= offer.stat().st_mtime < after.stat().st_mtime <= report.stat().st_mtime)):
             return None
         fingerprints = [(_digest(p), p.stat().st_mtime_ns) for p in files]
+        if extra and not (before.stat().st_mtime < extra[0].stat().st_mtime < extra[1].stat().st_mtime <= started
+                          and _shop_opening(extra[:2], opening, summary["entry_starlight"])):
+            return None
         page = _ocr(offer)
         delta = _field(page, 994, 940, 85, 30) or ""
         if (not re.fullmatch(r"[+]?[1-9][0-9]{0,2}", delta) or int(delta) > 250
@@ -219,7 +291,7 @@ def farm_debit_balance(run, summary, session_start):
                 or _field(page, 1938, 1090, 50, 38) not in (None, "-5")
                 or sorted(_offer_region(offer, (1530, 1030, 2010, 1150))) != ["-5", "领取"]
                 or _offer_region(offer, (626, 673, 802, 988))[:3] != ["CLEAR", "5层", "[HARD]"]
-                or not _opening(_ocr(opening), summary["entry_starlight"])):
+                or (not extra and not _opening(_ocr(opening), summary["entry_starlight"]))):
             return None
         if lingering:
             # The claim was already sent. Require this run's complete award
@@ -227,17 +299,20 @@ def farm_debit_balance(run, summary, session_start):
             if not offer.stat().st_mtime < receipt.stat().st_mtime < after.stat().st_mtime:
                 return None
             award = _ocr(receipt)
+            stars = (_field(award, 2175, 357, 105, 38) == "星芒奖励"
+                     and _field(award, 2175, 659, 105, 70) in (str(int(delta)), f"+{int(delta)}"))
             if (not _receipt_dialog(*award, pending_total=True)
                     or _field(award, 471, 843, 98, 32) != "5层[HARD]"
-                    or _field(award, 2175, 357, 105, 38) != "星芒奖励"
-                    or _field(award, 2175, 659, 105, 70) not in (str(int(delta)), f"+{int(delta)}")):
+                    or not (stars or (extra and _item_only_receipt(page, award, receipt)))):
                 return None
         for shot, key in ((before, "modules_before"), (after, "modules_after")):
             home = _ocr(shot)
             if (_field(home, 922, 1282, 80, 36) != str(summary[key])
                     or _field(home, 1963, 1311, 70, 35) != "驾驶席"):
                 return None
-        if fingerprints == [(_digest(p), p.stat().st_mtime_ns) for p in files] and read_json(report) == summary:
+        if (read_json(report) == summary and _debit_origin(run, summary) == (origin, extra)
+                and all(not p.is_symlink() for p in files)
+                and fingerprints == [(_digest(p), p.stat().st_mtime_ns) for p in files]):
             return summary["entry_starlight"] + int(delta)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError) as exc:
         logging.warning("无法核对五层报价和扣款，停止交接 %s", exc)
@@ -261,8 +336,9 @@ def verified_debit_interval(run, following, window, state, *, save=False, refuse
         start, end = prior["entry_starlight"], nxt.get("entry_starlight")
         if type(end) is not int or not start < end < 1100:
             return None
-        files = tuple(run / name for name in ("starlight_entry.png", "reward_offer.png", "lobby_before.png",
-                                              "lobby_after.png", "last_progress.json", "cycle_summary.json"))
+        origin, extra = _debit_origin(run, prior)
+        files = (origin / "starlight_entry.png", run / "reward_offer.png", origin / "lobby_before.png",
+                 run / "lobby_after.png", run / "last_progress.json", *extra, run / "cycle_summary.json")
         if prior["error_detail"] == _LINGERING_RECEIPT:
             files = (*files[:-1], run / "reward_pending_total.png", files[-1])
         menu, empty, opening = (following / f for f in ("recover_menu.png", "recover_empty.png", "starlight_entry.png"))
@@ -309,7 +385,8 @@ def verified_debit_interval(run, following, window, state, *, save=False, refuse
                 return None
             if save:
                 write_json(cache, proof)
-        return dict(source=run.name, run=run.name, following=following.name, team=prior["team"], cost=5,
+        return dict(source=origin.name, run=run.name, following=following.name, team=prior["team"], cost=5,
+                    cancelled_quote_source=(prior.get("recovery") or {}).get("cancelled_quote_source"),
                     opened=first, reopened=final, opening=start, closing=end, delta=end-start,
                     first_hash=hashes[0], next_hash=hashes[-1])
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError, RecoveryDenied) as exc:
