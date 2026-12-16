@@ -497,6 +497,74 @@ def _confirmed_stop(run: Path, summary: dict, session_start: float, *, paid: boo
         return False
 
 
+def confirmed_first_boss_loss(run: Path, summary: dict, game: float) -> bool:
+    """Verify the defeat page and the unchanged post-login balance. No reward is inferred."""
+    from scripts.ops.mirror_review import _valid_battle_budget
+
+    try:
+        r = summary["recovery"]
+        amount, stars = summary["modules_before"], summary["entry_starlight"]
+        fight = summary["battle_events"][-1]
+        if (not game or run.is_symlink() or not re.fullmatch(r"farm_\d{8}_\d{6}", run.name)
+                or summary["outcome"] != "hopeless_forfeit_failed" or summary.get("error_detail")
+                or summary["mode"] != "farm_hard" or summary["team"] != 1 or summary["starlight_preset"] != "value"
+                or summary["farm_profile"] != "hollow" or summary["formation_number"] != 9
+                or summary["start_floor"] != 1 or summary["max_floor"] != 1
+                or type(amount) is not int or amount < 10 or summary["modules_after"] != amount
+                or summary.get("modules_consumed") is not None or summary.get("starlight_after") is not None
+                or type(stars) is not int or not 30 <= stars < 1100 or stars != r["entry_starlight"]
+                or not r["confirmed_pack"] or r["hollow_restart"] is not True or r["resumed_scene"] != "mirror_map"
+                or r["landing_game"] != game or r["landing_modules"] != amount or r["team"] != 1 or r["floor"] != 1
+                or fight["floor"] != 1 or fight["stalled"] is not True or fight["exit_scene"] is not None
+                or not _valid_battle_budget(fight) or fight["deadline_reached"] or fight["battle_restarts"] != 4
+                or fight["attempt_advances"] < 1 or fight.get("interrupted_by")
+                or any((run / name).exists() for name in ("verified_reward.png", "reward_pending_total.png",
+                                                          "reward_offer.png", "lobby_stop.png"))):
+            return False
+        files = [run / name for name in ("recover_menu.png", "recover_dialog.png", "recovery.json",
+                                         "last_progress.json", "unverified_receipt.png", "lobby_after.png",
+                                         "cycle_summary.json")]
+        if any(p.is_symlink() or not p.is_file() for p in files):
+            return False
+        hashes = [_digest(p) for p in files]
+        menu, dialog, landed, beat, loss, lobby, report = (p.stat().st_mtime for p in files)
+        h = read_json(files[3])
+        if (read_json(files[2]) != r or read_json(files[-1]) != summary
+                or h["scene"] != "battle" or h["floor"] != 1 or h["modules_before"] != amount
+                or not game <= menu < dialog <= r["confirmed_at"] <= landed <= h["started_at"]
+                  < h["last_progress_at"] <= beat < loss < lobby <= report
+                or beat - h["last_progress_at"] > 2 or report - beat > 120 or lobby - loss > 30):
+            return False
+        if abs(time.mktime(time.strptime(summary["timestamp"], "%Y-%m-%d %H:%M:%S")) - report) > 3:
+            return False
+        for path in files[:2]:
+            page = _ocr(path)
+            if (page[1] != (2560, 1440) or _field(page, 2315, 229, 84, 38) != str(stars)
+                    or _field(page, 2215, 316, 135, 35) != "西西弗之镜第1层"
+                    or _field(page, 2105, 402, 170, 36) != r["confirmed_pack"].replace(" ", "") + "[HARD]"):
+                return False
+        result, after = _ocr(files[4]), _ocr(files[5])
+        blockers = ("战斗胜利", "探索完成", "获得奖励", "购买", "是否", "取消", "放弃", "消耗", "领取", "退出")
+        tip = "当敌人的理智值被消耗至陷入恐慌时，他们将会受到各种"
+        for frame in (result, after):
+            for item in frame[0]:
+                text = item["text"].replace(" ", "")
+                if (frame is result and text == tip and item["score"] >= .95
+                        and abs(item["cx"] - 1926) < 40 and abs(item["cy"] - 749) < 24):
+                    continue
+                if any(word in text for word in blockers):
+                    return False
+        for name, x, y in (("战斗失败", 2130, 331), ("确认", 2295, 1141)):
+            matches = [item for item in result[0] if item["text"].replace(" ", "") == name]
+            if (len(matches) != 1 or not .90 <= matches[0]["score"] <= 1 or _field(result, x, y, 70, 35) != name):
+                return False
+        return (result[1] == after[1] == (2560, 1440) and _field(after, 922, 1282, 80, 36) == str(amount)
+                and _field(after, 1963, 1311, 70, 35) == "驾驶席" and _field(after, 1648, 1322, 70, 35) == "玻璃窗"
+                and hashes == [_digest(p) for p in files])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError, IndexError, OverflowError):
+        return False
+
+
 def confirmed_push_clear(run, summary, session_start):
     """Require the same session's 15F receipt and lobby debit before probing an empty entrance."""
     if not session_start or not push_clear_candidate(summary):

@@ -21,6 +21,93 @@ def _start(amount):
                     ("可用", 1885, 96), ("65", 2019, 93)])
 
 
+@pytest.mark.parametrize("issue", [
+    "ok", "game", "no_restart", "symlink", "victory", "missing", "weak", "prompt", "heading", "receipt",
+    "conflict", "stale", "floor", "expired", "changed", "spend", "active", "changed_after", "wrong_team",
+    "spend_prompt", "moved_tip", "other_tip",
+])
+def test_first_boss_defeat_only_allows_unchanged_empty_entrance(tmp_path, monkeypatch, issue):
+    import time
+
+    from scripts.ops import mirror_recovery as r
+    from scripts.ops import mirror_review
+
+    run = tmp_path / "farm_20261216_090545"
+    run.mkdir()
+    receipt = dict(hollow_restart=True, floor=1, team=1, landing_game=10, landing_modules=113,
+                   entry_starlight=784, resumed_scene="mirror_map", confirmed_pack="当斩之物", confirmed_at=29.)
+    fight = dict(floor=1, stalled=True, deadline_reached=issue == "expired", exit_scene=None,
+                 battle_restarts=0 if issue == "no_restart" else 4, verified_advances=16, attempt_advances=3)
+    summary = dict(mode="farm_hard", team=2 if issue == "wrong_team" else 1, starlight_preset="value",
+                   outcome="hopeless_forfeit_failed", error_detail="", farm_profile="hollow", formation_number=9,
+                   recovery=receipt, modules_before=113, modules_after=112 if issue == "spend" else 113,
+                   modules_consumed=None, entry_starlight=784, starlight_after=None, battle_events=[fight],
+                   max_floor=2 if issue == "floor" else 1, start_floor=1, elapsed_sec=80.,
+                   timestamp=time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(110)))
+    write_json(run / "recovery.json", receipt)
+    write_json(run / "cycle_summary.json", summary)
+    write_json(run / "last_progress.json", dict(floor=1, scene="battle", modules_before=113, started_at=30.,
+                                                last_progress_at=85.))
+    for i, (name, at) in enumerate([("recover_menu.png", 20), ("recover_dialog.png", 25), ("recovery.json", 29),
+                                    ("last_progress.json", 85), ("unverified_receipt.png", 100),
+                                    ("lobby_after.png", 109), ("cycle_summary.json", 110)]):
+        path = run / name
+        path.touch()
+        os.utime(path, (at, at))
+    if issue == "stale":
+        os.utime(run / "unverified_receipt.png", (83, 83))
+    if issue == "symlink":
+        (run / "lobby_after.png").unlink()
+        (run / "lobby_after.png").symlink_to(run / "recover_menu.png")
+    if issue == "receipt":
+        (run / "reward_offer.png").touch()
+    menu = _screen([("784", 2315, 229), ("当斩之物[HARD]", 2105, 402), ("西西弗之镜第1层", 2215, 316)])
+    tip = "当敌人的理智值被消耗至陷入恐慌时，他们将会受到各种"
+    result = _screen([("战斗胜利" if issue == "victory" else "战斗失败", 2130, 331),
+                      (tip + "消耗" if issue == "other_tip" else tip, 1926, 815 if issue == "moved_tip" else 749),
+                      ("确认", 2295, 1141)])
+    if issue == "spend_prompt":
+        result[0].extend(_screen([("消耗狂气", 1000, 700)])[0])
+    if issue == "weak":
+        result[0][0]["score"] = .78
+    if issue == "missing":
+        result[0].pop()
+    if issue == "prompt":
+        result[0].extend(_screen([("购买", 10, 10)])[0])
+    if issue == "heading":
+        menu[0][1]["text"] = "当斩[HARD]"
+    if issue == "conflict":
+        result[0].extend(_screen([("战斗胜利", 1210, 420)])[0])
+    home = _screen([("114" if issue == "changed" else "113", 922, 1282),
+                    ("驾驶席", 1963, 1311), ("玻璃窗", 1648, 1322)])
+    screens = dict(zip(("recover_menu.png", "recover_dialog.png", "unverified_receipt.png", "lobby_after.png"),
+                       (menu, menu, result, home)))
+    monkeypatch.setattr(credit, "_ocr", lambda p: screens[p.name])
+    monkeypatch.setattr(mirror_review, "_valid_battle_budget", lambda e: True)
+    monkeypatch.setattr(r, "current_game_start", lambda: 11 if issue == "game" else 10)
+    if issue == "active":
+        summary["outcome"] = "running"
+    assert not r.loss_candidate(summary)
+    checked = r.recheck_exit_balance(run, summary)
+    if issue == "changed_after":
+        checked["entry_starlight"] = 776
+    if issue != "ok":
+        assert not r.loss_candidate(checked)
+        return
+    assert r.loss_candidate(checked) and not r.loss_candidate(dict(checked))
+    entry = dict(scene="mirror_map", floor_hint=None, image_size=(2560, 1440), source="live_display",
+                 processes=dict(ops_runners=[], limbus=[1]), display_alive=True, ocr_items=_screen([
+                     ("西西弗之镜", 1320, 270), ("探索状态", 2200, 221), ("探索前", 2216, 312),
+                     ("进入", 2270, 1170), ("784", 2317, 230)])[0])
+    assert r.check_empty_entrance(checked, entry) == 784
+    for wrong in (dict(floor_hint=1), dict(ocr_items=entry["ocr_items"] + [dict(text="继续")]),
+                  dict(ocr_items=entry["ocr_items"][:-1] + [dict(text="864", cx=2317, cy=230, score=.99)])):
+        with pytest.raises(r.RecoveryDenied):
+            r.check_empty_entrance(checked, entry | wrong)
+    monkeypatch.setattr(r, "current_game_start", lambda: 20)
+    assert not r.loss_candidate(checked)
+
+
 @pytest.mark.parametrize("case", [
     "ok", "strong", "conflict", "numeric", "low_numeric", "wrong_title", "wrong_anchor", "duplicate",
     "other_size", "symlink", "unreadable", "modal", "bad_prediction", "unrelated", "different",
