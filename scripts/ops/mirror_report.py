@@ -128,12 +128,23 @@ def settlement_timing(run: Path, summary: dict, heartbeat: dict | None = None) -
         return {}
 
 
+def _solo_tap(opening: dict) -> bool:
+    return (opening["ego"] == "空洞" and opening["actions"][:-2]
+            in (["wheel_probe", "hold_attempt", "overclock_tap"],
+                ["opening_turn_only", "wheel_probe", "hold_attempt", "overclock_tap"]))
+
+
 def _opening_frames(opening: dict) -> dict:
     """Only list frames recorded with this submission. No casting inference."""
     from module.expert.hollow_farm import HOLLOW
 
     ego = opening["ego"]
     actions = opening["actions"]
+    tapped = _solo_tap(opening)
+    if "overclock_tap" in actions:
+        if not tapped:
+            return {}
+        actions = [a for a in actions if a != "overclock_tap"]
     if (len(actions) >= 3 and actions[-3] == "hold_attempt" and actions[-1] == "submitted"
             and actions[-2] in ("wheel_open_after_hold", "slot_unchanged")
             and actions.count("hold_attempt") == 1 and "skill_changed" not in actions):
@@ -143,7 +154,7 @@ def _opening_frames(opening: dict) -> dict:
                 return {"hold_frames": expected}
         return {}
     samples = opening.get("playback")
-    if (opening["actions"][-3:] != ["hold_attempt", "skill_changed", "submitted"]
+    if (actions[-3:] != ["hold_attempt", "skill_changed", "submitted"]
             or not isinstance(samples, list) or not 1 <= len(samples) <= 6):
         return {}
     expected = [f"hollow_playback_{ego}_{i}.png" for i in range(6)]
@@ -159,6 +170,8 @@ def _opening_frames(opening: dict) -> dict:
         previous, last = position, elapsed
     result = {"playback": samples}
     allowed = {f"hollow_selection_{name}_{ego}.png" for name in ("assigned", "held")}
+    if tapped:
+        allowed.add(f"hollow_selection_overclock_{ego}.png")
     allowed.update(f"hollow_selection_wheel_{ego}_{i}.png" for i in (0, 1))
     images = opening.get("selection")
     if (isinstance(images, list) and images and all(isinstance(p, str) and p in allowed for p in images)
@@ -328,7 +341,11 @@ def analyze(summary: dict, decisions: list[dict], *, settlement: dict | None = N
                 if missed:
                     notes.append(f"{ego}轮盘未核实目标卡 {missed} 次，这些轮盘未执行卡片长按。")
                 for row in attempts:
-                    if row["actions"][-3:] == ["hold_attempt", "wheel_open_after_hold", "submitted"]:
+                    if _solo_tap(row):
+                        result = {"wheel_open_after_hold": "轮盘仍在", "slot_unchanged": "未检测到下排技能变化",
+                                  "skill_changed": "检测到技能图标变化"}.get(row["actions"][-2], "结果待核")
+                        notes.append(f"第{row['battle']}场{ego}超频预览经两帧核实，点选一次后{result}，施放待核。")
+                    elif row["actions"][-3:] == ["hold_attempt", "wheel_open_after_hold", "submitted"]:
                         notes.append(f"第{row['battle']}场{ego}长按后轮盘仍在，已退出轮盘。")
                     elif row["actions"][-3:] == ["hold_attempt", "slot_unchanged", "submitted"]:
                         notes.append(f"第{row['battle']}场{ego}长按后未检测到下排技能变化。")

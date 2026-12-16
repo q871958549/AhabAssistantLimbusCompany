@@ -678,6 +678,195 @@ def test_ego_unknown_confidence_and_modals_are_not_clickable():
     assert not blocked_ui(rows)
 
 
+def _overclock_panel():
+    import numpy as np
+
+    image = np.zeros((1440, 2560, 3), dtype=np.uint8)
+    for x in (1372, 1810):
+        image[394:762, x:x+9] = (5, 165, 244)
+    image[1015:1024, 1410:1770] = (5, 165, 244)
+    image[387:629, 1450:1690] = (50, 85, 245)
+    image[420:560, 1510:1620] = (210, 232, 255)
+    rows = [dict(text=t, cx=x, cy=y, score=.99) for t, x, y in (
+        ("更多信息", 1733, 285), ("侵蚀概率", 1478, 346), ("表象放射器", 941, 695),
+        ("空洞", 1574, 697), ("OVERCLOCK", 1570, 600), ("[无差别攻击]", 1497, 877),
+        ("随机指定目标", 1501, 908), ("抗性信息", 664, 1130))]
+    return image, rows
+
+
+@pytest.mark.parametrize("case", [
+    "ready", "missing", "low", "duplicate", "owner", "wrong_ego", "misplaced", "duplicate_card", "wrong_slot",
+    "regular", "no_rim", "no_warning", "no_words", "title_only", "small", "prompt", "loss", "no_header",
+])
+def test_overclock_requires_the_same_localized_card_and_highlight(case):
+    from module.expert.hollow_farm import hollow_overclock_target
+
+    frame, rows = _overclock_panel()
+    if case == "missing":
+        rows.pop(4)
+    if case == "low":
+        rows[4]["score"] = .83
+    if case == "duplicate":
+        rows.append(rows[4].copy())
+    if case == "duplicate_card":
+        rows.append(dict(rows[3], cx=815))
+    if case == "owner":
+        rows[2]["text"] = "乌瞰刀"
+    if case == "wrong_ego":
+        rows[3]["text"] = FELL_BULLET
+    if case == "misplaced":
+        rows[4]["cx"] = 620
+    if case == "regular":
+        rows[3]["text"] = "空洞(le trou)"
+    if case == "no_rim":
+        frame[:, 1810:1820] = 0
+    if case == "no_warning":
+        frame[380:630, 1440:1710] = 0
+    if case == "no_words":
+        frame[380:630, 1440:1710] = (20, 30, 250)
+    if case == "title_only":
+        rows.pop(5)
+    if case == "small":
+        frame = frame[::2, ::2]
+    if case in ("prompt", "loss"):
+        rows.append(dict(rows[-1], text="确认" if case == "prompt" else "资源不足"))
+    if case == "no_header":
+        rows.pop(1)
+    before = (1518, 420) if case == "wrong_slot" else (1572, 420)
+    assert hollow_overclock_target(frame, rows, before) == ((1574, 420) if case == "ready" else None)
+
+
+@pytest.mark.parametrize("case", [
+    "changed", "same", "held", "missing", "prompt", "shifted", "unverified", "wrong_ego", "unclosed", "reused",
+    "late", "stopped", "refused",
+])
+def test_solo_overclock_selects_once_only_on_two_recent_matching_frames(monkeypatch, case):
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    import module.automation
+    from tasks.mirror import hollow_farm as trial
+
+    held, rows = _overclock_panel()
+    fresh = held if case == "reused" else held.copy()
+    later = [row.copy() for row in rows]
+    if case == "shifted":
+        later[3]["cx"] += 10
+    if case == "prompt":
+        later.append(dict(later[-1], text="确认"))
+    if case == "unverified":
+        later.pop(4)
+    after = np.zeros_like(held)
+    if case == "changed":
+        after[1090:1190, 1156:1256] = 210
+    frames = iter([None if case == "missing" else fresh, held.copy() if case == "unclosed" else after])
+    clicks, notes = [], []
+    def stop():
+        if case == "stopped":
+            raise InterruptedError
+
+    monkeypatch.setattr(module.automation, "auto", SimpleNamespace(
+        check_stop=stop, mouse_click=lambda x, y: clicks.append((x, y)) or case != "refused"))
+    monkeypatch.setattr(trial.time, "sleep", lambda *_: None)
+    if case == "late":
+        now = iter([10., 13.])
+        monkeypatch.setattr(trial, "time", SimpleNamespace(monotonic=lambda: next(now)))
+    ctrl = trial.HollowFarm(lambda f: rows if f is held else later,
+                            lambda act, *a: notes.append(act), lambda *_: True)
+    ctrl.ego = FELL_BULLET if case == "wrong_ego" else HOLLOW
+    ctrl._opening = {"actions": ["wheel_probe", "hold_attempt"]}
+    battle = SimpleNamespace(_safe_color_screenshot=lambda retries: next(frames),
+                             _is_ego_wheel_open=lambda f: (case == "unclosed", ""))
+    if case in ("missing", "prompt", "shifted", "unverified", "reused", "late", "stopped", "refused"):
+        with pytest.raises(InterruptedError if case == "stopped" else trial.TrialStopped):
+            ctrl._select_overclock(battle, held, rows, (1572, 420), 1)
+        assert clicks == ([(1574, 420)] if case == "refused" else []) and not notes
+    elif case in ("held", "wrong_ego"):
+        assert ctrl._select_overclock(battle, held, rows, (1572, 420), 2 if case == "held" else 1) is None
+        assert not clicks
+    else:
+        result = ctrl._select_overclock(battle, held, rows, (1572, 420), 1)
+        assert clicks == [(1574, 420)] and notes == ["overclock_tap"]
+        assert result is not held and result is not fresh
+        assert "skill_changed" not in notes
+
+
+@pytest.mark.parametrize("case", ["changed", "same", "open", "modal", "missing", "unverified"])
+def test_solo_preview_in_fight_requires_its_own_result_before_chaining(monkeypatch, case):
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    import module.automation
+    from module import expert
+    from scripts.ops.mirror_report import analyze
+    from tasks.mirror import hollow_farm as trial
+
+    held, rows = _overclock_panel()
+    fresh, wheel = held.copy(), np.zeros_like(held)
+    initial, assigned, result, ready = [wheel.copy() for _ in range(4)]
+    normal = [dict(r) for r in rows[:4]]
+    normal[3]["text"] = "空洞(le trou)"
+    if case == "changed":
+        result[1090:1190, 1156:1256] = 192
+    if case == "missing":
+        result = None
+    elif case == "unverified":
+        fresh = wheel.copy()
+    shots = iter([initial, assigned, wheel, held, fresh, result, ready])
+    actions, keys, holds, clicks, closed, chained = [], [], [], [], [], []
+
+    def read(frame):
+        if frame is wheel or (frame is fresh and case == "unverified"):
+            return normal
+        if frame is result and case == "modal":
+            return [*rows, dict(rows[-1], text="确认")]
+        return rows
+
+    monkeypatch.setattr(module.automation, "auto", SimpleNamespace(
+        check_stop=lambda: None, mouse_click=lambda *xy: clicks.append(xy) or True, key_press=keys.append))
+    monkeypatch.setattr(trial.time, "sleep", lambda *_: None)
+    battle = SimpleNamespace(
+        _safe_color_screenshot=lambda retries: next(shots),
+        _fielded_layout=lambda f: [True],
+        _compact_lit_gear=lambda *a, **kw: (1350, 1121),
+        _LATTICE_CENTER_1440=1206.5, _LATTICE_PITCH_1440=162.125, _SLOT_PORTRAIT_Y_1440=1305,
+        _long_press_portrait=lambda *args: holds.append(args),
+        _is_ego_wheel_open=lambda f: (f is held or (f is result and case in ("open", "modal")), ""),
+        _dismiss_ego_wheel_if_open=lambda f, *a, **kw: closed.append(f is result),
+        _ensure_ego_slot_chained=lambda *a: chained.append(True))
+    monkeypatch.setattr(expert, "extreme_battle", battle, raising=False)
+    ctrl = trial.HollowFarm(read, lambda act, *a: actions.append(act), lambda *a: True)
+    ctrl.floor, ctrl.ego, ctrl._prepared = 2, HOLLOW, True
+    ctrl.start_battle()
+    budget = SimpleNamespace(last_marker=(1, 1, 1))
+    if case in ("modal", "missing", "unverified"):
+        with pytest.raises(trial.TrialStopped):
+            ctrl.play_turn(budget)
+        assert keys == ["p"] and not closed
+    else:
+        assert ctrl.play_turn(budget) and keys == ["p", "enter"]
+        ctrl.sample_playback(ready, budget=budget)
+        opening = ctrl.opening_for(budget)
+        summary = dict(mode="farm_hard", outcome="completed", farm_profile="hollow", lineup_actions=[],
+                       battle_events=[dict(floor=2, elapsed_sec=90., farm_opening=opening)])
+        report = analyze(summary, [])
+        row = report["farm_trial"]["openings"][0]
+        assert any("超频预览" in s and "施放待核" in s for s in report["review"])
+        assert closed == ([True] if case == "open" else [])
+        if case == "changed":
+            assert "hollow_selection_overclock_空洞.png" in row["selection"] and len(row["playback"]) == 1
+        else:
+            assert "playback" not in row and len(row["hold_frames"]) == 3
+        opening["actions"].insert(1, "overclock_tap")
+        invalid = analyze(summary, [])["farm_trial"]["openings"][0]
+        assert not {"hold_frames", "playback", "selection"} & invalid.keys()
+    assert not ctrl.play_turn(budget)
+    assert len(holds) == 2 and clicks == ([] if case == "unverified" else [(1574, 420)])
+    assert chained == ([True] if case == "changed" else [])
+
+
 def test_same_turn_is_not_overclocked_twice():
     from module.expert.hollow_farm import first_attempt
 

@@ -18,6 +18,7 @@ from module.expert.hollow_farm import (
     blocked_ui,
     exact_ego_target,
     first_attempt,
+    hollow_overclock_target,
     lineup_plan,
     order_for,
     retain_after_miss,
@@ -351,6 +352,37 @@ class HollowFarm:
         self._opening["actions"].append(action)
         self.record(action, self.floor, self.ego)
 
+    def _select_overclock(self, battle: Any, held: np.ndarray, rows: list[dict],
+                          before: tuple[int, int], width: int) -> np.ndarray | None:
+        """Holding may only preview the overclock. Never tap a normal card or retry this input."""
+        from module.automation import auto
+
+        if self.ego != HOLLOW or width != 1:
+            return None
+        target = hollow_overclock_target(held, rows, before)
+        if target is None:
+            return None
+        started = time.monotonic()
+        fresh = battle._safe_color_screenshot(retries=1)
+        if fresh is None or fresh is held or np.shares_memory(fresh, held):
+            raise TrialStopped("空洞超频预览缺少新画面，未点选")
+        check = hollow_overclock_target(fresh, self.read(fresh), before)
+        if check is None or abs(check[0] - target[0]) > 4:
+            raise TrialStopped("空洞超频预览或位置改变，未点选")
+        auto.check_stop()
+        # Local 1440p verification took 0.6–1.1 s. Never act on a delayed
+        # recognition or a frame that waited through a pause.
+        if time.monotonic() - started > 2.5:
+            raise TrialStopped("空洞超频复核超时，未点选")
+        if auto.mouse_click(*check) is not True:
+            raise TrialStopped("空洞超频点选未确认，禁止重复点击")
+        self._note("overclock_tap")
+        time.sleep(.4)
+        result = battle._safe_color_screenshot(retries=1)
+        if result is None:
+            raise TrialStopped("点选空洞超频后未取得战斗画面，禁止重复点击")
+        return result
+
     def _play_opening(self, budget: Any) -> bool:
         from module.automation import auto
         from module.expert import extreme_battle as battle
@@ -429,11 +461,20 @@ class HollowFarm:
             if after is None:
                 raise TrialStopped("长按后未获得画面")
             if battle._is_ego_wheel_open(after)[0]:
-                if blocked_ui(self.read(after)):
+                panel = self.read(after)
+                if blocked_ui(panel):
                     raise TrialStopped("长按后出现未核实提示")
-                self._unverified_hold("wheel_open_after_hold", index, current)
-                battle._dismiss_ego_wheel_if_open(after, 1.0, known_open=True)
-                break
+                picked = self._select_overclock(battle, after, panel, target, width)
+                if picked is not None:
+                    self._stills[f"overclock_{self.ego}"] = after
+                    after = picked
+                    self._stills[f"held_{self.ego}"] = after
+                if picked is None or battle._is_ego_wheel_open(after)[0]:
+                    if picked is not None and blocked_ui(self.read(after)):
+                        raise TrialStopped("空洞选取后出现未核实提示，保留现场")
+                    self._unverified_hold("wheel_open_after_hold", index, current)
+                    battle._dismiss_ego_wheel_if_open(after, 1.0, known_open=True)
+                    break
             if battle._fielded_layout(after) != layout:
                 raise TrialStopped("长按后未确认原战斗栏")
             # A changed skill graphic is evidence of a change, never proof of corrosion or damage.

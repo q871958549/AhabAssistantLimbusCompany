@@ -1,6 +1,8 @@
 """Pure rules for the optional Hollow / Fell Bullet Hard 5 lineup."""
 from __future__ import annotations
 
+import numpy as np
+
 HOLLOW = "空洞"
 FELL_BULLET = "凶弹"
 BOSS_PAIR = "浮士德与李箱"
@@ -126,6 +128,38 @@ def exact_ego_target(rows: list[dict], ego: str) -> tuple[int, int] | None:
     if len(base) != 1 or len(named) != 1 or abs(base[0] - named[0]) < 270:
         return None
     return named[0], 420
+
+
+def hollow_overclock_target(frame: np.ndarray, rows: list[dict], before: tuple[int, int]) -> tuple[int, int] | None:
+    """Identify the post-hold red Hollow card, never its regular or dimmed face."""
+    if (not isinstance(frame, np.ndarray) or frame.shape != (1440, 2560, 3) or frame.dtype != np.uint8
+            or blocked_ui(rows) or before[1] != 420):
+        return None
+    target = exact_ego_target(rows, HOLLOW)
+    if not target or abs(target[0] - before[0]) > 20 or abs(target[0] - 1574) > 48:
+        return None
+    x = target[0]
+    # At 1440p the post-hold title loses "(le trou)" and the attack
+    # description replaces the old unclashable description below it.
+    for label, dx, y in (("表象放射器", -633, 695), (HOLLOW, 0, 697), ("OVERCLOCK", -4, 600),
+                         ("[无差别攻击]", -77, 877), ("随机指定目标", -73, 908), ("抗性信息", -910, 1130)):
+        tokens = [r for r in rows if r["text"].replace(" ", "") == label]
+        if (len(tokens) != 1 or not .90 <= (tokens[0].get("score") or 0) <= 1
+                or abs(tokens[0]["cx"] - x - dx) > 30 or abs(tokens[0]["cy"] - y) > 14):
+            return None
+    if not any(r["text"] == "侵蚀概率" and abs(r["cx"] - x + 96) <= 25
+               and abs(r["cy"] - 346) <= 12 and .90 <= (r.get("score") or 0) <= 1 for r in rows):
+        return None
+    # The live panel had 42–57% orange along each rim and a red warning
+    # with 30% pale lettering. The original blue card had no such rim.
+    for band in (frame[394:762, x-208:x-186], frame[394:762, x+230:x+252], frame[1011:1027, x-164:x+196]):
+        b, g, r = band.transpose(2, 0, 1)
+        if ((r > 208) & (g > 105) & (g < 230) & (b < 98)).mean() < .22:
+            return None
+    b, g, r = frame[387:629, x-124:x+116].astype(np.int16).transpose(2, 0, 1)
+    red = (r > 175) & (r > g+46) & (r > b+48)
+    pale = (r > 190) & (g > 160) & (b > 149)
+    return target if red.mean() > .35 and pale.mean() > .12 else None
 
 
 def blocked_ui(rows: list[dict]) -> bool:
