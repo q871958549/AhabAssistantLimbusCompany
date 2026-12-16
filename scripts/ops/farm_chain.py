@@ -244,7 +244,9 @@ def follow(run_dir, stamp):
     while True:
         original = read_json(run_dir / "cycle_summary.json")
         summary = recovery.recheck_exit_balance(run_dir, original)
-        if summary.get("outcome") in {"stopped_low_modules", "lobby_ocr_failed", "recovery_denied", "hollow_unverified"}:
+        controls = recovery.unassigned_hollow_stop(summary)
+        if (summary.get("outcome") in {"stopped_low_modules", "lobby_ocr_failed", "recovery_denied"}
+                or (summary.get("outcome") == "hollow_unverified" and not controls)):
             _emit(f"保留现场 {run_dir.name} {summary.get('outcome')} {summary.get('error_detail') or ''}")
             return 0
         after_clear = (push_clear_candidate(summary)
@@ -275,7 +277,7 @@ def follow(run_dir, stamp):
             # entrance twice before initiating a different team.
             plan = ("farm_hard", 3 - summary["team"])
             resume_args = ["--check-after-clear" if after_clear else "--check-after-loss", str(run_dir)]
-        if summary.get("outcome") in recovery.INTERRUPTED or recovery.skipped_skill_quote(summary):
+        if controls or summary.get("outcome") in recovery.INTERRUPTED or recovery.skipped_skill_quote(summary):
             try:
                 info = recovery.checkpoint(run_dir, "farm_hard", summary.get("team"), "value")
             except recovery.RecoveryDenied as exc:
@@ -283,13 +285,22 @@ def follow(run_dir, stamp):
                 return 0
             plan = ("farm_hard", info["team"])
             resume_args = ["--recover-from", str(run_dir)]
-            if not recover_game_if_lost(stamp):
+            if not controls and not recover_game_if_lost(stamp):
                 _emit("已暂停、游戏未就绪或已有其他控制程序")
                 return 0
         fresh = not resume_args or after_clear or debit_balance is not None
         with (loop.LOOP_DIR / "loop.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            if free_lobby(stamp):
+            if controls:
+                # No lobby, inputs or relaunch. The locked child must match
+                # two fresh frames to the original unassigned battle.
+                game = recovery.current_game_start()
+                if (not game or game > info["started_at"] or not info.get("hollow_controls")
+                        or not still_authorized(stamp) or not loop._runner_slot_available()
+                        or loop.wd.scan_procs()[0]):
+                    _emit("原游戏或控制权已变化，保留九队现场")
+                    return 0
+            elif free_lobby(stamp):
                 # A fresh run reconciles interrupted EXP/Thread charges before
                 # converting stamina. A separate top-up would hide that debit.
                 if not (fresh and daily_schedule.enabled() and daily_schedule.DailyPlan().status() == "pending"):

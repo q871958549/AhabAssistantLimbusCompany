@@ -2730,16 +2730,23 @@ def _compact_lit_gear(
 
 def _opening_assignment_visible(frame: np.ndarray | None, width: int) -> bool:
     """Before Win Rate the hub can be dark. Verify the card edge and both labels at 1440p."""
-    from module.expert.screen_state import _match_template_presence
+    from module.expert.screen_state import _get_template, _match_template_presence
 
     if (width not in (1, 2) or frame is None or frame.shape != (1440, 2560, 3)
             or _fielded_bar(frame) != (width, width)):
         return False
     x = 1534 + (width - 3) * 76
-    card = _match_template_presence(
-        frame, "assets/images/default/share/battle/win_rate_card.png",
-        threshold=.8, roi=(x + 90, 1040, x + 140, 1216),
-    )[2]
+    asset = "assets/images/default/share/battle/win_rate_card.png"
+    _, score, card = _match_template_presence(frame, asset, threshold=.8, roi=(x + 90, 1040, x + 140, 1216))
+    if not card and width == 1 and score >= .75:
+        # The cyan forest shows through the edge. Verify the red channel
+        # at the exact solo anchor, then still require both gold labels and OCR.
+        template = _get_template(asset)
+        edge = frame[1053:1202, x+100:x+128]
+        if (template is not None and template.shape == edge.shape
+                and cv2.matchTemplate(edge, template, cv2.TM_CCOEFF_NORMED)[0, 0] >= .75
+                and cv2.matchTemplate(edge[:, :, 2], template[:, :, 2], cv2.TM_CCOEFF_NORMED)[0, 0] >= .91):
+            card = (x + 114, 1127)
     if not card:
         return False
     gold = cv2.inRange(frame[1050:1210, x+127:x+225], (50, 135, 207), (181, 232, 255))

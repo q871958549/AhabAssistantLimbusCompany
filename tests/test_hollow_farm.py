@@ -768,6 +768,158 @@ def test_unassigned_opening_only_accepts_anchored_buttons_before_win_rate(monkey
     assert not eb._opening_assignment_visible(frame, width)
 
 
+@pytest.mark.parametrize("case", ["ok", "no_red", "weak", "moved", "wrong_label", "two"])
+def test_solo_forest_requires_both_control_labels_and_a_fixed_red_edge(monkeypatch, case):
+    import numpy as np
+
+    from module.expert import extreme_battle as eb
+    from module.expert import screen_state as ss
+
+    width = 2 if case == "two" else 1
+    x = 1382 if width == 1 else 1458
+    frame = _opening_frame(width)
+    frame[1010:1220, x-100:x+95] = 0
+    card = ss._get_template("assets/images/default/share/battle/win_rate_card.png").copy()
+    if case == "no_red":
+        card[:, :, 2] = np.flipud(card[:, :, 2])
+    left = x + (110 if case == "moved" else 100)
+    frame[1053:1202, left:left+28] = card
+    monkeypatch.setattr(ss, "_match_template_presence", lambda *a, **kw: (False, .72 if case == "weak" else .773, None))
+    words = ["胜率", "伤害" if case != "wrong_label" else "确认"]
+    monkeypatch.setattr(ss, "_safe_ocr", lambda _: (words, [(95, 90), (94, 170)]))
+    assert eb._opening_assignment_visible(frame, width) is (case == "ok")
+    assert eb._compact_lit_gear(frame, 1., opening_slots=width) is None
+
+
+@pytest.mark.parametrize("case", [
+    "ok", "after_key", "progress", "changed_turn", "two", "prior_resume", "other_profile", "other_team",
+    "floor", "lost_roster", "fee", "missing", "early", "late", "wrong_node", "bad_count", "different_ego",
+])
+def test_solo_resume_only_from_original_pre_input_guard(tmp_path, monkeypatch, case):
+    import os
+
+    from scripts.ops import mirror_recovery as r
+    from scripts.ops.mirror_decisions import DecisionLedger
+    from scripts.ops.mirror_state import write_json
+    from tasks.mirror.hollow_farm import HollowFarm, TrialStopped
+
+    source = tmp_path / "farm_check"
+    ledger = DecisionLedger(source)
+    ledger.record(1, "pack", refresh=False, candidate="当斩")
+    ledger.record(1, "pack_exit", title="当斩", left_screen=True)
+    ledger.record(1, "route", direction="M", available={"M": "boss"}, path=["boss"])
+    ledger.record(1, "route_click", clicked=case != "wrong_node")
+    roster = dict(attempt=1, wave=1, first_turn=1, last_turn=1, first_visible=1, last_visible=1)
+    opening = dict(ego=HOLLOW, floor=1, actions=["bar_unconfirmed"])
+    event = dict(floor=1, progress_updates=0, last_wave_turn=[1, 1, 1], recent_wave_turns=[[1, 1, 1]],
+                 verified_advances=0, battle_restarts=0, exit_scene=None, deadline_reached=False,
+                 stalled=False, interrupted_by="hollow_unverified", wave_rosters=[roster], farm_opening=opening)
+    actions = [dict(action="roster_verified", floor=0, ego=None),
+               dict(action="retained", floor=1, ego=HOLLOW), dict(action="bar_unconfirmed", floor=1, ego=HOLLOW)]
+    s = dict(outcome="hollow_unverified", error_detail="困五首回合未确认胜率和伤害按钮，保留当前画面",
+             mode="farm_hard", team=1, formation_number=9, farm_profile="hollow", gift_systems=["poise", "sinking"],
+             start_floor=0, max_floor=1, modules_before=119, starlight_preset="value", entry_starlight=784,
+             battle_events=[event], lineup_actions=actions)
+    h = dict(floor=1, scene="battle", detail="floor 1", started_at=101, last_touch_at=108,
+             last_progress_at=107, modules_before=119)
+    if case == "after_key":
+        opening["actions"].insert(0, "wheel_probe")
+    if case == "progress":
+        event["progress_updates"] = 1
+    if case == "changed_turn":
+        event["last_wave_turn"][-1] = 2
+    if case == "two":
+        roster["last_visible"] = 2
+    if case == "different_ego":
+        opening["ego"] = FELL_BULLET
+    if case == "lost_roster":
+        actions.pop(0)
+    s.update({"prior_resume": dict(recovery={"attempt": 1}), "other_profile": dict(farm_profile="default"),
+              "other_team": dict(team=2), "floor": dict(max_floor=2), "fee": dict(modules_after=114),
+              "bad_count": dict(modules_before=9)}.get(case, {}))
+    write_json(source / "cycle_summary.json", s)
+    write_json(source / "last_progress.json", h)
+    for name, stamp in (("lobby_before.png", 100), ("hollow_roster_verified.png", 102),
+                        ("starlight_entry.png", 103), ("floor_decisions.json", 106), ("last_progress.json", 108),
+                        ("hollow_controls_空洞.png", 105 if case == "early" else 110),
+                        ("cycle_summary.json", 200 if case == "late" else 111)):
+        path = source / name
+        path.touch()
+        os.utime(path, (stamp, stamp))
+    if case == "missing":
+        (source / "hollow_controls_空洞.png").unlink()
+    if case != "ok":
+        with pytest.raises(r.RecoveryDenied):
+            r.checkpoint(source, "farm_hard", 1, "value")
+        return
+    info = r.checkpoint(source, "farm_hard", 1, "value")
+    assert info["hollow_controls"] and info["last_wave_turn"] == [1, 1, 1]
+    trial = HollowFarm(None, None, None)
+    with pytest.raises(TrialStopped):
+        trial.restore_unassigned(info)
+    trial.restore_unassigned(dict(info, resumed_scene="battle"))
+    trial.start_battle()
+    assert trial.ego == HOLLOW and trial._fresh_opening
+    trial.start_battle()
+    assert not trial._fresh_opening
+
+
+@pytest.mark.parametrize("issue", [
+    "none", "other_game", "owner", "busy", "other_board", "same_file", "wrong_wave", "stale", "new_run",
+    "different_report", "missing_roster", "wrong_modules", "other_display",
+])
+def test_solo_recovery_requires_two_new_matching_boards_and_same_game(tmp_path, monkeypatch, issue):
+    from types import SimpleNamespace
+
+    import cv2
+
+    from module.expert import hollow_farm
+    from scripts.ops import mirror_credit
+    from scripts.ops import mirror_recovery as r
+
+    src, out = tmp_path / "farm_01", tmp_path / "farm_03"
+    src.mkdir()
+    out.mkdir()
+    if issue == "new_run":
+        (tmp_path / "farm_02").mkdir()
+    if issue == "same_file":
+        (out / "recover_battle_2.png").touch()
+    info = dict(hollow_controls=True, source=src.name, started_at=50., interrupted_at=80., modules_before=119)
+    initial = dict(source="live_display", display_alive=True, scene="battle", ocr_items=[],
+                   processes=dict(limbus=[dict(pid=1)], ops_runners=[]))
+    calls = []
+
+    def inspect(**kw):
+        calls.append(kw["save_path"])
+        if len(calls) == 2:
+            if issue == "owner":
+                return dict(initial, processes=dict(limbus=[dict(pid=1)], ops_runners=[2])), 0
+            if issue == "busy":
+                return dict(initial, danger_flags=["unknown"]), 0
+            if issue == "wrong_wave":
+                return dict(initial, wave_hint="WAVE 2/2"), 0
+        return initial, 0
+
+    monkeypatch.setattr(r, "time", SimpleNamespace(time=lambda: 2000. if issue == "stale" else 99.))
+    monkeypatch.setattr(r, "current_game_start", lambda **kw: 51. if issue == "other_game" and calls else 10.)
+    monkeypatch.setattr(r, "inspect_screen", inspect)
+    monkeypatch.setattr(r, "checkpoint", lambda *a: {} if issue == "different_report" else info)
+    monkeypatch.setattr(mirror_credit, "_ocr", lambda p: ([], (2560, 1440)))
+    monkeypatch.setattr(mirror_credit, "_field", lambda _, x, *a: (
+        "驾驶席" if x == 1963 else "118" if issue == "wrong_modules" else "119"))
+    monkeypatch.setattr(hollow_farm, "roster_matches", lambda rows, deployment: deployment and issue != "missing_roster")
+    monkeypatch.setattr(cv2, "imread", lambda p: p)
+    monkeypatch.setattr(r, "_unassigned_solo_frame", lambda *a: not (issue == "other_board" and len(calls) == 2))
+    try:
+        ok = r.verify_hollow_controls(src, info, initial, out, ":1" if issue == "other_display" else ":2")
+    except r.RecoveryDenied:
+        ok = False
+    assert ok is (issue == "none")
+    assert len(calls) <= 2
+    if ok:
+        assert len(set(calls)) == 2
+
+
 @pytest.mark.parametrize("stage", ["before", "after"])
 def test_unknown_opening_controls_stop_without_falling_through_to_a_second_assignment(monkeypatch, stage):
     import sys

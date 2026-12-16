@@ -345,6 +345,60 @@ def _paused_skill_stop(source, s, h):
         return None
 
 
+def unassigned_hollow_stop(summary):
+    """Only this guard runs before Win Rate, wheel opening and turn submission."""
+    return (summary.get("outcome") == "hollow_unverified"
+            and summary.get("error_detail") == "困五首回合未确认胜率和伤害按钮，保留当前画面"
+            and summary.get("farm_profile") == "hollow" and summary.get("formation_number") == 9
+            and summary.get("mode") == "farm_hard" and summary.get("team") == 1
+            and summary.get("starlight_preset") == "value" and not summary.get("recovery")
+            and summary.get("start_floor") == 0 and summary.get("max_floor") == 1)
+
+
+def _unassigned_hollow_checkpoint(source, s, h):
+    from scripts.ops.mirror_credit import _digest
+    from scripts.ops.mirror_decisions import compact_decisions
+
+    try:
+        events, actions = s["battle_events"], s["lineup_actions"]
+        last = events[-1]
+        opening = last["farm_opening"]
+        last_action = actions[-1]
+        route = compact_decisions(source)[-1]["last_route"]
+        before, stars = s["modules_before"], s["entry_starlight"]
+        if (h["scene"] != "battle" or h["floor"] != 1 or h["detail"] != "floor 1"
+                or type(before) is not int or before < 10 or before != h["modules_before"]
+                or type(stars) is not int or not 30 <= stars < 1100 or s.get("modules_after") is not None
+                or s.get("modules_consumed") is not None or s.get("starlight_after") is not None
+                or s["gift_systems"] != ["poise", "sinking"] or not _selected_pack(source, 1)
+                or route.get("path") != ["boss"] or route.get("enter_clicked") is not True
+                or route["available"].get(route["direction"]) != "boss"
+                or actions[0] != dict(action="roster_verified", floor=0, ego=None)
+                or actions[-2] not in [dict(action=k, floor=1, ego="空洞") for k in ("retained", "formed")]
+                or last_action != dict(action="bar_unconfirmed", floor=1, ego="空洞")
+                or last["floor"] != 1 or last["interrupted_by"] != "hollow_unverified"
+                or last["progress_updates"] != 0 or last["last_wave_turn"] != [1, 1, 1]
+                or last["recent_wave_turns"] != [[1, 1, 1]] or last.get("unconfirmed_wave_turn")
+                or last["verified_advances"] != 0 or last["battle_restarts"] != 0 or last["exit_scene"]
+                or last["deadline_reached"] or last["stalled"]
+                or last["wave_rosters"] != [dict(attempt=1, wave=1, first_turn=1, last_turn=1,
+                                                first_visible=1, last_visible=1)]
+                or opening["actions"] != ["bar_unconfirmed"] or opening["ego"] != "空洞" or opening["floor"] != 1):
+            return None
+        files = [source / name for name in ("lobby_before.png", "hollow_roster_verified.png", "starlight_entry.png",
+                                            "floor_decisions.json", "last_progress.json", "hollow_controls_空洞.png",
+                                            "cycle_summary.json")]
+        if source.is_symlink() or any(p.is_symlink() or not p.is_file() for p in files):
+            return None
+        lobby, roster, entry, routes, beat, board, report = (p.stat().st_mtime for p in files)
+        if not (lobby <= h["started_at"] <= roster <= entry <= routes <= h["last_touch_at"] <= beat
+                <= board <= report <= beat + 30 and h["started_at"] <= h["last_progress_at"] <= beat):
+            return None
+        return dict(interrupted_at=report, controls_hashes=[_digest(p) for p in files])
+    except (KeyError, TypeError, ValueError, AttributeError, OSError, IndexError):
+        return None
+
+
 def _checkpoint_from(source, mode, team, preset, s, h):
     floor = h.get("floor")
     origin = {}
@@ -359,6 +413,13 @@ def _checkpoint_from(source, mode, team, preset, s, h):
     marker = (h.get("battle") or {}).get("last_wave_turn")
     if s.get("outcome") == "stuck_repeated_battle":
         s, panel, marker = _stalled_battle_interruption(source, s, h)
+    if unassigned_hollow_stop(s):
+        proof = _unassigned_hollow_checkpoint(source, s, h)
+        if not proof:
+            raise RecoveryDenied("未核实九队首领战在首次操作前停止")
+        s = dict(s, interrupted_at=proof["interrupted_at"])
+        origin = {}
+        panel, marker = "hollow_controls", [1, 1, 1]
     if s.get("outcome") == SKILL_REFUSAL and mode == "endless_15f":
         origin = _reload_origin(source, s, h) or {}
         s = s | origin
@@ -446,6 +507,7 @@ def _checkpoint_from(source, mode, team, preset, s, h):
         **({"event_stop": True} if event_stop else {}),
         **shop,
         **({panel: True} if panel else {}),
+        **({"controls_hashes": proof["controls_hashes"]} if panel == "hollow_controls" else {}),
         **({"crab_hp": s["crab_hp"]} if panel == "crab_stop" else {}),
         **({"opening_source": origin["opening_source"]} if origin else {}),
         **({"skill_balance": s["floor_decisions"][-1]["shops"][-1]["skill_refusal"]["before"]}
@@ -2458,6 +2520,66 @@ def _battle_hud(path, *, pending_retry=False):
             or not re.fullmatch(r"[1-9]/[1-9]", fraction)):
         return None
     return f"WAVE {fraction}", int(number)
+
+
+def _unassigned_solo_frame(frame, reference):
+    """Require the same unlit first turn, portrait, skill, target and resources."""
+    import cv2
+    import numpy as np
+
+    from module.expert import extreme_battle as battle
+
+    if (frame is None or frame.shape != (1440, 2560, 3) or reference is None
+            or reference.shape != frame.shape or not battle._opening_assignment_visible(frame, 1)
+            or battle._compact_lit_gear(frame, 1., opening_slots=1)
+            or battle._read_wave_turn(frame, 1.) != ("1/1", "1") or battle._is_ego_wheel_open(frame)[0]):
+        return False
+    for x1, y1, x2, y2 in ((1150, 1250, 1260, 1370), (1160, 1100, 1260, 1190),
+                           (1460, 1040, 1660, 1220), (1910, 687, 2210, 801), (2423, 258, 2559, 915)):
+        a, b = reference[y1:y2, x1:x2], frame[y1:y2, x1:x2]
+        if (np.std(a) < 12 or cv2.absdiff(a, b).mean() > 8
+                or cv2.matchTemplate(a, b, cv2.TM_CCOEFF_NORMED)[0, 0] < .95):
+            return False
+    return True
+
+
+def verify_hollow_controls(source, info, initial, out_dir, display):
+    """An interrupted trial can only return to its original, untouched solo selection."""
+    import cv2
+
+    from module.expert.hollow_farm import roster_matches
+    from scripts.ops.mirror_credit import _field, _ocr
+
+    check_screen(initial)
+    game = current_game_start()
+    if (not info.get("hollow_controls") or display != ":2" or not game or game > info["started_at"]
+            or initial["scene"] != "battle" or initial.get("floor_hint") not in (None, 1)
+            or initial.get("wave_hint") not in (None, "WAVE 1/1")
+            or source.parent != out_dir.parent or source.name != info["source"] or out_dir <= source
+            or not 0 <= time.time() - info["interrupted_at"] <= 1800
+            or any(source < p < out_dir for p in source.parent.glob("farm_*") if p.is_dir())):
+        return False
+    lobby = _ocr(source / "lobby_before.png")
+    roster, size = _ocr(source / "hollow_roster_verified.png")
+    if (_field(lobby, 922, 1282, 80, 36) != str(info["modules_before"])
+            or _field(lobby, 1963, 1311, 70, 35) != "驾驶席" or size != (2560, 1440)
+            or not roster_matches(roster, deployment=True)):
+        return False
+    reference = cv2.imread(str(source / "hollow_controls_空洞.png"))
+    if not _unassigned_solo_frame(reference, reference):
+        return False
+    for index in (1, 2):
+        path = out_dir / f"recover_battle_{index}.png"
+        if path.exists() or path.is_symlink():
+            return False
+        screen, rc = inspect_screen(display=display, save_path=path, quiet=False)
+        check_screen(screen)
+        if (rc or screen["scene"] != "battle" or screen.get("wave_hint") not in (None, "WAVE 1/1")
+                or screen.get("floor_hint") not in (None, 1)
+                or current_game_start(candidates=screen["processes"]["limbus"]) != game
+                or not _unassigned_solo_frame(cv2.imread(str(path)), reference)):
+            return False
+    return current_game_start() == game and checkpoint(source, "farm_hard", 1, "value") == info
 
 
 def verify_surviving_battle(info, initial, out_dir, display):

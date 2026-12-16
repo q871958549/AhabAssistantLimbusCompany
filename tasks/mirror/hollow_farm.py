@@ -12,6 +12,7 @@ import numpy as np
 
 from module.expert.hollow_farm import (
     FELL_BULLET,
+    HOLLOW,
     blocked_ui,
     exact_ego_target,
     first_attempt,
@@ -167,6 +168,14 @@ class HollowFarm:
         if shortfall:
             self.record("fell_shortfall", floor, ego)
         self.record("retained" if retained else "formed", floor, ego)
+
+    def restore_unassigned(self, info: dict) -> None:
+        """Only after the runner rechecked the original solo battle on two fresh frames."""
+        if (self.ego or self._prepared or not info.get("hollow_controls")
+                or info.get("resumed_scene") != "battle" or info.get("floor") != 1
+                or info.get("last_wave_turn") != [1, 1, 1]):
+            raise TrialStopped("未核实九队原局首回合")
+        self.floor, self.ego, self._prepared = 1, HOLLOW, True
 
     def start_battle(self) -> None:
         self._fresh_opening, self._prepared = self._prepared, False

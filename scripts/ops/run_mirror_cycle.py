@@ -788,7 +788,13 @@ def _run_cycle(args: argparse.Namespace) -> int:
                                               save_path=out_dir / "recover_initial.png" if map_check else None)
         if rc:
             raise recovery.RecoveryDenied("续局前无法读取画面")
-        if resume.get("fusion_stop"):
+        if resume.get("hollow_controls"):
+            if not recovery.verify_hollow_controls(args.recover_from, resume, initial, out_dir, args.display):
+                raise recovery.RecoveryDenied("九队首领战操作栏与中断时不一致，保留现场")
+            args.resume_in_place = True
+            modules_before = resume["modules_before"]
+            recovery.record_resume(resume, out_dir, "battle")
+        elif resume.get("fusion_stop"):
             pending_charge = recovery.resume_paid_fusion(auto, args.recover_from, out_dir, resume, initial, args.display)
             args.resume_in_place = True
             modules_before = resume["modules_before"]
@@ -1079,6 +1085,10 @@ def _run_cycle(args: argparse.Namespace) -> int:
             _emit(f"[RECOVERY] restored advisor history from {advisor_source}")
         elif resume.get("fusion_stop"):
             raise recovery.RecoveryDenied("合成中断后无法恢复原局账本，停止操作")
+        if resume.get("hollow_controls"):
+            if not advisor_source:
+                raise recovery.RecoveryDenied("无法恢复九队首领战前记录")
+            m.farm_strategy.restore_unassigned(resume)
         # An interrupted late boss should get the monitored clash controller on re-entry.
         if args.start_floor >= 5 and not resume.get("event_stop"):
             m._force_extreme_next_battle = True
