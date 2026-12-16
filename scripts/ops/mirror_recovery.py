@@ -1773,6 +1773,11 @@ def _farm_cancel_attempt(source, info, out_dir):
     """At most one later run, ending on the cancelled shelf without starting a cycle."""
     later = [p for p in source.parent.glob("farm_*") if p.is_dir() and p.name > source.name
              and re.fullmatch(r"farm_\d{8}_\d{6}", p.name) and p != out_dir]
+    return checked_cancel_attempt(later, info, out_dir)
+
+
+def checked_cancel_attempt(later: list[Path], info: dict, out_dir: Path | None) -> Path | None:
+    """Verify one cancelled quote from the supplied interval. No live observation or input."""
     if not later:
         return None
     if len(later) != 1:

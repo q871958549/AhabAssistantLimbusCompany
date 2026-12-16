@@ -1,4 +1,4 @@
-"""Only original, receipted segments can contribute to the Hollow timing report."""
+"""Only verified segments can contribute to a Hard 5 timing report."""
 import os
 from hashlib import sha256
 from pathlib import Path
@@ -13,6 +13,210 @@ from scripts.ops.mirror_state import read_json, write_json
 def _stamp(path: Path, at: int) -> None:
     path.touch()
     os.utime(path, (at, at))
+
+
+def _quote_run(tmp_path, *, denied=True, direct=False):
+    from scripts.ops.mirror_decisions import compact_decisions
+
+    first, check, last = [tmp_path / "ops" / f"farm_20261216_0{i}0000" for i in (1, 2, 3)]
+    first.mkdir(parents=True)
+    last.mkdir()
+    refusal = dict(reason="当前余额与货架不符", slot=0, before=249, offer=["替换良秀的技能", 240])
+    for kind in ("choice", "quote"):
+        refusal[kind + "_frame"] = f"skill_refusal_{kind}_frame.png"
+        _stamp(first / refusal[kind + "_frame"], 198)
+    debits = [dict(kind="skill_replacement", before=v, after=v-120, cost=120,
+                   selection=dict(sinner=name, source="shelf")) for v, name in [(489, "李箱"), (369, "堂吉诃德")]]
+    shop = dict(entry=489, exit=None, returned=False, debits=debits, skill_refusal=refusal, unconfirmed=1)
+    route = dict(direction="M", path=["shop"], available={"M": "shop"}, enter_clicked=True)
+    visit = dict(floor=4, packs=[dict(refresh=False, candidate="区的奇")], pack_exit=dict(title="区的奇", left_screen=True),
+                 routes=[route], shops=[shop])
+    write_json(first / "floor_decisions.json", dict(run=first.name, version=1, floors=[visit]))
+    start = dict(floor=4, scene="shop", modules_before=114, started_at=100, last_progress_at=187, last_touch_at=190)
+    write_json(first / "last_progress.json", start)
+    common = dict(mode="farm_hard", team=2, starlight_preset="value", gift_systems=["bleed", "slash"],
+                  modules_before=114, entry_starlight=784, starlight_after=None)
+    old = dict(**common, start_floor=0, max_floor=4, opening_cost=30, outcome=recovery.SKILL_REFUSAL,
+               error_detail="技能替换报价或画面不符，未提交购买", interrupted_at=200, elapsed_sec=111,
+               modules_after=None, floor_decisions=compact_decisions(first),
+               battle_events=[dict(floor=3, elapsed_sec=65, battle_restarts=0, stalled=False)])
+    write_json(first / "cycle_summary.json", old)
+    _stamp(first / "starlight_entry.png", 105)
+    _stamp(first / "unverified_after.png", 204)
+    _stamp(first / "cycle_summary.json", 205)
+    receipt = recovery.checkpoint(first, "farm_hard", 2, "value")
+    initial = check if denied else last
+    initial.mkdir(exist_ok=True)
+    files = ["initial", "skill_pause", "skill_pause_after", "skill_quote", "skill_quote_after"]
+    if not direct:
+        files += ["skill_choice", "skill_choice_after"]
+    for i, name in enumerate(files):
+        _stamp(initial / f"recover_{name}.png", 220+i)
+    if denied:
+        write_json(check / "cycle_summary.json", dict(mode="farm_hard", team=2, outcome="recovery_denied",
+                                                      error_detail="未核实取消后的原货架与经费", timestamp="t"))
+        _stamp(check / "cycle_summary.json", 227)
+        _stamp(last / "recover_initial.png", 240)
+        receipt["cancelled_quote_source"] = check.name
+    _stamp(last / "recover_skill_shelf.png", 249)
+    receipt.update(resumed_scene="shop", confirmed_at=250, gap_sec=63, recovery_sec=50)
+    write_json(last / "recovery.json", receipt)
+    _stamp(last / "recovery.json", 250)
+    _stamp(last / "resume_before.png", 251)
+    write_json(last / "last_progress.json", dict(started_at=252, last_progress_at=395, modules_before=114, floor=5))
+    after = dict(entry=249, exit=149, returned=True, unconfirmed=0, debits=[
+        dict(kind="party_heal", before=249, after=149, cost=100)])
+    write_json(last / "floor_decisions.json", dict(run=last.name, version=1, floors=[
+        dict(floor=4, packs=[], routes=[], shops=[after])]))
+    final = dict(**common, recovery=receipt, advisor_source=first.name, start_floor=4, max_floor=5,
+                 outcome="completed", opening_cost=0, elapsed_sec=151, modules_after=109,
+                 floor_decisions=compact_decisions(last),
+                 battle_events=[dict(floor=5, elapsed_sec=54, battle_restarts=1, stalled=False)])
+    write_json(last / "cycle_summary.json", final)
+    _stamp(last / "lobby_after.png", 400)
+    _stamp(last / "cycle_summary.json", 402)
+    return first, check, last, final
+
+
+@pytest.mark.parametrize("denied,direct", [(True, False), (False, False), (False, True)])
+def test_cancelled_search_quote_restores_original_farm_without_an_extra_charge(tmp_path, denied, direct):
+    first, check, last, summary = _quote_run(tmp_path, denied=denied, direct=direct)
+    report = review_cycle(last, summary)
+    before, = report["before_recovery"]
+    assert before["run"] == first.name and before["skill_stop"]["skill_balance"] == 249
+    assert before["skill_stop"].get("denied_run") == (check.name if denied else None)
+    linked = report["linked_evidence"]
+    assert linked["runner_elapsed_sec"] == 262 and linked["observed_window_sec"] == 300
+    assert "interrupted_openings" not in linked and "daily_exp_modules" not in linked
+    assert linked["segments"] == 2 and linked["battle_samples"] == 2 and linked["battle_sample_sec"] == 119
+    assert linked["slowest_battle"]["run"] == first.name and linked["restarts"] == 1
+    assert linked["confirmed_debits"] == {"count": 3, "spent": 340} and linked["unconfirmed_debits"] == 0
+    assert report["elapsed_sec"] == 151 and report["resources"]["starlight_after"] is None
+    assert review_cycle(last, summary, reuse=True) == report
+
+
+@pytest.mark.parametrize("issue", [
+    "wrong_floor", "different_gifts", "wrong_currency", "payment", "check_acted", "unknown_check",
+    "second_check", "check_disputed", "changed_photo", "missing_button", "shelf_missing", "repeated_skill",
+    "stale", "wrong_cost", "duplicate_debit", "bad_receipt", "other_team", "different_source", "no_original",
+])
+def test_rejected_shop_never_links_conflicting_farm_history(tmp_path, issue):
+    from scripts.ops.mirror_decisions import compact_decisions
+
+    first, check, last, summary = _quote_run(tmp_path)
+    assert "linked_evidence" in review_cycle(last, summary)
+    receipt = summary["recovery"]
+    if issue == "wrong_floor":
+        summary["start_floor"] = 3
+    elif issue == "other_team":
+        summary["team"] = 1
+    elif issue == "different_source":
+        summary["advisor_source"] = check.name
+    elif issue == "wrong_cost":
+        summary["opening_cost"] = 30
+    elif issue == "different_gifts":
+        summary["gift_systems"] = ["bleed", "charge"]
+    elif issue in ("wrong_currency", "repeated_skill"):
+        book = read_json(last / "floor_decisions.json")
+        shelf = book["floors"][0]["shops"][0]
+        if issue == "wrong_currency":
+            shelf["entry"] = 9
+        else:
+            shelf["debits"][0]["kind"] = "skill_replacement"
+        write_json(last / "floor_decisions.json", book)
+        summary["floor_decisions"] = compact_decisions(last)
+    elif issue == "payment":
+        summary["modules_before"] = 109
+    elif issue == "check_acted":
+        (check / "last_progress.json").touch()
+    elif issue == "unknown_check":
+        receipt.pop("cancelled_quote_source")
+    elif issue == "second_check":
+        (first.parent / "farm_20261216_022300").mkdir()
+    elif issue == "check_disputed":
+        receipt["cancelled_quote_source"] = first.name
+    elif issue == "changed_photo":
+        (first / "skill_refusal_quote_frame.png").write_bytes(b"new")
+        _stamp(first / "skill_refusal_quote_frame.png", 198)
+    elif issue == "missing_button":
+        (check / "recover_skill_quote.png").unlink()
+    elif issue == "shelf_missing":
+        (last / "recover_skill_shelf.png").unlink()
+    elif issue == "stale":
+        _stamp(last / "recover_initial.png", 225)
+    elif issue == "duplicate_debit":
+        (first / "floor_decisions.json").write_text("{}")
+    elif issue == "bad_receipt":
+        receipt["recovery_sec"] = 51
+    elif issue == "no_original":
+        receipt.pop("farm_quote_hashes")
+    write_json(last / "recovery.json", receipt)
+    _stamp(last / "recovery.json", 250)
+    write_json(last / "cycle_summary.json", summary)
+    _stamp(last / "cycle_summary.json", 402)
+    report = review_cycle(last, summary, reuse=True)
+    assert "linked_evidence" not in report and report["elapsed_sec"] == 151
+
+
+@pytest.mark.parametrize("issue", [
+    "ok", "no_deny", "wrong_order", "missing_check", "no_receipt", "wrong_amount", "extra_launch", "stale",
+])
+def test_shop_credit_verifies_all_four_images_and_counts_only_the_real_segments(tmp_path, monkeypatch, issue):
+    from PIL import Image
+
+    from scripts.ops import mirror_credit as credit
+    from scripts.ops import mirror_validation as validation
+
+    first, check, last, final = _quote_run(tmp_path, denied=issue != "no_deny")
+    following = first.parent / "farm_20261216_040000"
+    write_json(following / "last_progress.json", dict(started_at=420, last_progress_at=440))
+    write_json(following / "cycle_summary.json", dict(mode="farm_hard", team=1, outcome="running", entry_starlight=884))
+    frames = {}
+
+    def image(p, at, tokens):
+        Image.new("L", (32, 18), at % 256).save(p)
+        _stamp(p, at)
+        frames[p] = ([dict(text=t, cx=x, cy=y, score=.999) for t, x, y in tokens], (2560, 1440))
+
+    for folder, balance, at in [(first, 784, 105), (following, 884, 425)]:
+        image(folder / "starlight_entry.png", at, [
+            ("西西弗的星之恩惠", 495, 89), ("拥有", 1488, 95), (str(balance), 1670, 98), ("可用", 1885, 96)])
+    image(last / "resume_before.png", 251, [])
+    image(first / "lobby_before.png", 99, [])
+    image(last / "reward_offer.png", 396, [
+        ("星芒", 994, 873), ("90" if issue == "wrong_amount" else "100", 993, 940),
+        ("领取", 1723, 1090), ("-5", 1938, 1090)])
+    if issue != "no_receipt":
+        image(last / "reward_pending_total.png", 398, [
+            ("探索完成", 474, 257), ("获得奖励", 1281, 503), ("确认", 1311, 944),
+            ("总进度", 474, 974), ("100%", 470, 1076)])
+    monkeypatch.setattr(credit, "_ocr", frames.__getitem__)
+    earlier = [first] if issue in ("no_deny", "missing_check") else [check, first]
+    if issue == "wrong_order":
+        earlier.reverse()
+    if issue == "extra_launch":
+        earlier.insert(1, first.parent / "mirror_loop/run_20261216_014500")
+    if issue == "stale":
+        _stamp(check / "recover_skill_choice_after.png", 251)
+    window = dict(start=40, end=500, renderer="Direct3D 11")
+    state = tmp_path / "state"
+    result = credit.verified_farm_interval(last, following, window, state, earlier=earlier, save=True)
+    if issue not in ("ok", "no_deny"):
+        assert result is None
+        return
+    assert result["source"] == first.name and result["cost"] == 5 and result["delta"] == 100
+    assert result["reopened"] - result["opened"] == 320
+    if issue == "ok":
+        # Crediting a historical reward gives no permission for a live launch.
+        assert credit._opening_run(last, final, iter(earlier), window) is None
+    monkeypatch.setattr(credit, "_ocr", lambda _: pytest.fail("no repeat OCR on cached evidence"))
+    monkeypatch.setattr(validation, "STATE", state)
+    cohorts = validation.compare(first.parent, [window])
+    measured = [row["entry_to_entry"] for row in cohorts if "entry_to_entry" in row]
+    assert len(measured) == 1 and measured[0]["net_starlight"] == 100 and measured[0]["elapsed_sec"] == 320
+    if issue == "ok":
+        (check / "last_progress.json").touch()
+        assert credit.verified_farm_interval(last, following, window, state, earlier=earlier) is None
 
 
 def _farm(tmp_path, monkeypatch):

@@ -232,6 +232,9 @@ def _same_farm_strategy(row, paths, index, strategy, size):
         if not index:
             return False
         index -= 1
+        # verified_farm_interval proved this attempt never started a segment.
+        if paths[index].parent.name == row.get("cancelled_quote_source"):
+            continue
         if _strategy(read_json(paths[index])) != strategy or resolution(paths[index].parent) != size:
             return False
     return True

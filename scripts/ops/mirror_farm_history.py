@@ -1,4 +1,4 @@
-"""Reconcile archived Hollow trials without issuing game input or editing their receipts."""
+"""Reconcile archived Hard 5 runs without issuing game input or editing their receipts."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 
 from scripts.ops import mirror_recovery as recovery
+from scripts.ops.mirror_decisions import compact_decisions
 from scripts.ops.mirror_state import read_json
 
 
@@ -69,15 +70,84 @@ def _check_only(probe: Path, restart: bool, receipt: dict, end: float) -> bool:
     return times == sorted(times)
 
 
+def _quote_history(run: Path, summary: dict, names: list[Path]) -> list[tuple[Path, dict]]:
+    """Only the actual return to the unpaid quote's original shelf can join two segments."""
+    receipt = summary["recovery"]
+    if (not isinstance(receipt, dict) or summary.get("team") != 2 or not receipt.get("farm_quote_hashes")
+            or summary.get("farm_profile") or summary.get("formation_number") is not None
+            or summary.get("gift_systems") != ["bleed", "slash"] or summary.get("starlight_preset") != "value"
+            or summary.get("opening_cost") != 0 or summary.get("mode") != "farm_hard"
+            or receipt != read_json(run / "recovery.json") or receipt.get("resumed_scene") != "shop"
+            or summary != read_json(run / "cycle_summary.json") or summary.get("floor_decisions") != compact_decisions(run)):
+        return []
+    # A rejected verification may have cancelled the order. It never entered
+    # another battle or received a new opening bonus.
+    intervening = [names.pop()] if receipt.get("cancelled_quote_source") else []
+    source = names.pop()
+    if (source.is_symlink() or source.name != receipt["source"] or source.name != summary.get("advisor_source")
+            or (source / "resume_before.png").exists() or (source / "recovery.json").exists()):
+        return []
+    expected = recovery.checkpoint(source, "farm_hard", 2, "value")
+    if (not expected.get("farm_quote_hashes") or any(receipt.get(k) != v for k, v in expected.items())
+            or summary["start_floor"] != expected["floor"] or expected["floor"] != 4
+            or summary["entry_starlight"] != expected["entry_starlight"]
+            or summary["modules_before"] != expected["modules_before"]):
+        return []
+    saved = read_json(source / "cycle_summary.json")
+    beat = read_json(run / "last_progress.json")
+    row = compact_decisions(run, all_floors=True)[0]
+    visit = row["shops"][0]
+    if (row["floor"] != expected["floor"] or visit["entry"] != expected["skill_balance"]
+            or any(v.get("skill_replacement") or v.get("skill_refusal") for v in row["shops"])
+            or beat["modules_before"] != expected["modules_before"]
+            or type(saved["elapsed_sec"]) not in (int, float) or not 0 < saved["elapsed_sec"] < math.inf):
+        return []
+    denied = recovery.checked_cancel_attempt(intervening, expected, run)
+    frames = []
+    if denied:
+        if denied.name != receipt["cancelled_quote_source"]:
+            return []
+        frames.extend([denied / "recover_initial.png", denied / "cycle_summary.json"])
+    frames.append(run / "recover_initial.png")
+    if not denied:
+        for name in ("pause", "pause_after", "quote", "quote_after"):
+            frames.append(run / f"recover_skill_{name}.png")
+        if any((run / f"recover_skill_{name}.png").exists() for name in ("choice", "choice_after")):
+            frames.extend([run / "recover_skill_choice.png", run / "recover_skill_choice_after.png"])
+    elif any(p.name != "recover_skill_shelf.png" for p in run.glob("recover_skill_*.png")):
+        return []
+    frames.append(run / "recover_skill_shelf.png")
+    opening, landing = source / "starlight_entry.png", run / "resume_before.png"
+    if any(p.is_symlink() or not p.is_file() for p in (
+            *frames, opening, landing, run / "last_progress.json", run / "cycle_summary.json",
+            run / "recovery.json", run / "floor_decisions.json")):
+        return []
+    stop, confirmed = expected["interrupted_at"], receipt["confirmed_at"]
+    times = [expected["started_at"], opening.stat().st_mtime, expected["last_progress_at"], stop,
+             (source / "cycle_summary.json").stat().st_mtime, *(p.stat().st_mtime for p in frames),
+             confirmed, landing.stat().st_mtime, beat["started_at"]]
+    if (times != sorted(times) or not 0 <= beat["started_at"] - confirmed <= 30
+            or not 0 <= confirmed - stop <= 1800 or receipt["recovery_sec"] != round(confirmed - stop, 2)
+            or receipt["gap_sec"] != round(confirmed - expected["last_progress_at"], 2)):
+        return []
+    timing = dict(floor=expected["floor"], skill_balance=expected["skill_balance"],
+                  runner_sec=saved["elapsed_sec"], recovery_sec=receipt["recovery_sec"])
+    if denied:
+        timing["denied_run"] = denied.name
+    return [(source, timing)]
+
+
 def farm_history(run: Path, summary: dict) -> list[tuple[Path, dict]]:
-    """Follow at most two guarded F1 resumptions. A broken first link invalidates the whole chain."""
-    if not _trial(summary) or not summary.get("recovery") or run.is_symlink():
+    """Follow verified F1 resumptions or one farm shop interruption, never arbitrary siblings."""
+    if not summary.get("recovery") or run.is_symlink() or summary.get("mode") != "farm_hard":
         return []
     try:
         names = sorted(p for p in run.parent.glob("farm_*") if p <= run and p.is_dir()
                        and re.fullmatch(r"farm_\d{8}_\d{6}", p.name))
         if not names or names.pop() != run:
             return []
+        if not _trial(summary):
+            return _quote_history(run, summary, names)
         parts = []
         original = None
         for _ in range(2):

@@ -736,7 +736,25 @@ def verified_farm_interval(run, following, window, state, *, save=False, earlier
               or nxt.get("team") != 3 - prior["team"]):
             return None
         private = state / run.name
-        opening = _opening_run(run, prior, iter(earlier), window)
+        # Only historical accounting may cross a verified cancellation check.
+        # Keep the live full-boost preflight on its original adjacency rules.
+        previous = iter(earlier)
+        cancelled = None
+        resume = prior.get("recovery") or {}
+        if resume.get("farm_quote_hashes") or resume.get("cancelled_quote_source"):
+            from scripts.ops.mirror_farm_history import farm_history
+
+            history = farm_history(run, prior)
+            if len(history) != 1 or before - after != 5:
+                return None
+            source, timing = history[0]
+            cancelled = timing.get("denied_run")
+            if cancelled and next(previous, None) != run.parent / cancelled:
+                return None
+            if next(previous, None) != source:
+                return None
+            previous = iter((source,))
+        opening = _opening_run(run, prior, previous, window)
         if not opening:
             return None
         paths = _frames(run, following, private, opening)
@@ -768,6 +786,8 @@ def verified_farm_interval(run, following, window, state, *, save=False, earlier
         interval = dict(source=opening.name, run=run.name, following=following.name, team=prior["team"],
                         opened=opened, reopened=reopened, opening=start, closing=end, cost=cost, delta=delta,
                         first_hash=proof["hashes"][0], next_hash=proof["hashes"][3])
+        if cancelled:
+            interval["cancelled_quote_source"] = cancelled
         if read_json(cache) == proof:
             return interval
         entry, offer, award, *next_entries = map(_ocr, paths)

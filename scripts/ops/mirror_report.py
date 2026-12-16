@@ -654,7 +654,7 @@ def _review_sources(run_dir: Path) -> list | None:
     """Check the local files that affect decisions, turn evidence and settlement timing."""
     names = ("cycle_summary.json", "floor_decisions.json", "last_progress.json", "reward_offer.png",
              "reward_pending_total.png", "verified_reward.png", "lobby_after.png", "resume_before.png",
-             "recovery.json", "handoff_packet.json", "recover_skill_shelf.png", "unverified_after.png",
+             "recovery.json", "handoff_packet.json", "recover_initial.png", "unverified_after.png",
              "skill_refusal_choice_frame.png", "skill_refusal_quote_frame.png", "recover_lobby.png",
              "lobby_before.png", "recover_menu.png", "recover_dialog.png", "recover_after.png",
              "recover_map.png", "verified_opening.png", "stuck_watchdog.png", "unverified_receipt.png",
@@ -662,7 +662,7 @@ def _review_sources(run_dir: Path) -> list | None:
              "hollow_roster_verified.png", "recover_drive.png")
     stamps = []
     for path in [run_dir.with_suffix(".log"), *(run_dir / name for name in names),
-                 *sorted(run_dir.glob("recover_battle_*.png"))]:
+                 *sorted(run_dir.glob("recover_battle_*.png")), *sorted(run_dir.glob("recover_skill_*.png"))]:
         try:
             s = path.stat()
         except FileNotFoundError:
@@ -860,14 +860,23 @@ def review_cycle(run_dir: Path, summary: dict, *, reuse: bool = False) -> dict:
                     counts = "、".join(f"{name} {len(rows)} 次" for name, rows in linked["core_receipts"].items())
                     report["review"].append(f"已核实的双体系各段合成回执共计{counts}。战斗触发需另验。")
                 if summary.get("mode") == "farm_hard" and report.get("before_recovery"):
-                    prior = [p["farm_pause"] for p in parts[:-1]]
-                    linked["interrupted_openings"] = len(prior)
-                    linked["daily_exp_modules"] = sum(row["daily_exp_modules"] for row in prior)
-                    linked["runner_elapsed_sec"] = round(sum(row["runner_sec"] for row in prior) + data["elapsed_sec"], 2)
-                    report["review"].append(
-                        f"困五各段脚本共 {linked['runner_elapsed_sec']} 秒，首回合中断 {len(prior)} 次，"
-                        f"期间经验本扣除 {linked['daily_exp_modules']} 模块，单独核算。"
-                    )
+                    openings = [p["farm_pause"] for p in parts[:-1] if "farm_pause" in p]
+                    quotes = [p["skill_stop"] for p in parts[:-1] if "skill_stop" in p]
+                    seconds = sum(row["runner_sec"] for row in openings + quotes)
+                    linked["runner_elapsed_sec"] = round(seconds + data["elapsed_sec"], 2)
+                    if openings:
+                        linked["interrupted_openings"] = len(openings)
+                        linked["daily_exp_modules"] = sum(row["daily_exp_modules"] for row in openings)
+                        report["review"].append(
+                            f"困五各段脚本共 {linked['runner_elapsed_sec']} 秒，首回合中断 {len(openings)} 次，"
+                            f"期间经验本扣除 {linked['daily_exp_modules']} 模块，单独核算。"
+                        )
+                    if quotes:
+                        linked["skill_recovery_sec"] = round(sum(t["recovery_sec"] for t in quotes), 2)
+                        report["review"].append(
+                            f"困五各段脚本共 {linked['runner_elapsed_sec']} 秒。取消报价未扣款，"
+                            "续接与脚本计时有重叠，不重复相加。"
+                        )
                     window = farm_window(evidence[0], run_dir, summary)
                 else:
                     window = observed_window(evidence[0], run_dir, summary)
