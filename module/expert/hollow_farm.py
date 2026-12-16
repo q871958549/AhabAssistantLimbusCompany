@@ -3,8 +3,9 @@ from __future__ import annotations
 
 HOLLOW = "空洞"
 FELL_BULLET = "凶弹"
+BOSS_PAIR = "浮士德与李箱"
 FORMATION_NUMBER = 9
-_OWNERS = {HOLLOW: (1,), FELL_BULLET: (0, 4)}
+_OWNERS = {HOLLOW: (1,), FELL_BULLET: (0, 4), BOSS_PAIR: (1, 0)}
 _BASE = {HOLLOW: "表象放射器", FELL_BULLET: "乌瞰刀"}
 
 
@@ -18,8 +19,8 @@ def is_trial(mode: str, team: int, preset: str, *, explicit: bool, fresh: bool, 
                 and (saved.get("mode"), saved.get("team"), saved.get("starlight_preset")) == (mode, team, preset))
 
 
-def _fell_boss(floor: int, route: dict | None) -> bool:
-    if type(floor) is not int or floor not in (4, 5) or not isinstance(route, dict):
+def _entered_boss(route: dict | None) -> bool:
+    if not isinstance(route, dict):
         return False
     direction = route.get("direction")
     options, path = route.get("available"), route.get("path")
@@ -32,7 +33,13 @@ def lineup_plan(floor: int, route: dict | None) -> tuple[str | None, bool]:
     """Choose a lineup and flag a visible shortfall before any on-entry grants."""
     if type(floor) is not int or not 1 <= floor <= 5:
         return None, False
-    if not _fell_boss(floor, route):
+    if not _entered_boss(route):
+        return HOLLOW, False
+    if floor == 1:
+        # Solo Faust restarted the Long-Legs encounter on turns 3 and 4.
+        # Keep her first and add the other levelled unit without overclocking.
+        return BOSS_PAIR, False
+    if floor not in (4, 5):
         return HOLLOW, False
     counts = route.get("map_sins")
     if isinstance(counts, dict) and any(type(counts.get(name)) is int and 0 <= counts[name] < cost
@@ -135,5 +142,5 @@ def roster_matches(rows: list[dict], *, deployment: bool = False) -> bool:
 
 def first_attempt(marker: tuple[int, int, int] | None, layout: list[bool] | None, ego: str | None) -> bool:
     """Only the opening turn, before bonus actions, has a predictable one- or two-person bar."""
-    return bool(ego in _OWNERS and marker and marker[0] == 1 and marker[2] == 1
+    return bool(ego in _BASE and marker and marker[0] == 1 and marker[2] == 1
                 and layout == [True] * len(_OWNERS[ego]))

@@ -1096,6 +1096,14 @@ def _run_cycle(args: argparse.Namespace) -> int:
             if not advisor_source:
                 raise recovery.RecoveryDenied("无法恢复九队首领战前记录")
             m.farm_strategy.restore_unassigned(resume)
+        elif resume.get("hollow_restart") and resume.get("resumed_scene") == "mirror_map":
+            from tasks.mirror.hollow_farm import TrialStopped
+
+            rows = compact_decisions(args.recover_from.parent / resume["original_farm"])
+            try:
+                m.farm_strategy.restore_first_boss(resume, rows[-1].get("last_route") if rows else None)
+            except TrialStopped as exc:
+                raise recovery.RecoveryDenied(str(exc)) from exc
         # An interrupted late boss should get the monitored clash controller on re-entry.
         if args.start_floor >= 5 and not resume.get("event_stop"):
             m._force_extreme_next_battle = True

@@ -147,6 +147,91 @@ def test_reuse_verified_slots_without_resetting():
     assert not verified_slots({0, 4, 6}, 2, FELL_BULLET)
 
 
+@pytest.mark.parametrize("direction", ["M", "U", "D"])
+def test_first_boss_keeps_the_two_levelled_sinners_off_the_corrosion_wheel(direction):
+    from module.expert.hollow_farm import first_attempt
+
+    route = dict(direction=direction, available={direction: "boss"}, path=["boss"], enter_clicked=True)
+    pair = choose_lineup(1, route)
+    assert pair and pair not in (HOLLOW, FELL_BULLET)
+    assert order_for(pair) == [2, 1] + [0] * 10
+    assert verified_slots({0, 1}, 2, pair)
+    assert not first_attempt((1, 1, 1), [True, True], pair)
+    for slots, count in [({1}, 1), ({0, 4}, 2), ({1, 4}, 2), ({0, 1}, 3), ({0, 1, 4}, 3)]:
+        assert not verified_slots(slots, count, pair)
+    for change in ({"enter_clicked": False}, {"available": {direction: "abnormality_event"}},
+                   {"path": ["normal_battle", "boss"]}, {"direction": "unknown"}, {"path": []}):
+        assert choose_lineup(1, route | change) == HOLLOW
+    assert choose_lineup(2, route) == choose_lineup(3, route) == HOLLOW
+    assert choose_lineup(4, route) == choose_lineup(5, route) == FELL_BULLET
+
+
+@pytest.mark.parametrize("case", ["solo", "retained", "failed", "wrong", "duplicate", "saved", "no_route"])
+def test_first_boss_pair_verifies_formation_and_does_not_inherit_a_solo_wheel(monkeypatch, case):
+    import importlib
+    from types import SimpleNamespace
+
+    import module.automation
+    from scripts.ops.mirror_report import analyze
+    from tasks.mirror.hollow_farm import HollowFarm, TrialStopped
+
+    teams = importlib.import_module("tasks.teams.team_formation")
+    ui = SimpleNamespace(take_screenshot=lambda: True, find_element=lambda name: (50, 50), screenshot=None)
+    monkeypatch.setattr(module.automation, "auto", ui)
+    state = {"slots": {0, 1} if case == "retained" else {1}}
+    inputs, records = [], []
+
+    def select(order, *, clear_first):
+        inputs.append((order, clear_first))
+        desired = {i for i, rank in enumerate(order) if rank}
+        result = desired if clear_first else state["slots"] | desired
+        state["slots"] = {"failed": {1}, "wrong": {0, 4}}.get(case, result)
+
+    monkeypatch.setattr(teams, "_find_selected_badges", lambda scale: [1, 1] if case == "duplicate" else list(state["slots"]))
+    monkeypatch.setattr(teams, "_map_selected_matches_to_slots", lambda *args: state["slots"])
+    monkeypatch.setattr(teams, "read_battle_sinner_counts", lambda scale: (len(state["slots"]), 2))
+    monkeypatch.setattr(teams, "team_formation", select)
+    trial = HollowFarm(lambda _: pytest.fail("unexpected wheel OCR"),
+                       lambda act, f, ego: records.append(dict(action=act, floor=f, ego=ego)), lambda *a: True)
+    trial.ego, trial._prepared = HOLLOW, True
+    route = dict(direction="M", available={"M": "boss"}, enter_clicked=True, path=["boss"])
+    if case in ("saved", "no_route"):
+        trial.restore_first_boss(dict(hollow_restart=True, resumed_scene="mirror_map", floor=1, attempt=2,
+                                      last_wave_turn=[1, 1, 1], confirmed_pack="当斩之物"), route)
+        route = dict(direction=None, map_alive=12) if case == "saved" else None
+    if case in ("failed", "wrong", "duplicate"):
+        with pytest.raises(TrialStopped):
+            trial.prepare(1, route)
+        assert not records
+        return
+    trial.prepare(1, route)
+    trial.start_battle()
+    assert not trial.play_turn(object()) and trial.ego is None
+    assert inputs == ([] if case == "retained" else [([1] + [0] * 11, False)])
+    review = analyze(dict(mode="farm_hard", team=1, farm_profile="hollow", formation_number=9,
+                          lineup_actions=records, outcome="running"), [])
+    assert any("一层首领" in line and "李箱" in line for line in review["review"])
+    trial.prepare(1, dict(direction=None, map_alive=12))
+    assert trial.ego == HOLLOW and trial._prepared
+
+
+@pytest.mark.parametrize("change", [
+    dict(hollow_restart=False), dict(resumed_scene="battle"), dict(floor=2), dict(confirmed_pack=""),
+    dict(attempt=1), dict(last_wave_turn=[1, 1, 2]),
+])
+def test_first_boss_map_reentry_does_not_apply_to_a_different_checkpoint(change):
+    from tasks.mirror.hollow_farm import HollowFarm, TrialStopped
+
+    info = dict(hollow_restart=True, resumed_scene="mirror_map", floor=1, attempt=2,
+                last_wave_turn=[1, 1, 1], confirmed_pack="当斩之物")
+    route = dict(direction="U", available={"U": "boss"}, path=["boss"], enter_clicked=True)
+    ctrl = HollowFarm(None, None, None)
+    with pytest.raises(TrialStopped):
+        ctrl.restore_first_boss(info | change, route)
+    with pytest.raises(TrialStopped):
+        ctrl.restore_first_boss(info, dict(route, enter_clicked=False))
+
+
 @pytest.mark.parametrize("fault", [None, "base", "text", "name", "duplicate", "score", "info", "locked"])
 def test_only_the_named_card_can_be_held(fault):
     rows = [dict(text="侵蚀概率", cx=1100, cy=356, score=.98),

@@ -199,6 +199,7 @@ def _farm_trial(summary: dict) -> dict:
     duo = {action: probes.count(action) for action in ("owner_left", "owner_right", "wheel_probe")}
     shortfalls = sum(r.get("action") == "fell_shortfall" and r.get("ego") == HOLLOW
                      and r.get("floor") in (4, 5) for r in rows)
+    pairs = sum(r.get("action") == "boss_pair" and r.get("floor") == 1 and r.get("ego") is None for r in rows)
     turn_only = {ego: sum(r.get("action") == "opening_turn_only" and r.get("ego") == ego for r in rows)
                  for ego in (HOLLOW, FELL_BULLET)}
     openings = _opening_costs(summary.get("battle_events") or [])
@@ -206,6 +207,7 @@ def _farm_trial(summary: dict) -> dict:
             **({"openings": openings} if openings else {}),
             **({"opening_turn_only": turn_only} if any(turn_only.values()) else {}),
             **({"fell_shortfalls": shortfalls} if shortfalls else {}),
+            **({"first_boss_pairs": pairs} if pairs else {}),
             **({"duo": duo} if any(duo.values()) else {}),
             "retained": sum(r.get("action") == "retained" for r in rows),
             "bar_unconfirmed": sum(r.get("action") == "bar_unconfirmed" for r in rows)}
@@ -288,6 +290,8 @@ def analyze(summary: dict, decisions: list[dict], *, settlement: dict | None = N
         notes.append(f"战斗控制器记录了 {telemetry['defeats']} 次战败，战后人数读取不改变这一结果。")
     trial = _farm_trial(summary)
     if trial:
+        if pairs := trial.get("first_boss_pairs"):
+            notes.append(f"一层首领已核实浮士德与李箱双人编队 {pairs} 次，采用常规选牌。")
         if rows := trial.get("openings"):
             for ego in dict.fromkeys(row["ego"] for row in rows):
                 attempts = [row for row in rows if row["ego"] == ego]

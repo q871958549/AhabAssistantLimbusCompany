@@ -11,6 +11,7 @@ import cv2
 import numpy as np
 
 from module.expert.hollow_farm import (
+    BOSS_PAIR,
     FELL_BULLET,
     HOLLOW,
     blocked_ui,
@@ -104,6 +105,7 @@ class HollowFarm:
         self.attempted = False
         self.floor = 0
         self._deployment: dict[int, np.ndarray] = {}
+        self._restart_boss_route: dict | None = None
         self._prepared = self._fresh_opening = False
         self._sampled: set[str] = set()
         self._playback: tuple[str, float, int] | None = None
@@ -136,8 +138,15 @@ class HollowFarm:
             team_formation,
         )
 
-        ego, shortfall = lineup_plan(floor, route)
-        if not ego:
+        if self._restart_boss_route is not None:
+            # The post-login map can lose its outgoing edge. Only reuse the
+            # verified entry while this board reports no conflicting route.
+            if floor == 1 and (route is None or route == {"direction": None, "map_alive": 12}):
+                route = self._restart_boss_route
+            else:
+                self._restart_boss_route = None
+        plan, shortfall = lineup_plan(floor, route)
+        if not plan:
             raise TrialStopped("未确认困五楼层，保留备战画面")
 
         def lineup() -> tuple[set[int], int | None]:
@@ -152,22 +161,37 @@ class HollowFarm:
 
         self._deployment = {}
         slots, count = lineup()
-        retained = verified_slots(slots, count, ego)
+        retained = verified_slots(slots, count, plan)
         if not retained:
-            team_formation(order_for(ego), clear_first=bool(slots) or count != 0)
+            if plan == BOSS_PAIR and slots == {1} and count == 1:
+                # The only deployed slot is Faust. Add Yi Sang once, then read both badges.
+                team_formation([1] + [0] * 11, clear_first=False)
+            else:
+                team_formation(order_for(plan), clear_first=bool(slots) or count != 0)
             slots, count = lineup()
-        if not verified_slots(slots, count, ego):
+        if not verified_slots(slots, count, plan):
             self.capture("formation_unknown", auto.screenshot)
-            raise TrialStopped("实际出战位置与空洞或凶弹阵容不符")
-        if ego == FELL_BULLET:
+            raise TrialStopped("实际出战位置与困五阵容不符")
+        if plan == FELL_BULLET:
             from module.expert.extreme_battle import deployment_portraits
 
             self._deployment = deployment_portraits(auto.screenshot)
-        self.floor, self.ego = floor, ego
-        self._prepared = True
+        self.floor = floor
+        self.ego = None if plan == BOSS_PAIR else plan
+        self._prepared = self.ego is not None
+        if plan == BOSS_PAIR:
+            self.record("boss_pair", floor, None)
         if shortfall:
-            self.record("fell_shortfall", floor, ego)
-        self.record("retained" if retained else "formed", floor, ego)
+            self.record("fell_shortfall", floor, plan)
+        self.record("retained" if retained else "formed", floor, self.ego)
+
+    def restore_first_boss(self, info: dict, route: dict | None) -> None:
+        """Remember the actual entered node only after a verified restart to the map."""
+        if (info.get("hollow_restart") is not True or info.get("resumed_scene") != "mirror_map"
+                or info.get("floor") != 1 or info.get("attempt") != 2 or not info.get("confirmed_pack")
+                or info.get("last_wave_turn") != [1, 1, 1] or lineup_plan(1, route)[0] != BOSS_PAIR):
+            raise TrialStopped("未确认重登前的一层首领节点")
+        self._restart_boss_route = route
 
     def restore_unassigned(self, info: dict) -> None:
         """Only after the runner rechecked the original solo battle on two fresh frames."""
@@ -178,6 +202,7 @@ class HollowFarm:
         self.floor, self.ego, self._prepared = 1, HOLLOW, True
 
     def start_battle(self) -> None:
+        self._restart_boss_route = None
         self._fresh_opening, self._prepared = self._prepared, False
         self.attempted = False
         self._playback = None
