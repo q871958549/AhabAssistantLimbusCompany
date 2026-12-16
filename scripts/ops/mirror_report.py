@@ -227,6 +227,8 @@ def _farm_trial(summary: dict) -> dict:
     pairs = sum(r.get("action") == "boss_pair" and r.get("floor") == 1 and r.get("ego") is None for r in rows)
     retained_pairs = sum(r.get("action") == "retained_after_miss" and r.get("floor") == 2
                          and r.get("ego") is None for r in rows)
+    supported = sum(r.get("action") == "support_after_retries" and r.get("floor") == 2
+                    and r.get("ego") is None for r in rows)
     pride_floors = [r["floor"] for r in rows if r.get("action") == "pride_pair" and r.get("ego") is None
                     and type(r.get("floor")) is int and 1 <= r["floor"] <= 5]
     turn_only = {ego: sum(r.get("action") == "opening_turn_only" and r.get("ego") == ego for r in rows)
@@ -238,6 +240,7 @@ def _farm_trial(summary: dict) -> dict:
             **({"fell_shortfalls": shortfalls} if shortfalls else {}),
             **({"first_boss_pairs": pairs} if pairs else {}),
             **({"retained_after_miss": retained_pairs} if retained_pairs else {}),
+            **({"support_after_retries": supported} if supported else {}),
             **({"pride_pair_floors": pride_floors} if pride_floors else {}),
             **({"duo": duo} if any(duo.values()) else {}),
             "retained": sum(r.get("action") == "retained" for r in rows),
@@ -327,6 +330,8 @@ def analyze(summary: dict, decisions: list[dict], *, settlement: dict | None = N
             notes.append(f"一层首领已核实浮士德与李箱双人编队 {pairs} 次，采用常规选牌。")
         if retained := trial.get("retained_after_miss"):
             notes.append(f"空洞开局未选中或未见技能变化，二层普通战保留一层双人编队 {retained} 次。")
+        if supported := trial.get("support_after_retries"):
+            notes.append(f"二层单人战多次重试后增派李箱 {supported} 次，已核实双人编队，采用常规选牌。")
         if floors := trial.get("pride_pair_floors"):
             notes.append(f"普通战地图傲慢不足 2 点，已核实李箱和浮士德双人编队 {len(floors)} 次，资源回收待核。")
         if rows := trial.get("openings"):

@@ -21,8 +21,8 @@ from module.expert.hollow_farm import (
     hollow_overclock_target,
     lineup_plan,
     order_for,
-    retain_after_miss,
     roster_matches,
+    second_floor_pair,
     verified_slots,
 )
 
@@ -157,6 +157,7 @@ class HollowFarm:
         self._prepared = self._fresh_opening = False
         self._sampled: set[str] = set()
         self._missed_hollow = False
+        self._solo_restarts = 0
         self._hold_samples: set[tuple[str, str]] = set()
         self._hold_tags: tuple[str, ...] = ()
         self._playback: tuple[str, float, int] | None = None
@@ -212,9 +213,9 @@ class HollowFarm:
 
         self._deployment = {}
         slots, count = lineup()
-        keep_duo = (self._missed_hollow and plan == HOLLOW
-                    and retain_after_miss(floor, route, slots, count))
-        if keep_duo:
+        support = plan == HOLLOW and second_floor_pair(
+            floor, route, slots, count, missed=self._missed_hollow, solo_restarts=self._solo_restarts)
+        if support:
             plan = BOSS_PAIR
         retained = verified_slots(slots, count, plan)
         pair = plan in (BOSS_PAIR, PRIDE_PAIR)
@@ -225,7 +226,7 @@ class HollowFarm:
             else:
                 team_formation(order_for(plan), clear_first=bool(slots) or count != 0)
             slots, count = lineup()
-        if not verified_slots(slots, count, plan):
+        if not verified_slots(slots, count, plan) or (support and count != 2):
             self.capture("formation_unknown", auto.screenshot)
             raise TrialStopped("实际出战位置与困五阵容不符")
         if plan == FELL_BULLET:
@@ -235,8 +236,11 @@ class HollowFarm:
         self.floor = floor
         self.ego = None if pair else plan
         self._prepared = self.ego is not None
-        if keep_duo:
-            self.record("retained_after_miss", floor, None)
+        if support:
+            if not retained:
+                self.record("support_after_retries", floor, None)
+            elif not self._solo_restarts:
+                self.record("retained_after_miss", floor, None)
         elif pair:
             self.record("boss_pair" if plan == BOSS_PAIR else "pride_pair", floor, None)
         elif shortfall:
@@ -261,6 +265,7 @@ class HollowFarm:
 
     def start_battle(self) -> None:
         self._restart_boss_route = None
+        self._solo_restarts = 0
         self._fresh_opening, self._prepared = self._prepared, False
         self.attempted = False
         self._playback = None
@@ -321,13 +326,18 @@ class HollowFarm:
 
     def opening_for(self, budget: Any) -> dict | None:
         if budget is not None and self._opening_budget is budget:
-            if (self._opening.get("ego") == HOLLOW and self._opening.get("floor") == 1
+            if (self._opening.get("ego") == HOLLOW and self._opening.get("floor") in (1, 2)
                     and getattr(budget, "exit_scene", None) in ("mirror_map", "reward_card", "gift_card")
                     and not getattr(budget, "expired", True)):
                 actions = self._opening["actions"]
-                self._missed_hollow = (len(actions) >= 2 and actions[-1] == "submitted"
-                                       and actions[-2] in ("wheel_not_open", "target_unverified",
-                                                           "wheel_open_after_hold", "slot_unchanged"))
+                if self._opening["floor"] == 1:
+                    self._missed_hollow = (len(actions) >= 2 and actions[-1] == "submitted"
+                                           and actions[-2] in ("wheel_not_open", "target_unverified",
+                                                               "wheel_open_after_hold", "slot_unchanged"))
+                elif actions[-1:] == ["submitted"]:
+                    restarts = getattr(budget, "restarts", None)
+                    if type(restarts) is int and restarts >= 2:
+                        self._solo_restarts = restarts
             # Flush away from the input path. The first wheel in a run may
             # belong to a different fight than the first sampled submission.
             self._playback = None

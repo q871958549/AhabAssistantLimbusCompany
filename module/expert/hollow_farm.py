@@ -76,10 +76,16 @@ def verified_slots(slots: set[int], count: int | None, ego: str) -> bool:
     return slots == expected and count in (None, len(expected))
 
 
-def retain_after_miss(floor: int, route: dict | None, slots: set[int], count: int | None) -> bool:
-    """Avoid dismantling a verified duo for F2 after the last solo opening failed."""
-    if (floor != 2 or not _entered(route, "normal_battle") or count != 2
-            or not verified_slots(slots, count, BOSS_PAIR)):
+def second_floor_pair(floor: int, route: dict | None, slots: set[int], count: int | None,
+                      *, missed: bool, solo_restarts: int) -> bool:
+    """A missed F1 opening can keep a duo. Adding Yi Sang requires two F2 restarts."""
+    if floor != 2 or not _entered(route, "normal_battle") or type(count) is not int:
+        return False
+    # The recorded F2 solo fight took 617.69 s across three attempts.
+    # A second deployment read can already contain both verified slots.
+    repeated = type(solo_restarts) is int and solo_restarts >= 2
+    if not ((missed or repeated) and verified_slots(slots, count, BOSS_PAIR)
+            or repeated and verified_slots(slots, count, HOLLOW)):
         return False
     reserves = route.get("map_sins")
     pride = reserves.get("pride") if isinstance(reserves, dict) else None

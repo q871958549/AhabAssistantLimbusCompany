@@ -262,6 +262,12 @@ def test_missed_hollow_can_retain_the_existing_pair_only_on_a_verified_second_fl
     from scripts.ops.mirror_report import analyze
     from tasks.mirror.hollow_farm import HollowFarm
 
+    if case == "fell":
+        # The lazy portrait import would otherwise cache this test's fake
+        # automation object in the battle module for every following test.
+        from module.expert import extreme_battle
+
+        monkeypatch.setattr(extreme_battle, "deployment_portraits", lambda _: {})
     teams = importlib.import_module("tasks.teams.team_formation")
     state = {"slots": {1}, "count": 1}
     ui = SimpleNamespace(take_screenshot=lambda: True, find_element=lambda name: (50, 50), screenshot=None)
@@ -338,6 +344,80 @@ def test_missed_hollow_can_retain_the_existing_pair_only_on_a_verified_second_fl
     assert report["farm_trial"].get("retained_after_miss", 0) == int(case in misses)
     assert report["farm_trial"]["first_boss_pairs"] == 1
     assert any("保留一层双人" in s for s in report["review"]) == (case in misses)
+
+
+@pytest.mark.parametrize("case", [
+    "twice", "three", "zero", "once", "unknown", "expired", "no_exit", "swapped", "unsubmitted",
+    "first", "third", "boss", "not_entered", "grand", "lost", "unknown_cost", "unknown_count",
+    "wrong_slots", "no_badge", "no_count",
+])
+def test_second_floor_solo_restarts_can_add_yi_sang_once_on_the_next_normal_fight(monkeypatch, case):
+    import importlib
+    from types import SimpleNamespace
+
+    import module.automation
+    from scripts.ops.mirror_report import analyze
+    from tasks.mirror.hollow_farm import HollowFarm, TrialStopped
+
+    teams = importlib.import_module("tasks.teams.team_formation")
+    ui = SimpleNamespace(take_screenshot=lambda: True, find_element=lambda name: (50, 50), screenshot=None)
+    monkeypatch.setattr(module.automation, "auto", ui)
+    slots, inputs, records = {1}, [], []
+    monkeypatch.setattr(teams, "_find_selected_badges", lambda scale: list(slots))
+    monkeypatch.setattr(teams, "_map_selected_matches_to_slots", lambda *args: slots.copy())
+    monkeypatch.setattr(teams, "read_battle_sinner_counts", lambda scale: (
+        None if case == "unknown_count" or (inputs and case == "no_count") else len(slots), 12))
+
+    def select(order, *, clear_first):
+        inputs.append((order, clear_first))
+        if clear_first:
+            slots.clear()
+        if case != "no_badge":
+            slots.update(i for i, rank in enumerate(order) if rank)
+
+    monkeypatch.setattr(teams, "team_formation", select)
+    trial = HollowFarm(lambda _: pytest.fail("unexpected wheel"), lambda a, f, e: records.append(
+        dict(action=a, floor=f, ego=e)), lambda *args: True)
+    route = dict(direction="D", available={"D": "normal_battle"}, path=["normal_battle", "focused_battle"],
+                 enter_clicked=True, map_alive=12, grand_welcome_seen=False, map_sins={"wrath": 0, "pride": 5})
+    trial.prepare(1 if case == "first" else 2, route)
+    trial.start_battle()
+    budget = SimpleNamespace(exit_scene=None if case == "no_exit" else "mirror_map", expired=case == "expired",
+                             restarts={"zero": 0, "once": 1, "three": 3, "unknown": None}.get(case, 2))
+
+    def dispatch(_):
+        trial._note("wheel_probe")
+        trial._note("hold_attempt")
+        if case != "unsubmitted":
+            trial._note("submitted")
+        return case != "unsubmitted"
+
+    monkeypatch.setattr(trial, "_play_opening", dispatch)
+    trial.play_turn(budget)
+    trial.opening_for(object() if case == "swapped" else budget)
+    if case == "wrong_slots":
+        slots.add(4)
+    changes = {"boss": dict(available={"D": "boss"}, path=["boss"]), "not_entered": dict(enter_clicked=False),
+               "grand": dict(grand_welcome_seen=True), "lost": dict(map_alive=11), "unknown_cost": dict(map_sins={})}
+    if case in ("no_badge", "no_count"):
+        with pytest.raises(TrialStopped):
+            trial.prepare(2, route)
+        assert inputs == [([1] + [0] * 11, False)]
+        assert "support_after_retries" not in [r["action"] for r in records]
+        return
+    trial.prepare(3 if case == "third" else 2, route | changes.get(case, {}))
+    paired = case in ("twice", "three")
+    if paired:
+        trial.prepare(2, route)  # The same deployment may be dispatched twice before battle.
+        assert inputs == [([1] + [0] * 11, False)] and slots == {0, 1}
+        trial.start_battle()
+        assert trial.ego is None and not trial.play_turn(object())
+        trial.prepare(3, route)
+    assert trial.ego == HOLLOW and slots == {1}
+    stats = analyze(dict(mode="farm_hard", farm_profile="hollow", outcome="running", lineup_actions=records), [])
+    assert stats["farm_trial"].get("support_after_retries", 0) == int(paired)
+    assert any("重试后增派李箱" in line for line in stats["review"]) == paired
+    assert "first_boss_pairs" not in stats["farm_trial"] and "retained_after_miss" not in stats["farm_trial"]
 
 
 @pytest.mark.parametrize("direction", ["M", "U", "D"])
