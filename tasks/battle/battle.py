@@ -500,7 +500,8 @@ class Battle:
                 return False
 
             # 自动截图（失败时短暂休眠，避免 CPU 空转且不绕过超时检查）
-            if auto.take_screenshot() is None:
+            turn_frame = auto.take_screenshot()
+            if turn_frame is None:
                 sleep(0.25)
                 continue
 
@@ -672,7 +673,13 @@ class Battle:
             # 6) 误触暂停恢复 & 网络重试
             if auto.click_element("battle/continue_assets.png"):
                 continue
-            if retry() is False:
+            # Never reuse a frame to retry an action or during a pending E.G.O transition.
+            if (turn_budget is not None and not infinite_battle and cfg.fight_to_last_man
+                    and (not battle_turn or saw_animation_since_turn) and not opening_checks
+                    and getattr(auto, "_latest_screenshot", None) is turn_frame):
+                if retry(battle_frame=turn_frame) is False:
+                    return False
+            elif retry() is False:
                 return False
 
             # 7) 镜牢减员放弃判定（仅在未开启 fight_to_last_man 时）

@@ -240,6 +240,50 @@ def test_mirror_start_uses_two_labels_and_the_hub_beside_the_card(monkeypatch, h
     assert Battle._mirror_gear_lit((round((1953+dx)*scale), round(1127*scale))) is expected
 
 
+@pytest.mark.parametrize("case", ["new", "pending", "different", "daily", "ordinary", "infinite", "pause"])
+def test_managed_turn_only_offers_the_first_selection_frame_to_retry(monkeypatch, case):
+    from PIL import Image
+
+    ctrl = Battle(is_tool=True)
+    checks, shots, operations = [], [], []
+    auto = SimpleNamespace(get_restore_time=lambda: None, find_element=lambda *a, **kw: None)
+
+    def capture():
+        assert len(shots) < 2
+        frame = Image.new("L", (1280, 720))
+        shots.append(frame)
+        auto.screenshot = frame
+        auto._latest_screenshot = frame.copy() if case == "different" else frame
+        return frame
+
+    def click(target, **kwargs):
+        if case == "pause" and target == "battle/continue_assets.png":
+            ctrl.running = False
+            return True
+        return False
+
+    def retry(**kwargs):
+        checks.append(kwargs.get("battle_frame"))
+        return len(checks) == 1 and case in {"new", "pending"}
+
+    auto.take_screenshot, auto.click_element = capture, click
+    budget = SimpleNamespace(check=lambda *a: None, observe=lambda *a, **kw: None)
+    monkeypatch.setattr(battle_mod, "auto", auto)
+    monkeypatch.setattr(battle_mod, "sleep", lambda _: None)
+    monkeypatch.setattr(battle_mod.cfg, "fight_to_last_man", case != "ordinary")
+    monkeypatch.setattr(battle_mod, "retry", retry)
+    monkeypatch.setattr(ctrl, "_is_select_phase_active", lambda **kw: True)
+    monkeypatch.setattr(ctrl, "_battle_operation", lambda **kw: operations.append(True))
+    monkeypatch.setattr(eb, "_read_wave_turn", lambda *a: ("1/1", "1"))
+    ctrl.fight(turn_budget=None if case == "daily" else budget, infinite_battle=case == "infinite",
+               opening_action=lambda _: case == "pending")
+    if case in {"new", "pending"}:
+        assert checks[0] is shots[0] and checks[1:] == [None]
+    else:
+        assert checks == ([] if case == "pause" else [None])
+    assert operations == ([True] if case == "new" else [])
+
+
 @pytest.mark.parametrize("break_after", [0, 1, 2, 3])
 def test_hollow_opening_does_not_reroll_during_slow_transition(monkeypatch, break_after):
     from module.expert.progress_watchdog import BattleTimeBudget

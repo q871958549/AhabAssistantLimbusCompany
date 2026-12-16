@@ -180,16 +180,47 @@ def _handle_retry_prompt() -> bool:
     return False
 
 
-def retry():
-    """重试连接。
+def _clean_turn(frame) -> bool:
+    """Use a recent, unchanged selection frame only to rule out a connection prompt."""
+    if (get_isolated_x11_display() != ":2" or path_manager.current_theme is None
+            or path_manager.current_language is None or getattr(frame, "mode", None) != "L"):
+        return False
 
-    为保证稳定性，retry 内循环始终刷新截图，避免复用旧帧导致误判。
-    """
+    width, height = frame.size
+    if height < 720 or abs(width / height - 16 / 9) > .02:
+        return False
+    roi = tuple(round(v * height / 1440) for v in (1400, 980, 2450, 1380))
+
+    def current(max_age):
+        captured = auto.last_screenshot_time
+        stamp = auto._latest_screenshot_monotonic
+        return (frame is auto.screenshot is auto._latest_screenshot
+                and stamp > 0 and 0 <= time.monotonic() - stamp <= max_age
+                and 0 <= time.time() - captured <= max_age
+                and max(auto.last_click_time, auto.get_restore_time() or 0) < captured)
+
+    if not (current(.25) and auto.find_element("battle/turn_assets.png", model="clam")
+            and auto.find_element("battle/win_rate_card.png", model="clam", threshold=.8, my_crop=roi)):
+        return False
+    if (auto.find_element("base/connecting_assets.png", threshold=.74)
+            or auto.find_element("base/retry_countdown.png")
+            or auto.find_element("base/retry.png", threshold=.8)
+            or auto.find_element("base/try_again.png")
+            or auto.find_element("base/clear_all_caches_assets.png", model="clam")
+            or auto.find_element("base/only_option_assets.png", model="clam")):
+        return False
+    auto.check_stop()
+    return current(.35)
+
+
+def retry(*, battle_frame=None):
+    """重试连接。仅首轮可用刚确认的选牌画面排除弹窗，实际重试始终重新截图。"""
     start_time = time.time()
     is_windows = not cfg.config.simulator
     if is_windows:
         saved_hwnd = screen.handle.hwnd
     while True:
+        candidate, battle_frame = battle_frame, None
         auto.check_stop()
         if ensure_simulator_game_started():
             start_time = time.time()
@@ -198,10 +229,13 @@ def retry():
             # 句柄发生变化则重置初始时间, 以免误判卡死
             saved_hwnd = screen.handle.hwnd
             start_time = time.time()
+            candidate = None
         if auto.get_restore_time() is not None:
             start_time = max(start_time, auto.get_restore_time())
         if check_times(start_time):
             return False
+        if is_windows and candidate is not None and _clean_turn(candidate):
+            return
         if auto.take_screenshot() is None:
             continue
         if auto.find_element("base/connecting_assets.png", threshold=0.74):

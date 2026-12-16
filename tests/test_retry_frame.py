@@ -105,3 +105,67 @@ def test_during_discovery_and_outside_isolation_keep_strict_match_first(check, o
     result, calls, clicks, _ = check({BUTTON: .94}, {}, **options)
     assert result is None and clicks == [(1, BUTTON, .9), "blank"]
     assert calls[:3] == [(1, CONNECTING, .74), (1, COUNTDOWN, .8), (1, BUTTON, .9)]
+
+
+@pytest.mark.parametrize("case", [
+    "ready", "timeout", "simulator", "other_display", "language", "theme", "stale", "future", "changed",
+    "monitor", "clicked", "restore", "invalidated", "late", "wheel", "card_only", "stopped",
+    CONNECTING, COUNTDOWN, MESSAGE, BUTTON, "base/clear_all_caches_assets.png", "base/only_option_assets.png",
+])
+def test_only_an_unchanged_ready_turn_can_skip_one_capture(monkeypatch, case):
+    from PIL import Image
+
+    frame = Image.new("L", (1280, 720))
+    next_frame = frame.copy()
+    captures, stops = [], []
+    templates = {"battle/turn_assets.png", "battle/win_rate_card.png", case}
+    if case == "wheel":
+        templates.remove("battle/win_rate_card.png")
+    if case == "card_only":
+        templates.remove("battle/turn_assets.png")
+
+    def grab():
+        assert not captures
+        captures.append(True)
+        ctrl.screenshot = next_frame
+        return next_frame
+
+    def stop():
+        stops.append(True)
+        if case == "stopped" and len(stops) == 2:
+            raise InterruptedError
+
+    def find(name, **kwargs):
+        if captures:
+            return None
+        if name == "base/only_option_assets.png" and case == "late":
+            ctrl._latest_screenshot_monotonic = 7
+        if name == CONNECTING:
+            assert kwargs.get("threshold") == .74
+        return name in templates
+
+    ctrl = SimpleNamespace(
+        screenshot=next_frame if case == "changed" else frame,
+        _latest_screenshot=next_frame if case == "monitor" else frame,
+        _latest_screenshot_monotonic={"invalidated": 0, "future": 11, "stale": 9}.get(case, 9.9),
+        last_click_time=100 if case == "clicked" else 97, last_screenshot_time=99.9,
+        get_restore_time=lambda: 100 if case == "restore" else None,
+        check_stop=stop, take_screenshot=grab, find_element=find, click_element=lambda *a, **kw: False,
+    )
+    monkeypatch.setattr(connection, "time", SimpleNamespace(time=lambda: 100, monotonic=lambda: 10))
+    monkeypatch.setattr(connection, "auto", ctrl)
+    monkeypatch.setattr(connection, "screen", SimpleNamespace(handle=SimpleNamespace(hwnd=1)))
+    monkeypatch.setattr(connection, "cfg", SimpleNamespace(config=SimpleNamespace(simulator=case == "simulator")))
+    monkeypatch.setattr(connection, "ensure_simulator_game_started", lambda: False)
+    monkeypatch.setattr(connection, "check_times", lambda _: case == "timeout")
+    monkeypatch.setattr(connection, "get_isolated_x11_display", lambda: ":3" if case == "other_display" else ":2")
+    monkeypatch.setattr(path_manager, "current_theme", None if case == "theme" else "default")
+    monkeypatch.setattr(path_manager, "current_language", None if case == "language" else "zh_cn")
+    if case == "stopped":
+        with pytest.raises(InterruptedError):
+            connection.retry(battle_frame=frame)
+        assert not captures
+        return
+    result = connection.retry(battle_frame=frame)
+    assert result is (False if case == "timeout" else None)
+    assert len(captures) == (0 if case in {"ready", "timeout"} else 1)
