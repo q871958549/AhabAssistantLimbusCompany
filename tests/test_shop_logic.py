@@ -648,6 +648,8 @@ def test_purchase_filter_retains_full_check_when_ambiguous(monkeypatch, texts, s
 
 @pytest.mark.parametrize("state", ["verified", "missing", "delayed", "blocked", "over_budget"])
 def test_tracked_shop_shares_only_filter_and_quote_frame(monkeypatch, tmp_path, state):
+    from scripts.ops.mirror_decisions import compact_decisions
+
     mod, shop, auto, clicks, actions, _ = _load_in_shop(monkeypatch)
     _track_shop(shop, auto, tmp_path, 740)
     shop.endless_rich_shop = True
@@ -679,6 +681,8 @@ def test_tracked_shop_shares_only_filter_and_quote_frame(monkeypatch, tmp_path, 
     monkeypatch.setattr(mod, "_is_button_unaffordable", unaffordable)
     monkeypatch.setattr(shop, "_get_cost", lambda **kw: 740 if purchase not in actions else 90)
     shop.buy_gifts()
+    visit = compact_decisions(tmp_path)[0]["shops"][0]
+    assert ("missing_panel" in visit) == (state == "missing")
     if state in ("verified", "delayed"):
         assert actions.count(purchase) == 1
         assert len(frames) == (3 if state == "delayed" else 2)
@@ -688,6 +692,72 @@ def test_tracked_shop_shares_only_filter_and_quote_frame(monkeypatch, tmp_path, 
         assert purchase not in actions
         if state == "missing":
             assert not views and len(frames) == 2
+            assert visit["missing_panel"]["before"] == 740
+            assert visit["missing_panel"]["candidate"] == [610, 300]
+            assert visit["missing_panel"]["source"] == "priority"
+            assert not visit["purchase"]["count"] and not visit["unconfirmed"]
+
+
+@pytest.mark.parametrize("scale", [1, .75, .5])
+@pytest.mark.parametrize("kind", ["keyword", "tier"])
+def test_missing_purchase_panel_uses_only_existing_frames_and_never_claims_a_debit(
+    tmp_path, monkeypatch, kind, scale,
+):
+    from scripts.ops.mirror_report import review_cycle
+
+    mod, shop, auto, clicks, actions, _ = _load_in_shop(monkeypatch)
+    book = _track_shop(shop, auto, tmp_path, 230)
+    shop.fuse_aggressive_switch = kind == "tier"
+    shop.system = "bleed"
+    slot = (round(1208 * scale), round(497 * scale))
+    name = "level_IV_to_buy" if kind == "tier" else "enhance_gifts/shop_bleed"
+    auto.find_map[f"mirror/shop/{name}.png"] = [[slot]]
+    shots = []
+
+    def take(**kwargs):
+        value = 40 + len(shots) if clicks else 20
+        if clicks:
+            shots.append(value)
+        auto.screenshot = Image.new("L", (round(2560 * scale), round(1440 * scale)), value)
+        return auto.screenshot
+
+    monkeypatch.setattr(auto, "take_screenshot", take)
+    monkeypatch.setattr(shop, "_get_cost", lambda **kw: 230)
+    shop.buy_gifts()
+    assert clicks == [slot] and shots == [40, 41]
+    assert not any("purchase_assets" in a or "refresh" in a for a in actions)
+    book.record(1, "shop_close", amount=80)
+    result = review_cycle(tmp_path, dict(mode="farm_hard", outcome="completed"))
+    visit = result["decisions"][0]["shops"][0]
+    assert result["shop_discrepancies"] == [{"floor": 1, "visit": 1, "delta": -150}]
+    assert result["unconfirmed_debits"] == 0 and visit["purchase"] == {"count": 0, "spent": 0}
+    assert any("购买页" in msg for msg in result["review"])
+    info = visit["missing_panel"]
+    assert info["source"] == kind and info["candidate"] == list(slot)
+    assert info["before"] == 230
+    assert set(info["images"]) == {"shelf", "first", "second"}
+    for key, level in zip(("shelf", "first", "second"), (20, 40, 41)):
+        with Image.open(tmp_path / info["images"][key]) as im:
+            assert im.getextrema() == (level, level)
+            assert im.width < round(2560 * scale) and im.height < round(1440 * scale)
+
+
+def test_missing_purchase_panel_preserves_old_files_and_does_not_leak_across_visits(tmp_path):
+    from scripts.ops.mirror_decisions import DecisionLedger, compact_decisions
+
+    book = DecisionLedger(tmp_path)
+    old = tmp_path / "shelf_f5_visit1_first.png"
+    old.write_bytes(b"old")
+    frame = Image.new("L", (1280, 720))
+    book.record(5, "shop_open", amount=230)
+    book.record(5, "missing_panel", before=-1, candidate=(120, 340), source="tier",
+                shelf=None, first=frame, second=frame)
+    book.record(5, "shop_close", amount=80)
+    book.record(5, "shop_open", amount=80)
+    first, second = compact_decisions(tmp_path, all_floors=True)[0]["shops"]
+    assert old.read_bytes() == b"old" and not first["missing_panel"]["images"]
+    assert first["missing_panel"]["before"] is None
+    assert "missing_panel" not in second
 
 
 @pytest.mark.parametrize("lost_panel,remaining", [(True, 3454), (False, 3455), (False, 3506)])

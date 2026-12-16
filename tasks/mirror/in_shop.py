@@ -1185,14 +1185,20 @@ class Shop:
             return price is not None and budget["cost"] < price
 
         def _attempt_purchase_selected(
-            *, system: str | None = None, need_retry: bool = False, reserve: int = 0,
+            candidate, source: str, *, system: str | None = None, need_retry: bool = False, reserve: int = 0,
         ) -> bool:
             # One post-selection frame for the filter and quote. The purchase
             # and balance checks each still take their own fresh frame.
+            shelf = auto.screenshot
             purchase_pos = auto.find_element("mirror/shop/purchase_assets.png", take_screenshot=True)
             if not purchase_pos and self._decision_floor is not None:
+                first = auto.screenshot
                 purchase_pos = auto.find_element("mirror/shop/purchase_assets.png", take_screenshot=True)
                 if not purchase_pos:
+                    ledger = getattr(advisor, "decision_ledger", None)
+                    if ledger is not None:
+                        ledger.record(self._decision_floor, "missing_panel", before=budget["cost"],
+                                      source=source, candidate=candidate, shelf=shelf, first=first, second=auto.screenshot)
                     budget.update(cost=-1, broke=True)
                     log.warning("两帧未确认购买页，停止本轮购买和刷新")
                     return False
@@ -1266,7 +1272,7 @@ class Shop:
                 _mark_visited(gift)
                 auto.mouse_action_with_pos((gift[0], gift[1]), offset=True)
                 auto.sleep(0.55)
-                _attempt_purchase_selected(system=system_name, reserve=min_reserve or 0)
+                _attempt_purchase_selected(gift, "keyword", system=system_name, reserve=min_reserve or 0)
 
         def _buy_team_gifts() -> None:
             if dual_order:
@@ -1300,7 +1306,7 @@ class Shop:
                     _mark_visited(pos)
                     auto.mouse_click(pos[0], pos[1])
                     auto.sleep(0.45)
-                    _attempt_purchase_selected()
+                    _attempt_purchase_selected(pos, "priority")
 
             if not _can_afford_buying():
                 return
@@ -1342,7 +1348,7 @@ class Shop:
                             _mark_visited(t_pos)
                             auto.mouse_click(t_pos[0], t_pos[1])
                             auto.sleep(0.55)
-                            _attempt_purchase_selected(need_retry=True, reserve=reserve)
+                            _attempt_purchase_selected(t_pos, "tier", need_retry=True, reserve=reserve)
 
             if not (endless_rich or hollow):
                 _buy_team_gifts()

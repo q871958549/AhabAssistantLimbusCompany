@@ -260,6 +260,10 @@ def analyze(summary: dict, decisions: list[dict], *, settlement: dict | None = N
         notes.append(f"有 {fallback} 次未读清路线，复核连线和键盘方向。")
     for refusal in refused:
         notes.append(f"技能替换未提交，{refusal['reason']}。")
+    for row in decisions:
+        for index, shop in enumerate(row["shops"], 1):
+            if shop.get("missing_panel"):
+                notes.append(f"第 {row['floor']} 层第 {index} 次入店，两帧未核实购买页，未对该候选提交购买。")
     if unverified:
         notes.append(f"有 {unverified} 次商店操作未确认扣款，复核价格和离店余额。")
     if discrepancies:

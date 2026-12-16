@@ -41,6 +41,33 @@ def _upgrade_readings(folder: Path, floor: int, visit: int, samples: list) -> li
     return result
 
 
+def _missing_purchase_panel(folder: Path, floor: int, visit: int, fields: dict) -> dict:
+    """Keep the existing shelf and two checks. No purchase was submitted here."""
+    images = {}
+    result = dict(before=_balance(fields.get("before")), source=fields["source"],
+                  candidate=[round(float(value)) for value in fields["candidate"]], images=images)
+    seen = set()
+    for label in ("shelf", "first", "second"):
+        frame = fields.get(label)
+        if frame is None or id(frame) in seen:
+            continue
+        seen.add(id(frame))
+        try:
+            if not 720 <= frame.height <= 1440 or abs(frame.width / frame.height - 16 / 9) > .02:
+                continue
+            # Currency, item panel and shelf. Omit team portraits and window controls.
+            box = tuple(round(v * frame.height / 1440) for v in (560, 148, 2440, 1140))
+            data = io.BytesIO()
+            frame.crop(box).convert("L").save(data, format="PNG", compress_level=2)
+            path = folder / f"shelf_f{floor}_visit{visit}_{label}.png"
+            with path.open("xb") as stream:
+                stream.write(data.getvalue())
+            images[label] = path.name
+        except (OSError, TypeError, AttributeError, ValueError) as exc:
+            logging.warning("购买页局部画面未保存 %s", exc)
+    return result
+
+
 class DecisionLedger:
     """Flush after each decision so even a killed runner has its own partial record."""
 
@@ -88,6 +115,8 @@ class DecisionLedger:
                 # A prompt is not a debit or proof that the chosen recipe was produced.
                 prompt = {key: fields.get(key) for key in ("method", "recipe", "gift")}
                 visit.setdefault("fusion_prompts", []).append(prompt)
+            elif action == "missing_panel" and "missing_panel" not in visit:
+                visit["missing_panel"] = _missing_purchase_panel(self.path.parent, floor, len(row["shops"]), fields)
             elif action == "skill_refusal":
                 # Preserve the one unresolved operation required by the resume check.
                 # This exception ends the run, so retain at most one pair of frames.
@@ -323,6 +352,8 @@ def _compact(floors: list[dict], *, all_floors: bool = False) -> list[dict]:
                     visit["fusion_prompts"] = shop["fusion_prompts"]
                 if shop.get("skill_refusal"):
                     visit["skill_refusal"] = shop["skill_refusal"]
+                if shop.get("missing_panel"):
+                    visit["missing_panel"] = shop["missing_panel"]
                 tracked = 0
                 for action in DEBIT_KINDS:
                     charges = [d["cost"] for d in shop["debits"] if d["kind"] == action]
