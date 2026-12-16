@@ -544,6 +544,97 @@ def test_slow_14s_ego_gift_repeat_loop_recover_and_abort() -> None:
     assert v6.pattern == "same_scene_repeat"
 
 
+@pytest.mark.parametrize("language,words,expected,identified", [
+    ("zh_cn", ["白 棉 花", "稀有"], True, "zh_cn"),
+    ("zh_cn", ["white", "护腕", "护腕"], False, "zh_cn"),
+    ("en", ["WHITE", "Gossypium"], True, "en"),
+    ("en", ["gos sy pium"], True, "en"),
+    ("en", ["白棉花"], False, "en"),
+    (None, ["我的饰品", "WHITE"], False, "zh_cn"),
+    (None, ["WHITE"], True, "en"),
+    (None, ["白 棉花"], True, "zh_cn"),
+    (None, [], False, None),
+])
+def test_language_filter_keeps_ordered_ocr_lines_once(monkeypatch, language, words, expected, identified):
+    from types import SimpleNamespace
+
+    from PIL import Image
+
+    from module.automation import auto
+    from module.ocr import ocr
+    from utils.path_manager import path_manager
+
+    reads = []
+
+    def recognize(image):
+        reads.append(image.size)
+        return SimpleNamespace(txts=words, boxes=[[[2, 4], [4, 4], [4, 6], [2, 6]]] * len(words))
+
+    monkeypatch.setattr(ocr, "run", recognize)
+    monkeypatch.setattr(auto, "screenshot", Image.new("L", (140, 140)))
+    monkeypatch.setattr(auto, "check_stop", lambda: None)
+    monkeypatch.setattr(path_manager, "current_language", language)
+    monkeypatch.setattr(path_manager, "set_language", lambda name, **kw: setattr(path_manager, "current_language", name))
+    monkeypatch.setattr(path_manager, "eliminate_zh_cn_paths", lambda: False)
+    lines = ["previous"]
+    result = auto.find_language_text("白棉花", ["white", "gossypium"], (15, 15, 95, 115), lines_out=lines)
+    assert result == ([3., 5.] if expected else False)
+    assert lines == words and reads == [(80, 100)]
+    assert path_manager.current_language == identified
+
+
+@pytest.mark.parametrize("skip_white", [True, False])
+@pytest.mark.parametrize("ratio,count", [
+    ("0/2", 2), ("0 / 3", 3), ("02", 2), ("选择 02", 2), ("择0 2", 2), ("Select 02", 2),
+    ("", 1), ("无", 1), ("1202", 1), ("2026", 1), ("编号02", 1),
+])
+def test_expert_cards_filter_and_score_the_same_read(monkeypatch, skip_white, ratio, count):
+    from types import SimpleNamespace
+
+    from PIL import Image
+
+    from module.ocr import ocr
+    from tasks.mirror import mirror as mod
+    from utils.path_manager import path_manager
+
+    run = mod.Mirror.__new__(mod.Mirror)
+    run.floor = 10
+    reads, proposals = [], []
+    cards = [["护腕", "追加的苦难", "最大体力+5%", "最大体力+5%"],
+             ["白 棉花"], ["被扣留的颂歌"], ["1B型八角螺栓"]]
+    frame = Image.new("L", (2560, 1440))
+    buttons = [(286+529*i, 591) for i in range(4)]
+    for i, (x, y) in enumerate(buttons):
+        frame.putpixel((x-50, y-300), i+1)
+
+    def recognize(image):
+        marker = image.getpixel((0, 0))
+        reads.append(marker)
+        lines = cards[marker-1] if marker else ([ratio] if ratio else [])
+        return SimpleNamespace(txts=lines, boxes=[[[2, 4], [4, 4], [4, 6], [2, 6]]] * len(lines))
+
+    def score(**kwargs):
+        proposals.append(kwargs)
+        return []
+
+    run.expert_advisor = SimpleNamespace(is_enabled=True, choose_trial_gift_order=score)
+    monkeypatch.setattr(mod.auto, "screenshot", frame)
+    monkeypatch.setattr(mod.auto, "check_stop", lambda: None)
+    monkeypatch.setattr(mod.auto, "mouse_click", lambda *a: pytest.fail("no recommendation"))
+    monkeypatch.setattr(mod.cfg, "set_win_size", 1440)
+    monkeypatch.setattr(mod.cfg, "not_skip_whitegossypium", not skip_white)
+    monkeypatch.setattr(path_manager, "current_language", "zh_cn")
+    monkeypatch.setattr(ocr, "run", recognize)
+    monkeypatch.setattr(mod.ImageUtils, "load_image", lambda *_: object())
+    monkeypatch.setattr(mod.ImageUtils, "get_bbox", lambda *_: (2220, 1100, 2350, 1200))
+    assert run._try_expert_trial_pick(buttons, 1) == (False, True)
+    assert reads == [1, 2, 3, 4, 0]
+    assert len(proposals) == 1 and proposals[0]["pick_count"] == count
+    expected = [cards[i] for i in range(4) if i != 1 or not skip_white]
+    assert [row["trial_text"] for row in proposals[0]["cards"]] == ["\n".join(lines) for lines in expected]
+    assert [row["gift_name"] for row in proposals[0]["cards"]] == [lines[0] for lines in expected]
+
+
 def test_try_expert_trial_pick_closed_loop_recording(monkeypatch: pytest.MonkeyPatch) -> None:
     """(c) Test _try_expert_trial_pick does NOT record picked trial if exit fails, and records once on exit."""
     from unittest.mock import MagicMock

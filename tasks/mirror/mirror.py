@@ -2743,11 +2743,13 @@ class Mirror:
         cards = []
         for button in acquire_card:
             bbox = self._gift_card_bbox(button, my_scale)
-            if not cfg.not_skip_whitegossypium:
-                ocr_white = auto.find_language_text("白棉花", ["white", "gossypium"], bbox)
+            if cfg.not_skip_whitegossypium:
+                raw_lines = auto.find_text_element("", my_crop=bbox, only_text=True)
+            else:
+                raw_lines = []
+                ocr_white = auto.find_language_text("白棉花", ["white", "gossypium"], bbox, lines_out=raw_lines)
                 if isinstance(ocr_white, list) and len(ocr_white) >= 1:
                     continue
-            raw_lines = auto.find_text_element("", my_crop=bbox, only_text=True)
             texts = [str(t).strip() for t in raw_lines if str(t).strip()] if isinstance(raw_lines, list) else []
             gift_name, trial_section, has_trial = self._extract_trial_card_fields(texts)
             cards.append(
@@ -2790,9 +2792,9 @@ class Mirror:
                 m_slash = re.search(r"/\s*(\d+)", ratio_text)
                 if m_slash:
                     return 0, int(m_slash.group(1))
-                if auto.find_text_element(["/3", "0/3", "1/3", "2/3"], my_crop=select_bbox):
-                    return 0, 3
-                if auto.find_text_element(["/2", "0/2", "1/2", "02"], my_crop=select_bbox):
+                # Slash forms were already checked above. Accept the OCR
+                # shorthand only as a standalone counter, not part of a price.
+                if any(re.fullmatch(r"(?:选择|择|select)?02", line.replace(" ", ""), re.I) for line in lines):
                     return 0, 2
             except Exception:
                 pass

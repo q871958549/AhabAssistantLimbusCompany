@@ -694,8 +694,10 @@ class Automation(metaclass=SingletonMeta):
                 return ocr_dict[text]
         return False
 
-    def _run_ocr_for_text(self, my_crop=None, only_text=False, additional_stack=0):
+    def _run_ocr_for_text(self, my_crop=None, only_text=False, additional_stack=0, *, lines_out: list[str] | None = None):
         self.check_stop()
+        if lines_out is not None:
+            lines_out.clear()
         if my_crop is not None:
             cropped_image = self.screenshot.crop(my_crop)
             ocr_result = ocr.run(cropped_image)
@@ -706,6 +708,10 @@ class Automation(metaclass=SingletonMeta):
             return False if only_text else {}
 
         ocr_text_list = [ocr_result.txts[i] for i in range(len(ocr_result.txts))]
+        if lines_out is not None:
+            # Preserve order and repeated modifiers before the positional
+            # lookup collapses duplicate keys. Never cache across captures.
+            lines_out.extend(ocr_text_list)
         if only_text:
             return ocr_text_list
 
@@ -762,6 +768,8 @@ class Automation(metaclass=SingletonMeta):
         my_crop=None,
         all_text=False,
         additional_stack=0,
+        *,
+        lines_out: list[str] | None = None,
     ):
         """
         按当前语言状态查找中英文文本，并在语言未知时用命中结果同步语言。
@@ -778,12 +786,13 @@ class Automation(metaclass=SingletonMeta):
             en_text: 英文目标文本，支持 str、list、dict，规则同 find_text_element。
             my_crop: OCR 裁剪区域，格式为 (x1, y1, x2, y2)；为 None 时识别整张截图。
             all_text: 当目标文本为 list 时，是否要求列表内所有关键词全部命中。
+            lines_out: 同一次识别得到的全部原始文字，保留顺序和重复行。空白画面清空传入列表。
             additional_stack: 日志 stacklevel 补偿，用于让日志定位到业务调用处。
 
         Returns:
             文本命中结果，返回格式同 find_text_element；未命中返回 False。
         """
-        ocr_dict = self._run_ocr_for_text(my_crop=my_crop, additional_stack=additional_stack)
+        ocr_dict = self._run_ocr_for_text(my_crop=my_crop, additional_stack=additional_stack, lines_out=lines_out)
         if ocr_dict == {}:
             return False
 
