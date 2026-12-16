@@ -111,6 +111,83 @@ def test_paid_exit_is_credited_only_after_two_empty_menus_and_next_opening(faile
     assert prior.read_bytes() == raw
 
 
+@pytest.mark.parametrize("case", [
+    "ok", "other_error", "old_error", "missing", "verified", "late", "early", "weak", "double",
+    "wrong_floor", "modal", "incomplete", "different", "other_offer", "symlink", "wrong_debit",
+    "conflict", "new_session", "wrong_start", "edited", "wrong_menu", "old_lobby", "partial",
+])
+def test_lingering_reward_requires_full_matching_receipt_then_two_empty_menus(
+    failed_receipt, tmp_path, monkeypatch, case,
+):
+    paid, nxt, images, window = failed_receipt
+    report, receipt = paid / "cycle_summary.json", paid / "reward_pending_total.png"
+    prior = read_json(report)
+    prior.update(error_detail="奖励确认后回执仍在，停止重复提交")
+    if case == "old_error":
+        prior["error_detail"] = "无法核实奖励回执，保留当前画面"
+    if case == "other_error":
+        prior["error_detail"] = "奖励确认位置发生变化，保留当前画面"
+    if case == "wrong_debit":
+        prior["modules_after"] = 95
+    write_json(report, prior)
+    os.utime(report, (605, 605))
+    Image.new("L", (32, 18), 21).save(receipt)
+    at = {"early": 585, "late": 604}.get(case, 595)
+    os.utime(receipt, (at, at))
+    images[receipt] = _screen([
+        ("探索完成", 474, 257), ("获得奖励", 1280, 503), ("确认", 1311, 944),
+        ("4层[HARD]" if case == "wrong_floor" else "5层[HARD]", 471, 843),
+        ("总进度", 474, 974), ("90%" if case == "incomplete" else "100%", 470, 1075),
+        ("星芒奖励", 2175, 357), ("119" if case == "different" else "120", 2175, 659),
+    ])
+    items = images[receipt][0]
+    if case == "weak":
+        items[-1]["score"] = .7
+    if case == "partial":
+        items.pop()
+    if case in ("double", "modal", "conflict"):
+        items.extend(_screen([{"double": ("120", 2175, 659), "modal": ("取消", 1500, 650),
+                               "conflict": ("=1111", 2035, 970)}[case]])[0])
+    if case == "other_offer":
+        images[paid / "reward_offer.png"][0][2]["text"] = "121"
+    if case == "missing":
+        receipt.unlink()
+    if case == "verified":
+        (paid / "verified_reward.png").touch()
+    if case == "symlink":
+        receipt.rename(paid / "different.png")
+        receipt.symlink_to(paid / "different.png")
+    if case == "new_session":
+        window["start"] = 104
+    if case == "wrong_start":
+        images[paid / "starlight_entry.png"] = _start(777)
+    if case == "old_lobby":
+        images[paid / "lobby_after.png"][0][0]["text"] = "101"
+    if case == "edited":
+        def change(path):
+            if path == receipt:
+                receipt.write_bytes(b"edited")
+            return images[path]
+
+        monkeypatch.setattr(credit, "_ocr", change)
+    expected = case in ("ok", "wrong_menu")
+    assert credit.farm_debit_balance(paid, prior, window["start"]) == (995 if expected else None)
+    assert farm.next_launch(prior, run_dir=paid) is None
+    if case == "wrong_menu":
+        images[nxt / "recover_empty.png"][0][-1]["text"] = "994"
+    if expected:
+        state = tmp_path / "state"
+        result = credit.verified_debit_interval(paid, nxt, window, state, save=True)
+        assert bool(result) == (case == "ok")
+        if result:
+            assert result["delta"] == 120
+            images[receipt][0][-1]["text"] = "121"
+            Image.new("L", (32, 18), 24).save(receipt)
+            os.utime(receipt, (at, at))
+            assert credit.verified_debit_interval(paid, nxt, window, state) is None
+    assert read_json(report) == prior
+
+
 @pytest.mark.parametrize("case", ["ok", "different", "entered", "wrong_team", "wrong_error", "late", "two"])
 def test_only_an_empty_rejected_preflight_can_bridge_a_debit(failed_receipt, monkeypatch, case):
     paid, nxt, images, window = failed_receipt

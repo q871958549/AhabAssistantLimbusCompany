@@ -119,14 +119,17 @@ def push_clear_candidate(summary):
             and (paid is None or (type(paid) is int and paid >= max(30, entry - 930))))
 
 
+_LINGERING_RECEIPT = "奖励确认后回执仍在，停止重复提交"
+
+
 def farm_debit_candidate(summary):
-    """A missing receipt may warrant a balance check, never another claim."""
+    """A missing or lingering receipt may warrant a balance check, never another claim."""
     before, after = summary.get("modules_before"), summary.get("modules_after")
     start = summary.get("entry_starlight")
     return (summary.get("mode") == "farm_hard" and summary.get("team") in (1, 2)
             and summary.get("starlight_preset") == "value" and summary.get("max_floor") == 5
             and summary.get("outcome") == "exception:cannotOperateGameError"
-            and summary.get("error_detail") == "无法核实奖励回执，保留当前画面"
+            and summary.get("error_detail") in ("无法核实奖励回执，保留当前画面", _LINGERING_RECEIPT)
             and not summary.get("recovery") and summary.get("start_floor") == 0
             and summary.get("opening_cost") == 30 and type(start) is int and 30 <= start < 1100
             and summary.get("starlight_after") is None and type(before) is int and type(after) is int
@@ -152,10 +155,15 @@ def farm_debit_balance(run, summary, session_start):
     try:
         files = tuple(run / name for name in ("lobby_before.png", "starlight_entry.png", "last_progress.json",
                                               "reward_offer.png", "lobby_after.png", "cycle_summary.json"))
-        if (run.is_symlink() or any(p.is_symlink() or not p.is_file() for p in files)
-                or any((run / f).exists() for f in ("verified_reward.png", "reward_pending_total.png", "resume_before.png"))):
-            return None
         before, opening, progress, offer, after, report = files
+        receipt = run / "reward_pending_total.png"
+        lingering = summary["error_detail"] == _LINGERING_RECEIPT
+        if lingering:
+            files = (*files, receipt)
+        if (run.is_symlink() or any(p.is_symlink() or not p.is_file() for p in files)
+                or (not lingering and (receipt.exists() or receipt.is_symlink()))
+                or any((run / f).exists() for f in ("verified_reward.png", "resume_before.png"))):
+            return None
         beat = read_json(progress)
         if (read_json(report) != summary or beat.get("floor") != 5
                 or beat.get("modules_before") != summary["modules_before"]
@@ -163,7 +171,7 @@ def farm_debit_balance(run, summary, session_start):
                         <= opening.stat().st_mtime <= beat["last_progress_at"] <= progress.stat().st_mtime
                         <= offer.stat().st_mtime < after.stat().st_mtime <= report.stat().st_mtime)):
             return None
-        fingerprints = [_digest(p) for p in files]
+        fingerprints = [(_digest(p), p.stat().st_mtime_ns) for p in files]
         page = _ocr(offer)
         delta = _field(page, 994, 940, 85, 30) or ""
         if (not re.fullmatch(r"[+]?[1-9][0-9]{0,2}", delta) or int(delta) > 250
@@ -175,12 +183,23 @@ def farm_debit_balance(run, summary, session_start):
                 or _offer_region(offer, (626, 673, 802, 988))[:3] != ["CLEAR", "5层", "[HARD]"]
                 or not _opening(_ocr(opening), summary["entry_starlight"])):
             return None
+        if lingering:
+            # The claim was already sent. Require this run's complete award
+            # between the matching offer and the debited lobby, even on replay.
+            if not offer.stat().st_mtime < receipt.stat().st_mtime < after.stat().st_mtime:
+                return None
+            award = _ocr(receipt)
+            if (not _receipt_dialog(*award, pending_total=True)
+                    or _field(award, 471, 843, 98, 32) != "5层[HARD]"
+                    or _field(award, 2175, 357, 105, 38) != "星芒奖励"
+                    or _field(award, 2175, 659, 105, 70) not in (str(int(delta)), f"+{int(delta)}")):
+                return None
         for shot, key in ((before, "modules_before"), (after, "modules_after")):
             home = _ocr(shot)
             if (_field(home, 922, 1282, 80, 36) != str(summary[key])
                     or _field(home, 1963, 1311, 70, 35) != "驾驶席"):
                 return None
-        if fingerprints == [_digest(p) for p in files]:
+        if fingerprints == [(_digest(p), p.stat().st_mtime_ns) for p in files] and read_json(report) == summary:
             return summary["entry_starlight"] + int(delta)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError) as exc:
         logging.warning("无法核对五层报价和扣款，停止交接 %s", exc)
@@ -206,6 +225,8 @@ def verified_debit_interval(run, following, window, state, *, save=False, refuse
             return None
         files = tuple(run / name for name in ("starlight_entry.png", "reward_offer.png", "lobby_before.png",
                                               "lobby_after.png", "last_progress.json", "cycle_summary.json"))
+        if prior["error_detail"] == _LINGERING_RECEIPT:
+            files = (*files[:-1], run / "reward_pending_total.png", files[-1])
         menu, empty, opening = (following / f for f in ("recover_menu.png", "recover_empty.png", "starlight_entry.png"))
         menus = (menu, empty)
         if refused is not None:
