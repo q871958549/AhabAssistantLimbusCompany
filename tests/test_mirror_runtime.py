@@ -1278,6 +1278,108 @@ def test_farm_quote_cancel_only_with_matching_screen_and_shelf(tmp_path, monkeyp
     assert clicks == (expected if case in ("ok", "charged") else [] if case == "no_price" else expected[:1])
 
 
+@pytest.mark.parametrize("case", [
+    "ok", "old", "different", "no_trace", "stale", "later", "partial", "heartbeat", "paid", "new_owner",
+])
+def test_cancelled_skill_shelf_recheck_cannot_replay_the_quote(tmp_path, monkeypatch, case):
+    import os
+
+    from PIL import Image
+
+    source = tmp_path / "ops/farm_20261216_092333"
+    prior = source.parent / "farm_20261216_102238"
+    target = source.parent / "farm_20261216_102712"
+    for folder in (source, prior, target):
+        folder.mkdir(parents=True)
+    info = dict(mode="farm_hard", floor=4, source=source.name, last_scene="shop", skip_skill_floor=4,
+                paused_quote=["替换良秀的技能", 240], skill_balance=249, farm_quote_hashes=["saved"],
+                started_at=100, last_progress_at=490, interrupted_at=500)
+    paths = ["recover_initial.png", "recover_skill_pause.png", "recover_skill_pause_after.png",
+             "recover_skill_quote.png", "recover_skill_quote_after.png", "recover_skill_choice.png",
+             "recover_skill_choice_after.png", "cycle_summary.json"]
+    for i, name in enumerate(paths):
+        path = prior / name
+        if i == 7:
+            write_json(path, dict(mode="farm_hard", team=2, outcome="recovery_denied",
+                                  error_detail="其他" if case == "different" else "未核实取消后的原货架与经费"))
+        elif i == 6:
+            Image.new("L", (2560, 1440), 32).save(path)
+        else:
+            path.touch()
+        stamp = 300 if case == "old" and i == 0 else 599 if case == "stale" and i == 2 else 550+i
+        os.utime(path, (stamp, stamp))
+    if case == "no_trace":
+        (prior / paths[2]).unlink()
+    if case == "later":
+        (source.parent / "farm_20261216_102331").mkdir()
+    if case == "heartbeat":
+        (prior / "last_progress.json").touch()
+    if case in ("different", "no_trace", "old", "stale", "later", "heartbeat"):
+        with pytest.raises(recovery.RecoveryDenied):
+            recovery._farm_cancel_attempt(source, info, target)
+        return
+
+    frame = Image.new("L", (2560, 1440), 32)
+    if case == "partial":
+        frame.putpixel((1750, 446), 180)
+    frame.save(target / "live.png")
+    initial = _sold_shelf() | dict(display=":2", saved_path=str(target / "live.png"))
+    initial["ocr_items"][-3]["text"] = "9" if case == "paid" else "249"
+    monkeypatch.setattr(recovery, "current_game_start", lambda: 50)
+    monkeypatch.setattr(recovery, "farm_quote_current", lambda *a, **kw: True)
+    monkeypatch.setattr(recovery, "time", SimpleNamespace(time=lambda: 600))
+    monkeypatch.setattr(recovery, "_skill_panel", lambda i, s, **kw: (s["kind"], (1281, 922), "name"))
+    phases = iter(["choice", "quote", "pause", "pause", "pause", "quote", "quote", "choice", "choice"])
+
+    def inspect(**kw):
+        if "image_path" in kw:
+            return dict(source="offline_image", kind=next(phases)), 0
+        if case == "new_owner":
+            return initial | dict(processes=dict(ops_runners=[{"pid": 2}], limbus=[{}])), 0
+        return initial.copy(), 0
+
+    monkeypatch.setattr(recovery, "inspect_screen", inspect)
+    no_input = SimpleNamespace(mouse_click=lambda *a: pytest.fail("already cancelled"))
+    if case == "ok":
+        recovery.return_from_paused_skill(no_input, source, target, info, initial, ":2")
+        result = read_json(target / "recovery.json")
+        assert result["resumed_scene"] == "shop" and result["cancelled_quote_source"] == prior.name
+    else:
+        with pytest.raises(recovery.RecoveryDenied):
+            recovery.return_from_paused_skill(no_input, source, target, info, initial, ":2")
+        assert not (target / "recovery.json").exists()
+
+
+@pytest.mark.parametrize("case", ["ok", "low", "wrong", "numeric", "two", "unknown", "missing", "slot"])
+def test_farm_shelf_balance_requires_sold_cards_and_two_clear_crops(tmp_path, monkeypatch, case):
+    from PIL import Image
+
+    from scripts.ops import inspect_screen as probe
+
+    image = tmp_path / "shelf.png"
+    if case != "missing":
+        Image.new("L", (2560, 1440)).save(image)
+    screen = _sold_shelf() | dict(saved_path=str(image))
+    screen["ocr_items"][-3]["text"] = {"numeric": "642", "unknown": "?"}.get(case, "6h2")
+    if case == "two":
+        screen["ocr_items"].append(screen["ocr_items"][-3].copy())
+    if case == "slot":
+        screen["ocr_items"].pop()
+    calls = []
+
+    def ocr(image, quiet):
+        assert not quiet
+        calls.append(image.size)
+        return [dict(text="9" if case == "wrong" and len(calls) > 1 else "249", score=.8 if case == "low" else .99)]
+
+    monkeypatch.setattr(probe, "_run_ocr_on_image", ocr)
+    assert recovery._farm_shelf_balance(screen, 249) is (case == "ok")
+    if case == "ok":
+        assert calls == [(131, 108), (104, 98)]
+    if case in ("numeric", "two", "slot", "unknown"):
+        assert not calls
+
+
 def _sold_shelf():
     screen = _live("shop", "特殊商店", "离开", "治疗罪人", "合成饰品", "刷新")
     screen["floor_hint"] = None

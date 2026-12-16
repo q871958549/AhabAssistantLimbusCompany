@@ -1769,13 +1769,39 @@ def _skill_panel(info, screen, *, image=None, original=None):
     return None
 
 
+def _farm_cancel_attempt(source, info, out_dir):
+    """At most one later run, ending on the cancelled shelf without starting a cycle."""
+    later = [p for p in source.parent.glob("farm_*") if p.is_dir() and p.name > source.name
+             and re.fullmatch(r"farm_\d{8}_\d{6}", p.name) and p != out_dir]
+    if not later:
+        return None
+    if len(later) != 1:
+        raise RecoveryDenied("原店之后存在其他运行")
+    attempt, = later
+    end = read_json(attempt / "cycle_summary.json")
+    if (attempt.is_symlink() or (out_dir and attempt.name >= out_dir.name)
+            or end.get("mode") != "farm_hard" or end.get("team") != 2 or end.get("outcome") != "recovery_denied"
+            or end.get("error_detail") != "未核实取消后的原货架与经费"
+            or any((attempt / f).exists() for f in ("last_progress.json", "recovery.json", "floor_decisions.json"))):
+        raise RecoveryDenied("原店之后已有操作，不能重放技能窗口")
+    stamp = info["interrupted_at"]
+    for f in ("recover_initial.png", "recover_skill_pause.png", "recover_skill_pause_after.png",
+              "recover_skill_quote.png", "recover_skill_quote_after.png", "recover_skill_choice.png",
+              "recover_skill_choice_after.png", "cycle_summary.json"):
+        path = attempt / f
+        if (not path.is_file() or path.is_symlink() or not 0 < path.stat().st_mtime - stamp <=
+                (1800 if f == "recover_initial.png" else 15)):
+            raise RecoveryDenied("取消技能报价的原始截图不连续")
+        stamp = path.stat().st_mtime
+    return attempt
+
+
 def farm_quote_current(source, info, *, out_dir=None):
     """Only the immediately paused farm, with the same coordinator and no intervening run."""
     state = source.parent / "mirror_loop/loop_state.json"
     try:
-        latest = max(p for p in source.parent.glob("farm_*") if p.is_dir()
-                     and re.fullmatch(r"farm_\d{8}_\d{6}", p.name) and p != out_dir)
-        return bool(info.get("farm_quote_hashes") and source == latest
+        _farm_cancel_attempt(source, info, out_dir)
+        return bool(info.get("farm_quote_hashes")
                     and read_json(state).get("phase") == "PAUSED" and state.stat().st_mtime < info["started_at"]
                     and read_json(source / "last_progress.json") == read_json(source.parent / "latest_progress.json")
                     and 0 < current_game_start() <= info["started_at"] <= info["last_progress_at"]
@@ -1825,6 +1851,14 @@ def return_from_paused_skill(auto, source, out_dir, info, initial, display):
         return live(shot)
 
     shot = live(initial)
+    if farm and (prior := _farm_cancel_attempt(source, info, out_dir)):
+        # The previous worker already cancelled the quote. Never click the stack again.
+        _recheck_cancelled_shelf(info, prior, original, saved, shot, capture)
+        if not farm_quote_current(source, info, out_dir=out_dir):
+            raise RecoveryDenied("原货架确认期间控制权变化")
+        info["cancelled_quote_source"] = prior.name
+        record_resume(info, out_dir, "shop")
+        return
     for kind in ("pause", "quote", "choice"):
         if kind == "choice" and _returned_to_shelf(info, shot):
             break
@@ -1846,11 +1880,74 @@ def return_from_paused_skill(auto, source, out_dir, info, initial, display):
     record_resume(info, out_dir, "shop")
 
 
+def _recheck_cancelled_shelf(info, prior, original, saved, initial, capture):
+    from PIL import Image
+
+    for kind, names in (("pause", ("initial", "skill_pause")), ("quote", ("skill_pause_after", "skill_quote")),
+                        ("choice", ("skill_quote_after", "skill_choice"))):
+        for name in names:
+            path = prior / f"recover_{name}.png"
+            shot, rc = inspect_screen(image_path=path, no_save=True, quiet=False)
+            panel = _skill_panel(info, shot, original=original, image=path)
+            if (rc or shot["source"] != "offline_image" or not panel or panel[::2] != saved[kind][::2]
+                    or max(abs(a-b) for a, b in zip(panel[1], saved[kind][1])) > 12):
+                raise RecoveryDenied("未核实此前取消的技能报价")
+    old = prior / "recover_skill_choice_after.png"
+    # Compare money, sold markers, skill labels and team, excluding particle effects.
+    def regions(path):
+        with Image.open(path) as opened:
+            if opened.size != (2560, 1440):
+                raise RecoveryDenied("原货架分辨率不符")
+            return [opened.crop(box).convert("L").tobytes() for box in (
+                (1081, 211, 1300, 315), (1440, 416, 1940, 488), (1092, 655, 2320, 729), (95, 1240, 1955, 1340))]
+
+    try:
+        reference = regions(old)
+        for screen in (initial, capture("shelf")):
+            if (not _returned_to_shelf(info, screen) or not screen.get("saved_path")
+                    or regions(screen["saved_path"]) != reference):
+                raise RecoveryDenied("原货架、经费或队伍不符")
+    except (OSError, ValueError) as exc:
+        raise RecoveryDenied("无法复核取消后的原货架") from exc
+
+
+def _farm_shelf_balance(screen, amount):
+    """A full-frame OCR rotation can read 249 as '6h2'. Never translate or override a competing number."""
+    from PIL import Image
+
+    from scripts.ops.inspect_screen import _run_ocr_on_image
+
+    if (screen.get("scene") != "shop" or screen.get("source") != "live_display"
+            or screen.get("danger_flags") or screen.get("capture_error")
+            or tuple(screen.get("image_size") or ()) != (2560, 1440)
+            or "特殊商店" not in _words(screen) or _sold_slots(screen) != [1, 2]):
+        return False
+    readings = [i for i in screen["ocr_items"] if 1080 <= i["cx"] <= 1300 and 212 <= i["cy"] <= 325]
+    if len(readings) != 1 or type(amount) is not int:
+        return False
+    raw = readings[0]["text"]
+    if raw.isdigit():
+        return raw == str(amount) and (readings[0].get("score") or 0) >= .90
+    if not re.fullmatch(r"[0-9]h[0-9]", raw) or not screen.get("saved_path"):
+        return False
+    try:
+        with Image.open(screen["saved_path"]) as shot:
+            if shot.size != (2560, 1440):
+                return False
+            for box in ((1123, 218, 1254, 326), (1140, 226, 1244, 324)):
+                items = _run_ocr_on_image(shot.crop(box), quiet=False)
+                if len(items) != 1 or items[0]["text"] != str(amount) or not .98 <= items[0]["score"] <= 1:
+                    return False
+    except (OSError, TypeError, ValueError):
+        return False
+    return True
+
+
 def _returned_to_shelf(info, screen) -> bool | None:
     """None means only the balance is missing during the shop fade-in."""
     if info.get("skip_skill_floor") != info["floor"] or info.get("last_scene") != "shop":
         return False
-    if info.get("farm_quote_hashes") and not _paid_shop_labels(screen, info.get("skill_balance")):
+    if info.get("farm_quote_hashes") and not _farm_shelf_balance(screen, info.get("skill_balance")):
         return False
     return _check_shelf(info, screen, info.get("skill_balance"))
 
