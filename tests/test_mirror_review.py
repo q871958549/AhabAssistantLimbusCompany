@@ -2895,6 +2895,60 @@ def test_masked_crab_counter_can_recover_only_a_turn(tracked_extreme, monkeypatc
     assert eb._read_wave_turn(np.zeros((200, 250, 3), np.uint8)) == ("", expected)
 
 
+@pytest.mark.parametrize("scale", [.5, .75, 1.])
+@pytest.mark.parametrize("x", [0, 720.1, 1206.5, 1692.9, 2553])
+def test_tactical_color_scan_passes_only_the_original_pixels_in_row_order(scale, x):
+    import numpy as np
+
+    from module.expert import extreme_battle as eb
+
+    h, w = round(1440 * scale), round(2560 * scale)
+    frame = np.zeros((h, w, 3), np.uint8)
+    half = round(25 * scale)
+    left = max(0, round(x * scale) - half)
+    width = min(w - left, half * 2)
+    sources = []
+    for y, base in ((1120, 30), (1005, 130)):
+        top = round(y * scale)
+        view = frame[top:top+2*half, left:left+width]
+        view[..., 0] = base
+        view[..., 1] = np.arange(width)
+        view[..., 2] = np.arange(len(view))[:, None]
+        sources.append(view[:, :, ::-1].copy())
+    calls = []
+
+    def measure(raw, width, height, rois):
+        rgb = np.frombuffer(raw, np.uint8).reshape((height, width, 3))
+        calls.append((len(raw), [rgb[r["y"]:r["y"]+r["h"], r["x"]:r["x"]+r["w"]] for r in rois]))
+        return [dict(sin="pride"), dict(sin="envy")]
+
+    bot, top, active = eb.classify_column_sins_bgr(frame, x, scale, engine=SimpleNamespace(classify_sin_rois=measure))
+    assert (bot, top) == ("pride", "envy")
+    assert active == eb.classify_column_sins_bgr(frame, x, scale)[-1]
+    assert len(calls) == 1 and len(calls[0][1]) == 2
+    assert all(np.array_equal(a, b) for a, b in zip(sources, calls[0][1]))
+    assert calls[0][0] <= 50 * 166 * 3
+
+
+@pytest.mark.parametrize("answer", [None, [{}], [dict(sin="invalid"), dict(sin="pride")], "error"])
+def test_color_crop_falls_back_to_the_original_slot_on_failed_rust_read(answer):
+    import numpy as np
+
+    from module.expert import extreme_battle as eb
+
+    frame = np.zeros((1440, 2560, 3), np.uint8)
+    frame[1005:1055, 700:750] = (10, 20, 222)
+    frame[1120:1170, 700:750] = (220, 150, 12)
+
+    def fail(*_):
+        if answer == "error":
+            raise ValueError
+        return answer
+
+    direct = eb.classify_column_sins_bgr(frame, 725, 1.)
+    assert eb.classify_column_sins_bgr(frame, 725, 1., engine=SimpleNamespace(classify_sin_rois=fail)) == direct
+
+
 @pytest.mark.parametrize(("assigned", "ready"), [(True, True), (False, True), (True, False)])
 def test_same_rejected_turn_never_repeats_low_hp_toggle(tracked_extreme, monkeypatch, assigned, ready):
     eb = tracked_extreme.eb
@@ -2902,11 +2956,14 @@ def test_same_rejected_turn_never_repeats_low_hp_toggle(tracked_extreme, monkeyp
     turns = iter([("2/4", "21"), ("2/4", "21"), ("2/4", "21"), ("2/4", "22")])
     slots = [dict(col_idx=0, cx=1368.6, owner_portrait_cx=1368.6, is_portrait=True, ribbon_x=1424.6)]
     toggles, submissions = [], []
+    scans, vitals = [], []
+    monkeypatch.setattr(eb, "classify_column_sins_bgr", lambda *a, **kw: scans.append("colors") or ("pride", "lust", False))
+    monkeypatch.setattr(eb, "slot_has_s3_glow", lambda *a, **kw: scans.append("glow") or False)
     monkeypatch.setattr(eb, "_detect_screen_phase", lambda *a, **kw: next(phases))
     monkeypatch.setattr(eb, "_read_wave_turn", lambda *_: next(turns))
     monkeypatch.setattr(eb, "detect_battle_columns_bgr", lambda *_: slots)
     monkeypatch.setattr(eb, "_classify_ribbon_at_cx_bgr", lambda *a, **kw: "favorable")
-    monkeypatch.setattr(eb, "read_column_vitals_bgr", lambda *_: (64, 30))
+    monkeypatch.setattr(eb, "read_column_vitals_bgr", lambda *_: vitals.append("read") or (64, 30))
     monkeypatch.setattr(eb, "_equip_ego_on_slot", lambda *a, **kw: False)
     monkeypatch.setattr(eb.auto, "mouse_click", lambda *p: toggles.append(p), raising=False)
     monkeypatch.setattr(eb, "_click_winrate_and_start", lambda *a, **kw: assigned)
@@ -2916,6 +2973,8 @@ def test_same_rejected_turn_never_repeats_low_hp_toggle(tracked_extreme, monkeyp
     assert len(toggles) == 2
     assert [entry["defense_fallbacks"] for entry in result.turn_logs] == [[1368.6], [], [], [1368.6]]
     assert submissions == ([0, 1, 2, 0] if assigned and ready else [0, 0])
+    assert scans == ["colors", "glow"] * 2
+    assert len(vitals) == 4
     assert result.outcome == "victory"
 
 

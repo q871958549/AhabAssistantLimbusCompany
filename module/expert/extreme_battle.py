@@ -1427,23 +1427,19 @@ def classify_column_sins_bgr(
 
     if engine is not None and hasattr(engine, "classify_sin_rois"):
         try:
+            # The Rust classifier reads just these two squares. Preserve its
+            # original 2*half size, including fractional-scale rounding at 720p.
             half = max(4, int(round(25 * scale)))
-            rois = [
-                {
-                    "x": max(0, sx - half),
-                    "y": max(0, int(round(1120 * scale))),
-                    "w": min(w - max(0, sx - half), 2 * half),
-                    "h": min(h - max(0, int(round(1120 * scale))), 2 * half),
-                },
-                {
-                    "x": max(0, sx - half),
-                    "y": max(0, int(round(1005 * scale))),
-                    "w": min(w - max(0, sx - half), 2 * half),
-                    "h": min(h - max(0, int(round(1005 * scale))), 2 * half),
-                },
-            ]
-            rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
-            res = engine.classify_sin_rois(rgb.tobytes(), w, h, rois)
+            left = max(0, sx - half)
+            y_bottom, y_top = round(1120 * scale), round(1005 * scale)
+            strip = frame_bgr[y_top:y_bottom + 2 * half, left:left + 2 * half]
+            height, width = strip.shape[:2]
+            offset = y_bottom - y_top
+            if not width or offset < 0 or height <= offset:
+                return (_classify_sin_hsv_fallback(bot_hex), _classify_sin_hsv_fallback(top_hex), top_active)
+            rois = [dict(x=0, y=y, w=width, h=min(height - y, 2 * half)) for y in (offset, 0)]
+            rgb = cv2.cvtColor(strip, cv2.COLOR_BGR2RGB)
+            res = engine.classify_sin_rois(rgb.tobytes(), width, height, rois)
             if isinstance(res, list) and len(res) == 2:
                 b_sin = res[0].get("sin") or _classify_sin_hsv_fallback(bot_hex)
                 t_sin = res[1].get("sin") or _classify_sin_hsv_fallback(top_hex)
@@ -3771,6 +3767,13 @@ def run_extreme_battle(
             last_valid_col_hp[k] = raw_hp
             return raw_hp
 
+        # A confirmed rebuild uses only the current clash and health readings.
+        # Never reuse the old board to infer progress or plan a new turn.
+        prior = summary.turn_logs[-1] if summary.turn_logs else {}
+        retry_assignment = bool(rebuilding_rejected and miss_count == 0 and not guide_clicked
+                                and prior.get("turn") == turn - 1
+                                and _same_rejected_selection(prior, selection, frame, scale, wave_str, game_turn_str))
+
         def _active_columns_info(
             img: np.ndarray, *, scan_vitals: bool = True
         ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], int | None, int]:
@@ -3802,7 +3805,8 @@ def run_extreme_battle(
             # Turn order changes even with seven survivors. Move every hint
             # from the same snapshot, before filtering a new low-HP reading.
             faces = _portrait_samples(img, cols)
-            rouge_positions = _rouge_positions(getattr(advisor, "rouge_formation", None), faces)
+            rouge_positions = (set() if retry_assignment
+                               else _rouge_positions(getattr(advisor, "rouge_formation", None), faces))
             moved = _portrait_moves(previous_faces, faces)
             previous_faces = faces
             keys = {_slot_key(old): _slot_key(new) for old, new in moved.items()}
@@ -3851,6 +3855,9 @@ def run_extreme_battle(
                         turn_min_hp = hp
                     if summary.min_hp_seen is None or hp < summary.min_hp_seen:
                         summary.min_hp_seen = hp
+                if retry_assignment:
+                    slot_states.append({"slot_idx": c_idx, "hp": hp, "sp": sp})
+                    continue
                 bot_sin, top_sin, top_active = classify_column_sins_bgr(img, col_x, scale, engine=engine)
                 s3_glow = slot_has_s3_glow(img, int(round(col_x)), scale)
                 slot_states.append(
@@ -3908,16 +3915,7 @@ def run_extreme_battle(
                 if state["hp"] is None and _confirm_one_hp(frame, col, scale, (wave_str, game_turn_str)):
                     state["hp"] = turn_min_hp = summary.min_hp_seen = 1
 
-        # P/auto-assignment has already rebuilt the chain. Reapplying the same
-        # manual edits on a rejected turn can break it again. Keep the first
-        # attempt's tactics. Re-evaluate after animation even if the HUD lags.
-        prior = summary.turn_logs[-1] if summary.turn_logs else {}
-        # Seeing WAVE for the first time since an older turn can legitimately
-        # advance the watchdog while the just-rejected selection is unchanged.
-        # Keep the verified rebuild separate from that progress counter.
-        retry_assignment = bool(rebuilding_rejected and miss_count == 0 and not guide_clicked
-                                and prior.get("turn") == turn - 1
-                                and _same_rejected_selection(prior, selection, frame, scale, wave_str, game_turn_str))
+        # Do not reapply manual edits after rebuilding the same rejected turn.
         if retry_assignment or (tier == "guard" and not bad_cols and (turn_min_hp is None or turn_min_hp > eff_heal_hp)):
             turn_elapsed = round(time.monotonic() - turn_t0, 2)
             summary.turn_logs.append(
