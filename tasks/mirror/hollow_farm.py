@@ -311,7 +311,9 @@ class HollowFarm:
                 self._note("owner_right" if indices[0] else "owner_left")
         for probe, index in enumerate(indices):
             x = round(battle._LATTICE_CENTER_1440 + (index - (len(layout) - 1) / 2) * battle._LATTICE_PITCH_1440)
-            battle._long_press_portrait(x, battle._SLOT_PORTRAIT_Y_1440, .65)
+            # A 650 ms press left the assigned bar visible on the first boss.
+            # Use the expert controller's 950 ms duration, still one press per portrait.
+            battle._long_press_portrait(x, battle._SLOT_PORTRAIT_Y_1440, .95)
             self._note("wheel_probe")
             time.sleep(.35)
             wheel = battle._safe_color_screenshot(retries=1)
@@ -323,10 +325,12 @@ class HollowFarm:
                 raise TrialStopped("轮盘出现未核实的提示，保持原界面")
             if not any("侵蚀" in r["text"] or "更多信息" in r["text"] for r in rows):
                 if battle._compact_lit_gear(wheel, 1.0, opening_slots=width):
+                    self._note("wheel_not_open")
                     break
                 raise TrialStopped("轮盘和战斗栏均未确认")
             target = exact_ego_target(rows, self.ego)
             if not target:
+                self._note("target_unverified")
                 battle._dismiss_ego_wheel_if_open(wheel, 1.0, known_open=True)
                 if probe + 1 < len(indices) and not self._ready(battle, layout):
                     raise TrialStopped("无法确认已回选牌界面")

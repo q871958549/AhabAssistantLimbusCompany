@@ -297,6 +297,12 @@ def analyze(summary: dict, decisions: list[dict], *, settlement: dict | None = N
                 attempts = [row for row in rows if row["ego"] == ego]
                 seconds = sum(row["control_sec"] for row in attempts)
                 notes.append(f"{ego}编队有 {len(attempts)} 段首回合操作记录，共 {seconds:.2f} 秒，已包含在战斗计时中。")
+                closed = sum(row["actions"].count("wheel_not_open") for row in attempts)
+                missed = sum(row["actions"].count("target_unverified") for row in attempts)
+                if closed:
+                    notes.append(f"{ego}按住头像后仍在选牌界面 {closed} 次，未确认打开轮盘。")
+                if missed:
+                    notes.append(f"{ego}轮盘未核实目标卡 {missed} 次，这些轮盘未执行卡片长按。")
                 for row in attempts:
                     if row.get("playback"):
                         notes.append(f"第{row['battle']}场{ego}提交后留有{len(row['playback'])}帧，实际施放待核。")

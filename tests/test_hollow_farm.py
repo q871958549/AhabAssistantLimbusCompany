@@ -455,7 +455,7 @@ def test_farm_config_only_mutates_a_private_copy():
         _configure_mirror_team(original, 2, "endless_15f", hollow=True)
 
 
-@pytest.mark.parametrize("case", ["solo", "boss", "missing", "modal", "same", "partial", "unknown"])
+@pytest.mark.parametrize("case", ["solo", "boss", "missing", "modal", "same", "partial", "unknown", "still_board"])
 def test_turn_does_not_repress_or_claim_a_cast(monkeypatch, case):
     import sys
     from types import SimpleNamespace
@@ -484,7 +484,7 @@ def test_turn_does_not_repress_or_claim_a_cast(monkeypatch, case):
         _fielded_layout=lambda image: layout,
         _compact_lit_gear=lambda image, scale, *, opening_slots: (1306 + 76 * opening_slots, 1121),
         _LATTICE_CENTER_1440=1206.5, _LATTICE_PITCH_1440=162.125, _SLOT_PORTRAIT_Y_1440=1305,
-        _long_press_portrait=lambda x, y, sec: presses.append((x, y)),
+        _long_press_portrait=lambda x, y, sec: presses.append((x, y, sec)),
         _is_ego_wheel_open=lambda image: (image is wheel, ""),
         _dismiss_ego_wheel_if_open=lambda *a, **kw: True,
         _ensure_ego_slot_chained=lambda *a: True,
@@ -495,6 +495,8 @@ def test_turn_does_not_repress_or_claim_a_cast(monkeypatch, case):
         ("侵蚀概率", 1120, 320), ("乌瞰刀" if case == "boss" else "表象放射器", 1050, 718), (ego, 1500, 725))]
     if case == "missing":
         rows.pop()
+    if case == "still_board":
+        rows = [dict(text=t, cx=1550, cy=y, score=.99) for t, y in (("胜率", 1090), ("伤害", 1170))]
     if case == "modal":
         rows.append(dict(text="确认购买", cx=1400, cy=780, score=.98))
     ctrl = trial.HollowFarm(lambda image: rows, lambda action, *a: observed.append(action),
@@ -514,7 +516,10 @@ def test_turn_does_not_repress_or_claim_a_cast(monkeypatch, case):
     else:
         assert ctrl.play_turn(budget)
         assert keys == ["p", "enter"]
-        assert len(presses) == (1 if case == "missing" else 2)
+        assert len(presses) == (1 if case in ("missing", "still_board") else 2)
+        assert presses[0][2] == .95
+        assert ("wheel_not_open" in observed) == (case == "still_board")
+        assert ("target_unverified" in observed) == (case == "missing")
         assert ("skill_changed" in observed) == (case in ("boss", "solo"))
     assert not ctrl.play_turn(budget)
     assert keys.count("enter") <= 1
@@ -522,6 +527,13 @@ def test_turn_does_not_repress_or_claim_a_cast(monkeypatch, case):
     ctrl.sample_playback(frame, budget=budget)
     assert any(tag.startswith("playback_") for tag in captures) == (case in ("boss", "solo"))
     opening = ctrl.opening_for(budget)
+    if case in ("missing", "still_board"):
+        from scripts.ops.mirror_report import analyze
+
+        opening["floor"] = 1
+        result = analyze(dict(mode="farm_hard", farm_profile="hollow", outcome="completed", lineup_actions=[],
+                              battle_events=[dict(floor=1, elapsed_sec=20, farm_opening=opening)]), [])
+        assert any(("仍在选牌" if case == "still_board" else "未核实目标卡") in line for line in result["review"])
     if case in ("boss", "solo"):
         assert set(opening["selection"]) == {
             f"hollow_selection_{tag}.png" for tag in (f"wheel_{ego}_0", f"held_{ego}", f"assigned_{ego}")
