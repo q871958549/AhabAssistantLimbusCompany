@@ -14,6 +14,7 @@ from module.expert.hollow_farm import (
     BOSS_PAIR,
     FELL_BULLET,
     HOLLOW,
+    PRIDE_PAIR,
     blocked_ui,
     exact_ego_target,
     first_attempt,
@@ -32,7 +33,7 @@ _MAP_DIGITS = (
 
 
 def read_map_sins(frame) -> dict[str, int]:
-    """Only a centered single digit can establish a reserve below either Fell Bullet cost."""
+    """Require a centered single digit for a low reserve before Hollow or Fell Bullet."""
     if getattr(frame, "mode", None) != "RGB" or frame.size != (2560, 1440):
         return {}
     strip = np.asarray(frame.crop((830, 50, 1600, 108)), dtype=np.int16)
@@ -162,8 +163,9 @@ class HollowFarm:
         self._deployment = {}
         slots, count = lineup()
         retained = verified_slots(slots, count, plan)
+        pair = plan in (BOSS_PAIR, PRIDE_PAIR)
         if not retained:
-            if plan == BOSS_PAIR and slots == {1} and count == 1:
+            if pair and slots == {1} and count == 1:
                 # The only deployed slot is Faust. Add Yi Sang once, then read both badges.
                 team_formation([1] + [0] * 11, clear_first=False)
             else:
@@ -177,11 +179,11 @@ class HollowFarm:
 
             self._deployment = deployment_portraits(auto.screenshot)
         self.floor = floor
-        self.ego = None if plan == BOSS_PAIR else plan
+        self.ego = None if pair else plan
         self._prepared = self.ego is not None
-        if plan == BOSS_PAIR:
-            self.record("boss_pair", floor, None)
-        if shortfall:
+        if pair:
+            self.record("boss_pair" if plan == BOSS_PAIR else "pride_pair", floor, None)
+        elif shortfall:
             self.record("fell_shortfall", floor, plan)
         self.record("retained" if retained else "formed", floor, self.ego)
 

@@ -6,6 +6,7 @@ import pytest
 from module.expert.hollow_farm import (
     FELL_BULLET,
     HOLLOW,
+    PRIDE_PAIR,
     choose_lineup,
     exact_ego_target,
     is_trial,
@@ -144,6 +145,106 @@ def test_reuse_verified_slots_without_resetting():
     assert verified_slots({0, 4}, 2, FELL_BULLET)
     assert not verified_slots({1}, 2, HOLLOW)
     assert not verified_slots({0}, 2, FELL_BULLET)
+
+
+@pytest.mark.parametrize("pride", [0, 1, 2, 9, None, -1, False, "0", 1.0])
+@pytest.mark.parametrize("floor", [1, 2, 3, 4, 5])
+def test_pride_pair_only_on_a_confirmed_low_normal_encounter(pride, floor):
+    route = dict(direction="U", available={"U": "normal_battle"}, path=["normal_battle", "boss"],
+                 enter_clicked=True, map_sins={"pride": pride}, grand_welcome_seen=False, map_alive=12)
+    expected = PRIDE_PAIR if type(pride) is int and pride in (0, 1) else HOLLOW
+    assert choose_lineup(floor, route) == expected
+    for change in (dict(enter_clicked=False), dict(direction="D"), dict(path=["boss"]), dict(map_alive=11),
+                   dict(map_alive=None), dict(map_sins=[]), dict(grand_welcome_seen=True), dict(grand_welcome_seen=None),
+                   dict(path=["abnormality_event"], available={"U": "abnormality_event"})):
+        assert choose_lineup(floor, route | change) == HOLLOW
+
+
+@pytest.mark.parametrize("case", ["single", "choices", "grand", "other_team", "unknown", "lost", "unconfirmed"])
+def test_pride_decision_uses_each_map_once_and_preserves_the_following_read(monkeypatch, tmp_path, case):
+    from types import SimpleNamespace
+
+    from scripts.ops.mirror_decisions import DecisionLedger, compact_decisions
+    from tasks.mirror import search_road as roads
+
+    zero = ["######"] + ["##..##"] * 7 + ["######"] * 2
+    five = ["######"] + ["##...."]*3 + ["######"] + ["....##"]*3 + ["######"]*2
+    frames = [_map_strip(zero, zero), _map_strip(zero, five)]
+    ledger = DecisionLedger(tmp_path)
+    gifts = {"grand": ["盛情款待"], "unknown": None}.get(case, [])
+    advisor = SimpleNamespace(hollow_farm=case != "other_team", is_enabled=True, decision_ledger=ledger,
+                              owned_gifts=gifts, choose_next_node=lambda **kw: dict(
+                                  recommended_node_id="1-MID", best_path=["1-MID"]))
+    monkeypatch.setattr(roads.cfg, "mirror_keyboard_navigation", True)
+    monkeypatch.setattr(roads, "auto", SimpleNamespace(
+        take_screenshot=lambda **kw: frames.pop(0), find_element=lambda *a, **kw: (420, 700)))
+    nodes = [("battle", (940, 700))]
+    edges = [(1, roads.Row.MID, roads.Row.MID)]
+    if case == "choices":
+        nodes.append(("event", (940, 263)))
+        edges.append((1, roads.Row.MID, roads.Row.TOP))
+    monkeypatch.setattr(roads, "identify_nodes", lambda *a, **kw: nodes)
+    monkeypatch.setattr(roads, "identify_road", lambda *a, **kw: edges)
+    assert roads.plan_keyboard_step(advisor, 1, map_alive=11 if case == "lost" else 12) == "M"
+    ledger.record(1, "route_click", clicked=case != "unconfirmed")
+    route = ledger.floors[1]["routes"][-1]
+    assert choose_lineup(1, route) == (PRIDE_PAIR if case in ("single", "choices") else HOLLOW)
+    nodes[:] = [("event", (940, 700))]
+    edges[:] = edges[:1]
+    assert roads.plan_keyboard_step(advisor, 1, map_alive=12) == "M"
+    assert not frames
+    balances = compact_decisions(tmp_path)[0].get("route_pride")
+    if case in ("unknown", "other_team"):
+        assert balances is None
+    else:
+        assert balances == [0, None if case == "unconfirmed" else 5]
+
+
+def test_low_pride_pair_uses_no_wheel_then_returns_to_solo_without_reusing_a_boss(monkeypatch):
+    import importlib
+    from types import SimpleNamespace
+
+    import module.automation
+    from scripts.ops.mirror_report import analyze
+    from tasks.mirror.hollow_farm import HollowFarm, TrialStopped
+
+    teams = importlib.import_module("tasks.teams.team_formation")
+    slots, inputs, records = set(), [], []
+    ui = SimpleNamespace(take_screenshot=lambda: True, find_element=lambda name: (50, 50), screenshot=None)
+    monkeypatch.setattr(module.automation, "auto", ui)
+    monkeypatch.setattr(teams, "_find_selected_badges", lambda scale: list(slots))
+    monkeypatch.setattr(teams, "_map_selected_matches_to_slots", lambda *args: slots.copy())
+    monkeypatch.setattr(teams, "read_battle_sinner_counts", lambda scale: (len(slots), 12))
+
+    def select(order, *, clear_first):
+        inputs.append((order, clear_first))
+        if clear_first:
+            slots.clear()
+        slots.update(i for i, rank in enumerate(order) if rank)
+
+    monkeypatch.setattr(teams, "team_formation", select)
+    trial = HollowFarm(lambda _: pytest.fail("wheel"), lambda a, f, e: records.append(
+        dict(action=a, floor=f, ego=e)), lambda *args: True)
+    route = dict(direction="D", available={"D": "normal_battle"}, path=["normal_battle"], enter_clicked=True,
+                 map_alive=12, grand_welcome_seen=False, map_sins={"pride": 0})
+    with pytest.raises(TrialStopped):
+        trial.restore_first_boss(dict(hollow_restart=True, resumed_scene="mirror_map", floor=1, attempt=2,
+                                      last_wave_turn=[1, 1, 1], confirmed_pack="当斩之物"), route)
+    for n in (0, 1):
+        trial.prepare(1, dict(route, map_sins={"pride": n}))
+        trial.start_battle()
+        assert not trial.play_turn(object()) and trial.ego is None and slots == {0, 1}
+    assert inputs == [([1, 2] + [0]*10, False)]
+    trial.prepare(1, dict(route, map_sins={"pride": 2}))
+    assert trial.ego == HOLLOW and trial._prepared and slots == {1}
+    assert inputs[-1] == (order_for(HOLLOW), True)
+    trial.prepare(1, route)
+    assert inputs[-1] == ([1] + [0]*11, False)
+    report = analyze(dict(mode="farm_hard", team=1, farm_profile="hollow", formation_number=9,
+                          lineup_actions=records, outcome="running"), [])
+    assert report["farm_trial"]["pride_pair_floors"] == [1, 1, 1]
+    assert "first_boss_pairs" not in report["farm_trial"] and "fell_shortfalls" not in report["farm_trial"]
+    assert report["farm_trial"][HOLLOW]["hold_attempt"] == 0
     assert not verified_slots({0, 4, 6}, 2, FELL_BULLET)
 
 

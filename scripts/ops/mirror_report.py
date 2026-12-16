@@ -201,6 +201,8 @@ def _farm_trial(summary: dict) -> dict:
     shortfalls = sum(r.get("action") == "fell_shortfall" and r.get("ego") == HOLLOW
                      and r.get("floor") in (4, 5) for r in rows)
     pairs = sum(r.get("action") == "boss_pair" and r.get("floor") == 1 and r.get("ego") is None for r in rows)
+    pride_floors = [r["floor"] for r in rows if r.get("action") == "pride_pair" and r.get("ego") is None
+                    and type(r.get("floor")) is int and 1 <= r["floor"] <= 5]
     turn_only = {ego: sum(r.get("action") == "opening_turn_only" and r.get("ego") == ego for r in rows)
                  for ego in (HOLLOW, FELL_BULLET)}
     openings = _opening_costs(summary.get("battle_events") or [])
@@ -209,6 +211,7 @@ def _farm_trial(summary: dict) -> dict:
             **({"opening_turn_only": turn_only} if any(turn_only.values()) else {}),
             **({"fell_shortfalls": shortfalls} if shortfalls else {}),
             **({"first_boss_pairs": pairs} if pairs else {}),
+            **({"pride_pair_floors": pride_floors} if pride_floors else {}),
             **({"duo": duo} if any(duo.values()) else {}),
             "retained": sum(r.get("action") == "retained" for r in rows),
             "bar_unconfirmed": sum(r.get("action") == "bar_unconfirmed" for r in rows)}
@@ -295,6 +298,8 @@ def analyze(summary: dict, decisions: list[dict], *, settlement: dict | None = N
     if trial:
         if pairs := trial.get("first_boss_pairs"):
             notes.append(f"一层首领已核实浮士德与李箱双人编队 {pairs} 次，采用常规选牌。")
+        if floors := trial.get("pride_pair_floors"):
+            notes.append(f"普通战地图傲慢不足 2 点，已核实李箱和浮士德双人编队 {len(floors)} 次，资源回收待核。")
         if rows := trial.get("openings"):
             for ego in dict.fromkeys(row["ego"] for row in rows):
                 attempts = [row for row in rows if row["ego"] == ego]

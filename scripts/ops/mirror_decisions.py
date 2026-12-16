@@ -341,6 +341,13 @@ def _compact(floors: list[dict], *, all_floors: bool = False) -> list[dict]:
                 entry["route_rosters"] = [
                     n if type(n) is int and 1 <= n <= 12 else None for n in (r.get("map_alive") for r in routes)
                 ]
+            if any("grand_welcome_seen" in r for r in routes):
+                # A map-to-map change includes rewards. It cannot prove which skill generated it.
+                entry["route_pride"] = []
+                for route in routes:
+                    sins = route.get("map_sins")
+                    n = sins.get("pride") if isinstance(sins, dict) else None
+                    entry["route_pride"].append(n if type(n) is int and 0 <= n <= 9 else None)
             for shop in row["shops"]:
                 visit = {k: shop[k] for k in ("entry", "exit", "returned", "unconfirmed")}
                 if shop.get("unconfirmed_actions"):

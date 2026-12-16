@@ -742,12 +742,24 @@ def _map_cost(digits):
     return None
 
 
-def _boss_resources(advisor, floor, frame, kind):
-    if kind != "boss" or floor not in (4, 5) or not getattr(advisor, "hollow_farm", False):
+def _battle_resources(advisor, floor, frame, kind):
+    if not getattr(advisor, "hollow_farm", False):
         return {}
     from tasks.mirror.hollow_farm import read_map_sins
 
-    return {"map_sins": read_map_sins(frame)}
+    if kind == "boss" and floor in (4, 5):
+        return {"map_sins": read_map_sins(frame)}
+    if type(floor) is int and 1 <= floor <= 5:
+        gifts = getattr(advisor, "owned_gifts", None)
+        if kind == "normal_battle" and isinstance(gifts, list) and all(isinstance(g, str) for g in gifts):
+            return {"map_sins": read_map_sins(frame),
+                    "grand_welcome_seen": any("盛情款待" in g for g in gifts)}
+        # Capture the following balance even if the next stop is an event or shop.
+        row = getattr(advisor.decision_ledger, "floors", {}).get(floor, {})
+        routes = row.get("routes", [])
+        if routes and "grand_welcome_seen" in routes[-1] and routes[-1].get("enter_clicked") is True:
+            return {"map_sins": read_map_sins(frame)}
+    return {}
 
 
 def plan_keyboard_step(advisor, floor, *, map_alive=None):
@@ -777,7 +789,7 @@ def plan_keyboard_step(advisor, floor, *, map_alive=None):
         if ledger is not None:
             kind = next(n["kind"] for n in nodes if n["id"] == node_id)
             ledger.record(floor, "route", direction=direction, available={direction: kind}, path=[kind],
-                          map_alive=map_alive, **_boss_resources(advisor, floor, frame, kind))
+                          map_alive=map_alive, **_battle_resources(advisor, floor, frame, kind))
         return direction
     # Cost is the rightmost field. Never use the adjacent starlight or a previous shop balance.
     cost = None
@@ -807,7 +819,7 @@ def plan_keyboard_step(advisor, floor, *, map_alive=None):
             floor, "route", direction=direction, available={d: labels[k] for k, d in moves.items()},
             path=[labels.get(n, "unknown") for n in choice.get("best_path", [])[:2]],
             map_alive=map_alive, confirmed_alive=confirmed_alive, cost=cost,
-            **_boss_resources(advisor, floor, frame, labels[choice["recommended_node_id"]]),
+            **_battle_resources(advisor, floor, frame, labels[choice["recommended_node_id"]]),
         )
     return direction
 

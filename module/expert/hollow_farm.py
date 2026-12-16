@@ -4,8 +4,9 @@ from __future__ import annotations
 HOLLOW = "空洞"
 FELL_BULLET = "凶弹"
 BOSS_PAIR = "浮士德与李箱"
+PRIDE_PAIR = "李箱与浮士德"
 FORMATION_NUMBER = 9
-_OWNERS = {HOLLOW: (1,), FELL_BULLET: (0, 4), BOSS_PAIR: (1, 0)}
+_OWNERS = {HOLLOW: (1,), FELL_BULLET: (0, 4), BOSS_PAIR: (1, 0), PRIDE_PAIR: (0, 1)}
 _BASE = {HOLLOW: "表象放射器", FELL_BULLET: "乌瞰刀"}
 
 
@@ -19,21 +20,30 @@ def is_trial(mode: str, team: int, preset: str, *, explicit: bool, fresh: bool, 
                 and (saved.get("mode"), saved.get("team"), saved.get("starlight_preset")) == (mode, team, preset))
 
 
-def _entered_boss(route: dict | None) -> bool:
+def _entered(route: dict | None, kind: str) -> bool:
     if not isinstance(route, dict):
         return False
     direction = route.get("direction")
     options, path = route.get("available"), route.get("path")
     return (route.get("enter_clicked") is True and direction in ("U", "M", "D")
-            and isinstance(options, dict) and options.get(direction) == "boss"
-            and isinstance(path, list) and path[:1] == ["boss"])
+            and isinstance(options, dict) and options.get(direction) == kind
+            and isinstance(path, list) and path[:1] == [kind])
 
 
 def lineup_plan(floor: int, route: dict | None) -> tuple[str | None, bool]:
     """Choose a lineup and flag a visible shortfall before any on-entry grants."""
     if type(floor) is not int or not 1 <= floor <= 5:
         return None, False
-    if not _entered_boss(route):
+    if _entered(route, "normal_battle"):
+        # Ring Faust has no Pride attack. Index Yi Sang's S2 can fund
+        # the next Hollow. Grand Welcome may cover the cost on entry.
+        counts = route.get("map_sins")
+        pride = counts.get("pride") if isinstance(counts, dict) else None
+        if (type(pride) is int and 0 <= pride < 2 and route.get("grand_welcome_seen") is False
+                and type(route.get("map_alive")) is int and route["map_alive"] == 12):
+            return PRIDE_PAIR, True
+        return HOLLOW, False
+    if not _entered(route, "boss"):
         return HOLLOW, False
     if floor == 1:
         # Solo Faust restarted the Long-Legs encounter on turns 3 and 4.
