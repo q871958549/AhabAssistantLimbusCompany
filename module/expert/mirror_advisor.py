@@ -184,6 +184,29 @@ class MirrorExpertAdvisor:
             return complete_trial(floor, text)
         return None
 
+    def _trial_gift_name(self, name: str, text: str) -> str:
+        """Verify the observed Cairn title error against the gift section only."""
+        if not (self.hollow_farm and self.hard_mode and self.archetype == "poise" and name == "石家"):
+            return name
+        lines = [line.strip() for line in text.splitlines()]
+        if lines[:1] == ["已持有"]:
+            lines = lines[1:]
+        if (lines[:2] != ["获得E.G.O饰品", name] or lines.count("获得E.G.O饰品") != 1
+                or lines.count("追加的苦难") > 1):
+            return name
+        # The shorter trial layout cuts the second effect off at the
+        # strength increase. Pure gift cards also show the count and cap.
+        trial = "追加的苦难" in lines
+        end = lines.index("追加的苦难") if trial else len(lines)
+        if trial and not any(lines[end+1:]):
+            return name
+        body = "".join(lines[2:end])
+        pattern = (r"友方单位通过技能效果获得的%?呼吸法强度变为1\.5倍。"
+                   r"若友方单位使用了怠[情惰]技能击杀了敌方单位，则下回合开始时使其增加2级%?呼吸法强度")
+        if not trial:
+            pattern += r"并获得2层呼吸法。（每回合最多1次）"
+        return "石冢" if re.fullmatch(pattern, body) else name
+
     def choose_trial_gift_order(
         self,
         floor: int,
@@ -215,6 +238,15 @@ class MirrorExpertAdvisor:
         # Avoid making a card with a truncated description look safer than a
         # neighbor whose risk could be reconstructed. Score the whole board alike.
         choices = request["choices"]
+        corrected = []
+        for choice in choices:
+            raw, name = choice["trial_text"], choice["gift_name"]
+            verified = self._trial_gift_name(name, raw)
+            if verified != name:
+                # The native owned-badge check compares the third line to
+                # gift_name. Keep them identical without rewriting any trial.
+                corrected.append(dict(index=choice["index"], raw=raw))
+                choice.update(gift_name=verified, trial_text=raw.replace(name, verified, 1))
         matches = [self._high_trial(floor, c["trial_text"]) for c in choices]
         evidence = []
         if all(matches) and len({m.boss_hp_pct for m in matches if m}) == 1:
@@ -259,6 +291,7 @@ class MirrorExpertAdvisor:
         self.record_stage(
             f"mirror_trial_f{request['floor']}",
             {"request": request, "result": result, "pick_count": pick_count,
+             **({"gift_title_reads": corrected} if corrected else {}),
              **({"catalog_matches": evidence} if evidence else {})},
             screenshot=screenshot,
         )
@@ -272,7 +305,7 @@ class MirrorExpertAdvisor:
         floor: int = 1,
         has_trial: bool = False,
     ) -> None:
-        cleaned_gift = gift_name.strip()
+        cleaned_gift = self._trial_gift_name(gift_name.strip(), trial_text)
         if _is_valid_gift_name(cleaned_gift) and cleaned_gift not in self.owned_gifts:
             self.owned_gifts.append(cleaned_gift)
 

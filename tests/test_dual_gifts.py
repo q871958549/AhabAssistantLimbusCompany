@@ -260,6 +260,71 @@ def test_hollow_solo_prefers_fuel_and_cannot_activate_five_person_gifts():
     assert engine.score_trial_choices(request)["recommended_index"] == 3
 
 
+@pytest.mark.parametrize("case", [
+    "pure", "trial", "canonical_text", "owned", "no_title", "unrelated", "loose", "different_number",
+    "different_effect", "truncated", "body_is_trial", "two_cards", "other_team", "not_hard",
+    "no_trial_profile", "another_name", "power", "unknown_text", "two_trials", "blank_trial",
+])
+def test_cairn_requires_both_effects_before_hollow_ranking_and_recording(tmp_path, case):
+    from module.expert.mirror_advisor import MirrorExpertAdvisor
+
+    description = ("获得E.G.O饰品\n石家\n友方单位通过技能效果获得的\n%呼吸法强度变为1.5倍。\n"
+                   "若友方单位使用了怠情技能击\n杀了敌方单位，则下回合开始\n时使其增加2级%呼吸法强度")
+    if case == "blank_trial":
+        description += "\n追加的苦难"
+    elif case == "two_trials":
+        description += "\n追加的苦难\n攻击等级+2\n追加的苦难\n敌人"
+    elif case == "trial":
+        description += "\n追加的苦难\n敌方等级增加\n+1\n攻击等级+2，体力上限+7.5%"
+    elif case == "power":
+        description += "\n追加的苦难\n基础威力+2"
+    else:
+        description += "\n并获得2层呼吸法。（每回合\n最多1次）"
+    if case == "owned":
+        description = "已持有\n" + description
+    if case == "canonical_text":
+        description = description.replace("怠情", "怠惰").replace("%", "")
+    if case == "two_cards":
+        description += "\n获得E.G.O饰品\n护腕"
+    if case == "unknown_text":
+        description = ""
+    replacements = {
+        "no_title": ("获得E.G.O饰品\n", ""), "loose": ("石家", "石冢+"),
+        "unrelated": ("呼吸法", "充能"), "different_number": ("1.5", "1.2"),
+        "different_effect": ("2层", "3层"), "body_is_trial": ("友方单位", "追加的苦难\n友方单位"),
+        "truncated": ("时使其增加2级%呼吸法强度", ""),
+    }
+    if case in replacements:
+        description = description.replace(*replacements[case])
+    advisor = MirrorExpertAdvisor(archetype="bleed" if case == "other_team" else "poise",
+                                  hard_mode=case != "not_hard", memory_path=tmp_path / "learn")
+    advisor.hollow_farm = case != "no_trial_profile"
+    records = []
+    advisor.record_stage = lambda stage, metadata, screenshot: records.append(metadata)
+    original = "石像" if case == "another_name" else "石家"
+    cards = [dict(gift_name="木工用长钉"), dict(gift_name=original, trial_text=description)]
+    result = advisor.choose_trial_gift_order(3, cards)
+    corrected = case in ("pure", "trial", "canonical_text", "owned", "power")
+    expected = "石冢" if corrected else original
+    choice = records[0]["request"]["choices"][1]
+    assert choice["gift_name"] == expected and choice["trial_text"] == description.replace(original, expected, 1)
+    assert records[0].get("gift_title_reads", []) == ([dict(index=1, raw=description)] if corrected else [])
+    assert cards[1]["gift_name"] == original and cards[1]["trial_text"] == description and not advisor.owned_gifts
+    ranked = next(r for r in records[0]["result"]["ranked"] if r["index"] == 1)
+    if case == "pure":
+        assert result == [1] and "空洞凶弹路线" in ranked["reason"]
+    elif case in ("owned", "power"):
+        assert "空洞凶弹路线" not in ranked["reason"]
+    if case == "owned":
+        assert "已持有仅作合成胚" in ranked["reason"]
+    if case == "power":
+        assert ranked["threat_penalty"] > 0
+    advisor.record_picked_trial(original, description, floor=3, has_trial=case in ("power", "trial"))
+    assert advisor.owned_gifts == [expected]
+    if case == "power":
+        assert advisor.trial_ledger["base_power"] == 2
+
+
 def test_lucky_pouch_requires_the_intermediate_not_a_matching_prefix():
     base = ["四叶草", "马蹄铁饰物", "追忆吊坠"]
     assert not targets(plan(base, archetype="poise"))
