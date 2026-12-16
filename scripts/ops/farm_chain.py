@@ -286,7 +286,7 @@ def follow(run_dir, stamp):
                 return 0
             plan = ("farm_hard", info["team"])
             resume_args = ["--recover-from", str(run_dir)]
-            if not (controls or frozen) and not recover_game_if_lost(stamp):
+            if not (controls or frozen or info.get("farm_quote_hashes")) and not recover_game_if_lost(stamp):
                 _emit("已暂停、游戏未就绪或已有其他控制程序")
                 return 0
         fresh = not resume_args or after_clear or debit_balance is not None
@@ -318,6 +318,13 @@ def follow(run_dir, stamp):
                     _emit("未确认空闲大厅或九队原局入口")
                     return 0
                 if rc:
+                    return 0
+            elif "--recover-from" in resume_args and info.get("farm_quote_hashes"):
+                # Never relaunch, visit the lobby or dismiss a dialog in the coordinator.
+                # The exclusive child compares the saved quote and two live frames.
+                if (not still_authorized(stamp) or not loop._runner_slot_available() or loop.wd.scan_procs()[0]
+                        or not recovery.farm_quote_current(run_dir, info)):
+                    _emit("困五技能报价中断后原局或控制权变化，保留现场")
                     return 0
             elif free_lobby(stamp):
                 # A fresh run reconciles interrupted EXP/Thread charges before

@@ -3159,6 +3159,39 @@ def test_skill_balance_excludes_separator_and_still_requires_one_exact_amount(mo
     assert reads == [(2104, 223, 2227, 333)] and not clicks and not buttons
 
 
+@pytest.mark.parametrize("case", ["ok", "old", "new", "dim", "extra", "arrow", "other_digit", "missing", "wrong_shape"])
+def test_compact_skill_balance_needs_all_three_digits_arrow_and_remaining_glyph(monkeypatch, case):
+    mod, _, _, clicks, actions, _ = _load_in_shop(monkeypatch)
+    array = np.zeros((1440, 2560), np.uint8)
+    for x in (2003, 2034, 2064, 2140):
+        array[254:305, x:x+22] = 160
+        array[262:273, x+6:x+16] = 0
+    for row in range(20):
+        array[269+row, 2103:2103+2*min(row+1, 20-row)] = 160
+    if case == "arrow":
+        array[:, 2103:2123] = 0
+    if case == "extra":
+        array[260:280, 2179:2190] = 160
+    if case == "other_digit":
+        array[280:300, 2140:2155] = 0
+    if case == "missing":
+        array[:, 2130:] = 0
+    frame = Image.fromarray(array)
+    if case == "wrong_shape":
+        frame = frame.resize((1280, 720))
+
+    def read(crop):
+        value = ("888" if case == "new" else "999") if crop.shape[1] == 117 else ("24" if case == "old" else "249")
+        return SimpleNamespace(txts=(value,), scores=(.94 if case == "dim" else .99,))
+
+    monkeypatch.setattr(mod.ocr, "run", read)
+    assert mod.compact_skill_balance(frame, 249, 240) is (case == "ok")
+    assert not mod.compact_skill_balance(frame, 248, 240)
+    assert not mod.compact_skill_balance(frame, 249, 239)
+    assert not mod.compact_skill_balance(frame, 249, 120)
+    assert not clicks and not actions
+
+
 @pytest.mark.parametrize("first,inner,wide,valid", [
     ("1474.", "1474", "1474", True), ("1474.", "1474", "1474.", False),
     ("1474.", "147", "1474", False), ("1474.", "1474", "1471", False),

@@ -783,7 +783,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
     if args.recover_from:
         resume = recovery.checkpoint(args.recover_from, args.mode, args.team, args.starlight_preset)
         args.start_floor = resume["floor"]
-        map_check = resume.get("timeout_shop_slots")
+        map_check = resume.get("timeout_shop_slots") or resume.get("farm_quote_hashes")
         initial, rc = recovery.inspect_screen(display=args.display, no_save=not map_check, quiet=False,
                                               save_path=out_dir / "recover_initial.png" if map_check else None)
         if rc:
@@ -910,7 +910,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
             r_boxes = list(r_boxes_raw) if r_boxes_raw is not None else []
             _sync_zh_language_from_tokens(r_txts, path_manager)
             if any(k in " ".join(r_txts) for k in ("迷宫进度", "Dungeon Progress")):
-                if resume and resume.get("fusion_stop"):
+                if resume and (resume.get("fusion_stop") or resume.get("paused_quote")):
                     raise recovery.RecoveryDenied("再次出现进度页，不重复点击继续")
                 cont_pos = None
                 for t_it, b_it in zip(r_txts, r_boxes):

@@ -734,6 +734,47 @@ class SkillQuoteRejected(RuntimeError):
     """The selection was made but no purchase was submitted."""
 
 
+def compact_skill_balance(shot, before, price):
+    """Verify the shifted 3→1 digit quote, including the separator and both amounts."""
+    if (getattr(shot, "size", None) != (2560, 1440) or type(before) is not int or type(price) is not int
+            or not 100 <= before <= 999 or not 0 <= before - price < 10 or price % 10):
+        return False
+    import cv2
+
+    image = np.asarray(shot.convert("L"))
+    # In this layout the old balance ends at x=2085, beyond the normal x=2057 crop.
+    strip = image[233:322, 1990:2200]
+    if int(strip.max()) - int(strip.min()) < 40:
+        return False
+    binary = (strip > strip.max() * .46).astype(np.uint8)
+    parts = sorted((x + w/2, y + h/2, w, h) for x, y, w, h, area in
+                   cv2.connectedComponentsWithStats(binary)[2][1:] if area > 7)
+    if len(parts) != 5:
+        return False
+    for i, (x, y, w, h) in enumerate(parts):
+        if abs(x - (24, 55, 85, 123, 162)[i]) > 3 or abs(y - 46) > 2:
+            return False
+        if i == 3:
+            if not (18 <= w <= 22 and 18 <= h <= 22 and binary[38:54, 114:120].sum() > 65
+                    and binary[38:54, 126:132].sum() < 48):
+                return False
+        elif not (10 <= w <= 25 and 48 <= h <= 55):
+            return False
+    # A round price leaves the last digit unchanged. Require the glyph match
+    # as well as OCR. Tiling one glyph gives the detector enough width.
+    corr = cv2.matchTemplate(image[243:314, 2131:2174], image[249:309, 2061:2090], cv2.TM_CCOEFF_NORMED)
+    if not float(corr.max()) >= .975:
+        return False
+    digit = np.pad(np.tile(image[232:322, 2136:2167], 3), ((0, 0), (12, 12)), mode="edge")
+    for crop, expected in ((image[224:328, 1982:2096], str(before)), (image[232:319, 1986:2098], str(before)),
+                           (digit, str(before-price)*3)):
+        result = ocr.run(crop)
+        if (tuple(result.txts or ()) != (expected,) or len(result.scores or ()) != 1
+                or not .98 <= result.scores[0] <= 1):
+            return False
+    return True
+
+
 class FusionDialogBlocked(RuntimeError):
     """An unverified fusion or its receipt must not receive another input."""
 
@@ -3489,6 +3530,8 @@ class Shop:
         if before is None and self._decision_floor is None:
             before = int(old)
         if type(before) is not int or before != int(old):
+            if old == str(before)[:-1] and compact_skill_balance(auto.screenshot, before, price):
+                return None
             return "当前余额与货架不符"
         # On a 4→3 digit change the separator arrow extends to x=2101.
         # Including it can produce a second OCR token beside the actual quote.

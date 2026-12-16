@@ -301,6 +301,68 @@ def _farm_event_timeout(source, s, h):
             and list(times) == sorted(times) and times[3] - times[0] >= 7190 and times[4] - times[3] <= 180)
 
 
+def _farm_quote_stop(source, s, h):
+    """Fresh team-two farm. Both shelf skills were paid, the search quote was not."""
+    from scripts.ops.mirror_credit import _digest
+    from scripts.ops.mirror_decisions import compact_decisions
+
+    try:
+        floor, stop = h["floor"], s["interrupted_at"]
+        visit = read_json(source / "floor_decisions.json")["floors"][-1]
+        shop, = visit["shops"]
+        refusal = shop["skill_refusal"]
+        title, price = refusal["offer"]
+        route = visit["routes"][-1]
+        pack = _selected_pack(source, floor)
+        if (not re.fullmatch(r"farm_\d{8}_\d{6}", source.name) or source.parent.name != "ops"
+                or (s["mode"], s["team"], s["starlight_preset"]) != ("farm_hard", 2, "value")
+                or s["start_floor"] != 0 or s["opening_cost"] != 30 or s.get("advisor_source") or s.get("recovery")
+                or s.get("farm_profile") or s["gift_systems"] != ["bleed", "slash"] or not pack
+                or s["outcome"] != SKILL_REFUSAL or s["error_detail"] != "技能替换报价或画面不符，未提交购买"
+                or s["modules_after"] is not None or s.get("modules_consumed") is not None or s["starlight_after"] is not None
+                or type(s["entry_starlight"]) is not int or s["entry_starlight"] < 30
+                or type(s["modules_before"]) is not int or s["modules_before"] < 10 or h["modules_before"] != s["modules_before"]
+                or floor != 4 or s["max_floor"] != floor or h["scene"] != "shop" or visit["floor"] != floor
+                or not h["started_at"] <= h["last_progress_at"] <= h["last_touch_at"] <= stop
+                or stop - h["last_touch_at"] > 30 or s["floor_decisions"] != compact_decisions(source)
+                or route["path"] != ["shop"] or route["enter_clicked"] is not True
+                or route["direction"] not in ("U", "M", "D") or route["available"][route["direction"]] != "shop"
+                or shop["returned"] is not False or shop["exit"] is not None or shop["unconfirmed"] != 1
+                or shop.get("unconfirmed_actions") or shop.get("fusion_prompts") or len(shop["debits"]) != 2
+                or refusal["reason"] != "当前余额与货架不符" or refusal["slot"] != 0
+                or not re.fullmatch(r"替换[一-鿿·]{1,12}的技能", title)):
+            return None
+        balance = shop["entry"]
+        owners = set()
+        for debit in shop["debits"]:
+            selection = debit["selection"]
+            if (debit["kind"] != "skill_replacement" or selection["source"] != "shelf" or not selection["sinner"]
+                    or not all(type(x) is int for x in (balance, debit["before"], debit["cost"], debit["after"]))
+                    or debit["before"] != balance or not 0 < debit["cost"] <= balance
+                    or balance - debit["cost"] != debit["after"]):
+                return None
+            owners.add(selection["sinner"])
+            balance = debit["after"]
+        if (len(owners) != 2 or title[2:-3] in owners or type(refusal["before"]) is not int
+                or refusal["before"] != balance or not 100 <= balance <= 999
+                or type(price) is not int or price % 10 or not 0 <= balance-price < 10):
+            return None
+        files = [source / "floor_decisions.json", source / "cycle_summary.json", source / "last_progress.json"]
+        for name in ("choice", "quote"):
+            path = source / f"skill_refusal_{name}_frame.png"
+            if refusal[name + "_frame"] != path.name or not 0 <= stop - path.stat().st_mtime <= 10:
+                return None
+            files.append(path)
+        files.append(source / "unverified_after.png")
+        if (not 0 <= files[-1].stat().st_mtime - stop <= 30
+                or any(f.is_symlink() or not f.is_file() for f in files)):
+            return None
+        return dict(paused_quote=[title, price], confirmed_pack=pack, skill_balance=balance,
+                    farm_quote_hashes=[_digest(f) for f in files])
+    except (KeyError, ValueError, TypeError, IndexError, OSError, AttributeError):
+        return None
+
+
 def _paused_skill_stop(source, s, h):
     """A rejected quote under the pause menu never reached the lobby. Bind it to the original shop."""
     try:
@@ -497,6 +559,8 @@ def _checkpoint_from(source, mode, team, preset, s, h):
         origin = _reload_origin(source, s, h) or {}
         s = s | origin
     paused = _paused_skill_stop(source, s, h) if s.get("outcome") == SKILL_REFUSAL and mode == "endless_15f" else None
+    if mode == "farm_hard" and s.get("outcome") == SKILL_REFUSAL and s.get("modules_after") is None:
+        paused = _farm_quote_stop(source, s, h)
     skip_skill = bool(paused) or skipped_skill_quote(s)
     if (
         (not skip_skill and not event_stop and not shop_stop and not panel
@@ -1615,7 +1679,31 @@ def check_empty_entrance(summary, screen, *, after_clear=False, debit_balance=No
     return amount
 
 
-def _skill_panel(info, screen):
+def _compact_quote_matches(info, path, original):
+    """The hanging chain obscures a character. Compare the exposed name and both prices to the saved quote."""
+    import cv2
+    import numpy as np
+    from PIL import Image
+
+    from tasks.mirror.in_shop import compact_skill_balance
+
+    if not path or not original:
+        return False
+    try:
+        with Image.open(path) as image, Image.open(original) as reference:
+            if image.size != reference.size or not compact_skill_balance(
+                    image, info["skill_balance"], info["paused_quote"][1]):
+                return False
+            for rect in ((510, 229, 836, 319), (1887, 220, 2206, 323)):
+                a, b = (np.asarray(i.convert("L").crop(rect)) for i in (image, reference))
+                if min(a.std(), b.std()) < 5 or not cv2.matchTemplate(a, b, cv2.TM_CCOEFF_NORMED)[0, 0] >= .995:
+                    return False
+        return True
+    except (TypeError, ValueError, OSError, AttributeError):
+        return False
+
+
+def _skill_panel(info, screen, *, image=None, original=None):
     """Recognize the stopped stack. The only possible targets are Continue and Cancel."""
     if (screen.get("capture_error") or screen.get("floor_hint") not in (None, info["floor"])
             or screen.get("wave_hint") or not screen.get("image_size")):
@@ -1636,13 +1724,30 @@ def _skill_panel(info, screen):
 
     title, price = info["paused_quote"]
     amount = info["skill_balance"]
+    farm = bool(info.get("farm_quote_hashes"))
     quote = locate(f"{amount}-{amount - price}", 2084, 278, .89)
+    if farm:
+        if (width, height) != (2560, 1440) or info["floor"] != 4:
+            return None
+        if screen["scene"] == "pause_dialog" or "购买" in words:
+            if not _compact_quote_matches(info, image or screen.get("saved_path"), original):
+                return None
+            quote = True
     if screen["scene"] == "pause_dialog":
         # A chain obscures part of the name. Require the same visible text as
         # the interruption frame, then verify the full name on the quote.
         names = [w for w in words if re.fullmatch(r"替换[一-鿿·]{1,12}的技能", w)]
+        if farm:
+            if (not locate("4层", 1421, 610) or not locate("5层", 1561, 610)
+                    or not any(w == "[HARD]" and abs(i["cx"]-1421) < 24 and abs(i["cy"]-645) < 16
+                               and (i.get("score") or 0) >= .90 for w, i in zip(words, items))):
+                return None
+            names = [w for w in words if w.startswith("替换")]
+            allowed = {title, title.replace("的技能", "的支能")}
+        else:
+            allowed = {title, *(title[:i] + title[i+1:] for i in range(2, len(title) - 3))}
         if (screen["danger_flags"] != ["has_abandon_button"] or len(names) != 1
-                or names[0] not in {title, *(title[:i] + title[i+1:] for i in range(2, len(title) - 3))}
+                or names[0] not in allowed
                 or not locate(names[0], 784, 277) or not quote
                 or any(w in words for w in ("确定", "取消", "确认", "购买", "退出游戏"))
                 or not locate("迷宫进度", 1281, 455) or not locate("当前进度", 888, 922)
@@ -1657,26 +1762,51 @@ def _skill_panel(info, screen):
     if (quote and locate("购买", 1597, 1088) and "确认" not in words
             and locate(f"是否消耗{price}经费进行技能替换？", 1266, 1001)):
         return "quote", cancel, title
-    if (locate(str(amount), 2084, 280) and locate("确认", 1596, 1088)
+    if (locate(str(amount), 2128 if farm else 2084, 280) and locate("确认", 1596, 1088)
+            and (not farm or locate(str(price), 2173, 433))
             and "购买" not in words and not any("是否" in w for w in words)):
         return "choice", cancel, title
     return None
 
 
+def farm_quote_current(source, info, *, out_dir=None):
+    """Only the immediately paused farm, with the same coordinator and no intervening run."""
+    state = source.parent / "mirror_loop/loop_state.json"
+    try:
+        latest = max(p for p in source.parent.glob("farm_*") if p.is_dir()
+                     and re.fullmatch(r"farm_\d{8}_\d{6}", p.name) and p != out_dir)
+        return bool(info.get("farm_quote_hashes") and source == latest
+                    and read_json(state).get("phase") == "PAUSED" and state.stat().st_mtime < info["started_at"]
+                    and read_json(source / "last_progress.json") == read_json(source.parent / "latest_progress.json")
+                    and 0 < current_game_start() <= info["started_at"] <= info["last_progress_at"]
+                    and 0 <= time.time() - info["interrupted_at"] <= 1800
+                    and checkpoint(source, "farm_hard", 2, "value") == info)
+    except (TypeError, OSError, KeyError, ValueError, RecoveryDenied):
+        return False
+
+
 def return_from_paused_skill(auto, source, out_dir, info, initial, display):
     """Cancel the known, unsubmitted quote in the original game, without leaving the dungeon."""
     game = current_game_start()
+    farm = info.get("mode") == "farm_hard"
+    if farm:
+        if not farm_quote_current(source, info, out_dir=out_dir):
+            raise RecoveryDenied("困五暂停后记录或控制权变化")
+    elif (source != _previous_run(out_dir)
+          or read_json(source / "last_progress.json") != read_json(source.parent.parent / "latest_progress.json")):
+        raise RecoveryDenied("无法核实技能替换中断时的原局")
     if (display != ":2" or not game or game > info["started_at"] or info["source"] != source.name
-            or source != _previous_run(out_dir) or source.parent != out_dir.parent
-            or read_json(source / "last_progress.json") != read_json(source.parent.parent / "latest_progress.json")
+            or source.parent != out_dir.parent
             or not 0 <= time.time() - info["interrupted_at"] <= 1800):
         raise RecoveryDenied("无法核实技能替换中断时的原局")
+    original = source / "skill_refusal_quote_frame.png"
     saved = {}
     for kind, name in (("choice", "skill_refusal_choice_frame"), ("quote", "skill_refusal_quote_frame"),
                        ("pause", "unverified_after")):
         # Quiet probes silence the process-wide runner log, including subsequent battles.
         shot, rc = inspect_screen(image_path=source / f"{name}.png", no_save=True, quiet=False)
-        panel = _skill_panel(info, shot) if not rc and shot["source"] == "offline_image" else None
+        panel = (_skill_panel(info, shot, image=source / f"{name}.png", original=original)
+                 if not rc and shot["source"] == "offline_image" else None)
         if not panel or panel[0] != kind:
             raise RecoveryDenied("无法核实原技能选择、报价或暂停页")
         saved[kind] = panel
@@ -1698,14 +1828,16 @@ def return_from_paused_skill(auto, source, out_dir, info, initial, display):
     for kind in ("pause", "quote", "choice"):
         if kind == "choice" and _returned_to_shelf(info, shot):
             break
-        first = _skill_panel(info, shot)
+        first = _skill_panel(info, shot, original=original)
         if not first or first[0] != kind:
             raise RecoveryDenied("技能替换页面不符，停止操作")
-        second = _skill_panel(info, capture(kind))
+        second = _skill_panel(info, capture(kind), original=original)
         for panel in (first, second):
             if (not panel or panel[::2] != saved[kind][::2]
                     or max(abs(a - b) for a, b in zip(panel[1], saved[kind][1])) > 12):
                 raise RecoveryDenied("技能替换按钮或报价发生变化")
+        if farm and not farm_quote_current(source, info, out_dir=out_dir):
+            raise RecoveryDenied("原店或控制权已变化，停止操作")
         auto.mouse_click(*second[1])
         time.sleep(.85)
         shot = capture(kind + "_after")
@@ -1717,6 +1849,8 @@ def return_from_paused_skill(auto, source, out_dir, info, initial, display):
 def _returned_to_shelf(info, screen) -> bool | None:
     """None means only the balance is missing during the shop fade-in."""
     if info.get("skip_skill_floor") != info["floor"] or info.get("last_scene") != "shop":
+        return False
+    if info.get("farm_quote_hashes") and not _paid_shop_labels(screen, info.get("skill_balance")):
         return False
     return _check_shelf(info, screen, info.get("skill_balance"))
 

@@ -1162,6 +1162,122 @@ def test_paused_skill_only_continues_then_cancels_verified_order(tmp_path, monke
         assert clicks == [(1281, 922), (1025, 1089)][:len(clicks)]
 
 
+@pytest.mark.parametrize("case", [
+    "ok", "low_modules", "changed_game", "prior", "changed_beat", "wrong_debit", "duplicate",
+    "paid", "not_shop", "stale", "later", "changed_state", "wrong_team", "changed_image", "weak_pack",
+])
+def test_farm_quote_requires_two_verified_shelf_debits_and_the_same_pending_shop(tmp_path, monkeypatch, case):
+    import os
+
+    from scripts.ops.mirror_decisions import compact_decisions
+
+    root = tmp_path / "ops"
+    source = root / "farm_20261216_092333"
+    h = dict(floor=4, started_at=200, last_progress_at=480, last_touch_at=490, scene="shop", modules_before=114)
+    write_json(source / "last_progress.json", h)
+    write_json(root / "latest_progress.json", h | {"last_touch_at": 491} if case == "changed_beat" else h)
+    state = root / "mirror_loop/loop_state.json"
+    write_json(state, dict(phase="PAUSED"))
+    os.utime(state, (100, 300 if case == "changed_state" else 100))
+    refusal = dict(reason="当前余额与货架不符", before=249, slot=0, offer=["替换良秀的技能", 240])
+    for kind in ("choice", "quote", "pause"):
+        name = "unverified_after.png" if kind == "pause" else f"skill_refusal_{kind}_frame.png"
+        if kind != "pause":
+            refusal[f"{kind}_frame"] = name
+        (source / name).write_bytes(b"saved")
+        stamp = 506 if kind == "pause" else 499
+        os.utime(source / name, (stamp, stamp))
+    debits = [dict(kind="skill_replacement", before=v, after=v-120, cost=120,
+                   selection=dict(sinner=owner, source="shelf")) for v, owner in
+              [(489, "李箱"), (369, "李箱" if case == "duplicate" else "堂吉诃德")]]
+    if case == "wrong_debit":
+        debits[0]["cost"] = 121
+    shop = dict(entry=489, returned=False, exit=None, debits=debits, unconfirmed=1, skill_refusal=refusal)
+    route = dict(direction="M", available={"M": "shop"}, path=["shop"], enter_clicked=case != "not_shop")
+    visit = dict(floor=4, packs=[dict(refresh=False, candidate="区的奇")], routes=[route], shops=[shop],
+                 pack_exit=dict(title="区的奇", left_screen=case != "weak_pack"))
+    write_json(source / "floor_decisions.json", dict(version=1, run=source.name, floors=[visit]))
+    summary = dict(mode="farm_hard", team=1 if case == "wrong_team" else 2, starlight_preset="value",
+                   start_floor=0, max_floor=4, opening_cost=30, gift_systems=["bleed", "slash"],
+                   outcome=recovery.SKILL_REFUSAL, error_detail="技能替换报价或画面不符，未提交购买",
+                   modules_before=9 if case == "low_modules" else 114, entry_starlight=784, starlight_after=None,
+                   modules_after=109 if case == "paid" else None, interrupted_at=500,
+                   recovery=dict(floor=4, attempt=1) if case == "prior" else None,
+                   floor_decisions=compact_decisions(source))
+    write_json(source / "cycle_summary.json", summary)
+    if case in ("low_modules", "prior", "wrong_debit", "duplicate", "paid", "not_shop", "wrong_team", "weak_pack"):
+        with pytest.raises(recovery.RecoveryDenied):
+            recovery.checkpoint(source, "farm_hard", 2, "value")
+        return
+    info = recovery.checkpoint(source, "farm_hard", 2, "value")
+    assert info["skill_balance"] == 249 and info["skip_skill_floor"] == 4
+    monkeypatch.setattr(recovery, "current_game_start", lambda: 201 if case == "changed_game" else 100)
+    monkeypatch.setattr(recovery, "time", SimpleNamespace(time=lambda: 2301 if case == "stale" else 550))
+    if case == "later":
+        (root / "farm_20261216_101506").mkdir()
+    if case == "changed_image":
+        path = source / "unverified_after.png"
+        path.write_bytes(b"altered")
+        os.utime(path, (506, 506))
+    assert recovery.farm_quote_current(source, info) is (case == "ok")
+
+
+@pytest.mark.parametrize("case", ["ok", "wrong_name", "moved", "no_price", "other_runner", "charged", "lost_owner"])
+def test_farm_quote_cancel_only_with_matching_screen_and_shelf(tmp_path, monkeypatch, case):
+    import copy
+
+    source = tmp_path / "ops/farm_20261216_092333"
+    target = source.parent / "farm_20261216_101607"
+    info = dict(mode="farm_hard", floor=4, source=source.name, last_scene="shop", skip_skill_floor=4,
+                paused_quote=["替换良秀的技能", 240], skill_balance=249, farm_quote_hashes=["saved"],
+                started_at=100, last_progress_at=490, interrupted_at=500)
+    clicks = []
+    monkeypatch.setattr(recovery, "time", SimpleNamespace(time=lambda: 600, sleep=lambda t: None))
+    monkeypatch.setattr(recovery, "current_game_start", lambda: 80)
+    monkeypatch.setattr(recovery, "farm_quote_current", lambda *a, **kw: not (case == "lost_owner" and clicks))
+    monkeypatch.setattr(recovery, "_compact_quote_matches", lambda *a: case != "no_price")
+
+    def frame(scene, *words):
+        return _live(scene) | dict(display=":2", floor_hint=None, ocr_items=[
+            dict(text=t, cx=x, cy=y, score=.99) for t, x, y in words])
+
+    pause = frame("pause_dialog", ("迷宫进度", 1281, 455), ("当前进度", 888, 922), ("放弃", 1084, 922),
+                  ("继续", 1281, 922), ("游戏设置", 1673, 922), ("4层", 1421, 610), ("5层", 1561, 610),
+                  ("[HARD]", 1421, 645), ("替换良秀的支能", 784, 277))
+    pause["danger_flags"] = ["has_abandon_button"]
+    title, cancel = ("替换良秀的技能", 784, 277), ("取消", 1025, 1089)
+    quote = frame("mirror_map", title, cancel, ("是否消耗240经费进行技能替换？", 1266, 1001), ("购买", 1597, 1088))
+    choice = frame("unknown", title, cancel, ("249", 2128, 280), ("240", 2173, 433), ("确认", 1596, 1088))
+    saved = {"skill_refusal_choice_frame": choice, "skill_refusal_quote_frame": quote, "unverified_after": pause}
+    verify = copy.deepcopy(quote)
+    if case == "wrong_name":
+        verify["ocr_items"][0]["text"] = "替换李箱的技能"
+    if case == "moved":
+        verify["ocr_items"][1]["cx"] += 24
+    if case == "other_runner":
+        verify["processes"]["ops_runners"].append({"pid": 5})
+    shelf = _sold_shelf() | dict(display=":2")
+    shelf["ocr_items"][-3]["text"] = "9" if case == "charged" else "249"
+    frames = iter([pause, quote, verify, choice, choice, shelf, shelf])
+
+    def inspect(**kw):
+        if "image_path" in kw:
+            return saved[kw["image_path"].stem] | dict(source="offline_image"), 0
+        return next(frames), 0
+
+    monkeypatch.setattr(recovery, "inspect_screen", inspect)
+    args = (SimpleNamespace(mouse_click=lambda *xy: clicks.append(xy)), source, target, info, pause, ":2")
+    if case == "ok":
+        recovery.return_from_paused_skill(*args)
+        assert read_json(target / "recovery.json")["resumed_scene"] == "shop"
+    else:
+        with pytest.raises(recovery.RecoveryDenied):
+            recovery.return_from_paused_skill(*args)
+        assert not (target / "recovery.json").exists()
+    expected = [(1281, 922), (1025, 1089), (1025, 1089)]
+    assert clicks == (expected if case in ("ok", "charged") else [] if case == "no_price" else expected[:1])
+
+
 def _sold_shelf():
     screen = _live("shop", "特殊商店", "离开", "治疗罪人", "合成饰品", "刷新")
     screen["floor_hint"] = None
