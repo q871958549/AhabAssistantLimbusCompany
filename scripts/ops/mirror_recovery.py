@@ -399,6 +399,71 @@ def _unassigned_hollow_checkpoint(source, s, h):
         return None
 
 
+def frozen_hollow_stop(s):
+    """Candidate only. Never replay an assignment in the old game process."""
+    return (s.get("outcome") == "hollow_unverified" and s.get("error_detail") == "自动选牌后未确认相同战斗栏"
+            and s.get("farm_profile") == "hollow" and s.get("formation_number") == 9
+            and s.get("mode") == "farm_hard" and s.get("team") == 1 and s.get("starlight_preset") == "value"
+            and s.get("start_floor") == s.get("max_floor") == 1 and s.get("lineup_actions") == []
+            and isinstance(s.get("recovery"), dict) and s["recovery"].get("hollow_controls") is True)
+
+
+def _frozen_hollow_checkpoint(source, s, h):
+    """Bind a no-progress stop to the original deployment, pack and unchanged pre/post frames."""
+    import cv2
+    import numpy as np
+
+    from scripts.ops.mirror_credit import _digest
+
+    try:
+        prior = s["recovery"]
+        if not re.fullmatch(r"farm_\d{8}_\d{6}", prior["source"]) or prior["source"] >= source.name:
+            return None
+        first = source.parent / prior["source"]
+        if not unassigned_hollow_stop(read_json(first / "cycle_summary.json")):
+            return None
+        old = checkpoint(first, "farm_hard", 1, "value")
+        pack = _selected_pack(first, 1)
+        last, = s["battle_events"]
+        opening = last["farm_opening"]
+        if (not pack or not old.get("hollow_controls") or prior != read_json(source / "recovery.json")
+                or any(prior.get(k) != v for k, v in old.items()) or prior["attempt"] != 1
+                or prior["resumed_scene"] != "battle" or s["advisor_source"] != first.name
+                or s["entry_starlight"] != old["entry_starlight"] or s["gift_systems"] != ["poise", "sinking"]
+                or s["modules_before"] != old["modules_before"] or h["modules_before"] != old["modules_before"]
+                or any(s.get(k) is not None for k in ("modules_after", "modules_consumed", "starlight_after"))
+                or h["scene"] != "battle" or h["progress_seq"] != 1 or h["detail"] != "Cycle started"
+                or last["floor"] != 1 or last["interrupted_by"] != "hollow_unverified"
+                or last["last_wave_turn"] != [1, 1, 1] or last["recent_wave_turns"] != [[1, 1, 1]]
+                or last.get("unconfirmed_wave_turn") or last["exit_scene"] or last["deadline_reached"]
+                or any(last[k] != 0 for k in ("progress_updates", "verified_advances", "battle_restarts"))
+                or last["wave_rosters"] != [dict(attempt=1, wave=1, first_turn=1, last_turn=1,
+                                                first_visible=1, last_visible=1)]
+                or opening["actions"] != [] or opening["ego"] != "空洞" or opening["floor"] != 1):
+            return None
+        files = [source / name for name in ("recover_battle_1.png", "recover_battle_2.png", "recovery.json",
+                                            "resume_before.png", "last_progress.json", "hollow_assignment_空洞.png",
+                                            "cycle_summary.json")]
+        if source.is_symlink() or any(p.is_symlink() or not p.is_file() for p in files):
+            return None
+        one, two, receipt, start, beat, end, report = (p.stat().st_mtime for p in files)
+        if not (old["interrupted_at"] <= one <= two <= prior["confirmed_at"] <= start <= h["started_at"]
+                <= h["last_progress_at"] <= h["last_touch_at"] <= beat <= end <= report <= beat + 30
+                and two <= receipt <= start and 3 <= end - one <= 30):
+            return None
+        ref = cv2.imread(str(first / "hollow_controls_空洞.png"))
+        still = cv2.imread(str(files[0]))
+        between = [p for p in source.parent.glob("farm_*") if first < p < source and p.is_dir()]
+        if (not _unassigned_solo_frame(still, ref) or len(between) > 1
+                or (between and not _rejected_solo_probe(between[0], old, ref))
+                or not all(np.array_equal(still, cv2.imread(str(files[i]))) for i in (1, 3, 5))):
+            return None
+        return dict(interrupted_at=report, confirmed_pack=pack, original_farm=first.name,
+                    frozen_hashes=[_digest(p) for p in files])
+    except (KeyError, TypeError, ValueError, AttributeError, OSError, IndexError, RecoveryDenied):
+        return None
+
+
 def _checkpoint_from(source, mode, team, preset, s, h):
     floor = h.get("floor")
     origin = {}
@@ -420,6 +485,12 @@ def _checkpoint_from(source, mode, team, preset, s, h):
         s = dict(s, interrupted_at=proof["interrupted_at"])
         origin = {}
         panel, marker = "hollow_controls", [1, 1, 1]
+    elif frozen_hollow_stop(s):
+        frozen = _frozen_hollow_checkpoint(source, s, h)
+        if not frozen:
+            raise RecoveryDenied("九队选牌前后画面、回合或原编队不一致")
+        s = dict(s, interrupted_at=frozen["interrupted_at"])
+        panel, marker = "hollow_restart", [1, 1, 1]
     if s.get("outcome") == SKILL_REFUSAL and mode == "endless_15f":
         origin = _reload_origin(source, s, h) or {}
         s = s | origin
@@ -469,6 +540,9 @@ def _checkpoint_from(source, mode, team, preset, s, h):
         pack = _resumed_event_pack(source, s, h, prior)
     if panel == "aim_stop":
         pack = prior["confirmed_pack"]
+    if panel == "hollow_restart":
+        pack = frozen["confirmed_pack"]
+        shop.update(original_farm=frozen["original_farm"], frozen_hashes=frozen["frozen_hashes"])
     # A cycle cutoff can land during playback, after the last recorded
     # selection. Only the interrupted battle itself may support a new wave.
     events = s.get("battle_events")
@@ -578,7 +652,7 @@ def restore_advisor(advisor, source: Path, out_dir: Path, info: dict) -> bool:
         return False
     _restore_fusion_history(advisor, source, info["floor"])
     _restore_selected_pack(advisor, source, info["floor"])
-    if (info.get("aim_stop") or info.get("paused_quote") or info.get("charge_bonus") or (
+    if (info.get("aim_stop") or info.get("paused_quote") or info.get("charge_bonus") or info.get("hollow_restart") or (
             info.get("event_stop") and info.get("confirmed_pack"))) and not advisor.current_pack_name:
         advisor.current_pack_name = info["confirmed_pack"]
         advisor.confirmed_pack = (info["floor"], info["confirmed_pack"])
@@ -1278,6 +1352,13 @@ def _save_fields(info, screen, *, dialog):
     ):
         raise RecoveryDenied("无法核实同一困难镜牢存档")
     width, height = screen["image_size"]
+    if info.get("hollow_restart"):
+        row = "".join(i["text"].replace(" ", "") for i in screen["ocr_items"]
+                      if .73 * width < i["cx"] < .96 * width and .242 * height < i["cy"] < .32 * height)
+        if (not info.get("landing_game") or not info.get("confirmed_pack")
+                or row != info["confirmed_pack"].replace(" ", "") + "[HARD]"
+                or current_game_start() != info.get("landing_game")):
+            raise RecoveryDenied("一层困难卡包或重登进程与原局不符")
     if info["entry_starlight"] is not None:
         values = [
             int(i["text"])
@@ -2424,6 +2505,16 @@ def enter_save(auto, info, out_dir, display, *, after_loss=False, after_clear=Fa
                 auto.sleep(1)
                 continue
             landed = d["scene"] == "mirror_map" and d.get("floor_hint") == info["floor"] and "探索状态" not in _words(d)
+            if info.get("hollow_restart") and (landed or d["scene"] == "battle"):
+                if current_game_start() != info["landing_game"]:
+                    raise RecoveryDenied("九队继续后游戏进程发生变化")
+                if not landed:
+                    if not _live_solo_pair(out_dir.parent / info["original_farm"], out_dir, display,
+                                           info["landing_game"]):
+                        raise RecoveryDenied("继续后未核实同一首领初始战斗栏，停止操作")
+                    info["hollow_controls"] = True
+                record_resume(info, out_dir, d["scene"])
+                return
             if slots and landed:
                 _confirm_shop_map(info, d, out_dir / "recover_after.png", out_dir, display)
                 return
@@ -2568,6 +2659,53 @@ def _rejected_solo_probe(path, info, reference):
             and _unassigned_solo_frame(cv2.imread(str(frame)), reference))
 
 
+def verify_hollow_restart(source, info, initial, out_dir, display):
+    """Only an independently relaunched game in the lobby can return to the saved farm."""
+    from module.expert.hollow_farm import roster_matches
+    from scripts.ops.mirror_credit import _field, _ocr
+
+    check_screen(initial)
+    game = current_game_start(candidates=initial["processes"]["limbus"])
+    if (display != ":2" or initial["scene"] != "lobby" or not info.get("hollow_restart")
+            or not game or not info["interrupted_at"] < game <= time.time() <= info["interrupted_at"] + 1800
+            or source.name != info["source"] or source.parent != out_dir.parent or not source < out_dir
+            or any(p.is_dir() and p > source and p != out_dir for p in source.parent.glob("farm_*"))):
+        raise RecoveryDenied("未核实重登后的空闲大厅与最近的九队存档")
+    first = source.parent / info["original_farm"]
+    lobby = _ocr(first / "lobby_before.png")
+    roster, size = _ocr(first / "hollow_roster_verified.png")
+    if (_field(lobby, 922, 1282, 80, 36) != str(info["modules_before"])
+            or _field(lobby, 1963, 1311, 70, 35) != "驾驶席" or size != (2560, 1440)
+            or not roster_matches(roster, deployment=True) or current_game_start() != game):
+        raise RecoveryDenied("未确认首场第九编队与大厅凭据")
+    info["landing_game"] = game
+
+
+def verify_hollow_balance(info, balance):
+    """Do not attribute separately receipted daily EXP debits to the Mirror run."""
+    from scripts.ops.daily_schedule import EXP_MODULES, EXP_TARGET, DailyPlan
+
+    plan = DailyPlan()
+    if (type(balance) is not int or balance < 10 or plan.status() != "complete"
+            or not info.get("landing_game") or current_game_start() != info["landing_game"]):
+        raise RecoveryDenied("未核实九队重登进程、日常或模块下限")
+    original = info["modules_before"]
+    if balance != original:
+        payments = plan.data.get("exp_receipts")
+        if (not isinstance(payments, list) or len(payments) != EXP_TARGET or plan.data.get("modules") != balance
+                or not info["landing_game"] <= plan.data.get("updated_at", 0) <= time.time()):
+            raise RecoveryDenied("九队重登后模块发生未确认的变化")
+        for n in range(1, EXP_TARGET + 1):
+            expected = [dict(number=EXP_TARGET-n+i+1, before=original-i*EXP_MODULES,
+                             after=original-(i+1)*EXP_MODULES) for i in range(n)]
+            if payments[-n:] == expected and expected[-1]["after"] == balance:
+                info["daily_exp_debits"] = expected
+                break
+        else:
+            raise RecoveryDenied("经验本凭据不能解释原局期间的模块变化")
+    info["landing_modules"] = balance
+
+
 def verify_hollow_controls(source, info, initial, out_dir, display):
     """An interrupted trial can only return to its original, untouched solo selection."""
     import cv2
@@ -2597,18 +2735,31 @@ def verify_hollow_controls(source, info, initial, out_dir, display):
         return False
     if between and not _rejected_solo_probe(between[0], info, reference):
         return False
+    return (_live_solo_pair(source, out_dir, display, game)
+            and checkpoint(source, "farm_hard", 1, "value") == info)
+
+
+def _live_solo_pair(source, out_dir, display, game):
+    """The HUD must match, but a pixel-identical whole battle may be a frozen renderer."""
+    import cv2
+    import numpy as np
+
+    reference = cv2.imread(str(source / "hollow_controls_空洞.png"))
+    previous = None
     for index in (1, 2):
         path = out_dir / f"recover_battle_{index}.png"
         if path.exists() or path.is_symlink():
             return False
         screen, rc = inspect_screen(display=display, save_path=path, quiet=False)
         check_screen(screen)
+        current = cv2.imread(str(path))
         if (rc or screen["scene"] != "battle" or screen.get("wave_hint") not in (None, "WAVE 1/1")
                 or screen.get("floor_hint") not in (None, 1)
                 or current_game_start(candidates=screen["processes"]["limbus"]) != game
-                or not _unassigned_solo_frame(cv2.imread(str(path)), reference)):
+                or np.array_equal(previous, current) or not _unassigned_solo_frame(current, reference)):
             return False
-    return current_game_start() == game and checkpoint(source, "farm_hard", 1, "value") == info
+        previous = current
+    return current_game_start() == game
 
 
 def verify_surviving_battle(info, initial, out_dir, display):

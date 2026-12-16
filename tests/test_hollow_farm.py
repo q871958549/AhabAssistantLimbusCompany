@@ -864,9 +864,60 @@ def test_solo_resume_only_from_original_pre_input_guard(tmp_path, monkeypatch, c
     assert not trial._fresh_opening
 
 
+@pytest.mark.parametrize("issue", ["none", "stale", "busy", "process", "different", "external", "missing", "low"])
+def test_restarted_farm_requires_itemized_daily_receipts(monkeypatch, issue):
+    from types import SimpleNamespace
+
+    from scripts.ops import daily_schedule
+    from scripts.ops import mirror_recovery as r
+
+    payments = [dict(number=1, before=126, after=123), dict(number=2, before=119, after=116),
+                dict(number=3, before=116, after=113)]
+    if issue == "different":
+        payments[1]["before"] = 120
+    balance = 9 if issue == "low" else 114 if issue == "external" else 113
+    plan = SimpleNamespace(data=dict(modules=balance, updated_at=10 if issue == "stale" else 20,
+                                     exp_receipts=payments[:2] if issue == "missing" else payments),
+                           status=lambda: "pending" if issue == "busy" else "complete")
+    monkeypatch.setattr(daily_schedule, "DailyPlan", lambda: plan)
+    monkeypatch.setattr(r, "current_game_start", lambda: 17 if issue == "process" else 15)
+    info = dict(modules_before=119, landing_game=15)
+    if issue != "none":
+        with pytest.raises(r.RecoveryDenied):
+            r.verify_hollow_balance(info, balance)
+        return
+    r.verify_hollow_balance(info, balance)
+    assert info["modules_before"] == 119 and info["landing_modules"] == 113
+    assert info["daily_exp_debits"] == payments[1:]
+
+
+@pytest.mark.parametrize("dialog", [False, True])
+@pytest.mark.parametrize("issue", ["none", "wrong_pack", "same_name_elsewhere", "wrong_process", "stars"])
+def test_frozen_save_checks_pack_in_active_row_on_both_screens(monkeypatch, dialog, issue):
+    from scripts.ops import mirror_recovery as r
+
+    monkeypatch.setattr(r, "current_game_start", lambda: 18 if issue == "wrong_process" else 17)
+    info = dict(floor=1, mode="farm_hard", hollow_restart=True, confirmed_pack="当斩", landing_game=17,
+                entry_starlight=784)
+    labels = [("探索状态", 1880, 311), ("西西弗之镜第1层", 2158, 311), ("进入", 2230, 980),
+              ("785" if issue == "stars" else "784", 2330, 220),
+              ("另一主题[HARD]" if issue == "wrong_pack" else "当斩 [HARD]", 2100,
+               900 if issue == "same_name_elsewhere" else 404)]
+    if dialog:
+        labels.extend([("迷宫进度", 1280, 500), ("继续", 1280, 790), ("终止探索", 1280, 900), ("取消", 1280, 1000)])
+    screen = dict(source="live_display", display_alive=True, scene="pause_dialog" if dialog else "mirror_map",
+                  processes=dict(limbus=[dict(pid=1)], ops_runners=[]), floor_hint=1, image_size=(2560, 1440),
+                  ocr_items=[dict(text=t, cx=x, cy=y) for t, x, y in labels])
+    if issue == "none":
+        assert r.check_save(info, screen, dialog=dialog) == ((1280, 790) if dialog else None)
+    else:
+        with pytest.raises(r.RecoveryDenied):
+            r.check_save(info, screen, dialog=dialog)
+
+
 @pytest.mark.parametrize("issue", [
     "none", "other_game", "owner", "busy", "other_board", "same_file", "wrong_wave", "stale", "new_run",
-    "different_report", "missing_roster", "wrong_modules", "other_display",
+    "different_report", "missing_roster", "wrong_modules", "other_display", "frozen",
 ])
 def test_solo_recovery_requires_two_new_matching_boards_and_same_game(tmp_path, monkeypatch, issue):
     from types import SimpleNamespace
@@ -908,7 +959,7 @@ def test_solo_recovery_requires_two_new_matching_boards_and_same_game(tmp_path, 
     monkeypatch.setattr(mirror_credit, "_field", lambda _, x, *a: (
         "驾驶席" if x == 1963 else "118" if issue == "wrong_modules" else "119"))
     monkeypatch.setattr(hollow_farm, "roster_matches", lambda rows, deployment: deployment and issue != "missing_roster")
-    monkeypatch.setattr(cv2, "imread", lambda p: p)
+    monkeypatch.setattr(cv2, "imread", lambda p: "unchanged" if issue == "frozen" else p)
     monkeypatch.setattr(r, "_unassigned_solo_frame", lambda *a: not (issue == "other_board" and len(calls) == 2))
     try:
         ok = r.verify_hollow_controls(src, info, initial, out, ":1" if issue == "other_display" else ":2")

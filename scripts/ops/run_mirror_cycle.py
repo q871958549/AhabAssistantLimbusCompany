@@ -788,7 +788,9 @@ def _run_cycle(args: argparse.Namespace) -> int:
                                               save_path=out_dir / "recover_initial.png" if map_check else None)
         if rc:
             raise recovery.RecoveryDenied("续局前无法读取画面")
-        if resume.get("hollow_controls"):
+        if resume.get("hollow_restart"):
+            recovery.verify_hollow_restart(args.recover_from, resume, initial, out_dir, args.display)
+        elif resume.get("hollow_controls"):
             if not recovery.verify_hollow_controls(args.recover_from, resume, initial, out_dir, args.display):
                 raise recovery.RecoveryDenied("九队首领战操作栏与中断时不一致，保留现场")
             args.resume_in_place = True
@@ -979,6 +981,8 @@ def _run_cycle(args: argparse.Namespace) -> int:
             return 20
 
     if resume and not args.resume_in_place:
+        if resume.get("hollow_restart"):
+            recovery.verify_hollow_balance(resume, modules_before)
         if resume.get("skip_skill_floor") == resume["floor"] and modules_before < resume["modules_before"]:
             raise recovery.RecoveryDenied("技能未提交后模块减少，停止续局")
         recovery.enter_save(auto, resume, out_dir, args.display, read_resources=read_lobby_resources)
@@ -1083,8 +1087,8 @@ def _run_cycle(args: argparse.Namespace) -> int:
         if recovery.restore_advisor(m.expert_advisor, args.recover_from, out_dir, resume):
             advisor_source = resume["source"]
             _emit(f"[RECOVERY] restored advisor history from {advisor_source}")
-        elif resume.get("fusion_stop"):
-            raise recovery.RecoveryDenied("合成中断后无法恢复原局账本，停止操作")
+        elif resume.get("fusion_stop") or resume.get("hollow_restart"):
+            raise recovery.RecoveryDenied("中断后无法恢复原局账本，停止操作")
         if resume.get("hollow_controls"):
             if not advisor_source:
                 raise recovery.RecoveryDenied("无法恢复九队首领战前记录")
