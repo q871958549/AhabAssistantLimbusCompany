@@ -170,6 +170,51 @@ def test_only_the_named_card_can_be_held(fault):
     assert exact_ego_target(rows, FELL_BULLET) is None
 
 
+@pytest.mark.parametrize("title", ["空洞（le trou)", "空洞(Le Trou)", "空洞（le trou）", "空洞"])
+@pytest.mark.parametrize("case", [
+    "real", "no_caption", "modal", "unavailable", "funds", "weak", "wrong_owner", "duplicate",
+    "lookalike", "wrong_card", "wrong_row", "unbracketed", "weak_caption", "second_warning",
+    "doubled_caption", "split_warning", "unseen_header", "wrong_header",
+])
+def test_hollow_wheel_localized_title_and_unclashable_caption(title, case):
+    rows = [dict(text=t, cx=x, cy=y, score=score) for t, x, y, score in [
+        ("更多信息", 1068, 300, .999), ("侵蚀概率", 1428, 357, .994),
+        ("表象放射器", 915, 696, .997), (title, 1518, 694, .9186), ("[无法拼点]", 1436, 866, .9483),
+    ]]
+    if case == "no_caption":
+        rows.pop()
+    elif case == "unseen_header":
+        del rows[:2]
+    elif case == "wrong_header":
+        rows[1].update(cx=815)
+    elif case in ("modal", "unavailable", "funds", "second_warning"):
+        extra = {"modal": "确认购买", "unavailable": "无法使用", "funds": "资源不足",
+                 "second_warning": "[无法拼点]无法激活"}[case]
+        rows.append(dict(rows[4], text=extra))
+    elif case == "split_warning":
+        rows.extend([dict(rows[4], text="无"), dict(rows[4], text="法")])
+    elif case == "weak":
+        rows[3]["score"] = .89
+    elif case == "wrong_owner":
+        rows[2]["text"] = "乌瞰刀"
+    elif case == "duplicate":
+        rows.append(dict(rows[3], text="空洞", cx=2100))
+    elif case == "lookalike":
+        rows[3]["text"] = "空洞(Boucher un trou)"
+    elif case == "wrong_card":
+        rows[4].update(cx=900)
+    elif case == "wrong_row":
+        rows[4].update(cy=625)
+    elif case == "unbracketed":
+        rows[4].update(text="无法拼点")
+    elif case == "weak_caption":
+        rows[4].update(score=.68)
+    elif case == "doubled_caption":
+        rows.append(rows[4].copy())
+    assert exact_ego_target(rows, HOLLOW) == ((1518, 420) if case in ("real", "no_caption") else None)
+    assert exact_ego_target(rows, FELL_BULLET) is None
+
+
 def test_team_guard_checks_active_header_and_ordered_identities():
     from module.expert.hollow_farm import roster_matches
 

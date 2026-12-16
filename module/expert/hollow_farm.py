@@ -64,6 +64,29 @@ def exact_ego_target(rows: list[dict], ego: str) -> tuple[int, int] | None:
     texts = [row["text"].replace(" ", "") for row in rows]
     if not any("侵蚀" in t or "更多信息" in t for t in texts):
         return None
+    if ego == HOLLOW:
+        # The localized card includes its French name. A skill description
+        # can say "[无法拼点]" below the card, even when the wheel is usable.
+        aliases = [i for i, text in enumerate(texts)
+                   if text.replace("（", "(").replace("）", ")").lower() == "空洞(letrou)"]
+        captions = [i for i, text in enumerate(texts) if text == "[无法拼点]"]
+        if aliases or captions:
+            names = aliases + [i for i, text in enumerate(texts) if text == HOLLOW]
+            if len(names) != 1 or len(captions) > 1:
+                return None
+            card = rows[names[0]]
+            x, y = card["cx"], card["cy"]
+            if not any(text in ("侵蚀概率", "更多信息") and (r.get("score") or 0) >= .90
+                       and abs(r["cx"] - x) <= 180 and 250 <= r["cy"] <= 390
+                       for r, text in zip(rows, texts)):
+                return None
+            texts[names[0]] = HOLLOW
+            if captions:
+                caption = rows[captions[0]]
+                if not ((caption.get("score") or 0) >= .90 and abs(caption["cx"] - x) <= 150
+                        and 825 <= caption["cy"] <= 960 and 120 <= caption["cy"] - y <= 230):
+                    return None
+                texts[captions[0]] = ""
     if any(word in "".join(texts) for word in ("不足", "无法", "取消", "放弃", "购买", "确认", "重试", "终止")):
         return None
 
