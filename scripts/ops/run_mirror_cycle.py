@@ -729,6 +729,12 @@ def main() -> int:
         default=True,
         help="Spawn detached local postmortem coach after cycle_summary.json is written",
     )
+    parser.add_argument(
+        "--event-advisor",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable local Qwen4 + GameKB mirror event advisor wrapper",
+    )
     args = parser.parse_args()
     if args.hollow and (args.resume_in_place or args.start_floor or args.recover_from or args.display != ":2"
                         or (args.mode, args.team, args.starlight_preset) != ("farm_hard", 1, "value")):
@@ -1094,6 +1100,16 @@ def _run_cycle(args: argparse.Namespace) -> int:
     if m.shop.endless_rich_shop and team_num == 2 and m.shop.second_system and m.shop.second_system_setting == 1:
         m.expert_advisor.secondary_archetype = m.shop.second_system_select
     m.settle_on_hopeless = True
+    restore_event_advisor = None
+    if getattr(args, "event_advisor", True):
+        try:
+            from module.expert.event_advisor import EventAdvisor, install_event_advisor
+
+            restore_event_advisor = install_event_advisor(
+                EventAdvisor(cache_path=m.expert_advisor.memory_path.parent / "event_cache.json")
+            )
+        except Exception as exc:
+            logging.warning("安装本地事件顾问失败（已忽略）: %s", exc)
     advisor_source = None
     if resume:
         m.entry_starlight = resume["entry_starlight"]
@@ -1335,6 +1351,8 @@ def _run_cycle(args: argparse.Namespace) -> int:
         auto.take_screenshot = orig_take
         mirror_module.get_floor = orig_get_floor
         mirror_module.back_init_menu = orig_back_menu
+        if restore_event_advisor is not None:
+            restore_event_advisor()
 
     interrupted_at = time.time() if outcome in recovery.INTERRUPTED else None
     max_floor_seen = max(max_floor_seen, int(getattr(m, "floor", 0) or 0))
@@ -1428,6 +1446,19 @@ def _run_cycle(args: argparse.Namespace) -> int:
     write_handoff_packet(ROOT / "logs" / "ops" / "latest_handoff_packet.json", handoff_pkt)
 
     # POLICY_GATE_HOOK
+    try:
+        from module.expert.policy_gate import PolicyGate
+
+        gate = PolicyGate(memory_path=getattr(getattr(m, "expert_advisor", None), "memory_path", None))
+        gate.record_run(out_dir)
+        eval_res = gate.evaluate()
+        if eval_res.get("rolled_back"):
+            _emit(
+                f"[POLICY_GATE] auto_rollback from=v{eval_res.get('from_version')} "
+                f"to=v{eval_res.get('to_version')} mode={eval_res.get('mode')}"
+            )
+    except Exception as exc:
+        logging.warning("策略门禁记录/评估失败（已忽略）: %s", exc)
     if getattr(args, "postmortem", True):
         _spawn_postmortem(out_dir)
 
