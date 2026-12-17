@@ -6,6 +6,7 @@ import fcntl
 import inspect
 import json
 import math
+import os
 import shutil
 import subprocess
 import sys
@@ -78,27 +79,44 @@ def compute_run_score(metrics: dict[str, Any]) -> float:
     return round(score, 2)
 
 
-def _check_candidate_invariants(candidate_memory: dict[str, Any], kb_path: Path = DEFAULT_KB_PATH) -> list[str]:
-    """校验候选 learned_memory 的安全边界与安全卡包零污染不变式。"""
-    violations: list[str] = []
+def _load_safe_pack_tokens(kb_path: Path = DEFAULT_KB_PATH) -> list[str]:
+    """从知识库加载 base_danger <= 12.0 的安全主题包匹配词条。"""
     safe_tokens: list[str] = []
-    if kb_path.is_file():
-        try:
-            kb_data = json.loads(kb_path.read_text(encoding="utf-8"))
-            for rule in kb_data.get("dangerous_packs") or []:
-                if not isinstance(rule, dict):
-                    continue
-                try:
-                    base_danger = float(rule.get("base_danger", 99.0))
-                except (TypeError, ValueError):
-                    continue
-                if base_danger <= 12.0:
-                    for raw_tok in str(rule.get("keyword") or "").split("/"):
-                        tok = raw_tok.strip().lower()
-                        if tok:
-                            safe_tokens.append(tok)
-        except (OSError, ValueError):
-            safe_tokens = []
+    if not kb_path.is_file():
+        return safe_tokens
+    try:
+        kb_data = json.loads(kb_path.read_text(encoding="utf-8"))
+        for rule in kb_data.get("dangerous_packs") or []:
+            if not isinstance(rule, dict):
+                continue
+            try:
+                base_danger = float(rule.get("base_danger", 99.0))
+            except (TypeError, ValueError):
+                continue
+            if base_danger <= 12.0:
+                for raw_tok in str(rule.get("keyword") or "").split("/"):
+                    tok = raw_tok.strip().lower()
+                    if tok:
+                        safe_tokens.append(tok)
+    except (OSError, ValueError):
+        return []
+    return safe_tokens
+
+
+def _check_candidate_invariants(
+    candidate_memory: dict[str, Any],
+    kb_path: Path = DEFAULT_KB_PATH,
+    *,
+    baseline_memory: dict[str, Any] | None = None,
+) -> list[str]:
+    """校验候选 learned_memory 的安全边界与新增/变更安全卡包零污染不变式。"""
+    violations: list[str] = []
+    safe_tokens = _load_safe_pack_tokens(kb_path)
+    base_packs = (
+        baseline_memory.get("pack_danger_overrides")
+        if isinstance(baseline_memory, dict) and isinstance(baseline_memory.get("pack_danger_overrides"), dict)
+        else {}
+    )
 
     for field_name in ("pack_danger_overrides", "trial_keyword_overrides"):
         raw_map = candidate_memory.get(field_name)
@@ -119,6 +137,13 @@ def _check_candidate_invariants(candidate_memory: dict[str, Any], kb_path: Path 
             if not math.isfinite(num) or not (0.0 <= num <= 60.0):
                 violations.append(f"{field_name}[{key}] 超出安全范围 [0, 60]: {num}")
             elif field_name == "pack_danger_overrides" and _matches_safe_pack(key, safe_tokens) and num > 12.0:
+                # 既有记忆中未被本轮提案改动的历史条目不阻塞其他有效字段升级
+                if baseline_memory is not None and key in base_packs:
+                    try:
+                        if float(base_packs[key]) == num:
+                            continue
+                    except (TypeError, ValueError):
+                        pass
                 violations.append(f"禁止污染安全卡包权重: {key}={num}")
 
     if "combat_escalation_floor" in candidate_memory:
@@ -145,24 +170,30 @@ def _default_replay_gate(
     memory_path: Path,
     candidate_memory: dict[str, Any],
     *,
+    baseline_memory: dict[str, Any] | None = None,
     timeout: float = DEFAULT_REPLAY_TIMEOUT_SEC,
 ) -> dict[str, Any]:
-    """默认离线门禁：校验候选记忆不变式并运行 `.venv/bin/python -m module.expert.replay_harness`。"""
-    violations = _check_candidate_invariants(candidate_memory)
+    """默认离线门禁：校验目标路径候选记忆不变式并运行 `.venv/bin/python -m module.expert.replay_harness`。"""
+    target_memory = load_learned_memory(memory_path) if memory_path.is_file() else candidate_memory
+    violations = _check_candidate_invariants(target_memory, baseline_memory=baseline_memory)
     if violations:
         return {
             "passed": False,
             "returncode": 1,
             "violations": violations,
             "reason": "; ".join(violations[:4]),
+            "memory_path": str(memory_path),
         }
 
     venv_py = REPO_ROOT / ".venv" / "bin" / "python"
     python_bin = str(venv_py) if venv_py.is_file() else sys.executable
+    env = os.environ.copy()
+    env["AALC_LEARNED_MEMORY_PATH"] = str(memory_path)
     try:
         proc = subprocess.run(
             [python_bin, "-m", "module.expert.replay_harness"],
             cwd=str(REPO_ROOT),
+            env=env,
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
@@ -175,6 +206,7 @@ def _default_replay_gate(
             "returncode": -1,
             "violations": [f"replay_harness 执行失败: {exc}"],
             "reason": str(exc),
+            "memory_path": str(memory_path),
         }
 
     passed = proc.returncode == 0
@@ -185,6 +217,72 @@ def _default_replay_gate(
         "output_tail": (proc.stdout or proc.stderr or "").strip()[-400:],
         "memory_path": str(memory_path),
     }
+
+
+def _filter_proposal_overrides(
+    proposal: dict[str, Any],
+    current_memory: dict[str, Any],
+    *,
+    kb_path: Path = DEFAULT_KB_PATH,
+) -> tuple[dict[str, Any], list[dict[str, Any]], bool, int]:
+    """筛选并钳位提案覆写字段：丢弃非法键或受保护安全卡包键并记录原因，保留其余有效键。"""
+    safe_tokens = _load_safe_pack_tokens(kb_path)
+    filtered: dict[str, dict[str, float]] = {}
+    dropped: list[dict[str, Any]] = []
+    had_raw_overrides = False
+    surviving_count = 0
+
+    for field_name in ("pack_danger_overrides", "trial_keyword_overrides"):
+        raw_map = proposal.get(field_name)
+        if not isinstance(raw_map, dict):
+            continue
+        if raw_map:
+            had_raw_overrides = True
+        cur_map = current_memory.get(field_name) if isinstance(current_memory.get(field_name), dict) else {}
+        kept: dict[str, float] = {}
+        for raw_key, raw_val in raw_map.items():
+            if not isinstance(raw_key, str) or not raw_key.strip() or len(raw_key.strip()) > 80:
+                dropped.append({"field": field_name, "key": str(raw_key), "value": raw_val, "reason": "invalid_key"})
+                continue
+            clean_key = raw_key.strip()
+            if isinstance(raw_val, bool):
+                dropped.append({"field": field_name, "key": clean_key, "value": raw_val, "reason": "invalid_type"})
+                continue
+            try:
+                num = float(raw_val)
+            except (TypeError, ValueError):
+                dropped.append({"field": field_name, "key": clean_key, "value": raw_val, "reason": "non_numeric"})
+                continue
+            if not math.isfinite(num):
+                dropped.append({"field": field_name, "key": clean_key, "value": str(raw_val), "reason": "non_finite"})
+                continue
+
+            try:
+                cur_val = float(cur_map.get(clean_key, 0.0))
+            except (TypeError, ValueError):
+                cur_val = 0.0
+            if not math.isfinite(cur_val):
+                cur_val = 0.0
+            delta = max(-MAX_OVERRIDE_DELTA, min(MAX_OVERRIDE_DELTA, num - cur_val))
+            bounded = round(max(OVERRIDE_MIN, min(OVERRIDE_MAX, cur_val + delta)), 2)
+
+            if field_name == "pack_danger_overrides" and _matches_safe_pack(clean_key, safe_tokens) and bounded > 12.0:
+                dropped.append(
+                    {
+                        "field": field_name,
+                        "key": clean_key,
+                        "value": round(num, 2),
+                        "clamped": bounded,
+                        "reason": "safe_pack_protected",
+                    }
+                )
+                continue
+
+            kept[clean_key] = bounded
+            surviving_count += 1
+        filtered[field_name] = kept
+
+    return filtered, dropped, had_raw_overrides, surviving_count
 
 
 def _merge_clamped_overrides(memory_path: Path, proposal: dict[str, Any]) -> dict[str, Any]:
@@ -386,9 +484,19 @@ class PolicyGate:
         )
         return state
 
-    def _run_replay_gate(self, candidate_memory: dict[str, Any]) -> dict[str, Any]:
+    def _run_replay_gate(
+        self,
+        candidate_memory: dict[str, Any],
+        *,
+        baseline_memory: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         if self.replay_runner is None:
-            return _default_replay_gate(self.memory_path, candidate_memory, timeout=self.replay_timeout)
+            return _default_replay_gate(
+                self.memory_path,
+                candidate_memory,
+                baseline_memory=baseline_memory,
+                timeout=self.replay_timeout,
+            )
 
         try:
             sig = inspect.signature(self.replay_runner)
@@ -455,11 +563,43 @@ class PolicyGate:
             pre_version = int(state["current_version"])
             had_memory_file = self.memory_path.is_file()
             pre_bytes = self.memory_path.read_bytes() if had_memory_file else None
+            pre_memory = load_learned_memory(self.memory_path)
+
+            filtered_proposal, dropped_keys, had_raw_overrides, surviving_count = _filter_proposal_overrides(
+                proposal, pre_memory
+            )
+
+            if had_raw_overrides and surviving_count == 0:
+                gate_res: dict[str, Any] = {
+                    "passed": False,
+                    "violations": [f"all_proposed_overrides_dropped:{len(dropped_keys)}"],
+                    "reason": "all proposed overrides violated safety invariants or were invalid",
+                    "memory_path": str(self.memory_path),
+                }
+                dest = self._move_proposal_file(prop_path, accepted=False)
+                self._append_ledger(
+                    {
+                        "event": "reject",
+                        "version": pre_version,
+                        "run_id": proposal.get("run_id"),
+                        "violations": gate_res["violations"],
+                        "dropped_keys": dropped_keys,
+                        "proposal_dest": dest,
+                    }
+                )
+                return {
+                    "accepted": False,
+                    "version": pre_version,
+                    "snapshot": None,
+                    "proposal_dest": dest,
+                    "dropped_keys": dropped_keys,
+                    "gate": gate_res,
+                }
 
             try:
-                merged_mem = _merge_clamped_overrides(self.memory_path, proposal)
+                merged_mem = _merge_clamped_overrides(self.memory_path, filtered_proposal)
                 candidate_memory = load_learned_memory(self.memory_path)
-                gate_res = self._run_replay_gate(candidate_memory)
+                gate_res = self._run_replay_gate(candidate_memory, baseline_memory=pre_memory)
             except Exception as exc:
                 if had_memory_file and pre_bytes is not None:
                     self.memory_path.write_bytes(pre_bytes)
@@ -487,6 +627,7 @@ class PolicyGate:
                         "run_id": proposal.get("run_id"),
                         "pack_danger_overrides": merged_mem.get("pack_danger_overrides", {}),
                         "trial_keyword_overrides": merged_mem.get("trial_keyword_overrides", {}),
+                        "dropped_keys": dropped_keys,
                         "proposal_dest": dest,
                     }
                 )
@@ -496,6 +637,7 @@ class PolicyGate:
                     "previous_version": pre_version,
                     "snapshot": str(snap_path),
                     "proposal_dest": dest,
+                    "dropped_keys": dropped_keys,
                     "gate": gate_res,
                 }
 
@@ -511,6 +653,7 @@ class PolicyGate:
                     "version": pre_version,
                     "run_id": proposal.get("run_id"),
                     "violations": gate_res.get("violations", []),
+                    "dropped_keys": dropped_keys,
                     "proposal_dest": dest,
                 }
             )
@@ -519,6 +662,7 @@ class PolicyGate:
                 "version": pre_version,
                 "snapshot": None,
                 "proposal_dest": dest,
+                "dropped_keys": dropped_keys,
                 "gate": gate_res,
             }
 

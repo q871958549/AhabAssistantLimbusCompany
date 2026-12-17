@@ -23,13 +23,15 @@ DEFAULT_ENDPOINTS: tuple[str, ...] = (
 DEFAULT_API_KEY = "cadence-local"
 DEFAULT_COACH_MODEL = "qwen4-35b-a3b-think"
 FALLBACK_LLAMA_MODEL = "qwen4-35b-a3b"
+DEFAULT_NOTHINK_MODEL = "qwen4-35b-a3b"
+DEFAULT_MAX_TOKENS = 4096
 
 OVERRIDE_MIN = 0.0
 OVERRIDE_MAX = 60.0
 MAX_OVERRIDE_DELTA = 15.0
 MAX_OVERRIDE_KEYS = 8
 MAX_OVERRIDE_KEY_LEN = 80
-MAX_PROMPT_CHARS = 8000
+MAX_PROMPT_CHARS = 6500
 
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
 
@@ -149,6 +151,9 @@ class LocalLLMClient:
         self.last_endpoint: str | None = None
         self.last_model: str | None = None
         self.last_latency_sec: float | None = None
+        self.last_finish_reason: str | None = None
+        self.last_status: str = "idle"
+        self.last_error: str | None = None
 
     @staticmethod
     def _model_for_endpoint(endpoint: str, requested_model: str) -> str:
@@ -177,12 +182,13 @@ class LocalLLMClient:
         self,
         messages: list[dict[str, str]],
         model: str | None = None,
-        max_tokens: int = 1600,
+        max_tokens: int = DEFAULT_MAX_TOKENS,
         temperature: float = 0.2,
         timeout: float | None = None,
     ) -> str | None:
         """发送 chat completions 请求；所有本地端点均离线或超时时返回 None。"""
         if not messages or not self.endpoints:
+            self.last_status = "offline"
             return None
 
         requested_model = model or self.default_model
@@ -191,6 +197,9 @@ class LocalLLMClient:
             "Content-Type": "application/json",
             "Authorization": f"Bearer {self.api_key}",
         }
+        self.last_finish_reason = None
+        self.last_error = None
+        saw_empty_response = False
 
         for endpoint in self.endpoints:
             ep_model = self._model_for_endpoint(endpoint, requested_model)
@@ -206,15 +215,25 @@ class LocalLLMClient:
                 data = self._post_json(url, payload, headers, eff_timeout)
                 choices = data.get("choices")
                 if not isinstance(choices, list) or not choices:
+                    saw_empty_response = True
                     raise ValueError("empty choices")
                 first = choices[0] if isinstance(choices[0], dict) else {}
+                finish_reason = first.get("finish_reason")
                 msg = first.get("message") if isinstance(first.get("message"), dict) else {}
-                content = msg.get("content")
-                if isinstance(content, str) and content.strip():
+                raw_content = msg.get("content")
+                reasoning = msg.get("reasoning_content")
+                content = raw_content if isinstance(raw_content, str) and raw_content.strip() else None
+                if content is None and isinstance(reasoning, str) and reasoning.strip():
+                    content = reasoning
+                if content is not None:
                     self.last_endpoint = endpoint
                     self.last_model = ep_model
                     self.last_latency_sec = round(time.monotonic() - t0, 3)
+                    self.last_finish_reason = str(finish_reason) if finish_reason is not None else None
+                    self.last_status = "ok"
                     return content
+                saw_empty_response = True
+                self.last_finish_reason = str(finish_reason) if finish_reason is not None else None
                 raise ValueError("empty message content")
             except (
                 urllib.error.HTTPError,
@@ -224,9 +243,11 @@ class LocalLLMClient:
                 ValueError,
                 TypeError,
             ) as exc:
+                self.last_error = f"{type(exc).__name__}: {exc}"
                 log.debug(f"本地 LLM 端点不可用 ({endpoint}): {exc}")
                 continue
 
+        self.last_status = "empty" if saw_empty_response else "offline"
         return None
 
 
@@ -245,6 +266,14 @@ def _tail_text(path: Path, max_chars: int) -> str:
         return ""
 
 
+def _compact_health_gate(health_gate: Any) -> Any:
+    if not isinstance(health_gate, dict):
+        return health_gate
+    keep = ("status", "passed", "floor", "offense_level", "damage_dealt_pct", "max_hp_pct", "reason")
+    compact = {k: health_gate[k] for k in keep if k in health_gate}
+    return compact or dict(list(health_gate.items())[:6])
+
+
 def _trim_summary(summary: dict[str, Any]) -> dict[str, Any]:
     keys = (
         "mode",
@@ -259,24 +288,34 @@ def _trim_summary(summary: dict[str, Any]) -> dict[str, Any]:
         "event_total_time",
         "net_starlight_est",
         "telemetry",
-        "health_gate",
     )
     trimmed = {k: summary[k] for k in keys if k in summary}
+    if "health_gate" in summary:
+        trimmed["health_gate"] = _compact_health_gate(summary["health_gate"])
     gifts = summary.get("owned_gifts")
     if isinstance(gifts, list):
         trimmed["owned_gifts_count"] = len(gifts)
-        trimmed["owned_gifts_tail"] = gifts[-20:]
+        trimmed["owned_gifts_sample"] = [str(g)[:32] for g in gifts[-12:]]
     trials = summary.get("trial_ledger")
     if isinstance(trials, dict):
-        trimmed["trial_ledger"] = dict(list(trials.items())[:25])
+        trimmed["trial_ledger_count"] = len(trials)
+        trimmed["trial_ledger"] = dict(list(trials.items())[:12])
     battles = summary.get("battle_events")
     if isinstance(battles, list):
-        trimmed["battle_events_tail"] = battles[-8:]
+        trimmed["battle_events_count"] = len(battles)
+        trimmed["battle_events_tail"] = [
+            {
+                k: ev[k]
+                for k in ("floor", "elapsed_sec", "stalled", "exit_scene", "deadline_reached")
+                if isinstance(ev, dict) and k in ev
+            }
+            for ev in battles[-5:]
+        ]
     decisions = summary.get("floor_decisions")
     if isinstance(decisions, list):
-        trimmed["floor_decisions_tail"] = decisions[-12:]
+        trimmed["floor_decisions_tail"] = decisions[-8:]
     elif isinstance(decisions, dict):
-        trimmed["floor_decisions"] = dict(list(decisions.items())[-12:])
+        trimmed["floor_decisions"] = dict(list(decisions.items())[-8:])
     return trimmed
 
 
@@ -342,6 +381,10 @@ class LocalCoach:
             self._kb = kb
             self._kb_loaded = kb is not None
         self._kb_path = kb_path
+        self.last_status: str = "idle"
+        self.last_finish_reason: str | None = None
+        self.last_raw_reply_len: int = 0
+        self.last_retried_nothink: bool = False
 
     def _get_kb(self) -> Any | None:
         if not self._kb_loaded:
@@ -416,9 +459,9 @@ class LocalCoach:
             ),
         }
 
-        summary_json = json.dumps(trimmed_summary, ensure_ascii=False)[:3200]
-        overrides_json = json.dumps(cur_overrides, ensure_ascii=False)[:1000]
-        kb_json = json.dumps(kb_snippets, ensure_ascii=False)[:1200] if kb_snippets else "[]"
+        summary_json = json.dumps(trimmed_summary, ensure_ascii=False)[:2400]
+        overrides_json = json.dumps(cur_overrides, ensure_ascii=False)[:800]
+        kb_json = json.dumps(kb_snippets, ensure_ascii=False)[:1000] if kb_snippets else "[]"
 
         system_prompt = (
             "You are a Limbus Company Mirror Dungeon offline tactical coach. "
@@ -432,6 +475,7 @@ class LocalCoach:
             '  "notes": ["可执行改进建议1"]\n'
             "}\n"
             "Constraints:\n"
+            "- Keep root_causes <= 4 concise items and notes <= 4 concise items.\n"
             "- Only propose numeric overrides in [0, 60] with |delta| <= 15 from current overrides.\n"
             "- Max 8 keys in pack_danger_overrides and max 8 keys in trial_keyword_overrides.\n"
             "- Leave override maps empty {} if no weight adjustment is clearly justified."
@@ -496,17 +540,25 @@ class LocalCoach:
     ) -> dict[str, Any] | None:
         """分析单次 Mirror 运行目录，返回经校验钳位的提案字典（离线或失败时返回 None）。"""
         run_path = Path(run_dir)
+        self.last_status = "idle"
+        self.last_finish_reason = None
+        self.last_raw_reply_len = 0
+        self.last_retried_nothink = False
+
         summary_path = run_path / "cycle_summary.json"
         if not summary_path.is_file():
+            self.last_status = "no_summary"
             log.warning(f"未找到 cycle_summary.json，跳过复盘: {summary_path}")
             return None
 
         try:
             summary = json.loads(summary_path.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
+            self.last_status = "no_summary"
             log.warning(f"读取 cycle_summary.json 失败 ({summary_path}): {exc}")
             return None
         if not isinstance(summary, dict):
+            self.last_status = "no_summary"
             return None
 
         current_memory = load_learned_memory(self.memory_path)
@@ -515,25 +567,62 @@ class LocalCoach:
         messages = self._build_messages(summary, current_memory, log_tail, kb_snippets)
 
         effective_model = model or self.model
+        budget = float(timeout) if timeout is not None else float(getattr(self.client, "timeout", 90.0))
+        deadline = time.monotonic() + max(1.0, budget)
+
         raw_reply = self.client.chat(
             messages,
             model=effective_model,
-            max_tokens=1600,
+            max_tokens=DEFAULT_MAX_TOKENS,
             temperature=0.2,
             timeout=timeout,
         )
+        self.last_finish_reason = getattr(self.client, "last_finish_reason", None)
         if raw_reply is None:
+            client_status = getattr(self.client, "last_status", None)
+            self.last_status = "unparsed" if client_status == "empty" else "offline"
             return None
 
+        self.last_raw_reply_len = len(raw_reply)
         parsed = extract_json_payload(raw_reply)
+        validated = validate_and_clamp_proposal(parsed, current_memory) if parsed is not None else None
+
+        if validated is None and effective_model.endswith("-think"):
+            remaining = deadline - time.monotonic()
+            if remaining >= 5.0:
+                self.last_retried_nothink = True
+                log.info(
+                    f"本地教练 think 输出解析失败 (finish_reason={self.last_finish_reason}, len={len(raw_reply)})，"
+                    f"切换 {DEFAULT_NOTHINK_MODEL} 重试 (剩余预算 {remaining:.1f}s)"
+                )
+                retry_reply = self.client.chat(
+                    messages,
+                    model=DEFAULT_NOTHINK_MODEL,
+                    max_tokens=DEFAULT_MAX_TOKENS,
+                    temperature=0.2,
+                    timeout=remaining,
+                )
+                self.last_finish_reason = getattr(self.client, "last_finish_reason", None)
+                if retry_reply is not None:
+                    self.last_raw_reply_len = len(retry_reply)
+                    parsed = extract_json_payload(retry_reply)
+                    validated = (
+                        validate_and_clamp_proposal(parsed, current_memory) if parsed is not None else None
+                    )
+
         if parsed is None:
-            log.warning("本地教练输出未能解析为有效 JSON")
+            self.last_status = "unparsed"
+            log.warning(
+                f"本地教练输出未能解析为有效 JSON (finish_reason={self.last_finish_reason}, len={self.last_raw_reply_len})"
+            )
             return None
 
-        validated = validate_and_clamp_proposal(parsed, current_memory)
         if validated is None:
+            self.last_status = "invalid_schema"
             log.warning("本地教练 JSON 未通过字段校验")
             return None
+
+        self.last_status = "ok"
 
         proposal: dict[str, Any] = {
             **validated,

@@ -56,9 +56,13 @@ def main(argv: list[str] | None = None) -> int:
     latency = round(time.monotonic() - t0, 3)
 
     if proposal is None:
+        status = getattr(coach, "last_status", "offline") or "offline"
         _emit(
-            f"[POSTMORTEM] status=offline_or_unparsed run_dir={run_dir} "
-            f"model={args.model} dry_run={bool(args.dry_run)} parsed=False latency_s={latency:.3f}"
+            f"[POSTMORTEM] status={status} run_dir={run_dir} "
+            f"model={args.model} endpoint={client.last_endpoint or '-'} "
+            f"finish_reason={coach.last_finish_reason or '-'} "
+            f"retried_nothink={coach.last_retried_nothink} "
+            f"dry_run={bool(args.dry_run)} parsed=False latency_s={latency:.3f}"
         )
         return 0
 

@@ -264,8 +264,25 @@ def test_postmortem_cli_dry_run_and_offline(tmp_path: Path, monkeypatch: pytest.
     )
     assert rc_off == 0
     out_off = capsys.readouterr().out
-    assert "status=offline_or_unparsed" in out_off
+    assert "status=offline" in out_off
     assert "parsed=False" in out_off
+
+    def fake_unparsed_chat(self, *a, **kw):
+        self.last_status = "ok"
+        self.last_finish_reason = "length"
+        self.last_endpoint = "http://127.0.0.1:7842/v1"
+        return '{"diagnosis": "cut off mid json'
+
+    monkeypatch.setattr(LocalLLMClient, "chat", fake_unparsed_chat)
+    rc_unp = postmortem_cli.main(
+        ["--run-dir", str(run_dir), "--dry-run", "--memory-path", str(mem_path)]
+    )
+    assert rc_unp == 0
+    out_unp = capsys.readouterr().out
+    assert "status=unparsed" in out_unp
+    assert "finish_reason=length" in out_unp
+    assert "retried_nothink=True" in out_unp
+    assert "parsed=False" in out_unp
 
 
 def test_postmortem_cli_help_and_no_hardcodes() -> None:
@@ -321,3 +338,95 @@ def test_run_mirror_cycle_postmortem_flag_and_spawn_safety(tmp_path: Path, monke
 
     monkeypatch.setattr(run_mirror_cycle.subprocess, "Popen", failing_popen)
     run_mirror_cycle._spawn_postmortem(out_dir)  # must not raise
+
+
+def test_local_llm_client_reasoning_content_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake_post(url: str, payload: dict, headers: dict, timeout: float) -> dict:
+        return {
+            "choices": [
+                {
+                    "finish_reason": "stop",
+                    "message": {
+                        "content": "",
+                        "reasoning_content": '{"diagnosis": "from reasoning"}',
+                    },
+                }
+            ]
+        }
+
+    client = LocalLLMClient(timeout=5.0)
+    monkeypatch.setattr(client, "_post_json", fake_post)
+    reply = client.chat([{"role": "user", "content": "hi"}])
+    assert reply == '{"diagnosis": "from reasoning"}'
+    assert client.last_status == "ok"
+    assert client.last_finish_reason == "stop"
+
+
+def test_local_coach_retries_nothink_on_truncated_think_output(tmp_path: Path) -> None:
+    run_dir = _write_synthetic_run(tmp_path / "run_retry")
+    mem_path = tmp_path / "recordings" / "learned_memory.json"
+
+    class _RetryingClient:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, int, float | None]] = []
+            self.last_model: str | None = None
+            self.last_endpoint = "http://127.0.0.1:7842/v1"
+            self.last_finish_reason: str | None = None
+            self.last_status = "ok"
+            self.timeout = 60.0
+
+        def chat(self, messages, model=None, max_tokens=4096, temperature=0.2, timeout=None):
+            self.calls.append((str(model), max_tokens, timeout))
+            self.last_model = str(model)
+            if str(model).endswith("-think"):
+                self.last_finish_reason = "length"
+                return '{"diagnosis": "truncated mid-json'
+            self.last_finish_reason = "stop"
+            return json.dumps(
+                {
+                    "diagnosis": "nothink 重试成功",
+                    "root_causes": ["超时拖沓"],
+                    "pack_danger_overrides": {"切磋": 11.0},
+                    "trial_keyword_overrides": {},
+                    "notes": ["提速"],
+                },
+                ensure_ascii=False,
+            )
+
+    client = _RetryingClient()
+    coach = LocalCoach(client=client, memory_path=mem_path, kb=False, model="qwen4-35b-a3b-think")
+    proposal = coach.postmortem(run_dir, timeout=45.0)
+    assert proposal is not None
+    assert coach.last_status == "ok"
+    assert coach.last_retried_nothink is True
+    assert proposal["diagnosis"] == "nothink 重试成功"
+    assert proposal["pack_danger_overrides"] == {"切磋": 11.0}
+    assert len(client.calls) == 2
+    assert client.calls[0][0] == "qwen4-35b-a3b-think"
+    assert client.calls[1][0] == "qwen4-35b-a3b"
+    assert client.calls[0][1] == 4096
+    assert client.calls[1][2] is not None and client.calls[1][2] <= 45.0
+
+
+def test_trim_summary_compacts_large_fields() -> None:
+    from module.expert.local_coach import _trim_summary
+
+    big = {
+        "mode": "endless_15f",
+        "owned_gifts": [f"gift_{i}" for i in range(40)],
+        "trial_ledger": {f"trial_{i}": i for i in range(30)},
+        "battle_events": [
+            {"floor": i, "elapsed_sec": 10.0, "stalled": False, "huge_blob": "x" * 500}
+            for i in range(15)
+        ],
+        "health_gate": {"status": "warn", "offense_level": 6, "extra_blob": "y" * 500},
+    }
+    trimmed = _trim_summary(big)
+    assert trimmed["owned_gifts_count"] == 40
+    assert len(trimmed["owned_gifts_sample"]) == 12
+    assert trimmed["trial_ledger_count"] == 30
+    assert len(trimmed["trial_ledger"]) == 12
+    assert trimmed["battle_events_count"] == 15
+    assert len(trimmed["battle_events_tail"]) == 5
+    assert "huge_blob" not in trimmed["battle_events_tail"][0]
+    assert "extra_blob" not in trimmed["health_gate"]
