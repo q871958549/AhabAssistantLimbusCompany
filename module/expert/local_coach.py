@@ -24,7 +24,7 @@ DEFAULT_API_KEY = "cadence-local"
 DEFAULT_COACH_MODEL = "qwen4-35b-a3b-think"
 FALLBACK_LLAMA_MODEL = "qwen4-35b-a3b"
 
-OVERRIDE_MIN = -40.0
+OVERRIDE_MIN = 0.0
 OVERRIDE_MAX = 60.0
 MAX_OVERRIDE_DELTA = 15.0
 MAX_OVERRIDE_KEYS = 8
@@ -432,7 +432,7 @@ class LocalCoach:
             '  "notes": ["可执行改进建议1"]\n'
             "}\n"
             "Constraints:\n"
-            "- Only propose numeric overrides in [-40, 60] with |delta| <= 15 from current overrides.\n"
+            "- Only propose numeric overrides in [0, 60] with |delta| <= 15 from current overrides.\n"
             "- Max 8 keys in pack_danger_overrides and max 8 keys in trial_keyword_overrides.\n"
             "- Leave override maps empty {} if no weight adjustment is clearly justified."
         )

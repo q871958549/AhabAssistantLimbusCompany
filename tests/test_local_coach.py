@@ -129,7 +129,7 @@ def test_validate_and_clamp_proposal() -> None:
     current = {
         "pack_danger_overrides": {
             "已有高位": 55.0,
-            "已有低位": -35.0,
+            "已有低位": 5.0,
             "常规包": 10.0,
         },
         "trial_keyword_overrides": {},
@@ -139,7 +139,7 @@ def test_validate_and_clamp_proposal() -> None:
         "root_causes": ["高难苦难叠加", "", 123],
         "pack_danger_overrides": {
             "已有高位": 90.0,  # delta <= 15 -> 70, clamped to max 60
-            "已有低位": -80.0,  # delta >= -15 -> -50, clamped to min -40
+            "已有低位": -20.0,  # delta >= -15 -> -10, clamped to min 0
             "常规包": 40.0,  # 10 + 15 = 25
             "布尔忽略": True,
             "字符串错误": "bad",
@@ -166,7 +166,7 @@ def test_validate_and_clamp_proposal() -> None:
     packs = validated["pack_danger_overrides"]
     assert len(packs) == MAX_OVERRIDE_KEYS
     assert packs["已有高位"] == 60.0
-    assert packs["已有低位"] == -40.0
+    assert packs["已有低位"] == 0.0
     assert packs["常规包"] == 25.0
     assert packs["新增4"] == 15.0
     assert "布尔忽略" not in packs

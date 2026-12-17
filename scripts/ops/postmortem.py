@@ -13,6 +13,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from module.expert.local_coach import DEFAULT_COACH_MODEL, LocalCoach, LocalLLMClient  # noqa: E402
+from module.expert.policy_gate import PolicyGate  # noqa: E402
 
 
 def _emit(line: str) -> None:
@@ -34,6 +35,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Override learned_memory.json path (proposals go to <memory-path parent>/proposals/)",
     )
     parser.add_argument("--timeout", type=float, default=90.0, help="HTTP timeout in seconds per endpoint")
+    parser.add_argument(
+        "--apply",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Apply written proposal through PolicyGate replay check (default: on)",
+    )
     args = parser.parse_args(argv)
 
     run_dir = Path(args.run_dir)
@@ -56,10 +63,20 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     proposal_path = proposal.get("proposal_path") or "(dry-run)"
+    gate_status = "skipped"
+    if proposal.get("proposal_path") and not args.dry_run and getattr(args, "apply", True):
+        try:
+            gate_res = PolicyGate(memory_path=args.memory_path).apply(Path(proposal["proposal_path"]))
+            gate_status = f"applied:v{gate_res['version']}" if gate_res.get("accepted") else "rejected"
+            if gate_res.get("proposal_dest"):
+                proposal_path = gate_res["proposal_dest"]
+        except Exception as exc:
+            gate_status = f"error:{type(exc).__name__}"
+
     _emit(
         f"[POSTMORTEM] status=ok run_dir={run_dir} model={proposal.get('model', args.model)} "
         f"endpoint={client.last_endpoint or '-'} dry_run={bool(args.dry_run)} "
-        f"parsed=True latency_s={latency:.3f} proposal={proposal_path}"
+        f"parsed=True gate={gate_status} latency_s={latency:.3f} proposal={proposal_path}"
     )
     if args.dry_run:
         _emit(json.dumps(proposal, ensure_ascii=False, indent=2))
