@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import re
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -163,6 +164,25 @@ def watch_battles(mirror: Any, events: list[dict[str, Any]], *, on_record=None) 
 def _emit(msg: str) -> None:
     sys.stdout.write(msg + "\n")
     sys.stdout.flush()
+
+
+def _spawn_postmortem(out_dir: Path) -> None:
+    """Spawn detached local postmortem coach without blocking or failing the runner."""
+    try:
+        log_path = out_dir / "postmortem.log"
+        cmd = [sys.executable, str(ROOT / "scripts" / "ops" / "postmortem.py"), "--run-dir", str(out_dir)]
+        with log_path.open("ab") as log_file:
+            subprocess.Popen(
+                cmd,
+                cwd=str(ROOT),
+                stdin=subprocess.DEVNULL,
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+                close_fds=True,
+            )
+    except Exception as exc:
+        logging.warning("启动离线复盘教练失败（已忽略）: %s", exc)
 
 
 def _load_runtime() -> dict[str, Any]:
@@ -702,6 +722,12 @@ def main() -> int:
         "--out-dir",
         default=None,
         help="Output telemetry/screenshot directory (default: logs/ops/run_<timestamp>)",
+    )
+    parser.add_argument(
+        "--postmortem",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Spawn detached local postmortem coach after cycle_summary.json is written",
     )
     args = parser.parse_args()
     if args.hollow and (args.resume_in_place or args.start_floor or args.recover_from or args.display != ":2"
@@ -1400,6 +1426,10 @@ def _run_cycle(args: argparse.Namespace) -> int:
     )
     write_handoff_packet(out_dir / "handoff_packet.json", handoff_pkt)
     write_handoff_packet(ROOT / "logs" / "ops" / "latest_handoff_packet.json", handoff_pkt)
+
+    # POLICY_GATE_HOOK
+    if getattr(args, "postmortem", True):
+        _spawn_postmortem(out_dir)
 
     return 0 if outcome in {"completed", "hopeless_settled"} else 1
 

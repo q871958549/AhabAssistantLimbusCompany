@@ -1,0 +1,581 @@
+"""本地 Qwen4 离线教练模块：基于 Mirror 运行摘要与知识库生成有界策略提案。"""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+import time
+import urllib.error
+import urllib.request
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+from module.expert.gemini_coach import parse_gemini_coaching_payload
+from module.expert.self_audit import DEFAULT_LEARNED_MEMORY_PATH, load_learned_memory
+from module.logger import log
+
+DEFAULT_ENDPOINTS: tuple[str, ...] = (
+    "http://127.0.0.1:7842/v1",
+    "http://127.0.0.1:18080/v1",
+)
+DEFAULT_API_KEY = "cadence-local"
+DEFAULT_COACH_MODEL = "qwen4-35b-a3b-think"
+FALLBACK_LLAMA_MODEL = "qwen4-35b-a3b"
+
+OVERRIDE_MIN = -40.0
+OVERRIDE_MAX = 60.0
+MAX_OVERRIDE_DELTA = 15.0
+MAX_OVERRIDE_KEYS = 8
+MAX_OVERRIDE_KEY_LEN = 80
+MAX_PROMPT_CHARS = 8000
+
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
+
+
+def _try_load_game_kb(kb_path: Path | str | None = None) -> Any | None:
+    """尝试加载可选的 GameKB；未构建或模块缺失时静默降级为 None。"""
+    try:
+        from module.expert.game_kb import GameKB
+    except Exception:
+        return None
+    try:
+        return GameKB.load(Path(kb_path) if kb_path else None)
+    except Exception as exc:
+        log.debug(f"GameKB 加载失败，跳过知识库增强: {exc}")
+        return None
+
+
+def extract_json_payload(raw: str | None) -> dict[str, Any] | None:
+    """从本地 LLM 输出中剥离 `<think>` 推理与 Markdown 围栏，提取结构化 JSON。"""
+    if not raw or not isinstance(raw, str) or not raw.strip():
+        return None
+    cleaned = _THINK_BLOCK_RE.sub("", raw)
+    if "</think>" in cleaned:
+        cleaned = cleaned.split("</think>", 1)[-1]
+    return parse_gemini_coaching_payload(cleaned)
+
+
+def validate_and_clamp_proposal(
+    raw_payload: dict[str, Any],
+    current_memory: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """校验教练 JSON 结构、剔除未知字段并按有界幅度钳位权重覆写。"""
+    if not isinstance(raw_payload, dict):
+        return None
+
+    raw_diag = raw_payload.get("diagnosis")
+    diagnosis = raw_diag.strip()[:500] if isinstance(raw_diag, str) else ""
+
+    raw_causes = raw_payload.get("root_causes")
+    root_causes = (
+        [item.strip()[:240] for item in raw_causes if isinstance(item, str) and item.strip()][:10]
+        if isinstance(raw_causes, list)
+        else []
+    )
+
+    raw_notes = raw_payload.get("notes")
+    notes = (
+        [item.strip()[:240] for item in raw_notes if isinstance(item, str) and item.strip()][:10]
+        if isinstance(raw_notes, list)
+        else []
+    )
+
+    clamped_fields: dict[str, dict[str, float]] = {}
+    mem = current_memory if isinstance(current_memory, dict) else {}
+    for field_name in ("pack_danger_overrides", "trial_keyword_overrides"):
+        cur_map = mem.get(field_name) if isinstance(mem.get(field_name), dict) else {}
+        raw_map = raw_payload.get(field_name)
+        target: dict[str, float] = {}
+        if isinstance(raw_map, dict):
+            for key, val in raw_map.items():
+                if len(target) >= MAX_OVERRIDE_KEYS:
+                    break
+                if not isinstance(key, str):
+                    continue
+                clean_key = key.strip()
+                if not clean_key or len(clean_key) > MAX_OVERRIDE_KEY_LEN:
+                    continue
+                if isinstance(val, bool):
+                    continue
+                try:
+                    num = float(val)
+                except (TypeError, ValueError):
+                    continue
+                if not math.isfinite(num):
+                    continue
+                try:
+                    cur_val = float(cur_map.get(clean_key, 0.0))
+                except (TypeError, ValueError):
+                    cur_val = 0.0
+                if not math.isfinite(cur_val):
+                    cur_val = 0.0
+                delta = max(-MAX_OVERRIDE_DELTA, min(MAX_OVERRIDE_DELTA, num - cur_val))
+                bounded = max(OVERRIDE_MIN, min(OVERRIDE_MAX, cur_val + delta))
+                target[clean_key] = round(bounded, 2)
+        clamped_fields[field_name] = target
+
+    pack_overrides = clamped_fields["pack_danger_overrides"]
+    trial_overrides = clamped_fields["trial_keyword_overrides"]
+    if not (diagnosis or root_causes or notes or pack_overrides or trial_overrides):
+        return None
+
+    return {
+        "diagnosis": diagnosis,
+        "root_causes": root_causes,
+        "pack_danger_overrides": pack_overrides,
+        "trial_keyword_overrides": trial_overrides,
+        "notes": notes,
+    }
+
+
+class LocalLLMClient:
+    """OpenAI 兼容本地推理客户端（支持 Cadence 7842 -> llama-server 18080 故障回退）。"""
+
+    def __init__(
+        self,
+        *,
+        endpoints: Sequence[str] | None = None,
+        api_key: str = DEFAULT_API_KEY,
+        default_model: str = DEFAULT_COACH_MODEL,
+        timeout: float = 90.0,
+    ) -> None:
+        raw_eps = endpoints if endpoints is not None else DEFAULT_ENDPOINTS
+        self.endpoints = [ep.rstrip("/") for ep in raw_eps if ep and ep.strip()]
+        self.api_key = api_key
+        self.default_model = default_model
+        self.timeout = max(1.0, float(timeout))
+        self.last_endpoint: str | None = None
+        self.last_model: str | None = None
+        self.last_latency_sec: float | None = None
+
+    @staticmethod
+    def _model_for_endpoint(endpoint: str, requested_model: str) -> str:
+        if ":18080" in endpoint and requested_model.startswith("qwen4-35b-a3b-"):
+            return FALLBACK_LLAMA_MODEL
+        return requested_model
+
+    @staticmethod
+    def _post_json(
+        url: str,
+        payload: dict[str, Any],
+        headers: dict[str, str],
+        timeout: float,
+    ) -> dict[str, Any]:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+        parsed = json.loads(raw)
+        if not isinstance(parsed, dict):
+            raise ValueError("LLM response is not a JSON object")
+        return parsed
+
+    def chat(
+        self,
+        messages: list[dict[str, str]],
+        model: str | None = None,
+        max_tokens: int = 1600,
+        temperature: float = 0.2,
+        timeout: float | None = None,
+    ) -> str | None:
+        """发送 chat completions 请求；所有本地端点均离线或超时时返回 None。"""
+        if not messages or not self.endpoints:
+            return None
+
+        requested_model = model or self.default_model
+        eff_timeout = max(1.0, float(timeout)) if timeout is not None else self.timeout
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {self.api_key}",
+        }
+
+        for endpoint in self.endpoints:
+            ep_model = self._model_for_endpoint(endpoint, requested_model)
+            payload = {
+                "model": ep_model,
+                "messages": messages,
+                "max_tokens": int(max_tokens),
+                "temperature": float(temperature),
+            }
+            url = f"{endpoint}/chat/completions"
+            t0 = time.monotonic()
+            try:
+                data = self._post_json(url, payload, headers, eff_timeout)
+                choices = data.get("choices")
+                if not isinstance(choices, list) or not choices:
+                    raise ValueError("empty choices")
+                first = choices[0] if isinstance(choices[0], dict) else {}
+                msg = first.get("message") if isinstance(first.get("message"), dict) else {}
+                content = msg.get("content")
+                if isinstance(content, str) and content.strip():
+                    self.last_endpoint = endpoint
+                    self.last_model = ep_model
+                    self.last_latency_sec = round(time.monotonic() - t0, 3)
+                    return content
+                raise ValueError("empty message content")
+            except (
+                urllib.error.HTTPError,
+                urllib.error.URLError,
+                TimeoutError,
+                OSError,
+                ValueError,
+                TypeError,
+            ) as exc:
+                log.debug(f"本地 LLM 端点不可用 ({endpoint}): {exc}")
+                continue
+
+        return None
+
+
+def _tail_text(path: Path, max_chars: int) -> str:
+    if not path.is_file() or max_chars <= 0:
+        return ""
+    try:
+        size = path.stat().st_size
+        read_bytes = min(size, max_chars * 4)
+        with path.open("rb") as fh:
+            if size > read_bytes:
+                fh.seek(size - read_bytes)
+            text = fh.read().decode("utf-8", errors="replace")
+        return text[-max_chars:]
+    except OSError:
+        return ""
+
+
+def _trim_summary(summary: dict[str, Any]) -> dict[str, Any]:
+    keys = (
+        "mode",
+        "team",
+        "start_floor",
+        "max_floor",
+        "outcome",
+        "error_detail",
+        "elapsed_sec",
+        "battle_total_time",
+        "shop_total_time",
+        "event_total_time",
+        "net_starlight_est",
+        "telemetry",
+        "health_gate",
+    )
+    trimmed = {k: summary[k] for k in keys if k in summary}
+    gifts = summary.get("owned_gifts")
+    if isinstance(gifts, list):
+        trimmed["owned_gifts_count"] = len(gifts)
+        trimmed["owned_gifts_tail"] = gifts[-20:]
+    trials = summary.get("trial_ledger")
+    if isinstance(trials, dict):
+        trimmed["trial_ledger"] = dict(list(trials.items())[:25])
+    battles = summary.get("battle_events")
+    if isinstance(battles, list):
+        trimmed["battle_events_tail"] = battles[-8:]
+    decisions = summary.get("floor_decisions")
+    if isinstance(decisions, list):
+        trimmed["floor_decisions_tail"] = decisions[-12:]
+    elif isinstance(decisions, dict):
+        trimmed["floor_decisions"] = dict(list(decisions.items())[-12:])
+    return trimmed
+
+
+def _extract_kb_queries(summary: dict[str, Any]) -> list[str]:
+    queries: list[str] = []
+    err = str(summary.get("error_detail") or "").strip()
+    if err:
+        queries.append(err[:120])
+    trials = summary.get("trial_ledger")
+    if isinstance(trials, dict):
+        for name in list(trials.keys())[:3]:
+            clean = str(name).strip()
+            if clean:
+                queries.append(clean)
+    decisions = summary.get("floor_decisions")
+    if isinstance(decisions, list):
+        for item in reversed(decisions[-6:]):
+            if isinstance(item, dict):
+                for field in ("chosen_pack", "pack", "event", "title", "trial"):
+                    val = str(item.get(field) or "").strip()
+                    if val:
+                        queries.append(val)
+                        break
+    seen: set[str] = set()
+    unique: list[str] = []
+    for q in queries:
+        if q not in seen:
+            seen.add(q)
+            unique.append(q)
+        if len(unique) >= 4:
+            break
+    return unique
+
+
+class LocalCoach:
+    """用本地 Qwen4 分析镜牢运行日志并生成待审策略提案（不直接改写线上记忆）。"""
+
+    def __init__(
+        self,
+        *,
+        client: LocalLLMClient | None = None,
+        memory_path: Path | str | None = None,
+        memory_dir: Path | str | None = None,
+        kb: Any | None = None,
+        kb_path: Path | str | None = None,
+        model: str = DEFAULT_COACH_MODEL,
+    ) -> None:
+        self.model = model
+        self.client = client if client is not None else LocalLLMClient(default_model=model)
+        if memory_path is not None:
+            self.memory_path = Path(memory_path)
+            self.memory_dir = self.memory_path.parent
+        elif memory_dir is not None:
+            self.memory_dir = Path(memory_dir)
+            self.memory_path = self.memory_dir / "learned_memory.json"
+        else:
+            self.memory_path = DEFAULT_LEARNED_MEMORY_PATH
+            self.memory_dir = self.memory_path.parent
+        if kb is False:
+            self._kb = None
+            self._kb_loaded = True
+        else:
+            self._kb = kb
+            self._kb_loaded = kb is not None
+        self._kb_path = kb_path
+
+    def _get_kb(self) -> Any | None:
+        if not self._kb_loaded:
+            self._kb = _try_load_game_kb(self._kb_path)
+            self._kb_loaded = True
+        return self._kb
+
+    def _gather_kb_snippets(self, summary: dict[str, Any]) -> list[dict[str, Any]]:
+        kb = self._get_kb()
+        if kb is None:
+            return []
+        snippets: list[dict[str, Any]] = []
+        seen: set[tuple[str, str]] = set()
+        for query in _extract_kb_queries(summary):
+            try:
+                hits = kb.search(query, kinds=None, limit=3) or []
+            except Exception:
+                continue
+            for hit in hits:
+                if not isinstance(hit, dict):
+                    continue
+                kind = str(hit.get("kind") or "")
+                name = str(hit.get("name") or hit.get("id") or "")
+                key = (kind, name)
+                if key in seen:
+                    continue
+                seen.add(key)
+                text = str(hit.get("text") or "").strip()
+                snippets.append(
+                    {
+                        "kind": kind,
+                        "name": name,
+                        "text": text[:220],
+                    }
+                )
+                if len(snippets) >= 5:
+                    return snippets
+        return snippets
+
+    def _gather_log_tail(self, run_dir: Path) -> str:
+        parts: list[str] = []
+        log_files = sorted(
+            (p for p in run_dir.glob("*.log") if p.name != "postmortem.log"),
+            key=lambda p: p.stat().st_mtime if p.exists() else 0.0,
+            reverse=True,
+        )
+        if log_files:
+            tail = _tail_text(log_files[0], 1800)
+            if tail:
+                parts.append(f"[{log_files[0].name}]\n{tail}")
+        telemetry_path = self.memory_dir / "telemetry" / "battle_telemetry.jsonl"
+        tel_tail = _tail_text(telemetry_path, 1200)
+        if tel_tail:
+            lines = tel_tail.splitlines()[-8:]
+            parts.append("[battle_telemetry.jsonl]\n" + "\n".join(lines))
+        return "\n".join(parts)[:2800]
+
+    def _build_messages(
+        self,
+        summary: dict[str, Any],
+        current_memory: dict[str, Any],
+        log_tail: str,
+        kb_snippets: list[dict[str, Any]],
+    ) -> list[dict[str, str]]:
+        trimmed_summary = _trim_summary(summary)
+        cur_overrides = {
+            "pack_danger_overrides": dict(
+                list((current_memory.get("pack_danger_overrides") or {}).items())[:20]
+            ),
+            "trial_keyword_overrides": dict(
+                list((current_memory.get("trial_keyword_overrides") or {}).items())[:20]
+            ),
+        }
+
+        summary_json = json.dumps(trimmed_summary, ensure_ascii=False)[:3200]
+        overrides_json = json.dumps(cur_overrides, ensure_ascii=False)[:1000]
+        kb_json = json.dumps(kb_snippets, ensure_ascii=False)[:1200] if kb_snippets else "[]"
+
+        system_prompt = (
+            "You are a Limbus Company Mirror Dungeon offline tactical coach. "
+            "Analyze the run summary and logs concisely and output ONLY one valid JSON object "
+            "with no markdown explanation outside JSON:\n"
+            "{\n"
+            '  "diagnosis": "简短中文根因诊断",\n'
+            '  "root_causes": ["根因1"],\n'
+            '  "pack_danger_overrides": {"主题包关键词": 0.0},\n'
+            '  "trial_keyword_overrides": {"苦难关键词": 0.0},\n'
+            '  "notes": ["可执行改进建议1"]\n'
+            "}\n"
+            "Constraints:\n"
+            "- Only propose numeric overrides in [-40, 60] with |delta| <= 15 from current overrides.\n"
+            "- Max 8 keys in pack_danger_overrides and max 8 keys in trial_keyword_overrides.\n"
+            "- Leave override maps empty {} if no weight adjustment is clearly justified."
+        )
+
+        user_prompt = (
+            f"Current overrides:\n{overrides_json}\n\n"
+            f"Run summary:\n{summary_json}\n\n"
+            f"Game KB snippets:\n{kb_json}\n\n"
+            f"Recent log/telemetry tail:\n{log_tail or '(none)'}"
+        )
+        if len(user_prompt) > MAX_PROMPT_CHARS:
+            user_prompt = user_prompt[:MAX_PROMPT_CHARS]
+
+        return [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ]
+
+    @staticmethod
+    def _render_postmortem_md(proposal: dict[str, Any], run_dir: Path, proposal_path: Path | None) -> str:
+        lines = [
+            f"# Mirror Run Postmortem — {run_dir.name}",
+            "",
+            f"- **Created**: {proposal.get('created_at', '')}",
+            f"- **Model**: {proposal.get('model', '')}",
+            f"- **Outcome**: {proposal.get('outcome', '')} (max_floor={proposal.get('max_floor', '')})",
+            f"- **Proposal JSON**: `{proposal_path}`" if proposal_path else "- **Proposal JSON**: (dry-run, not written)",
+            "",
+            "## Diagnosis",
+            proposal.get("diagnosis") or "(none)",
+            "",
+            "## Root Causes",
+        ]
+        causes = proposal.get("root_causes") or []
+        lines.extend(f"- {c}" for c in causes) if causes else lines.append("- (none)")
+        lines.extend(["", "## Proposed Overrides", "### Pack Danger Overrides"])
+        pack_ov = proposal.get("pack_danger_overrides") or {}
+        if pack_ov:
+            lines.extend(f"- `{k}`: {v}" for k, v in pack_ov.items())
+        else:
+            lines.append("- (none)")
+        lines.extend(["", "### Trial Keyword Overrides"])
+        trial_ov = proposal.get("trial_keyword_overrides") or {}
+        if trial_ov:
+            lines.extend(f"- `{k}`: {v}" for k, v in trial_ov.items())
+        else:
+            lines.append("- (none)")
+        lines.extend(["", "## Notes"])
+        notes = proposal.get("notes") or []
+        lines.extend(f"- {n}" for n in notes) if notes else lines.append("- (none)")
+        lines.append("")
+        return "\n".join(lines)
+
+    def postmortem(
+        self,
+        run_dir: Path | str,
+        *,
+        dry_run: bool = False,
+        model: str | None = None,
+        timeout: float | None = None,
+    ) -> dict[str, Any] | None:
+        """分析单次 Mirror 运行目录，返回经校验钳位的提案字典（离线或失败时返回 None）。"""
+        run_path = Path(run_dir)
+        summary_path = run_path / "cycle_summary.json"
+        if not summary_path.is_file():
+            log.warning(f"未找到 cycle_summary.json，跳过复盘: {summary_path}")
+            return None
+
+        try:
+            summary = json.loads(summary_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            log.warning(f"读取 cycle_summary.json 失败 ({summary_path}): {exc}")
+            return None
+        if not isinstance(summary, dict):
+            return None
+
+        current_memory = load_learned_memory(self.memory_path)
+        log_tail = self._gather_log_tail(run_path)
+        kb_snippets = self._gather_kb_snippets(summary)
+        messages = self._build_messages(summary, current_memory, log_tail, kb_snippets)
+
+        effective_model = model or self.model
+        raw_reply = self.client.chat(
+            messages,
+            model=effective_model,
+            max_tokens=1600,
+            temperature=0.2,
+            timeout=timeout,
+        )
+        if raw_reply is None:
+            return None
+
+        parsed = extract_json_payload(raw_reply)
+        if parsed is None:
+            log.warning("本地教练输出未能解析为有效 JSON")
+            return None
+
+        validated = validate_and_clamp_proposal(parsed, current_memory)
+        if validated is None:
+            log.warning("本地教练 JSON 未通过字段校验")
+            return None
+
+        proposal: dict[str, Any] = {
+            **validated,
+            "run_id": run_path.name,
+            "run_dir": str(run_path),
+            "mode": summary.get("mode"),
+            "outcome": summary.get("outcome"),
+            "max_floor": summary.get("max_floor"),
+            "model": self.client.last_model or effective_model,
+            "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        }
+
+        proposal_path: Path | None = None
+        if not dry_run:
+            proposals_dir = self.memory_dir / "proposals"
+            proposals_dir.mkdir(parents=True, exist_ok=True)
+            safe_run = re.sub(r"[^0-9A-Za-z._-]+", "_", run_path.name).strip("_") or "run"
+            stamp = time.strftime("%Y%m%d_%H%M%S")
+            proposal_path = proposals_dir / f"{stamp}_{safe_run}.json"
+            if proposal_path.exists():
+                proposal_path = proposals_dir / f"{stamp}_{int(time.time() * 1000) % 1000:03d}_{safe_run}.json"
+            proposal_path.write_text(json.dumps(proposal, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+            md_path = run_path / "postmortem.md"
+            md_path.write_text(self._render_postmortem_md(proposal, run_path, proposal_path), encoding="utf-8")
+            proposal["proposal_path"] = str(proposal_path)
+            proposal["postmortem_path"] = str(md_path)
+
+        return proposal
+
+
+__all__ = [
+    "DEFAULT_API_KEY",
+    "DEFAULT_COACH_MODEL",
+    "DEFAULT_ENDPOINTS",
+    "FALLBACK_LLAMA_MODEL",
+    "LocalCoach",
+    "LocalLLMClient",
+    "MAX_OVERRIDE_DELTA",
+    "MAX_OVERRIDE_KEYS",
+    "OVERRIDE_MAX",
+    "OVERRIDE_MIN",
+    "extract_json_payload",
+    "validate_and_clamp_proposal",
+]
