@@ -38,6 +38,19 @@ HOLLOW_EARLY_FAIL_OUTCOMES = frozenset({"hopeless_forfeit_failed", "hollow_unver
 # Only these (plus a dead display or a missing game) warrant one kill+relaunch.
 ENTRY_RELAUNCH_SCENES = frozenset({"challenge_constraints", "title_screen", "no_display"})
 
+_BLESSING_MARKERS = ("星之恩惠", "选择全部恩惠", "全部强化", "起始之星", "星际旅行")
+_DUNGEON_SHOP_MARKERS = ("融合", "强化饰品", "售卖", "复活", "离开商店", "恢复罪人")
+
+
+def _is_starlight_blessing_screen(screen: dict) -> bool:
+    """Recognize the pre-entry Starlight Blessing page even when '双星商店' triggers scene='shop'."""
+    if not isinstance(screen, dict) or screen.get("danger_flags"):
+        return False
+    texts = "".join(str(item.get("text") or "") for item in (screen.get("ocr_items") or ()))
+    if not texts or any(marker in texts for marker in _DUNGEON_SHOP_MARKERS):
+        return False
+    return sum(1 for marker in _BLESSING_MARKERS if marker in texts) >= 2
+
 
 def _relaunch_to_lobby(games):
     """One kill+relaunch round when the run is stuck on an entry page, never clicks."""
@@ -280,8 +293,11 @@ def start_for_starlight(state, summary):
     if rc or scene != "lobby":
         # A starlight denial parks the game on the new-run blessing page, not
         # the lobby. Only entry pages or a missing game earn one relaunch.
-        if games and (len(games) != 1 or not loop.game_in_loop_scope(games)
-                      or scene not in ENTRY_RELAUNCH_SCENES):
+        if games and (
+            len(games) != 1
+            or not loop.game_in_loop_scope(games)
+            or not (scene in ENTRY_RELAUNCH_SCENES or _is_starlight_blessing_screen(lobby))
+        ):
             return False
         fresh = _relaunch_to_lobby(games)
         if fresh is None:

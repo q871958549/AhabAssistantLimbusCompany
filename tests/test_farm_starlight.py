@@ -261,3 +261,50 @@ def test_spawn_postmortem_prefers_systemd_run_outside_pytest_and_falls_back(monk
     run_mirror_cycle._spawn_postmortem(out_dir)
     assert len(popen_calls) == 1
     assert popen_calls[0][1]["start_new_session"] is True
+
+
+def test_starlight_blessing_misclassified_as_shop_triggers_relaunch_and_real_shop_blocks(monkeypatch, tmp_path):
+    blessing_screen = {
+        "display_alive": True,
+        "scene": "shop",
+        "danger_flags": [],
+        "ocr_items": [
+            {"text": "西西弗的星之恩惠"},
+            {"text": "双星商店"},
+            {"text": "选择全部恩惠"},
+            {"text": "全部强化"},
+        ],
+    }
+    dungeon_shop = {
+        "display_alive": True,
+        "scene": "shop",
+        "danger_flags": [],
+        "ocr_items": [
+            {"text": "西西弗的星之恩惠"},
+            {"text": "选择全部恩惠"},
+            {"text": "售卖"},
+            {"text": "离开商店"},
+        ],
+    }
+    assert farm._is_starlight_blessing_screen(blessing_screen) is True
+    assert farm._is_starlight_blessing_screen(dungeon_shop) is False
+    assert farm._is_starlight_blessing_screen({**blessing_screen, "danger_flags": ["modal"]}) is False
+
+    # Case 1: Real dungeon shop refuses to relaunch or divert.
+    calls = _setup(monkeypatch, tmp_path, latest_team=1)
+    monkeypatch.setattr(farm, "inspect_screen", lambda **kw: (dungeon_shop, 0))
+    monkeypatch.setattr(loop, "kill_game_chain", lambda: pytest.fail("must not kill dungeon shop"))
+    monkeypatch.setattr(loop.wd, "relaunch_game", lambda: pytest.fail("must not relaunch dungeon shop"))
+    assert farm.start_for_starlight(dict(phase="RUNNING", run_dir=str(tmp_path / "run_x")), DENIED) is False
+    assert calls == []
+
+    # Case 2: Blessing page misclassified as scene='shop' triggers clean relaunch + farm_hard divert.
+    calls = _setup(monkeypatch, tmp_path, latest_team=1)
+    screens = iter([(blessing_screen, 0), (_lobby(), 0)])
+    kills = []
+    relaunches = []
+    monkeypatch.setattr(farm, "inspect_screen", lambda **kw: next(screens))
+    monkeypatch.setattr(loop, "kill_game_chain", lambda: kills.append(1))
+    monkeypatch.setattr(loop.wd, "relaunch_game", lambda: relaunches.append(1) or True)
+    assert farm.start_for_starlight(dict(phase="RUNNING", run_dir=str(tmp_path / "run_x")), DENIED) is True
+    assert kills == [1] and relaunches == [1] and len(calls) == 1
