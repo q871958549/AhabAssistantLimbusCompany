@@ -229,6 +229,69 @@ def _finalize_policy_and_postmortem(out_dir: Path, args: argparse.Namespace, m: 
         _spawn_postmortem(out_dir)
 
 
+def _try_capture_and_audit_team_code(
+    team_number: int,
+    *,
+    display: str,
+    out_dir: Path,
+    roster_path: Path | None = None,
+    stats_dir: Path | None = None,
+    kb_path: Path | None = None,
+    capturer: Any = None,
+) -> bool:
+    """Opportunistically capture & audit the selected team's 560-bit code without blocking."""
+    try:
+        from module.expert.game_kb import GameKB
+        from module.expert.team_data import (
+            DEFAULT_COMMUNITY_STATS_DIR,
+            DEFAULT_ROSTER_PATH,
+            analyze_team,
+            import_team_code_to_roster,
+        )
+
+        if capturer is None:
+            from tasks.teams.team_formation import capture_team_code_in_game
+
+            capturer = capture_team_code_in_game
+
+        code = capturer(display=display)
+        if not code:
+            return False
+
+        team_name = f"team{int(team_number)}"
+        kb = GameKB.load(kb_path)
+        try:
+            saved = import_team_code_to_roster(
+                team_name,
+                code,
+                roster_path=roster_path or DEFAULT_ROSTER_PATH,
+                kb=kb,
+            )
+            audit = analyze_team(
+                saved["identities"],
+                deployment_order=saved["deployment_order"],
+                egos=saved["egos"],
+                stats_dir=stats_dir or DEFAULT_COMMUNITY_STATS_DIR,
+                kb=kb,
+            )
+        finally:
+            if kb is not None:
+                kb.close()
+
+        payload = {"team": saved, "audit": audit, "captured_at": time.strftime("%Y-%m-%d %H:%M:%S")}
+        write_json(out_dir / f"{team_name}_audit.json", payload)
+        write_json(ROOT / "logs" / "ops" / f"{team_name}_audit_latest.json", payload)
+        ready = ",".join(audit.get("tier4_gift_ready") or ()) or "none"
+        _emit(
+            f"[TEAM_AUDIT] team={team_name} deployed={audit.get('deployed_count')}/12 "
+            f"ready={ready} warnings={len(audit.get('warnings') or ())}"
+        )
+        return True
+    except Exception as exc:
+        logging.warning("自动采集编队码失败（已忽略）: %s", exc)
+        return False
+
+
 def _load_runtime() -> dict[str, Any]:
     """Lazily import AALC runtime modules after AALC_ISOLATED_DISPLAY is configured."""
     if _RUNTIME:
@@ -779,6 +842,12 @@ def main() -> int:
         default=True,
         help="Enable local Qwen4 + GameKB mirror event advisor wrapper",
     )
+    parser.add_argument(
+        "--capture-team-code",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Opportunistically capture & audit the selected team loadout code on the team screen",
+    )
     args = parser.parse_args()
     if args.hollow and (args.resume_in_place or args.start_floor or args.recover_from or args.display != ":2"
                         or (args.mode, args.team, args.starlight_preset) != ("farm_hard", 1, "value")):
@@ -1325,9 +1394,21 @@ def _run_cycle(args: argparse.Namespace) -> int:
         kw["preserve_mirror_checks"] = True
         return orig_back_menu(*a, **kw)
 
+    orig_select_battle_team = mirror_module.select_battle_team
+    team_code_captured = False
+
+    def guarded_select_battle_team(num: int, *a, **kw):
+        nonlocal team_code_captured
+        ok = orig_select_battle_team(num, *a, **kw)
+        if ok and getattr(args, "capture_team_code", True) and not hollow and not team_code_captured:
+            team_code_captured = True
+            _try_capture_and_audit_team_code(int(num), display=args.display, out_dir=out_dir)
+        return ok
+
     auto.take_screenshot = guarded_take
     mirror_module.get_floor = guarded_get_floor
     mirror_module.back_init_menu = guarded_back_menu
+    mirror_module.select_battle_team = guarded_select_battle_team
 
     max_floor_seen = max(0, int(args.start_floor))
     orig_refresh = m.mirror_map.refresh_floor
@@ -1396,6 +1477,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
         auto.take_screenshot = orig_take
         mirror_module.get_floor = orig_get_floor
         mirror_module.back_init_menu = orig_back_menu
+        mirror_module.select_battle_team = orig_select_battle_team
         if restore_event_advisor is not None:
             restore_event_advisor()
 

@@ -242,3 +242,133 @@ def test_roster_import_and_team_audit_cli(tmp_path: Path, capsys) -> None:
     status_out = json.loads(capsys.readouterr().out)
     assert status_out["owned_identities"] == 14
     assert "team1" in status_out["teams"]
+
+
+def test_find_copy_team_code_button_filters_modal_labels(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    import module.ocr as ocr_mod
+    from tasks.teams import team_formation as tf
+
+    fake_frame = np.zeros((1440, 2560, 3), dtype=np.uint8)
+    fake_res = SimpleNamespace(
+        txts=["复制", "加载编队码", "复制编队码", "取消", "放弃"],
+        boxes=[
+            [[100, 100], [200, 100], [200, 140], [100, 140]],  # out-of-modal top-left edge
+            [[900, 700], [1100, 700], [1100, 760], [900, 760]],  # forbidden Load button
+            [[1200, 700], [1400, 700], [1400, 760], [1200, 760]],  # valid preferred Copy button
+            [[900, 900], [1100, 900], [1100, 960], [900, 960]],  # forbidden Cancel
+            [[1300, 900], [1500, 900], [1500, 960], [1300, 960]],  # forbidden Abandon
+        ],
+    )
+    monkeypatch.setattr(ocr_mod.ocr, "run", lambda _img: fake_res)
+    assert tf._find_copy_team_code_button(fake_frame) == (1300, 730)
+
+    bad_res = SimpleNamespace(
+        txts=["加载编队码", "取消", "放弃"],
+        boxes=[[[900, 700], [1100, 700], [1100, 760], [900, 760]]] * 3,
+    )
+    monkeypatch.setattr(ocr_mod.ocr, "run", lambda _img: bad_res)
+    assert tf._find_copy_team_code_button(fake_frame) is None
+
+
+def test_capture_team_code_in_game_valid_stale_and_guarded(monkeypatch) -> None:
+    from tasks.teams import team_formation as tf
+
+    valid_code = construct_team_code(_sample_identities(), None, [1, 2, 3, 4, 5, 6])
+    monkeypatch.setattr(tf, "sleep", lambda _s: None)
+
+    # 1. Not on team screen -> zero clicks, returns None.
+    clicks: list[str] = []
+    monkeypatch.setattr(tf.auto, "find_element", lambda *a, **k: None)
+    monkeypatch.setattr(tf.auto, "click_element", lambda n, **k: clicks.append(n) or True)
+    assert tf.capture_team_code_in_game(display=":2", clipboard_reader=lambda _d: valid_code) is None
+    assert clicks == []
+
+    # 2. Valid capture flow: open modal -> click Copy -> validate 560-bit code -> close modal.
+    modal_open = False
+    mouse_clicks: list[tuple[int, int]] = []
+    clip_val = ["stale-text"]
+
+    def fake_find(name, **kw):
+        if name == "teams/team_code_assets.png":
+            return None if modal_open else (500, 500)
+        return None
+
+    def fake_click(name, **kw):
+        nonlocal modal_open
+        clicks.append(name)
+        if name == "teams/team_code_assets.png":
+            modal_open = True
+            return True
+        if name == "teams/team_code_cancel_button_assets.png":
+            modal_open = False
+            return True
+        return False
+
+    def fake_mouse(x, y, **kw):
+        mouse_clicks.append((x, y))
+        clip_val[0] = valid_code
+
+    monkeypatch.setattr(tf.auto, "find_element", fake_find)
+    monkeypatch.setattr(tf.auto, "click_element", fake_click)
+    monkeypatch.setattr(tf.auto, "take_screenshot", lambda *a, **k: object())
+    monkeypatch.setattr(tf.auto, "mouse_click", fake_mouse)
+
+    got = tf.capture_team_code_in_game(
+        display=":2",
+        clipboard_reader=lambda _d: clip_val[0],
+        copy_button_finder=lambda _shot: (1300, 730),
+    )
+    assert got == valid_code
+    assert mouse_clicks == [(1300, 730)]
+    assert modal_open is False
+    assert "teams/team_code_cancel_button_assets.png" in clicks
+
+    # 3. Stale clipboard (unchanged valid code) is rejected and modal still closes cleanly.
+    modal_open = False
+    clicks.clear()
+    got_stale = tf.capture_team_code_in_game(
+        display=":2",
+        clipboard_reader=lambda _d: valid_code,
+        copy_button_finder=lambda _shot: (1300, 730),
+    )
+    assert got_stale is None
+    assert modal_open is False
+
+
+def test_run_mirror_cycle_auto_capture_writes_audit_and_survives_errors(tmp_path: Path, monkeypatch) -> None:
+    from scripts.ops import run_mirror_cycle
+
+    stats_dir = _write_synthetic_stats(tmp_path / "stats")
+    lang_dir = _create_synthetic_lang_dir(tmp_path)
+    kb_path = tmp_path / "kb.sqlite"
+    build_game_kb(lang_dir=lang_dir, out_path=kb_path, stats_dir=stats_dir)
+
+    out_dir = tmp_path / "run_1"
+    out_dir.mkdir()
+    roster_path = tmp_path / "roster.json"
+    monkeypatch.setattr(run_mirror_cycle, "ROOT", tmp_path)
+    valid_code = construct_team_code(_sample_identities(), None, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])
+
+    ok = run_mirror_cycle._try_capture_and_audit_team_code(
+        1,
+        display=":2",
+        out_dir=out_dir,
+        roster_path=roster_path,
+        stats_dir=stats_dir,
+        kb_path=kb_path,
+        capturer=lambda display=":2": valid_code,
+    )
+    assert ok is True
+    assert (out_dir / "team1_audit.json").is_file()
+    assert (tmp_path / "logs" / "ops" / "team1_audit_latest.json").is_file()
+    assert len(load_roster(roster_path)["teams"]["team1"]["identities"]) == 12
+
+    # Failing capturer never raises and returns False.
+    def boom(**_kw):
+        raise RuntimeError("x11 error")
+
+    assert run_mirror_cycle._try_capture_and_audit_team_code(1, display=":2", out_dir=out_dir, capturer=boom) is False

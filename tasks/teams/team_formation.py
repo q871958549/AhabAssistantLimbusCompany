@@ -1,6 +1,11 @@
+import os
 import re
+import shutil
+import subprocess
+from collections.abc import Callable
 from math import ceil
 from time import sleep
+from typing import Any
 
 import numpy as np
 
@@ -577,6 +582,155 @@ def load_team_code_in_game(team_code: str) -> bool:
     auto.mouse_click(100, 100)  # 点击左上角关闭
     log.warning(f"加载编队码失败，已重试{max_retries}次: {team_code}")
     return False
+
+
+_COPY_FORBIDDEN_WORDS = ("加载", "load", "取消", "cancel", "放弃", "abandon", "删除", "delete", "重置", "reset")
+_COPY_PREFERRED_WORDS = ("复制编队码", "复制队伍码", "copyloadout", "copycode")
+
+
+def _read_x11_clipboard(display: str) -> str | None:
+    """Best-effort read of the isolated X11 clipboard without touching host desktop."""
+    if not shutil.which("xclip"):
+        return None
+    try:
+        proc = subprocess.run(
+            ["xclip", "-o", "-selection", "clipboard"],
+            env={**os.environ, "DISPLAY": display},
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+    except Exception:
+        return None
+    if proc.returncode != 0:
+        return None
+    return proc.stdout.strip() or None
+
+
+def _clear_isolated_x11_clipboard(display: str) -> None:
+    """Clear only an isolated X11 clipboard (never host :0) before clicking Copy."""
+    if not display or display == ":0" or not shutil.which("xclip"):
+        return
+    try:
+        subprocess.run(
+            ["xclip", "-i", "-selection", "clipboard"],
+            input="",
+            env={**os.environ, "DISPLAY": display},
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+    except Exception:
+        pass
+
+
+def _find_copy_team_code_button(screenshot: Any) -> tuple[int, int] | None:
+    """Locate the Copy Loadout Code button inside the center team-code dialog via OCR."""
+    if screenshot is None:
+        return None
+    try:
+        from module.ocr import ocr
+
+        frame = np.asarray(screenshot.convert("RGB")) if hasattr(screenshot, "convert") else np.asarray(screenshot)
+        if frame.ndim < 2:
+            return None
+        h, w = frame.shape[:2]
+        res = ocr.run(frame)
+    except Exception:
+        return None
+
+    txts = getattr(res, "txts", None) or ()
+    boxes = getattr(res, "boxes", None) or ()
+    candidates: list[tuple[int, int, int]] = []
+    for txt, box in zip(txts, boxes):
+        cleaned = "".join(str(txt).split())
+        lowered = cleaned.lower()
+        if not lowered or any(bad in lowered for bad in _COPY_FORBIDDEN_WORDS):
+            continue
+        if "复制" not in lowered and "copy" not in lowered:
+            continue
+        try:
+            pts = np.asarray(box, dtype=float)
+            cx = float(pts[:, 0].mean())
+            cy = float(pts[:, 1].mean())
+        except Exception:
+            continue
+        if not (0.15 * w <= cx <= 0.85 * w and 0.15 * h <= cy <= 0.85 * h):
+            continue
+        prio = 2 if any(pref in lowered for pref in _COPY_PREFERRED_WORDS) else 1
+        candidates.append((prio, round(cx), round(cy)))
+
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: -item[0])
+    _, best_x, best_y = candidates[0]
+    return best_x, best_y
+
+
+@begin_and_finish_time_log(task_name="采集编队码")
+def capture_team_code_in_game(
+    display: str | None = None,
+    *,
+    clipboard_reader: Callable[[str], str | None] | None = None,
+    copy_button_finder: Callable[[Any], tuple[int, int] | None] | None = None,
+) -> str | None:
+    """On the team selection screen, OCR-locate Copy Code, validate via parse_team_code, and close."""
+    try:
+        from module.expert.team_data import parse_team_code
+
+        if not (
+            auto.find_element("teams/team_code_assets.png")
+            or auto.find_element("mirror/road_to_mir/select_team_confirm_assets.png")
+        ):
+            log.warning("未在队伍选择界面，跳过编队码采集")
+            return None
+
+        target_display = display or os.environ.get("AALC_ISOLATED_DISPLAY") or os.environ.get("DISPLAY") or ":2"
+        reader = clipboard_reader or _read_x11_clipboard
+        finder = copy_button_finder or _find_copy_team_code_button
+
+        if clipboard_reader is None:
+            _clear_isolated_x11_clipboard(target_display)
+        before_clip = reader(target_display)
+        before_valid = bool(before_clip and parse_team_code(before_clip) is not None)
+
+        if not auto.click_element("teams/team_code_assets.png"):
+            log.warning("未能点击队伍代码入口按钮，跳过编队码采集")
+            return None
+
+        try:
+            sleep(0.8)
+            shot = auto.take_screenshot()
+            copy_pos = finder(shot)
+            if copy_pos is None:
+                log.warning("未识别到编队码弹窗内的复制按钮，安全关闭弹窗")
+                return None
+
+            auto.mouse_click(copy_pos[0], copy_pos[1])
+            for attempt in range(3):
+                sleep(0.6 if attempt == 0 else 0.3)
+                raw = reader(target_display)
+                if not raw:
+                    continue
+                if before_valid and raw == before_clip:
+                    continue
+                if parse_team_code(raw) is not None:
+                    return "".join(raw.split())
+            log.warning("剪贴板中未获取到有效的 560 位编队码")
+            return None
+        finally:
+            for _ in range(2):
+                if auto.find_element("teams/team_code_assets.png", take_screenshot=True):
+                    break
+                if auto.click_element("teams/team_code_cancel_button_assets.png", take_screenshot=True):
+                    sleep(0.5)
+                else:
+                    break
+    except Exception as exc:
+        log.warning(f"自动采集编队码异常（已忽略）: {exc}")
+        return None
 
 
 _SINNER_GRID_ROI_REF = (380, 200, 2120, 1180)
