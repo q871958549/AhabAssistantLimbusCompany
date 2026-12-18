@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 from module.expert.game_kb import GameKB, build_game_kb
 from module.expert.team_data import (
@@ -372,3 +373,109 @@ def test_run_mirror_cycle_auto_capture_writes_audit_and_survives_errors(tmp_path
         raise RuntimeError("x11 error")
 
     assert run_mirror_cycle._try_capture_and_audit_team_code(1, display=":2", out_dir=out_dir, capturer=boom) is False
+
+
+def test_capture_team_codes_helpers_and_flow(tmp_path: Path, monkeypatch) -> None:
+    from module.automation import auto
+    from module.config import cfg
+    from module.expert import game_kb, team_data
+    from module.game_and_screen import screen
+    from scripts.ops import capture_team_codes as collector
+    from tasks.base import back_init_menu as back_mod
+    from tasks.daily import luxcavation as lux_mod
+    from tasks.teams import team_formation as tf
+    from utils.path_manager import path_manager
+
+    assert collector._parse_team_specs("1-3,2,5") == [1, 2, 3, 5]
+    assert collector._parse_team_specs("1-2, 40") == [1, 2, 40]
+    for bad in ("", "abc", "0", "41", "5-2", "1,abc", "1-2-3"):
+        assert collector._parse_team_specs(bad) == []
+
+    starter_ids = [f"1{s:02d}01" for s in range(1, 13)]
+    empty_code = construct_team_code(starter_ids, None, [])
+    populated_code = construct_team_code(_sample_identities(), None, [1, 2, 3, 4, 5, 6])
+    assert collector._is_default_empty_team(parse_team_code(empty_code)) is True
+    assert collector._is_default_empty_team(parse_team_code(populated_code)) is False
+
+    stats_dir = _write_synthetic_stats(tmp_path / "stats")
+    lang_dir = _create_synthetic_lang_dir(tmp_path)
+    kb_path = tmp_path / "kb.sqlite"
+    build_game_kb(lang_dir=lang_dir, out_path=kb_path, stats_dir=stats_dir)
+    roster_path = tmp_path / "account_roster.json"
+
+    monkeypatch.setattr(collector, "ROOT", tmp_path)
+    monkeypatch.setattr(team_data, "DEFAULT_ROSTER_PATH", roster_path)
+    monkeypatch.setattr(team_data, "DEFAULT_COMMUNITY_STATS_DIR", stats_dir)
+    monkeypatch.setattr(game_kb, "DEFAULT_KB_PATH", kb_path)
+    monkeypatch.setattr(
+        collector,
+        "inspect_screen",
+        lambda **_kw: ({"display_alive": True, "scene": "lobby", "danger_flags": []}, 0),
+    )
+
+    events: list[str] = []
+    team_screen = [False]
+    orig_save_cfg = cfg._save_config
+    monkeypatch.setattr(
+        path_manager,
+        "initialize_paths",
+        lambda reset_eliminations=False: events.append(f"init_paths:{reset_eliminations}"),
+    )
+    monkeypatch.setattr(screen, "init_handle", lambda: events.append("init_handle") or 0)
+    monkeypatch.setattr(
+        auto,
+        "input_handler",
+        SimpleNamespace(prepare=lambda: events.append("prepare_input")),
+    )
+    monkeypatch.setattr(auto, "take_screenshot", lambda *a, **k: object())
+    monkeypatch.setattr(
+        auto,
+        "find_element",
+        lambda name, **_kw: (500, 500) if team_screen[0] and name == "teams/team_code_assets.png" else None,
+    )
+
+    def fake_exp(*, combat_count: int = 1):
+        events.append(f"exp:{combat_count}")
+        team_screen[0] = True
+        return None
+
+    monkeypatch.setattr(lux_mod, "EXP_luxcavation", fake_exp)
+    monkeypatch.setattr(
+        tf,
+        "select_battle_team",
+        lambda num: events.append(f"select:{num}") or True,
+    )
+    monkeypatch.setattr(
+        tf,
+        "capture_team_code_in_game",
+        lambda display=":2": populated_code if events[-1] == "select:1" else empty_code,
+    )
+    monkeypatch.setattr(
+        back_mod,
+        "back_init_menu",
+        lambda allow_restart=False: events.append(f"back:{allow_restart}") or True,
+    )
+
+    try:
+        rc = collector.main(["--teams", "1-2", "--display", ":2"])
+        assert cfg._save_config() is None
+    finally:
+        cfg._save_config = orig_save_cfg
+
+    assert rc == 0
+    assert events == [
+        "init_paths:False",
+        "init_handle",
+        "prepare_input",
+        "exp:1",
+        "select:1",
+        "select:2",
+        "back:False",
+    ]
+    roster = load_roster(roster_path)
+    assert list(roster["teams"].keys()) == ["team1"]
+    assert (tmp_path / "logs" / "ops" / "team1_audit_latest.json").is_file()
+    assert not (tmp_path / "logs" / "ops" / "team2_audit_latest.json").is_file()
+    audit_all = json.loads((tmp_path / "logs" / "ops" / "team_audit_latest.json").read_text(encoding="utf-8"))
+    assert audit_all["team1"]["ok"] is True
+    assert audit_all["team2"] == {"ok": True, "empty": True, "team_number": 2}

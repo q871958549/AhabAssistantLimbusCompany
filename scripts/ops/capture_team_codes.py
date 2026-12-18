@@ -18,31 +18,64 @@ if str(ROOT) not in sys.path:
 from scripts.ops.inspect_screen import inspect_screen  # noqa: E402
 from scripts.ops.mirror_state import write_json  # noqa: E402
 
-_SINNER_TAB_LABELS = ("罪人", "sinners")
+
+def _parse_team_specs(raw: str) -> list[int]:
+    """Parse comma-separated team numbers and ranges (1-40) into a deduplicated ordered list."""
+    tokens = [part.strip() for part in str(raw or "").split(",") if part.strip()]
+    if not tokens:
+        return []
+    seen: set[int] = set()
+    out: list[int] = []
+    for token in tokens:
+        if "-" in token:
+            bounds = token.split("-")
+            if len(bounds) != 2 or not bounds[0].strip().isdigit() or not bounds[1].strip().isdigit():
+                return []
+            start, end = int(bounds[0].strip()), int(bounds[1].strip())
+            if start < 1 or end > 40 or start > end:
+                return []
+            nums: Any = range(start, end + 1)
+        elif token.isdigit():
+            val = int(token)
+            if not 1 <= val <= 40:
+                return []
+            nums = (val,)
+        else:
+            return []
+        for num in nums:
+            if num not in seen:
+                seen.add(num)
+                out.append(num)
+    return out
 
 
-def _find_sinners_tab_pos(ocr_items: list[dict[str, Any]], size: tuple[int, int]) -> tuple[int, int] | None:
-    """Locate the bottom-bar Sinners button on the Lobby screen via OCR."""
-    w, h = size
-    for item in ocr_items:
-        txt = "".join(str(item.get("text") or "").split()).lower()
-        if not any(lbl in txt for lbl in _SINNER_TAB_LABELS):
-            continue
-        cx, cy = int(item.get("cx", 0)), int(item.get("cy", 0))
-        if 0.05 * w <= cx <= 0.60 * w and 0.78 * h <= cy <= 0.99 * h:
-            return cx, cy
-    return None
+def _is_default_empty_team(saved: dict[str, Any]) -> bool:
+    """Return True when a decoded formation has no deployment order and only LCB starter IDs."""
+    if saved.get("deployment_order"):
+        return False
+    identities = saved.get("identities") or ()
+    return all(str(iid).endswith("01") for iid in identities if iid)
+
+
+def _save_diag_screenshot(auto: Any, path: Path) -> None:
+    try:
+        shot = getattr(auto, "screenshot", None) or auto.take_screenshot()
+        if shot is not None and hasattr(shot, "save"):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            shot.save(path)
+    except Exception:
+        pass
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="在空闲大厅自动采集并审计指定队伍的编队码")
-    parser.add_argument("--teams", default="1,2", help="逗号分隔的队伍编号（默认 1,2）")
+    parser.add_argument("--teams", default="1,2", help="逗号或区间分隔的队伍编号（默认 1,2，如 1-10）")
     parser.add_argument("--display", default=":2", help="隔离 X11 显示器（默认 :2）")
     args = parser.parse_args(argv)
 
-    teams = [int(t.strip()) for t in args.teams.split(",") if t.strip().isdigit()]
+    teams = _parse_team_specs(args.teams)
     if not teams:
-        sys.stderr.write("错误: --teams 必须包含至少一个数字队号\n")
+        sys.stderr.write("错误: --teams 必须包含 1-40 范围内的有效队号或区间\n")
         return 1
 
     os.environ["AALC_ISOLATED_DISPLAY"] = args.display
@@ -61,10 +94,23 @@ def main(argv: list[str] | None = None) -> int:
             return 2
 
         from module.automation import auto
+        from module.config import cfg
+        from module.expert import team_data
         from module.expert.game_kb import GameKB
-        from module.expert.team_data import analyze_team, import_team_code_to_roster
+        from module.game_and_screen import screen
         from tasks.base.back_init_menu import back_init_menu
+        from tasks.daily.luxcavation import EXP_luxcavation
         from tasks.teams.team_formation import capture_team_code_in_game, select_battle_team
+        from utils.path_manager import path_manager
+
+        # Guarantee capture never writes back to config.yaml on disk.
+        for attr in ("_save_config", "save_config", "_schedule_save", "_save_now", "save", "flush"):
+            setattr(cfg, attr, lambda *a, **kw: None)
+
+        path_manager.initialize_paths(reset_eliminations=False)
+        screen.init_handle()
+        if getattr(auto, "input_handler", None) is not None and hasattr(auto.input_handler, "prepare"):
+            auto.input_handler.prepare()
 
         if auto.take_screenshot() is None:
             sys.stderr.write("无法读取隔离屏画面\n")
@@ -78,38 +124,58 @@ def main(argv: list[str] | None = None) -> int:
             if live.get("scene") != "lobby":
                 sys.stderr.write(f"当前既不在大厅也不在选队界面（scene={live.get('scene')}），拒绝盲点\n")
                 return 2
-            tab_pos = _find_sinners_tab_pos(list(live.get("ocr_items") or ()), tuple(live.get("image_size") or (2560, 1440)))
-            if tab_pos is None:
-                sys.stderr.write("大厅未识别到「罪人」入口按钮，拒绝盲点\n")
-                return 2
-            auto.mouse_click(*tab_pos)
-            time.sleep(1.5)
-            for _ in range(8):
-                if auto.take_screenshot() is not None and auto.find_element("teams/team_code_assets.png"):
-                    on_team_screen = True
-                    break
-                time.sleep(0.5)
+            entered = EXP_luxcavation(combat_count=1)
+            if entered is not False:
+                for _ in range(8):
+                    if auto.take_screenshot() is not None and auto.find_element("teams/team_code_assets.png"):
+                        on_team_screen = True
+                        break
+                    time.sleep(0.5)
             if not on_team_screen:
+                _save_diag_screenshot(auto, ROOT / "logs" / "ops" / "capture_diag.png")
                 back_init_menu(allow_restart=False)
-                sys.stderr.write("点击罪人后未进入带编队码按钮的界面，已返回大厅\n")
+                sys.stderr.write("进入经验本选队后未识别到带编队码按钮的界面，已返回大厅\n")
                 return 3
 
         results: dict[str, Any] = {}
+        diag_saved = False
         kb = GameKB.load()
         try:
             for num in teams:
                 if not select_battle_team(num):
+                    if not diag_saved:
+                        _save_diag_screenshot(auto, ROOT / "logs" / "ops" / "capture_diag.png")
+                        diag_saved = True
                     results[f"team{num}"] = {"ok": False, "error": "select_battle_team failed"}
                     continue
                 code = capture_team_code_in_game(display=args.display)
                 if not code:
+                    if not diag_saved:
+                        _save_diag_screenshot(auto, ROOT / "logs" / "ops" / "capture_diag.png")
+                        diag_saved = True
                     results[f"team{num}"] = {"ok": False, "error": "capture_team_code_in_game failed"}
                     continue
-                saved = import_team_code_to_roster(f"team{num}", code, kb=kb)
-                audit = analyze_team(
+                decoded = team_data.parse_team_code(code)
+                if decoded is None:
+                    if not diag_saved:
+                        _save_diag_screenshot(auto, ROOT / "logs" / "ops" / "capture_diag.png")
+                        diag_saved = True
+                    results[f"team{num}"] = {"ok": False, "error": "parse_team_code failed"}
+                    continue
+                if _is_default_empty_team(decoded):
+                    results[f"team{num}"] = {"ok": True, "empty": True, "team_number": num}
+                    continue
+                saved = team_data.import_team_code_to_roster(
+                    f"team{num}",
+                    code,
+                    roster_path=team_data.DEFAULT_ROSTER_PATH,
+                    kb=kb,
+                )
+                audit = team_data.analyze_team(
                     saved["identities"],
                     deployment_order=saved["deployment_order"],
                     egos=saved["egos"],
+                    stats_dir=team_data.DEFAULT_COMMUNITY_STATS_DIR,
                     kb=kb,
                 )
                 entry = {"ok": True, "team": saved, "audit": audit}

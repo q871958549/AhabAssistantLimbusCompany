@@ -20,6 +20,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(daily, "ROOT", tmp_path)
     monkeypatch.setattr(daily, "OPS", tmp_path / "ops")
     monkeypatch.setattr(daily, "LOOP", tmp_path / "ops" / "loop" / "loop.lock")
+    monkeypatch.setattr(mirror_loop, "STATE_PATH", tmp_path / "ops" / "loop" / "loop_state.json")
     monkeypatch.setattr(daily, "RUNNER", tmp_path / "ops" / "runner.lock")
     monkeypatch.setattr(daily, "STATE", tmp_path / "daily")
     monkeypatch.setattr(ref, "STATE", tmp_path / "refill.json")
@@ -568,3 +569,48 @@ def test_idle_host_lobby_game_is_closed_before_isolated_relaunch(env, monkeypatc
     monkeypatch.setattr(autoheal, "notify_once", lambda *a, **k: True)
     assert daily.tick() == daily.DEFER
     assert closed == [1]
+
+
+def test_free_check_never_closes_host_game(env, monkeypatch):
+    from scripts.ops import autoheal
+
+    plan = daily.DailyPlan()
+    _finish(plan)
+    plan.data["updated_at"] -= 3 * 3600 + 1
+    write_json(plan.path, plan.data)
+    env.safe = False
+    monkeypatch.setattr(
+        autoheal,
+        "heal_host_instance",
+        lambda *_a, **_kw: pytest.fail("free_only check must never close host game"),
+    )
+    assert daily.tick() == daily.DEFER
+
+
+def test_manual_pause_blocks_host_game_close_but_starlight_pause_allows(env, monkeypatch):
+    from scripts.ops import autoheal
+
+    env.safe = False
+    write_json(
+        mirror_loop.STATE_PATH,
+        {"phase": "PAUSED", "wait_reason": "用户接管操作游戏，已手动停止自动化"},
+    )
+    monkeypatch.setattr(
+        autoheal,
+        "heal_host_instance",
+        lambda *_a, **_kw: pytest.fail("manual PAUSED must block host game close"),
+    )
+    assert daily.tick() == daily.DEFER
+
+    heal_calls = []
+    write_json(
+        mirror_loop.STATE_PATH,
+        {"phase": "PAUSED", "wait_reason": "星芒不足转困五"},
+    )
+    monkeypatch.setattr(
+        autoheal,
+        "heal_host_instance",
+        lambda *_a, **_kw: heal_calls.append(1) or False,
+    )
+    assert daily.tick() == daily.DEFER
+    assert heal_calls == [1]

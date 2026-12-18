@@ -168,6 +168,15 @@ class DailyPlan:
         self.save(completed=True, modules=modules, stamina=stamina, refill=receipt)
 
 
+def _manual_pause_active(loop) -> bool:
+    """Return True when mirror_loop is manually paused (excluding starlight farm wait)."""
+    try:
+        state = loop.load_state()
+    except (OSError, ValueError):
+        return False
+    return state.get("phase") == "PAUSED" and "星芒" not in str(state.get("wait_reason") or "")
+
+
 def execute(plan, *, parent=None):
     from scripts.ops import mirror_loop as loop
     from scripts.ops.inspect_screen import collect_processes, inspect_screen
@@ -178,7 +187,13 @@ def execute(plan, *, parent=None):
     if runners != allowed or [r["pid"] for r in collect_processes()["ops_runners"]] != allowed:
         return DEFER
     free_only = plan.free_check_due()
-    if games and parent is None and not loop.game_in_loop_scope(games):
+    if (
+        games
+        and parent is None
+        and not free_only
+        and not loop.game_in_loop_scope(games)
+        and not _manual_pause_active(loop)
+    ):
         from scripts.ops import autoheal
 
         if autoheal.heal_host_instance(runners, games, False, print):
