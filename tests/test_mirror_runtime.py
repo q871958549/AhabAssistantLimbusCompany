@@ -3177,6 +3177,81 @@ def test_unverified_shifted_receipt_never_clicks_a_background_button(monkeypatch
     assert not getattr(instance, "_receipt_submitted", False)
 
 
+@pytest.mark.parametrize("case", [
+    "ok", "second_levelup", "danger_abandon", "danger_cancel", "danger_award", "danger_buy", "shifted",
+])
+def test_pass_levelup_dismissed_once_after_receipt_and_blocks_repeat_or_danger(monkeypatch, tmp_path, case):
+    from PIL import Image
+
+    from scripts.ops import inspect_screen
+    from scripts.ops.mirror_report import capture_receipt
+    from tasks.mirror import mirror
+
+    instance = object.__new__(mirror.Mirror)
+    instance.entry_starlight = 1018
+    instance.observe_receipt = lambda shot: capture_receipt(instance, tmp_path, shot)
+    first, fresh = (Image.new("L", (2560, 1440), i) for i in (10, 200))
+    calls = []
+    levelup = [dict(text=t, cx=x, cy=y, score=.99) for t, x, y in (
+        ("通行证等级提升", 1279, 503), ("通行证等级", 864, 640),
+        ("通行证经验", 1171, 654), ("确认", 1311, 944),
+    )]
+    extra = {
+        "danger_abandon": ("放弃", 760, 1090),
+        "danger_cancel": ("取消", 1100, 944),
+        "danger_award": ("获得奖励", 1281, 503),
+        "danger_buy": ("购买", 1500, 650),
+    }.get(case)
+    if extra:
+        levelup.append(dict(text=extra[0], cx=extra[1], cy=extra[2], score=.95))
+
+    stage = {"n": 0}
+
+    def find(path, **kw):
+        assert path.endswith("/rewards_acquired_assets.png")
+        if kw.get("take_screenshot"):
+            fake.screenshot = fresh
+            if case == "shifted" and stage["n"] >= 1:
+                return (1245, 941)
+        return (1233, 941)
+
+    def read(shot, **kw):
+        assert shot is fresh
+        return _award_items()
+
+    def run_ocr(frame):
+        src = list(levelup) if stage["n"] >= 1 else _award_items()
+        return SimpleNamespace(
+            boxes=[[[i["cx"] - 10, i["cy"] - 10], [i["cx"] + 10, i["cy"] - 10],
+                    [i["cx"] + 10, i["cy"] + 10], [i["cx"] - 10, i["cy"] + 10]] for i in src],
+            txts=[i["text"] for i in src],
+            scores=[i["score"] for i in src],
+        )
+
+    fake = SimpleNamespace(take_screenshot=lambda: first, screenshot=first, find_element=find,
+                           mouse_action_with_pos=lambda pos, **kw: calls.append(pos) or True)
+    monkeypatch.setattr(mirror, "auto", fake)
+    monkeypatch.setattr(inspect_screen, "_run_ocr_on_image", read)
+    monkeypatch.setattr(mirror.ocr, "run", run_ocr)
+    assert instance._dismiss_reward_receipt() is True
+    assert calls == [(1233, 941)] and instance._receipt_submitted is True
+
+    stage["n"] = 1
+    if case in ("ok", "second_levelup"):
+        assert instance._dismiss_reward_receipt() is True
+        assert calls == [(1233, 941), (1233, 941)]
+        assert getattr(instance, "_pass_levelup_dismissed", False) is True
+        if case == "second_levelup":
+            with pytest.raises(mirror.cannotOperateGameError, match="重复提交"):
+                instance._dismiss_reward_receipt()
+            assert calls == [(1233, 941), (1233, 941)]
+    else:
+        with pytest.raises(mirror.cannotOperateGameError, match="重复提交"):
+            instance._dismiss_reward_receipt()
+        assert calls == [(1233, 941)]
+        assert not getattr(instance, "_pass_levelup_dismissed", False)
+
+
 @pytest.mark.parametrize("alive,exit_code", [(False, 1), (True, 1), (False, None)])
 def test_only_a_confirmed_lost_child_and_game_can_finalize_placeholder(tmp_path, monkeypatch, alive, exit_code):
     _checkpoint(tmp_path, outcome="running", max_floor=0, modules_after=None)
@@ -3322,6 +3397,28 @@ def test_upright_probe_does_not_leave_orientation_disabled_for_later_frames(defa
     else:
         assert recovery.upright_digits(engine, None) == ("99" if case == "ok" else None)
     assert engine.use_cls is default
+
+
+@pytest.mark.parametrize("txts,scores,expected", [
+    (("959", "×x"), (.9997, .61), "959"),
+    (("1095", "×"), (.998, .55), "1095"),
+    (("959", "9"), (.999, .50), None),
+    (("959", "确认"), (.999, .75), None),
+])
+def test_upright_digits_ignores_weak_icon_noise_only(txts, scores, expected):
+    class Engine:
+        def __init__(self):
+            self.use_cls = True
+
+        def __call__(self, pixels, *, use_cls):
+            assert use_cls is False
+            self.use_cls = use_cls
+            assert engine.use_cls is True
+            return SimpleNamespace(txts=txts, scores=scores)
+
+    engine = Engine()
+    assert recovery.upright_digits(engine, None) == expected
+    assert engine.use_cls is True
 
 
 @pytest.mark.parametrize("case", ["match", "wrong", "weak", "split", "other", "moved", "saved", "missing"])

@@ -1586,11 +1586,17 @@ def upright_digits(engine, pixels):
     # model sessions but isolates this override, even if inference fails.
     upright = copy(engine)
     result = upright(pixels, use_cls=False)
-    if (result.txts is None or result.scores is None or len(result.txts) != 1
-            or len(result.scores) != 1 or not .95 <= float(result.scores[0]) <= 1
-            or not re.fullmatch("[0-9]+", result.txts[0])):
+    if result.txts is None or result.scores is None or len(result.txts) != len(result.scores):
         return None
-    return result.txts[0]
+    # Ignore faint non-digit icon artifacts next to the balance, never digits or readable text.
+    kept = [
+        (str(text), float(score))
+        for text, score in zip(result.txts, result.scores, strict=True)
+        if any(ch.isdigit() for ch in str(text)) or float(score) >= 0.75
+    ]
+    if len(kept) != 1 or not .95 <= kept[0][1] <= 1 or not re.fullmatch("[0-9]+", kept[0][0]):
+        return None
+    return kept[0][0]
 
 
 def _menu_digits(path, size):

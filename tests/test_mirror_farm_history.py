@@ -310,7 +310,7 @@ def test_returned_shop_needs_both_old_menus_and_item_receipt_before_an_empty_ent
         if box[0] == 845:
             return ["106" if issue == "drive_amount" and path.name == "recover_drive.png" else "109"]
         if path.name == "starlight_entry.png":
-            return ["774"] if (issue, box[0]) in {("crop", 1560), ("last_crop", 1623)} else ["784"]
+            return ["774"] if (issue, box[0]) in {("crop", credit._OWNED_CROPS[0][0]), ("last_crop", credit._OWNED_CROPS[1][0])} else ["784"]
         if path == receipt:
             return ["120"]
         return ["-5", "领取"] if box[0] == 1530 else ["CLEAR", "5层", "[HARD]"]

@@ -145,6 +145,30 @@ def test_archived_balance_can_recheck_only_a_single_weak_mixed_token(tmp_path, m
         assert not widths
 
 
+@pytest.mark.parametrize("balance,raw_text,bad,expected", [
+    (959, "6SG", False, True),
+    (1095, "109S", False, True),
+    (1095, "1095", False, False),
+    (1095, "abcd", False, False),
+    (959, "959A", False, False),
+    (1095, "109S", True, False),
+])
+def test_archived_balance_rechecks_weak_3_to_4_digit_mixed_tokens(tmp_path, monkeypatch, balance, raw_text, bad, expected):
+    from module import ocr as ocr_module
+    from scripts.ops import mirror_recovery as recovery
+
+    path = tmp_path / "starlight_entry.png"
+    Image.new("RGB", (2560, 1440)).save(path)
+    screen = _start(raw_text)
+    screen[0][2]["score"] = .661
+    reads = iter([str(balance + 1 if bad else balance), str(balance)])
+    widths = []
+    monkeypatch.setattr(ocr_module, "ocr", SimpleNamespace(engine=object()))
+    monkeypatch.setattr(recovery, "upright_digits", lambda engine, frame: widths.append(frame.shape[1]) or next(reads))
+    assert credit._archived_opening(path, screen, balance) is expected
+    assert (len(set(widths)) == 2) if (raw_text in ("6SG", "109S") and expected) else True
+
+
 @pytest.mark.parametrize("issue", [
     "ok", "running", "different_game", "lost_game", "wrong_floor", "active", "timeout", "reward",
     "wrong_side", "spent", "wrong_price", "zero", "second_claim", "missing", "stale", "changed", "old_entry",
@@ -933,6 +957,58 @@ def test_level_up_can_corroborate_only_a_matching_completed_farm(pair, case, mon
         monkeypatch.setattr(credit, "_ocr", read)
     assert credit.check_full_boost_candidate(run, summary, 50) == (case in {"ok", "zero", "plain"})
     assert not state.exists() and summary.get("starlight_after") is None
+
+
+@pytest.mark.parametrize("start,raw_text,match_crop", [
+    (959, "6SG", True),
+    (959, "6SG", False),
+    (1005, "100S", True),
+])
+def test_farm_debit_accepts_weak_mixed_opening_with_matching_crops(
+    failed_receipt, monkeypatch, start, raw_text, match_crop,
+):
+    from module import ocr as ocr_module
+    from scripts.ops import mirror_recovery as recovery
+
+    monkeypatch.setattr(ocr_module, "ocr", SimpleNamespace(engine=object()))
+    monkeypatch.setattr(recovery, "upright_digits", lambda engine, frame: str(start if match_crop else start - 1))
+
+    paid, _, images, window = failed_receipt
+    report = paid / "cycle_summary.json"
+    prior = read_json(report) | dict(entry_starlight=start)
+    write_json(report, prior)
+    os.utime(report, (605, 605))
+    Image.new("RGB", (2560, 1440)).save(paid / "starlight_entry.png")
+    os.utime(paid / "starlight_entry.png", (105, 105))
+    opening_screen = _start(raw_text)
+    opening_screen[0][2]["score"] = .661
+    images[paid / "starlight_entry.png"] = opening_screen
+    expected_debit = (start + 120) if match_crop else None
+    assert credit.farm_debit_balance(paid, prior, window["start"]) == expected_debit
+
+
+@pytest.mark.parametrize("start,raw_text,match_crop", [
+    (959, "6SG", True),
+    (959, "6SG", False),
+    (1005, "100S", True),
+])
+def test_full_boost_candidate_accepts_weak_mixed_opening_with_matching_crops(
+    pair, monkeypatch, start, raw_text, match_crop,
+):
+    from module import ocr as ocr_module
+    from scripts.ops import mirror_recovery as recovery
+
+    monkeypatch.setattr(ocr_module, "ocr", SimpleNamespace(engine=object()))
+    monkeypatch.setattr(recovery, "upright_digits", lambda engine, frame: str(start if match_crop else start - 1))
+
+    run, _, p_images, _, _ = pair
+    summary = _threshold_receipts(run, run, p_images, start=start, delta=145)
+    Image.new("RGB", (2560, 1440)).save(run / "starlight_entry.png")
+    os.utime(run / "starlight_entry.png", (280, 280))
+    p_opening = _start(raw_text)
+    p_opening[0][2]["score"] = .661
+    p_images[run / "starlight_entry.png"] = p_opening
+    assert credit.check_full_boost_candidate(run, summary, 50) is match_crop
 
 
 def test_followup_saves_only_one_existing_frame_after_an_eligible_receipt(pair, monkeypatch):

@@ -74,16 +74,16 @@ def _field(screen, cx, cy, rx, ry):
 def _opening(screen, balance):
     tokens = {item["text"].replace(" ", "") for item in screen[0]}
     return ({"西西弗的星之恩惠", "拥有", "可用"} <= tokens
-            and _field(screen, 1667, 94, 106, 32) == str(balance))
+            and (_field(screen, 1667, 94, 106, 32) or "").replace(",", "") == str(balance))
 
 
-_OWNED_CROPS = ((1560, 60, 1775, 125), (1623, 53, 1725, 131))
+_OWNED_CROPS = ((1560, 60, 1775, 125), (1608, 53, 1742, 131))
 
 
 def _owned_field_visible(path, screen, balance):
     """Check the anchors and reject numeric conflicts before any cropped reads."""
     items, (width, height) = screen
-    if (type(balance) is not int or not 100 <= balance <= 999 or path.is_symlink()
+    if (type(balance) is not int or not 100 <= balance <= 9999 or path.is_symlink()
             or height < 720 or abs(width / height - 16 / 9) > .02):
         return False
     if (any(word in i["text"] for i in items for word in ("确认", "取消", "是否", "放弃", "购买"))
@@ -95,9 +95,13 @@ def _owned_field_visible(path, screen, balance):
     if len(candidates) != 1:
         return False
     token = candidates[0]
+    clean = str(token.get("text") or "").replace(" ", "").replace(",", "")
     return (_opening(screen, balance)
             or (0 < (token.get("score") or 0) < .85 and abs(token["cx"] * 2560 / width - 1667) <= 25
-                and bool(re.fullmatch(r"[A-Za-z][0-9]{2}", token["text"]))))
+                and len(clean) == len(str(balance))
+                and bool(re.fullmatch(r"[A-Za-z0-9]{3,4}", clean))
+                and any(ch.isdigit() for ch in clean)
+                and any(ch.isalpha() for ch in clean)))
 
 
 def _archived_opening(path, screen, balance):
@@ -291,7 +295,7 @@ def farm_debit_balance(run, summary, session_start):
                 or _field(page, 1938, 1090, 50, 38) not in (None, "-5")
                 or sorted(_offer_region(offer, (1530, 1030, 2010, 1150))) != ["-5", "领取"]
                 or _offer_region(offer, (626, 673, 802, 988))[:3] != ["CLEAR", "5层", "[HARD]"]
-                or (not extra and not _opening(_ocr(opening), summary["entry_starlight"]))):
+                or (not extra and not _archived_opening(opening, _ocr(opening), summary["entry_starlight"]))):
             return None
         if lingering:
             # The claim was already sent. Require this run's complete award
@@ -881,7 +885,7 @@ def check_full_boost_candidate(run, summary, session_start):
                 and _field(offer, 994, 940, 90, 28) in (str(int(delta)), f"{int(delta):+d}")
                 and _field(offer, 1723, 1090, 90, 40) == "领取"
                 and _field(offer, 1938, 1090, 50, 40) == "-5"
-                and _opening(_ocr(paths[0]), start)
+                and _archived_opening(paths[0], _ocr(paths[0]), start)
                 and stamps == [_digest(p) for p in paths] and read_json(path) == summary)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError) as exc:
         logging.warning("无法核对本轮星芒奖励，保留原开局策略 %s", exc)
