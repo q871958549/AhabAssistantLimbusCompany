@@ -38,8 +38,9 @@ HOLLOW_EARLY_FAIL_OUTCOMES = frozenset({"hopeless_forfeit_failed", "hollow_unver
 # Only these (plus a dead display or a missing game) warrant one kill+relaunch.
 ENTRY_RELAUNCH_SCENES = frozenset({"challenge_constraints", "title_screen", "no_display"})
 
-_BLESSING_MARKERS = ("星之恩惠", "选择全部恩惠", "全部强化", "起始之星", "星际旅行")
-_DUNGEON_SHOP_MARKERS = ("融合", "强化饰品", "售卖", "复活", "离开商店", "恢复罪人")
+_BLESSING_TITLE_MARKERS = ("星之恩惠", "西西弗")
+_BLESSING_ACTION_MARKERS = ("选择全部恩惠", "全部强化")
+_DUNGEON_SHOP_MARKERS = ("离开商店", "持有经费", "我的饰品", "进入下一层")
 
 
 def _is_starlight_blessing_screen(screen: dict) -> bool:
@@ -49,7 +50,10 @@ def _is_starlight_blessing_screen(screen: dict) -> bool:
     texts = "".join(str(item.get("text") or "") for item in (screen.get("ocr_items") or ()))
     if not texts or any(marker in texts for marker in _DUNGEON_SHOP_MARKERS):
         return False
-    return sum(1 for marker in _BLESSING_MARKERS if marker in texts) >= 2
+    return (
+        any(marker in texts for marker in _BLESSING_TITLE_MARKERS)
+        and any(marker in texts for marker in _BLESSING_ACTION_MARKERS)
+    )
 
 
 def _relaunch_to_lobby(games):

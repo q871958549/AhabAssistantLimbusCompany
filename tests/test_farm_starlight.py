@@ -271,6 +271,8 @@ def test_starlight_blessing_misclassified_as_shop_triggers_relaunch_and_real_sho
         "ocr_items": [
             {"text": "西西弗的星之恩惠"},
             {"text": "双星商店"},
+            {"text": "·售卖饰品所得经费增加50%（每个商店1次）"},
+            {"text": "3级及以下的合成·售卖专用饰品"},
             {"text": "选择全部恩惠"},
             {"text": "全部强化"},
         ],
