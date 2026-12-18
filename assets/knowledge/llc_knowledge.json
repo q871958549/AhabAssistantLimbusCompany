@@ -8731,11 +8731,11 @@
     {
       "keyword": "experience/经验记忆/经验/경험",
       "display_name": "经验记忆",
-      "base_danger": 6.5,
-      "lethal_unbreakable": false,
+      "base_danger": 34.0,
+      "lethal_unbreakable": true,
       "min_safe_floor": 1,
-      "max_safe_floor": 15,
-      "notes": "常规安全刷经验包，无致命机制"
+      "max_safe_floor": 4,
+      "notes": "高层包含心象中的林庆业等高难7槽Boss，自动极易连续团灭超时，高难5层及以上必须避开"
     },
     {
       "keyword": "chick/lake/workshop/dregs/miracle/地狱鸡/湖的/工坊/宅邸/区的奇",

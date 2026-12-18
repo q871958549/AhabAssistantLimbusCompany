@@ -311,7 +311,7 @@ def test_drops_safe_pack_and_invalid_keys_while_applying_valid_and_noisy_keys(
     mem_path = tmp_path / "recordings" / "learned_memory.json"
     mem = load_learned_memory(mem_path)
     # Pre-existing legacy safe-pack override must not block unrelated valid pack updates.
-    mem["pack_danger_overrides"] = {"电闪雷鸣": 16.0, "魅惑、 仿徨、 猜疑": 36.0, "经验记忆": 40.0}
+    mem["pack_danger_overrides"] = {"电闪雷鸣": 16.0, "魅惑、 仿徨、 猜疑": 36.0, "地狱鸡": 40.0}
     save_learned_memory(mem, mem_path)
 
     seen_env: dict[str, str] = {}
@@ -325,9 +325,10 @@ def test_drops_safe_pack_and_invalid_keys_while_applying_valid_and_noisy_keys(
     prop = _write_proposal(
         tmp_path / "recordings" / "proposals" / "mixed.json",
         pack_overrides={
-            "经验记忆": 30.0,
+            "地狱鸡": 30.0,
             "魅惑、 仿徨、 猜疑": 28.0,
             "刀与作品": 32.0,
+            "经验记忆": 34.0,
             "布尔": True,
         },
     )
@@ -340,10 +341,11 @@ def test_drops_safe_pack_and_invalid_keys_while_applying_valid_and_noisy_keys(
     assert seen_env.get("AALC_LEARNED_MEMORY_PATH") == str(mem_path)
 
     dropped = {d["key"]: d["reason"] for d in res["dropped_keys"]}
-    assert dropped == {"经验记忆": "safe_pack_protected", "布尔": "invalid_type"}
+    assert dropped == {"地狱鸡": "safe_pack_protected", "布尔": "invalid_type"}
 
     updated = load_learned_memory(mem_path)["pack_danger_overrides"]
     assert updated["魅惑、 仿徨、 猜疑"] == 28.0
+    assert updated["经验记忆"] == 15.0  # 0 -> 34 clamped to +15; not blocked as safe pack
     assert updated["刀与作品"] == 15.0  # 0 -> 32 clamped to +15
     assert updated["电闪雷鸣"] == 16.0  # untouched legacy entry preserved
 
@@ -356,7 +358,7 @@ def test_rejects_when_all_proposed_overrides_are_dropped(tmp_path: Path) -> None
     mem_path = tmp_path / "recordings" / "learned_memory.json"
     prop = _write_proposal(
         tmp_path / "recordings" / "proposals" / "only_safe.json",
-        pack_overrides={"经验记忆": 45.0},
+        pack_overrides={"地狱鸡": 45.0},
     )
     gate = PolicyGate(memory_path=mem_path, replay_runner=lambda: True)
     res = gate.apply(prop)
@@ -365,7 +367,7 @@ def test_rejects_when_all_proposed_overrides_are_dropped(tmp_path: Path) -> None
     assert res["version"] == 1
     assert not prop.exists()
     assert (tmp_path / "recordings" / "proposals" / "rejected" / "only_safe.json").is_file()
-    assert res["dropped_keys"][0]["key"] == "经验记忆"
+    assert res["dropped_keys"][0]["key"] == "地狱鸡"
     assert res["dropped_keys"][0]["reason"] == "safe_pack_protected"
 
 
