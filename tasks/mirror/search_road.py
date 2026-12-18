@@ -6,6 +6,7 @@ from functools import lru_cache
 from time import sleep
 
 import cv2
+import numpy as np
 
 from module.automation import auto
 from module.config import cfg
@@ -16,6 +17,9 @@ from tasks.base.retry import retry
 # 道路网格参数基于 2560×1440 游戏截图标定。
 ROAD_COLUMN_GAP = 520
 ROAD_ROW_GAP = 437
+# 特征匹配失效时，identify_road 用灰度模板匹配兜底的最低相似度。
+ROAD_FALLBACK_THRESHOLD = 0.85
+ROAD_TEMPLATE_NAMES = ("up", "mid", "down")
 
 
 class MirrorMap:
@@ -604,6 +608,15 @@ def identify_road(bus_position, nodes_column, bus_row, *, reuse_frame=False):
                     model="aggressive",
                 ):
                     connections.append((column_number, source_position, target_position))
+                    continue
+
+                # aggressive 匹配失效（如 FLANN 非连续数组报错被吞）时，
+                # 在同一裁剪区域用灰度 matchTemplate 兜底确认连线。
+                frame = getattr(auto, "screenshot", None)
+                if frame is not None:
+                    score = _road_template_grayscale_score(frame, crop, template)
+                    if score >= ROAD_FALLBACK_THRESHOLD:
+                        connections.append((column_number, source_position, target_position))
 
     return connections
 
@@ -617,6 +630,44 @@ def _position_from_y(y, bus_position, bus_row):
         return Row(position_value)
     except ValueError:
         return None
+
+
+def _road_template_grayscale_score(frame, crop, template_name):
+    """在同一裁剪区域用灰度 matchTemplate 计算道路模板相似度（兜底路径）。
+
+    返回最高相似度（0~1）；帧或模板不可用时返回 -1。只接受 up/mid/down 模板。
+    """
+    if template_name not in ROAD_TEMPLATE_NAMES:
+        return -1.0
+    # 延迟导入：模块顶层不引入 utils.image_utils，保持 import 链轻量。
+    try:
+        from utils.image_utils import ImageUtils
+
+        template = ImageUtils.load_image(f"mirror/road_in_mir/{template_name}.png")
+    except Exception as exc:  # 模板缺失或依赖不可用时直接放弃兜底。
+        log.debug(f"道路兜底模板不可用：{exc}")
+        return -1.0
+    if template is None:
+        return -1.0
+    try:
+        # 帧可能是 PIL Image 或 ndarray，统一转为 ndarray。
+        if hasattr(frame, "convert"):
+            frame = np.array(frame)
+        if frame.ndim == 3:
+            frame = cv2.cvtColor(frame, cv2.COLOR_RGB2GRAY)
+        x1, y1, x2, y2 = (int(round(v)) for v in crop)
+        h, w = frame.shape[:2]
+        x1, y1 = max(0, x1), max(0, y1)
+        x2, y2 = min(w, x2), min(h, y2)
+        region = frame[y1:y2, x1:x2]
+        if region.shape[0] < template.shape[0] or region.shape[1] < template.shape[1]:
+            return -1.0
+        result = cv2.matchTemplate(region, template, cv2.TM_CCOEFF_NORMED)
+        _, max_val, _, _ = cv2.minMaxLoc(result)
+        return float(max_val)
+    except Exception as exc:
+        log.debug(f"道路兜底匹配失败：{exc}")
+        return -1.0
 
 
 def divide_the_area_by_y(data):

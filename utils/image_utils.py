@@ -370,9 +370,14 @@ class ImageUtils:
     @staticmethod
     def feature_matching(template_img, target_img, min_matches=8):
         # 读取图像并进行预处理
-
-        template = cv2.resize(template_img, None, fx=2, fy=2, interpolation=cv2.INTER_LINEAR)
-        target = cv2.resize(target_img, None, fx=2, fy=2, interpolation=cv2.INTER_LINEAR)
+        # FLANN LSH 的 buildIndex_ 只接受连续数组；裁剪/通道视图会让描述符或输入
+        # 失去连续性，统一转成连续内存再进 ORB/FLANN。
+        template = np.ascontiguousarray(
+            cv2.resize(template_img, None, fx=2, fy=2, interpolation=cv2.INTER_LINEAR)
+        )
+        target = np.ascontiguousarray(
+            cv2.resize(target_img, None, fx=2, fy=2, interpolation=cv2.INTER_LINEAR)
+        )
 
         # 使用ORB特征检测器
         orb = cv2.ORB_create(nfeatures=1000, scaleFactor=1.2, edgeThreshold=10)
@@ -380,6 +385,11 @@ class ImageUtils:
         # 检测关键点和描述符
         kp1, des1 = orb.detectAndCompute(template, None)
         kp2, des2 = orb.detectAndCompute(target, None)
+        # 描述符缺失或行数不足以建索引时，直接判定不匹配，避免 FLANN 抛错被上层吞掉。
+        if des1 is None or des2 is None or des1.shape[0] < 2 or des2.shape[0] < 2:
+            return False, 0
+        des1 = np.ascontiguousarray(des1)
+        des2 = np.ascontiguousarray(des2)
 
         # 使用FLANN匹配器
         FLANN_INDEX_LSH = 6
