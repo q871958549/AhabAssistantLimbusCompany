@@ -912,9 +912,21 @@ def _autoheal_stall(state: dict, now: float) -> bool:
     in_scope = bool(games) and game_in_loop_scope(games)
     scene, danger = autoheal.probe(":2" if in_scope else ":0") if games and not runners else (None, [])
     action = autoheal.stall_action(rec, now=now, runners=runners, games=games,
-                                   in_scope=in_scope, scene=scene, danger=danger)
+                                   in_scope=in_scope, scene=scene, danger=danger,
+                                   wait_reason=str(state.get("wait_reason") or ""))
     if action == "escalate":
         autoheal.notify_once("mirror_stalled", f"镜牢协调器卡住且无法自愈：{state.get('wait_reason') or scene}")
+    if action == "farm":
+        from scripts.ops import farm_chain
+
+        if farm_chain.start_for_starlight(state, latest_summary(state) or {}):
+            # start_for_starlight already persisted PAUSED; keep the loop paused
+            # so the coordinator never relaunches the 15F runner behind the farm.
+            log("autoheal: STALLED 星芒不足，已转困五刷取，协调器保持暂停")
+            return False
+        save_state(state)
+        log(f"tick: STALLED（autoheal=farm 未启动, scene={scene}）")
+        return False
     if action not in ("proceed", "close"):
         save_state(state)
         log(f"tick: STALLED（autoheal={action}, scene={scene}, 今日自愈 {rec.get('attempts', 0)} 次）")
@@ -961,6 +973,14 @@ def tick() -> int:
         return 0
 
     if phase == "RUNNING":
+        if not runners:
+            # The runner exited between ticks. Let a starlight shortfall divert
+            # to the five-floor farm before any STALLED bookkeeping.
+            from scripts.ops import farm_chain
+
+            if farm_chain.start_for_starlight(state, latest_summary(state) or {}):
+                log("RUNNING：十五层星芒不足，已转困五刷取，不再进入 STALLED")
+                return 0
         if runners and games:
             # 长时间运行只清除崩溃计数。同类失败由有效进度重置。
             run_started_at = float(state.get("run_started_at", 0) or 0)

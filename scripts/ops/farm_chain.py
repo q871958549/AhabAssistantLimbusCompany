@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import shlex
 import subprocess
 import sys
 import time
@@ -28,6 +29,8 @@ from scripts.ops.mirror_state import read_json, write_json
 from scripts.ops.run_mirror_cycle import _emit
 
 OPS = loop.ROOT / "logs" / "ops"
+
+STARLIGHT_MARK = "1100 星芒"
 
 
 def farm_profile_args(team: int, resume_args: list[str]) -> list[str]:
@@ -200,6 +203,58 @@ def start_after_push(state, bundle):
         loop.log("五层交接启动失败，保留本轮复盘")
         return False
     loop.log(f"已完成本机复盘，交给五层轮换核实局后入口 {source.name}")
+    return True
+
+
+def _latest_farm_team() -> int:
+    """Alternate the team of the newest farm summary; fall back to team 1."""
+    for path in sorted(OPS.glob("farm_*/cycle_summary.json"), key=lambda p: p.parent.name, reverse=True):
+        team = read_json(path).get("team")
+        return 3 - team if team in (1, 2) else 1
+    return 1
+
+
+def start_for_starlight(state, summary):
+    """Divert a starlight-denied 15F run to the five-floor farm instead of stalling."""
+    if (summary.get("mode") != "endless_15f" or summary.get("outcome") != "recovery_denied"
+            or STARLIGHT_MARK not in str(summary.get("error_detail") or "")):
+        return False
+    runners, games = loop.wd.scan_procs()
+    if (runners or len(games) != 1 or not loop.game_in_loop_scope(games) or not loop._runner_slot_available()
+            or (daily_schedule.enabled() and daily_schedule.DailyPlan().status() == "pending")):
+        return False
+    lobby, rc = inspect_screen(display=":2", no_save=True)
+    if rc or lobby.get("scene") != "lobby":
+        return False
+    try:
+        recovery.check_screen(lobby)
+    except recovery.RecoveryDenied:
+        return False
+    team = _latest_farm_team()
+    run_dir = OPS / time.strftime("farm_%Y%m%d_%H%M%S")
+    loop.save_state(dict(state, phase="PAUSED", paused_phase="WAIT_RESOURCES",
+                         wait_reason=f"星芒不足转困五: {summary.get('error_detail')}"[:200]))
+    farm = shlex.join([str(loop.wd.PY), "-u", str(loop.wd.RUNNER_SCRIPT),
+                       "--mode", "farm_hard", "--team", str(team), "--starlight-preset", "value",
+                       *farm_profile_args(team, []),
+                       "--min-modules", "10", "--max-minutes", "120", "--out-dir", str(run_dir)])
+    # The chain reviews each finished farm and launches the next rotation or the 15F push.
+    chain = shlex.join([str(loop.wd.PY), "-u", "-m", "scripts.ops.farm_chain", "--after", str(run_dir)])
+    log_path = shlex.quote(str(run_dir) + ".log")
+    cmd = ["systemd-run", "--user", "--collect", "--quiet", "--unit=aalc-mirror-review-farm",
+           f"--working-directory={loop.ROOT}", "--setenv=AALC_ISOLATED_DISPLAY=:2",
+           "/bin/sh", "-c", f"{farm} > {log_path} 2>&1; exec {chain} >> {log_path} 2>&1"]
+    try:
+        proc = loop._run(cmd, timeout=30)
+    except subprocess.TimeoutExpired:
+        # The unit may already own the game. Keep PAUSED so no second launch can race it.
+        loop.log("转困五启动结果不明，保留暂停状态，避免重复启动")
+        return True
+    if proc.returncode:
+        loop.save_state(state)
+        loop.log("转困五启动失败，恢复原状态")
+        return False
+    loop.log(f"星芒不足，转困五刷取 {run_dir.name} 队伍 {team}")
     return True
 
 

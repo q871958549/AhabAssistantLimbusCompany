@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parents[2]
 ALERTS = ROOT / "logs" / "ops" / "autoheal_alerts.json"
 STALL_BACKOFF = (300, 900, 2700)
 STALL_DAILY_LIMIT = 3
+STARLIGHT_MARK = "1100 星芒"
 SAFE_SCENES = frozenset({"lobby"})
 CLOSE_TIMEOUT = 120.0
 
@@ -38,10 +39,13 @@ def host_instance_action(*, runners: list, games: list, in_scope: bool, scene: s
 
 
 def stall_action(rec: dict, *, now: float, runners: list, games: list, in_scope: bool,
-                 scene: str | None, danger: list | None) -> str:
+                 scene: str | None, danger: list | None, wait_reason: str = "") -> str:
     """Decide what a STALLED coordinator should do: wait, proceed, close or escalate."""
     if runners:
         return "wait"
+    if STARLIGHT_MARK in (wait_reason or ""):
+        # A verified 15F starlight shortfall is a confirmed farm divert, never an escalation.
+        return "farm"
     if int(rec.get("attempts", 0)) >= STALL_DAILY_LIMIT:
         return "escalate"
     since = max(float(rec.get("last") or 0), float(rec.get("stalled_at") or now))
