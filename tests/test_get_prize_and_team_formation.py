@@ -982,6 +982,7 @@ def test_linux_blank_coordinates_avoid_top_left_corner_and_block_desktop_clicks(
     from module.automation.input_handlers import linux_input
 
     monkeypatch.setattr(linux_input, "is_wayland_session", lambda: False)
+    monkeypatch.setattr(linux_input, "get_isolated_x11_display", lambda: None)
     monkeypatch.setattr(linux_input.cfg, "set_win_size", 1440)
     handler = object.__new__(linux_input.LinuxInput)
     handler.wait_pause = lambda: None

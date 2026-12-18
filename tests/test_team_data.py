@@ -254,24 +254,44 @@ def test_find_copy_team_code_button_filters_modal_labels(monkeypatch) -> None:
     from tasks.teams import team_formation as tf
 
     fake_frame = np.zeros((1440, 2560, 3), dtype=np.uint8)
-    fake_res = SimpleNamespace(
-        txts=["复制", "加载编队码", "复制编队码", "取消", "放弃"],
-        boxes=[
+    boxes_arr = np.array(
+        [
             [[100, 100], [200, 100], [200, 140], [100, 140]],  # out-of-modal top-left edge
             [[900, 700], [1100, 700], [1100, 760], [900, 760]],  # forbidden Load button
-            [[1200, 700], [1400, 700], [1400, 760], [1200, 760]],  # valid preferred Copy button
-            [[900, 900], [1100, 900], [1100, 960], [900, 960]],  # forbidden Cancel
+            [[1200, 640], [1360, 640], [1360, 688], [1200, 688]],  # valid preferred Copy button
+            [[1180, 790], [1380, 790], [1380, 840], [1180, 840]],  # forbidden Load (Chinese)
+            [[1220, 960], [1346, 960], [1346, 1012], [1220, 1012]],  # Close button (× 关闭)
             [[1300, 900], [1500, 900], [1500, 960], [1300, 960]],  # forbidden Abandon
         ],
+        dtype=np.float32,
+    )
+    fake_res = SimpleNamespace(
+        txts=["复制", "加载编队码", "复制编队码", "载入编队码", "× 关闭", "放弃"],
+        boxes=boxes_arr,
     )
     monkeypatch.setattr(ocr_mod.ocr, "run", lambda _img: fake_res)
-    assert tf._find_copy_team_code_button(fake_frame) == (1300, 730)
+    assert tf._find_copy_team_code_button(fake_frame) == (1280, 664)
+    assert tf._find_close_team_code_button(fake_frame) == (1283, 986)
 
     bad_res = SimpleNamespace(
-        txts=["加载编队码", "取消", "放弃"],
-        boxes=[[[900, 700], [1100, 700], [1100, 760], [900, 760]]] * 3,
+        txts=["加载编队码", "复制编队码", "放弃"],
+        boxes=np.array(
+            [
+                [[900, 700], [1100, 700], [1100, 760], [900, 760]],
+                [[1200, 640], [1360, 640], [1360, 688], [1200, 688]],
+                [[1300, 900], [1500, 900], [1500, 960], [1300, 960]],
+            ],
+            dtype=np.float32,
+        ),
     )
     monkeypatch.setattr(ocr_mod.ocr, "run", lambda _img: bad_res)
+    assert tf._find_close_team_code_button(fake_frame) is None
+
+    empty_copy_res = SimpleNamespace(
+        txts=["加载编队码", "取消", "放弃"],
+        boxes=np.array([[[900, 700], [1100, 700], [1100, 760], [900, 760]]] * 3, dtype=np.float32),
+    )
+    monkeypatch.setattr(ocr_mod.ocr, "run", lambda _img: empty_copy_res)
     assert tf._find_copy_team_code_button(fake_frame) is None
 
 
@@ -328,9 +348,28 @@ def test_capture_team_code_in_game_valid_stale_and_guarded(monkeypatch) -> None:
     assert modal_open is False
     assert "teams/team_code_cancel_button_assets.png" in clicks
 
-    # 3. Stale clipboard (unchanged valid code) is rejected and modal still closes cleanly.
+    # 3. Stale clipboard (unchanged valid code) is rejected and modal closes via OCR Close button when cancel template misses.
     modal_open = False
     clicks.clear()
+    mouse_clicks.clear()
+    monkeypatch.setattr(tf, "_find_close_team_code_button", lambda _shot: (1283, 986))
+
+    def fake_click_no_cancel(name, **kw):
+        nonlocal modal_open
+        clicks.append(name)
+        if name == "teams/team_code_assets.png":
+            modal_open = True
+            return True
+        return False
+
+    def fake_mouse_close(x, y, **kw):
+        nonlocal modal_open
+        mouse_clicks.append((x, y))
+        if (x, y) == (1283, 986):
+            modal_open = False
+
+    monkeypatch.setattr(tf.auto, "click_element", fake_click_no_cancel)
+    monkeypatch.setattr(tf.auto, "mouse_click", fake_mouse_close)
     got_stale = tf.capture_team_code_in_game(
         display=":2",
         clipboard_reader=lambda _d: valid_code,
@@ -338,6 +377,7 @@ def test_capture_team_code_in_game_valid_stale_and_guarded(monkeypatch) -> None:
     )
     assert got_stale is None
     assert modal_open is False
+    assert (1283, 986) in mouse_clicks
 
 
 def test_run_mirror_cycle_auto_capture_writes_audit_and_survives_errors(tmp_path: Path, monkeypatch) -> None:
@@ -478,4 +518,4 @@ def test_capture_team_codes_helpers_and_flow(tmp_path: Path, monkeypatch) -> Non
     assert not (tmp_path / "logs" / "ops" / "team2_audit_latest.json").is_file()
     audit_all = json.loads((tmp_path / "logs" / "ops" / "team_audit_latest.json").read_text(encoding="utf-8"))
     assert audit_all["team1"]["ok"] is True
-    assert audit_all["team2"] == {"ok": True, "empty": True, "team_number": 2}
+    assert audit_all["team2"] == {"ok": True, "empty": True, "team_number": 2, "in_game_name": ""}

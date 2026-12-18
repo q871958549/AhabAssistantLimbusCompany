@@ -584,8 +584,11 @@ def load_team_code_in_game(team_code: str) -> bool:
     return False
 
 
-_COPY_FORBIDDEN_WORDS = ("加载", "load", "取消", "cancel", "放弃", "abandon", "删除", "delete", "重置", "reset")
+_COPY_FORBIDDEN_WORDS = ("加载", "载入", "load", "取消", "cancel", "关闭", "close", "放弃", "abandon", "删除", "delete", "重置", "reset")
 _COPY_PREFERRED_WORDS = ("复制编队码", "复制队伍码", "copyloadout", "copycode")
+_CLOSE_FORBIDDEN_WORDS = ("放弃", "abandon", "删除", "delete", "重置", "reset", "加载", "载入", "load", "复制", "copy")
+_CLOSE_LABELS = ("关闭", "close", "取消", "cancel")
+_CLOSE_PREFERRED_WORDS = ("关闭", "close")
 
 
 def _read_x11_clipboard(display: str) -> str | None:
@@ -613,21 +616,22 @@ def _clear_isolated_x11_clipboard(display: str) -> None:
     if not display or display == ":0" or not shutil.which("xclip"):
         return
     try:
+        # Avoid capturing pipes so the background clipboard selection owner never blocks wait().
         subprocess.run(
             ["xclip", "-i", "-selection", "clipboard"],
-            input="",
+            input=b"",
             env={**os.environ, "DISPLAY": display},
-            capture_output=True,
-            text=True,
-            timeout=3,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2,
             check=False,
         )
     except Exception:
         pass
 
 
-def _find_copy_team_code_button(screenshot: Any) -> tuple[int, int] | None:
-    """Locate the Copy Loadout Code button inside the center team-code dialog via OCR."""
+def _ocr_text_centers(screenshot: Any) -> tuple[int, int, list[tuple[str, float, float]]] | None:
+    """Run OCR once and return normalized lowercase text boxes with center coordinates."""
     if screenshot is None:
         return None
     try:
@@ -641,15 +645,14 @@ def _find_copy_team_code_button(screenshot: Any) -> tuple[int, int] | None:
     except Exception:
         return None
 
-    txts = getattr(res, "txts", None) or ()
-    boxes = getattr(res, "boxes", None) or ()
-    candidates: list[tuple[int, int, int]] = []
-    for txt, box in zip(txts, boxes):
-        cleaned = "".join(str(txt).split())
-        lowered = cleaned.lower()
-        if not lowered or any(bad in lowered for bad in _COPY_FORBIDDEN_WORDS):
-            continue
-        if "复制" not in lowered and "copy" not in lowered:
+    raw_txts = getattr(res, "txts", None)
+    raw_boxes = getattr(res, "boxes", None)
+    if raw_txts is None or raw_boxes is None:
+        return None
+    items: list[tuple[str, float, float]] = []
+    for txt, box in zip(raw_txts, raw_boxes):
+        cleaned = "".join(str(txt).split()).lower()
+        if not cleaned:
             continue
         try:
             pts = np.asarray(box, dtype=float)
@@ -657,9 +660,49 @@ def _find_copy_team_code_button(screenshot: Any) -> tuple[int, int] | None:
             cy = float(pts[:, 1].mean())
         except Exception:
             continue
+        items.append((cleaned, cx, cy))
+    return w, h, items
+
+
+def _find_copy_team_code_button(screenshot: Any) -> tuple[int, int] | None:
+    """Locate the Copy Loadout Code button inside the center team-code dialog via OCR."""
+    parsed = _ocr_text_centers(screenshot)
+    if parsed is None:
+        return None
+    w, h, items = parsed
+    candidates: list[tuple[int, int, int]] = []
+    for lowered, cx, cy in items:
+        if any(bad in lowered for bad in _COPY_FORBIDDEN_WORDS):
+            continue
+        if "复制" not in lowered and "copy" not in lowered:
+            continue
         if not (0.15 * w <= cx <= 0.85 * w and 0.15 * h <= cy <= 0.85 * h):
             continue
         prio = 2 if any(pref in lowered for pref in _COPY_PREFERRED_WORDS) else 1
+        candidates.append((prio, round(cx), round(cy)))
+
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: -item[0])
+    _, best_x, best_y = candidates[0]
+    return best_x, best_y
+
+
+def _find_close_team_code_button(screenshot: Any) -> tuple[int, int] | None:
+    """Locate the Close/Cancel button inside the lower-center team-code modal via OCR."""
+    parsed = _ocr_text_centers(screenshot)
+    if parsed is None:
+        return None
+    w, h, items = parsed
+    candidates: list[tuple[int, int, int]] = []
+    for lowered, cx, cy in items:
+        if any(bad in lowered for bad in _CLOSE_FORBIDDEN_WORDS):
+            continue
+        if not any(lbl in lowered for lbl in _CLOSE_LABELS):
+            continue
+        if not (0.25 * w <= cx <= 0.75 * w and 0.55 * h <= cy <= 0.85 * h):
+            continue
+        prio = 2 if any(pref in lowered for pref in _CLOSE_PREFERRED_WORDS) else 1
         candidates.append((prio, round(cx), round(cy)))
 
     if not candidates:
@@ -721,13 +764,21 @@ def capture_team_code_in_game(
             log.warning("剪贴板中未获取到有效的 560 位编队码")
             return None
         finally:
-            for _ in range(2):
-                if auto.find_element("teams/team_code_assets.png", take_screenshot=True):
+            for _ in range(3):
+                shot = auto.take_screenshot()
+                if auto.find_element("teams/team_code_assets.png"):
                     break
-                if auto.click_element("teams/team_code_cancel_button_assets.png", take_screenshot=True):
+                if auto.click_element("teams/team_code_cancel_button_assets.png"):
+                    sleep(0.4)
+                    continue
+                close_pos = _find_close_team_code_button(shot)
+                if close_pos is not None:
+                    auto.mouse_click(close_pos[0], close_pos[1])
                     sleep(0.5)
-                else:
-                    break
+                    continue
+                if hasattr(auto, "key_press"):
+                    auto.key_press("esc")
+                sleep(0.5)
     except Exception as exc:
         log.warning(f"自动采集编队码异常（已忽略）: {exc}")
         return None

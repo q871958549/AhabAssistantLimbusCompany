@@ -57,6 +57,19 @@ def _is_default_empty_team(saved: dict[str, Any]) -> bool:
     return all(str(iid).endswith("01") for iid in identities if iid)
 
 
+def _read_selected_team_name(auto: Any, cfg: Any) -> str:
+    """Best-effort OCR read of the currently selected team's custom header label."""
+    try:
+        scale = float(getattr(cfg, "set_win_size", 1440) or 1440) / 1440.0
+        roi = (round(400 * scale), round(210 * scale), round(960 * scale), round(290 * scale))
+        texts = auto.find_text_element("", my_crop=roi, only_text=True)
+        if not isinstance(texts, list):
+            return ""
+        return " ".join(str(t).strip() for t in texts if str(t).strip())
+    except Exception:
+        return ""
+
+
 def _save_diag_screenshot(auto: Any, path: Path) -> None:
     try:
         shot = getattr(auto, "screenshot", None) or auto.take_screenshot()
@@ -148,28 +161,31 @@ def main(argv: list[str] | None = None) -> int:
                         diag_saved = True
                     results[f"team{num}"] = {"ok": False, "error": "select_battle_team failed"}
                     continue
+                auto.take_screenshot()
+                team_label = _read_selected_team_name(auto, cfg)
                 code = capture_team_code_in_game(display=args.display)
                 if not code:
                     if not diag_saved:
                         _save_diag_screenshot(auto, ROOT / "logs" / "ops" / "capture_diag.png")
                         diag_saved = True
-                    results[f"team{num}"] = {"ok": False, "error": "capture_team_code_in_game failed"}
+                    results[f"team{num}"] = {"ok": False, "in_game_name": team_label, "error": "capture_team_code_in_game failed"}
                     continue
                 decoded = team_data.parse_team_code(code)
                 if decoded is None:
                     if not diag_saved:
                         _save_diag_screenshot(auto, ROOT / "logs" / "ops" / "capture_diag.png")
                         diag_saved = True
-                    results[f"team{num}"] = {"ok": False, "error": "parse_team_code failed"}
+                    results[f"team{num}"] = {"ok": False, "in_game_name": team_label, "error": "parse_team_code failed"}
                     continue
                 if _is_default_empty_team(decoded):
-                    results[f"team{num}"] = {"ok": True, "empty": True, "team_number": num}
+                    results[f"team{num}"] = {"ok": True, "empty": True, "team_number": num, "in_game_name": team_label}
                     continue
                 saved = team_data.import_team_code_to_roster(
                     f"team{num}",
                     code,
                     roster_path=team_data.DEFAULT_ROSTER_PATH,
                     kb=kb,
+                    notes=team_label,
                 )
                 audit = team_data.analyze_team(
                     saved["identities"],
@@ -178,7 +194,7 @@ def main(argv: list[str] | None = None) -> int:
                     stats_dir=team_data.DEFAULT_COMMUNITY_STATS_DIR,
                     kb=kb,
                 )
-                entry = {"ok": True, "team": saved, "audit": audit}
+                entry = {"ok": True, "in_game_name": team_label, "team": saved, "audit": audit}
                 results[f"team{num}"] = entry
                 write_json(ROOT / "logs" / "ops" / f"team{num}_audit_latest.json", entry)
         finally:
