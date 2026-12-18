@@ -25,15 +25,24 @@ def _mirror_save_button(shot) -> tuple[int, int] | None:
     def labels(rect, expected):
         left, top, right, bottom = (round(v * scale) for v in rect)
         result = ocr.run(shot.crop((left, top, right, bottom)).convert("L"))
-        texts = ["".join(t.split()).replace("?", "？") for t in result.txts]
+        # Low-confidence fragments from the dialog frame (e.g. "EOL" at .76) are
+        # not labels; every expected label must still read at >= .90 below.
+        kept = [(t, s, b) for t, s, b in zip(result.txts, result.scores, result.boxes, strict=True)
+                if float(s) >= .85]
+        texts = ["".join(t.split()).replace("?", "？") for t, _, _ in kept]
         if texts != [name for name, _, _ in expected]:
             return None
-        for (_, cx, cy), score, box in zip(expected, result.scores, result.boxes, strict=True):
+        shift = None
+        for (_, cx, cy), (_, score, box) in zip(expected, kept, strict=True):
             points = np.asarray(box, dtype=float)
             if not .90 <= float(score) <= 1 or points.shape != (4, 2) or not np.isfinite(points).all():
                 return None
             x, y = points.mean(axis=0) + (left, top)
-            if abs(x / scale - cx) > 65 or abs(y / scale - cy) > 25:
+            # The whole dialog may sit up to 80px higher or lower between client
+            # builds; every label must share the same vertical shift.
+            dy = y / scale - cy
+            shift = dy if shift is None else shift
+            if abs(x / scale - cx) > 65 or abs(dy) > 80 or abs(dy - shift) > 25:
                 return None
         return round(float(x)), round(float(y))
 

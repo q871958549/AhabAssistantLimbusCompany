@@ -5825,6 +5825,7 @@ def test_direct_gift_requires_lit_result_heading_receipt_and_continue(monkeypatc
 @pytest.mark.parametrize("change", [
     "none", "different_title", "forfeit", "no_reward", "low_score", "duplicate",
     "swapped", "missing", "moved", "extra_text", "malformed", "ocr_failed",
+    "shifted", "frame_noise", "split_shift",
 ])
 def test_mirror_save_requires_the_same_labelled_prompt_twice(monkeypatch, height, change):
     from PIL import Image
@@ -5847,6 +5848,11 @@ def test_mirror_save_requires_the_same_labelled_prompt_twice(monkeypatch, height
         ]
         if fresh and heading and change == "different_title":
             lines[0] = ("探索结束奖励", 1280, 230)
+        if not heading and change == "shifted":
+            # 2026-12-18 client: the whole dialog sits 60px higher (live frame).
+            lines = [(t, x, y - 60) for t, x, y in lines]
+        if not heading and change == "split_shift":
+            lines[-2:] = [(t, x, y - 60) for t, x, y in lines[-2:]]
         if fresh and not heading:
             if change == "forfeit":
                 lines[0] = ("要终止迷宫探索吗？", 1280, 717)
@@ -5863,6 +5869,11 @@ def test_mirror_save_requires_the_same_labelled_prompt_twice(monkeypatch, height
         boxes = [[(round(x * scale) - round(left * scale), round(y * scale) - round(top * scale))] * 4
                  for _, x, y in lines]
         scores = [1.] * len(lines)
+        if heading and change == "frame_noise":
+            # Live frame OCR also returned a stray "EOL" fragment at .76.
+            lines.insert(0, ("EOL", 1286, 176))
+            boxes.insert(0, [(round(1286 * scale) - round(left * scale), round(176 * scale) - round(top * scale))] * 4)
+            scores.insert(0, .76)
         if fresh and not heading and change == "low_score":
             scores[0] = .8
         if fresh and not heading and change == "malformed":
@@ -5877,9 +5888,12 @@ def test_mirror_save_requires_the_same_labelled_prompt_twice(monkeypatch, height
     controller = SimpleNamespace(screenshot=shot, find_element=lambda *a: None, take_screenshot=refresh,
                                  mouse_click=lambda *pos: clicks.append(pos))
     assert menu.handle_mirror_save_prompt(controller) is None
-    assert menu.handle_mirror_save_prompt(controller, requested=True) is (change == "none")
-    assert fresh == [1]
-    assert clicks == ([(round(1556 * scale), round(1037 * scale))] if change == "none" else [])
+    accepted = change in ("none", "shifted", "frame_noise")
+    assert menu.handle_mirror_save_prompt(controller, requested=True) is accepted
+    # An inconsistent layout is refused on the first frame, without a second capture.
+    assert fresh == ([] if change == "split_shift" else [1])
+    button_y = 1037 - 60 * (change == "shifted")
+    assert clicks == ([(round(1556 * scale), round(button_y * scale))] if accepted else [])
 
 
 @pytest.mark.parametrize("marker", [
