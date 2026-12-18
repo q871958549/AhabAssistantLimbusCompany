@@ -115,3 +115,68 @@ def test_autoheal_starlight_reason_maps_to_farm():
     assert autoheal.stall_action(rec, **base, wait_reason="未确认拥有至少 1100 星芒，停止满加成") == "farm"
     assert autoheal.stall_action(rec, **base, wait_reason="其他原因") == "escalate"
     assert autoheal.stall_action(rec, **base) == "escalate"
+
+
+def _scene_payload(scene, rc=0):
+    payload = _lobby()
+    payload["scene"] = scene
+    return payload, rc
+
+
+def _patch_relaunch(monkeypatch, results):
+    relaunches = []
+
+    def relaunch():
+        relaunches.append(1)
+        return results[len(relaunches) - 1]
+
+    monkeypatch.setattr(loop.wd, "relaunch_game", relaunch)
+    return relaunches
+
+
+def test_entry_page_relaunch_once_before_launch(monkeypatch, tmp_path):
+    calls = _setup(monkeypatch, tmp_path)
+    screens = iter([_scene_payload("challenge_constraints"), (_lobby(), 0)])
+    monkeypatch.setattr(farm, "inspect_screen", lambda **kw: next(screens))
+    kills = []
+    monkeypatch.setattr(loop, "kill_game_chain", lambda: kills.append(1))
+    relaunches = _patch_relaunch(monkeypatch, [True])
+    state = dict(phase="RUNNING", run_dir=str(tmp_path / "run_x"))
+    assert farm.start_for_starlight(state, DENIED)
+    assert kills == [1] and len(relaunches) == 1
+    assert calls and "--mode" in calls[0][-1]
+    saved = loop.load_state()
+    assert saved["phase"] == "PAUSED" and saved["paused_phase"] == "WAIT_RESOURCES"
+
+
+def test_missing_game_relaunches_without_kill(monkeypatch, tmp_path):
+    calls = _setup(monkeypatch, tmp_path)
+    procs = iter([([], []), ([], [123])])
+    monkeypatch.setattr(loop.wd, "scan_procs", lambda: next(procs))
+    screens = iter([_scene_payload("no_display", rc=2), (_lobby(), 0)])
+    monkeypatch.setattr(farm, "inspect_screen", lambda **kw: next(screens))
+    kills = []
+    monkeypatch.setattr(loop, "kill_game_chain", lambda: kills.append(1))
+    relaunches = _patch_relaunch(monkeypatch, [True])
+    assert farm.start_for_starlight(dict(phase="RUNNING"), DENIED)
+    assert kills == [] and len(relaunches) == 1 and calls
+
+
+def test_unknown_scene_never_relaunches_or_starts(monkeypatch, tmp_path):
+    calls = _setup(monkeypatch, tmp_path)
+    monkeypatch.setattr(farm, "inspect_screen", lambda **kw: _scene_payload("battle"))
+    relaunches = _patch_relaunch(monkeypatch, [True])
+    monkeypatch.setattr(loop, "kill_game_chain", lambda: pytest.fail("must not kill"))
+    assert not farm.start_for_starlight(dict(phase="RUNNING"), DENIED)
+    assert relaunches == [] and calls == []
+
+
+def test_failed_relaunch_keeps_state_unchanged(monkeypatch, tmp_path):
+    calls = _setup(monkeypatch, tmp_path)
+    monkeypatch.setattr(farm, "inspect_screen", lambda **kw: _scene_payload("challenge_constraints"))
+    _patch_relaunch(monkeypatch, [False])
+    monkeypatch.setattr(loop, "kill_game_chain", lambda: None)
+    state = dict(phase="RUNNING", run_dir=str(tmp_path / "run_x"))
+    loop.save_state(state)
+    assert not farm.start_for_starlight(state, DENIED)
+    assert loop.load_state() == state and calls == []

@@ -32,6 +32,24 @@ OPS = loop.ROOT / "logs" / "ops"
 
 STARLIGHT_MARK = "1100 星芒"
 
+# Entry pages a starlight-denied 15F run can be parked on instead of the lobby.
+# Only these (plus a dead display or a missing game) warrant one kill+relaunch.
+ENTRY_RELAUNCH_SCENES = frozenset({"challenge_constraints", "title_screen", "no_display"})
+
+
+def _relaunch_to_lobby(games):
+    """One kill+relaunch round when the run is stuck on an entry page, never clicks."""
+    if games:
+        loop.kill_game_chain()
+    _emit("停在入口页或未在大厅，重开游戏回大厅后再转困五")
+    if not loop.wd.relaunch_game():
+        return None
+    runners, games = loop.wd.scan_procs()
+    if runners or len(games) != 1 or not loop.game_in_loop_scope(games):
+        return None
+    screen, rc = inspect_screen(display=":2", no_save=True)
+    return screen if not rc and screen.get("scene") == "lobby" else None
+
 
 def farm_profile_args(team: int, resume_args: list[str]) -> list[str]:
     """Only this machine's explicitly prepared first rotation can start the trial."""
@@ -220,12 +238,21 @@ def start_for_starlight(state, summary):
             or STARLIGHT_MARK not in str(summary.get("error_detail") or "")):
         return False
     runners, games = loop.wd.scan_procs()
-    if (runners or len(games) != 1 or not loop.game_in_loop_scope(games) or not loop._runner_slot_available()
+    if (runners or not loop._runner_slot_available()
             or (daily_schedule.enabled() and daily_schedule.DailyPlan().status() == "pending")):
         return False
     lobby, rc = inspect_screen(display=":2", no_save=True)
-    if rc or lobby.get("scene") != "lobby":
-        return False
+    scene = lobby.get("scene")
+    if rc or scene != "lobby":
+        # A starlight denial parks the game on the new-run blessing page, not
+        # the lobby. Only entry pages or a missing game earn one relaunch.
+        if games and (len(games) != 1 or not loop.game_in_loop_scope(games)
+                      or scene not in ENTRY_RELAUNCH_SCENES):
+            return False
+        fresh = _relaunch_to_lobby(games)
+        if fresh is None:
+            return False
+        lobby = fresh
     try:
         recovery.check_screen(lobby)
     except recovery.RecoveryDenied:

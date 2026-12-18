@@ -114,6 +114,11 @@ def test_never_interrupt_another_owner_or_unknown_scene(env, monkeypatch, busy):
             env.games.append(44)
         if busy == "other_scope":
             env.safe = False
+            # A host-display game that is not idle in the lobby is never closed.
+            from scripts.ops import autoheal
+
+            monkeypatch.setattr(autoheal, "probe", lambda _d: ("battle", []))
+            monkeypatch.setattr(autoheal, "notify_once", lambda *a, **k: True)
         if busy == "battle":
             env.scene = "battle"
         if busy == "modal":
@@ -551,3 +556,15 @@ def test_mission_and_mail_failure_are_not_reported_as_complete(monkeypatch):
     assert scheme.to_get_reward() is False
     monkeypatch.setattr(scheme, "get_mail_prize", lambda: None)
     assert scheme.to_get_reward() is True
+
+
+def test_idle_host_lobby_game_is_closed_before_isolated_relaunch(env, monkeypatch):
+    from scripts.ops import autoheal
+
+    env.safe = False
+    closed = []
+    monkeypatch.setattr(autoheal, "probe", lambda _d: ("lobby", []))
+    monkeypatch.setattr(autoheal, "close_game", lambda _log: closed.append(1) or False)
+    monkeypatch.setattr(autoheal, "notify_once", lambda *a, **k: True)
+    assert daily.tick() == daily.DEFER
+    assert closed == [1]
