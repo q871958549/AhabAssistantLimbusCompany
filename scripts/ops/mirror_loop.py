@@ -65,6 +65,7 @@ GIT = ["git", "-C", str(ROOT)]
 
 RUNNER_UNIT = wd.RUNNER_UNIT
 GAME_SCOPE_UNIT = wd.GAME_SCOPE_UNIT
+FARM_UNIT = "aalc-mirror-review-farm"
 
 COOLDOWN_SECONDS = 90 * 60        # 模块不足后的重试冷却
 ANALYZING_TIMEOUT = 150 * 60      # 分析官超时（秒），超时停摆上报
@@ -940,6 +941,46 @@ def _autoheal_stall(state: dict, now: float) -> bool:
     return True
 
 
+def _farm_unit_active() -> bool:
+    """Query the farm chain unit; a failed query counts as active so we never double-start."""
+    try:
+        proc = _run(["systemctl", "--user", "is-active", FARM_UNIT], timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return True
+    return proc.returncode == 0
+
+
+def _autoheal_paused_farm(state: dict, now: float) -> bool:
+    """Restart the five-floor farm chain that exited while the coordinator is PAUSED."""
+    from scripts.ops import autoheal, farm_chain
+
+    rec = autoheal.farm_record(state, now)
+    runners, games = wd.scan_procs()
+    in_scope = bool(games) and game_in_loop_scope(games)
+    scene, danger = autoheal.probe(":2" if in_scope else ":0") if games and not runners else (None, [])
+    action = autoheal.paused_farm_action(
+        rec, now=now, farm_active=False, runners=runners, games=games,
+        in_scope=in_scope, scene=scene, danger=danger,
+        wait_reason=str(state.get("wait_reason") or ""))
+    if action == "escalate":
+        autoheal.notify_once("paused_farm",
+                             f"困五刷取链已停止且无法自愈：{state.get('wait_reason') or scene}")
+    if action != "farm":
+        save_state(state)
+        log(f"tick: PAUSED（autoheal={action}, scene={scene}, 今日重试 {rec.get('attempts', 0)} 次）")
+        return False
+    # Count the attempt before launching so repeated failures hit the daily limit.
+    rec.update(attempts=int(rec.get("attempts", 0)) + 1, last=now)
+    if farm_chain.start_for_starlight(state, latest_summary(state) or {}):
+        # start_for_starlight already persisted PAUSED; keep the loop paused so
+        # the coordinator never relaunches the 15F runner behind the farm.
+        log("autoheal: 星芒不足，已重启困五刷取链，协调器保持暂停")
+        return True
+    save_state(state)
+    log(f"tick: PAUSED（autoheal=farm 未启动, scene={scene}）")
+    return False
+
+
 def tick() -> int:
     LOOP_DIR.mkdir(parents=True, exist_ok=True)
     state = load_state()
@@ -952,7 +993,12 @@ def tick() -> int:
         return 0
 
     if phase == "PAUSED":
-        log("tick: 已暂停，跳过")
+        if (state.get("paused_phase") == "WAIT_RESOURCES"
+                and "星芒" in str(state.get("wait_reason") or "")
+                and not _farm_unit_active()):
+            _autoheal_paused_farm(state, now)
+        else:
+            log("tick: 已暂停，跳过")
         return 0
     if phase == "STALLED":
         if not _autoheal_stall(state, now):

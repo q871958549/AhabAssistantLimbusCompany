@@ -5,7 +5,9 @@ Known states get a fixed action, anything else is escalated once per day:
   Steam library on the host display) is closed gracefully so the isolated
   launcher can take over;
 - a STALLED Mirror coordinator is retried with backoff while the game is idle
-  in the lobby or absent, at most ``STALL_DAILY_LIMIT`` times per day.
+  in the lobby or absent, at most ``STALL_DAILY_LIMIT`` times per day;
+- a PAUSED starlight farm chain whose systemd unit exited is restarted with
+  the same backoff and daily limit while the game is idle.
 """
 
 from __future__ import annotations
@@ -25,6 +27,9 @@ STALL_BACKOFF = (300, 900, 2700)
 STALL_DAILY_LIMIT = 3
 STARLIGHT_MARK = "1100 星芒"
 SAFE_SCENES = frozenset({"lobby"})
+# Entry pages a starlight-denied run can be parked on; keep in sync with
+# farm_chain.ENTRY_RELAUNCH_SCENES so a paused farm chain can be retried there.
+FARM_ENTRY_SCENES = frozenset({"challenge_constraints", "title_screen", "no_display"})
 CLOSE_TIMEOUT = 120.0
 
 
@@ -68,6 +73,42 @@ def stall_record(state: dict, now: float) -> dict:
     rec.setdefault("stalled_at", now)
     state["autoheal"] = rec
     return rec
+
+
+def farm_record(state: dict, now: float) -> dict:
+    """Backoff record for restarting a paused five-floor farm chain; resets each day."""
+    day = time.strftime("%Y-%m-%d", time.localtime(now))
+    rec = state.get("autoheal_farm")
+    if not isinstance(rec, dict) or rec.get("day") != day:
+        rec = {"day": day, "attempts": 0}
+    rec.setdefault("paused_at", now)
+    state["autoheal_farm"] = rec
+    return rec
+
+
+def paused_farm_action(rec: dict, *, now: float, farm_active: bool, runners: list, games: list,
+                       in_scope: bool, scene: str | None, danger: list | None,
+                       wait_reason: str = "") -> str:
+    """Decide whether a starlight-paused coordinator may restart the farm chain.
+
+    Only ``wait_reason`` containing「星芒」is in scope. Returns ``none`` for a manual
+    pause, ``wait`` while the unit or a runner is alive or during backoff, ``farm``
+    when the game is absent or sits in the lobby or an entry page, and ``escalate``
+    otherwise or after ``STALL_DAILY_LIMIT`` attempts per day.
+    """
+    if "星芒" not in (wait_reason or ""):
+        return "none"
+    if farm_active or runners:
+        return "wait"
+    if int(rec.get("attempts", 0)) >= STALL_DAILY_LIMIT:
+        return "escalate"
+    since = max(float(rec.get("last") or 0), float(rec.get("paused_at") or now))
+    delay = STALL_BACKOFF[min(int(rec.get("attempts", 0)), len(STALL_BACKOFF) - 1)]
+    if now < since + delay:
+        return "wait"
+    if not games:
+        return "farm"
+    return "farm" if scene in SAFE_SCENES | FARM_ENTRY_SCENES and not danger else "escalate"
 
 
 def notify_once(key: str, message: str, *, now: float | None = None, path: Path = ALERTS) -> bool:
