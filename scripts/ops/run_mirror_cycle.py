@@ -487,6 +487,17 @@ def _lobby_snapshot(out_dir: Path, stage: str):
     return modules, cur, maximum, shot
 
 
+_ROTATE_180_DIGITS = str.maketrans("0689", "0986")
+
+
+def _is_rotated_module_pair(a: int, b: int) -> bool:
+    """Return True when two distinct numbers are exact 180-degree digit rotations (e.g. 66/99, 86/98, 68/89)."""
+    sa, sb = str(a), str(b)
+    if a == b or len(sa) != len(sb) or any(ch not in "0689" for ch in sa):
+        return False
+    return sa[::-1].translate(_ROTATE_180_DIGITS) == sb
+
+
 def read_lobby_resources(shot_override: Any = None) -> tuple[int | None, int | None, int | None, Any]:
     """Read (modules, stamina_cur, stamina_max, last_shot) from Lobby bottom bar."""
     from PIL import ImageOps
@@ -609,8 +620,14 @@ def read_lobby_resources(shot_override: Any = None) -> tuple[int | None, int | N
                 break
 
         winners = {v for v in votes if votes.count(v) >= 2}
-        if (winners == {66, 99} and votes[:2] == votes[2:] and h >= 720
-                and abs(w / h - 16 / 9) <= .02):
+        if (
+            len(winners) == 2
+            and len(votes) == 4
+            and votes[:2] == votes[2:]
+            and _is_rotated_module_pair(votes[0], votes[1])
+            and h >= 720
+            and abs(w / h - 16 / 9) <= .02
+        ):
             # The orientation classifier can consistently turn 99 into 66
             # in the wide bar. Only break this specific tie on two upright
             # crops confirming the isolated digits at independent bounds.

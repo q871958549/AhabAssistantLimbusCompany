@@ -5975,7 +5975,7 @@ def test_lobby_digits_require_a_unique_corroborated_value_per_frame(monkeypatch,
 
 
 @pytest.mark.parametrize("case", [
-    "ok", "reverse", "first", "second", "split", "weak", "no_score", "unrelated", "changed", "bad_ratio",
+    "ok", "reverse", "rot_98", "rot_89", "first", "second", "split", "weak", "no_score", "unrelated", "changed", "bad_ratio",
 ])
 def test_only_upright_crops_can_break_a_stable_rotated_module_tie(monkeypatch, case):
     import numpy as np
@@ -5983,7 +5983,14 @@ def test_only_upright_crops_can_break_a_stable_rotated_module_tie(monkeypatch, c
 
     from scripts.ops import run_mirror_cycle as runner
 
-    wide, digits = ("99", "66") if case == "reverse" else ("66", "99")
+    if case == "reverse":
+        wide, digits = ("99", "66")
+    elif case == "rot_98":
+        wide, digits = ("86", "98")
+    elif case == "rot_89":
+        wide, digits = ("68", "89")
+    else:
+        wide, digits = ("66", "99")
     if case == "unrelated":
         wide = "69"
     calls = []
@@ -6009,7 +6016,7 @@ def test_only_upright_crops_can_break_a_stable_rotated_module_tie(monkeypatch, c
     rt = dict(auto=None, ScreenShot=None, np=np, ocr=SimpleNamespace(run=detect, engine=upright))
     monkeypatch.setattr(runner, "_load_runtime", lambda: rt)
     frame = Image.new("RGB", (2160 if case == "bad_ratio" else 2560, 1440))
-    expected = int(digits) if case in {"ok", "reverse"} else None
+    expected = int(digits) if case in {"ok", "reverse", "rot_98", "rot_89"} else None
     assert runner.read_lobby_resources(frame)[:3] == (expected, 32, 134)
     if expected:
         assert calls == [122, 87]
