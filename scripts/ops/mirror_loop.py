@@ -654,9 +654,14 @@ def ensure_game_and_start(state: dict) -> bool:
         log("STARTING：检测到存活 runner，采纳为当前轮")
         return True
     if games and not game_in_loop_scope(games):
-        log("检测到其他会话的游戏，暂停自动接管")
-        state.update(phase="STALLED", wait_reason="游戏不属于当前独立会话")
-        return False
+        from scripts.ops import autoheal
+
+        if autoheal.heal_host_instance(runners, games, False, log):
+            games = []
+        else:
+            log("检测到其他会话的游戏，暂停自动接管")
+            state.update(phase="STALLED", wait_reason="游戏不属于当前独立会话")
+            return False
     if not games:
         if not wd.relaunch_game():
             fails = int(state.get("consecutive_relaunch_fail", 0)) + 1
@@ -898,6 +903,31 @@ def _handle_analyzing(state: dict, now: float) -> str:
     return "ANALYZING"
 
 
+def _autoheal_stall(state: dict, now: float) -> bool:
+    """Retry a STALLED loop with backoff when the game is idle; escalate the rest once."""
+    from scripts.ops import autoheal
+
+    rec = autoheal.stall_record(state, now)
+    runners, games = wd.scan_procs()
+    in_scope = bool(games) and game_in_loop_scope(games)
+    scene, danger = autoheal.probe(":2" if in_scope else ":0") if games and not runners else (None, [])
+    action = autoheal.stall_action(rec, now=now, runners=runners, games=games,
+                                   in_scope=in_scope, scene=scene, danger=danger)
+    if action == "escalate":
+        autoheal.notify_once("mirror_stalled", f"镜牢协调器卡住且无法自愈：{state.get('wait_reason') or scene}")
+    if action not in ("proceed", "close"):
+        save_state(state)
+        log(f"tick: STALLED（autoheal={action}, scene={scene}, 今日自愈 {rec.get('attempts', 0)} 次）")
+        return False
+    rec.update(attempts=int(rec.get("attempts", 0)) + 1, last=now)
+    state.update(phase="STARTING", wait_reason=None)
+    state.pop("backoff_until", None)
+    state.pop("cooldown_until", None)
+    save_state(state)
+    log(f"autoheal: STALLED 自动恢复第 {rec['attempts']} 次（{action}），转入 STARTING")
+    return True
+
+
 def tick() -> int:
     LOOP_DIR.mkdir(parents=True, exist_ok=True)
     state = load_state()
@@ -913,8 +943,11 @@ def tick() -> int:
         log("tick: 已暂停，跳过")
         return 0
     if phase == "STALLED":
-        log("tick: STALLED，等待 proceed/redispatch")
-        return 0
+        if not _autoheal_stall(state, now):
+            return 0
+        phase = "STARTING"
+    elif isinstance(state.get("autoheal"), dict):
+        state["autoheal"].pop("stalled_at", None)
 
     runners, games = wd.scan_procs()
     log(f"tick[{phase}]: runners={runners} games={games}")

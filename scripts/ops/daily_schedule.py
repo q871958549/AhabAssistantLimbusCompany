@@ -178,6 +178,11 @@ def execute(plan, *, parent=None):
     if runners != allowed or [r["pid"] for r in collect_processes()["ops_runners"]] != allowed:
         return DEFER
     free_only = plan.free_check_due()
+    if games and parent is None and not loop.game_in_loop_scope(games):
+        from scripts.ops import autoheal
+
+        if autoheal.heal_host_instance(runners, games, False, print):
+            runners, games = loop.wd.scan_procs()
     if not games and parent is None and not free_only:
         if Path("/tmp/.X11-unix/X2").exists() or not loop._runner_slot_available():
             return DEFER
@@ -242,6 +247,23 @@ def before_mirror(args, lock):
     return result.returncode == 0 and DailyPlan().status() != "pending"
 
 
+OVERDUE_HOURS = 2
+
+
+def alert_if_overdue(now=None):
+    """Raise one notification when dailies keep deferring long after the reset."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from scripts.ops import autoheal
+
+    local = datetime.now(ZoneInfo("Asia/Seoul")) if now is None else now
+    hours = (local.hour - 6) % 24 + local.minute / 60
+    if hours < OVERDUE_HOURS or DailyPlan().status() != "pending":
+        return False
+    return autoheal.notify_once("daily_overdue", f"今日日常已推迟 {hours:.0f} 小时未执行，请检查游戏是否开在主桌面或卡在弹窗")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--owner-fd", type=int, help=argparse.SUPPRESS)
@@ -253,6 +275,8 @@ def main():
                                          status=plan.status(), progress=plan.data)) + "\n")
         return 0
     rc = tick(args.owner_fd)
+    if rc == DEFER and args.owner_fd is None:
+        alert_if_overdue()
     sys.stdout.write(f"DAILY_SCHEDULE game_day={daily_refill.game_day()} rc={rc}\n")
     return rc
 
