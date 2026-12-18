@@ -582,13 +582,40 @@ def _create_fts_table(conn: sqlite3.Connection) -> str:
 def build_game_kb(
     lang_dir: Path | str | None = None,
     out_path: Path | str | None = None,
+    *,
+    stats_dir: Path | str | None = None,
 ) -> dict[str, int]:
-    """解析 LLC_zh-CN 游戏文本并原子写入 SQLite 知识库，返回各分类记录数。"""
+    """解析 LLC_zh-CN 游戏文本（可选合并社区数值包）并原子写入 SQLite 知识库，返回各分类记录数。"""
     source_dir = resolve_lang_dir(lang_dir)
     target_path = Path(out_path).expanduser() if out_path is not None else DEFAULT_KB_PATH
     target_path.parent.mkdir(parents=True, exist_ok=True)
 
     records = _parse_all_records(source_dir)
+    ident_stats: dict[str, dict[str, Any]] = {}
+    ego_stats: dict[str, dict[str, Any]] = {}
+    resolved_stats_dir: str | None = None
+    if stats_dir is not None:
+        from module.expert.team_data import (
+            format_ego_stats_text,
+            format_identity_stats_text,
+            load_community_stats,
+        )
+
+        stats_path = Path(stats_dir).expanduser()
+        resolved_stats_dir = str(stats_path)
+        ident_stats, ego_stats = load_community_stats(stats_path)
+        for rec in records:
+            if rec["kind"] == "identity" and rec["id"] in ident_stats:
+                extra_text = format_identity_stats_text(ident_stats[rec["id"]])
+                if extra_text:
+                    rec["text"] = f"{rec['text']}\n{extra_text}"
+                    rec["keywords"] = _extract_keywords(rec["text"], rec["keywords"])
+            elif rec["kind"] == "ego" and rec["id"] in ego_stats:
+                extra_text = format_ego_stats_text(ego_stats[rec["id"]])
+                if extra_text:
+                    rec["text"] = f"{rec['text']}\n{extra_text}"
+                    rec["keywords"] = _extract_keywords(rec["text"], rec["keywords"])
+
     counts: dict[str, int] = {kind: 0 for kind in KINDS}
     for rec in records:
         counts[rec["kind"]] = counts.get(rec["kind"], 0) + 1
@@ -618,6 +645,13 @@ def build_game_kb(
             )
             conn.execute("CREATE INDEX idx_records_kind_name ON records(kind, name)")
             conn.execute("CREATE INDEX idx_records_kind_norm_name ON records(kind, norm_name)")
+            conn.execute(
+                "CREATE TABLE combat_stats ("
+                "kind TEXT NOT NULL, "
+                "id TEXT NOT NULL, "
+                "stats_json TEXT NOT NULL, "
+                "PRIMARY KEY(kind, id))"
+            )
 
             rows = [
                 (
@@ -638,13 +672,29 @@ def build_game_kb(
                 rows,
             )
 
+            stats_rows = [
+                ("identity", iid, json.dumps(st, ensure_ascii=False))
+                for iid, st in ident_stats.items()
+            ] + [
+                ("ego", eid, json.dumps(st, ensure_ascii=False))
+                for eid, st in ego_stats.items()
+            ]
+            if stats_rows:
+                conn.executemany(
+                    "INSERT OR REPLACE INTO combat_stats (kind, id, stats_json) VALUES (?, ?, ?)",
+                    stats_rows,
+                )
+
             fts_mode = _create_fts_table(conn)
+            stats_counts = {"identity": len(ident_stats), "ego": len(ego_stats)}
             conn.executemany(
                 "INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)",
                 [
                     ("fts_mode", fts_mode),
                     ("source_dir", str(source_dir)),
                     ("counts_json", json.dumps(counts, ensure_ascii=False)),
+                    ("stats_dir", resolved_stats_dir or ""),
+                    ("stats_counts_json", json.dumps(stats_counts, ensure_ascii=False)),
                 ],
             )
             conn.commit()
@@ -877,6 +927,27 @@ class GameKB:
             (norm_kind, norm_target),
         ).fetchone()
         return _row_to_record(row) if row is not None else None
+
+    def get_stats(self, kind: str, item_id: str) -> dict[str, Any] | None:
+        """按分类与数字 ID 获取结构化战斗数值（若构建时已合并）。"""
+        clean_id = _clean_text(item_id)
+        if not clean_id:
+            return None
+        norm_kind = _normalize_kind(kind)
+        try:
+            row = self._conn.execute(
+                "SELECT stats_json FROM combat_stats WHERE kind = ? AND id = ? LIMIT 1",
+                (norm_kind, clean_id),
+            ).fetchone()
+        except sqlite3.Error:
+            return None
+        if row is None:
+            return None
+        try:
+            parsed = json.loads(row["stats_json"])
+        except ValueError:
+            return None
+        return parsed if isinstance(parsed, dict) else None
 
     def _load_event_cache(self) -> list[tuple[int, str, str, str]]:
         if self._event_cache is None:

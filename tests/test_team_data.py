@@ -1,0 +1,244 @@
+"""Offline unit tests for 560-bit team code codec, stats compilation, GameKB merge, and roster audit."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from module.expert.game_kb import GameKB, build_game_kb
+from module.expert.team_data import (
+    analyze_team,
+    construct_team_code,
+    format_ego_stats_text,
+    format_identity_stats_text,
+    import_team_code_to_roster,
+    load_roster,
+    parse_team_code,
+    summarize_ego_stats,
+    summarize_identity_stats,
+)
+from scripts.kb.roster import main as roster_cli_main
+from tests.test_game_kb import _create_synthetic_lang_dir, _write_json
+
+
+def _sample_identities() -> list[str]:
+    return [f"1{i:02d}02" for i in range(1, 13)]
+
+
+def _write_synthetic_stats(stats_dir: Path) -> Path:
+    stats_dir.mkdir(parents=True, exist_ok=True)
+    details_dir = stats_dir / "identities"
+    details_dir.mkdir(parents=True, exist_ok=True)
+
+    identities = {}
+    for s in range(1, 13):
+        iid = f"1{s:02d}02"
+        # First 6 sinners form a Pride/Slash Poise frontline; bench #7 needs missing Wrath.
+        identities[iid] = {
+            "sinnerId": s,
+            "name": f"Test Identity {s}",
+            "rank": 3,
+            "season": 6,
+            "hp": {"base": 80, "level": 3.0},
+            "defCorrection": 2,
+            "breakSection": [50, 25],
+            "speedList": [[2, 5], [3, 6], [3, 7], [4, 7]],
+            "resists": {"slash": 0.5, "pierce": 1.0, "blunt": 2.0},
+            "skillKeywordList": ["Poise"] if s <= 6 else ["Bleed"],
+            "tags": ["Sword"],
+            "mechTags": ["Crit"],
+            "skillTypes": [
+                {"id": f"{iid}01", "num": 3, "type": {"affinity": "pride", "tier": 1, "type": "slash"}},
+                {"id": f"{iid}02", "num": 2, "type": {"affinity": "gloom", "tier": 2, "type": "slash"}},
+                {"id": f"{iid}03", "num": 1, "type": {"affinity": "envy", "tier": 3, "type": "pierce"}},
+            ],
+            "defenseSkillTypes": [
+                {"id": f"{iid}04", "type": {"affinity": "pride", "clashable": True, "type": "evade"}}
+            ],
+        }
+        detail = {
+            "skills": {
+                f"{iid}01": {
+                    "data": [
+                        {
+                            "uptie": 1,
+                            "affinity": "pride",
+                            "atkType": "slash",
+                            "atkWeight": 1,
+                            "baseValue": 3,
+                            "coinValue": 2,
+                            "coins": [{"type": "normal"}, {"type": "normal"}],
+                            "levelCorrection": 2,
+                        },
+                        {"uptie": 3, "coinValue": 4},
+                        {"uptie": 4, "desc": "Uptie 4 bonus"},
+                    ]
+                }
+            },
+            "combatPassives": [{"uptie": 2, "passives": [f"{iid}01"]}],
+            "supportPassives": [{"uptie": 3, "passives": [f"{iid}21"]}],
+            "passiveData": {
+                f"{iid}01": {
+                    "name": "Sharp Eye",
+                    "condition": {"type": "res", "requirement": [{"type": "pride", "value": 3}]},
+                },
+                f"{iid}21": {
+                    "name": "Bench Spark",
+                    "condition": {
+                        "type": "owned",
+                        "requirement": [{"type": "wrath" if s == 7 else "pride", "value": 4}],
+                    },
+                },
+            },
+        }
+        _write_json(details_dir / f"{iid}.json", detail)
+
+    # Also add LCB Yi Sang 10101 for GameKB merge verification against synthetic lang_dir.
+    identities["10101"] = {
+        "sinnerId": 1,
+        "name": "LCB Sinner",
+        "rank": 1,
+        "season": 0,
+        "hp": {"base": 72, "level": 2.48},
+        "defCorrection": -2,
+        "breakSection": [65, 35, 15],
+        "speedList": [[2, 5], [3, 6], [3, 7], [4, 8]],
+        "resists": {"slash": 2.0, "pierce": 0.5, "blunt": 1.0},
+        "skillKeywordList": ["Sinking"],
+        "skillTypes": [
+            {"id": "1010101", "num": 3, "type": {"affinity": "gloom", "tier": 1, "type": "slash"}},
+            {"id": "1010102", "num": 2, "type": {"affinity": "sloth", "tier": 2, "type": "pierce"}},
+            {"id": "1010103", "num": 1, "type": {"affinity": "envy", "tier": 3, "type": "blunt"}},
+        ],
+        "defenseSkillTypes": [{"id": "1010104", "type": {"affinity": "gloom", "type": "guard"}}],
+    }
+
+    egos = {
+        "20101": {
+            "sinnerId": 1,
+            "name": "Crow's Eye View",
+            "rank": "ZAYIN",
+            "season": 0,
+            "awakeningType": {"affinity": "sloth", "type": "pierce"},
+            "cost": {"sloth": 3, "wrath": 1},
+            "resists": {"wrath": 1.0, "sloth": 0.75},
+            "statuses": ["Agility"],
+        }
+    }
+    _write_json(stats_dir / "identities.json", identities)
+    _write_json(stats_dir / "egos.json", egos)
+    return stats_dir
+
+
+def test_team_code_codec_round_trip_and_invalid() -> None:
+    ids = _sample_identities()
+    egos = [[f"2{i:02d}01", f"2{i:02d}03" if i % 2 else None, None, None, f"2{i:02d}05" if i == 1 else None] for i in range(1, 13)]
+    order_12 = [2, 4, 7, 1, 6, 8, 9, 10, 3, 5, 11, 12]
+    code_12 = construct_team_code(ids, egos, order_12)
+    decoded = parse_team_code(code_12)
+    assert decoded is not None
+    assert decoded["identities"] == ids
+    assert decoded["deployment_order"] == order_12
+    assert decoded["egos"][0] == ["20101", "20103", None, None, "20105"]
+    assert decoded["egos"][1] == ["20201", None, None, None, None]
+
+    # Partial 8-sinner deployment order + default ZAYIN fill when ego_ids is omitted.
+    order_8 = [2, 4, 7, 1, 3, 6, 5, 8]
+    code_8 = construct_team_code(ids, None, order_8)
+    decoded_8 = parse_team_code(code_8)
+    assert decoded_8 is not None
+    assert decoded_8["deployment_order"] == order_8
+    assert all(slot[0] == f"2{i:02d}01" for i, slot in enumerate(decoded_8["egos"], start=1))
+
+    assert parse_team_code("") is None
+    assert parse_team_code("not-a-valid-team-code") is None
+
+
+def test_summarize_identity_and_ego_stats(tmp_path: Path) -> None:
+    stats_dir = _write_synthetic_stats(tmp_path / "stats")
+    ident_raw = json.loads((stats_dir / "identities.json").read_text(encoding="utf-8"))["10102"]
+    detail_raw = json.loads((stats_dir / "identities" / "10102.json").read_text(encoding="utf-8"))
+
+    compiled = summarize_identity_stats("10102", ident_raw, detail_raw)
+    assert compiled["sin_deck"] == {"pride": 3, "gloom": 2, "envy": 1}
+    assert compiled["dmg_deck"] == {"slash": 5, "pierce": 1}
+    assert compiled["skills"][0]["base_power"] == 3
+    assert compiled["skills"][0]["coin_power"] == 4  # uptie 3 override merged with uptie 1 baseValue
+    assert compiled["skills"][0]["coins"] == 2
+    assert compiled["combat_passive_conditions"][0]["requirement"] == [{"sin": "pride", "value": 3}]
+
+    text = format_identity_stats_text(compiled)
+    assert "速度4-7" in text
+    assert "傲慢×3" in text
+    assert "S1×3(傲慢斩击 3+4×2)" in text
+
+    ego_raw = json.loads((stats_dir / "egos.json").read_text(encoding="utf-8"))["20101"]
+    ego_compiled = summarize_ego_stats("20101", ego_raw)
+    assert ego_compiled["cost"] == {"sloth": 3, "wrath": 1}
+    assert "消耗[怠惰×3 暴怒×1]" in format_ego_stats_text(ego_compiled)
+
+
+def test_game_kb_combat_stats_enrichment_is_opt_in(tmp_path: Path) -> None:
+    lang_dir = _create_synthetic_lang_dir(tmp_path)
+    stats_dir = _write_synthetic_stats(tmp_path / "stats")
+
+    plain_db = tmp_path / "plain.sqlite"
+    build_game_kb(lang_dir=lang_dir, out_path=plain_db)
+    plain_kb = GameKB.load(plain_db)
+    assert plain_kb is not None
+    with plain_kb:
+        assert plain_kb.get_stats("identity", "10101") is None
+
+    rich_db = tmp_path / "rich.sqlite"
+    build_game_kb(lang_dir=lang_dir, out_path=rich_db, stats_dir=stats_dir)
+    rich_kb = GameKB.load(rich_db)
+    assert rich_kb is not None
+    with rich_kb:
+        st = rich_kb.get_stats("identity", "10101")
+        assert st is not None and st["speed_uptie4"] == [4, 8]
+        ego_st = rich_kb.get_stats("ego", "20101")
+        assert ego_st is not None and ego_st["rank"] == "ZAYIN"
+
+        rec = rich_kb.get("identity", "10101")
+        assert rec is not None
+        assert "速度4-8" in rec["text"]
+        assert "忧郁" in rec["keywords"]
+
+        ego_rec = rich_kb.get("ego", "20101")
+        assert ego_rec is not None and "ZAYIN" in ego_rec["text"]
+
+
+def test_roster_import_and_team_audit_cli(tmp_path: Path, capsys) -> None:
+    stats_dir = _write_synthetic_stats(tmp_path / "stats")
+    lang_dir = _create_synthetic_lang_dir(tmp_path)
+    kb_path = tmp_path / "kb.sqlite"
+    build_game_kb(lang_dir=lang_dir, out_path=kb_path, stats_dir=stats_dir)
+
+    ids = _sample_identities()
+    egos = [["20101", None, None, None, None] if i == 1 else [None, None, None, None, None] for i in range(1, 13)]
+    # 8 sinners deployed (leaving 4 bench slots empty), frontline has 6 Poise/Blunt-weak units + EGO needing missing Wrath/Sloth.
+    code = construct_team_code(ids, egos, [1, 2, 3, 4, 5, 6, 7, 8])
+    roster_path = tmp_path / "roster.json"
+
+    saved = import_team_code_to_roster("team1", code, roster_path=roster_path, notes="呼吸斩")
+    assert len(saved["identities"]) == 12
+    assert len(load_roster(roster_path)["owned_identities"]) == 12
+
+    audit = analyze_team(ids, deployment_order=[1, 2, 3, 4, 5, 6, 7, 8], egos=egos, stats_dir=stats_dir)
+    assert "Poise" in audit["tier4_gift_ready"]
+    assert set(audit["ego_sin_deficits"]) == {"sloth", "wrath"}
+    assert audit["weakness_overlaps"] == {"blunt": 6}
+    assert len(audit["unassigned_sinners"]) == 4
+    assert any(p["sinner"] == "希斯克利夫" and p["missing_sins"] == ["wrath"] for p in audit["unmet_support_passives"])
+
+    rc = roster_cli_main(["--roster", str(roster_path), "--stats-dir", str(stats_dir), "--kb", str(kb_path), "analyze", "--team", "team1"])
+    assert rc == 0
+    out_json = json.loads(capsys.readouterr().out)
+    assert out_json["deployed_count"] == 8
+
+    assert roster_cli_main(["--roster", str(roster_path), "--kb", str(kb_path), "add-owned", "--ids", "10105,10210"]) == 0
+    capsys.readouterr()
+    assert roster_cli_main(["--roster", str(roster_path), "--kb", str(kb_path), "status"]) == 0
+    status_out = json.loads(capsys.readouterr().out)
+    assert status_out["owned_identities"] == 14
+    assert "team1" in status_out["teams"]
