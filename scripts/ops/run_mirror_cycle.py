@@ -8,6 +8,8 @@ import json
 import logging
 import os
 import re
+import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -171,6 +173,29 @@ def _spawn_postmortem(out_dir: Path) -> None:
     try:
         log_path = out_dir / "postmortem.log"
         cmd = [sys.executable, str(ROOT / "scripts" / "ops" / "postmortem.py"), "--run-dir", str(out_dir)]
+        # A Popen child stays inside the parent systemd service cgroup and gets killed
+        # when the farm/runner service exits. Launch as its own transient unit in prod.
+        if not os.environ.get("PYTEST_CURRENT_TEST") and shutil.which("systemd-run"):
+            safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "-", out_dir.name).strip("-") or "run"
+            unit = f"aalc-postmortem-{safe_name}"
+            inner = f"exec {shlex.join(cmd)} >> {shlex.quote(str(log_path))} 2>&1"
+            proc = subprocess.run(
+                [
+                    "systemd-run", "--user", "--collect", "--quiet",
+                    f"--unit={unit}",
+                    f"--working-directory={ROOT}",
+                    "/bin/sh", "-c", inner,
+                ],
+                cwd=str(ROOT),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            if proc.returncode == 0:
+                return
+            logging.warning("systemd-run 启动离线复盘失败 rc=%s: %s", proc.returncode, proc.stderr.strip())
         with log_path.open("ab") as log_file:
             subprocess.Popen(
                 cmd,
@@ -183,6 +208,25 @@ def _spawn_postmortem(out_dir: Path) -> None:
             )
     except Exception as exc:
         logging.warning("启动离线复盘教练失败（已忽略）: %s", exc)
+
+
+def _finalize_policy_and_postmortem(out_dir: Path, args: argparse.Namespace, m: Any) -> None:
+    """Record run KPIs in PolicyGate and launch detached local postmortem."""
+    try:
+        from module.expert.policy_gate import PolicyGate
+
+        gate = PolicyGate(memory_path=getattr(getattr(m, "expert_advisor", None), "memory_path", None))
+        gate.record_run(out_dir)
+        eval_res = gate.evaluate()
+        if eval_res.get("rolled_back"):
+            _emit(
+                f"[POLICY_GATE] auto_rollback from=v{eval_res.get('from_version')} "
+                f"to=v{eval_res.get('to_version')} mode={eval_res.get('mode')}"
+            )
+    except Exception as exc:
+        logging.warning("策略门禁记录/评估失败（已忽略）: %s", exc)
+    if getattr(args, "postmortem", True):
+        _spawn_postmortem(out_dir)
 
 
 def _load_runtime() -> dict[str, Any]:
@@ -1319,6 +1363,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
                                            elapsed_sec=round(time.monotonic() - run_t0, 2))
                 write_json(out_dir / "cycle_summary.json", provisional_summary)
                 review_cycle(out_dir, provisional_summary)
+                _finalize_policy_and_postmortem(out_dir, args, m)
                 return 22
         else:
             res_ok = bool(m.run())
@@ -1446,21 +1491,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
     write_handoff_packet(ROOT / "logs" / "ops" / "latest_handoff_packet.json", handoff_pkt)
 
     # POLICY_GATE_HOOK
-    try:
-        from module.expert.policy_gate import PolicyGate
-
-        gate = PolicyGate(memory_path=getattr(getattr(m, "expert_advisor", None), "memory_path", None))
-        gate.record_run(out_dir)
-        eval_res = gate.evaluate()
-        if eval_res.get("rolled_back"):
-            _emit(
-                f"[POLICY_GATE] auto_rollback from=v{eval_res.get('from_version')} "
-                f"to=v{eval_res.get('to_version')} mode={eval_res.get('mode')}"
-            )
-    except Exception as exc:
-        logging.warning("策略门禁记录/评估失败（已忽略）: %s", exc)
-    if getattr(args, "postmortem", True):
-        _spawn_postmortem(out_dir)
+    _finalize_policy_and_postmortem(out_dir, args, m)
 
     return 0 if outcome in {"completed", "hopeless_settled"} else 1
 

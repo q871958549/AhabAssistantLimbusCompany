@@ -32,6 +32,8 @@ OPS = loop.ROOT / "logs" / "ops"
 
 STARLIGHT_MARK = "1100 星芒"
 
+HOLLOW_EARLY_FAIL_OUTCOMES = frozenset({"hopeless_forfeit_failed", "hollow_unverified"})
+
 # Entry pages a starlight-denied 15F run can be parked on instead of the lobby.
 # Only these (plus a dead display or a missing game) warrant one kill+relaunch.
 ENTRY_RELAUNCH_SCENES = frozenset({"challenge_constraints", "title_screen", "no_display"})
@@ -56,6 +58,38 @@ def farm_profile_args(team: int, resume_args: list[str]) -> list[str]:
     if team == 1 and "--recover-from" not in resume_args and (Path.home() / ".config/aalc/hollow-farm.enabled").is_file():
         return ["--hollow"]
     return []
+
+
+def hollow_circuit_open(ops_dir: Path | None = None, *, today: str | None = None, limit: int = 2) -> bool:
+    """Open circuit breaker after consecutive F1~F2 hollow failures on the same day."""
+    root = ops_dir or OPS
+    day = today or time.strftime("%Y%m%d")
+    streak = 0
+    for path in sorted(root.glob(f"farm_{day}_*/cycle_summary.json"), key=lambda p: p.parent.name, reverse=True):
+        s = read_json(path)
+        if not isinstance(s, dict) or s.get("team") != 1:
+            continue
+        if s.get("farm_profile") != "hollow" and s.get("formation_number") != 9:
+            continue
+        outcome = s.get("outcome")
+        if outcome == "completed":
+            break
+        max_floor = s.get("max_floor")
+        if type(max_floor) is int and max_floor >= 3:
+            break
+        if outcome in HOLLOW_EARLY_FAIL_OUTCOMES and (max_floor is None or (type(max_floor) is int and max_floor <= 2)):
+            streak += 1
+            if streak >= limit:
+                return True
+    return streak >= limit
+
+
+def _effective_farm_profile_args(team: int, resume_args: list[str], *, ops_dir: Path | None = None) -> list[str]:
+    args = farm_profile_args(team, resume_args)
+    if args == ["--hollow"] and hollow_circuit_open(ops_dir or OPS):
+        _emit("[HOLLOW_FALLBACK] 今日空洞试验 1~2 层连续失败，1 队回退全员常规编队")
+        return []
+    return args
 
 
 def next_launch(s, *, run_dir=None):
@@ -263,7 +297,7 @@ def start_for_starlight(state, summary):
                          wait_reason=f"星芒不足转困五: {summary.get('error_detail')}"[:200]))
     farm = shlex.join([str(loop.wd.PY), "-u", str(loop.wd.RUNNER_SCRIPT),
                        "--mode", "farm_hard", "--team", str(team), "--starlight-preset", "value",
-                       *farm_profile_args(team, []),
+                       *_effective_farm_profile_args(team, []),
                        "--min-modules", "10", "--max-minutes", "120", "--out-dir", str(run_dir)])
     # The chain reviews each finished farm and launches the next rotation or the 15F push.
     chain = shlex.join([str(loop.wd.PY), "-u", "-m", "scripts.ops.farm_chain", "--after", str(run_dir)])
@@ -453,7 +487,7 @@ def follow(run_dir, stamp):
                         str(team),
                         "--starlight-preset",
                         "value",
-                        *farm_profile_args(team, resume_args),
+                        *_effective_farm_profile_args(team, resume_args),
                         *resume_args,
                         "--min-modules",
                         "10",

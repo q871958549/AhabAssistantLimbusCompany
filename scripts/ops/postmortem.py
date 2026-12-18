@@ -71,7 +71,12 @@ def main(argv: list[str] | None = None) -> int:
     if proposal.get("proposal_path") and not args.dry_run and getattr(args, "apply", True):
         try:
             gate_res = PolicyGate(memory_path=args.memory_path).apply(Path(proposal["proposal_path"]))
-            gate_status = f"applied:v{gate_res['version']}" if gate_res.get("accepted") else "rejected"
+            if gate_res.get("noop"):
+                gate_status = f"noop:v{gate_res['version']}"
+            elif gate_res.get("accepted"):
+                gate_status = f"applied:v{gate_res['version']}"
+            else:
+                gate_status = "rejected"
             if gate_res.get("proposal_dest"):
                 proposal_path = gate_res["proposal_dest"]
         except Exception as exc:

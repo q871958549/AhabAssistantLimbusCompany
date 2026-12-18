@@ -543,6 +543,40 @@ class PolicyGate:
         shutil.move(str(prop_path), str(dest))
         return str(dest)
 
+    def _noop_apply(
+        self,
+        prop_path: Path | None,
+        pre_version: int,
+        proposal: dict[str, Any],
+        dropped_keys: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        gate_res: dict[str, Any] = {
+            "passed": True,
+            "violations": [],
+            "reason": "no_effective_override_changes",
+            "memory_path": str(self.memory_path),
+        }
+        dest = self._move_proposal_file(prop_path, accepted=True)
+        self._append_ledger(
+            {
+                "event": "noop",
+                "version": pre_version,
+                "run_id": proposal.get("run_id"),
+                "reason": "no_effective_override_changes",
+                "dropped_keys": dropped_keys,
+                "proposal_dest": dest,
+            }
+        )
+        return {
+            "accepted": True,
+            "noop": True,
+            "version": pre_version,
+            "snapshot": None,
+            "proposal_dest": dest,
+            "dropped_keys": dropped_keys,
+            "gate": gate_res,
+        }
+
     def apply(self, proposal_path_or_dict: Path | str | dict[str, Any]) -> dict[str, Any]:
         """快照当前记忆、合并提案权重、运行离线回放门禁；通过则落版，失败则恢复原记忆。"""
         prop_path: Path | None = None
@@ -596,9 +630,21 @@ class PolicyGate:
                     "gate": gate_res,
                 }
 
+            if surviving_count == 0:
+                return self._noop_apply(prop_path, pre_version, proposal, dropped_keys)
+
             try:
                 merged_mem = _merge_clamped_overrides(self.memory_path, filtered_proposal)
                 candidate_memory = load_learned_memory(self.memory_path)
+                if (
+                    candidate_memory.get("pack_danger_overrides") == pre_memory.get("pack_danger_overrides")
+                    and candidate_memory.get("trial_keyword_overrides") == pre_memory.get("trial_keyword_overrides")
+                ):
+                    if had_memory_file and pre_bytes is not None:
+                        self.memory_path.write_bytes(pre_bytes)
+                    elif not had_memory_file:
+                        self.memory_path.unlink(missing_ok=True)
+                    return self._noop_apply(prop_path, pre_version, proposal, dropped_keys)
                 gate_res = self._run_replay_gate(candidate_memory, baseline_memory=pre_memory)
             except Exception as exc:
                 if had_memory_file and pre_bytes is not None:

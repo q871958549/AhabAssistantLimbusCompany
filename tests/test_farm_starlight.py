@@ -1,6 +1,8 @@
 """Starlight-denied 15F runs divert to the five-floor farm instead of stalling."""
 
 import shlex
+import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -180,3 +182,82 @@ def test_failed_relaunch_keeps_state_unchanged(monkeypatch, tmp_path):
     loop.save_state(state)
     assert not farm.start_for_starlight(state, DENIED)
     assert loop.load_state() == state and calls == []
+
+
+def test_hollow_circuit_breaker_falls_back_after_two_early_failures(monkeypatch, tmp_path):
+    ops = tmp_path / "ops"
+    ops.mkdir()
+    marker = tmp_path / ".config" / "aalc" / "hollow-farm.enabled"
+    marker.parent.mkdir(parents=True)
+    marker.write_text("1", encoding="utf-8")
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+    today = time.strftime("%Y%m%d")
+    assert farm._effective_farm_profile_args(1, [], ops_dir=ops) == ["--hollow"]
+
+    write_json(
+        ops / f"farm_{today}_100000" / "cycle_summary.json",
+        {"team": 1, "farm_profile": "hollow", "formation_number": 9, "outcome": "hopeless_forfeit_failed", "max_floor": 1},
+    )
+    assert not farm.hollow_circuit_open(ops)
+    assert farm._effective_farm_profile_args(1, [], ops_dir=ops) == ["--hollow"]
+
+    write_json(
+        ops / f"farm_{today}_110000" / "cycle_summary.json",
+        {"team": 1, "farm_profile": "hollow", "formation_number": 9, "outcome": "hollow_unverified", "max_floor": 2},
+    )
+    assert farm.hollow_circuit_open(ops)
+    assert farm._effective_farm_profile_args(1, [], ops_dir=ops) == []
+    assert farm.farm_profile_args(1, []) == ["--hollow"]
+
+    # start_for_starlight obeys the circuit breaker automatically when diverting to team 1.
+    calls = _setup(monkeypatch, ops, latest_team=2)
+    assert farm.start_for_starlight(dict(phase="RUNNING", run_dir=str(ops / "run_x")), DENIED)
+    assert "--hollow" not in calls[0][-1]
+
+    # A newer clean completion resets the streak.
+    write_json(
+        ops / f"farm_{today}_120000" / "cycle_summary.json",
+        {"team": 1, "farm_profile": "hollow", "formation_number": 9, "outcome": "completed", "max_floor": 5},
+    )
+    assert not farm.hollow_circuit_open(ops)
+    assert farm._effective_farm_profile_args(1, [], ops_dir=ops) == ["--hollow"]
+
+
+def test_spawn_postmortem_prefers_systemd_run_outside_pytest_and_falls_back(monkeypatch, tmp_path):
+    from scripts.ops import run_mirror_cycle
+
+    out_dir = tmp_path / "farm_20261218_160000"
+    out_dir.mkdir()
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.setattr(run_mirror_cycle.shutil, "which", lambda cmd: "/usr/bin/systemd-run" if cmd == "systemd-run" else None)
+
+    run_calls = []
+    monkeypatch.setattr(
+        run_mirror_cycle.subprocess,
+        "run",
+        lambda cmd, **kw: run_calls.append((cmd, kw)) or SimpleNamespace(returncode=0, stderr=""),
+    )
+    monkeypatch.setattr(run_mirror_cycle.subprocess, "Popen", lambda *a, **kw: pytest.fail("Popen should not run"))
+
+    run_mirror_cycle._spawn_postmortem(out_dir)
+    assert len(run_calls) == 1
+    cmd = run_calls[0][0]
+    assert cmd[:4] == ["systemd-run", "--user", "--collect", "--quiet"]
+    assert "--unit=aalc-postmortem-farm_20261218_160000" in cmd
+    assert "postmortem.py" in cmd[-1]
+
+    popen_calls = []
+    monkeypatch.setattr(
+        run_mirror_cycle.subprocess,
+        "run",
+        lambda cmd, **kw: SimpleNamespace(returncode=1, stderr="unit failed"),
+    )
+    monkeypatch.setattr(
+        run_mirror_cycle.subprocess,
+        "Popen",
+        lambda cmd, **kw: popen_calls.append((cmd, kw)) or SimpleNamespace(pid=99),
+    )
+    run_mirror_cycle._spawn_postmortem(out_dir)
+    assert len(popen_calls) == 1
+    assert popen_calls[0][1]["start_new_session"] is True

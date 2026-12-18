@@ -367,3 +367,62 @@ def test_rejects_when_all_proposed_overrides_are_dropped(tmp_path: Path) -> None
     assert (tmp_path / "recordings" / "proposals" / "rejected" / "only_safe.json").is_file()
     assert res["dropped_keys"][0]["key"] == "经验记忆"
     assert res["dropped_keys"][0]["reason"] == "safe_pack_protected"
+
+
+def test_apply_empty_or_zero_delta_proposal_is_noop_without_version_bump(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    mem_path = tmp_path / "recordings" / "learned_memory.json"
+    mem = load_learned_memory(mem_path)
+    mem["pack_danger_overrides"]["切磋"] = 15.0
+    save_learned_memory(mem, mem_path)
+
+    gate = PolicyGate(
+        memory_path=mem_path,
+        replay_runner=lambda: pytest.fail("replay gate must not run for no-op proposals"),
+    )
+
+    empty_prop = _write_proposal(tmp_path / "recordings" / "proposals" / "empty.json")
+    res_empty = gate.apply(empty_prop)
+    assert res_empty["accepted"] is True
+    assert res_empty["noop"] is True
+    assert res_empty["version"] == 1
+    assert res_empty["snapshot"] is None
+    assert gate.status()["current_version"] == 1
+    assert (tmp_path / "recordings" / "proposals" / "applied" / "empty.json").is_file()
+
+    zero_delta_prop = _write_proposal(
+        tmp_path / "recordings" / "proposals" / "same.json",
+        pack_overrides={"切磋": 15.0},
+    )
+    res_same = gate.apply(zero_delta_prop)
+    assert res_same["accepted"] is True
+    assert res_same["noop"] is True
+    assert res_same["version"] == 1
+    assert res_same["snapshot"] is None
+    assert gate.status()["current_version"] == 1
+    assert load_learned_memory(mem_path)["pack_danger_overrides"] == {"切磋": 15.0}
+
+    ledger_rows = [json.loads(line) for line in gate.ledger_path.read_text(encoding="utf-8").splitlines()]
+    assert [r for r in ledger_rows if r["event"] == "noop"] != []
+
+    run_dir = _write_run_dir(
+        tmp_path / "run_noop",
+        {"mode": "farm_hard", "max_floor": 5, "outcome": "completed", "telemetry": {"casualties": 0}},
+    )
+    noop_json = json.dumps(
+        {
+            "diagnosis": "无需调整",
+            "root_causes": ["环境稳定"],
+            "pack_danger_overrides": {},
+            "trial_keyword_overrides": {},
+            "notes": ["继续观察"],
+        },
+        ensure_ascii=False,
+    )
+    monkeypatch.setattr(LocalLLMClient, "chat", lambda self, *a, **kw: noop_json)
+    rc = postmortem_cli.main(["--run-dir", str(run_dir), "--memory-path", str(mem_path)])
+    assert rc == 0
+    assert "gate=noop:v1" in capsys.readouterr().out
+    assert gate.status()["current_version"] == 1
+
