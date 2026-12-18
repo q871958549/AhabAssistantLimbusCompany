@@ -52,7 +52,7 @@ _BRACKET_TAG_RE = re.compile(r"\[([A-Za-z][A-Za-z0-9_]*)\]")
 
 _TAG_ZH_HINTS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("烧伤", ("[Combustion]", "烧伤", "灼伤")),
-    ("流血", ("[Laceration]", "流血")),
+    ("流血", ("[Laceration]", "[Bleeding]", "流血")),
     ("震颤", ("[Vibration]", "震颤")),
     ("破裂", ("[Burst]", "破裂")),
     ("沉沦", ("[Sinking]", "沉沦")),
@@ -61,6 +61,19 @@ _TAG_ZH_HINTS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("理智", ("理智", "精神")),
     ("体力", ("体力", "生命")),
     ("拼点", ("拼点", "威力")),
+    ("斩击", ("斩击",)),
+    ("突刺", ("突刺",)),
+    ("打击", ("打击",)),
+    ("傲慢", ("傲慢",)),
+    ("暴怒", ("暴怒",)),
+    ("色欲", ("色欲",)),
+    ("怠惰", ("怠惰",)),
+    ("暴食", ("暴食",)),
+    ("忧郁", ("忧郁",)),
+    ("嫉妒", ("嫉妒",)),
+    ("反击", ("反击",)),
+    ("闪避", ("闪避",)),
+    ("防御", ("防御", "守备")),
 )
 
 
@@ -375,8 +388,90 @@ def _parse_events(lang_dir: Path) -> list[dict[str, Any]]:
     return list(records_by_id.values())
 
 
+def _format_personality_skill(item: dict[str, Any]) -> tuple[str, str, str] | None:
+    """提取单条人格技能最高同步等级的描述与硬币效果，按前缀归属到人格 ID。"""
+    sid = str(item.get("id") or "").strip()
+    if len(sid) < 3:
+        return None
+    pid = sid[:-2]
+
+    levels = item.get("levelList")
+    best: dict[str, Any] = item
+    if isinstance(levels, list):
+        dict_levels = [lvl for lvl in levels if isinstance(lvl, dict)]
+        if dict_levels:
+            numeric = [
+                (float(lvl["level"]), idx, lvl)
+                for idx, lvl in enumerate(dict_levels)
+                if isinstance(lvl.get("level"), (int, float)) and not isinstance(lvl.get("level"), bool)
+            ]
+            best = max(numeric, key=lambda row: (row[0], row[1]))[2] if numeric else dict_levels[-1]
+
+    sname = _clean_text(best.get("name"))
+    sdesc = _clean_text(best.get("desc"))
+    coin_parts: list[str] = []
+    coin_list = best.get("coinlist")
+    if isinstance(coin_list, list):
+        for c_idx, coin in enumerate(coin_list, start=1):
+            if not isinstance(coin, dict) or not isinstance(coin.get("coindescs"), list):
+                continue
+            descs = [
+                text
+                for cd in coin["coindescs"]
+                if isinstance(cd, dict) and (text := _clean_text(cd.get("desc")))
+            ]
+            if descs:
+                coin_parts.append(f"[硬币{c_idx}] " + "；".join(descs))
+
+    parts = [p for p in [sdesc, *coin_parts] if p]
+    if not sname and not parts:
+        return None
+    header = f"技能{sid[-2:]} {sname}".strip() if sname else f"技能{sid[-2:]}"
+    line = f"{header}: {' | '.join(parts)}" if parts else header
+    return pid, sid, line
+
+
+def _load_personality_skills(lang_dir: Path) -> dict[str, list[str]]:
+    """从 Skills_personality*.json 读取所有人格技能，按人格 ID 分组并去重。"""
+    grouped: dict[str, dict[str, str]] = {}
+    for path in sorted(lang_dir.glob("Skills_personality*.json")):
+        for item in _iter_data_list(path):
+            parsed = _format_personality_skill(item)
+            if parsed is None:
+                continue
+            pid, sid, line = parsed
+            grouped.setdefault(pid, {})[sid] = line
+    return {pid: [line for _, line in sorted(entries.items())] for pid, entries in grouped.items()}
+
+
+def _load_personality_passives(lang_dir: Path, valid_pids: set[str]) -> dict[str, list[str]]:
+    """从人格相关 Passive*.json 提取战斗被动与支援被动，过滤敌方/异想体被动。"""
+    grouped: dict[str, dict[str, str]] = {}
+    for path in sorted(lang_dir.glob("Passive*.json")):
+        lower_name = path.name.lower()
+        if any(skip in lower_name for skip in ("abnormality", "ego", "bossraid")):
+            continue
+        for item in _iter_data_list(path):
+            raw_id = str(item.get("id") or "").strip()
+            if len(raw_id) < 3:
+                continue
+            pid = raw_id[:-2]
+            if pid not in valid_pids:
+                continue
+            pname = _clean_text(item.get("name"))
+            pdesc = _clean_text(item.get("desc"))
+            if not pname and not pdesc:
+                continue
+            suf = raw_id[-2:]
+            label = "支援被动" if suf.isdigit() and int(suf) >= 20 else "战斗被动"
+            header = f"{label} {pname}".strip()
+            line = f"{header}: {pdesc}" if pdesc else header
+            grouped.setdefault(pid, {})[raw_id] = line
+    return {pid: [line for _, line in sorted(entries.items())] for pid, entries in grouped.items()}
+
+
 def _parse_identities(lang_dir: Path) -> list[dict[str, Any]]:
-    records_by_id: dict[str, dict[str, Any]] = {}
+    base_entries: dict[str, tuple[str, str, str, str]] = {}
     for path in sorted(lang_dir.glob("Personalities*.json")):
         for item in _iter_data_list(path):
             raw_id = item.get("id")
@@ -388,15 +483,32 @@ def _parse_identities(lang_dir: Path) -> list[dict[str, Any]]:
             name_with_title = _clean_text(item.get("nameWithTitle")).replace("\n", " ")
             desc = _clean_text(item.get("desc"))
             display_name = f"{title} {base_name}".strip() if title else base_name
-            text = "\n".join(p for p in [display_name, desc] if p)
-            records_by_id[pid] = {
+            base_entries[pid] = (display_name, base_name, name_with_title, desc)
+
+    skills_by_pid = _load_personality_skills(lang_dir)
+    passives_by_pid = _load_personality_passives(lang_dir, set(base_entries))
+    records: list[dict[str, Any]] = []
+    for pid, (display_name, base_name, name_with_title, desc) in base_entries.items():
+        text = "\n".join(
+            p
+            for p in [
+                display_name,
+                desc,
+                *skills_by_pid.get(pid, ()),
+                *passives_by_pid.get(pid, ()),
+            ]
+            if p
+        )
+        records.append(
+            {
                 "kind": "identity",
                 "id": pid,
                 "name": display_name,
                 "text": text,
                 "keywords": _extract_keywords(text, ("人格", base_name, name_with_title)),
             }
-    return list(records_by_id.values())
+        )
+    return records
 
 
 def _parse_statuses(lang_dir: Path) -> list[dict[str, Any]]:

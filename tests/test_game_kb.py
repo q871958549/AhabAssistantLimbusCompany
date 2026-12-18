@@ -267,3 +267,81 @@ def test_build_real_game_kb_into_tmp(tmp_path: Path) -> None:
     with kb:
         assert len(kb.search("血雾", kinds=["ego_gift"], limit=3)) > 0
         assert kb.lookup_event("炸鸡对决") is not None
+        identities = kb.search("呼吸", kinds=["identity"], limit=5)
+        assert len(identities) > 0
+        assert any("技能" in item["text"] for item in identities)
+
+
+def test_identity_enrichment_with_skills_and_passives(tmp_path: Path) -> None:
+    lang_dir = _create_synthetic_lang_dir(tmp_path)
+    _write_json(
+        lang_dir / "Personalities.json",
+        {
+            "dataList": [
+                {"id": 10105, "title": "臼齿事务所\n收尾人", "name": "李箱", "nameWithTitle": "李箱", "desc": "李箱的第5人格"},
+            ]
+        },
+    )
+    _write_json(
+        lang_dir / "Skills_personality-01.json",
+        {
+            "dataList": [
+                {
+                    "id": 1010501,
+                    "levelList": [
+                        {
+                            "level": 1,
+                            "name": "旧版沉着冷静",
+                            "desc": "一破旧文案不应入选",
+                            "coinlist": [{"coindescs": [{"desc": "一破硬币"}]}],
+                        },
+                        {
+                            "level": 4,
+                            "name": "沉着冷静",
+                            "desc": "若本技能被丢弃，则对自身施加4层[Vibration]",
+                            "coinlist": [
+                                {},
+                                {"coindescs": [{"desc": "[OnSucceedAttack] 对目标施加2层震颤"}]},
+                            ],
+                        },
+                    ],
+                },
+            ]
+        },
+    )
+    _write_json(
+        lang_dir / "Passives.json",
+        {
+            "dataList": [
+                {"id": 1010501, "name": "全力工作", "desc": "回合开始时获得强壮与傲慢增益"},
+                {"id": 1010521, "name": "饮酒作乐", "desc": "后备支援：体力最低的友方获得震颤层数"},
+                {"id": 9018101, "name": "无关敌方被动", "desc": "不应混入人格文本"},
+            ]
+        },
+    )
+    _write_json(
+        lang_dir / "Passives_Abnormality-test.json",
+        {"dataList": [{"id": 1010599, "name": "异想体被动", "desc": "不应被录入"}]},
+    )
+
+    out_db = tmp_path / "enriched_kb.sqlite"
+    build_game_kb(lang_dir=lang_dir, out_path=out_db)
+    kb = GameKB.load(out_db)
+    assert kb is not None
+    with kb:
+        rec = kb.get("identity", "臼齿事务所 收尾人 李箱")
+        assert rec is not None
+        assert "技能01 沉着冷静" in rec["text"]
+        assert "对自身施加4层[Vibration]" in rec["text"]
+        assert "[硬币2] [OnSucceedAttack] 对目标施加2层震颤" in rec["text"]
+        assert "战斗被动 全力工作" in rec["text"]
+        assert "支援被动 饮酒作乐" in rec["text"]
+        assert "一破旧文案不应入选" not in rec["text"]
+        assert "无关敌方被动" not in rec["text"]
+        assert "异想体被动" not in rec["text"]
+        assert "震颤" in rec["keywords"]
+        assert "傲慢" in rec["keywords"]
+
+        hits = kb.search("震颤", kinds=["identity"], limit=3)
+        assert hits and hits[0]["id"] == "10105"
+
