@@ -728,10 +728,15 @@ def _display_socket_path(display: str) -> Path:
     return Path(f"/tmp/.X11-unix/X{num}")
 
 
+DEDICATED_BLEED_CHARGE_FORMATION = 2
+DEDICATED_CHARGE_TREMOR_FORMATION = 3
+DEDICATED_BLEED_CHARGE_ORDER = [12, 3, 6, 7, 10, 2, 1, 8, 11, 5, 9, 4]
+DEDICATED_CHARGE_TREMOR_ORDER = [3, 7, 2, 1, 11, 8, 5, 9, 4, 10, 12, 6]
+
+
 def _configure_mirror_team(base_team: Any, team_num: int, mode: str, *, hollow: bool = False) -> Any:
-    """Apply Mirror-only overrides to a private copy. Dailies reuse the original teams."""
+    """Apply Mirror-only overrides to a private copy, never touching Formation #1."""
     team = base_team.model_copy(deep=True)
-    team.team_number = team_num
     if hollow:
         if (mode, team_num) != ("farm_hard", 1):
             raise ValueError("空洞试跑只适用困五第一轮换位")
@@ -750,17 +755,32 @@ def _configure_mirror_team(base_team: Any, team_num: int, mode: str, *, hollow: 
         team.only_aggressive_fuse = team.only_system_fuse = False
         team.do_not_system_fuse = True
     elif team_num == 2:
+        # Row 2 (流血·镜像迷宫): Bleed 5 + Charge 5 Dual Tier-4 (15F push & Hard-5 A)
+        team.team_number = DEDICATED_BLEED_CHARGE_FORMATION
+        team.remark_name = ""
         team.team_system = team.opening_items_system = 1  # Bleed
+        team.opening_items = True
         team.second_system = True
-        team.second_system_select = 7  # Slash on the legacy farm team
-        if mode == "endless_15f":
-            team.second_system_select = 6  # Charge
-            team.second_system_setting = 1  # Collect both recipes from the first floor.
-            team.only_aggressive_fuse = team.do_not_system_fuse = False
+        team.second_system_select = 6  # Charge
+        team.second_system_setting = 1
+        team.only_aggressive_fuse = team.do_not_system_fuse = False
         team.sinners_be_select = 12
         team.chosen_sinners = [1] * 12
-        # Ryoshu, the four Le Rouge members, Faust, Hong Lu.
-        team.sinner_order = [11, 6, 8, 1, 10, 7, 3, 5, 12, 2, 9, 4]
+        team.sinner_order = list(DEDICATED_BLEED_CHARGE_ORDER)
+        team.defense_for_solo = False
+    else:
+        # Row 3 (编队 #4): Charge 5 + Tremor 5 Dual Tier-4 (Hard-5 B; never touches Row 1)
+        team.team_number = DEDICATED_CHARGE_TREMOR_FORMATION
+        team.remark_name = ""
+        team.team_system = team.opening_items_system = 6  # Charge
+        team.opening_items = True
+        team.second_system = True
+        team.second_system_select = 2  # Tremor
+        team.second_system_setting = 1
+        team.only_aggressive_fuse = team.do_not_system_fuse = False
+        team.sinners_be_select = 12
+        team.chosen_sinners = [1] * 12
+        team.sinner_order = list(DEDICATED_CHARGE_TREMOR_ORDER)
         team.defense_for_solo = False
     team.second_system_action = [1, 1, 1, 1]
     team.aggressive_save_systems = True

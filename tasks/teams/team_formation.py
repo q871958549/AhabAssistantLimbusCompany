@@ -524,6 +524,37 @@ def check_team():
         return False
 
 
+def _dismiss_team_code_modal() -> None:
+    """Best-effort close of any open team-code modal back to the Team Formation screen."""
+    for _ in range(3):
+        shot = auto.take_screenshot()
+        if auto.find_element("teams/team_code_assets.png"):
+            break
+        if auto.click_element("teams/team_code_cancel_button_assets.png"):
+            sleep(0.4)
+            continue
+        close_pos = _find_close_team_code_button(shot)
+        if close_pos is not None:
+            auto.mouse_click(close_pos[0], close_pos[1])
+            sleep(0.5)
+            continue
+        if hasattr(auto, "key_press"):
+            auto.key_press("esc")
+        sleep(0.5)
+
+
+def _save_load_code_diag() -> None:
+    """Save best-effort diagnostic frame when loading a team code fails."""
+    try:
+        shot = getattr(auto, "screenshot", None) or auto.take_screenshot()
+        if shot is not None and hasattr(shot, "save"):
+            diag_path = os.path.join("logs", "ops", "load_code_diag.png")
+            os.makedirs(os.path.dirname(diag_path), exist_ok=True)
+            shot.save(diag_path)
+    except Exception:
+        pass
+
+
 @begin_and_finish_time_log(task_name="加载编队码")
 def load_team_code_in_game(team_code: str) -> bool:
     """在游戏中加载编队码
@@ -535,51 +566,67 @@ def load_team_code_in_game(team_code: str) -> bool:
         成功返回 True，失败返回 False
     """
     # 验证当前在队伍选择界面
-    if not auto.find_element("mirror/road_to_mir/select_team_confirm_assets.png"):
+    if not (
+        auto.find_element("teams/team_code_assets.png")
+        or auto.find_element("mirror/road_to_mir/select_team_confirm_assets.png")
+    ):
         log.warning("未在队伍选择界面，跳过编队码加载")
         return False
 
     # 最多重试3次
     max_retries = 3
     for _ in range(1, max_retries + 1):
-        # 截图
         while auto.take_screenshot() is None:
             continue
 
-        # 点击队伍代码按钮
-        auto.click_element("teams/team_code_assets.png")
-        sleep(1)
+        if not auto.click_element("teams/team_code_assets.png"):
+            continue
+        sleep(0.8)
 
-        # 查找并点击加载编队码按钮
-        auto.click_element("teams/load_team_code_button_assets.png", take_screenshot=True)
-        sleep(1)
+        shot = auto.take_screenshot()
+        clicked_load = bool(auto.click_element("teams/load_team_code_button_assets.png"))
+        if not clicked_load:
+            load_pos = _find_load_team_code_button(shot)
+            if load_pos is not None:
+                auto.mouse_click(load_pos[0], load_pos[1])
+                clicked_load = True
+        if not clicked_load:
+            _dismiss_team_code_modal()
+            continue
+        sleep(0.8)
 
-        # 查找根据取消按钮判断输入框是否出现
-        if not auto.find_element("teams/team_code_cancel_button_assets.png", take_screenshot=True):
-            # 尝试点击取消按钮返回
-            auto.mouse_click_blank()
-            sleep(1)
+        shot = auto.take_screenshot()
+        input_open = bool(
+            auto.find_element("teams/team_code_cancel_button_assets.png")
+            or _find_close_team_code_button(shot)
+            or _find_confirm_team_code_button(shot)
+        )
+        if not input_open:
+            _dismiss_team_code_modal()
             continue
 
-        # 使用 input_text(text) 直接输入编队码
         auto.input_text(team_code)
-        sleep(0.5)  # 等待输入完成
+        sleep(0.5)
 
-        # 点击确认按钮，最多重试 3 次
         for _ in range(3):
             if auto.click_element("teams/team_code_confirm_button_assets.png", take_screenshot=True):
-                sleep(1)
+                sleep(0.8)
+                continue
+            shot = getattr(auto, "screenshot", None)
+            confirm_pos = _find_confirm_team_code_button(shot)
+            if confirm_pos is not None:
+                auto.mouse_click(confirm_pos[0], confirm_pos[1])
+                sleep(0.8)
             else:
                 break
 
-        # 验证返回队伍选择界面
         if auto.find_element("teams/team_code_assets.png", take_screenshot=True):
             return True
-        else:
-            auto.click_element("teams/team_code_cancel_button_assets.png")
-            sleep(1)
+        _save_load_code_diag()
+        _dismiss_team_code_modal()
 
-    auto.mouse_click(100, 100)  # 点击左上角关闭
+    _save_load_code_diag()
+    _dismiss_team_code_modal()
     log.warning(f"加载编队码失败，已重试{max_retries}次: {team_code}")
     return False
 
@@ -589,6 +636,10 @@ _COPY_PREFERRED_WORDS = ("复制编队码", "复制队伍码", "copyloadout", "c
 _CLOSE_FORBIDDEN_WORDS = ("放弃", "abandon", "删除", "delete", "重置", "reset", "加载", "载入", "load", "复制", "copy")
 _CLOSE_LABELS = ("关闭", "close", "取消", "cancel")
 _CLOSE_PREFERRED_WORDS = ("关闭", "close")
+_LOAD_LABELS = ("载入编队码", "加载编队码", "loadloadout", "loadcode", "载入", "加载", "load")
+_LOAD_FORBIDDEN_WORDS = ("复制", "copy", "关闭", "close", "取消", "cancel", "放弃", "abandon", "删除", "delete", "重置", "reset")
+_CONFIRM_LABELS = ("确认", "确定", "载入", "加载", "confirm", "ok", "load")
+_CONFIRM_FORBIDDEN_WORDS = ("取消", "cancel", "关闭", "close", "放弃", "abandon", "复制", "copy", "删除", "delete", "重置", "reset")
 
 
 def _read_x11_clipboard(display: str) -> str | None:
@@ -664,21 +715,29 @@ def _ocr_text_centers(screenshot: Any) -> tuple[int, int, list[tuple[str, float,
     return w, h, items
 
 
-def _find_copy_team_code_button(screenshot: Any) -> tuple[int, int] | None:
-    """Locate the Copy Loadout Code button inside the center team-code dialog via OCR."""
+def _find_modal_ocr_button(
+    screenshot: Any,
+    *,
+    include_any: tuple[str, ...],
+    prefer_any: tuple[str, ...],
+    forbid_any: tuple[str, ...],
+    x_bounds: tuple[float, float] = (0.15, 0.85),
+    y_bounds: tuple[float, float] = (0.15, 0.85),
+) -> tuple[int, int] | None:
+    """Locate a modal action button inside bounded screen ratios via OCR."""
     parsed = _ocr_text_centers(screenshot)
     if parsed is None:
         return None
     w, h, items = parsed
     candidates: list[tuple[int, int, int]] = []
     for lowered, cx, cy in items:
-        if any(bad in lowered for bad in _COPY_FORBIDDEN_WORDS):
+        if any(bad in lowered for bad in forbid_any):
             continue
-        if "复制" not in lowered and "copy" not in lowered:
+        if not any(tok in lowered for tok in include_any):
             continue
-        if not (0.15 * w <= cx <= 0.85 * w and 0.15 * h <= cy <= 0.85 * h):
+        if not (x_bounds[0] * w <= cx <= x_bounds[1] * w and y_bounds[0] * h <= cy <= y_bounds[1] * h):
             continue
-        prio = 2 if any(pref in lowered for pref in _COPY_PREFERRED_WORDS) else 1
+        prio = 2 if any(pref in lowered for pref in prefer_any) else 1
         candidates.append((prio, round(cx), round(cy)))
 
     if not candidates:
@@ -686,30 +745,50 @@ def _find_copy_team_code_button(screenshot: Any) -> tuple[int, int] | None:
     candidates.sort(key=lambda item: -item[0])
     _, best_x, best_y = candidates[0]
     return best_x, best_y
+
+
+def _find_copy_team_code_button(screenshot: Any) -> tuple[int, int] | None:
+    """Locate the Copy Loadout Code button inside the center team-code dialog via OCR."""
+    return _find_modal_ocr_button(
+        screenshot,
+        include_any=("复制", "copy"),
+        prefer_any=_COPY_PREFERRED_WORDS,
+        forbid_any=_COPY_FORBIDDEN_WORDS,
+    )
+
+
+def _find_load_team_code_button(screenshot: Any) -> tuple[int, int] | None:
+    """Locate the Load Loadout Code button inside the center team-code dialog via OCR."""
+    return _find_modal_ocr_button(
+        screenshot,
+        include_any=_LOAD_LABELS,
+        prefer_any=("载入编队码", "加载编队码", "loadloadout", "loadcode"),
+        forbid_any=_LOAD_FORBIDDEN_WORDS,
+    )
+
+
+def _find_confirm_team_code_button(screenshot: Any) -> tuple[int, int] | None:
+    """Locate the Confirm/Load button inside the lower-center team-code input dialog via OCR."""
+    return _find_modal_ocr_button(
+        screenshot,
+        include_any=_CONFIRM_LABELS,
+        prefer_any=("确认", "确定", "confirm", "ok"),
+        forbid_any=_CONFIRM_FORBIDDEN_WORDS,
+        x_bounds=(0.25, 0.85),
+        y_bounds=(0.50, 0.85),
+    )
 
 
 def _find_close_team_code_button(screenshot: Any) -> tuple[int, int] | None:
     """Locate the Close/Cancel button inside the lower-center team-code modal via OCR."""
-    parsed = _ocr_text_centers(screenshot)
-    if parsed is None:
-        return None
-    w, h, items = parsed
-    candidates: list[tuple[int, int, int]] = []
-    for lowered, cx, cy in items:
-        if any(bad in lowered for bad in _CLOSE_FORBIDDEN_WORDS):
-            continue
-        if not any(lbl in lowered for lbl in _CLOSE_LABELS):
-            continue
-        if not (0.25 * w <= cx <= 0.75 * w and 0.55 * h <= cy <= 0.85 * h):
-            continue
-        prio = 2 if any(pref in lowered for pref in _CLOSE_PREFERRED_WORDS) else 1
-        candidates.append((prio, round(cx), round(cy)))
-
-    if not candidates:
-        return None
-    candidates.sort(key=lambda item: -item[0])
-    _, best_x, best_y = candidates[0]
-    return best_x, best_y
+    return _find_modal_ocr_button(
+        screenshot,
+        include_any=_CLOSE_LABELS,
+        prefer_any=_CLOSE_PREFERRED_WORDS,
+        forbid_any=_CLOSE_FORBIDDEN_WORDS,
+        x_bounds=(0.25, 0.75),
+        y_bounds=(0.55, 0.85),
+    )
 
 
 @begin_and_finish_time_log(task_name="采集编队码")
@@ -764,21 +843,7 @@ def capture_team_code_in_game(
             log.warning("剪贴板中未获取到有效的 560 位编队码")
             return None
         finally:
-            for _ in range(3):
-                shot = auto.take_screenshot()
-                if auto.find_element("teams/team_code_assets.png"):
-                    break
-                if auto.click_element("teams/team_code_cancel_button_assets.png"):
-                    sleep(0.4)
-                    continue
-                close_pos = _find_close_team_code_button(shot)
-                if close_pos is not None:
-                    auto.mouse_click(close_pos[0], close_pos[1])
-                    sleep(0.5)
-                    continue
-                if hasattr(auto, "key_press"):
-                    auto.key_press("esc")
-                sleep(0.5)
+            _dismiss_team_code_modal()
     except Exception as exc:
         log.warning(f"自动采集编队码异常（已忽略）: {exc}")
         return None

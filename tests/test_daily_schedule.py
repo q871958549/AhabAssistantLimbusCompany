@@ -541,6 +541,10 @@ def test_full_scheduled_path_verifies_lobby_and_retries_only_unfinished_steps(en
     if failed_at == "after_thread":
         assert env.calls[-2:] == ["rewards", "convert"]
     assert daily.DailyPlan().data["stamina"] == 12 and state.modules == 100
+    assert cfg.config.daily_teams == 4
+    assert all(getattr(cfg.config, f"EXP_day_{suffix}") == 4 for suffix in ("1_2", "3_4", "5_6", "7"))
+    assert all(getattr(cfg.config, f"thread_day_{day}") == 4 for day in range(1, 8))
+    assert cfg.config.daily_sinner_order == [0, 2, 0, 1, 5, 0, 0, 0, 6, 4, 0, 3]
 
 
 def test_mission_and_mail_failure_are_not_reported_as_complete(monkeypatch):

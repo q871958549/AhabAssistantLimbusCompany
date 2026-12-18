@@ -304,6 +304,24 @@ class LinuxInput(AbstractInput, metaclass=SingletonMeta):
             return
         if not self._window_is_ready():
             return
+        isolated = get_isolated_x11_display()
+        if isolated and isolated != ":0" and shutil.which("xclip"):
+            try:
+                proc = subprocess.run(
+                    ["xclip", "-i", "-selection", "clipboard"],
+                    input=text.encode("utf-8"),
+                    env={**os.environ, "DISPLAY": isolated},
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=2,
+                    check=False,
+                )
+                if proc.returncode == 0:
+                    time.sleep(0.1)
+                    self.backend.hotkey("ctrl", "v")
+                    return
+            except Exception:
+                pass
         try:
             pyperclip.copy(text)
         except Exception:

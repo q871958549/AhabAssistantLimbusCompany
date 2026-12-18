@@ -80,16 +80,46 @@ def _save_diag_screenshot(auto: Any, path: Path) -> None:
         pass
 
 
+def _codes_match(expected: dict[str, Any], actual: dict[str, Any] | None) -> bool:
+    return bool(
+        actual is not None
+        and actual.get("identities") == expected.get("identities")
+        and actual.get("deployment_order") == expected.get("deployment_order")
+        and actual.get("egos") == expected.get("egos")
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="在空闲大厅自动采集并审计指定队伍的编队码")
+    parser = argparse.ArgumentParser(description="在空闲大厅自动采集、写入并审计指定队伍的编队码")
     parser.add_argument("--teams", default="1,2", help="逗号或区间分隔的队伍编号（默认 1,2，如 1-10）")
     parser.add_argument("--display", default=":2", help="隔离 X11 显示器（默认 :2）")
+    parser.add_argument("--apply-slot", type=int, default=None, help="写入编队码的目标槽位（2-40，禁止写入 1 号编队）")
+    parser.add_argument("--code", default=None, help="配合 --apply-slot 使用的 560 位官方编队码")
     args = parser.parse_args(argv)
 
-    teams = _parse_team_specs(args.teams)
-    if not teams:
-        sys.stderr.write("错误: --teams 必须包含 1-40 范围内的有效队号或区间\n")
-        return 1
+    expected_apply: dict[str, Any] | None = None
+    teams: list[int] = []
+    if args.apply_slot is not None or args.code is not None:
+        if args.apply_slot is None or not args.code:
+            sys.stderr.write("错误: --apply-slot 与 --code 必须成对传入\n")
+            return 1
+        if args.apply_slot < 2 or args.apply_slot > 40:
+            if args.apply_slot == 1:
+                sys.stderr.write("拒绝写入 1 号编队（保留给用户自由配置）\n")
+            else:
+                sys.stderr.write("错误: --apply-slot 必须在 2-40 范围内\n")
+            return 1
+        from module.expert import team_data
+
+        expected_apply = team_data.parse_team_code(args.code)
+        if expected_apply is None:
+            sys.stderr.write("错误: 无法解码 --code 传入的 560 位编队码\n")
+            return 1
+    else:
+        teams = _parse_team_specs(args.teams)
+        if not teams:
+            sys.stderr.write("错误: --teams 必须包含 1-40 范围内的有效队号或区间\n")
+            return 1
 
     os.environ["AALC_ISOLATED_DISPLAY"] = args.display
     lock_path = ROOT / "logs" / "ops" / "mirror-runner.lock"
@@ -113,7 +143,11 @@ def main(argv: list[str] | None = None) -> int:
         from module.game_and_screen import screen
         from tasks.base.back_init_menu import back_init_menu
         from tasks.daily.luxcavation import EXP_luxcavation
-        from tasks.teams.team_formation import capture_team_code_in_game, select_battle_team
+        from tasks.teams.team_formation import (
+            capture_team_code_in_game,
+            load_team_code_in_game,
+            select_battle_team,
+        )
         from utils.path_manager import path_manager
 
         # Guarantee capture never writes back to config.yaml on disk.
@@ -149,6 +183,51 @@ def main(argv: list[str] | None = None) -> int:
                 back_init_menu(allow_restart=False)
                 sys.stderr.write("进入经验本选队后未识别到带编队码按钮的界面，已返回大厅\n")
                 return 3
+
+        if expected_apply is not None:
+            slot = int(args.apply_slot)
+            cleaned_code = "".join(str(args.code).split())
+            load_diag = ROOT / "logs" / "ops" / "load_code_diag.png"
+            kb = GameKB.load()
+            try:
+                if not select_battle_team(slot):
+                    _save_diag_screenshot(auto, load_diag)
+                    sys.stderr.write(f"选中目标编队槽位 {slot} 失败\n")
+                    return 5
+                if not load_team_code_in_game(cleaned_code):
+                    _save_diag_screenshot(auto, load_diag)
+                    sys.stderr.write(f"向编队槽位 {slot} 载入编队码失败\n")
+                    return 5
+                auto.take_screenshot()
+                team_label = _read_selected_team_name(auto, cfg)
+                captured = capture_team_code_in_game(display=args.display)
+                actual = team_data.parse_team_code(captured or "")
+                if not _codes_match(expected_apply, actual):
+                    _save_diag_screenshot(auto, load_diag)
+                    sys.stderr.write(f"编队槽位 {slot} 回读校验不一致\n")
+                    return 5
+                saved = team_data.import_team_code_to_roster(
+                    f"team{slot}",
+                    captured,
+                    roster_path=team_data.DEFAULT_ROSTER_PATH,
+                    kb=kb,
+                    notes=team_label,
+                )
+                audit = team_data.analyze_team(
+                    saved["identities"],
+                    deployment_order=saved["deployment_order"],
+                    egos=saved["egos"],
+                    stats_dir=team_data.DEFAULT_COMMUNITY_STATS_DIR,
+                    kb=kb,
+                )
+                entry = {"ok": True, "applied_slot": slot, "in_game_name": team_label, "team": saved, "audit": audit}
+                write_json(ROOT / "logs" / "ops" / f"team{slot}_audit_latest.json", entry)
+                sys.stdout.write(json.dumps(entry, ensure_ascii=False, indent=2) + "\n")
+                return 0
+            finally:
+                if kb is not None:
+                    kb.close()
+                back_init_menu(allow_restart=False)
 
         results: dict[str, Any] = {}
         diag_saved = False

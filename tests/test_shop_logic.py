@@ -3381,12 +3381,17 @@ def test_charge_materials_are_protected_before_bloody_mist(monkeypatch):
     base = SimpleNamespace(second_system_setting=0, second_system_select=7)
     base.model_copy = lambda deep: SimpleNamespace(**vars(base))
     team = _configure_mirror_team(base, 2, "endless_15f")
+    assert team.team_number == 2
     assert team.team_system == team.opening_items_system == 1
     assert team.second_system_select == 6 and team.second_system_setting == 1
     assert team.second_system_action == [1] * 4
-    assert [team.sinner_order.index(i) for i in range(1, 8)] == [3, 9, 6, 11, 7, 1, 5]
-    assert _configure_mirror_team(base, 2, "farm_hard").second_system_select == 7
-    assert _configure_mirror_team(base, 1, "endless_15f").second_system_setting == 0
+    assert [team.sinner_order.index(i) for i in range(1, 7)] == [6, 5, 1, 11, 9, 2]
+    farm2 = _configure_mirror_team(base, 2, "farm_hard")
+    assert farm2.team_number == 2 and farm2.second_system_select == 6 and farm2.second_system_setting == 1
+    rot1 = _configure_mirror_team(base, 1, "endless_15f")
+    assert rot1.team_number == 3 and rot1.team_system == rot1.opening_items_system == 6
+    assert rot1.second_system_select == 2 and rot1.second_system_setting == 1
+    assert _configure_mirror_team(base, 1, "farm_hard").team_number == 3
     assert not hasattr(base, "team_number")
     _, shop, *_ = _load_in_shop(monkeypatch)
     shop.system, shop.second_system_select = "bleed", "charge"

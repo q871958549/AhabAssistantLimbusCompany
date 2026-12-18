@@ -519,3 +519,116 @@ def test_capture_team_codes_helpers_and_flow(tmp_path: Path, monkeypatch) -> Non
     audit_all = json.loads((tmp_path / "logs" / "ops" / "team_audit_latest.json").read_text(encoding="utf-8"))
     assert audit_all["team1"]["ok"] is True
     assert audit_all["team2"] == {"ok": True, "empty": True, "team_number": 2, "in_game_name": ""}
+
+
+def test_isolated_input_text_and_apply_slot_round_trip(tmp_path: Path, monkeypatch, capsys) -> None:
+    import numpy as np
+
+    import module.ocr as ocr_mod
+    from module.automation import auto
+    from module.automation.input_handlers import isolated_x11, linux_input
+    from module.expert import game_kb, team_data
+    from module.game_and_screen import screen
+    from scripts.ops import capture_team_codes as collector
+    from tasks.base import back_init_menu as back_mod
+    from tasks.daily import luxcavation as lux_mod
+    from tasks.teams import team_formation as tf
+    from utils.path_manager import path_manager
+
+    # 1. LinuxInput.input_text writes directly to isolated X11 clipboard and triggers Ctrl+V.
+    handler = object.__new__(linux_input.LinuxInput)
+    monkeypatch.setattr(handler, "_window_is_ready", lambda: True)
+    hotkeys: list[tuple[str, ...]] = []
+    fake_backend = SimpleNamespace(
+        hotkey=lambda *k: hotkeys.append(k),
+        typewrite=lambda _t: (_ for _ in ()).throw(AssertionError("should not typewrite on xclip ok")),
+    )
+    sub_calls: list[tuple[list[str], bytes, str]] = []
+    monkeypatch.setattr(linux_input, "get_isolated_x11_display", lambda: ":2")
+    monkeypatch.setattr(isolated_x11, "get_isolated_x11_backend", lambda _d: fake_backend)
+    monkeypatch.setattr(linux_input.shutil, "which", lambda cmd: "/usr/bin/xclip" if cmd == "xclip" else None)
+    monkeypatch.setattr(linux_input.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(
+        linux_input.subprocess,
+        "run",
+        lambda cmd, **kw: sub_calls.append((cmd, kw["input"], kw["env"]["DISPLAY"])) or SimpleNamespace(returncode=0),
+    )
+    handler.input_text("ABC_CODE")
+    assert sub_calls == [(["xclip", "-i", "-selection", "clipboard"], b"ABC_CODE", ":2")]
+    assert hotkeys == [("ctrl", "v")]
+
+    # 2. OCR modal finders locate Load and Confirm buttons cleanly on ndarray OCR results.
+    fake_frame = np.zeros((1440, 2560, 3), dtype=np.uint8)
+    load_res = SimpleNamespace(
+        txts=["复制编队码", "载入编队码", "× 关闭"],
+        boxes=np.array(
+            [
+                [[1200, 640], [1360, 640], [1360, 688], [1200, 688]],
+                [[1200, 790], [1360, 790], [1360, 840], [1200, 840]],
+                [[1220, 960], [1346, 960], [1346, 1012], [1220, 1012]],
+            ],
+            dtype=np.float32,
+        ),
+    )
+    monkeypatch.setattr(ocr_mod.ocr, "run", lambda _img: load_res)
+    assert tf._find_load_team_code_button(fake_frame) == (1280, 815)
+
+    confirm_res = SimpleNamespace(
+        txts=["取消", "确认", "放弃"],
+        boxes=np.array(
+            [
+                [[950, 900], [1150, 900], [1150, 960], [950, 960]],
+                [[1350, 900], [1550, 900], [1550, 960], [1350, 960]],
+                [[1650, 900], [1850, 900], [1850, 960], [1650, 960]],
+            ],
+            dtype=np.float32,
+        ),
+    )
+    monkeypatch.setattr(ocr_mod.ocr, "run", lambda _img: confirm_res)
+    assert tf._find_confirm_team_code_button(fake_frame) == (1450, 930)
+
+    # 3. Hard guard: --apply-slot 1 must be rejected immediately without touching game.
+    code = construct_team_code(_sample_identities(), None, [7, 6, 2, 12, 10, 3])
+    rc_guard = collector.main(["--apply-slot", "1", "--code", code])
+    assert rc_guard == 1
+    assert "拒绝写入 1 号编队" in capsys.readouterr().err
+
+    # 4. --apply-slot 2 succeeds on matching round-trip capture and fails (rc=5) on mismatch.
+    stats_dir = _write_synthetic_stats(tmp_path / "stats")
+    lang_dir = _create_synthetic_lang_dir(tmp_path)
+    kb_path = tmp_path / "kb.sqlite"
+    build_game_kb(lang_dir=lang_dir, out_path=kb_path, stats_dir=stats_dir)
+    roster_path = tmp_path / "account_roster.json"
+
+    monkeypatch.setattr(collector, "ROOT", tmp_path)
+    monkeypatch.setattr(team_data, "DEFAULT_ROSTER_PATH", roster_path)
+    monkeypatch.setattr(team_data, "DEFAULT_COMMUNITY_STATS_DIR", stats_dir)
+    monkeypatch.setattr(game_kb, "DEFAULT_KB_PATH", kb_path)
+    monkeypatch.setattr(
+        collector,
+        "inspect_screen",
+        lambda **_kw: ({"display_alive": True, "scene": "lobby", "danger_flags": []}, 0),
+    )
+    monkeypatch.setattr(path_manager, "initialize_paths", lambda reset_eliminations=False: None)
+    monkeypatch.setattr(screen, "init_handle", lambda: 0)
+    monkeypatch.setattr(auto, "input_handler", SimpleNamespace(prepare=lambda: None))
+    monkeypatch.setattr(auto, "take_screenshot", lambda *a, **k: object())
+    team_screen = [False]
+    monkeypatch.setattr(
+        auto,
+        "find_element",
+        lambda name, **_kw: (500, 500) if team_screen[0] and name == "teams/team_code_assets.png" else None,
+    )
+    monkeypatch.setattr(lux_mod, "EXP_luxcavation", lambda *, combat_count=1: team_screen.__setitem__(0, True))
+    monkeypatch.setattr(tf, "select_battle_team", lambda slot: slot == 2)
+    monkeypatch.setattr(tf, "load_team_code_in_game", lambda c: c == code)
+    monkeypatch.setattr(tf, "capture_team_code_in_game", lambda display=":2": code)
+    monkeypatch.setattr(back_mod, "back_init_menu", lambda allow_restart=False: True)
+
+    assert collector.main(["--apply-slot", "2", "--code", code, "--display", ":2"]) == 0
+    assert (tmp_path / "logs" / "ops" / "team2_audit_latest.json").is_file()
+    assert load_roster(roster_path)["teams"]["team2"]["team_code"] == code
+
+    bad_code = construct_team_code(_sample_identities(), None, [1, 2, 3, 4, 5, 6])
+    monkeypatch.setattr(tf, "capture_team_code_in_game", lambda display=":2": bad_code)
+    assert collector.main(["--apply-slot", "2", "--code", code, "--display", ":2"]) == 5

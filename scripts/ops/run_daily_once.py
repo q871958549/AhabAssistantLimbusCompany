@@ -130,6 +130,23 @@ def run_daily(args) -> int:
     cfg.config.claim_mission_rewards = True
     cfg.config.claim_battle_pass_rewards = False
     cfg.config.claim_mail_rewards = True
+    # Decouple automated dailies from Formation #1 (reserved for user); use dedicated Row 4 Burn team.
+    cfg.config.daily_teams = 4
+    for _day_key in (
+        "EXP_day_1_2",
+        "EXP_day_3_4",
+        "EXP_day_5_6",
+        "EXP_day_7",
+        "thread_day_1",
+        "thread_day_2",
+        "thread_day_3",
+        "thread_day_4",
+        "thread_day_5",
+        "thread_day_6",
+        "thread_day_7",
+    ):
+        setattr(cfg.config, _day_key, 4)
+    cfg.config.daily_sinner_order = [0, 2, 0, 1, 5, 0, 0, 0, 6, 4, 0, 3]
 
     auto.clear_stop()
     battle.running = True
