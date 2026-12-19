@@ -514,6 +514,7 @@ def dispatch_analyst(state: dict, bundle: Path) -> bool:
 def _resume_pending_event(state, bundle):
     """Let an event that finished loading after the watchdog resume under the normal runner lock."""
     from scripts.ops import mirror_recovery as recovery
+    from scripts.ops.inspect_screen import _managed_probe_display
 
     source = Path(state.get("run_dir") or "").resolve()
     if (state.get("phase") != "WAIT_RESOURCES" or source.parent != LOOP_DIR
@@ -527,11 +528,16 @@ def _resume_pending_event(state, bundle):
     runners, games = wd.scan_procs()
     if runners or len(games) != 1 or not game_in_loop_scope(games) or not _runner_slot_available():
         return False
+    display = _managed_probe_display()
+    if not display:
+        return False
     try:
         info = recovery.checkpoint(source, "endless_15f", 2, "full_3")
-        ready = (recovery.pending_sapling_ready(info, ":2") if info.get("sapling_stop")
-                 else info.get("event_stop") and recovery.pending_event_ready(info, ":2"))
-        if not ready or wd.scan_procs() != ([], games):
+        ready = (recovery.pending_sapling_ready(info, display) if info.get("sapling_stop")
+                 else info.get("event_stop") and recovery.pending_event_ready(info, display))
+        # Both frames must belong to the game that is still waiting for this handoff.
+        if (not ready or _managed_probe_display() != display or wd.scan_procs() != ([], games)
+                or not game_in_loop_scope(games) or load_state() != state or bundle.with_name("review.json").exists()):
             return False
     except recovery.RecoveryDenied:
         return False
@@ -588,7 +594,12 @@ def handoff(state: dict, now: float) -> None:
     if state.get("phase") == "WAIT_RESOURCES" and state.get("wait_reason"):
         from scripts.ops.farm_chain import start_after_push
 
-        if _resume_pending_event(state, bundle) or start_after_push(state, bundle):
+        if _resume_pending_event(state, bundle):
+            return
+        # Do not fall through to farming or dispatch on a superseded wait.
+        if load_state() != state or bundle.with_name("review.json").exists():
+            return
+        if start_after_push(state, bundle):
             return
     if dispatch_analyst(state, bundle):
         state["phase"] = "ANALYZING"

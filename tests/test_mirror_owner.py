@@ -102,3 +102,63 @@ def test_stale_capture_is_discarded_after_control_changes(tmp_path, monkeypatch,
     assert loop.tick() == 0
     assert not (directory / "cycle_summary.json").exists()
     assert not (directory / "handoff_packet.json").exists()
+
+
+@pytest.mark.parametrize("panel", ["event", "sapling"])
+@pytest.mark.parametrize("case", [
+    "legacy", "managed", "ambiguous", "busy", "displaced", "new_game", "new_owner",
+    "scope_lost", "paused", "reviewed", "unconfirmed", "refused",
+])
+def test_pending_panel_handoff_follows_the_same_isolated_game(tmp_path, monkeypatch, case, panel):
+    from scripts.ops import farm_chain, inspect_screen
+    from scripts.ops import mirror_recovery as recovery
+
+    run, bundle = tmp_path / "run_previous", tmp_path / "ticket" / "bundle.md"
+    local = dict(run=run.name, mode="local", analysis="event")
+    write_json(run / "cycle_summary.json", {"outcome": "stuck_stale_heartbeat"})
+    write_json(bundle.with_name("local-review.json"), local)
+    bundle.touch()
+    state = dict(phase="WAIT_RESOURCES", ticket="ticket", run_dir=str(run), wait_reason="no route",
+                 triage_digest=loop._triage_digest(local, run.name), last_bundle=str(bundle))
+    monkeypatch.setattr(loop, "LOOP_DIR", tmp_path)
+    monkeypatch.setattr(loop, "STATE_PATH", tmp_path / "state.json")
+    loop.save_state(state)
+    monkeypatch.setattr(loop, "log", lambda s: None)
+    monkeypatch.setattr(loop, "_runner_slot_available", lambda: True)
+    calls, launches = [], []
+    display = ":2" if case == "legacy" else None if case == "ambiguous" else ":3"
+
+    def scan():
+        busy = case == "busy" or (case == "new_owner" and calls)
+        return ([101] if busy else [], [789] if calls and case == "new_game" else [456])
+
+    def ready(info, target):
+        calls.append(target)
+        if case == "paused":
+            loop.save_state(dict(state, phase="PAUSED"))
+        if case == "reviewed":
+            write_json(bundle.with_name("review.json"), dict(ticket="ticket"))
+        return case != "unconfirmed"
+
+    def launch(s):
+        launches.append(s["recover_from"])
+        return case != "refused"
+
+    monkeypatch.setattr(loop.wd, "scan_procs", scan)
+    monkeypatch.setattr(loop, "game_in_loop_scope", lambda games: not (calls and case == "scope_lost"))
+    monkeypatch.setattr(inspect_screen, "_managed_probe_display",
+                        lambda: ":4" if calls and case == "displaced" else display)
+    monkeypatch.setattr(recovery, "checkpoint", lambda *a: {f"{panel}_stop": True, "floor": 15})
+    monkeypatch.setattr(recovery, f"pending_{panel}_ready", ready)
+    monkeypatch.setattr(loop, "_launch_runner", launch)
+    if case in {"paused", "reviewed"}:
+        monkeypatch.setattr(farm_chain, "start_after_push", lambda *a: pytest.fail("stale handoff"))
+        monkeypatch.setattr(loop, "dispatch_analyst", lambda *a: pytest.fail("stale dispatch"))
+        loop.handoff(state, 0)
+        assert loop.load_state()["phase"] == ("PAUSED" if case == "paused" else "WAIT_RESOURCES")
+    else:
+        assert loop._resume_pending_event(state, bundle) is (case in {"legacy", "managed"})
+    assert calls == ([] if case in {"ambiguous", "busy"} else [display])
+    assert launches == ([str(run)] if case in {"legacy", "managed", "refused"} else [])
+    if case == "refused":
+        assert state == loop.load_state() and "recover_from" not in state
