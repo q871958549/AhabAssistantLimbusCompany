@@ -207,3 +207,84 @@ def test_result_story_needs_new_ink_and_complete_matching_lines(monkeypatch, thr
         before = before.resize((1280, 720))
     assert Events.new_roll_story(before, Image.fromarray(new), "10" if issue == "unknown" else threshold) is (
         issue in ("ok", "background"))
+
+
+@pytest.mark.parametrize("height", [720, 1080, 1440])
+@pytest.mark.parametrize("issue", [
+    "ok", "wrong", "uncertain", "incorrect_pair", "low", "no_rec", "extra", "bad_title", "moved", "no_clock",
+])
+def test_wrath_requires_an_exact_second_read_not_a_character_substitution(monkeypatch, height, issue):
+    from module.ocr import ocr
+
+    title, pair = "应该让谁上前？", "暴怒/忧郁有利"
+    scale = height / 1440
+    frame = np.zeros((height, round(2560*scale)), np.uint8)
+    frame[round(333*scale):round(389*scale), round(1530*scale):round(2248*scale)] = 180
+    boxes = np.array([[(351, 68), (645, 68), (645, 115), (351, 115)],
+                      [(298, 161), (546, 161), (546, 202), (298, 202)]]) * scale
+    if issue == "moved":
+        boxes += 50
+
+    def read(area):
+        w = area.shape[1]
+        if w == round(2310*scale)-round(1450*scale):
+            return SimpleNamespace(txts=(pair, title), scores=(.99 if scale == 1 else .93, .99), boxes=boxes)
+        if w == 960:
+            return SimpleNamespace(txts=(pair, title), scores=(.99, .98))
+        if w < 140:
+            return _read("RE" if issue == "no_rec" else "REC")
+        if w == round(2150*scale)-round(1630*scale):
+            return _read("另一个问题？" if issue == "bad_title" else title)
+        if w == round(2110*scale)-round(1788*scale):
+            return SimpleNamespace(txts=("暴食/忧郁有利" if issue == "incorrect_pair" else "暴怒/优郁有利",),
+                                   scores=(.97 if issue == "uncertain" else .92,))
+        word = "暴怒/优郁有利" if issue == "wrong" else pair
+        if issue == "extra":
+            return SimpleNamespace(txts=(pair, "是否"), scores=(.99, .99))
+        return SimpleNamespace(txts=(word,), scores=(.91 if issue == "low" else .98,))
+
+    monkeypatch.setattr(ocr, "run", read)
+    monkeypatch.setattr(Events, "intro_clock", staticmethod(lambda _: None if issue == "no_clock" else 881))
+    assert Events.check_question(frame) == ((title, pair, 881) if issue == "ok" else None)
+
+
+@pytest.mark.parametrize("case", [
+    "first_missed", "second_missed", "one_only", "weak", "same", "reset", "change", "skip", "unrelated", "pending",
+    "interrupted", "replaced",
+])
+def test_snowy_timer_can_use_fresh_adjacent_frames_only(monkeypatch, case):
+    from tasks.mirror import mirror
+
+    run = object.__new__(mirror.Mirror)
+    run.floor, run.progress_heartbeat, run.defense_for_solo = 5, None, False
+    run.event_total_time = run.event_times = 0
+    frames, reads, clicks = [], [], []
+
+    def find(name, **kw):
+        if name == "event/skip_assets.png":
+            return (2264, 1296)
+        return name == "mirror/road_in_mir/legend_assets.png" and len(frames) == 14
+
+    def question(_):
+        now = len(frames)
+        reads.append(now)
+        if ((case != "replaced" and now == (7 if case != "second_missed" else 8)) or case == "weak"
+                or (case == "one_only" and now != 8)):
+            return None
+        name = "其他题目？" if case == "unrelated" or (case == "change" and now >= 9) else "让哪位罪人带上礼物？"
+        stamp = {"same": 750, "reset": 810-now}.get(case, 700+now*10)
+        return name, "暴怒/暴食有利" if case == "replaced" and now == 8 else "怠情/暴食有利", stamp
+
+    monkeypatch.setattr(mirror, "auto", SimpleNamespace(
+        screenshot=object(), find_element=find, mouse_to_blank=lambda **kw: None,
+        click_element=lambda name, **kw: case == "interrupted" and len(frames) == 9 and name == "event/proceed_assets.png",
+        mouse_click_blank=lambda **kw: clicks.append((len(frames), kw))))
+    monkeypatch.setattr(mirror, "retry", lambda: frames.append(True))
+    monkeypatch.setattr(mirror.cfg, "set_win_size", 1440)
+    monkeypatch.setattr(mirror.event_handling, "check_question", question)
+    monkeypatch.setattr(mirror.event_handling, "pending_sinner_check", lambda _: case == "pending")
+    monkeypatch.setattr(run, "_is_event_skip_button_active", lambda *a: case == "skip" and len(frames) == 9)
+    run.event_handling()
+    target = {"first_missed": 9, "second_missed": 10}.get(case)
+    assert clicks == ([(target, {"coordinate": (35, 315), "times": 1})] if target else [])
+    assert len(reads) <= (2 if case in ("weak", "unrelated") else 4)

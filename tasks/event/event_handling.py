@@ -31,6 +31,8 @@ class EventHandling:
     NEEDLE_QUESTION = ("最为心灵手巧的罪人是谁呢？", "色欲有利")
     HUNTER_QUESTION = ("应该让谁上前？", "傲慢有利")
     STONE_QUESTION = ("谁来放下石头？", "怠惰/忧郁有利")
+    WRATH_QUESTION = ("应该让谁上前？", "暴怒/忧郁有利")
+    GIFT_QUESTION = "让哪位罪人带上礼物？"
     PRIDE_QUESTION = ("应该让谁去呢？", "傲慢/嫉妒有利")
     GLARE_QUESTION = ("应该让谁完成？", "暴食/嫉妒有利")
     # Coarse strokes of the three REC letters. In a near-white scene the
@@ -258,15 +260,26 @@ class EventHandling:
             if mansion and affinity in (cls.GLARE_QUESTION[1], "必姿" + cls.GLARE_QUESTION[1]):
                 return cls._glare_question(result, frame, scale)
             if (question, affinity) in (
-                ("应该让谁完成？", "色欲/忧郁有利"), ("应该让谁上前？", "暴怒/忧郁有利"),
+                ("应该让谁完成？", "色欲/忧郁有利"), cls.WRATH_QUESTION,
                 ("应该让谁完成？", "暴食/忧郁有利"),
             ):
                 # Same question as other events, different printed affinities.
                 # Check the two separate lines before reading each one again.
                 boxes = np.asarray(getattr(result, "boxes", None), dtype=float)
-                if (len(words) != 2 or not all(.95 <= float(s) <= 1 for s in scores)
-                        or boxes.shape != (2, 4, 2) or not np.isfinite(boxes).all()):
+                if (len(words) != 2 or boxes.shape != (2, 4, 2) or not np.isfinite(boxes).all()
+                        or not .95 <= float(scores[1]) <= 1):
                     return None
+                if not .95 <= float(scores[0]) <= 1:
+                    # On the 720p and 1080p captures the correct line scores
+                    # .92-.94. Require the complete two-line card again at .95.
+                    if ((question, affinity) != cls.WRATH_QUESTION or not .90 <= float(scores[0]) < .95
+                            or scale not in (.5, .75)):
+                        return None
+                    card = ocr.run(cv2.resize(heading, (960, 332), interpolation=cv2.INTER_CUBIC))
+                    if (card.txts is None or tuple(card.txts) != (affinity, question)
+                            or card.scores is None or len(card.scores) != 2
+                            or not all(.95 <= float(v) <= 1 for v in card.scores)):
+                        return None
                 bounds = np.column_stack((boxes.min(axis=1), boxes.max(axis=1))) / scale
                 if (np.max(np.abs(bounds - [[351, 68, 645, 115], [298, 161, 546, 202]])) > 12
                         or cls._sinner_intro_pair(frame, scale, question, affinity) != affinity):
@@ -355,7 +368,7 @@ class EventHandling:
         if (clock is None and (question, affinity) == cls.PRAYER_QUESTION and len(words) == 2
                 and .95 <= float(scores[-1]) <= 1):
             clock = cls._prayer_motion(frame, scale, question=True)
-        if clock is None and question == "让哪位罪人带上礼物？":
+        if clock is None and question == cls.GIFT_QUESTION:
             # Snow behind the fixed zero prefix can obscure it. Only on this
             # known prompt, require REC and a complete SS.hh in separate crops.
             clock = cls._gift_clock(frame, scale, heading=result if affinity == "怠情/暴食有利" else None)
@@ -630,8 +643,17 @@ class EventHandling:
         def crop(x1, y1, x2, y2):
             return frame[round(y1*scale):round(y2*scale), round(x1*scale):round(x2*scale)]
 
-        def label(box):
+        def label(box, *, wrath=False):
             result = ocr.run(crop(*box))
+            # On F2/F4/F13 scanlines join 忧 to the background. A weak
+            # lookalike is never a match. Re-read a wider strip independently.
+            if (wrath and result.txts is not None and tuple(result.txts) == ("暴怒/优郁有利",)
+                    and result.scores is not None and len(result.scores) == 1
+                    and .90 <= float(result.scores[0]) < .95):
+                patch = crop(1785, 245, 2120, 349)
+                if scale == .5:
+                    patch = cv2.resize(crop(1780, 220, 2136, 362), (356, 142), interpolation=cv2.INTER_CUBIC)
+                result = ocr.run(patch)
             if (result.txts is None or result.scores is None or len(result.txts) != 1 or len(result.scores) != 1
                     or not .95 <= float(result.scores[0]) <= 1):
                 return ""
@@ -643,10 +665,10 @@ class EventHandling:
         if label(rec_box) != "REC" or label((1630, 325, 2150, 460)) != question:
             return None
         pair_box = (1792, 238, 2120, 343) if paired_icons else (1785, 245, 2120, 349)
-        if (question, affinity) in (("应该让谁上前？", "暴怒/忧郁有利"), ("应该让谁完成？", "暴食/忧郁有利")):
+        if (question, affinity) in (cls.WRATH_QUESTION, ("应该让谁完成？", "暴食/忧郁有利")):
             # The standard crop includes a scanline that can turn 忧 into 优.
             pair_box = (1788, 248, 2110, 344)
-        clean = label(pair_box).replace(" ", "")
+        clean = label(pair_box, wrath=(question, affinity) == cls.WRATH_QUESTION).replace(" ", "")
         sin = r"(?:暴怒|色欲|怠惰|暴食|忧郁|傲慢|嫉妒)"
         if not re.fullmatch(f"{sin}/{sin}有利", clean) or not affinity.replace(" ", "").endswith(clean):
             return None

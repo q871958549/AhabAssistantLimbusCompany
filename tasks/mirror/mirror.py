@@ -2386,6 +2386,7 @@ class Mirror:
         result_advanced = False
         story_roll = story_before = story_probe = story_iteration = None
         prior_question = None
+        gift_probe = None
         advanced_page = None
         teaching_story = False
         page_budget = 2
@@ -2618,13 +2619,25 @@ class Mirror:
             needle = (advanced_page is not None and advanced_page[1] == "narration"
                       and advanced_page[0] == "".join(event_handling.NEEDLE_LINES))
             early_probe = intro_hint is not None and advanced_page is None and loop_count in (14, 13)
+            # Snow can obscure one timestamp. Use up to two subsequent
+            # ordinary frames, without extra waits or carrying a read across an input.
+            if gift_probe and (not idle_panel or gift_probe[0] != iteration - 1 or advanced_page is not None):
+                gift_probe = None
+            extra_gift = gift_probe is not None and loop_count in (21, 20, 4, 3)
             probe_page = page_budget and (advanced_page is None or followup) and (
-                early_probe or loop_count in (23, 22, 6, 5))
+                early_probe or extra_gift or loop_count in (23, 22, 6, 5))
             probe_story = teaching_story and page_budget and loop_count in (23, 22, 21, 6, 5, 4)
             if ((probe_story or (not check_selected and (probe_page or (needle and loop_count in (18, 17, 3, 2)))))
                     and idle_panel):
                 question = (event_handling.teaching_story(auto.screenshot) if probe_story
                             else event_handling.check_question(auto.screenshot))
+                if gift_probe and question and question[:2] != gift_probe[1]:
+                    gift_probe = question = None
+                elif gift_probe:
+                    gift_probe = (iteration, gift_probe[1]) if loop_count not in (20, 3) else None
+                elif (question and loop_count in (23, 22, 6, 5) and advanced_page is None
+                      and question[0] == event_handling.GIFT_QUESTION and question[1] in ("怠情/暴食有利", "怠惰/暴食有利")):
+                    gift_probe = (iteration, question[:2])
                 # The hint never counts as one of the two fresh readings.
                 if early_probe and question and not event_handling.question_advanced(intro_hint, question):
                     question = None
