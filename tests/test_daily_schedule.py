@@ -49,9 +49,10 @@ def env(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("issue,expected,n", [
     ("ok", True, 1), ("transition", True, 3), ("capture", True, 2), ("menu", False, 1),
-    ("danger", False, 1), ("absent", False, 1), ("lost", False, 1), ("unknown", False, 3),
+    ("danger", False, 1), ("modal", False, 1), ("stale_modal", False, 1), ("blank", True, 2),
+    ("absent", False, 1), ("lost", False, 1), ("unknown", False, 3),
 ])
-def test_final_lobby_rechecks_only_delayed_rendering(monkeypatch, issue, expected, n):
+def test_verified_lobby_rechecks_only_delayed_rendering(monkeypatch, issue, expected, n):
     reads = []
 
     def inspect(**kw):
@@ -59,6 +60,10 @@ def test_final_lobby_rechecks_only_delayed_rendering(monkeypatch, issue, expecte
         reads.append(kw)
         screen = dict(display_alive=issue != "lost", danger_flags=["modal"] if issue == "danger" else [],
                       processes={"limbus": [] if issue == "absent" else [10]}, scene="lobby")
+        if issue in ("modal", "stale_modal"):
+            return dict(screen, scene="lobby_with_modal", capture_error="stale" if issue == "stale_modal" else None), 1
+        if issue == "blank" and len(reads) == 1:
+            return dict(screen, scene="no_display", capture_error="screenshot_returned_none"), 2
         if issue == "capture" and len(reads) == 1:
             return dict(screen, capture_error="empty"), 1
         if issue == "transition" and len(reads) < 3:
@@ -69,7 +74,7 @@ def test_final_lobby_rechecks_only_delayed_rendering(monkeypatch, issue, expecte
 
     monkeypatch.setattr(inspect_screen, "inspect_screen", inspect)
     monkeypatch.setattr(run_daily_once.time, "sleep", lambda _: None)
-    assert run_daily_once._final_lobby(":2") is expected
+    assert run_daily_once._verified_lobby(":2") is expected
     assert len(reads) == n
 
 
@@ -429,7 +434,9 @@ def test_invalid_progress_does_not_trigger_a_new_purchase(env):
     assert not env.calls and read_json(path) == {"day": "wrong"}
 
 
-@pytest.mark.parametrize("failed_at", [None, "reward", "bonus", "final", "exp", "after_thread", "stale", "legacy"])
+@pytest.mark.parametrize("failed_at", [
+    None, "reward", "bonus", "final", "exp", "after_thread", "stale", "legacy", "late_exp", "late_thread",
+])
 def test_full_scheduled_path_verifies_lobby_and_retries_only_unfinished_steps(env, monkeypatch, failed_at):
     import module.automation
     import module.config
@@ -489,6 +496,21 @@ def test_full_scheduled_path_verifies_lobby_and_retries_only_unfinished_steps(en
             state.stamina %= 20
         return True
 
+    if failed_at in ("late_exp", "late_thread"):
+        inspect = inspect_screen.inspect_screen
+        transitions = ["unknown", "loading"]
+
+        def returning(**kwargs):
+            view, rc = inspect(**kwargs)
+            due = env.calls.count("exp") == 3 if failed_at == "late_exp" else "thread" in env.calls
+            if due and transitions:
+                return dict(view, scene=transitions.pop()), 0
+            return view, rc
+
+        monkeypatch.setattr(inspect_screen, "inspect_screen", returning)
+        monkeypatch.setattr(run_daily_once.time, "sleep", lambda _: None)
+        state.fail = None
+
     def experience():
         if state.fail == "exp":
             return False
@@ -532,7 +554,10 @@ def test_full_scheduled_path_verifies_lobby_and_retries_only_unfinished_steps(en
         else:
             assert env.calls == ["refill", "convert", "exp", "exp", "exp", "thread", "recheck", "rewards", "convert"]
         return
-    if failed_at:
+    if failed_at in ("late_exp", "late_thread"):
+        assert daily.tick() == 0 and not transitions
+        assert daily.DailyPlan().exp_count() == 3
+    elif failed_at:
         assert daily.tick() != 0 and daily.DailyPlan().status() == "pending"
         state.fail = None
     assert daily.tick() == daily.tick() == 0

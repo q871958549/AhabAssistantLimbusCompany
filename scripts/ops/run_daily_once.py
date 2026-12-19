@@ -32,7 +32,7 @@ def _save_lobby_shot(auto_obj: Any, out_png: Path) -> None:
         _emit(f"SAVED_LOBBY: {img.size} -> {out_png}")
 
 
-def _final_lobby(display: str) -> bool:
+def _verified_lobby(display: str) -> bool:
     """Allow a brief rendering transition, without repeating any daily action."""
     from scripts.ops.inspect_screen import inspect_screen
 
@@ -44,8 +44,12 @@ def _final_lobby(display: str) -> bool:
             return False
         if not rc and end.get("scene") == "lobby" and not end.get("capture_error"):
             return True
-        if end.get("scene") not in ("unknown", "loading", None) and not end.get("capture_error"):
+        scene = end.get("scene")
+        if scene not in ("unknown", "loading", None) and not (
+            scene in ("no_display", "lobby") and end.get("capture_error")
+        ):
             return False
+        _emit(f"大厅画面待确认 {attempt + 1}/3 scene={scene} rc={rc} capture_error={bool(end.get('capture_error'))}")
     return False
 
 
@@ -175,8 +179,7 @@ def run_daily(args) -> int:
             plan.save(refill=receipt, completed=False)
 
         def lobby_modules():
-            current, code = inspect_screen(display=args.display, no_save=True)
-            if code or current["scene"] != "lobby" or current["danger_flags"]:
+            if not _verified_lobby(args.display):
                 raise RuntimeError("尚未确认回到大厅")
             count = read_lobby_resources()[0]
             if type(count) is not int or count < 0:
@@ -235,7 +238,7 @@ def run_daily(args) -> int:
                 if not back_init_menu(allow_restart=False):
                     return 4
 
-        ok_end = _final_lobby(args.display)
+        ok_end = _verified_lobby(args.display)
         if ok_end:
             modules, stamina, _, _ = read_lobby_resources()
             _emit(f"FINAL modules={modules} stamina={stamina}")
