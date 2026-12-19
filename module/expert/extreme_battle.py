@@ -45,7 +45,7 @@ _LATTICE_PITCH_1440 = 162.125
 class ExtremeBattleConfig:
     """高层极难战斗控制器配置。"""
 
-    max_turns: int = 25
+    max_turns: int = 60
     morositas_min_floor: int = 8
     morositas_min_hopeless: int = 5
     long_press_sec: float = 0.95
