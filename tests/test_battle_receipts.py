@@ -89,3 +89,90 @@ def test_gold_portrait_alone_never_proves_stagger():
     assert receipts.staggered(frame, 720, 1, lambda _: "陷入混乱")
     assert not receipts.staggered(frame, 720, 1, lambda _: "45")
     assert not receipts.staggered(frame, 882, 1, lambda _: "陷入混乱")
+
+
+@pytest.mark.parametrize("scale", [1., .75, .5])
+@pytest.mark.parametrize("purpose, titles, pick", [
+    ("team", ["低泣", "迫近之日", "提灯"], 2),
+    ("team", ["知识树之枝", "提灯"], 1),
+    ("team", ["障眼把戏", "提灯"], None),
+    ("team", ["提灯"], None),
+    ("team", ["迫近之日", "障眼把戏", "提灯"], None),
+    ("team", ["荆棘花园", "提灯"], 0),
+    ("team", ["表象放射器", "液囊"], 1),
+    ("team", ["桑丘之血", "液囊"], None),
+    ("team", ["表象放射器", "桑丘之血", "液囊"], None),
+    ("team", ["液囊"], None),
+    ("self", ["障眼把戏", "提灯"], 1),
+    ("sp", ["桑丘之血", "液囊"], None),
+    ("sp", ["森罗炎象", "盲目"], None),
+    ("sp", ["捕鲸叉", "盲目"], 1),
+    ("clash", ["森罗炎象", "第四根火柴之焰", "轻蔑，敬畏"], 2),
+    ("clash", ["森罗炎象", "轻蔑,敬畏"], 1),
+    ("team", ["触发后执行攻击"], None),
+])
+def test_wheel_uses_owners_and_titles_not_skill_descriptions(monkeypatch, scale, purpose, titles, pick):
+    from types import SimpleNamespace
+
+    keys = dict(team=eb._TEAM_HEAL_EGO_KEYWORDS, self=eb._SELF_HEAL_EGO_KEYWORDS,
+                clash=eb._CLASH_BREAK_EGO_KEYWORDS, sp=eb._SP_EGO_KEYWORDS)[purpose]
+    frame = np.zeros((round(1440*scale), round(2560*scale), 3), np.uint8)
+    boxes = []
+    for i in range(len(titles)):
+        x = 704 + i*552
+        frame[round(688*scale):round(701*scale), round((x-20)*scale):round((x+20)*scale)] = (95, 213, 255)
+        left, top = x-240, 695-550
+        boxes.append([[left-12, top-6], [left+12, top-6], [left+12, top+6], [left-12, top+6]])
+    monkeypatch.setattr(eb, "_default_ocr_text", lambda *a, **kw: "更多信息 侵蚀概率 0%")
+    monkeypatch.setattr(eb, "ocr", SimpleNamespace(run=lambda c: SimpleNamespace(txts=titles, boxes=boxes)))
+    target = eb.detect_ego_wheel_card_target(frame, preferred_keywords=keys, require_preferred_match=True)
+    assert target == (None if pick is None else (round((704+pick*552)*scale), round(frame.shape[0]*.292)))
+
+
+@pytest.mark.parametrize("case", ["lit", "dim", "effect", "weak", "excluded", "unsafe", "no_percent", "wrong_row",
+                                 "split", "mixed"])
+def test_emergency_heal_needs_visible_available_card_and_safe_banner(monkeypatch, case):
+    from types import SimpleNamespace
+
+    frame = np.zeros((1440, 2560, 3), np.uint8)
+    y = 906 if case == "effect" else 695
+    frame[y-9:y+9, 1520:1630] = 93 if case == "dim" else 208
+
+    def box(x, row):
+        cx, cy = x-240, row-550
+        return [[cx-30, cy-12], [cx+30, cy-12], [cx+30, cy+12], [cx-30, cy+12]]
+
+    raw = SimpleNamespace(txts=["迫近之日", "提灯"], scores=[.99, .4 if case == "weak" else .96],
+                          boxes=[box(940, 905 if case == "wrong_row" else 695), box(1574, y)])
+    monkeypatch.setattr(eb, "ocr", SimpleNamespace(run=lambda c: raw))
+    monkeypatch.setattr(eb, "_is_ego_wheel_open", lambda *a, **kw: (True, "更多信息"))
+    monkeypatch.setattr(eb, "_default_ocr_text", lambda *a, **kw: {
+        "unsafe": "侵蚀概率 40%", "no_percent": "更多信息", "split": "4 0%", "mixed": "0% D%",
+    }.get(case, "侵蚀概率 0%"))
+    keys = eb._TEAM_HEAL_EGO_KEYWORDS
+    target = eb.detect_ego_wheel_card_target(frame, preferred_keywords=keys, require_preferred_match=True,
+                                             exclude_x_centers=(1574,) if case == "excluded" else ())
+    assert target == ((1574, 420) if case == "lit" else None)
+
+
+@pytest.mark.parametrize("case", ["same", "next", "wave", "masked", "missing", "obscured", "stale", "no_source"])
+def test_only_verified_same_board_allows_one_rescue_gear_fallback(monkeypatch, case):
+    frame = np.zeros((1440, 2560, 3), np.uint8)
+    clicks, keys = [], []
+    source = ("1/2", "5") if case != "no_source" else ("", "5")
+    marker = {"wave": ("2/2", "5"), "next": ("1/2", "6"), "masked": ("", "5")}.get(case, source)
+    probe = None if case == "missing" else frame.copy()
+    shots = iter([frame, probe, None, None])
+    monkeypatch.setattr(eb, "_manual_chain_ready", lambda s: True)
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **kw: next(shots, None))
+    monkeypatch.setattr(eb, "_submission_state", lambda f, s, **kw:
+                        "unverified" if f is None or (case == "obscured" and f is probe) else "select")
+    monkeypatch.setattr(eb, "_read_wave_turn", lambda f, s:
+                        ("1/2", "6") if case == "stale" and f is frame else marker)
+    monkeypatch.setattr(eb, "_detect_orange_gear_center", lambda f, s: (1850, 1110) if f is not None else None)
+    monkeypatch.setattr(eb.time, "sleep", lambda s: None)
+    monkeypatch.setattr(eb.auto.input_handler, "key_press", keys.append)
+    monkeypatch.setattr(eb.auto, "mouse_click", lambda *xy: clicks.append(xy))
+    assert not eb._submit_battle_turn(1, same_turn_streak=3, preserve_manual_chain=True, rescue_turn=source)
+    assert keys == ["return"]
+    assert clicks == ([(1850, 1110)] if case == "same" else [])

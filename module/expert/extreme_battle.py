@@ -1627,11 +1627,16 @@ def _inspect_ego_wheel_once(
         nonlocal wheel_txts_cache
         if not preferred_keywords or ocr_fn is not None:
             return None
-        wx1, wy1 = int(0.06 * w), int(0.25 * h)
-        wx2, wy2 = int(0.94 * w), int(0.72 * h)
-        wheel_crop = frame_bgr[wy1:wy2, wx1:wx2]
+        # One pass over titles and power values, independent of the display scale.
+        # Sharpen small labels for OCR only. Brightness is read from the original.
+        sx, sy = w / 2560, h / 1440
+        wheel_crop = frame_bgr[round(550*sy):round(850*sy), round(240*sx):round(2320*sx)]
         if wheel_crop.size == 0:
             return None
+        if wheel_crop.shape[:2] != (300, 2080):
+            wheel_crop = cv2.resize(wheel_crop, (2080, 300), interpolation=cv2.INTER_CUBIC)
+            blur = cv2.GaussianBlur(wheel_crop, (5, 5), 1.4)
+            wheel_crop = cv2.addWeighted(wheel_crop, 2, blur, -1, 0)
         try:
             res = ocr.run(wheel_crop)
         except Exception:
@@ -1642,29 +1647,45 @@ def _inspect_ego_wheel_once(
             return None
         txts_list = [str(t).strip() for t in list(txts_raw)]
         boxes_list = list(boxes_raw)
-        wheel_txts_cache = txts_list[:12]
-
+        scores = getattr(res, "scores", None)
         texts_with_x: list[tuple[str, int]] = []
-        for txt_s, box_item in zip(txts_list, boxes_list):
+        titles: list[tuple[str, int, int]] = []
+        for i, (text, box) in enumerate(zip(txts_list, boxes_list)):
             try:
-                xs = [float(p[0]) for p in box_item]
-                texts_with_x.append((txt_s, wx1 + int(round(sum(xs) / len(xs)))))
-            except Exception:
+                x = round((240 + sum(float(p[0]) for p in box) / len(box)) * sx)
+                y = round((550 + sum(float(p[1]) for p in box) / len(box)) * sy)
+                score = 1. if scores is None else float(scores[i])
+            except (TypeError, ValueError, IndexError, ZeroDivisionError, OverflowError):
                 continue
+            texts_with_x.append((text, x))
+            # The 1440p wheel places titles around y=695 (712 windowed).
+            # Ignore background enemies, effect descriptions and price digits.
+            if (.80 <= score <= 1 and 320 <= x * 2560 / w <= 2240 and 580 <= y * 1440 / h <= 825
+                    and re.search(r"[一-鿿]", text) and "攻击容量" not in text):
+                titles.append((receipts.wheel_title(text), x, y))
+        wheel_txts_cache = [name for name, _, _ in titles]
+        names = set(wheel_txts_cache)
+        support = preferred_keywords in (_TEAM_HEAL_EGO_KEYWORDS, _HEAL_EGO_KEYWORDS, _SP_EGO_KEYWORDS)
+        choices = preferred_keywords
+        if preferred_keywords == _TEAM_HEAL_EGO_KEYWORDS and receipts.group_lantern(names):
+            choices += _SELF_HEAL_EGO_KEYWORDS
 
         best_choice: tuple[tuple[bool, float], tuple[int, int]] | None = None
-        for txt_s, abs_cx in texts_with_x:
-            if _is_excluded(abs_cx):
+        for title, abs_cx, cy in titles:
+            if _is_excluded(abs_cx) or (support and not receipts.support_card(title, names)):
                 continue
-            matched_pair = next(((idx, kw) for idx, kw in enumerate(preferred_keywords) if kw in txt_s), None)
-            if matched_pair is None:
+            matched_pair = next(((idx, kw) for idx, kw in enumerate(choices)
+                                 if kw in title and (kw not in {"执行", "提灯", "液囊", "水袋", "盲目"} or title == kw)), None)
+            if matched_pair is None or not receipts.lit_title(frame_bgr, abs_cx, cy):
                 continue
             bx1 = max(0, abs_cx - int(round(0.08 * w)))
             bx2 = min(w, abs_cx + int(round(0.08 * w)))
-            banner = frame_bgr[int(0.14 * h) : int(0.26 * h), bx1:bx2]
+            # Include the whole percentage line even on the windowed wheel.
+            banner = frame_bgr[cy-round(493*h/1440):cy-round(278*h/1440), bx1:bx2]
             banner_txt = _default_ocr_text(banner)
-            pct_m = re.search(r"(\d+)\s*%", banner_txt)
-            if pct_m and int(pct_m.group(1)) >= 40:
+            pcts = re.findall(r"(\d+)\s*[%％]", banner_txt)
+            if (len(pcts) != 1 or int(pcts[0]) >= 40 or re.search(r"\d\s+\d+\s*[%％]", banner_txt)
+                    or banner_txt.count("%") + banner_txt.count("％") != 1):
                 continue
             kw_idx, kw = matched_pair
             local_pwr = _parse_local_power(texts_with_x, abs_cx)
@@ -3279,11 +3300,29 @@ def _manual_chain_ready(scale: float) -> bool:
     return _detect_screen_phase(restored, scale, check_victory_ocr=False) == "select"
 
 
+def _retry_rescue_gear(first: np.ndarray, scale: float, marker: tuple[str, str]) -> None:
+    """Keep a selected heal or guard intact. No extra key or auto-assignment."""
+    from module.expert.screen_state import guided_winrate_target
+
+    if not all(marker) or _read_wave_turn(first, scale) != marker:
+        return
+    gear = _detect_orange_gear_center(first, scale)
+    if not gear or gear[0] < 1700 * scale:
+        return
+    fresh = _safe_color_screenshot(retries=1)
+    if (fresh is None or fresh is first or _submission_state(fresh, scale) != "select"
+            or _read_wave_turn(fresh, scale) != marker or _detect_orange_gear_center(fresh, scale) != gear
+            or guided_winrate_target(fresh) is not None or _unlit_retry_board(fresh, scale)):
+        return
+    auto.mouse_click(*gear)
+
+
 def _submit_battle_turn(
     scale: float,
     *,
     same_turn_streak: int = 0,
     preserve_manual_chain: bool = False,
+    rescue_turn: tuple[str, str] | None = None,
     on_pending: Callable[[np.ndarray], None] | None = None,
 ) -> bool:
     """One keyboard submit per assignment. Confirm the transition separately.
@@ -3307,11 +3346,11 @@ def _submit_battle_turn(
     # Never overwrite new E.G.O / defense choices while the previous
     # activation is fading. A second Enter used to reach a new turn here.
     if state == "select":
-        _click_winrate_and_start(
-            scale,
-            use_damage=same_turn_streak >= 2,
-            click_winrate=same_turn_streak >= 2,
-        )
+        if rescue_turn is not None:
+            _retry_rescue_gear(first, scale, rescue_turn)
+        else:
+            rebuild = same_turn_streak >= 2
+            _click_winrate_and_start(scale, use_damage=rebuild, click_winrate=rebuild)
     time.sleep(1.8)
     last_check = _safe_color_screenshot(retries=1)
     final = _submission_state(last_check, scale, verify_only=True)
@@ -4660,6 +4699,7 @@ def run_extreme_battle(
                                and not wave_str and game_turn_str and not guide_clicked and frame is assigned_frame)
             submitted = _submit_battle_turn(
                 scale, same_turn_streak=eff_streak, preserve_manual_chain=preserve_chain,
+                rescue_turn=(wave_str, game_turn_str) if ego_equipped or defense_fallbacks or inactive else None,
                 on_pending=pending.append if trace or check_rejection else None,
             )
             if trace and pending:

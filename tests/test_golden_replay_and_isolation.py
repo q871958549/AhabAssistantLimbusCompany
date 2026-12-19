@@ -1207,23 +1207,23 @@ def test_detect_screen_phase_shifted_4_sinner_select(monkeypatch) -> None:
 
 def test_full_wheel_preferred_ego_matches_5_card_fluid_sac(monkeypatch) -> None:
     frame = np.zeros((1440, 2560, 3), dtype=np.uint8)
-    # Full wheel crop origin in detect_ego_wheel_card_target: wx1=0.06*2560=153, wy1=0.25*1440=360
-    # Place "液囊" inside wheel_crop so abs_cx ~= 0.81 * 2560 (=2074 -> crop_x = 2074 - 153 = 1921), crop_y = 0.58*1440 - 360 = 475
-    target_rel_x = int(round(0.81 * 2560)) - int(0.06 * 2560)
-    target_rel_y = int(round(0.58 * 1440)) - int(0.25 * 1440)
+    frame[682:708, :] = 205
+    # The fifth title sits at 81% of the display width in the normalized strip.
+    target_rel_x = int(round(0.81 * 2560)) - 240
+    target_rel_y = 695 - 550
 
     def fake_ocr_run(crop):
         ch, cw = crop.shape[:2]
         # Header crop (0.11..0.32*h -> 302, 0.15..0.85*w -> 1792)
-        if ch < 350 and cw > 1500:
+        if ch < 350 and 1500 < cw < 2000:
             return SimpleNamespace(txts=np.array(["侵蚀概率 0%", "更多信息"]), boxes=np.array([[[10, 10], [80, 10], [80, 40], [10, 40]], [[90, 10], [160, 10], [160, 40], [90, 40]]]))
-        # Full wheel crop (0.25..0.72*h -> 676, 0.06..0.94*w -> 2252)
-        if ch > 600 and cw > 2000:
+        # Title and power strip
+        if (ch, cw) == (300, 2080):
             return SimpleNamespace(
                 txts=np.array(["表象放射器", "液囊"]),
                 boxes=np.array(
                     [
-                        [[200, 100], [340, 100], [340, 140], [200, 140]],
+                        [[200, 125], [340, 125], [340, 165], [200, 165]],
                         [
                             [target_rel_x - 40, target_rel_y - 20],
                             [target_rel_x + 40, target_rel_y - 20],
@@ -1244,7 +1244,7 @@ def test_full_wheel_preferred_ego_matches_5_card_fluid_sac(monkeypatch) -> None:
         preferred_keywords=extreme_battle._HEAL_EGO_KEYWORDS,
         require_preferred_match=True,
     )
-    assert target == (int(0.06 * 2560) + target_rel_x, int(round(0.292 * 1440)))
+    assert target == (int(round(0.81 * 2560)), int(round(0.292 * 1440)))
 
 
 def test_shop_heal_sinner_ignores_transient_low_cost_ocr_glitch(tmp_path: Path, monkeypatch) -> None:

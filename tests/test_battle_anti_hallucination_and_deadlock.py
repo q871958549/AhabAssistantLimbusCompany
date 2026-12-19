@@ -365,14 +365,15 @@ def test_final_injured_portrait_needs_one_wheel_and_others_still_get_group_prior
 def test_heal_wheel_checks_group_then_self_once_and_keeps_corrosion_filter(monkeypatch) -> None:
     frame = np.zeros((1440, 2560, 3), dtype=np.uint8)
     frame[:, 1600:] = 180
+    frame[680:710, :] = 200
     scans, presses, clicks = [], [], []
     texts = ["低泣", "迫近之日", "提灯", "42 + 25"]
     banners = {False: "0%", True: "0%"}
 
     def wheel(crop):
         scans.append(crop.shape)
-        boxes = [[[cx - 20, 0], [cx + 20, 0], [cx + 20, 40], [cx - 20, 40]]
-                 for cx in [550, 1100, 1654, 1654]]
+        boxes = [[[cx - 20, 130], [cx + 20, 130], [cx + 20, 160], [cx - 20, 160]]
+                 for cx in [463, 1013, 1567, 1567]]
         return SimpleNamespace(txts=texts, boxes=boxes)
 
     monkeypatch.setattr(eb, "ocr", SimpleNamespace(run=wheel))

@@ -108,3 +108,38 @@ def repeated_edits(prior, turn, wave, number, moved, *, rejected):
         return set()
     return {x for key in ("defense_fallbacks", "reserved_portraits")
             for x in prior.get(key, []) if x in moved}
+
+
+def wheel_title(text: str) -> str:
+    """Keep the original clash ranking for the localized Ryoshu card (20407)."""
+    text = "".join(text.split())
+    return "蔑视与敬畏" if text in {"轻蔑，敬畏", "轻蔑,敬畏"} else text
+
+
+def lit_title(frame: np.ndarray, cx: int, cy: int) -> bool:
+    """Veto dim titles before touching the wheel. No inference about equip success."""
+    scale = frame.shape[0] / 1440
+    dx, dy = round(55 * scale), round(13 * scale)
+    crop = frame[cy-dy:cy+dy, cx-dx:cx+dx]
+    if not crop.size:
+        return False
+    # 1440p dual wheel: dim title peaks at 93, active at 208. A few
+    # bright background pixels beside a short title do not light a card.
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    return bool((gray >= 130).mean() >= .01)
+
+
+def group_lantern(names: set[str]) -> bool:
+    """21004 heals two allies on hit. 21203 only heals Gregor."""
+    return bool(names & {"迫近之日", "知识树之枝"}) and not names.intersection(
+        {"障眼把戏", "某一日，突然", "某一日,突然", "荆棘花园"}
+    )
+
+
+def support_card(name: str, names: set[str]) -> bool:
+    """The same localized title can belong to a different sinner on the current wheel."""
+    if name in {"液囊", "水袋"}:
+        return "表象放射器" in names and "桑丘之血" not in names
+    if name == "盲目":
+        return "捕鲸叉" in names and "森罗炎象" not in names
+    return True
