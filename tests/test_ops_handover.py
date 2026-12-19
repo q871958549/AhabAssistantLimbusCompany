@@ -229,6 +229,7 @@ def test_watchdog_stuck_summary_preserves_modules_before(tmp_path: Path, monkeyp
     monkeypatch.setattr(mirror_loop, "STATE_PATH", state_file)
     monkeypatch.setattr(mirror_loop, "LOG_PATH", loop_log)
     monkeypatch.setattr(mirror_loop.wd, "scan_procs", lambda: ([12345], [54321]))
+    monkeypatch.setattr(mirror_loop, "_owns_push", lambda state, pids: pids == [12345])
     monkeypatch.setattr(mirror_loop.wd, "kill_runner", lambda _pids: None)
     monkeypatch.setattr(mirror_loop.subprocess, "run", lambda *_a, **_kw: SimpleNamespace(returncode=0))
     monkeypatch.setattr(mirror_loop, "package_handoff", lambda _s: None)

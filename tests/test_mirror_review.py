@@ -1194,6 +1194,7 @@ def test_replaced_analyst_must_match_role_and_project(tmp_path, monkeypatch):
 @pytest.mark.parametrize("next_floor,expected", [(11, "WAIT_RESOURCES"), (12, "STARTING")])
 def test_game_exit_after_new_turns_preserves_same_floor_limit(pending, monkeypatch, next_floor, expected):
     state = loop.load_state()
+    monkeypatch.setattr(loop, "_owns_push", lambda state, pids: pids == [111])
     monkeypatch.setattr(loop.wd, "kill_runner", lambda pids: None)
     monkeypatch.setattr(loop, "check_heartbeat_staleness", lambda *a, **kw: (False, {}))
     for i, floor in enumerate((11, next_floor), 1):

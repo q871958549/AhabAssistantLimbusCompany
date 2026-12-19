@@ -1,0 +1,104 @@
+"""A farm, a manual launch or an old directory cannot be adopted as a 15F worker."""
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from scripts.ops import mirror_loop as loop
+from scripts.ops.mirror_state import write_json
+
+PUSH = loop.LOOP_DIR / "run_20261220_045300"
+
+
+@pytest.mark.parametrize("stage", ["STARTING", "RUNNING"])
+@pytest.mark.parametrize("games", [[456], []])
+def test_stale_coordinator_never_manages_a_different_controller(monkeypatch, tmp_path, stage, games):
+    old = tmp_path / "run_previous"
+    write_json(old / "last_progress.json", {"floor": 12, "scene": "battle", "last_progress_at": 1})
+    state = {"phase": stage, "run_dir": str(old)}
+    monkeypatch.setattr(loop, "load_state", lambda: state.copy())
+    monkeypatch.setattr(loop, "save_state", lambda s: state.update(s))
+    monkeypatch.setattr(loop, "log", lambda *a: None)
+    monkeypatch.setattr(loop.wd, "scan_procs", lambda: ([101, 102], games))
+    monkeypatch.setattr(loop.wd, "kill_runner", lambda p: pytest.fail("foreign PID"))
+    monkeypatch.setattr(loop.subprocess, "run", lambda *a, **kw: pytest.fail("external action"))
+    assert loop.tick() == 0
+    assert state["phase"] == stage
+    assert not (old / "cycle_summary.json").exists()
+    assert not (old / "handoff_packet.json").exists()
+
+
+@pytest.mark.parametrize("case", [
+    "own", "resume", "wrong_mode", "wrong_path", "other_run", "farm", "multiple", "unknown",
+    "missing_proc", "no_record", "wrong_unit", "different_main", "daily", "ambiguous", "timeout",
+])
+def test_push_identity_requires_matching_unit_command_and_directory(monkeypatch, tmp_path, case):
+    state = {"phase": "RUNNING", "run_dir": str(PUSH)}
+    folder = PUSH
+    if case == "no_record":
+        state.pop("run_dir")
+    elif case == "farm":
+        folder = loop.LOOP_DIR.parent / "farm_20261220_045300"
+        state["run_dir"] = str(folder)
+    elif case == "other_run":
+        folder = loop.LOOP_DIR / "run_20261220_045301"
+    script = str(loop.wd.RUNNER_SCRIPT)
+    if case == "daily":
+        script = "scripts/ops/run_daily_once.py"
+    if case == "wrong_path":
+        script = "/tmp/run_mirror_cycle.py"
+    args = ["python", "-u", script, *loop.wd.RUNNER_ARGS]
+    if case == "wrong_mode":
+        args[4] = "farm_hard"
+    if case == "ambiguous":
+        args += ["--mode", "farm_hard"]
+    if case == "resume":
+        args += ["--recover-from", str(PUSH.parent / "run_20261220_031000")]
+    args += ["--out-dir", str(folder)]
+    proc = tmp_path / "101"
+    proc.mkdir()
+    (proc / "cwd").symlink_to(loop.ROOT, target_is_directory=True)
+    if case != "missing_proc":
+        (proc / "cmdline").write_bytes(("\0".join(args)+"\0").encode())
+    unit = "aalc-mirror-review-farm" if case == "wrong_unit" else loop.RUNNER_UNIT
+    (proc / "cgroup").write_text(f"0::/user.slice/app.slice/{unit}.service\n")
+
+    def show(cmd, **kwargs):
+        assert cmd[:4] == ["systemctl", "--user", "show", loop.RUNNER_UNIT]
+        if case == "timeout":
+            raise loop.subprocess.TimeoutExpired(cmd, 5)
+        pid = 102 if case == "different_main" else 101
+        return SimpleNamespace(returncode=int(case == "unknown"), stdout=f"ActiveState=active\nMainPID={pid}\n")
+
+    monkeypatch.setattr(loop, "_run", show)
+    runners = [101, 102] if case == "multiple" else [101]
+    assert loop._owns_push(state, runners, proc=tmp_path) is (case in ("own", "resume"))
+
+
+@pytest.mark.parametrize("changed", ["owner", "paused", "run"])
+def test_stale_capture_is_discarded_after_control_changes(tmp_path, monkeypatch, changed):
+    directory = tmp_path / "run_previous"
+    write_json(directory / "last_progress.json", {"floor": 12, "scene": "battle", "last_progress_at": 1})
+    state = {"phase": "RUNNING", "run_dir": str(directory)}
+    runners = [101]
+    monkeypatch.setattr(loop, "load_state", lambda: state.copy())
+    monkeypatch.setattr(loop, "log", lambda *a: None)
+    monkeypatch.setattr(loop, "_owns_push", lambda s, p: p == [101])
+    monkeypatch.setattr(loop.wd, "scan_procs", lambda: (runners.copy(), [456]))
+    monkeypatch.setattr(loop.wd, "kill_runner", lambda p: pytest.fail("no stop"))
+    monkeypatch.setattr(loop, "save_state", lambda s: pytest.fail("stale state"))
+
+    def capture(cmd, **kw):
+        assert Path(cmd[1]).name == "inspect_screen.py"
+        if changed == "owner":
+            runners[:] = [102]
+        if changed == "paused":
+            state["phase"] = "PAUSED"
+        if changed == "run":
+            state["run_dir"] = str(tmp_path / "run_next")
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(loop.subprocess, "run", capture)
+    assert loop.tick() == 0
+    assert not (directory / "cycle_summary.json").exists()
+    assert not (directory / "handoff_packet.json").exists()

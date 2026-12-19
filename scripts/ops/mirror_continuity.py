@@ -8,6 +8,7 @@ existing process and scheduling guards.
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import re
 import sys
@@ -82,6 +83,40 @@ def sample_bands(window, width, height):
     return compute_frame_signature(rows)
 
 
+def _capture_module():
+    # Importing module.automation eagerly initializes the desktop input handler
+    # and OCR. Load the existing read-only capture adapter without that package.
+    path = ROOT / "module/automation/gamescope_capture.py"
+    spec = importlib.util.spec_from_file_location("aalc_passive_capture", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _usable(sig: str | None) -> bool:
+    return bool(isinstance(sig, str) and re.fullmatch(r"[0-9a-f]{32}", sig) and sig not in {"0" * 32, "f" * 32})
+
+
+def _gamescope_signature(pid: int, *, proc: Path = Path("/proc")) -> str:
+    """Gamescope may be presenting via Wayland while all X11 pixels are black."""
+    import psutil
+
+    try:
+        parents = [p.pid for p in psutil.Process(pid).parents() if p.name() in {"gamescope", "gamescope-wl"}]
+        if len(parents) != 1:
+            return ""
+        group = (proc / str(pid) / "cgroup").read_text().strip()
+        if (not group.endswith("/aalc-game-relaunch.scope")
+                or (proc / str(parents[0]) / "cgroup").read_text().strip() != group):
+            return ""
+        capture = _capture_module().KWinWindowCapture(owner_pid=parents[0])
+        frame = capture.capture(width=0, height=0)
+        sig = compute_frame_signature(frame)
+        return sig if _usable(sig) else ""
+    except (psutil.Error, OSError, RuntimeError, ValueError):
+        return ""
+
+
 def signature(pid):
     """Opt-in isolated display only. Never read the desktop or save a screenshot."""
     try:
@@ -100,7 +135,12 @@ def signature(pid):
             g = window.get_geometry()
             if g.depth not in (24, 32) or not (640 <= g.width <= 4096 and 360 <= g.height <= 2304):
                 return ""
-            return sample_bands(window, g.width, g.height)
+            sig = sample_bands(window, g.width, g.height)
+            if _usable(sig):
+                return sig
+            if not managed_display.matches(target):
+                return ""
+            return _gamescope_signature(pid)
         finally:
             display.close()
     except Exception:  # A disappearing X server or window is never evidence of a stationary screen.
@@ -133,9 +173,9 @@ def advance(old, identity, heartbeat, now, probe):
     if elapsed < threshold:
         return sample
     sig = probe()
-    if sig:
+    if _usable(sig):
         sample.update(sig=sig, sampled=now)
-        if (isinstance(old.get("sig"), str) and type(old.get("sampled")) is int
+        if (_usable(old.get("sig")) and type(old.get("sampled")) is int
                 and sample["since"] <= old["sampled"] <= old["at"]
                 and frame_signature_distance(sig, old["sig"]) <= 4):
             sample["sampled"] = old["sampled"]

@@ -4651,7 +4651,10 @@ def test_paired_icons_recheck_both_printed_fields(monkeypatch, state, title):
     assert e.check_question(frame) == ((title, pair, 1378) if allowed else None)
 
 
-@pytest.mark.parametrize("title,pair", [("应该让谁完成？", "色欲/忧郁有利"), ("应该让谁上前？", "暴怒/忧郁有利")])
+@pytest.mark.parametrize("title,pair", [
+    ("应该让谁完成？", "色欲/忧郁有利"), ("应该让谁上前？", "暴怒/忧郁有利"),
+    ("应该让谁完成？", "暴食/忧郁有利"),
+])
 @pytest.mark.parametrize("case", [
     "ok", "no_clock", "wrong_rec", "wrong_title", "extra", "wrong_affinity", "low", "offset", "covered",
     "different_pair", "dark", "button", "frozen",

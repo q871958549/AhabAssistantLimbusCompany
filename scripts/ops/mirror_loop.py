@@ -647,13 +647,47 @@ def report(ticket: str, decision: str, reason: str, commit: str, dispatch_id: st
     return 0
 
 
+def _owns_push(state: dict, runners: list[int], *, proc: Path = Path("/proc")) -> bool:
+    """A matching script name alone may be a farm, another checkout or a manual session."""
+    from scripts.ops.mirror_continuity import runner_dir
+
+    run = state.get("run_dir")
+    if not isinstance(run, str) or Path(run).parent != LOOP_DIR or len(runners) != 1:
+        return False
+    pid = runners[0]
+    process = proc / str(pid)
+    try:
+        argv = (process / "cmdline").read_text().rstrip("\0").split("\0")
+        if runner_dir(argv, (process / "cwd").resolve(strict=True)) != Path(run):
+            return False
+        if argv.count("--mode") != 1 or any(a.startswith(("--out-dir=", "--mode=")) for a in argv):
+            return False
+        mode = argv.index("--mode") + 1
+        if mode >= len(argv) or argv[mode] != "endless_15f":
+            return False
+        if (process / "cgroup").read_text().strip().split("/")[-1] != f"{RUNNER_UNIT}.service":
+            return False
+        unit = _run(["systemctl", "--user", "show", RUNNER_UNIT, "-p", "ActiveState,MainPID"], timeout=5)
+        props = dict(line.split("=", 1) for line in unit.stdout.splitlines() if "=" in line)
+        return not unit.returncode and props.get("ActiveState") == "active" and props.get("MainPID") == str(pid)
+    except (OSError, UnicodeError, RuntimeError, subprocess.SubprocessError):
+        return False
+
+
+def _still_owns_push(state: dict, runners: list[int], games: list[int]) -> bool:
+    """Recheck the original session after slow evidence collection or version checks."""
+    current = load_state()
+    return (current.get("phase") == "RUNNING" and current.get("run_dir") == state.get("run_dir")
+            and wd.scan_procs() == (runners, games) and _owns_push(current, runners))
+
+
 def ensure_game_and_start(state: dict) -> bool:
     """STARTING：确保游戏在独立 scope 存活并拉起 runner。"""
     runners, games = wd.scan_procs()
     if runners:
-        # 已有 runner 在跑（人工拉起或竞态）：直接采纳
-        log("STARTING：检测到存活 runner，采纳为当前轮")
-        return True
+        owned = _owns_push(state, runners)
+        log("STARTING：已核实本轮十五层进程" if owned else "STARTING：已有其他控制器，保留现场")
+        return owned
     if games and not game_in_loop_scope(games):
         from scripts.ops import autoheal
 
@@ -1019,6 +1053,9 @@ def tick() -> int:
         return 0
 
     if phase == "RUNNING":
+        if runners and not _owns_push(state, runners):
+            log("RUNNING：未核实本轮十五层控制器，跳过超时、重载和恢复")
+            return 0
         if not runners:
             # The runner exited between ticks. Let a starlight shortfall divert
             # to the five-floor farm before any STALLED bookkeeping.
@@ -1086,7 +1123,8 @@ def tick() -> int:
                         # The screenshot can take seconds. Do not stop a runner that already moved
                         # or overwrite a completed receipt. Staleness is not the run duration.
                         heartbeat = review.read_json(hb_file)
-                        if (not isinstance(existing_summary, dict) or existing_summary.get("outcome") not in (None, "running")
+                        if (not _still_owns_push(state, runners, games)
+                                or not isinstance(existing_summary, dict) or existing_summary.get("outcome") not in (None, "running")
                                 or any(heartbeat.get(k) != hb_info.get(k) for k in
                                        ("scene", "floor", "progress_seq", "last_progress_at"))):
                             log("取证期间状态已变化，留待下一次核实")
@@ -1157,7 +1195,7 @@ def tick() -> int:
                             capture_output=True,
                             check=False,
                         )
-                        if runners:
+                        if _still_owns_push(state, runners, games):
                             wd.kill_runner(runners)
 
                         state["phase"] = "HANDOFF"
@@ -1172,7 +1210,8 @@ def tick() -> int:
                             # A new action may have started during the version check.
                             _, latest = check_heartbeat_staleness(hb_file)
                             fields = ("progress_seq", "floor", "scene", "last_progress_at")
-                            if (any(latest.get(k) != hb_info[k] for k in fields)
+                            if (not _still_owns_push(state, runners, games)
+                                    or any(latest.get(k) != hb_info[k] for k in fields)
                                     or not _reload_boundary(latest, time.time())):
                                 save_state(state)
                                 return 0
@@ -1193,6 +1232,8 @@ def tick() -> int:
             save_state(state)
             return 0
         if runners and not games:
+            if not _still_owns_push(state, runners, games):
+                return 0
             log("RUNNING：游戏死亡但 runner 存活，收掉 runner 后整体恢复")
             wd.kill_runner(runners)
         new_phase = _handle_runner_dead(state, now, game_lost=not games)

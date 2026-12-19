@@ -159,3 +159,71 @@ def test_hash_reads_only_nine_small_bands():
     result = watch.sample_bands(SimpleNamespace(get_image=read), 2560, 1440)
     assert reads == list(range(76, 1440, 160))
     assert len(result) == 32 and int(result, 16) != 0
+
+
+@pytest.mark.parametrize("sig", ["0" * 32, "f" * 32, "not-a-frame", ""])
+def test_constant_or_invalid_hash_does_not_prove_a_frozen_window(sig):
+    sample = watch.advance({}, "run", heartbeat(), 100, lambda: sig)
+    for at in (250, 310):
+        sample = watch.advance(sample, "run", heartbeat(), at, lambda: sig)
+        assert not sample.get("sig") and not sample["alert"]
+
+
+@pytest.mark.parametrize("fault", [None, "other_pid", "foreign_game", "ambiguous", "no_scope", "other_scope", "two_hosts"])
+def test_black_xwayland_can_fall_back_only_to_the_players_gamescope(monkeypatch, tmp_path, fault):
+    import sys
+    from types import SimpleNamespace
+
+    import psutil
+    from PIL import Image
+
+    host = SimpleNamespace(pid=120, name=lambda: "gamescope-wl")
+    proc = SimpleNamespace(parents=lambda: [host, host] if fault == "two_hosts" else [host])
+    monkeypatch.setattr(psutil, "Process", lambda pid: proc)
+    for pid in (120, 123):
+        group = "aalc-game-relaunch.scope"
+        if fault == "no_scope" or (pid == 120 and fault == "other_scope"):
+            group = "other.scope"
+        (tmp_path / str(pid)).mkdir()
+        (tmp_path / str(pid) / "cgroup").write_text(f"0::/user.slice/app.slice/{group}\n")
+
+    capture = watch._capture_module()
+    seen = []
+    record = dict(pid=121 if fault == "other_pid" else 120, uuid="safe", width=1000,
+                  caption="Other game" if fault == "foreign_game" else "LimbusCompany",
+                  resourceClass="gamescope", w=1600, h=900)
+
+    def windows(source, **kw):
+        assert "w.pid" in source and "120" in source
+        rows = [dict(record, caption="Other", uuid="bad", pid=72, w=4096, h=2304), record]
+        if fault == "ambiguous":
+            rows.append(dict(record, uuid="second"))
+        return [json.dumps(row) for row in rows]
+
+    def pixels(uuid, **kwargs):
+        assert uuid == "safe"
+        seen.append(uuid)
+        image = Image.new("RGB", (1600, 900))
+        image.paste("white", (220, 130, 990, 670))
+        return image.tobytes("raw", "BGRX")
+
+    monkeypatch.setattr(capture, "_run_kwin_script", windows)
+    monkeypatch.setattr(capture, "_probe_kwin_capture_meta", lambda _: {})
+    monkeypatch.setattr(capture, "_capture_kwin_window_bgrx", pixels)
+    monkeypatch.setattr(watch, "_capture_module", lambda: capture)
+    before = sys.modules.get("module.automation")
+    result = watch._gamescope_signature(123, proc=tmp_path)
+    assert sys.modules.get("module.automation") is before
+    assert seen == ([] if fault else ["safe"])
+    assert bool(result) is (fault is None)
+
+
+@pytest.mark.parametrize("limbus_count", [0, 1, 2])
+def test_isolated_capture_never_prefers_another_games_larger_window(monkeypatch, limbus_count):
+    capture = watch._capture_module()
+    monkeypatch.setenv("AALC_ISOLATED_DISPLAY", ":3")
+    others = [dict(pid=72, uuid="other", caption="Another game", resourceClass="gamescope", w=4096, h=2304)]
+    players = [dict(pid=75+n, uuid=f"game{n}", caption="LimbusCompany", resourceClass="gamescope", w=1600, h=900)
+               for n in range(limbus_count)]
+    monkeypatch.setattr(capture, "_run_kwin_script", lambda *a, **kw: [json.dumps(r) for r in others+players])
+    assert capture.find_kwin_window_info() == (("game0", 1600, 900) if limbus_count == 1 else None)

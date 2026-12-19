@@ -445,6 +445,7 @@ def test_mirror_loop_stale_heartbeat_detection(tmp_path: Path, monkeypatch) -> N
     monkeypatch.setattr(mirror_loop, "load_state", lambda: json.loads(state_file.read_text(encoding="utf-8")))
     monkeypatch.setattr(mirror_loop, "save_state", lambda s: state_file.write_text(json.dumps(s), encoding="utf-8"))
     monkeypatch.setattr(mirror_loop.wd, "scan_procs", lambda: ([1234], [5678]))
+    monkeypatch.setattr(mirror_loop, "_owns_push", lambda state, pids: pids == [1234])
     monkeypatch.setattr(mirror_loop.wd, "kill_runner", lambda pids: None)
     monkeypatch.setattr(mirror_loop, "package_handoff", lambda s: tmp_path / "bundle.md")
     monkeypatch.setattr(mirror_loop, "dispatch_analyst", lambda s, b: True)
@@ -809,6 +810,7 @@ def test_mirror_loop_code_drift_hot_reload(tmp_path: Path, monkeypatch: pytest.M
     monkeypatch.setattr(mirror_loop, "load_state", lambda: json.loads(state_file.read_text(encoding="utf-8")))
     monkeypatch.setattr(mirror_loop, "save_state", lambda s: state_file.write_text(json.dumps(s), encoding="utf-8"))
     monkeypatch.setattr(mirror_loop.wd, "scan_procs", lambda: ([1234], [5678]))
+    monkeypatch.setattr(mirror_loop, "_owns_push", lambda state, pids: pids == [1234])
     monkeypatch.setattr(mirror_loop.wd, "kill_runner", lambda pids: None)
     monkeypatch.setattr(mirror_loop, "_current_git_head", lambda: "newhead2")
 
@@ -1056,6 +1058,7 @@ def test_mirror_loop_infra_strikes_persistence_and_progress_reset(tmp_path: Path
     assert len(notifications) == 1
     assert "基建类失败连击 3 次" in notifications[0]
 
+    monkeypatch.setattr(mirror_loop, "_owns_push", lambda state, pids: pids == [1234])
     # Verify progress_seq >= 2 clears strikes
     s["phase"] = "RUNNING"
     s["infra_strikes"] = 2

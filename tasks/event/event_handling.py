@@ -257,7 +257,10 @@ class EventHandling:
                 return None
             if mansion and affinity in (cls.GLARE_QUESTION[1], "必姿" + cls.GLARE_QUESTION[1]):
                 return cls._glare_question(result, frame, scale)
-            if (question, affinity) in (("应该让谁完成？", "色欲/忧郁有利"), ("应该让谁上前？", "暴怒/忧郁有利")):
+            if (question, affinity) in (
+                ("应该让谁完成？", "色欲/忧郁有利"), ("应该让谁上前？", "暴怒/忧郁有利"),
+                ("应该让谁完成？", "暴食/忧郁有利"),
+            ):
                 # Same question as other events, different printed affinities.
                 # Check the two separate lines before reading each one again.
                 boxes = np.asarray(getattr(result, "boxes", None), dtype=float)
@@ -623,7 +626,7 @@ class EventHandling:
         if label(rec_box) != "REC" or label((1630, 325, 2150, 460)) != question:
             return None
         pair_box = (1792, 238, 2120, 343) if paired_icons else (1785, 245, 2120, 349)
-        if (question, affinity) == ("应该让谁上前？", "暴怒/忧郁有利"):
+        if (question, affinity) in (("应该让谁上前？", "暴怒/忧郁有利"), ("应该让谁完成？", "暴食/忧郁有利")):
             # The standard crop includes a scanline that can turn 忧 into 优.
             pair_box = (1788, 248, 2110, 344)
         clean = label(pair_box).replace(" ", "")

@@ -165,14 +165,23 @@ def _run_kwin_script(js_source: str, tag_prefix: str = "") -> list[str]:
 
 def find_kwin_window_info(
     title_keywords: tuple[str, ...] = ("limbuscompany", "gamescope"),
+    *, owner_pid: int | None = None,
 ) -> tuple[str, int, int] | None:
     """查询 KDE KWin 中的目标窗口 `(uuid, client_w, client_h)`，自动排除 `aalc` 自身窗口。"""
+    if owner_pid is not None and (type(owner_pid) is not int or owner_pid <= 0):
+        return None
+    # A larger unrelated Gamescope client must never outrank the isolated player.
+    isolated = bool(os.environ.get("AALC_ISOLATED_DISPLAY")) and title_keywords == ("limbuscompany", "gamescope")
+    strict = isolated or owner_pid is not None
+    only_owner = "" if owner_pid is None else f"  if (w.pid !== {owner_pid}) continue;\n"
     tag = f"AALC_KWIN_{uuid_lib.uuid4().hex[:8]}:"
     js_source = (
         "const wins = workspace.windowList();\n"
         "for (let i = 0; i < wins.length; i++) {\n"
         "  const w = wins[i];\n"
+        f"{only_owner}"
         f'  print("{tag}" + JSON.stringify({{\n'
+        '    pid: w.pid,\n'
         '    uuid: String(w.internalId || ""),\n'
         '    caption: String(w.caption || ""),\n'
         '    resourceClass: String(w.resourceClass || ""),\n'
@@ -196,6 +205,12 @@ def find_kwin_window_info(
         h = int(item.get("h", 0) or 0)
         if not win_uuid or w <= 0 or h <= 0:
             continue
+        if strict:
+            if ((owner_pid is not None and item.get("pid") != owner_pid) or res_class != "gamescope"
+                    or caption not in ("limbuscompany", "limbus company")):
+                continue
+            candidates.append((0, win_uuid, w, h))
+            continue
         if res_class == "aalc":
             continue
         if keywords and not any(kw in res_class or kw in caption for kw in keywords):
@@ -203,7 +218,7 @@ def find_kwin_window_info(
         priority = 2 if ("limbuscompany" in caption or "limbuscompany" in res_class) else 1
         candidates.append((priority * (w * h), win_uuid, w, h))
 
-    if not candidates:
+    if not candidates or (strict and len(candidates) != 1):
         return None
     candidates.sort(key=lambda entry: entry[0], reverse=True)
     _, best_uuid, best_w, best_h = candidates[0]
@@ -339,7 +354,9 @@ class KWinWindowCapture:
         self,
         title_keywords: tuple[str, ...] = ("limbuscompany", "gamescope"),
         cache_ttl: float = 10.0,
+        *, owner_pid: int | None = None,
     ) -> None:
+        self.owner_pid = owner_pid
         self.title_keywords = title_keywords
         self.cache_ttl = cache_ttl
         self._lock = threading.Lock()
@@ -356,7 +373,7 @@ class KWinWindowCapture:
             and (now - self._cached_at) < self.cache_ttl
         ):
             return self._cached_info
-        info = find_kwin_window_info(self.title_keywords)
+        info = find_kwin_window_info(self.title_keywords, owner_pid=self.owner_pid)
         if info is None:
             raise RuntimeError(f"未在 KWin 中找到匹配窗口: {self.title_keywords}")
         self._cached_info = info
