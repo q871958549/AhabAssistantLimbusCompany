@@ -179,6 +179,35 @@ fn continues_hp_label(previous: &str, row: &str) -> bool {
     }
 }
 
+fn continues_integer_stat(previous: &str, row: &str) -> bool {
+    let delimiters = ['\n', ',', '，', ';', '；'];
+    let left = previous.rsplit(delimiters).next().unwrap_or("").trim();
+    let right = row.split(delimiters).next().unwrap_or("").trim();
+    if left.is_empty() || right.is_empty() {
+        return false;
+    }
+    let joined = format!("{left}{right}");
+    [
+        "基础威力",
+        "最终威力",
+        "拼点威力",
+        "加算硬币威力",
+        "减算硬币威力",
+        "硬币威力",
+        "攻击等级",
+        "防御等级",
+    ]
+    .iter()
+    .any(|label| {
+        // Never concatenate a completed modifier with another numeric row.
+        left.len() <= label.len() + 1
+            && joined
+                .strip_prefix(label)
+                .and_then(|s| s.strip_prefix(['+', '-']))
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+    })
+}
+
 fn join_wrapped_stats(section: &str) -> String {
     let mut joined = String::with_capacity(section.len());
     for row in section.lines().map(str::trim) {
@@ -191,11 +220,7 @@ fn join_wrapped_stats(section: &str) -> String {
                 .next()
                 .and_then(|v| v.trim().strip_suffix('%'))
                 .is_some_and(|v| v.parse::<f64>().is_ok());
-        let value = signed
-            && (joined.ends_with("体力上限")
-                || joined.ends_with("防御等级")
-                || joined.ends_with("攻击等级")
-                || damage_value);
+        let value = continues_integer_stat(&joined, row) || (signed && (joined.ends_with("体力上限") || damage_value));
         let damage = (joined.ends_with("造成") && row.starts_with("的伤害"))
             || (joined.ends_with('造') && row.starts_with("成的伤害"));
         if !joined.is_empty() && !value && !damage && !continues_hp_label(&joined, row) {
@@ -230,7 +255,11 @@ pub fn parse_trial_effects(text: &str) -> Vec<TrialEffect> {
         if let Some(value) = val {
             let n = value as i32;
             if line.contains("硬币威力") || lower.contains("coin power") {
-                effects.push(TrialEffect::CoinPower(n));
+                // The paired negative-coin line describes the same buff on
+                // a different skill type. It must not erase the positive bonus.
+                if !line.contains("减算硬币威力") {
+                    effects.push(TrialEffect::CoinPower(n));
+                }
             } else if line.contains("拼点威力") || lower.contains("clash power") {
                 effects.push(TrialEffect::ClashPower(n));
             } else if line.contains("最终威力") || lower.contains("final power") {
@@ -368,12 +397,65 @@ pub fn evaluate_trial_threat(floor: u8, ledger: &TrialLedger, effects: &[TrialEf
         }
     }
 
+    // Approximate pressure, not a forecast of the actual clash. The
+    // opponent's attack level only matters relative to our selected skill.
+    // Price interactions between different sources as well as repeated ones.
+    let pressure = |l: &TrialLedger| {
+        f64::from(l.offense_level.max(0)) / 3.0
+            + f64::from(l.base_power.max(0))
+            + f64::from(l.final_power.max(0))
+            + f64::from(l.clash_power.max(0))
+            + f64::from(l.coin_power.max(0))
+    };
+    let before = pressure(ledger);
+    let added = (pressure(&next) - before).max(0.0);
+    score += 0.25 * added * (2.0 * before + added);
     score * mult
 }
 
 #[cfg(test)]
 mod ocr_tests {
     use super::{evaluate_trial_threat, parse_trial_effects, TrialEffect::*, TrialLedger};
+
+    #[test]
+    fn wrapped_power_and_levels_do_not_cancel_or_borrow_a_counter() {
+        let card = "追加的苦难\n敌方等级增加\n+2\n基础威力增强VII\n拼点威力+1，基础威力\n+2，攻击等级+2，防御\n等级+2，体力上限+32.5%";
+        assert_eq!(
+            parse_trial_effects(card),
+            [
+                ClashPower(1),
+                BasePower(2),
+                OffenseLevel(2),
+                DefenseLevel(2),
+                MaxHpPct(32.5)
+            ]
+        );
+        let twin = "加算硬币威力+1，减算硬币威力-1，最终威力+2";
+        for i in twin.char_indices().filter_map(|(i, _)| (i > 0).then_some(i)) {
+            let (left, right) = twin.split_at(i);
+            assert_eq!(
+                parse_trial_effects(&format!("{left}\n{right}")),
+                [CoinPower(1), FinalPower(2)]
+            );
+        }
+        for tail in ["+2/2", "+2%", "选择\n+2", "+2.5", "+3个"] {
+            assert_eq!(
+                parse_trial_effects(&format!("拼点威力+1，基础威力\n{tail}")),
+                [ClashPower(1)]
+            );
+        }
+        assert_eq!(parse_trial_effects("硬币威力-1"), [CoinPower(-1)]);
+    }
+
+    #[test]
+    fn combined_attack_and_power_costs_more_than_independent_choices() {
+        let empty = TrialLedger::default();
+        let loaded = empty.apply(&[OffenseLevel(24), ClashPower(2)]);
+        for effect in [BasePower(2), OffenseLevel(3), CoinPower(1)] {
+            let effects = std::slice::from_ref(&effect);
+            assert!(evaluate_trial_threat(10, &loaded, effects) > evaluate_trial_threat(10, &empty, effects));
+        }
+    }
 
     #[test]
     fn wrapped_damage_keeps_fraction_for_scoring_and_accumulation() {

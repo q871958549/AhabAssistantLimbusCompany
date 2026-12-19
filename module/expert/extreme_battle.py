@@ -493,6 +493,9 @@ def _classify_ribbon_at_cx_bgr(
     col_x_1440: float,
     scale: float = 1.0,
     ocr_fn: Callable[[np.ndarray], Any] | None = None,
+    *,
+    strict: bool = False,
+    expected_row: int | None = None,
 ) -> str:
     """精确去斜裁剪并识别单个技能列（含上下排）的拼点标签，修复『绝』字误判与上排偏心漏检。"""
     if (
@@ -576,6 +579,34 @@ def _classify_ribbon_at_cx_bgr(
         up = cv2.resize(img_bgr, None, fx=3.0, fy=3.0, interpolation=cv2.INTER_CUBIC)
         return cv2.copyMakeBorder(up, pad_y, pad_y, pad_x, pad_x, cv2.BORDER_CONSTANT, value=border_val)
 
+    if expected_row is not None:
+        top_active = bool(expected_row)
+    if strict:
+        # The fast scan treats "not red" as safe. A post-action receipt
+        # requires a legible label on the active row, not the other tile.
+        for cy in ((1122.0, 1106.0) if top_active else (1189.0,)):
+            ext = _extract_strip(cy)
+            if ext is None:
+                continue
+            strip, crimson = ext[:2]
+            channel = cv2.cvtColor(strip[:, :, 2], cv2.COLOR_GRAY2BGR)
+            text = _default_ocr_text(_pad_for_ocr(channel), ocr_fn=ocr_fn).replace(" ", "")
+            if "劣" in text:
+                return "绝对劣势" if "绝" in text else "劣势"
+            if any(word in text for word in ("优势", "均势", "单方面攻击")):
+                return "favorable"
+            if crimson >= round(120 * scale2):
+                # On red-on-red ribbons a single channel can lose all strokes.
+                b, g, r = cv2.split(strip)
+                diff = cv2.subtract(r, cv2.max(b, g))
+                mask = 255 - cv2.add(diff, diff)
+                clean = _pad_for_ocr(cv2.cvtColor(mask, cv2.COLOR_GRAY2BGR), border_val=(255, 255, 255))
+                red = _default_ocr_text(clean, ocr_fn=ocr_fn).replace(" ", "")
+                if "劣" in red:
+                    return "绝对劣势" if "绝" in red else "劣势"
+                return "unknown"
+        return "unknown"
+
     primary_cy = 1122.0 if top_active else 1189.0
     if ocr_fn is not None:
         ext = _extract_strip(primary_cy)
@@ -656,6 +687,39 @@ def _classify_ribbon_at_cx_bgr(
             break
 
     return "favorable"
+
+
+def _try_verified_toggle(col: dict, target_row: int, scale: float) -> bool:
+    """Accept only a stable, readable forecast for the requested row."""
+    x = float(col["cx"])
+    y = (1145, 1025)
+    auto.mouse_click(round(x * scale), round(y[target_row] * scale))
+    for delay in (0.35, 0.12):
+        time.sleep(delay)
+        frame = _safe_color_screenshot(retries=1)
+        if frame is None or int(classify_column_sins_bgr(frame, x, scale)[2]) != target_row:
+            return False
+        verdict = _classify_ribbon_at_cx_bgr(
+            frame, ribbon_cx_1440=float(col["ribbon_x"]), col_x_1440=x,
+            scale=scale, strict=True, expected_row=target_row,
+        )
+        if verdict != "favorable":
+            # Restore only when the switch itself was visible. A blind click
+            # on an unchanged tile can instead deselect it.
+            auto.mouse_click(round(x * scale), round(y[1-target_row] * scale))
+            time.sleep(0.25)
+            return False
+    return True
+
+
+def _needs_clash_ego(floor: int, verdict: str, bad_count: int, hp: int | None, sp: int | None) -> bool:
+    if verdict == "绝对劣势":
+        return True
+    if verdict != "劣势":
+        return False
+    return floor >= 13 or (floor >= 11 and (
+        bad_count >= 2 or (hp is not None and 0 < hp <= 115) or (sp is not None and sp <= 0)
+    ))
 
 
 def classify_column_ribbon_bgr(
@@ -4033,6 +4097,7 @@ def run_extreme_battle(
 
         ego_equipped: list[float] = []
         toggled_slots: list[float] = []
+        tried_rows: set[int] = set()
         defense_fallbacks: list[float] = []
         proactive_used = False
         unmitigated_bad_clashes: list[float] = []
@@ -4132,7 +4197,7 @@ def run_extreme_battle(
                     # 缓存未命中结果，防止后续回合对同一非治疗/仅带基础 ZAYIN/不可开轮盘罪人反复长按空扫
                     sk = _slot_key(px_try)
                     if diag:
-                        if diag.get("wheel_open"):
+                        if diag.get("wheel_open") and diag.get("wheel_txts"):
                             wheel_joined = " ".join(diag.get("wheel_txts") or [])
                             if not any(kw in wheel_joined for kw in _HEAL_EGO_KEYWORDS):
                                 no_heal_slot_keys.add(sk)
@@ -4140,7 +4205,7 @@ def run_extreme_battle(
                                 no_sp_slot_keys.add(sk)
                             if not any(kw in wheel_joined for kw in _CLASH_BREAK_EGO_KEYWORDS):
                                 no_clash_ego_slot_keys.add(sk)
-                        else:
+                        elif not diag.get("wheel_open"):
                             unopenable_slot_fails[sk] = unopenable_slot_fails.get(sk, 0) + 1
                 if found_ego:
                     break
@@ -4178,20 +4243,11 @@ def run_extreme_battle(
                         continue
                     if col.get("solo_chain") and not col.get("is_portrait"):
                         continue
-                    target_y = int(round((1025 if target_row == 1 else 1145) * scale))
-                    orig_y = int(round((1145 if target_row == 1 else 1025) * scale))
-                    auto.mouse_click(int(round(col_x * scale)), target_y)
-                    time.sleep(0.35)
-                    chk = _safe_color_screenshot(retries=1)
-                    if chk is not None and _classify_ribbon_at_cx_bgr(
-                        chk,
-                        ribbon_cx_1440=float(col["ribbon_x"]),
-                        col_x_1440=col_x,
-                        scale=scale,
-                    ) in {"绝对劣势", "劣势"}:
-                        auto.mouse_click(int(round(col_x * scale)), orig_y)
-                        time.sleep(0.25)
-                    else:
+                    if (target_row not in (0, 1) or s_idx in tried_rows
+                            or target_row == slot_lookup[s_idx]["active_row"]):
+                        continue
+                    tried_rows.add(s_idx)
+                    if _try_verified_toggle(col, target_row, scale):
                         summary.resonance_toggles += 1
                         toggled_slots.append(col_x)
                 elif act == "use_heal_ego" and not proactive_used:
@@ -4291,7 +4347,7 @@ def run_extreme_battle(
                     defense_fallbacks.append(portrait_x)
                     log.info(f"[ExtremeBattle F{summary.floor} T{turn}] 红币/低血先手切守备 cx={portrait_x}")
 
-        if tier == "extreme" and not ego_equipped:
+        if tier == "extreme":
             crit_hp_cap = 80 if summary.floor >= 6 else 65
             for s in slot_states:
                 if s.get("hp") is None or not (1 <= int(s["hp"]) <= crit_hp_cap):
@@ -4329,28 +4385,11 @@ def run_extreme_battle(
             # 开 E.G.O 前先试切该列另一行技能（0 消耗避开第一行劣势），转优则直接跳过 E.G.O
             c_idx = int(bad_col["col_idx"])
             active_row = int(state_by_idx.get(c_idx, {}).get("active_row", 0))
-            alt_y_1440 = 1145 if active_row == 1 else 1025
-            orig_y_1440 = 1025 if active_row == 1 else 1145
-            auto.mouse_click(int(round(col_x * scale)), int(round(alt_y_1440 * scale)))
-            time.sleep(0.35)
-            chk_toggle = _safe_color_screenshot(retries=1)
-            if chk_toggle is not None:
-                toggle_verdict = _classify_ribbon_at_cx_bgr(
-                    chk_toggle,
-                    ribbon_cx_1440=float(bad_col["ribbon_x"]),
-                    col_x_1440=col_x,
-                    scale=scale,
-                )
-                if toggle_verdict not in {"绝对劣势", "劣势"}:
-                    summary.resonance_toggles += 1
-                    toggled_slots.append(col_x)
-                    log.info(
-                        f"[ExtremeBattle F{summary.floor} T{turn}] 列 cx={col_x} "
-                        f"试切第{'下' if active_row == 1 else '上'}排技能转为 {toggle_verdict}，跳过 E.G.O"
-                    )
-                    continue
-            auto.mouse_click(int(round(col_x * scale)), int(round(orig_y_1440 * scale)))
-            time.sleep(0.25)
+            if c_idx not in tried_rows and _try_verified_toggle(bad_col, 1 - active_row, scale):
+                summary.resonance_toggles += 1
+                toggled_slots.append(col_x)
+                log.info(f"[ExtremeBattle F{summary.floor} T{turn}] 列 cx={col_x} 换招后两帧确认，保留 E.G.O")
+                continue
 
             # 多槽位回合：非头像额外行动槽不再强行长按主头像，避免覆写处于优势的主槽技能
             if (not bad_col.get("is_portrait", True)) and abs(col_x - portrait_x) > 45.0:
@@ -4360,26 +4399,22 @@ def run_extreme_battle(
                 )
                 continue
 
-            # 严格拼点门禁：<= 12 层仅在「绝对劣势」时动用 E.G.O（普通「劣势」由 P 键+45 SP 稳赢，严禁滥开 E.G.O）；
-            # >= 13 层才允许在「劣势」与「绝对劣势」下动用 E.G.O
-            col_verdict = bad_col.get("verdict")
-            if summary.floor <= 12 and col_verdict != "绝对劣势":
-                log.info(
-                    f"[ExtremeBattle F{summary.floor} T{turn}] 列 cx={col_x} 为普通劣势 (verdict={col_verdict})，"
-                    f"floor <= 12 跳过 E.G.O，交由 45 SP 拼点"
-                )
+            state = state_by_idx.get(c_idx, {})
+            hp, sp = state.get("hp"), state.get("sp")
+            if not _needs_clash_ego(summary.floor, bad_col["verdict"], len(bad_cols), hp, sp):
                 continue
 
             if portrait_x in ego_equipped or portrait_x in defense_fallbacks:
                 continue
             sk_clash = _slot_key(portrait_x)
-            if sk_clash in no_clash_ego_slot_keys or unopenable_slot_fails.get(sk_clash, 0) >= 2:
+            clash_diag: dict[str, Any] = {}
+            depleted = sp is not None and sp <= 0
+            if depleted or sk_clash in no_clash_ego_slot_keys or unopenable_slot_fails.get(sk_clash, 0) >= 2:
                 log.debug(
-                    f"[ExtremeBattle F{summary.floor} T{turn}] 槽位 cx={portrait_x:.1f} 已缓存无优选拼点 E.G.O，跳过重复掀盘"
+                    f"[ExtremeBattle F{summary.floor} T{turn}] 槽位 cx={portrait_x:.1f} 理智不足或无可用拼点 E.G.O，跳过掀盘"
                 )
                 equipped = False
             else:
-                clash_diag: dict[str, Any] = {}
                 if _equip_ego_on_slot is _ORIG_EQUIP_EGO_ON_SLOT:
                     equipped = _equip_ego_on_slot(
                         portrait_x,
@@ -4398,7 +4433,7 @@ def run_extreme_battle(
                         require_preferred_match=True,
                     )
                 if not equipped and clash_diag:
-                    if clash_diag.get("wheel_open"):
+                    if clash_diag.get("wheel_open") and clash_diag.get("wheel_txts"):
                         wheel_joined = " ".join(clash_diag.get("wheel_txts") or [])
                         if not any(kw in wheel_joined for kw in _CLASH_BREAK_EGO_KEYWORDS):
                             no_clash_ego_slot_keys.add(sk_clash)
@@ -4406,7 +4441,7 @@ def run_extreme_battle(
                             no_heal_slot_keys.add(sk_clash)
                         if not any(kw in wheel_joined for kw in _SP_EGO_KEYWORDS):
                             no_sp_slot_keys.add(sk_clash)
-                    else:
+                    elif not clash_diag.get("wheel_open"):
                         unopenable_slot_fails[sk_clash] = unopenable_slot_fails.get(sk_clash, 0) + 1
             if equipped:
                 _ensure_ego_slot_chained(col_x, scale, pre_active_row=active_row)
@@ -4419,7 +4454,7 @@ def run_extreme_battle(
                     chk_after,
                     ribbon_cx_1440=float(bad_col["ribbon_x"]),
                     col_x_1440=col_x,
-                    scale=scale,
+                    scale=scale, strict=True,
                 )
 
             # 二级止损 Step 1：首次装填 E.G.O 后依然劣势/绝对劣势时，排除已试卡尝试换本角色另一张高阶 E.G.O（限 1 次）
@@ -4443,12 +4478,13 @@ def run_extreme_battle(
                 if alt_equipped:
                     _ensure_ego_slot_chained(col_x, scale, pre_active_row=active_row)
                     chk_retry = _safe_color_screenshot(retries=1)
+                    after_verdict = None
                     if chk_retry is not None:
                         retry_verdict = _classify_ribbon_at_cx_bgr(
                             chk_retry,
                             ribbon_cx_1440=float(bad_col["ribbon_x"]),
                             col_x_1440=col_x,
-                            scale=scale,
+                            scale=scale, strict=True,
                         )
                         log.info(
                             f"[ExtremeBattle F{summary.floor} T{turn}] 首次 E.G.O 仍为 {after_verdict}，"
@@ -4461,8 +4497,9 @@ def run_extreme_battle(
             # 绝不因轮盘未能展开且拼点已转优/未知而误切守备自废输出。
             need_def_fallback = (
                 (after_verdict == "绝对劣势")
-                or (equipped and after_verdict == "劣势")
-                or (not equipped and after_verdict is None and chk_after is None)
+                or (after_verdict == "劣势" and (
+                    equipped or depleted or (hp is not None and 0 < hp <= 115)
+                ))
             )
             if need_def_fallback:
                 if portrait_x not in defense_fallbacks:
@@ -4477,10 +4514,10 @@ def run_extreme_battle(
                         col_x_1440=col_x,
                         scale=scale,
                     )
-            still_bad = (after_verdict in {"绝对劣势", "劣势"}) or (
-                chk_def is None and chk_after is None and not equipped
-            )
-            if (not equipped) or still_bad:
+            still_bad = after_verdict in {"绝对劣势", "劣势"}
+            if after_verdict in (None, "unknown") or depleted:
+                ego_failed_streak = 0
+            elif (not equipped) or still_bad:
                 ego_failed_streak += 1
             else:
                 ego_failed_streak = 0

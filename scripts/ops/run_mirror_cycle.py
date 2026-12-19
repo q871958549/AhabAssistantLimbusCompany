@@ -1261,6 +1261,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
         except Exception as exc:
             logging.warning("安装本地事件顾问失败（已忽略）: %s", exc)
     advisor_source = None
+    trial_sources = []
     if resume:
         m.entry_starlight = resume["entry_starlight"]
         if resume.get("aim_stop"):
@@ -1299,15 +1300,20 @@ def _run_cycle(args: argparse.Namespace) -> int:
         # An interrupted late boss should get the monitored clash controller on re-entry.
         if args.start_floor >= 5 and not resume.get("event_stop"):
             m._force_extreme_next_battle = True
-    elif (reload_requested and args.mode == "endless_15f" and team_num == 2 and args.starlight_preset == "full_3"
+    elif (args.resume_in_place and args.mode == "endless_15f" and team_num == 2 and args.starlight_preset == "full_3"
           and out_dir.parent.resolve() == (ROOT / "logs/ops/mirror_loop").resolve()):
-        history = recovery.restore_reload(m.expert_advisor, out_dir, args.start_floor)
+        history = recovery.restore_reload(m.expert_advisor, out_dir, args.start_floor) if reload_requested else None
         if history:
             advisor_source = history["source"]
             modules_before = history["modules_before"]
             m.entry_starlight = history["entry_starlight"]
             m.shop.skip_skill_floor = history["skip_skill_floor"]
             _emit(f"[RELOAD] restored opening and advisor history from {advisor_source}")
+        elif (m.shop.system, m.expert_advisor.secondary_archetype) == ("bleed", "charge"):
+            from scripts.ops.trial_history import restore_trials
+
+            trial_sources = restore_trials(m.expert_advisor, out_dir, args.start_floor)
+            _emit(f"[RELOAD] 仅恢复已核实苦难记录 {trial_sources or '无匹配'}")
     m.observe_receipt = lambda shot: capture_receipt(m, out_dir, shot)
     if args.mode == "farm_hard" and (resume or not args.start_floor):
         m.observe_offer = lambda shot: capture_offer(out_dir, shot)
@@ -1337,6 +1343,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
         "gift_systems": gift_systems,
         "recovery": resume,
         "advisor_source": advisor_source,
+        "trial_sources": trial_sources,
         "trial_ledger": dict(m.expert_advisor.trial_ledger),
         "owned_gifts": list(m.expert_advisor.owned_gifts),
         "entry_starlight": m.entry_starlight,
@@ -1550,6 +1557,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
         "gift_systems": gift_systems,
         "recovery": resume,
         "advisor_source": advisor_source,
+        "trial_sources": trial_sources,
         "interrupted_at": interrupted_at,
         "start_floor": args.start_floor,
         "mode": args.mode,

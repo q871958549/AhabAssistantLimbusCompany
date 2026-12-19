@@ -7,7 +7,8 @@ import pytest
 
 
 @pytest.mark.parametrize("platform,display,cpus,limit", [
-    ("linux", ":2", 20, 8), ("linux", ":2", 8, None), ("linux", ":2", None, None),
+    ("linux", ":2", 20, 8), ("linux", ":3", 20, 8), ("linux", ":9", 20, 8),
+    ("linux", ":1", 20, None), ("linux", ":3.0", 20, None), ("linux", ":2", 8, None), ("linux", ":2", None, None),
     ("linux", None, 20, None), ("linux", ":0", 20, None), ("win32", ":2", 20, None),
 ])
 def test_only_large_isolated_sessions_bound_worker_threads(platform, display, cpus, limit):

@@ -130,3 +130,18 @@ def test_review_only_shows_separate_confirmed_totals(main, boss):
     else:
         assert "trial_hp" not in review
     assert "trial_hp" not in analyze(dict(summary, mode="farm_hard"), [])
+
+
+def test_pair_scoring_prices_second_coin_against_first_without_booking(tmp_path, monkeypatch):
+    adv = _advisor(tmp_path, monkeypatch)
+    cards = [
+        dict(gift_name=f"未知饰品{i}", gift_tier=2, trial_text=HEADER + text)
+        for i, text in enumerate(("加算硬币威力+1", "加算硬币威力+1", "体力上限+160%"))
+    ]
+    # Individually the two coin cards cost less. Together their second
+    # increment costs more than the HP card.
+    assert adv.choose_trial_gift_order(8, cards, 2) == [0, 2]
+    assert adv.choose_trial_gift_order(8, cards, 1) == [0]
+    assert not any(adv.trial_ledger.values()) and not adv.owned_gifts
+    adv.watchdog.memory["trial_keyword_overrides"] = {"体力上限": 100}
+    assert adv.choose_trial_gift_order(8, cards, 2) == [0, 1]

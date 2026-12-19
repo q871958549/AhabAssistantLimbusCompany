@@ -748,10 +748,7 @@ def _selected_pack(source, floor):
         return name
 
 
-def _restore_history(advisor, saved):
-    ledger = saved.get("trial_ledger")
-    gifts = saved.get("owned_gifts")
-
+def valid_trial_ledger(template, ledger):
     def valid_stat(key, value):
         if key == "boss_hp_pct":
             return type(value) is int and 0 < value <= 32767 and value % 10 == 0
@@ -760,9 +757,16 @@ def _restore_history(advisor, saved):
             return math.isfinite(value) and abs(value) <= 32767
         return type(value) is int and abs(value) <= 32767
 
-    expected = advisor.trial_ledger.keys()
-    if (not isinstance(ledger, dict) or ledger.keys() not in (expected, expected | {"boss_hp_pct"})
-            or not all(valid_stat(key, value) for key, value in ledger.items())
+    expected = template.keys()
+    return (isinstance(ledger, dict) and ledger.keys() in (expected, expected | {"boss_hp_pct"})
+            and all(valid_stat(key, value) for key, value in ledger.items()))
+
+
+def _restore_history(advisor, saved):
+    ledger = saved.get("trial_ledger")
+    gifts = saved.get("owned_gifts")
+
+    if (not valid_trial_ledger(advisor.trial_ledger, ledger)
             or not isinstance(gifts, list) or not all(isinstance(g, str) for g in gifts)
             or any(advisor.trial_ledger.values()) or advisor.owned_gifts):
         return False
@@ -961,11 +965,13 @@ def save_advisor_changes(advisor, summary: dict, out_dir: Path) -> None:
     if (summary.get("outcome") != "running" or
             (summary.get("trial_ledger") == advisor.trial_ledger and summary.get("owned_gifts") == advisor.owned_gifts)):
         return
-    summary.update(trial_ledger=dict(advisor.trial_ledger), owned_gifts=list(advisor.owned_gifts))
+    snapshot = dict(trial_ledger=dict(advisor.trial_ledger), owned_gifts=list(advisor.owned_gifts))
     try:
-        write_json(out_dir / "cycle_summary.json", summary)
+        write_json(out_dir / "cycle_summary.json", {**summary, **snapshot})
     except OSError as exc:
-        logging.warning("无法保存续局决策记录，保留已有报告，等待下次数据变化 %s", exc)
+        logging.warning("无法保存续局决策记录，下次采样重试 %s", exc)
+    else:
+        summary.update(snapshot)
 
 
 def _words(screen):

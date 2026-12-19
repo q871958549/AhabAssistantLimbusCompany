@@ -6,6 +6,7 @@ import json
 import os
 import re
 import threading
+from itertools import combinations
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -96,6 +97,23 @@ def _empty_trial_ledger() -> dict[str, int | float]:
         "revive_count": 0,
         "unbreakable_count": 0,
     }
+
+
+def _best_trial_pair(result: dict[str, Any]) -> None:
+    """Preserve learned penalties and audit overrides when comparing two-card offers."""
+    ranked = result["ranked"]
+    costs = {(i, j): cost for i, j, cost in result.get("pair_costs", [])}
+    if not costs or len(ranked) < 3:
+        return
+
+    def net(pair):
+        a, b = pair
+        key = tuple(sorted((a["index"], b["index"])))
+        return a["net_score"] + b["net_score"] - costs.get(key, 0.0)
+
+    best = max(combinations(ranked, 2), key=net)
+    result.update(ranked=[*best, *(r for r in ranked if r not in best)],
+                  recommended_index=best[0]["index"], pair_net_score=net(best))
 
 
 class MirrorExpertAdvisor:
@@ -276,6 +294,8 @@ class MirrorExpertAdvisor:
 
         self.watchdog.hard_mode = bool(self.hard_mode)
         result, _ = self.watchdog.audit_trial_decision(request["floor"], cards, result)
+        if pick_count == 2:
+            _best_trial_pair(result)
 
         ranked = result.get("ranked") or []
         ordered_indices = [int(item["index"]) for item in ranked if 0 <= int(item["index"]) < len(cards)]

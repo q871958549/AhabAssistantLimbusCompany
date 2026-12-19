@@ -2140,7 +2140,7 @@ def test_extreme_battle_tries_alt_row_before_ego_and_protects_extra_slot_portrai
             },
         ]
 
-    def _fake_ribbon(_f, ribbon_cx_1440=0.0, col_x_1440=0.0, scale=1.0):
+    def _fake_ribbon(_f, ribbon_cx_1440=0.0, col_x_1440=0.0, scale=1.0, **kwargs):
         if state["mode"] == "flip_wins":
             return "favorable" if state["flipped"] else "绝对劣势"
         return "favorable" if abs(col_x_1440 - 720.1) < 10.0 else "绝对劣势"
@@ -2156,7 +2156,7 @@ def test_extreme_battle_tries_alt_row_before_ego_and_protects_extra_slot_portrai
     monkeypatch.setattr(extreme_battle, "detect_battle_columns_bgr", _fake_cols)
     monkeypatch.setattr(extreme_battle, "_classify_ribbon_at_cx_bgr", _fake_ribbon)
     monkeypatch.setattr(extreme_battle, "read_column_vitals_bgr", lambda *_a, **_kw: (240, 45))
-    monkeypatch.setattr(extreme_battle, "classify_column_sins_bgr", lambda *_a, **_kw: ("lust", "pride", False))
+    monkeypatch.setattr(extreme_battle, "classify_column_sins_bgr", lambda *_a, **_kw: ("lust", "pride", state["flipped"]))
     monkeypatch.setattr(extreme_battle, "slot_has_s3_glow", lambda *_a, **_kw: False)
     monkeypatch.setattr(extreme_battle, "_equip_ego_on_slot", lambda sx, *_a, **_kw: equip_calls.append(float(sx)) or True)
     monkeypatch.setattr(extreme_battle.time, "sleep", lambda _s: None)

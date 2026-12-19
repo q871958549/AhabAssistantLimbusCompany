@@ -401,9 +401,23 @@ def format_plain_report(payload: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _managed_probe_display() -> str | None:
+    # Installations without dynamic display selection retain their original
+    # isolated X server. An opted-in installation must prove ownership.
+    home = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    marker = home / "aalc" / "managed-display"
+    if not marker.is_symlink():
+        return ":2"
+    if not (ROOT / "scripts/ops/managed_display.py").is_file():
+        return None
+    from scripts.ops import managed_display
+
+    return managed_display.active() if managed_display.enabled() else None
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Passive OCR & health probe for Limbus Company.")
-    parser.add_argument("--display", default=":2", help="Isolated X11 display (default: :2)")
+    parser.add_argument("--display", help="Isolated X11 display (default: managed game)")
     parser.add_argument("--image", default=None, help="Inspect an existing PNG offline instead of live capture")
     parser.add_argument(
         "--save",
@@ -416,9 +430,15 @@ def main() -> int:
     args = parser.parse_args()
 
     image_path = Path(args.image) if args.image else None
+    if image_path is None:
+        active = _managed_probe_display()
+        if active is None or (args.display is not None and args.display != active):
+            sys.stderr.write("Isolated game display unavailable or mismatched\n")
+            return 75
+        args.display = active
     save_path = None if args.no_save else Path(args.save)
     payload, rc = inspect_screen(
-        display=args.display,
+        display=args.display or ":2",
         image_path=image_path,
         save_path=save_path,
         no_save=bool(args.no_save),

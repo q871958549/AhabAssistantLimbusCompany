@@ -14,7 +14,7 @@ from utils.singletonmeta import SingletonMeta
 
 def _isolated_options(platform: str, display: str | None, cpus: int | None) -> dict[str, int]:
     """Bound each ONNX pool on the isolated Linux display, keeping the calibrated image size."""
-    if platform != "linux" or display != ":2" or (cpus or 0) <= 8:
+    if platform != "linux" or display not in {f":{n}" for n in range(2, 10)} or (cpus or 0) <= 8:
         return {}
     # The Windows config path falls back to the library defaults on Linux. In replay
     # eight threads gave the lowest batch latency among 2, 4, 6, 8 and automatic.

@@ -43,6 +43,8 @@ pub struct ScoredTrialChoice {
 pub struct TrialDecisionResult {
     pub recommended_index: usize,
     pub ranked: Vec<ScoredTrialChoice>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pair_costs: Vec<(usize, usize, f64)>,
 }
 
 fn has_owned_badge(choice: &TrialChoiceOption) -> bool {
@@ -55,13 +57,30 @@ fn has_owned_badge(choice: &TrialChoiceOption) -> bool {
 pub fn evaluate_trial_choices(req: &TrialDecisionRequest, kb: &KnowledgeBase) -> TrialDecisionResult {
     let recipes = kb.pending_recipes(req.archetype, req.secondary_archetype, &req.owned_gifts);
 
+    let effects: Vec<_> = req.choices.iter().map(|c| parse_trial_effects(&c.trial_text)).collect();
+    let mut pair_costs = Vec::new();
+    // Only offer grids need pair costs. Never scale quadratically for a bulk request.
+    if (3..=8).contains(&effects.len()) {
+        for (i, first) in effects.iter().enumerate() {
+            let after_first = req.ledger.apply(first);
+            for (j, second) in effects.iter().enumerate().skip(i + 1) {
+                let extra = evaluate_trial_threat(req.floor, &after_first, second)
+                    - evaluate_trial_threat(req.floor, &req.ledger, second);
+                if extra > 0.0 {
+                    let (a, b) = (req.choices[i].index, req.choices[j].index);
+                    pair_costs.push((a.min(b), a.max(b), extra));
+                }
+            }
+        }
+    }
+
     let mut ranked: Vec<ScoredTrialChoice> = req
         .choices
         .iter()
-        .map(|choice| {
+        .zip(&effects)
+        .map(|(choice, effects)| {
             let mut gift_value = f64::from(choice.gift_tier.max(1)) * 7.0;
             let mut tags = Vec::new();
-            let effects = parse_trial_effects(&choice.trial_text);
             // A missing ingredient must not buy its way past the clash penalty.
             let power_risk = (req.secondary_archetype.is_some() || req.hollow_farm)
                 && effects.iter().any(|effect| match effect {
@@ -134,7 +153,7 @@ pub fn evaluate_trial_choices(req: &TrialDecisionRequest, kb: &KnowledgeBase) ->
                 }
             }
 
-            let threat_penalty = evaluate_trial_threat(req.floor, &req.ledger, &effects);
+            let threat_penalty = evaluate_trial_threat(req.floor, &req.ledger, effects);
             let net_score = gift_value - threat_penalty;
             let reason = if tags.is_empty() {
                 format!("饰品价值 {:.1} - 苦难威胁 {:.1}", gift_value, threat_penalty)
@@ -164,6 +183,7 @@ pub fn evaluate_trial_choices(req: &TrialDecisionRequest, kb: &KnowledgeBase) ->
     TrialDecisionResult {
         recommended_index,
         ranked,
+        pair_costs,
     }
 }
 
