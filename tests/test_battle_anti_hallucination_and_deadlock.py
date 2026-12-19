@@ -386,6 +386,8 @@ def test_heal_wheel_checks_group_then_self_once_and_keeps_corrosion_filter(monke
     monkeypatch.setattr(eb.auto, "mouse_click", lambda x, y: clicks.append((x, y)))
 
     def select():
+        badges = iter([False, True, True])
+        monkeypatch.setattr(eb.receipts, "ego_badge", lambda *a: next(badges))
         return any(eb._equip_ego_on_slot(px, 1., eb.ExtremeBattleConfig(), keywords, True)
                    for keywords, slots in eb._heal_probes([882.2], 882.2) for px in slots)
 
@@ -528,11 +530,11 @@ def test_ensure_ego_slot_chained_switches_chain_to_bottom_slot(monkeypatch) -> N
     monkeypatch.setattr(eb.auto, "mouse_click", lambda x, y: clicks.append((int(x), int(y))))
     monkeypatch.setattr(eb.time, "sleep", lambda _s: None)
 
-    # 1. 模拟 pre_active_row == 1 (上排激活，例如先前按过 P 键)
+    # 上排提示不能替代新截图，掉帧不盲点。
     monkeypatch.setattr(eb, "_safe_color_screenshot", lambda retries=1: None)
     res1 = eb._ensure_ego_slot_chained(720.0, 1.0, pre_active_row=1)
-    assert res1 is True
-    assert (720, 1145) in clicks
+    assert res1 is False
+    assert not clicks
 
     # 2. 模拟 pre_active_row == 0 但画面中上排 top_active == True
     clicks.clear()
@@ -601,7 +603,7 @@ def test_drawer_does_not_acknowledge_a_submit_or_trigger_blind_retries(monkeypat
                         lambda f: (f is drawer, ["观察等级", "浏览图鉴"] if f is drawer else []))
     for streak, samples, returns, actions in [
         (0, [drawer, select], 1, 0),
-        (0, [select, drawer, select], 2, 0),
+        (0, [select, drawer, select], 1, 1),
         (2, [select, drawer, select], 1, 1),
         (3, [select, select, drawer, select], 1, 1),
     ]:
@@ -981,20 +983,19 @@ def test_fading_gear_skips_redundant_inputs_but_still_checks_departure(monkeypat
         return
     monkeypatch.setattr(eb, "_click_winrate_and_start", lambda *a, **kw: actions.append("gear"))
     pending = f.copy()
-    frames = iter({"first": [f, pending], "second": [active, f, pending], "manual": [f, pending],
-                   "last": [active, active, pending], "retry": [f, f, pending],
+    frames = iter({"first": [f, f, pending], "second": [active, f, pending], "manual": [f, f, pending],
+                   "last": [active, active], "retry": [f, f, pending],
                    "departed": [f, np.zeros_like(f)], "lost": [f, None]}[where])
     monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **kw: next(frames))
     result = eb._submit_battle_turn(1., same_turn_streak=3 if where == "retry" else 0,
                                     preserve_manual_chain=where == "manual", on_pending=held.append)
     assert result is (where == "departed")
     assert not list(frames)
-    assert held == [] if where in ("departed", "lost") else len(held) == 1 and held[0] is pending
-    assert actions == {
-        "second": ["return"] * 2,
-        "last": ["return", "return", "gear"],
-        "retry": ["return", "gear"],
-    }.get(where, ["return"])
+    if where in ("departed", "lost"):
+        assert held == []
+    else:
+        assert len(held) == 1 and held[0] is (active if where == "last" else pending)
+    assert actions == (["return", "gear"] if where in ("second", "last") else ["return"])
 
 
 @pytest.mark.parametrize("scale", [1., .75, .5])

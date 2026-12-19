@@ -20,6 +20,7 @@ import numpy as np
 from module.automation import auto
 from module.automation.screenshot import ScreenShot
 from module.config import cfg
+from module.expert import battle_receipts as receipts
 from module.expert.progress_watchdog import (
     BATTLE_HARD_LIMIT_SEC,
     NON_COMBAT_REJECT_MARKERS,
@@ -1920,29 +1921,24 @@ def _ensure_ego_slot_chained(
     cx_px = int(round(slot_x_1440 * scale))
     cy_px = int(round(1145 * scale))
 
-    if chk is not None:
-        enemy_slots = _detect_focused_enemy_slots_bgr(chk, scale)
-        if not enemy_slots and (row := _zoomed_focused_slots(chk, scale)):
-            target = _verified_zoomed_target(chk, scale, slot_x_1440, row)
-            if target is None:
-                return False
-            enemy_slots = [target]
-        if enemy_slots:
-            target_ex, target_ey = min(enemy_slots, key=lambda pt: abs(pt[0] - cx_px))
-            _drag_slot_to_enemy_target(cx_px, cy_px, target_ex, target_ey)
-            log.info(
-                f"[ExtremeBattle EGO] 聚焦战检测到 {len(enemy_slots)} 个敌方目标槽，"
-                f"尝试将 E.G.O 槽 ({cx_px},{cy_px}) 拖拽指派至 ({target_ex},{target_ey})"
-            )
-            return True
+    if chk is None:
+        return False
+    enemy_slots = _detect_focused_enemy_slots_bgr(chk, scale)
+    if not enemy_slots and (row := _zoomed_focused_slots(chk, scale)):
+        target = _verified_zoomed_target(chk, scale, slot_x_1440, row)
+        if target is None:
+            return False
+        enemy_slots = [target]
+    if enemy_slots:
+        target_ex, target_ey = min(enemy_slots, key=lambda pt: abs(pt[0] - cx_px))
+        _drag_slot_to_enemy_target(cx_px, cy_px, target_ex, target_ey)
+        log.info(
+            f"[ExtremeBattle EGO] 聚焦战检测到 {len(enemy_slots)} 个敌方目标槽，"
+            f"尝试将 E.G.O 槽 ({cx_px},{cy_px}) 拖拽指派至 ({target_ex},{target_ey})"
+        )
+        return True
 
-    top_active = False
-    if chk is not None:
-        try:
-            _, _, top_active = classify_column_sins_bgr(chk, slot_x_1440, scale)
-        except Exception:
-            top_active = False
-
+    _, _, top_active = classify_column_sins_bgr(chk, slot_x_1440, scale)
     if pre_active_row == 1 or top_active:
         auto.mouse_click(cx_px, cy_px)
         time.sleep(0.25)
@@ -2187,6 +2183,13 @@ def _equip_ego_on_slot(
     diag_out: dict[str, Any] | None = None,
     exclude_x_centers: tuple[int, ...] = (),
 ) -> bool:
+    if diag_out is not None:
+        diag_out["confirmed"] = False
+    before = _safe_color_screenshot(retries=1)
+    replacing = bool(exclude_x_centers)
+    if before is None or receipts.ego_badge(before, slot_x_1440, scale) != replacing:
+        return False
+    old_icon = receipts.skill_icon(before, slot_x_1440, scale) if replacing else None
     px = int(round(slot_x_1440 * scale))
     py = int(round(_SLOT_PORTRAIT_Y_1440 * scale))
     _long_press_portrait(px, py, cfg_obj.long_press_sec)
@@ -2212,32 +2215,42 @@ def _equip_ego_on_slot(
         f"[ExtremeBattle EGO] slot_x={slot_x_1440:.1f} target={target} "
         f"req_pref={require_preferred_match} kw={list(preferred_keywords[:3])}{hdr_diag}{wheel_diag}"
     )
-    if target is None:
+    if target is None or not wheel_open:
+        if not wheel_open and frame is not None:
+            _dismiss_battle_detail_drawer_if_present(frame, scale)
         # 仅当轮盘确实已展开时才收起：点击安全空白边缘并闭环复核（游戏内 ESC 关不掉 E.G.O 轮盘）
         if wheel_open:
             _dismiss_ego_wheel_if_open(frame, scale, known_open=True)
         return False
 
     auto.mouse_click(target[0], target[1])
-    time.sleep(0.3)
-
-    # 轻量复核轮盘是否已收起（仅 1 次表头检查，不再重复扫整轮盘 2 次）
-    frame2 = _safe_color_screenshot(retries=1)
-    still_open, _ = _is_ego_wheel_open(frame2)
-    if still_open:
-        auto.mouse_click(target[0], target[1])
-        time.sleep(0.3)
-        frame2 = _safe_color_screenshot(retries=1)
-        still_open2, _ = _is_ego_wheel_open(frame2)
-        if still_open2:
-            _dismiss_ego_wheel_if_open(frame2, scale, known_open=True)
-            return False
-
-    # 再次点卡后必须检查最新画面，不能把前一帧仍打开的轮盘当成确认依据。
-    if frame2 is None:
-        return False
-    _dismiss_battle_detail_drawer_if_present(frame2, scale)
-    return True
+    # A closed wheel or a click on the enemy drawer is not an equip
+    # receipt. Wait for the owner's badge without pressing the card twice.
+    stable = 0
+    for attempt, delay in enumerate((.32, .18, .20), start=1):
+        time.sleep(delay)
+        board = _safe_color_screenshot(retries=1)
+        if board is None:
+            break
+        if _is_ego_wheel_open(board)[0]:
+            stable = 0
+            if attempt == 3:
+                _dismiss_ego_wheel_if_open(board, scale, known_open=True)
+            continue
+        if _dismiss_battle_detail_drawer_if_present(board, scale):
+            break
+        if (not receipts.ego_badge(board, slot_x_1440, scale)
+                or (replacing and not receipts.different_skill(old_icon, receipts.skill_icon(board, slot_x_1440, scale)))):
+            stable = 0
+            continue
+        stable += 1
+        if stable == 2:
+            if diag_out is not None:
+                diag_out["confirmed"] = True
+            log.info(f"[ExtremeBattle EGO] 槽位 {slot_x_1440:.1f} 两帧确认装填")
+            return True
+    log.warning(f"[ExtremeBattle EGO] 槽位 {slot_x_1440:.1f} 未核实装填，保留原计数")
+    return False
 
 
 _ORIG_EQUIP_EGO_ON_SLOT = _equip_ego_on_slot
@@ -2975,7 +2988,7 @@ def _click_winrate_and_start(
     auto.mouse_click(int(round(340 * scale)), int(round(110 * scale)))
     time.sleep(0.15)
     cur_frame = _safe_color_screenshot(retries=1)
-    if not click_winrate and _inactive_full_bar(cur_frame, scale):
+    if (not click_winrate or press_start) and _inactive_full_bar(cur_frame, scale):
         return False
     if _dim_solo_controls(cur_frame, scale):
         # Reassign only. A fresh, lit bar must be seen by the caller before Enter.
@@ -3023,15 +3036,9 @@ def _click_winrate_and_start(
     if _inactive_full_bar(after_click, scale):
         return False
     remaining = _detect_orange_gear_center(after_click, scale)
-    if remaining is None:
-        return True
-    if compact and remaining != gear_center:
-        return False
-    try:
-        auto.input_handler.key_press("return")
-    except Exception:
-        pass
-    return True
+    # A gear click is an attempt. The caller verifies departure and
+    # bounds reassignment. Never queue an extra key after the click.
+    return after_click is not None and remaining is None
 
 
 def _submission_state(frame: np.ndarray | None, scale: float, *, verify_only: bool = False) -> str:
@@ -3255,7 +3262,8 @@ def _manual_chain_ready(scale: float) -> bool:
     # On the seven-slot board a portrait glow at (1837, 1244) passed the
     # orange mask while the real START gear at (1830, 1096) was still dark.
     if (not dismissed and _detect_orange_gear_center(frame, scale) is not None
-            and not _dim_solo_controls(frame, scale) and not _unlit_retry_board(frame, scale)):
+            and not _dim_solo_controls(frame, scale) and not _unlit_retry_board(frame, scale)
+            and not _inactive_full_bar(frame, scale)):
         return True
 
     # Enemy targeting can open its details over an already prepared chain.
@@ -3266,7 +3274,7 @@ def _manual_chain_ready(scale: float) -> bool:
             or detect_battle_detail_drawer_bgr(restored)[0]):
         return False
     if (_detect_orange_gear_center(restored, scale) is None or _dim_solo_controls(restored, scale)
-            or _unlit_retry_board(restored, scale)):
+            or _unlit_retry_board(restored, scale) or _inactive_full_bar(restored, scale)):
         return False
     return _detect_screen_phase(restored, scale, check_victory_ocr=False) == "select"
 
@@ -3278,57 +3286,42 @@ def _submit_battle_turn(
     preserve_manual_chain: bool = False,
     on_pending: Callable[[np.ndarray], None] | None = None,
 ) -> bool:
-    """提交本回合动作并返回是否真正离开选牌界面（橙色齿轮消失）。
-    - 若 Enter 未离开选牌界面，自动回退鼠标点选胜率/伤害 + START 齿轮；
-    - preserve_manual_chain=True 且 same_turn_streak < 2 时首轮仅点 START 齿轮以保护手动 E.G.O；
-    - 七格按钮变暗时省略即时重复输入。复核时仍在选牌则返回 False，保留常规补链。
+    """One keyboard submit per assignment. Confirm the transition separately.
+
+    A persistent dim board needs a new assignment, never a second Enter.
+    A still interactive board can receive one verified gear fallback.
     """
     if preserve_manual_chain and not _manual_chain_ready(scale):
-        log.warning("[ExtremeBattle] 手动连线后未确认选牌界面，跳过本次提交")
+        log.info("[ExtremeBattle] 手动连线未就绪，保留等待或补链")
         return False
     auto.input_handler.key_press("return")
     time.sleep(1.2)
-    state = _submission_state(_safe_color_screenshot(retries=1), scale)
+    first = _safe_color_screenshot(retries=1)
+    state = _submission_state(first, scale)
     if state == "unverified":
         return False
     if state == "departed":
         time.sleep(1.8)
         return True
 
-    allow_winrate = not (preserve_manual_chain and same_turn_streak < 2)
-    if state == "dim_controls" and same_turn_streak < 2:
-        log.info("[ExtremeBattle] 七格按钮变暗，跳过重复提交，复核是否离开选牌")
-    elif same_turn_streak >= 1 or preserve_manual_chain:
-        # A rejected manual chain is still on screen. Use the visible gear
-        # directly instead of repeating the same Enter before the fallback.
+    # Never overwrite new E.G.O / defense choices while the previous
+    # activation is fading. A second Enter used to reach a new turn here.
+    if state == "select":
         _click_winrate_and_start(
             scale,
-            use_damage=(same_turn_streak >= 2),
-            click_winrate=allow_winrate,
+            use_damage=same_turn_streak >= 2,
+            click_winrate=same_turn_streak >= 2,
         )
-    else:
-        auto.input_handler.key_press("return")
-        time.sleep(0.9)
-        state = _submission_state(_safe_color_screenshot(retries=1), scale)
-        if state == "unverified":
-            return False
-        if state == "select":
-            _click_winrate_and_start(
-                scale,
-                use_damage=False,
-                click_winrate=allow_winrate,
-            )
     time.sleep(1.8)
     last_check = _safe_color_screenshot(retries=1)
-    state = _submission_state(last_check, scale, verify_only=True)
-    if state == "pending" and same_turn_streak >= 3:
-        # Confirm the final strike on a second frame without another input.
-        time.sleep(0.6)
+    final = _submission_state(last_check, scale, verify_only=True)
+    if final == "pending" and (same_turn_streak >= 3 or _inactive_full_bar(last_check, scale)):
+        time.sleep(.6)
         last_check = _safe_color_screenshot(retries=2)
-        state = _submission_state(last_check, scale, verify_only=True)
-    if state == "pending" and on_pending is not None and last_check is not None:
+        final = _submission_state(last_check, scale, verify_only=True)
+    if final == "pending" and on_pending is not None and last_check is not None:
         on_pending(last_check)
-    return state == "departed"
+    return final == "departed"
 
 
 _ORIG_SUBMIT_BATTLE_TURN = _submit_battle_turn
@@ -3461,7 +3454,8 @@ def run_extreme_battle(
         tier = req_tier
     else:
         tier = "guard" if summary.floor <= 4 else "extreme"
-    eff_heal_hp = min(eff_heal_hp, 70)
+    normal_heal_hp = min(eff_heal_hp, 70)
+    eff_heal_hp = normal_heal_hp
     use_focused_redirect = (
         bool(cfg_obj.enable_focused_redirect)
         if cfg_obj.enable_focused_redirect is not None
@@ -3496,6 +3490,7 @@ def run_extreme_battle(
 
     for turn in range(1, cfg_obj.max_turns + 1):
         turn_t0 = time.monotonic()
+        eff_heal_hp = normal_heal_hp
         guide_clicked = False
         aim_unresolved = False
         status_checks = 2
@@ -3735,15 +3730,12 @@ def run_extreme_battle(
         frame = _safe_color_screenshot(retries=3)
         if frame is None:
             check_deadline()
-            submitted_none = _submit_battle_turn(scale, same_turn_streak=eff_pre_streak)
-            if submitted_none is False:
-                submit_failed_streak += 1
-                if submit_failed_streak >= 4:
-                    summary.outcome = "stalled"
-                    ended_cleanly = True
-                    break
-            else:
-                submit_failed_streak = 0
+            # A lost assignment frame gives no evidence that input is safe.
+            submit_failed_streak += 1
+            if submit_failed_streak >= 4:
+                summary.outcome = "stalled"
+                ended_cleanly = True
+                break
             continue
 
         if trial_status_layout(frame):
@@ -3838,6 +3830,8 @@ def run_extreme_battle(
                                 and prior.get("turn") == turn - 1
                                 and _same_rejected_selection(prior, selection, frame, scale, wave_str, game_turn_str))
 
+        reserved: set[float] = set()
+
         def _active_columns_info(
             img: np.ndarray, *, scan_vitals: bool = True
         ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], int | None, int]:
@@ -3872,6 +3866,10 @@ def run_extreme_battle(
             rouge_positions = (set() if retry_assignment
                                else _rouge_positions(getattr(advisor, "rouge_formation", None), faces))
             moved = _portrait_moves(previous_faces, faces)
+            reserved.update(receipts.repeated_edits(
+                prior, turn, wave_str, game_turn_str, moved,
+                rejected=rebuilding_rejected and miss_count == 0 and not guide_clicked,
+            ))
             previous_faces = faces
             keys = {_slot_key(old): _slot_key(new) for old, new in moved.items()}
             last_heal_portrait_x = moved.get(last_heal_portrait_x)
@@ -3949,7 +3947,8 @@ def run_extreme_battle(
             want_vitals = turn % 3 == 1
         else:
             want_vitals = (
-                (turn == 1)
+                summary.floor >= 11
+                or (turn == 1)
                 or (turn % 2 == 1)
                 or bool(low_hp_confirm_streak and any(v == 1 for v in low_hp_confirm_streak.values()))
                 or (summary.min_hp_seen is not None and summary.min_hp_seen <= eff_heal_hp + 45)
@@ -4103,6 +4102,20 @@ def run_extreme_battle(
         unmitigated_bad_clashes: list[float] = []
         col_lookup = {int(c["col_idx"]): c for c in cols}
 
+        inactive = {float(c["owner_portrait_cx"]) for c in cols if c.get("is_portrait")
+                    and receipts.staggered(frame, float(c["owner_portrait_cx"]), scale, _default_ocr_text)}
+        inactive.update(reserved)
+        inactive.update(float(c["owner_portrait_cx"]) for c in cols
+                        if c.get("is_portrait") and receipts.ego_badge(frame, float(c["cx"]), scale))
+        if tier == "extreme":
+            eff_heal_hp = receipts.rescue_threshold(
+                summary.floor, normal_heal_hp,
+                [s.get("hp") for c, s in zip(cols, slot_states) if c.get("is_portrait")], len(bad_cols),
+            )
+        for c, s in zip(cols, slot_states):
+            if c["owner_portrait_cx"] in inactive:
+                s.update(has_heal_ego=False, has_sp_ego=False, can_defense=False)
+
         def _try_proactive_ego(start_portrait_x: float, keywords: tuple[str, ...], counter_attr: str) -> None:
             nonlocal last_proactive_turn, last_heal_portrait_x, proactive_used
             # Extra action columns have neither a separate wheel nor independent HP.
@@ -4125,7 +4138,7 @@ def run_extreme_battle(
             skip_set = no_heal_slot_keys if healing else no_sp_slot_keys
             cand_portraits = [
                 px for px in hp_by_owner
-                if px not in defense_fallbacks and _slot_key(px) not in skip_set
+                if px not in inactive and px not in defense_fallbacks and _slot_key(px) not in skip_set
                 and unopenable_slot_fails.get(_slot_key(px), 0) < 2
             ]
             if not cand_portraits:
@@ -4135,7 +4148,12 @@ def run_extreme_battle(
             cand_portraits.sort(key=lambda px: (px != cached, px != start_portrait_x))
             if cached not in cand_portraits:
                 cand_portraits = _support_wheel_order(liquid_sac_face, previous_faces, keywords, cand_portraits)
-            max_probes = 1 if cached in cand_portraits else (7 if tier == "extreme" else 2)
+            # An unavailable cached healer must not exclude every other
+            # caster in an emergency. Stop as soon as we have a receipt.
+            urgent = healing and tier == "extreme" and summary.floor >= 11 and (
+                eff_heal_hp > normal_heal_hp or (turn_min_hp is not None and 0 < turn_min_hp <= 25)
+            )
+            max_probes = 1 if cached in cand_portraits and not urgent else (7 if tier == "extreme" else 2)
             candidates = cand_portraits[:max_probes]
             if healing and keywords == _HEAL_EGO_KEYWORDS:
                 # The planner nominates a caster, often a healthy non-S3 slot.
@@ -4196,6 +4214,12 @@ def run_extreme_battle(
                         break
                     # 缓存未命中结果，防止后续回合对同一非治疗/仅带基础 ZAYIN/不可开轮盘罪人反复长按空扫
                     sk = _slot_key(px_try)
+                    if diag.get("target_x") is not None:
+                        # A late selection may still appear. Do not open
+                        # another wheel or toggle the same portrait over it.
+                        inactive.add(px_try)
+                        log.info(f"[ExtremeBattle] 治疗或理智技能尚未确认，保留槽位 {px_try:.1f}")
+                        return
                     if diag:
                         if diag.get("wheel_open") and diag.get("wheel_txts"):
                             wheel_joined = " ".join(diag.get("wheel_txts") or [])
@@ -4205,7 +4229,7 @@ def run_extreme_battle(
                                 no_sp_slot_keys.add(sk)
                             if not any(kw in wheel_joined for kw in _CLASH_BREAK_EGO_KEYWORDS):
                                 no_clash_ego_slot_keys.add(sk)
-                        elif not diag.get("wheel_open"):
+                        elif diag.get("wheel_open") is False:
                             unopenable_slot_fails[sk] = unopenable_slot_fails.get(sk, 0) + 1
                 if found_ego:
                     break
@@ -4228,8 +4252,14 @@ def run_extreme_battle(
             slot_lookup = {s["slot_idx"]: s for s in slot_states}
             # Reserve defenses first. A heal may use a different portrait
             # from the nominated caster, so row changes must come last.
-            priority = {"use_defense": 0, "use_heal_ego": 1, "use_sp_ego": 1}
-            for dec in sorted(post_plan.get("actions") or [], key=lambda d: priority.get(d.get("action"), 2)):
+            actions = list(post_plan.get("actions") or [])
+            if (eff_heal_hp > normal_heal_hp and not any(d.get("action") == "use_heal_ego" for d in actions)
+                    and turn - last_proactive_turn >= eff_proactive_cooldown):
+                caster = next((s for s in slot_states if s.get("has_heal_ego")), None)
+                if caster:
+                    actions.append(dict(slot_idx=caster["slot_idx"], action="use_heal_ego"))
+            priority = {"use_defense": 0, "use_heal_ego": 1, "use_sp_ego": 2}
+            for dec in sorted(actions, key=lambda d: priority.get(d.get("action"), 3)):
                 s_idx = int(dec.get("slot_idx", -1))
                 act = str(dec.get("action") or "keep")
                 target_row = int(dec.get("target_row", 0))
@@ -4238,6 +4268,8 @@ def run_extreme_battle(
                     continue
                 col_x = float(col["cx"])
                 portrait_x = float(col["owner_portrait_cx"])
+                if portrait_x in inactive and act not in ("use_heal_ego", "use_sp_ego"):
+                    continue
                 if act == "toggle_row" and enable_toggle:
                     if portrait_x in ego_equipped or portrait_x in defense_fallbacks:
                         continue
@@ -4286,7 +4318,7 @@ def run_extreme_battle(
                 filtered_aoe = [
                     px_try
                     for px_try in aoe_candidates
-                    if not any(abs(px_try - ex) < 45.0 for ex in ego_equipped)
+                    if px_try not in inactive and not any(abs(px_try - ex) < 45.0 for ex in ego_equipped)
                     and not any(abs(px_try - dx) < 45.0 for dx in defense_fallbacks)
                 ]
                 probe_cap = 6 if turn <= 2 else 4
@@ -4340,7 +4372,7 @@ def run_extreme_battle(
                     and portrait_x in bad_portrait_cxs
                 )
                 if (s_idx in redir_def_slots or low_hp_facing_bad) and (
-                    portrait_x not in ego_equipped and portrait_x not in defense_fallbacks
+                    portrait_x not in inactive and portrait_x not in ego_equipped and portrait_x not in defense_fallbacks
                 ):
                     auto.mouse_click(int(round(portrait_x * scale)), int(round(_SLOT_PORTRAIT_Y_1440 * scale)))
                     time.sleep(0.25)
@@ -4356,7 +4388,7 @@ def run_extreme_battle(
                 if col is None or not col.get("is_portrait"):
                     continue
                 portrait_x = float(col["owner_portrait_cx"])
-                if portrait_x not in ego_equipped and portrait_x not in defense_fallbacks:
+                if portrait_x not in inactive and portrait_x not in ego_equipped and portrait_x not in defense_fallbacks:
                     auto.mouse_click(int(round(portrait_x * scale)), int(round(_SLOT_PORTRAIT_Y_1440 * scale)))
                     time.sleep(0.25)
                     defense_fallbacks.append(portrait_x)
@@ -4369,6 +4401,8 @@ def run_extreme_battle(
             check_deadline()
             col_x = float(bad_col["cx"])
             portrait_x = float(bad_col["owner_portrait_cx"])
+            if portrait_x in inactive:
+                continue
             # 保护已装填主动群奶/回理智/群体 E.G.O 或已切守备的槽位，严禁被后续“试切上排普攻”顶掉！
             if any(abs(portrait_x - ex) < 45.0 for ex in ego_equipped) or any(
                 abs(portrait_x - dx) < 45.0 for dx in defense_fallbacks
@@ -4441,8 +4475,12 @@ def run_extreme_battle(
                             no_heal_slot_keys.add(sk_clash)
                         if not any(kw in wheel_joined for kw in _SP_EGO_KEYWORDS):
                             no_sp_slot_keys.add(sk_clash)
-                    elif not clash_diag.get("wheel_open"):
+                    elif clash_diag.get("wheel_open") is False:
                         unopenable_slot_fails[sk_clash] = unopenable_slot_fails.get(sk_clash, 0) + 1
+            if not equipped and clash_diag.get("target_x") is not None:
+                inactive.add(portrait_x)
+                ego_failed_streak = 0
+                continue
             if equipped:
                 _ensure_ego_slot_chained(col_x, scale, pre_active_row=active_row)
                 summary.ego_overrides += 1
@@ -4475,7 +4513,12 @@ def run_extreme_battle(
                     diag_out=retry_diag,
                     exclude_x_centers=(first_target_x,),
                 )
+                if not alt_equipped and retry_diag.get("target_x") is not None:
+                    inactive.add(portrait_x)
+                    ego_failed_streak = 0
+                    continue
                 if alt_equipped:
+                    original_verdict = after_verdict
                     _ensure_ego_slot_chained(col_x, scale, pre_active_row=active_row)
                     chk_retry = _safe_color_screenshot(retries=1)
                     after_verdict = None
@@ -4487,7 +4530,7 @@ def run_extreme_battle(
                             scale=scale, strict=True,
                         )
                         log.info(
-                            f"[ExtremeBattle F{summary.floor} T{turn}] 首次 E.G.O 仍为 {after_verdict}，"
+                            f"[ExtremeBattle F{summary.floor} T{turn}] 首次 E.G.O 仍为 {original_verdict}，"
                             f"改换次优高阶 E.G.O 复测 verdict={retry_verdict}"
                         )
                         after_verdict = retry_verdict
@@ -4508,6 +4551,9 @@ def run_extreme_battle(
                     defense_fallbacks.append(portrait_x)
                 chk_def = _safe_color_screenshot(retries=1)
                 if chk_def is not None:
+                    if (equipped and portrait_x in ego_equipped
+                            and not receipts.ego_badge(chk_def, portrait_x, scale)):
+                        ego_equipped.remove(portrait_x)
                     after_verdict = _classify_ribbon_at_cx_bgr(
                         chk_def,
                         ribbon_cx_1440=float(bad_col["ribbon_x"]),
@@ -4586,6 +4632,7 @@ def run_extreme_battle(
                 "min_hp": turn_min_hp,
                 "bad_cols": [float(c["cx"]) for c in bad_cols],
                 "ego_equipped": ego_equipped,
+                "reserved_portraits": sorted(inactive),
                 "defense_fallbacks": defense_fallbacks,
                 "toggled_slots": toggled_slots,
                 "unmitigated_bad_clashes": unmitigated_bad_clashes,
@@ -4601,7 +4648,7 @@ def run_extreme_battle(
         prev_turn_all_unmitigated = bool(
             not adjusted_bar and cols and len(unmitigated_bad_clashes) >= max(3, len(cols) - 1)
         )
-        preserve_chain = bool(ego_equipped or defense_fallbacks or toggled_slots)
+        preserve_chain = bool(ego_equipped or defense_fallbacks or toggled_slots or inactive)
         check_deadline()
         eff_streak = max(same_game_turn_streak, submit_failed_streak)
         pending = []

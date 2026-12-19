@@ -586,10 +586,10 @@ def test_no_ego_drag_when_only_color_or_unlabelled_rims_are_visible(monkeypatch)
 
 
 @pytest.mark.parametrize("last_capture", ["drawer", None])
-def test_second_card_click_checks_only_the_newest_capture(monkeypatch, last_capture):
+def test_card_uses_newest_capture_without_clicking_again(monkeypatch, last_capture):
     from module.expert import extreme_battle as eb
 
-    frames = iter(["initial", "wheel", last_capture])
+    frames = iter(["before", "initial", "wheel", last_capture])
     checked = []
     clicks = []
     monkeypatch.setattr(eb, "_long_press_portrait", lambda *_: None)
@@ -598,9 +598,9 @@ def test_second_card_click_checks_only_the_newest_capture(monkeypatch, last_capt
     monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **_: next(frames))
     monkeypatch.setattr(eb, "_inspect_ego_wheel_once", lambda *a, **kw: ((1500, 900), True, "", []))
     monkeypatch.setattr(eb, "_is_ego_wheel_open", lambda frame: (frame == "wheel", ""))
-    monkeypatch.setattr(eb, "_dismiss_battle_detail_drawer_if_present", lambda frame, _: checked.append(frame))
-    assert eb._equip_ego_on_slot(900, 1, eb.ExtremeBattleConfig()) is bool(last_capture)
-    assert clicks == [(1500, 900)] * 2
+    monkeypatch.setattr(eb, "_dismiss_battle_detail_drawer_if_present", lambda frame, _: checked.append(frame) or frame == "drawer")
+    assert eb._equip_ego_on_slot(900, 1, eb.ExtremeBattleConfig()) is False
+    assert clicks == [(1500, 900)]
     assert checked == ([last_capture] if last_capture else [])
 
 

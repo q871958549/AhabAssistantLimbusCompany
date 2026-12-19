@@ -948,7 +948,7 @@ def test_extreme_battle_wait_loop_recovers_from_detail_drawer(monkeypatch) -> No
 
 
 def test_equip_ego_on_slot_dismisses_detail_drawer_after_click(monkeypatch) -> None:
-    """EGO 点击后若误中 Boss 本体弹出详情抽屉，_equip_ego_on_slot 必须就地 ESC 关闭并返回 True。"""
+    """EGO 点击后若误中 Boss 本体弹出详情抽屉，_equip_ego_on_slot 只关闭抽屉，不把误点计作装填。"""
     frame = np.zeros((1440, 2560, 3), dtype=np.uint8)
     keys: list[str] = []
     drawer_calls = {"n": 0}
@@ -975,7 +975,7 @@ def test_equip_ego_on_slot_dismisses_detail_drawer_after_click(monkeypatch) -> N
         preferred_keywords=("测试关键词",),
         require_preferred_match=False,
     )
-    assert res is True
+    assert res is False
     assert drawer_calls["n"] >= 1
     assert "escape" in keys
 

@@ -1,0 +1,110 @@
+"""Read-only evidence for E.G.O selection and emergency care."""
+from __future__ import annotations
+
+import cv2
+import numpy as np
+
+
+def _ego_letters() -> np.ndarray:
+    # Block capitals above the lower skill. Use stroke geometry, independent
+    # of the background art and sin colour. Subpixel edges vary with scale.
+    mask = np.zeros((16, 25), np.uint8)
+    for start, stop in ((0, 6), (8, 15), (18, 25)):
+        mask[:, start:start+2] = 255
+        mask[:2, start:stop] = mask[-2:, start:stop] = 255
+        if start:
+            mask[:, stop-2:stop] = 255
+    mask[6:8, :5] = 255
+    mask[5:8, 13:15] = 0
+    mask[8:10, 11:15] = 255
+    return cv2.GaussianBlur(mask, (3, 3), .65)
+
+
+_LETTERS = _ego_letters()
+
+
+def _crop(frame, x, scale, box):
+    if (not isinstance(frame, np.ndarray) or frame.dtype != np.uint8 or not .5 <= scale <= 1
+            or frame.shape != (round(1440*scale), round(2560*scale), 3) or not 90 <= x <= 2470):
+        return None
+    left, top, right, bottom = box
+    return frame[round(top*scale):round(bottom*scale), round((x+left)*scale):round((x+right)*scale)]
+
+
+def ego_badge(frame: np.ndarray | None, x: float, scale: float) -> bool:
+    """Look only at the perspective-adjusted label of this slot, never the wheel header."""
+    roi = _crop(frame, x, scale, (-65, 1058, 65, 1106))
+    if roi is None:
+        return False
+    gray = cv2.resize(cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY), (130, 48), interpolation=cv2.INTER_CUBIC)
+    # The badge sits higher on the raised skill. On both rows the x
+    # displacement falls by about ten pixels per 162-pixel skill column.
+    offset = round(5 + (1206.5-x)*.061)
+    mid = 65 + offset
+    area = gray[:, mid-19:mid+20]
+    if area.shape[1] < 25:
+        return False
+    scores = cv2.matchTemplate(area, _LETTERS, cv2.TM_CCOEFF_NORMED)
+    for y in (13, 24):
+        _, score, _, (sx, dy) = cv2.minMaxLoc(scores[y-2:y+3])
+        sy = y - 2 + dy
+        label = area[sy:sy+16, sx:sx+25]
+        if score >= (.44 if scale <= .55 else .5) and label.std() >= 14 and label.mean() >= 78:
+            return True
+    return False
+
+
+def skill_icon(frame, x, scale):
+    """Interior of the lower skill, excluding the label and the moving chain."""
+    crop = _crop(frame, x, scale, (-30, 1111, 30, 1161))
+    return None if crop is None else cv2.resize(crop, (30, 25))
+
+
+def different_skill(before, after) -> bool:
+    if before is None or after is None:
+        return False
+    # A different background or a dimmed copy of the same artwork does
+    # not establish that a second E.G.O replaced the first one.
+    a, b = (cv2.cvtColor(f, cv2.COLOR_BGR2GRAY) for f in (before, after))
+    return (min(a.std(), b.std()) >= 14 and cv2.absdiff(a, b).mean() >= 27
+            and cv2.matchTemplate(a, b, cv2.TM_CCOEFF_NORMED)[0, 0] < .55)
+
+
+def possible_stagger(frame, x, scale) -> bool:
+    """Gate a narrow OCR read of the gold stagger caption on the portrait."""
+    patch = _crop(frame, x, scale, (-65, 1270, 65, 1340))
+    if patch is None:
+        return False
+    b, g, r = cv2.split(patch.astype(np.int16))
+    return bool(((r > 130) & (g > 95) & (b < 72) & (g > b+72) & (r > b+90)).mean() > .13)
+
+
+def rescue_threshold(floor: int, normal: int, hp: list[int | None], bad: int) -> int:
+    """Raise the threshold only when several portraits or clashes are at risk."""
+    wounded = sum(v is not None and 0 < v <= 100 for v in hp)
+    if floor >= 11 and (wounded >= 2 or (wounded and bad >= 2)):
+        return max(normal, 100)
+    return normal
+
+
+def staggered(frame, x, scale, read_text) -> bool:
+    """The injured portrait still counts for group healing, but cannot act."""
+    if not possible_stagger(frame, x, scale):
+        return False
+    crop = _crop(frame, x, scale, (-69, 1270, 69, 1340))
+    return "陷入混乱" in read_text(cv2.resize(crop, (414, 210))).replace(" ", "")
+
+
+def repeated_edits(prior, turn, wave, number, moved, *, rejected):
+    """Avoid flipping the same portrait on an ENEMY-masked retry.
+
+    This is a veto only. It cannot attest to a wave, a player's HP or a
+    successful submission. Do not carry it through a roster change.
+    """
+    previous_wave = prior.get("wave") or prior.get("rejected_selection_wave")
+    if (not rejected or not number or prior.get("game_turn") != number or prior.get("turn") != turn - 1
+            or (previous_wave and wave and previous_wave != wave)
+            or len(moved) < 2 or any(x != y for x, y in moved.items())):
+        return set()
+    return {x for key in ("defense_fallbacks", "reserved_portraits")
+            for x in prior.get(key, []) if x in moved}
