@@ -1029,3 +1029,110 @@ def test_inactive_bar_verifies_both_gold_posts_when_portraits_look_like_four_slo
     f = cv2.resize(board, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
     assert eb._inactive_full_bar(f, scale) is (issue == "none")
     assert eb.count_fielded_portraits(f) is None
+
+
+@pytest.mark.parametrize("case", ["delay", "flicker", "lost_key", "no_card", "daily", "next", "new_wave", "retry", "gear_sent", "fast", "timeout", "no_turn"])
+def test_ordinary_mirror_pending_board_is_not_another_keyboard_assignment(monkeypatch, case):
+    from module.expert.progress_watchdog import BattleTimeBudget
+
+    board = ("1/2", "3")
+    views = [board, board, board]
+    if case == "flicker":
+        views = [board, None, board, board]
+    if case in {"lost_key", "no_card", "gear_sent"}:
+        views += [board]*4
+    if case in {"next", "new_wave"}:
+        views += [None, ("1/2", "4") if case == "next" else ("2/2", "1")]
+    if case == "retry":
+        views = [board, "defeat", ("1/2", "1")]
+    if case == "fast":
+        views.append(("1/2", "4"))
+    if case == "timeout":
+        views += [board]*5
+    if case == "no_turn":
+        views = [("", "1")]*5
+    views.append("done")
+    position = -1
+    operations, callbacks, repairs = [], [], []
+    ctrl = Battle(is_tool=True)
+    frame = np.zeros((90, 160, 3), dtype=np.uint8)
+    budget = BattleTimeBudget(battle_mod.time.time())
+
+    def capture():
+        nonlocal position
+        position += 1
+        return frame
+
+    def find(name, **kw):
+        if views[position] == "done" and name.endswith("legend_assets.png"):
+            return True
+        if views[position] == "defeat" and name.endswith("dead_all.png"):
+            return [(2, 3), (4, 5), (6, 7)]
+        if name.endswith("pause_assets.png"):
+            return True
+        return False
+
+    auto = SimpleNamespace(screenshot=frame, get_restore_time=lambda: None, take_screenshot=capture,
+                           mouse_to_blank=lambda *a, **kw: None, find_element=find,
+                           click_element=lambda name, **kw: name.endswith("dead_all_confirm_assets.png"),
+                           mouse_click=lambda *a: None)
+    monkeypatch.setattr(battle_mod, "auto", auto)
+    monkeypatch.setattr(battle_mod, "sleep", lambda _: None)
+    monkeypatch.setattr(battle_mod, "retry", lambda **kw: True)
+    monkeypatch.setattr(ctrl, "_is_select_phase_active", lambda **kw: isinstance(views[position], tuple))
+    monkeypatch.setattr(ctrl, "_dismiss_battle_detail_drawer_if_present", lambda: False)
+
+    def submit(**kwargs):
+        assert kwargs.get("mirror_marker") == (None if case in {"daily", "no_turn"} else views[position])
+        operations.append(position)
+        if case == "gear_sent":
+            ctrl._mirror_gear_sent = True
+
+    monkeypatch.setattr(ctrl, "_battle_operation", submit)
+    monkeypatch.setattr(ctrl, "_mirror_winrate_card", lambda: None if case == "no_card" else (1953, 1127))
+    monkeypatch.setattr(ctrl, "_retry_mirror_winrate", lambda *a, **kw: repairs.append(position))
+    monkeypatch.setattr(eb, "_read_wave_turn", lambda *_: views[position])
+    if case == "timeout":
+        from module.expert.progress_watchdog import BattleDeadlineReached
+
+        monkeypatch.setattr(battle_mod, "time", SimpleNamespace(time=lambda: budget.started + (1+position)*12))
+        with pytest.raises(BattleDeadlineReached):
+            ctrl.fight(turn_budget=budget, on_turn_progress=lambda n, *_: callbacks.append(n))
+        assert budget.expired and operations == [0] and callbacks == [1] and repairs == [3]
+        return
+    ctrl.fight(turn_budget=None if case == "daily" else budget, on_turn_progress=lambda n, *_: callbacks.append(n))
+    expected = {"daily": [0, 1, 2], "next": [0, 4], "new_wave": [0, 4], "retry": [0, 2], "fast": [0, 3]}
+    assert operations == expected.get(case, [0])
+    assert repairs == ([3] if case == "lost_key" else [])
+    assert callbacks == ([1, 2] if case in {"next", "new_wave", "retry", "fast"} else [1])
+    assert budget.advances == int(case in ("next", "new_wave", "fast"))
+
+
+@pytest.mark.parametrize("case", ["stable", "new_wave", "missing", "before_start", "unlit", "shifted"])
+def test_delayed_mouse_retry_belongs_only_to_unchanged_hud(monkeypatch, case):
+    board = ("2/3", "14")
+    clicks = []
+    card = (1953, 1127)
+    ctrl = Battle()
+    fake = SimpleNamespace(screenshot=np.zeros((90, 160, 3), dtype=np.uint8),
+                           take_screenshot=lambda **kw: True,
+                           mouse_click=lambda *pos: clicks.append(pos))
+    monkeypatch.setattr(battle_mod, "auto", fake)
+    monkeypatch.setattr(battle_mod, "sleep", lambda *_: None)
+    monkeypatch.setattr(battle_mod.cfg, "set_win_size", 1440)
+    monkeypatch.setattr(ctrl, "_mirror_winrate_card", lambda: (1743, 1127) if case == "shifted" else card)
+    monkeypatch.setattr(ctrl, "_mirror_gear_lit", lambda _: bool(clicks) and case != "unlit")
+
+    def marker(*_):
+        if case == "missing":
+            return "", "14"
+        if case == "new_wave":
+            return "3/3", "14"
+        if case == "before_start" and clicks:
+            return "2/3", "15"
+        return board
+
+    monkeypatch.setattr(eb, "_read_wave_turn", marker)
+    ctrl._retry_mirror_winrate(card, marker=board)
+    expected = [(2003, 1077)] if case in ("stable", "before_start", "unlit") else []
+    assert clicks == expected + ([(1834, 1117)] if case == "stable" else [])

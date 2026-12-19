@@ -758,6 +758,42 @@ def _ordinary_skill_border(shot, coins, height):
     return "right" if borders == [False, False, True] else None
 
 
+def _three_digit_skill_balance(shot: Image.Image, before: int, price: int) -> bool:
+    """Only rescue a missing old amount on an intact 3→3 skill quote."""
+    if (type(before) is not int or type(price) is not int or not 100 <= before-price < before <= 999
+            or getattr(shot, "height", None) not in (720, 1080, 1440) or shot.width != shot.height * 16 // 9):
+        return False
+    import cv2
+
+    def crop(box: tuple[int, int, int, int]) -> Image.Image:
+        return shot.crop(tuple(round(v * shot.height / 1440) for v in box)).convert("L")
+
+    # The old crop ends just one pixel past the 7 in 767. Verify the six
+    # glyphs and a right-facing arrow before excluding the coin and widening it.
+    strip = np.asarray(crop((1965, 230, 2205, 325)).resize((240, 95)))
+    binary = (strip > 90).astype(np.uint8)
+    parts = sorted((x + w/2, y + h/2, w, h) for x, y, w, h, area in
+                   cv2.connectedComponentsWithStats(binary)[2][1:] if area > 7)
+    if len(parts) != 7:
+        return False
+    for i, (x, y, w, h) in enumerate(parts):
+        if abs(x - (23, 51, 80, 116, 154, 184, 213)[i]) > 4 or abs(y - 49) > 3:
+            return False
+        if i == 3:
+            if (not 17 <= w <= 23 or not 17 <= h <= 23 or binary[40:59, 107:111].sum() < 58
+                    or binary[40:59, 121:126].sum() > 32):
+                return False
+        elif not (10 <= w <= 27 and 46 <= h <= 57):
+            return False
+    for box, expected in (((1965, 224, 2069, 332), before), ((1960, 225, 2060, 330), before),
+                          ((2094, 227, 2206, 330), before-price), ((2094, 228, 2216, 329), before-price)):
+        read = ocr.run(crop(box))
+        if (tuple(read.txts or ()) != (str(expected),) or len(read.scores or ()) != 1
+                or not .98 <= float(read.scores[0]) <= 1):
+            return False
+    return True
+
+
 def compact_skill_balance(shot, before, price):
     """Verify the shifted 3→1 digit quote, including the separator and both amounts."""
     if (getattr(shot, "size", None) != (2560, 1440) or type(before) is not int or type(price) is not int
@@ -1036,13 +1072,15 @@ class Shop:
         return self._observed_shop_balance()
 
     @staticmethod
-    def _shop_field(box, *, skill_stock=False):
+    def _shop_field(box, *, skill_stock=False, empty=""):
         """Read a single field on the existing shop frame, without another capture."""
         scale = cfg.set_win_size / 1440
         roi = tuple(round(v * scale) for v in box)
         if auto.screenshot is None or roi[2] > auto.screenshot.width or roi[3] > auto.screenshot.height:
             return ""
         texts = auto.get_text_from_screenshot(roi)
+        if not texts:
+            return empty
         # Only a stock read may discard this exact ornament, never a price.
         if skill_stock and texts and len(texts) == 2 and texts[0] == "口":
             texts = texts[1:]
@@ -3587,8 +3625,10 @@ class Shop:
             allowed = [requested_sinner] if requested_sinner is not None else self._skill_sinner_indices()
             if len(matches) != 1 or matches[0] not in allowed:
                 return "技能替换对象不符"
-        old = self._shop_field((1935, 225, 2057, 325))
-        if not re.fullmatch(r"[0-9]{1,5}", old):
+        old = self._shop_field((1935, 225, 2057, 325), empty=None)
+        if old is None and _three_digit_skill_balance(auto.screenshot, before, price):
+            return None
+        if not old or not re.fullmatch(r"[0-9]{1,5}", old):
             return "当前余额未读清"
         if before is None and self._decision_floor is None:
             before = int(old)

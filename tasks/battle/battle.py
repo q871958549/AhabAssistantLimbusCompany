@@ -38,6 +38,7 @@ class Battle:
         self.first_battle = False
         self.identify_keyword_turn = True
         self.mouse_click_rate = False
+        self._mirror_gear_sent = False
         self.INIT_CHANCE = 16
         self.running = True  # 用于外部打断战斗逻辑执行
         self.defense_all_time = False
@@ -301,7 +302,7 @@ class Battle:
             return False
         return None
 
-    def _retry_mirror_winrate(self, original):
+    def _retry_mirror_winrate(self, original, *, marker: tuple[str, str] | None = None):
         """A mouse fallback belongs to this assignment only, not to the next turn."""
         if not original or auto.take_screenshot(gray=False) is None:
             return
@@ -309,9 +310,14 @@ class Battle:
 
         def current_card():
             pos = self._mirror_winrate_card()
-            if pos and all(abs(x-y) <= 5 * scale for x, y in zip(original, pos)):
-                return pos
-            return None
+            if not pos or any(abs(x-y) > 5 * scale for x, y in zip(original, pos)):
+                return None
+            if marker is not None:
+                from module.expert.extreme_battle import _read_wave_turn
+
+                if _read_wave_turn(np.asarray(auto.screenshot), scale) != marker:
+                    return None
+            return pos
 
         if not (pos := current_card()):
             return
@@ -323,6 +329,7 @@ class Battle:
                 return
             lit = self._mirror_gear_lit(pos)
         if lit is True:
+            self._mirror_gear_sent = True
             auto.mouse_click(round(pos[0] - 119 * scale), round(pos[1] - 10 * scale))
 
     def _battle_operation(
@@ -334,6 +341,7 @@ class Battle:
         defense_for_solo_state: DefenseForSoloState | None = None,
         defense_for_solo_used_this_turn: bool = False,
         mirror_turn: bool = False,
+        mirror_marker: tuple[str, str] | None = None,
     ) -> bool:
         auto.mouse_click_blank()
         use_limited_defense = (
@@ -400,7 +408,7 @@ class Battle:
             if mirror_turn:
                 self.mouse_click_rate = False
                 sleep(.8)
-                self._retry_mirror_winrate(card)
+                self._retry_mirror_winrate(card, marker=mirror_marker)
             elif self.mouse_click_rate:
                 self._click_winrate_and_start_fallback()
                 sleep(0.6)
@@ -435,6 +443,12 @@ class Battle:
     ):
         turn_cb = on_turn_progress or getattr(self, "on_turn_progress", None)
         battle_turn = 0
+        # A normal mirror assignment can remain visible across several
+        # captures. The Hollow opener has its own E.G.O transition protocol.
+        guard_selection = turn_budget is not None and not infinite_battle and opening_action is None
+        submitted_marker = None
+        repeats = 0
+        repeat_since = None
         saw_animation_since_turn = False
         opening_checks = 0
         chance = self.INIT_CHANCE
@@ -478,6 +492,7 @@ class Battle:
                 defense_for_solo_state=defense_for_solo_state,
                 defense_for_solo_used_this_turn=defense_for_solo_used_this_turn,
                 mirror_turn=turn_budget is not None,
+                mirror_marker=submitted_marker if guard_selection else None,
             )
             defense_for_solo_used_this_turn = (
                 defense_for_solo_used_this_turn or limited_defense_succeeded
@@ -554,6 +569,7 @@ class Battle:
                     # evidence before accepting a lower game turn.
                     restarts_at_loss = turn_budget.restarts
                     turn_budget.expect_retry()
+                    submitted_marker = None
                     saw_animation_since_turn = True
                 sleep(1)
                 start_time = time.time()
@@ -749,18 +765,48 @@ class Battle:
                     sleep(.4)
                     continue
                 opening_checks = 0
+                marker = None
+                if turn_budget is not None and (is_new_turn or (guard_selection and repeats >= 2)):
+                    try:
+                        from module.expert.extreme_battle import _read_wave_turn, count_fielded_portraits
+
+                        frame = np.asarray(auto.screenshot)
+                        wave, number = _read_wave_turn(frame, frame.shape[1] / 2560.0)
+                        if wave and number:
+                            marker = (wave, number)
+                        advances = getattr(turn_budget, "advances", 0)
+                        turn_budget.observe(wave, number, time.time(), visible=count_fielded_portraits(frame))
+                        if guard_selection and getattr(turn_budget, "advances", 0) > advances:
+                            # A short animation can finish between two captures.
+                            is_new_turn = True
+                    except Exception as exc:
+                        log.debug(f"[Battle] Missing turn evidence: {exc}")
+                if guard_selection and battle_turn:
+                    # A transient missing gear on the very same HUD is not a new turn.
+                    if marker and marker == submitted_marker:
+                        is_new_turn = False
+                    if not is_new_turn:
+                        saw_animation_since_turn = False
+                        repeats += 1
+                        now = time.time()
+                        if repeat_since is None:
+                            repeat_since = now
+                        # Bound a continuously visible selection with the normal
+                        # recovery deadline. Never extend it by sending more keys.
+                        turn_budget.check(max(repeat_since, start_time), 60, now)
+                        if (repeats >= 3 and not self._mirror_gear_sent and marker
+                                and marker == submitted_marker and (card := self._mirror_winrate_card())):
+                            self._mirror_gear_sent = True
+                            self._retry_mirror_winrate(card, marker=marker)
+                        sleep(.4)
+                        continue
                 if is_new_turn:
                     battle_turn += 1
                     saw_animation_since_turn = False
-                    if turn_budget is not None:
-                        try:
-                            from module.expert.extreme_battle import _read_wave_turn, count_fielded_portraits
-
-                            frame = np.asarray(auto.screenshot)
-                            wave, number = _read_wave_turn(frame, frame.shape[1] / 2560.0)
-                            turn_budget.observe(wave, number, time.time(), visible=count_fielded_portraits(frame))
-                        except Exception as exc:
-                            log.debug(f"[Battle] Missing turn evidence: {exc}")
+                    submitted_marker = marker
+                    repeats = 0
+                    repeat_since = None
+                    self._mirror_gear_sent = False
 
                 if opening_action and is_new_turn and opening_action(turn_budget):
                     opening_checks = 2
@@ -786,6 +832,8 @@ class Battle:
 
             if battle_turn > 0:
                 saw_animation_since_turn = True
+                repeat_since = None
+                repeats = 0
 
             # 10) 非选牌且非已知终态：
             #     - 先排除敌方/角色详情抽屉遮挡（F10 误点 Boss 本体 828s 死锁根因，每 3 次轮询节流检测）；

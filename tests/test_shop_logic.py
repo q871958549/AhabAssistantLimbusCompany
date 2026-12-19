@@ -4231,3 +4231,47 @@ def test_missed_ordinary_skill_only_leaves_same_unselected_card(monkeypatch, tmp
     assert not buttons and shop.replacement == 0
     cancelled = issue in (None, "shelf", "charge", "missing")
     assert clicks == [(1920, 610)] + ([(1067, 1084)] if cancelled else [])
+
+
+@pytest.mark.parametrize("case", [
+    "ok", "old", "new", "changed", "weak", "arrow", "extra", "dim", "wrong_bill", "two_tokens", "unreadable",
+    "wrong_sinner", "numeric_conflict", "wrong_price",
+])
+def test_three_digit_quote_requires_blank_read_and_complete_matched_quote(monkeypatch, tmp_path, case):
+    mod, shop, auto, clicks, buttons, _ = _load_in_shop(monkeypatch)
+    fields, _ = _two_skill_panels(shop, auto, monkeypatch, tmp_path)
+    title = "替换堂吉诃德的技能"
+    fields.update({(438, 206, 1090, 338): title, (932, 947, 1623, 1030): "是否消耗120经费进行技能替换？"})
+    frame = np.zeros((1440, 2560), np.uint8)
+    for x in (1977, 2005, 2034, 2107, 2137, 2166):
+        frame[254:305, x:x+22] = 60 if case == "dim" else 155
+    for y in range(20):
+        width = 2*min(y+1, 20-y)
+        left = 2091 - width if case == "arrow" else 2071
+        frame[269+y, left:left+width] = 155
+    if case == "extra":
+        frame[253:306, 2192:2202] = 160
+    auto.screenshot = Image.fromarray(frame)
+    reads = []
+
+    def read(box):
+        if box == (1935, 225, 2057, 325):
+            return {"two_tokens": ["767", "?"], "unreadable": ["?"], "numeric_conflict": ["762"]}.get(case, [])
+        return [fields[box]]
+
+    def amount(crop):
+        reads.append(crop.size)
+        value = "767" if len(reads) <= 2 else "647"
+        if len(reads) == {"old": 1, "changed": 2, "new": 3}.get(case):
+            value = "737"
+        return SimpleNamespace(txts=(value,), scores=(.9 if case == "weak" else .996,))
+
+    monkeypatch.setattr(auto, "get_text_from_screenshot", read)
+    monkeypatch.setattr(mod.ocr, "run", amount)
+    offer = ("替换李箱的技能" if case == "wrong_sinner" else title, 84 if case == "wrong_price" else 120)
+    assert (shop._skill_quote_error(offer, 761 if case == "wrong_bill" else 767) is None) is (case == "ok")
+    if case == "ok":
+        assert len(reads) == len(set(reads)) == 4
+    if case in ("wrong_sinner", "wrong_price", "two_tokens", "unreadable", "numeric_conflict"):
+        assert not reads
+    assert not clicks and not buttons
