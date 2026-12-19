@@ -2358,6 +2358,7 @@ class Mirror:
         check_selected = False
         last_result = None
         result_advanced = False
+        rabbit_roll = story_probe = None
         prior_question = None
         advanced_page = None
         teaching_story = False
@@ -2551,11 +2552,31 @@ class Mirror:
                         and not event_handling.pending_sinner_check(auto)
                         and auto.find_element("event/skip_assets.png", threshold=.81, model="clam")):
                     result_advanced = True
+                    if (not teaching and result[0] == "11" and type(result[2]) is int and int(result[1]) >= 11
+                            and event_handling.rabbit_story(auto.screenshot) is False):
+                        rabbit_roll = result
                     intro_samples.clear()
                     auto.mouse_click_blank(coordinate=(round(35 * scale), round(315 * scale)), times=1)
                     log.info("已复核判定结果和画面变化，推进结果页后重新识别")
                     continue
                 last_result = (iteration, result) if result else None
+            # The rabbit event prints another line while keeping the old
+            # score and an inactive SKIP. Only advance that new page once.
+            if (rabbit_roll and idle_panel and loop_count in (19, 18, 12, 11, 6, 5)):
+                current = event_handling.completed_roll(auto.screenshot)
+                if (current and current[:2] == rabbit_roll[:2] and type(current[2]) is int
+                        and current[2] > rabbit_roll[2] and not current[3]
+                        and event_handling.rabbit_story(auto.screenshot) is True):
+                    if (story_probe and story_probe[0] == iteration - 1 and 0 < current[2] - story_probe[1] <= 300
+                            and not event_handling.pending_sinner_check(auto)
+                            and not event_handling.check_continue_visible(auto)
+                            and auto.find_element("event/skip_assets.png", threshold=.81, model="clam")):
+                        rabbit_roll = None
+                        intro_samples.clear()
+                        auto.mouse_click_blank(coordinate=(round(35 * scale), round(315 * scale)), times=1)
+                        log.info("已核实判定后的兔子叙述，推进一次并重新识别")
+                        continue
+                    story_probe = (iteration, current[2])
             # The REC timer can run indefinitely on the question. The old
             # recovery's blank click revealed the portraits, then Escape
             # immediately covered them. Only a new narration after a choice

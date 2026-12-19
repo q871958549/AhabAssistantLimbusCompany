@@ -30,6 +30,8 @@ class EventHandling:
     NEEDLE_LINES = ("用翅膀拿着针线的鸡两眼闪闪地望向了罪人。", "总得有人来做。可没法对那祈求的眼神视而不见。")
     NEEDLE_QUESTION = ("最为心灵手巧的罪人是谁呢？", "色欲有利")
     HUNTER_QUESTION = ("应该让谁上前？", "傲慢有利")
+    STONE_QUESTION = ("谁来放下石头？", "怠惰/忧郁有利")
+    PRIDE_QUESTION = ("应该让谁去呢？", "傲慢/嫉妒有利")
     GLARE_QUESTION = ("应该让谁完成？", "暴食/嫉妒有利")
     # Coarse strokes of the three REC letters. In a near-white scene the
     # moving background can mask the C in a normal contrast OCR pass.
@@ -150,6 +152,10 @@ class EventHandling:
             affinity = str(words[-2]).strip()
             if any(k in "".join(map(str, words)) for k in ("确认", "是否", "取消", "放弃", "购买", "退出")):
                 return None
+            if question == cls.STONE_QUESTION[0] and affinity in ("怠惰/忧郁有利", "怠情/忧郁有利"):
+                return cls._bright_question(result, frame, scale, cls.STONE_QUESTION)
+            if question == cls.PRIDE_QUESTION[0] and affinity in ("业姿傲慢/嫉妒有利", "业姿傲慢/嫉炉有利"):
+                return cls._bright_question(result, frame, scale, cls.PRIDE_QUESTION)
             if question == cls.HUNTER_QUESTION[0] and affinity == cls.HUNTER_QUESTION[1]:
                 if len(words) != 2 or not all(.95 <= float(s) <= 1 for s in scores):
                     return None
@@ -358,6 +364,81 @@ class EventHandling:
         if clock is None:
             return None
         return question, affinity, clock
+
+    @classmethod
+    def _bright_question(cls, reading, frame, scale, identity):
+        """Two bright scenes obscure the REC digits. Never infer a timer
+        from a partial number. Check both headings and sample separate regions.
+        """
+        from module.ocr import ocr
+
+        title, affinity = identity
+        stone = identity == cls.STONE_QUESTION
+        boxes = np.asarray(getattr(reading, "boxes", None), dtype=float)
+        if (len(reading.txts) != 2 or boxes.shape != (2, 4, 2) or not np.isfinite(boxes).all()
+                or not (.80 if not stone and scale == .5 else .85) <= float(reading.scores[0]) <= 1 or not .95 <= float(reading.scores[1]) <= 1
+                or not cls._lit_question_card(frame, scale)):
+            return None
+        first = [349, 68, 645, 115] if stone else [224, 63, 649, 118]
+        bounds = np.column_stack((boxes.min(axis=1), boxes.max(axis=1))) / scale
+        if np.max(np.abs(bounds - [first, [296, 160, 547, 205]])) > 12:
+            return None
+
+        def crop(x1, y1, x2, y2):
+            part = frame[round(y1*scale):round(y2*scale), round(x1*scale):round(x2*scale)]
+            if part.ndim == 3:
+                part = cv2.cvtColor(part, cv2.COLOR_RGB2GRAY)
+            return cv2.resize(part, (x2-x1, y2-y1)) if scale != 1 else part
+
+        for rect, expected, confidence in (
+            ((1630, 325, 2150, 460), (title,), .95),
+            ((1785, 245, 2120, 349), (affinity, "怠情/忧郁有利") if stone else (affinity,),
+             .9 if scale == 1 else .85),
+        ):
+            line = ocr.run(crop(*rect))
+            if (line.txts is None or line.scores is None or len(line.txts) != 1 or len(line.scores) != 1
+                    or str(line.txts[0]).strip().replace("?", "？") not in expected
+                    or not confidence <= float(line.scores[0]) <= 1):
+                return None
+        if scale < 1 and (float(line.scores[0]) < .9 or float(reading.scores[0]) < .84):
+            # Narrower crops exclude the two icons. A lower confidence
+            # first reading alone must never authorize a transition.
+            narrow = ocr.run(crop(1788, 248, 2110, 344))
+            if (narrow.txts is None or narrow.scores is None or len(narrow.txts) != 1
+                    or tuple(narrow.txts) != tuple(line.txts) or len(narrow.scores) != 1
+                    or not .89 <= float(narrow.scores[0]) <= 1):
+                return None
+        timer, lamp = crop(273, 242, 400, 322), crop(1120, 255, 1180, 306)
+        if min(timer.std(), lamp.std()) < 20:
+            return None
+        return (*identity, (timer.copy(), lamp.copy()))
+
+    @staticmethod
+    def rabbit_story(image):
+        """A second narration after the check. None is unreadable, False
+        means a visibly empty story area before the first advance.
+        """
+        from module.ocr import ocr
+
+        if not isinstance(image, Image.Image) or image.height < 720 or abs(image.width / image.height - 16/9) > .02:
+            return None
+        scale = image.height / 1440
+
+        def crop(*box):
+            return np.asarray(image.crop(tuple(round(v*scale) for v in box)).convert("L"))
+
+        if (crop(22, 298, 71, 348).max() >= 20 or crop(2090, 1230, 2430, 1345).max() > 140
+                or not EventHandling._lit_question_card(np.asarray(image), scale)):
+            return None
+        story = crop(129, 645, 1313, 876)
+        if (story > 158).mean() < .001:
+            return False
+        lines = ocr.run(story)
+        if (lines.txts is None or lines.scores is None or len(lines.txts) != 1 or len(lines.scores) != 1
+                or not .95 <= float(lines.scores[0]) <= 1
+                or lines.txts[0] not in ("这是只兔子。它那长长的耳朵证实了这点。", "这是只免子。它那长长的耳朵证实了这点。")):
+            return None
+        return True
 
     @classmethod
     def _sloth_envy_question(cls, result, frame, scale):
@@ -658,7 +739,8 @@ class EventHandling:
         if type(before) is int and type(after) is int:
             return after > before
         return (previous[:2] in (("让谁去交谈？", "忧郁/傲慢有利"), cls.TEACHING_QUESTION, cls.HUNTER_QUESTION,
-                                 cls.PRAYER_QUESTION, cls.SLOTH_ENVY_QUESTION, cls.GLARE_QUESTION)
+                                 cls.PRAYER_QUESTION, cls.SLOTH_ENVY_QUESTION, cls.GLARE_QUESTION,
+                                 cls.PRIDE_QUESTION, cls.STONE_QUESTION)
                 and cls._recording_changed(before, after))
 
     @staticmethod
