@@ -2140,8 +2140,10 @@ class Shop:
                 auto.mouse_click(int(pos[0]), int(pos[1]))
                 sent.add(name)
                 prior = None
-                if name == "宣判之刻":
-                    self.expert_advisor.record_acquired_gift(name, source="fusion_bonus")
+                if name not in tiers:
+                    remember = getattr(getattr(self, "expert_advisor", None), "record_acquired_gift", None)
+                    if callable(remember):
+                        remember(name, source="fusion_bonus")
                 log.info(f"已核实合成后另赠的{name}，仅确认一次，不计为配方成品")
                 continue
             allow_judgment = previous == "第五类永动机" and not sent
@@ -2157,12 +2159,26 @@ class Shop:
             if (not previous or text((915, 149, 1614, 280)) != "合成EGO饰品"
                     or text((1060, 1005, 1500, 1135)) != "确认"):
                 break
-            if name == "宣判之刻":
-                if not allow_judgment:
-                    break
-            elif (name not in tiers or sent - {"宣判之刻"} or text((1040, 480, 1910, 680)) !=
-                  f"视作{tiers[name]}级EGO饰品可在商店中进行售卖或作为合成材料使用"):
+            if not name:
                 break
+            if name == "宣判之刻" and allow_judgment:
+                pass
+            elif name in tiers:
+                if (sent & set(tiers) or text((1040, 480, 1910, 680)) !=
+                        f"视作{tiers[name]}级EGO饰品可在商店中进行售卖或作为合成材料使用"):
+                    break
+            elif pending_judgment is not None or (sent - set(tiers)):
+                break
+            else:
+                desc = text((1040, 480, 1910, 680))
+                hdr = text((990, 251, 1550, 408))
+                if (hdr not in ("获得EGO饰品！", "获得EGO饰品")
+                        or not desc
+                        or any(k in desc for k in (
+                            "购买", "出售", "售卖", "消耗", "花费", "星芒", "费用",
+                            "经费", "狂气", "是否", "放弃", "取消", "终止", "确定", "退出",
+                        ))):
+                    break
             prior = (name, pos, auto.screenshot)
         raise FusionDialogBlocked("未核实残影奖励或返回合成页，保留画面，停止后续合成")
 

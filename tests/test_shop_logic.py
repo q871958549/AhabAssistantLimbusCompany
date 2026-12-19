@@ -1562,6 +1562,81 @@ def test_verified_post_recipe_bonus_is_not_a_second_fusion(monkeypatch, case):
     assert not actions
 
 
+@pytest.mark.parametrize("case", [
+    "ok", "with_residual", "second_bonus", "paid_desc", "prompt_desc", "bad_header", "unknown",
+])
+def test_clear_fusion_bonus_handles_verified_general_bonus_gift(monkeypatch, case):
+    mod, shop, auto, clicks, actions, _ = _load_in_shop(monkeypatch)
+    shop._decision_floor = 6
+    shop.endless_rich_shop = True
+    button = "mirror/road_in_mir/ego_gift_get_confirm_assets.png"
+    acquired = []
+    shop.expert_advisor = SimpleNamespace(
+        record_acquired_gift=lambda name, source: acquired.append((name, source))
+    )
+    bonus = Image.new("L", (2560, 1440), 1)
+    bonus_confirm = bonus.copy()
+    bonus_confirm.paste(1, (600, 309, 1966, 947))
+    residual = Image.new("L", (2560, 1440), 2)
+    residual_confirm = residual.copy()
+    residual_confirm.paste(2, (600, 309, 1966, 947))
+    second = Image.new("L", (2560, 1440), 3)
+    second_confirm = second.copy()
+    second_confirm.paste(3, (600, 309, 1966, 947))
+    menu = Image.new("L", (2560, 1440), 9)
+    auto.screenshot = bonus
+    if case == "with_residual":
+        auto.screenshots_queue = [bonus_confirm, residual, residual_confirm, menu]
+    elif case == "second_bonus":
+        auto.screenshots_queue = [bonus_confirm, second, second_confirm, menu]
+    else:
+        auto.screenshots_queue = [bonus_confirm, menu]
+
+    def find(name, **kw):
+        if name == button and auto.screenshot.getpixel((0, 0)) != 9:
+            return 1204, 1063
+        if name == "mirror/shop/gifts_list_block.png":
+            return 2248, 484
+
+    def identify(shot, *, verify_bonus):
+        if case == "unknown":
+            return None
+        tag = shot.getpixel((0, 0))
+        return {1: "次元知觉变体", 2: "微茫的残影", 3: "血雾"}.get(tag)
+
+    def read(crop):
+        tag = int(crop[0, 0])
+        if crop.shape[1] == 699:
+            return SimpleNamespace(txts=["合成E.G.O饰品"])
+        if crop.shape[1] == 440:
+            return SimpleNamespace(txts=["确认"])
+        if crop.shape[1] == 560:
+            if tag == 9:
+                return SimpleNamespace(txts=[""])
+            return SimpleNamespace(txts=["获得E.G.O饰品！消耗星芒" if case == "bad_header" else "获得E.G.O饰品！"])
+        if tag == 2:
+            return SimpleNamespace(txts=["视作2级E.G.O饰品，可在商店中进行售卖或作为合成材料使用。"])
+        desc = {
+            "paid_desc": "消耗星芒后获得额外伤害",
+            "prompt_desc": "是否确认继续合成？",
+        }.get(case, "打击1技能与2技能的攻击等级+(硬币数-1)(最多+2)")
+        return SimpleNamespace(txts=[desc])
+
+    monkeypatch.setattr(auto, "find_element", find)
+    monkeypatch.setattr(mod, "_fusion_receipt_name", identify)
+    monkeypatch.setattr(mod.ocr, "run", read)
+    if case in ("ok", "with_residual"):
+        assert shop._clear_fusion_bonus("失血性休克") is True
+        assert clicks == [(1204, 1063)] * (2 if case == "with_residual" else 1)
+        assert acquired == [("次元知觉变体", "fusion_bonus")]
+    else:
+        with pytest.raises(mod.FusionDialogBlocked):
+            shop._clear_fusion_bonus("失血性休克")
+        assert clicks == ([(1204, 1063)] if case == "second_bonus" else [])
+        assert acquired == ([("次元知觉变体", "fusion_bonus")] if case == "second_bonus" else [])
+    assert not actions
+
+
 @pytest.mark.parametrize("case", ["reversed", "missing_boxes", "unrelated", "different_lines"])
 def test_split_fusion_title_is_sorted_only_on_one_line(monkeypatch, case):
     mod, _, auto, *_ = _load_in_shop(monkeypatch)

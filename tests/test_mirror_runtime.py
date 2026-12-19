@@ -5015,6 +5015,38 @@ def test_snow_gift_fallback_requires_heading_rec_and_complete_moving_digits(monk
         assert result is None
 
 
+def test_real_three_sin_choice_and_typo_dispatch_intros(monkeypatch):
+    import numpy as np
+
+    from module.ocr import ocr
+    from tasks.event import event_handling as e
+
+    frame = np.zeros((1440, 2560), np.uint8)
+    monkeypatch.setattr(type(e), "intro_clock", staticmethod(lambda _: 1458))
+    # 1. Three-sin "该如何抉择？" (2026-12-19 F2/F5 timeout capture)
+    reads = iter([
+        SimpleNamespace(txts=["嫉妒/暴食/怠情有利", "该如何抉择？"], scores=[0.944, 0.877]),
+        SimpleNamespace(txts=["该如何抉择？"], scores=[0.963]),
+    ])
+    monkeypatch.setattr(ocr, "run", lambda _: next(reads))
+    assert e.check_question(frame) == ("该如何抉择？", "嫉妒/暴食/怠情有利", 1458)
+
+    # 2. "让哪位罪人止前？" with "怠情/暴食有利" (2026-12-19 F5 timeout capture)
+    reads = iter([
+        SimpleNamespace(txts=["怠情/暴食有利", "让哪位罪人止前？"], scores=[0.948, 0.930]),
+        SimpleNamespace(txts=["让哪位罪人上前？"], scores=[0.988]),
+    ])
+    monkeypatch.setattr(ocr, "run", lambda _: next(reads))
+    assert e.check_question(frame) == ("让哪位罪人上前？", "怠情/暴食有利", 1458)
+
+    # 3. Unrelated affinity must stay rejected
+    reads = iter([
+        SimpleNamespace(txts=["暴怒/色欲有利", "让哪位罪人止前？"], scores=[0.948, 0.930]),
+    ])
+    monkeypatch.setattr(ocr, "run", lambda _: next(reads))
+    assert e.check_question(frame) is None
+
+
 @pytest.mark.parametrize("height", [720, 1080, 1440])
 @pytest.mark.parametrize("case", ["ok", "other", "rec", "weak", "seconds", "partial", "extra", "range", "missing"])
 def test_gift_question_needs_rec_and_all_changing_digits(monkeypatch, height, case):

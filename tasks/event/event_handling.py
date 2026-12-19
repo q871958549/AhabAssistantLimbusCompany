@@ -183,7 +183,8 @@ class EventHandling:
                 # Preserve the observed pair as the key for the next frame.
                 # An OCR variant must never choose a sinner or a skill.
                 choice = question.startswith("该如何")
-                names = ("忧郁/怠惰有利", "忧郁/怠情有利") if choice else ("色欲/怠情有利", "色欲/怠惰有利")
+                names = (("忧郁/怠惰有利", "忧郁/怠情有利", "嫉妒/暴食/怠惰有利", "嫉妒/暴食/怠情有利")
+                         if choice else ("色欲/怠情有利", "色欲/怠惰有利"))
                 if (len(words) != 2 or not (.85 if choice else .95) <= float(scores[-1]) <= 1
                         or not (.85 if choice else .90) <= float(scores[-2]) <= 1 or affinity not in names):
                     return None
@@ -192,7 +193,8 @@ class EventHandling:
                     if float(scores[-2]) < .90:
                         pair = ocr.run(frame[round(250*scale):round(350*scale), round(1760*scale):round(2140*scale)])
                         if (pair.txts is None or pair.scores is None or len(pair.txts) != 1 or len(pair.scores) != 1
-                                or not .90 <= float(pair.scores[0]) <= 1 or pair.txts[0] != names[0]):
+                                or not .90 <= float(pair.scores[0]) <= 1
+                                or pair.txts[0] not in ("忧郁/怠惰有利", "嫉妒/暴食/怠惰有利")):
                             return None
                     if question == "该如何抉择？":
                         title_min = .90
@@ -220,6 +222,20 @@ class EventHandling:
                 return (*cls.NEEDLE_QUESTION, clock) if clock is not None else None
             if (question, affinity) == cls.SLOTH_ENVY_QUESTION:
                 return cls._sloth_envy_question(result, frame, scale)
+            if question == "让哪位罪人止前？" and affinity in ("怠情/暴食有利", "怠惰/暴食有利"):
+                if len(words) != 2 or not .90 <= float(scores[-1]) <= 1 or not .90 <= float(scores[-2]) <= 1:
+                    return None
+                crop = frame[round(337 * scale):round(446 * scale), round(1550 * scale):round(2200 * scale)]
+                if crop.ndim == 3:
+                    crop = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY)
+                crop = cv2.threshold(crop, 90, 255, cv2.THRESH_BINARY)[1]
+                title = ocr.run(crop)
+                if (title.txts is None or title.scores is None or len(title.txts) != 1 or len(title.scores) != 1
+                        or not .95 <= float(title.scores[0]) <= 1
+                        or str(title.txts[0]).replace("?", "？") != "让哪位罪人上前？"):
+                    return None
+                clock = cls.intro_clock(screenshot)
+                return ("让哪位罪人上前？", affinity, clock) if clock is not None else None
             if question in ("让哪位罪人上前？", "让哪位罪人止前？"):
                 if (len(words) != 2 or not .90 <= float(scores[-1]) <= 1
                         or not re.fullmatch("[一-鿿]?色[欲饮]有利", affinity.replace(" ", ""))):
