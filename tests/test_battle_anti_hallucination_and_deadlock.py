@@ -990,7 +990,11 @@ def test_fading_gear_skips_redundant_inputs_but_still_checks_departure(monkeypat
     assert result is (where == "departed")
     assert not list(frames)
     assert held == [] if where in ("departed", "lost") else len(held) == 1 and held[0] is pending
-    assert actions == {"second": ["return"] * 2, "last": ["return", "return", "gear"]}.get(where, ["return"])
+    assert actions == {
+        "second": ["return"] * 2,
+        "last": ["return", "return", "gear"],
+        "retry": ["return", "gear"],
+    }.get(where, ["return"])
 
 
 @pytest.mark.parametrize("scale", [1., .75, .5])

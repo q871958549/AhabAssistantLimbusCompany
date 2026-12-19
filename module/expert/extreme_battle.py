@@ -3232,7 +3232,7 @@ def _submit_battle_turn(
         return True
 
     allow_winrate = not (preserve_manual_chain and same_turn_streak < 2)
-    if state == "dim_controls":
+    if state == "dim_controls" and same_turn_streak < 2:
         log.info("[ExtremeBattle] 七格按钮变暗，跳过重复提交，复核是否离开选牌")
     elif same_turn_streak >= 1 or preserve_manual_chain:
         # A rejected manual chain is still on screen. Use the visible gear
