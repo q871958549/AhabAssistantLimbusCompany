@@ -734,6 +734,30 @@ class SkillQuoteRejected(RuntimeError):
     """The selection was made but no purchase was submitted."""
 
 
+def _ordinary_skill_border(shot, coins, height):
+    """Only distinguish three enabled cards with no selection or a single lit S1→S3 card."""
+    if (height not in (720, 1080, 1440) or getattr(shot, "size", None) != (height * 16 // 9, height)
+            or len(coins) != 3):
+        return None
+    scale = height / 1440
+    borders = []
+    for (x, y), expected, center in zip(coins, (830, 1483, 2133), (620, 1270, 1920)):
+        if abs(x / scale - expected) > 10 or abs(y / scale - 429) > 10:
+            return None
+        box = tuple(round(v * scale) for v in (center - 190, 985, center + 190, 1012))
+        strip = np.asarray(shot.crop(box).convert("L"), dtype=float)
+        level, peak = strip.mean(), strip.mean(axis=1).max()
+        if 33 <= level <= 47 and 47 <= peak <= 76:
+            borders.append(False)
+        elif 83 <= level <= 145 and 148 <= peak <= 212:
+            borders.append(True)
+        else:
+            return None
+    if not any(borders):
+        return "empty"
+    return "right" if borders == [False, False, True] else None
+
+
 def compact_skill_balance(shot, before, price):
     """Verify the shifted 3→1 digit quote, including the separator and both amounts."""
     if (getattr(shot, "size", None) != (2560, 1440) or type(before) is not int or type(price) is not int
@@ -3609,6 +3633,42 @@ class Shop:
         log.info("当前人格一技能数量为零，取消本次替换选择")
         return True
 
+    def _ordinary_choice(self, coin, before):
+        offer = self._selected_skill_offer(coin)
+        if (not offer or type(before) is not int or before < offer[1]
+                or self._shop_field((2024, 224, 2186, 331)) != str(before)
+                or self._shop_field((1540, 1041, 1725, 1127)) != "确认"
+                or self._shop_field((947, 1040, 1187, 1127)) != "取消"):
+            return None
+        left = 1210 if cfg.set_win_size == 1440 else 1218
+        stock = self._shop_field((left, 250, 1378, 318), skill_stock=True).upper()
+        if re.fullmatch(r"SKILL1[X×][1-6]", stock):
+            return offer, stock
+        return None
+
+    def _select_ordinary_skill(self, coins, before, choice):
+        # A click on the price ribbon sometimes leaves all three cards dark.
+        # Use the card itself, then require a fresh selection before the first checkmark.
+        scale = cfg.set_win_size / 1440
+        auto.mouse_click(round(1920 * scale), round(610 * scale))
+        for delay in (0.5, 0.25):
+            auto.sleep(delay)
+            if auto.take_screenshot() is None or self._ordinary_choice(coins[2], before) != choice:
+                raise SkillQuoteRejected("技能选择页已变化，未提交购买")
+            border = _ordinary_skill_border(auto.screenshot, coins, cfg.set_win_size)
+            if border == "right":
+                return True
+            if border != "empty":
+                raise SkillQuoteRejected("技能卡高亮未确认，未提交购买")
+        # Two matching empty selectors. Only leave via Cancel and require the same unpaid shelf.
+        auto.mouse_click(round(1067 * scale), round(1084 * scale))
+        auto.sleep(0.5)
+        if (auto.take_screenshot() is None or not auto.find_element(
+                "mirror/shop/skill_replacement_assets.png", model="clam") or self._visible_shelf_balance() != before):
+            raise SkillQuoteRejected("取消技能选择后未核实原货架，未提交购买")
+        log.info("技能卡未选中，已取消并核实原货架余额，跳过本次替换")
+        return False
+
     def _replace_selected_skill(self, *, before=None, slot=0, ordinary=False, requested_sinner=None):
         """Return whether a confirmation was sent, independently of the debit evidence."""
         modes = {3: (1, 0), 4: (0, 1)}.get(self.skill_replacement_mode, (self.skill_replacement_mode,))
@@ -3627,10 +3687,18 @@ class Shop:
                 return False
             coins = sorted(coins, key=lambda x: x[0])
             select_mode = 2 - mode
-            auto.mouse_click(coins[select_mode][0], coins[select_mode][1])
-            auto.sleep(0.5)
+            choice = None
+            if (ordinary and self.skill_replacement_mode == 0 and requested_sinner is None
+                    and _ordinary_skill_border(auto.screenshot, coins, cfg.set_win_size) == "empty"):
+                choice = self._ordinary_choice(coins[2], before)
+            if choice:
+                if not self._select_ordinary_skill(coins, before, choice):
+                    return False
+            else:
+                auto.mouse_click(coins[select_mode][0], coins[select_mode][1])
+                auto.sleep(0.5)
             confirm = "mirror/shop/skill_replacement_confirm_assets.png"
-            if not auto.click_element(confirm, model="clam", take_screenshot=True):
+            if not auto.click_element(confirm, model="clam", take_screenshot=not choice):
                 continue
             choice_frame = auto.screenshot
             offer = self._selected_skill_offer(coins[select_mode])

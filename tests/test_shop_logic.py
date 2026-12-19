@@ -4174,3 +4174,60 @@ def test_hollow_farm_protects_resource_gifts_even_with_default_discard_rules(mon
     shop.hollow_farm = True
     assert shop._discard_templates() == ["mirror/shop/must_be_abandoned/leave2_oracle.png"]
     assert any("grand_welcome" in p for p in shop._protected_templates())
+
+
+def _skill_cards(right=False):
+    image = Image.new("L", (2560, 1440))
+    for x in (620, 1270, 1920):
+        image.paste(50, (x-200, 985, x+200, 1009))
+        if right and x == 1920:
+            image.paste(115, (x-200, 985, x+200, 1012))
+            image.paste(185, (x-200, 1001, x+200, 1008))
+    return image
+
+
+@pytest.mark.parametrize("issue", [
+    None, "sinner", "stock", "balance", "price", "overlay", "button", "shelf", "charge", "missing", "delayed",
+])
+def test_missed_ordinary_skill_only_leaves_same_unselected_card(monkeypatch, tmp_path, issue):
+    mod, shop, auto, clicks, buttons, _ = _load_in_shop(monkeypatch)
+    fields, asset = _two_skill_panels(shop, auto, monkeypatch, tmp_path)
+    first, second = _skill_cards(), _skill_cards(right=issue == "delayed")
+    shelf = Image.new("L", first.size)
+    auto.screenshots_queue = [first, first.copy(), second, None if issue == "missing" else shelf]
+    fields.update({(2024, 224, 2186, 331): "588", (1540, 1041, 1725, 1127): "确认",
+                   (947, 1040, 1187, 1127): "取消", (932, 947, 1623, 1030): ""})
+    changes = {"sinner": (438, "替换良秀的技能"), "stock": (1210, "SKILL1X1"), "balance": (2024, "587"),
+               "price": (2153, "83"), "overlay": (947, "退出"), "button": (1540, "购买")}
+
+    def read(box):
+        if auto.screenshot is second and issue in changes and box[0] == changes[issue][0]:
+            return [changes[issue][1]]
+        return [fields[box]]
+
+    monkeypatch.setattr(auto, "get_text_from_screenshot", read)
+    monkeypatch.setattr(shop, "_visible_shelf_balance", lambda: 587 if issue == "charge" else 588)
+    auto.find_map["mirror/shop/skill_replacement_assets.png"] = [None if issue == "shelf" else (1243, 637)]
+    if issue == "delayed":
+        fields.update({(1935, 225, 2057, 325): "588", (2104, 223, 2227, 333): "504"})
+
+        def delayed(box):
+            if auto.screenshot is shelf:
+                if box[0] == 932:
+                    return ["是否消耗84经费进行技能替换？"]
+                if box[0] == 1540:
+                    return ["购买"]
+            return read(box)
+
+        monkeypatch.setattr(auto, "get_text_from_screenshot", delayed)
+        assert shop._replace_selected_skill(before=588, ordinary=True)
+        assert buttons == [asset] and clicks == [(1920, 610), (1510, 1084)]
+        return
+    if issue:
+        with pytest.raises(mod.SkillQuoteRejected):
+            shop._replace_selected_skill(before=588, ordinary=True)
+    else:
+        assert not shop._replace_selected_skill(before=588, ordinary=True)
+    assert not buttons and shop.replacement == 0
+    cancelled = issue in (None, "shelf", "charge", "missing")
+    assert clicks == [(1920, 610)] + ([(1067, 1084)] if cancelled else [])
