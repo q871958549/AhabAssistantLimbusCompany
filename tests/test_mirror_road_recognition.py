@@ -8,7 +8,7 @@
 
 from __future__ import annotations
 
-import importlib
+import importlib.util
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -85,9 +85,11 @@ def _load_search_road(monkeypatch, *, aggressive_fails: bool = True):
     monkeypatch.setitem(sys.modules, "module.logger", logger_mod)
     monkeypatch.setitem(sys.modules, "module.my_error.my_error", my_error_mod)
     monkeypatch.setitem(sys.modules, "tasks.base.retry", retry_mod)
-    monkeypatch.delitem(sys.modules, "tasks.mirror.search_road", raising=False)
-
-    mod = importlib.import_module("tasks.mirror.search_road")
+    # Re-importing by name also overwrites tasks.mirror.search_road on
+    # the parent package. Keep this stubbed module local to the test.
+    spec = importlib.util.spec_from_file_location("road_replay", REPO_ROOT / "tasks/mirror/search_road.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
     monkeypatch.setattr(mod, "sleep", lambda _sec: None)
 
     # 兜底路径延迟导入 utils.image_utils；用桩替换模板加载，避免依赖 CWD 与主题状态。

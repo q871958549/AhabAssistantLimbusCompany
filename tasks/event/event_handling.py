@@ -733,7 +733,7 @@ class EventHandling:
         if previous[:2] != current[:2]:
             return False
         before, after = previous[2], current[2]
-        if previous[1] == "teaching_story":
+        if previous[1] in {"teaching_story", "chicken_debate"}:
             return (len(previous) == len(current) == 4 and (previous[3] or current[3])
                     and cls._recording_changed(before, after))
         if type(before) is int and type(after) is int:
@@ -763,6 +763,38 @@ class EventHandling:
                 return False
         return True
 
+    @staticmethod
+    def _chicken_debate(frame: np.ndarray, scale: float, triangle: bool) -> tuple | None:
+        """The F2 debate fills eight lines. Its final line is below the usual story crop."""
+        from module.ocr import ocr
+
+        def region(x: int, y: int, right: int, bottom: int) -> np.ndarray:
+            patch = frame[round(y*scale):round(bottom*scale), round(x*scale):round(right*scale)]
+            return cv2.cvtColor(patch, cv2.COLOR_RGB2GRAY) if patch.ndim == 3 else patch
+
+        # On the two completed frames the last line spans x=156..693 at 1440p.
+        ink = np.flatnonzero((region(139, 1010, 1196, 1043) > 120).any(axis=0))
+        if not ink.size or abs(ink[0] / scale - 17) > 4 or abs(ink[-1] / scale - 554) > 5:
+            return None
+        text = ocr.run(region(139, 642, 1196, 1054))
+        if (text.txts is None or text.scores is None or len(text.txts) != 8 or len(text.scores) != 8
+                or not all(.95 <= float(s) <= 1 for s in text.scores)):
+            return None
+        lines = tuple(str(t).strip().strip("“”") for t in text.txts)
+        if (lines[:2] != ("几个人挡住了前进的路线。", "他们坐在桌前，互相大声争吵着。")
+                or lines[3] != "这就是鸡肉存在的意义！" or lines[-2:] != ("两个人同时转身看向了过来。", "嘿，那边的！告诉我们哪个更好！")
+                or not re.fullmatch(r"[一-鿿，。！…]{100,160}", "".join(lines))
+                or any(k in "".join(lines) for k in ("是否", "确认", "取消", "放弃", "购买", "消耗", "退出", "选择"))):
+            return None
+        lamp = ocr.run(region(1169, 242, 1268, 320))
+        if (lamp.txts is None or tuple(lamp.txts) != ("REC",) or lamp.scores is None
+                or len(lamp.scores) != 1 or not .95 <= float(lamp.scores[0]) <= 1):
+            return None
+        # Glare hides the final digits on one frame. Require motion in both regions
+        # plus a visible page cue in at least one of two adjacent readings.
+        motion = (region(273, 242, 400, 322).copy(), region(1120, 255, 1180, 306).copy())
+        return "".join(lines), "chicken_debate", motion, triangle
+
     @classmethod
     def _finished_narration(cls, screenshot, frame, scale, *, teaching=False):
         """Check a finished page before the caller verifies it again on a later frame."""
@@ -776,6 +808,8 @@ class EventHandling:
         triangle = cls._page_marker(crop(1210, 990, 1250, 1026))
         if triangle is None:
             return None
+        if not teaching and (debate := cls._chicken_debate(frame, scale, triangle)):
+            return debate
         # The chicken dance page ends with six dots. Its triangle blinks.
         # Its REC timer kept running for 30s and returning to the lobby
         # restarted the same page. Never generalize this to unfinished text.

@@ -212,6 +212,10 @@ class Mirror:
                 true_advanced = floor_advanced or scene_changed or frame_changed
             else:
                 true_advanced = (duration_sec >= 8.0) or floor_advanced or scene_changed
+        elif scene == "search_road":
+            # Panning, overlays and repeated Enter attempts can all change the
+            # image without leaving this map. Only a new scene/floor resets retries.
+            true_advanced = floor_advanced or scene_changed
         elif scene == "theme_pack":
             true_advanced = floor_advanced or scene_changed or frame_changed
         else:
@@ -252,6 +256,16 @@ class Mirror:
         if verdict.action == "recover":
             log.warning(f"[Watchdog] Oscillation detected -> executing recovery: {verdict.reason}")
             self._save_forensic_screenshot()
+            if scene == "search_road":
+                # A generic tap can open the pause dialog behind the map legend.
+                from tasks.mirror.search_road import retry_straight_shop
+
+                ledger = getattr(self.expert_advisor, "decision_ledger", None)
+                routes = getattr(ledger, "floors", {}).get(self.floor, {}).get("routes", [])
+                if retry_straight_shop(routes):
+                    ledger.record(self.floor, "route_click", clicked=True)
+                    log.info("方向键未进入商店，复核唯一连线后改用鼠标，等待切换场景")
+                return False
             scale = cfg.set_win_size / 1440.0
             auto.mouse_click(int(340 * scale), int(110 * scale))
             auto.sleep(1.0)
@@ -1133,6 +1147,17 @@ class Mirror:
                 auto.mouse_to_blank()
                 while auto.take_screenshot() is None:
                     continue
+                from tasks.mirror.search_road import route_dialog_visible
+
+                if route_dialog_visible():
+                    # The map legend remains detectable underneath a pause prompt.
+                    if (auto.take_screenshot() is not None and route_dialog_visible()
+                            and auto.find_element("mirror/road_in_mir/legend_assets.png")):
+                        self._last_scene_name = "search_road"
+                        self.oscillation_abort_reason = "地图被确认弹窗遮挡，保留现场"
+                        self._save_forensic_screenshot()
+                        return False
+                    continue
                 map_alive = self._sample_map_alive_count()
                 self._read_map_hud_telemetry()
                 if auto.click_element("mirror/road_in_mir/ego_gift_get_confirm_assets.png"):
@@ -1161,7 +1186,8 @@ class Mirror:
                     _, elapsed = self._time_call(self.search_road, map_alive=map_alive)
                     self.find_road_total_time += elapsed
                     if self._record_scene_dispatch("search_road", elapsed, detail=f"floor {self.floor}"):
-                        break
+                        # A blocked road is not a reward page. Leave the map untouched.
+                        return False
                 continue
 
             # 隐藏 Boss『! HIDDEN ! / 次元反转区域』优先尝试脱离，禁止无脑进战

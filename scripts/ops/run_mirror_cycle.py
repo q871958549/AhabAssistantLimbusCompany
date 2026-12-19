@@ -1527,9 +1527,10 @@ def _run_cycle(args: argparse.Namespace) -> int:
 
     interrupted_at = time.time() if outcome in recovery.INTERRUPTED else None
     max_floor_seen = max(max_floor_seen, int(getattr(m, "floor", 0) or 0))
-    if outcome == recovery.FUSION_STOP and socket_path.exists():
-        # A failed fusion may still have an unidentified modal. Do not let
-        # the normal return-to-lobby routine press Escape or dismiss it.
+    blocked_road = outcome.startswith("stuck_oscillation:") and getattr(m, "_last_scene_name", None) == "search_road"
+    if (outcome == recovery.FUSION_STOP or blocked_road) and socket_path.exists():
+        # An unresolved map or fusion may still have a modal. Do not let the
+        # return-to-lobby routine press Escape or dismiss it.
         shot = auto.take_screenshot(gray=False)
         if shot is not None:
             shot.save(out_dir / "unverified_after.png")

@@ -107,3 +107,50 @@ def test_post_roll_requires_new_narration_and_never_repeats(monkeypatch, case):
     expected = 0 if case == "not_selected" else 2 if case == "ok" else 1
     assert len(clicks) == expected
     assert all(kw == {"coordinate": (35, 315), "times": 1} for _, kw in clicks)
+
+
+@pytest.mark.parametrize("case", [
+    "ok", "stale", "single_region", "incomplete", "other", "low", "price", "heading", "dark", "no_rec", "choice",
+])
+def test_chicken_debate_needs_full_page_cue_and_two_moving_regions(monkeypatch, case):
+    from module.ocr import ocr
+
+    lines = ["几个人挡住了前进的路线。", "他们坐在桌前，互相大声争吵着。", "看这多肉的一块！丰富的汁水正在顺着那些甘美肉质的纤维流淌",
+             "这就是鸡肉存在的意义！", "大错特错。这一块有着纯净的口味，没有一点油脂会玷污你的舌尖。",
+             "这才是真正的好货。", "两个人同时转身看向了过来。", "“嘿，那边的！告诉我们哪个更好！"]
+    if case == "incomplete":
+        lines.pop()
+    if case == "other":
+        lines[-1] = "另外一句话！"
+    if case == "price":
+        lines[4] = "是否消耗经费？"
+
+    def read(image):
+        h, w = np.asarray(image).shape[:2]
+        if w == 860:
+            return _read("确认") if case == "heading" else SimpleNamespace(txts=(), scores=())
+        if w == 99:
+            return _read("RE" if case == "no_rec" else "REC")
+        return SimpleNamespace(txts=lines, scores=[.99]*(len(lines)-1)+[.72 if case == "low" else .99])
+
+    f = np.zeros((1440, 2560), dtype=np.uint8)
+    f[1011:1030, 157:694:2] = 180
+    if case == "choice":
+        f[677:712, 1699:2144] = 165
+    f[242:322, 273:400] = np.tile(np.arange(127, dtype=np.uint8), (80, 1))
+    f[255:306, 1120:1180] = np.tile(np.arange(60, dtype=np.uint8), (51, 1))
+    monkeypatch.setattr(ocr, "run", read)
+    marker = iter([case != "dark", False])
+    monkeypatch.setattr(Events, "_page_marker", staticmethod(lambda _: next(marker)))
+    first = Events.check_question(Image.fromarray(f))
+    if case in {"incomplete", "price", "low", "other", "choice", "heading", "no_rec"}:
+        assert first is None
+        return
+    assert first is not None
+    if case != "stale":
+        f[242:322, 273:400] += 9
+    if case not in ("stale", "single_region"):
+        f[255:306, 1120:1180] += 5
+    second = Events.check_question(Image.fromarray(f))
+    assert second is not None
+    assert Events.question_advanced(first, second) is (case == "ok")

@@ -784,6 +784,65 @@ def _keyboard_options(bus, columns, links):
     return nodes, moves
 
 
+def route_dialog_visible() -> bool:
+    return any(auto.find_element(f"mirror/{asset}.png", model="clam", threshold=.85)
+               for asset in ("road_in_mir/towindow&forfeit_confirm_assets", "claim_reward/claim_rewards_confirm_assets"))
+
+
+def _straight_shop() -> tuple[int, int, int, int] | None:
+    """Require an unobscured map, one detected shop and a real edge from this bus."""
+    frame = auto.take_screenshot(gray=False)
+    if frame is None or frame.height != cfg.set_win_size or abs(frame.width / frame.height - 16 / 9) > .02:
+        return None
+    auto.screenshot = frame.convert("L")
+    scale = frame.height / 1440
+    # The F1 stall has a lit currency header (peak 228). A pause veil halves it.
+    header = tuple(round(v * scale) for v in (1940, 39, 2290, 119))
+    if (auto.screenshot.crop(header).getextrema()[1] < 175 or route_dialog_visible()
+            or not auto.find_element("mirror/road_in_mir/legend_assets.png", model="clam", threshold=.85)
+            or auto.find_element("mirror/road_in_mir/enter_assets.png", model="clam")):
+        return None
+    bus = auto.find_element("mirror/mybus_default_distance.png", model="clam", threshold=.85)
+    if not bus:
+        return None
+    nodes = identify_nodes(bus[0], frame=frame)
+    if not nodes or len(nodes) != 1 or nodes[0][0] != "shop":
+        return None
+    x, y = nodes[0][1]
+    if (abs((x - bus[0]) / scale - ROAD_COLUMN_GAP) > 45 or abs(y - bus[1]) > 75 * scale
+            or not 540 < x / scale < 2070 or not 270 < y / scale < 1100
+            or identify_road(bus, [nodes], Row.MID, reuse_frame=True) != [(1, Row.MID, Row.MID)]):
+        return None
+    return bus[0], bus[1], x, y
+
+
+def retry_straight_shop(routes: list[dict]) -> bool:
+    """One pointer retry inside the existing recovery budget. True means Enter sent, not arrival."""
+    if len(routes) < 2 or not all(
+        r.get("direction") == "M" and r.get("available") == {"M": "shop"}
+        and r.get("path") == ["shop"] and r.get("enter_clicked") is False for r in routes[-2:]
+    ):
+        return False
+    first = _straight_shop()
+    if not first:
+        return False
+    auto.sleep(.25)
+    second = _straight_shop()
+    scale = cfg.set_win_size / 1440
+    if not second or not np.allclose(first, second, atol=8 * scale, rtol=0):
+        return False
+    if not auto.mouse_click(second[2], second[3]):
+        return False
+    auto.sleep(1)
+    if auto.take_screenshot() is None or route_dialog_visible():
+        return False
+    # Enter icon centered at (2200, 1084) in the 2560×1440 template.
+    button = auto.find_element("mirror/road_in_mir/enter_assets.png", model="clam", threshold=.90)
+    if not button or not np.allclose(button, (2200 * scale, 1084 * scale), atol=30 * scale, rtol=0):
+        return False
+    return bool(auto.mouse_click(*button))
+
+
 def _map_cost(digits):
     if not isinstance(digits, (list, tuple)) or len(digits) != 1:
         return None
