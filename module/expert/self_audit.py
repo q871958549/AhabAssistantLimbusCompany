@@ -244,7 +244,16 @@ class SelfAuditWatchdog:
         overrides = self.memory.get("trial_keyword_overrides") or {}
         if not overrides or not trial_text:
             return 0.0
-        section = _extract_trial_section(trial_text) if _contains_trial_header(trial_text) else trial_text
+        # Match the Rust parser's clipped header guard. Gift text alone
+        # must never acquire a trial penalty from the learned overrides.
+        if _contains_trial_header(trial_text):
+            section = _extract_trial_section(trial_text)
+        elif clipped := re.search(r"(?m)^追加的苦\n(?=敌方等级增加\n\+\d{1,3}\s*$)", trial_text):
+            section = trial_text[clipped.end():]
+        elif any(tag in trial_text.replace(" ", "") for tag in ("获得E.G.O", "已持有", "人格专属")):
+            return 0.0
+        else:
+            section = trial_text
         extra = 0.0
         for kw, penalty in overrides.items():
             if kw and kw in section:

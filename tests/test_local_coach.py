@@ -430,3 +430,114 @@ def test_trim_summary_compacts_large_fields() -> None:
     assert len(trimmed["battle_events_tail"]) == 5
     assert "huge_blob" not in trimmed["battle_events_tail"][0]
     assert "extra_blob" not in trimmed["health_gate"]
+
+
+@pytest.mark.parametrize("problem", ["ok", "stale", "incomplete", "unpaid", "wrong_team", "wrong_time"])
+def test_postmortem_uses_scoped_facts_and_rejects_unearned_trial_penalties(tmp_path, problem):
+    run = tmp_path / "farm_test"
+    run.mkdir()
+    key = dict(mode="farm_hard", team=2, outcome="completed", max_floor=5, elapsed_sec=4675.61)
+    summary = dict(key, trial_ledger=dict(max_hp_pct=50, damage_dealt_pct=7.5, clash_power=0, base_power=True),
+                   health_gate=dict(status="warning", violations=["单场战斗耗时过长 (425.6s)"]),
+                   telemetry=dict(battles_count=16, roster_reads=10, proactive_heals=0),
+                   owned_gifts=["出血"], floor_decisions=[dict(floor=i, routes=["unused"]*500) for i in range(3, 6)])
+    (run / "cycle_summary.json").write_text(json.dumps(summary))
+    shop = dict(entry=879, exit=299, returned=True, unconfirmed=0, unattributed_delta=0,
+                skill_replacement=dict(count=3, spent=480), party_heal=dict(count=1, spent=100))
+    review = dict(key, run=run.name, decisions=[
+        dict(floor=4, shops=[shop], pack_exit=dict(title="工坊", left_screen=True)),
+    ])
+    if problem == "incomplete":
+        shop["unconfirmed"] = 1
+    if problem == "unpaid":
+        shop["exit"] = 879
+    if problem == "stale":
+        review["run"] = "other_run"
+    if problem == "wrong_team":
+        review["team"] = 1
+    if problem == "wrong_time":
+        review["elapsed_sec"] = 3
+    (run / "cycle_review.json").write_text(json.dumps(review))
+    memory = tmp_path / "recordings"
+    (memory / "telemetry").mkdir(parents=True)
+    (memory / "telemetry/battle_telemetry.jsonl").write_text("previous_run_not_ours")
+    client = _FakeClient(json.dumps(dict(diagnosis="旧提案", trial_keyword_overrides={
+        "出血": 36, "体力上限": 7, "造成伤害": 6, "拼点威力": 9, "基础威力": 8, "伤": 11,
+    })))
+    coach = LocalCoach(client=client, memory_dir=memory, kb=False)
+    result = coach.postmortem(run, dry_run=True)
+    assert result["trial_keyword_overrides"] == {"体力上限": 7, "造成伤害": 6}
+    prompt = client.calls[0]["messages"][1]["content"]
+    assert "previous_run_not_ours" not in prompt
+    evidence = json.loads(prompt.split("Run summary:\n")[1].split("\n\n")[0])
+    assert evidence["enemy_trial_modifiers"] == {"体力上限": 50, "造成伤害": 7.5}
+    assert evidence["run_warnings"]["violations"] == ["单场战斗耗时过长 (425.6s)"]
+    assert ("confirmed_shop_debits" in evidence) == (problem == "ok")
+    assert any("体力上限 +50%" in line for line in result["verified_notes"])
+    if problem == "ok":
+        assert evidence["pack_screen_titles"] == {"4": "工坊"}
+        assert evidence["confirmed_shop_debits"]["party_heal"] == dict(count=1, spent=100)
+        assert evidence["confirmed_shop_debits"]["skill_replacement"] == dict(count=3, spent=480)
+    assert not (run / "postmortem.md").exists()
+
+
+@pytest.mark.parametrize("flags,expected", [([False, False], 0), ([True, False], 1), ([False, None], None), ([], None)])
+def test_coach_distinguishes_slow_battles_from_deadlines_and_missing_extreme_data(flags, expected):
+    from module.expert.local_coach import _trim_summary
+
+    summary = dict(telemetry=dict(extreme_battles_count=0, proactive_heals=0, proactive_sp_egos=0, ego_overrides=0),
+                   battle_events=[dict(deadline_reached=flag, elapsed_sec=425.61) for flag in flags],
+                   health_gate={"violations": ["单场战斗耗时过长"]})
+    facts = _trim_summary(summary)
+    assert facts.get("battle_deadlines_reached") == expected
+    assert "proactive_heals" not in facts["telemetry"]
+    assert summary["telemetry"]["proactive_heals"] == 0
+    summary["telemetry"]["extreme_battles_count"] = 1
+    assert _trim_summary(summary)["telemetry"]["proactive_heals"] == 0
+
+
+@pytest.mark.parametrize("claim,accepted", [
+    ("耗时过长，触发血线告警", False), ("全程零阵亡", False), ("全程0次阵亡", False),
+    ("第5层连续两场超时", False), ("有慢战，但无战斗超时", True), ("未触发血线告警", True),
+    ("战损记录不全，体力上限加成和慢战可能有关", True),
+])
+def test_unsupported_run_claims_do_not_update_policy(tmp_path, claim, accepted):
+    run = _write_synthetic_run(tmp_path / "test_run")
+    summary_path = run / "cycle_summary.json"
+    summary = json.loads(summary_path.read_text())
+    summary.update(outcome="completed", error_detail=None, health_gate={"violations": ["单场战斗耗时过长 (425.6s)"]},
+                   telemetry=dict(battles_count=2, casualty_samples=1, casualties=0),
+                   battle_events=[dict(deadline_reached=False, elapsed_sec=425.61)]*2)
+    summary_path.write_text(json.dumps(summary))
+    client = _FakeClient(json.dumps(dict(diagnosis=claim, trial_keyword_overrides={"破坏力": 12},
+                                         pack_danger_overrides={"切磋": 9})))
+    result = LocalCoach(client=client, memory_dir=tmp_path/"test", kb=False).postmortem(run, dry_run=True)
+    assert bool(result["trial_keyword_overrides"]) is accepted
+    assert bool(result["pack_danger_overrides"]) is accepted
+    assert any("1/2" in note for note in result["verified_notes"])
+    assert not (run / "postmortem.md").exists()
+
+
+@pytest.mark.parametrize("fault", ["ok", "paid", "missing", "mismatch", "purchase", "changed", "false"])
+def test_unverified_free_refresh_does_not_invent_a_charge_or_hide_verified_charges(fault):
+    from module.expert.local_coach import _confirmed_debits
+
+    refresh = dict(kind="normal_refresh", before=648, after=None, quote=0, shelf_changed=False)
+    shop = dict(entry=1418, exit=18, returned=True, unconfirmed=1, unattributed_delta=0, unconfirmed_actions=[refresh],
+                party_heal=dict(count=1, spent=100), skill_replacement=dict(count=1, spent=120),
+                purchase=dict(count=3, spent=550), enhance=dict(count=6, spent=630))
+    if fault == "paid":
+        refresh["quote"] = 30
+    if fault == "false":
+        refresh["quote"] = False
+    if fault == "missing":
+        shop.pop("unconfirmed_actions")
+    if fault == "mismatch":
+        shop["unconfirmed"] = 2
+    if fault == "purchase":
+        refresh["kind"] = "purchase"
+    if fault == "changed":
+        refresh["after"] = 603
+    totals = _confirmed_debits([dict(floor=1, shops=[shop])])
+    assert "normal_refresh" not in totals and shop["unconfirmed"] >= 1
+    assert sum(d["spent"] for d in totals.values()) == (1400 if fault == "ok" else 0)

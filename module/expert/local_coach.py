@@ -266,12 +266,141 @@ def _tail_text(path: Path, max_chars: int) -> str:
         return ""
 
 
+_TRIAL_LABELS = {
+    "coin_power": "硬币威力", "clash_power": "拼点威力", "final_power": "最终威力", "base_power": "基础威力",
+    "offense_level": "攻击等级", "defense_level": "防御等级", "max_hp_pct": "体力上限",
+    "boss_hp_pct": "首领体力上限", "damage_dealt_pct": "造成伤害", "damage_taken_pct": "受到伤害",
+    "revive_count": "复活", "unbreakable_count": "不可破坏",
+}
+
+
+def _enemy_modifiers(summary: dict[str, Any]) -> dict[str, int | float]:
+    """Only active trial effects can support a new keyword penalty."""
+    ledger = summary.get("trial_ledger")
+    result = {}
+    if isinstance(ledger, dict):
+        for field, value in ledger.items():
+            if type(value) not in (int, float) or not value or not math.isfinite(value):
+                continue
+            label = _TRIAL_LABELS.get(field)
+            if not label:
+                # Older summaries used the printed trial text, e.g. 破坏力+3.
+                match = re.fullmatch(r"([一-鿿]{2,16})[+-]\d+(?:\.\d+)?%?", str(field))
+                if not match:
+                    continue
+                label = match[1]
+            result[label] = value
+    return result
+
+
+def _review_decisions(run: Path, summary: dict[str, Any]) -> list[dict[str, Any]]:
+    """The summary has only the last three floors. Use a matching full review for context."""
+    path = run / "cycle_review.json"
+    if path.is_symlink() or not path.is_file():
+        return []
+    try:
+        review = json.loads(path.read_text(encoding="utf-8"))
+        if review["run"] != run.name or any(
+            review[k] != summary[k] for k in ("team", "mode", "outcome", "elapsed_sec", "max_floor")
+        ):
+            return []
+        rows = review["decisions"]
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            return []
+        return rows
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
+
+
+def _confirmed_debits(rows: list[dict[str, Any]]) -> dict[str, dict[str, int]]:
+    """Never attribute a balance difference alone to a specific operation."""
+    totals: dict[str, dict[str, int]] = {}
+    try:
+        seen = set()
+        for floor in rows:
+            if type(floor["floor"]) is not int or floor["floor"] in seen:
+                return {}
+            seen.add(floor["floor"])
+            for shop in floor["shops"]:
+                if (shop["returned"] is not True or shop["unattributed_delta"] != 0
+                        or any(type(shop[k]) is not int or shop[k] < 0
+                               for k in ("entry", "exit", "unconfirmed", "unattributed_delta"))):
+                    return {}
+                # A missed free reroll is not a receipt. It need not hide
+                # other paid, reconciled actions from the same visit.
+                attempts = shop.get("unconfirmed_actions", [])
+                if not isinstance(attempts, list) or len(attempts) != shop["unconfirmed"]:
+                    return {}
+                for attempt in attempts:
+                    if (attempt["kind"] not in ("normal_refresh", "keyword_refresh")
+                            or type(attempt["quote"]) is not int or attempt["quote"] != 0
+                            or type(attempt["before"]) is not int or attempt["before"] < 0
+                            or attempt["after"] not in (None, attempt["before"])):
+                        return {}
+                spent = 0
+                for kind, item in shop.items():
+                    if not isinstance(item, dict) or "spent" not in item:
+                        continue
+                    count, cost = item["count"], item["spent"]
+                    if (kind not in {"purchase", "enhance", "keyword_refresh", "normal_refresh",
+                                     "skill_replacement", "party_heal", "single_revive"}
+                            or type(count) is not int or type(cost) is not int
+                            or min(count, cost) < 0 or bool(count) != bool(cost)):
+                        return {}
+                    if count:
+                        subtotal = totals.setdefault(kind, {"count": 0, "spent": 0})
+                        subtotal["count"] += count
+                        subtotal["spent"] += cost
+                        spent += cost
+                if shop["entry"] - shop["exit"] != spent:
+                    return {}
+    except (KeyError, TypeError, AttributeError):
+        return {}
+    return totals
+
+
 def _compact_health_gate(health_gate: Any) -> Any:
     if not isinstance(health_gate, dict):
         return health_gate
     keep = ("status", "passed", "floor", "offense_level", "damage_dealt_pct", "max_hp_pct", "reason")
     compact = {k: health_gate[k] for k in keep if k in health_gate}
-    return compact or dict(list(health_gate.items())[:6])
+    if isinstance(health_gate.get("violations"), list):
+        compact["violations"] = [v[:100] for v in health_gate["violations"][:5] if isinstance(v, str)]
+    return compact
+
+
+def _battle_deadlines(summary: dict[str, Any]) -> int | None:
+    battles = summary.get("battle_events")
+    if not isinstance(battles, list) or not battles:
+        return None
+    if any(not isinstance(e, dict) or type(e.get("deadline_reached")) is not bool for e in battles):
+        return None
+    return sum(e["deadline_reached"] for e in battles)
+
+
+def _casualty_coverage(summary: dict[str, Any]) -> str | None:
+    data = summary.get("telemetry")
+    if not isinstance(data, dict):
+        return None
+    samples, total = data.get("casualty_samples"), data.get("battles_count")
+    if type(samples) is int and type(total) is int and 0 <= samples < total:
+        return f"{samples}/{total}"
+    return None
+
+
+def _unverified_claim(summary: dict[str, Any], proposal: dict[str, Any]) -> bool:
+    """Veto known contradictions, never use prose as a positive signal to apply a change."""
+    text = re.sub(r"\s", "", "\n".join([proposal["diagnosis"], *proposal["root_causes"]]))
+    warnings = _compact_health_gate(summary.get("health_gate"))
+    if isinstance(warnings, dict) and warnings.get("violations") and all(
+        note.startswith("单场战斗耗时过长") for note in warnings["violations"]
+    ):
+        if re.search(r"(?<!未)(?<!没有)触发(?:了)?(?:血线|血量|残血|低血量)(?:警告|告警|警报)", text):
+            return True
+    if _casualty_coverage(summary) and re.search(r"(?:零|0)(?:人|次)?(?:阵亡|减员|战损)", text):
+        return True
+    return _battle_deadlines(summary) == 0 and bool(
+        re.search(r"(?:发生|出现|触发|导致|连续|[一二两三四五六七八九1-9]场)(?:战斗)?超时", text))
 
 
 def _trim_summary(summary: dict[str, Any]) -> dict[str, Any]:
@@ -290,6 +419,19 @@ def _trim_summary(summary: dict[str, Any]) -> dict[str, Any]:
         "telemetry",
     )
     trimmed = {k: summary[k] for k in keys if k in summary}
+    if (deadlines := _battle_deadlines(summary)) is not None:
+        trimmed["battle_deadlines_reached"] = deadlines
+    telemetry = summary.get("telemetry")
+    if isinstance(telemetry, dict) and not telemetry.get("extreme_battles_count"):
+        # These counters are measured only by the extreme battle controller.
+        trimmed["telemetry"] = {k: v for k, v in telemetry.items()
+                                if k not in {"proactive_heals", "proactive_sp_egos", "ego_overrides"}}
+    if coverage := _casualty_coverage(summary):
+        trimmed["telemetry"] = dict(trimmed["telemetry"])
+        partial = trimmed["telemetry"].pop("casualties", None)
+        if partial is not None:
+            trimmed["telemetry"]["casualties_in_observed_subset_only"] = partial
+        trimmed["战损观测不完整"] = coverage
     if "health_gate" in summary:
         trimmed["health_gate"] = _compact_health_gate(summary["health_gate"])
     gifts = summary.get("owned_gifts")
@@ -313,7 +455,16 @@ def _trim_summary(summary: dict[str, Any]) -> dict[str, Any]:
         ]
     decisions = summary.get("floor_decisions")
     if isinstance(decisions, list):
-        trimmed["floor_decisions_tail"] = decisions[-8:]
+        titles = {}
+        for row in decisions:
+            if not isinstance(row, dict) or type(row.get("floor")) is not int:
+                continue
+            pack = row.get("pack_exit")
+            title = pack.get("title") if isinstance(pack, dict) and pack.get("left_screen") is True else row.get("chosen_pack")
+            if isinstance(title, str) and title:
+                titles[row["floor"]] = title[:32]
+        if titles:
+            trimmed["pack_screen_titles"] = titles
     elif isinstance(decisions, dict):
         trimmed["floor_decisions"] = dict(list(decisions.items())[-8:])
     return trimmed
@@ -324,12 +475,7 @@ def _extract_kb_queries(summary: dict[str, Any]) -> list[str]:
     err = str(summary.get("error_detail") or "").strip()
     if err:
         queries.append(err[:120])
-    trials = summary.get("trial_ledger")
-    if isinstance(trials, dict):
-        for name in list(trials.keys())[:3]:
-            clean = str(name).strip()
-            if clean:
-                queries.append(clean)
+    queries.extend(list(_enemy_modifiers(summary))[:3])
     decisions = summary.get("floor_decisions")
     if isinstance(decisions, list):
         for item in reversed(decisions[-6:]):
@@ -435,12 +581,9 @@ class LocalCoach:
             tail = _tail_text(log_files[0], 1800)
             if tail:
                 parts.append(f"[{log_files[0].name}]\n{tail}")
-        telemetry_path = self.memory_dir / "telemetry" / "battle_telemetry.jsonl"
-        tel_tail = _tail_text(telemetry_path, 1200)
-        if tel_tail:
-            lines = tel_tail.splitlines()[-8:]
-            parts.append("[battle_telemetry.jsonl]\n" + "\n".join(lines))
-        return "\n".join(parts)[:2800]
+        # The shared telemetry file can already contain the next run.
+        # cycle_summary.telemetry was computed from this runner's start offset.
+        return "\n".join(parts)
 
     def _build_messages(
         self,
@@ -450,16 +593,29 @@ class LocalCoach:
         kb_snippets: list[dict[str, Any]],
     ) -> list[dict[str, str]]:
         trimmed_summary = _trim_summary(summary)
+        trimmed_summary.pop("trial_ledger", None)
+        trimmed_summary.pop("trial_ledger_count", None)
+        if "health_gate" in trimmed_summary:
+            trimmed_summary["run_warnings"] = trimmed_summary.pop("health_gate")
+        effects = _enemy_modifiers(summary)
+        trimmed_summary["enemy_trial_modifiers"] = effects
+        if summary.get("confirmed_shop_debits"):
+            trimmed_summary["confirmed_shop_debits"] = summary["confirmed_shop_debits"]
         cur_overrides = {
             "pack_danger_overrides": dict(
                 list((current_memory.get("pack_danger_overrides") or {}).items())[:20]
             ),
             "trial_keyword_overrides": dict(
-                list((current_memory.get("trial_keyword_overrides") or {}).items())[:20]
+                (k, v) for k, v in (current_memory.get("trial_keyword_overrides") or {}).items() if k in effects
             ),
         }
 
-        summary_json = json.dumps(trimmed_summary, ensure_ascii=False)[:2400]
+        # Drop optional detail at field boundaries instead of cutting a JSON object mid-key.
+        for key in ("floor_decisions", "battle_events_tail", "owned_gifts_sample", "error_detail"):
+            if len(json.dumps(trimmed_summary, ensure_ascii=False)) <= 2400:
+                break
+            trimmed_summary.pop(key, None)
+        summary_json = json.dumps(trimmed_summary, ensure_ascii=False)
         overrides_json = json.dumps(cur_overrides, ensure_ascii=False)[:800]
         kb_json = json.dumps(kb_snippets, ensure_ascii=False)[:1000] if kb_snippets else "[]"
 
@@ -478,6 +634,11 @@ class LocalCoach:
             "- Keep root_causes <= 4 concise items and notes <= 4 concise items.\n"
             "- Only propose numeric overrides in [0, 60] with |delta| <= 15 from current overrides.\n"
             "- Max 8 keys in pack_danger_overrides and max 8 keys in trial_keyword_overrides.\n"
+            "- enemy_trial_modifiers 只描述敌方苦难。体力上限、造成伤害、受到伤害为敌方百分比修正。"
+            "队员剩余血量与输出占比未知。只按 run_warnings.violations 原文说明告警。\n"
+            "- battle_deadlines_reached 只统计触发战斗时限的场次。为 0 时明确写战斗慢、无战斗超时。\n"
+            "- proactive_heals 仅见于极难战斗，普通战斗的治疗与EGO使用次数未知。商店治疗见 confirmed_shop_debits.party_heal。"
+            "未读到的战损保持未知。只用本局生效的敌方苦难名称调整苦难惩罚。\n"
             "- Leave override maps empty {} if no weight adjustment is clearly justified."
         )
 
@@ -485,7 +646,7 @@ class LocalCoach:
             f"Current overrides:\n{overrides_json}\n\n"
             f"Run summary:\n{summary_json}\n\n"
             f"Game KB snippets:\n{kb_json}\n\n"
-            f"Recent log/telemetry tail:\n{log_tail or '(none)'}"
+            f"Run-local log tail:\n{log_tail or '(none)'}"
         )
         if len(user_prompt) > MAX_PROMPT_CHARS:
             user_prompt = user_prompt[:MAX_PROMPT_CHARS]
@@ -505,10 +666,13 @@ class LocalCoach:
             f"- **Outcome**: {proposal.get('outcome', '')} (max_floor={proposal.get('max_floor', '')})",
             f"- **Proposal JSON**: `{proposal_path}`" if proposal_path else "- **Proposal JSON**: (dry-run, not written)",
             "",
-            "## Diagnosis",
+            "## 本局记录",
+            *proposal.get("verified_notes", []),
+            "",
+            "## 模型判断（待验证）",
             proposal.get("diagnosis") or "(none)",
             "",
-            "## Root Causes",
+            "## 可能原因",
         ]
         causes = proposal.get("root_causes") or []
         lines.extend(f"- {c}" for c in causes) if causes else lines.append("- (none)")
@@ -561,6 +725,13 @@ class LocalCoach:
             self.last_status = "no_summary"
             return None
 
+        summary.pop("confirmed_shop_debits", None)
+        rows = _review_decisions(run_path, summary)
+        if rows:
+            summary["floor_decisions"] = rows
+        debits = _confirmed_debits(rows)
+        if debits:
+            summary["confirmed_shop_debits"] = debits
         current_memory = load_learned_memory(self.memory_path)
         log_tail = self._gather_log_tail(run_path)
         kb_snippets = self._gather_kb_snippets(summary)
@@ -622,10 +793,35 @@ class LocalCoach:
             log.warning("本地教练 JSON 未通过字段校验")
             return None
 
+        effects = _enemy_modifiers(summary)
+        requested = validated["trial_keyword_overrides"]
+        validated["trial_keyword_overrides"] = {k: v for k, v in requested.items() if k in effects}
+        if len(requested) != len(validated["trial_keyword_overrides"]):
+            validated["notes"].append("已排除本局苦难记录不支持的关键词调权。")
         self.last_status = "ok"
 
+        verified = []
+        if coverage := _casualty_coverage(summary):
+            verified.append(f"- 战损观测覆盖 {coverage} 场，无法确认全局阵亡人数。")
+        if _unverified_claim(summary, validated):
+            validated["trial_keyword_overrides"] = {}
+            validated["pack_danger_overrides"] = {}
+            verified.append("- 模型判断包含记录不支持的结论，已拦截本轮调权。")
+        if (deadlines := _battle_deadlines(summary)) is not None:
+            verified.append(f"- 共 {len(summary['battle_events'])} 场战斗，触发战斗时限 {deadlines} 次。")
+        if effects:
+            percent = {"体力上限", "造成伤害", "受到伤害", "首领体力上限"}
+            stats = [f"{k} {v:+g}{'%' if k in percent else ''}" for k, v in effects.items()]
+            verified.append("- 敌方苦难累计修正为" + "、".join(stats) + "。")
+        health = summary.get("health_gate")
+        if isinstance(health, dict) and isinstance(health.get("violations"), list):
+            verified.extend(f"- 触发告警的记录为{v}。" for v in health["violations"][:5] if isinstance(v, str))
+        for kind, name in (("skill_replacement", "换招"), ("party_heal", "商店治疗")):
+            if kind in debits:
+                verified.append(f"- {name}共 {debits[kind]['count']} 次，支出 {debits[kind]['spent']}。")
         proposal: dict[str, Any] = {
             **validated,
+            "verified_notes": verified or ["- 本局未提供可核实的苦难、告警或治疗记录。"],
             "run_id": run_path.name,
             "run_dir": str(run_path),
             "mode": summary.get("mode"),

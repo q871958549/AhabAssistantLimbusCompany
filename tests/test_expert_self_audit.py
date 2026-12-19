@@ -747,3 +747,17 @@ def test_starting_gifts_cannot_bypass_the_retry_limit(monkeypatch, page):
     assert clicks.count("select_init_ego_gifts_confirm_assets") == (1 if page == "ready" else 0)
     if page != "ready":
         assert set(clicks) <= {"drag"}
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("获得E.G.O饰品\n技能命中时施加出血", 0),
+    ("获得E.G.O饰品\n命中施加出血\n追加的苦难\n敌方等级增加\n+1\n防御等级+3", 0),
+    ("获得E.G.O饰品\n无\n追加的苦难\n敌方等级增加\n+2\n体力上限+5%", 12),
+    ("体力上限+5%", 12),
+    ("获得 E.G.O 饰品\n出血\n追加的苦\n敌方等级增加\n+1\n体力上限+2.5%", 12),
+    ("获得E.G.O饰品\n出血\n追加的苦\n体力上限+2.5%", 0),
+])
+def test_learned_trial_penalty_excludes_gift_description(tmp_path, text, expected):
+    watchdog = SelfAuditWatchdog(memory_path=tmp_path / "memory.json")
+    watchdog.memory["trial_keyword_overrides"] = {"出血": 36, "体力上限": 12}
+    assert watchdog.extra_trial_penalty(text) == expected
