@@ -447,9 +447,10 @@ class Battle:
         # captures. The Hollow opener has its own E.G.O transition protocol.
         guard_selection = turn_budget is not None and not infinite_battle and opening_action is None
         submitted_marker = None
+        submitted_number = ""
         repeats = 0
         repeat_since = None
-        saw_animation_since_turn = False
+        animation_frames = 0
         opening_checks = 0
         chance = self.INIT_CHANCE
         waiting = self._update_wait_time()
@@ -570,7 +571,8 @@ class Battle:
                     restarts_at_loss = turn_budget.restarts
                     turn_budget.expect_retry()
                     submitted_marker = None
-                    saw_animation_since_turn = True
+                    submitted_number = ""
+                    animation_frames = 1
                 sleep(1)
                 start_time = time.time()
                 self.fail_times += 1
@@ -691,7 +693,7 @@ class Battle:
                 continue
             # Never reuse a frame to retry an action or during a pending E.G.O transition.
             if (turn_budget is not None and not infinite_battle and cfg.fight_to_last_man
-                    and (not battle_turn or saw_animation_since_turn) and not opening_checks
+                    and (not battle_turn or animation_frames > 0) and not opening_checks
                     and getattr(auto, "_latest_screenshot", None) is turn_frame):
                 if retry(battle_frame=turn_frame) is False:
                     return False
@@ -757,7 +759,7 @@ class Battle:
                         self.identify_keyword_turn = False
 
             if select_ready:
-                is_new_turn = (battle_turn == 0) or saw_animation_since_turn
+                is_new_turn = (battle_turn == 0) or animation_frames > 0
                 if opening_checks and not is_new_turn:
                     # Allow two passive observations for a delayed E.G.O transition.
                     # Never reassign, resubmit, or publish progress during these checks.
@@ -766,6 +768,7 @@ class Battle:
                     continue
                 opening_checks = 0
                 marker = None
+                number = ""
                 if turn_budget is not None and (is_new_turn or (guard_selection and repeats >= 2)):
                     try:
                         from module.expert.extreme_battle import _read_wave_turn, count_fielded_portraits
@@ -782,11 +785,15 @@ class Battle:
                     except Exception as exc:
                         log.debug(f"[Battle] Missing turn evidence: {exc}")
                 if guard_selection and battle_turn:
-                    # A transient missing gear on the very same HUD is not a new turn.
-                    if marker and marker == submitted_marker:
+                    # ENEMY can replace WAVE during an assignment. A late WAVE
+                    # can update the clock without rearming the keys. A turn
+                    # number alone can only veto a repeat, never prove progress.
+                    masked_repeat = (animation_frames < 2 and (not marker or not submitted_marker)
+                                     and number and number == submitted_number)
+                    if masked_repeat or (marker and marker == submitted_marker):
                         is_new_turn = False
                     if not is_new_turn:
-                        saw_animation_since_turn = False
+                        animation_frames = 0
                         repeats += 1
                         now = time.time()
                         if repeat_since is None:
@@ -802,8 +809,9 @@ class Battle:
                         continue
                 if is_new_turn:
                     battle_turn += 1
-                    saw_animation_since_turn = False
+                    animation_frames = 0
                     submitted_marker = marker
+                    submitted_number = number
                     repeats = 0
                     repeat_since = None
                     self._mirror_gear_sent = False
@@ -831,8 +839,11 @@ class Battle:
                 continue
 
             if battle_turn > 0:
-                saw_animation_since_turn = True
-                repeat_since = None
+                animation_frames += 1
+                # A single missed gear must not renew the recovery timeout.
+                # Still require an uninterrupted run of selections for a mouse retry.
+                if animation_frames >= 2:
+                    repeat_since = None
                 repeats = 0
 
             # 10) 非选牌且非已知终态：

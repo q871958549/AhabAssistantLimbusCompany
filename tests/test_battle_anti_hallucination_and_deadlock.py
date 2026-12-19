@@ -1136,3 +1136,69 @@ def test_delayed_mouse_retry_belongs_only_to_unchanged_hud(monkeypatch, case):
     ctrl._retry_mirror_winrate(card, marker=board)
     expected = [(2003, 1077)] if case in ("stable", "before_start", "unlit") else []
     assert clicks == expected + ([(1834, 1117)] if case == "stable" else [])
+
+
+@pytest.mark.parametrize("views,expected,advances", [
+    # A missed selection frame must not rearm the key sequence when ENEMY replaces WAVE.
+    ([("1/2", "3"), None, ("", "3"), ("1/2", "3")], [0], 0),
+    ([("", "3"), None, ("1/2", "3"), ("1/2", "3")], [0], 0),
+    ([("", "3"), None, ("", "3"), None, ("", "3")], [0], 0),
+    # A delayed first complete reading of turn 4 may advance the clock, never submit turn 4 twice.
+    ([("1/2", "3"), None, None, ("", "4"), ("", "4"), ("", "4"), ("1/2", "4")], [0, 3], 1),
+    ([("1/2", "3"), None, None, ("", "4"), ("", "4"), ("", "4"), ("1/2", "5")], [0, 3, 6], 1),
+    ([("1/2", "3"), None, ("", "4")], [0, 2], 0),
+    ([("1/2", "3"), None, ("2/2", "3")], [0, 2], 1),
+    ([("", "1"), None, None, ("", "1")], [0, 3], 0),
+    ([("1/2", "3"), None, None, ("1/2", "3")], [0], 0),
+    ([("1/2", "3"), None, ("", "3"), ("", "3"), ("", "3"), ("1/2", "4")], [0, 5], 1),
+    (None, [0], 0),
+])
+def test_mirror_enemy_overlay_only_vetoes_duplicates(monkeypatch, views, expected, advances):
+    from module.expert.progress_watchdog import BattleDeadlineReached, BattleTimeBudget
+
+    ctrl = Battle(is_tool=True)
+    flicker = views is None
+    if flicker:
+        views = [("1/1", "3"), None] * 7
+    budget = BattleTimeBudget(battle_mod.time.time())
+    frame = np.zeros((90, 160), dtype=np.uint8)
+    inputs, callbacks, repairs = [], [], []
+    pos = -1
+
+    def capture():
+        nonlocal pos
+        pos += 1
+        return frame
+
+    def find(name, **kwargs):
+        return name.endswith("pause_assets.png") or (pos == len(views) and name.endswith("legend_assets.png"))
+
+    def submit(**kw):
+        assert kw["mirror_marker"] == (views[pos] if views[pos][0] else None)
+        inputs.append(pos)
+
+    auto = SimpleNamespace(screenshot=frame, get_restore_time=lambda: None, take_screenshot=capture,
+                           find_element=find, mouse_to_blank=lambda **kw: None, click_element=lambda *a, **kw: False)
+    monkeypatch.setattr(battle_mod, "auto", auto)
+    monkeypatch.setattr(battle_mod, "retry", lambda **kw: True)
+    monkeypatch.setattr(battle_mod, "sleep", lambda _: None)
+    monkeypatch.setattr(ctrl, "_is_select_phase_active", lambda **kw: views[pos] is not None)
+    monkeypatch.setattr(ctrl, "_dismiss_battle_detail_drawer_if_present", lambda: False)
+    monkeypatch.setattr(ctrl, "_battle_operation", submit)
+    monkeypatch.setattr(ctrl, "_mirror_winrate_card", lambda: (1953, 1127))
+    monkeypatch.setattr(ctrl, "_retry_mirror_winrate", lambda *a, **kw: repairs.append(pos))
+    monkeypatch.setattr(eb, "_read_wave_turn", lambda *_: views[pos])
+
+    def run():
+        ctrl.fight(turn_budget=budget, on_turn_progress=lambda *_: callbacks.append(pos))
+
+    if flicker:
+        monkeypatch.setattr(battle_mod, "time", SimpleNamespace(time=lambda: budget.started + pos*10))
+        with pytest.raises(BattleDeadlineReached):
+            run()
+        assert budget.expired
+    else:
+        run()
+    assert inputs == callbacks == expected
+    assert not repairs and budget.advances == advances
+    assert all(v[0] and v[1] for v in budget.recent_markers)
