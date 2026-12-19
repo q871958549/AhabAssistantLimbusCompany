@@ -63,6 +63,7 @@ def test_bright_intro_needs_both_printed_lines_and_independent_motion(monkeypatc
 
 @pytest.mark.parametrize("case", [
     "ok", "stale", "changed_score", "other", "clock_back", "paused", "pending", "continue", "not_selected",
+    "bones", "failed", "late", "repeated_frame", "other_action", "reversed", "different",
 ])
 def test_post_roll_requires_new_narration_and_never_repeats(monkeypatch, case):
     from tasks.mirror import mirror
@@ -81,17 +82,25 @@ def test_post_roll_requires_new_narration_and_never_repeats(monkeypatch, case):
 
     def roll(_):
         i = len(count)
-        later = i > 9
-        score = "18" if later and case == "changed_score" else "16"
-        return "11", score, (10 if later and case == "clock_back" else 100+i*10), not later
-
-    def story(_):
-        if case == "other":
+        if case == "late" and i < 25:
             return None
-        return case == "stale" or len(count) > 9
+        later = i > (26 if case == "late" else 9)
+        face = "22" if case in {"bones", "failed"} else "11"
+        if case == "different" and later:
+            face = "12"
+        score = "18" if later and case == "changed_score" else {"bones": "22", "failed": "19"}.get(case, "16")
+        clock = 100+i*10
+        if later and case in ("clock_back", "repeated_frame", "reversed"):
+            clock = {"clock_back": 10, "repeated_frame": 600, "reversed": 650-i}[case]
+        return face, score, clock, not later
+
+    def story(before, current, threshold):
+        assert threshold == ("22" if case == "bones" else "11")
+        return case not in ("other", "stale")
 
     monkeypatch.setattr(mirror, "auto", SimpleNamespace(
-        find_element=find, screenshot=object(), mouse_to_blank=lambda **kw: None, click_element=lambda *a, **kw: False,
+        find_element=find, screenshot=object(), mouse_to_blank=lambda **kw: None, click_element=lambda name, **kw: (
+            case == "other_action" and len(count) == 10 and name == "event/proceed_assets.png"),
         mouse_click_blank=lambda **kw: clicks.append((len(count), kw))))
     monkeypatch.setattr(mirror.cfg, "set_win_size", 1440)
     monkeypatch.setattr(mirror, "retry", lambda: count.append(True))
@@ -100,11 +109,11 @@ def test_post_roll_requires_new_narration_and_never_repeats(monkeypatch, case):
                         lambda _: case == "pending" and len(count) > 9)
     monkeypatch.setattr(mirror.event_handling, "check_continue_visible", lambda _: case == "continue")
     monkeypatch.setattr(mirror.event_handling, "completed_roll", roll)
-    monkeypatch.setattr(mirror.event_handling, "rabbit_story", story)
+    monkeypatch.setattr(mirror.event_handling, "new_roll_story", story)
     monkeypatch.setattr(mirror.event_handling, "check_question", lambda _: None)
     monkeypatch.setattr(run, "_is_event_skip_button_active", lambda *a: case == "paused" and len(count) > 9)
     run.event_handling()
-    expected = 0 if case == "not_selected" else 2 if case == "ok" else 1
+    expected = 0 if case == "not_selected" else 2 if case in ("ok", "late", "bones") else 1
     assert len(clicks) == expected
     assert all(kw == {"coordinate": (35, 315), "times": 1} for _, kw in clicks)
 
@@ -154,3 +163,47 @@ def test_chicken_debate_needs_full_page_cue_and_two_moving_regions(monkeypatch, 
     second = Events.check_question(Image.fromarray(f))
     assert second is not None
     assert Events.question_advanced(first, second) is (case == "ok")
+
+@pytest.mark.parametrize("threshold", ["11", "22"])
+@pytest.mark.parametrize("issue", [
+    "ok", "background", "stale", "one_change", "partial", "mismatched", "faded", "active_skip", "unknown",
+    "other_size", "weak", "extra", "missing_line",
+])
+def test_result_story_needs_new_ink_and_complete_matching_lines(monkeypatch, threshold, issue):
+    from module.ocr import ocr
+
+    old = np.zeros((1440, 2560), dtype=np.uint8)
+    old[207:504, 1450:2310] = 170
+    if issue == "background":
+        old[796:840, 817:1112] = 198
+    new = old.copy()
+    new[678:705, 161:735:2] = 200
+    if threshold == "22":
+        new[723:752, 201:1118:2] = 200
+    if issue == "active_skip":
+        new[1279:1300, 2200:2300] = 192
+    if issue == "stale":
+        old = new.copy()
+    if issue == "faded":
+        new[207:504, 1450:2310] = 98
+    if issue == "one_change":
+        old[:, 480:] = new[:, 480:]
+    if issue == "missing_line":
+        new[675:786, 480:] = 0
+    rabbit = ["这是只兔子。它那长长的耳朵证实了这点。"]
+    bones = ["在骨头碎片之间找到了仿佛在与我沟通的骨头。", "我无法确定这是否就",
+             "是我所寻觅之物。或许我只是随意为那之间的某具白骨赋予了意义。"]
+    words = rabbit if (threshold == "11") != (issue == "mismatched") else bones
+    if issue == "extra":
+        words += ["确认"]
+    if issue == "partial":
+        words[-1] = words[-1][:-2]
+    scores = [.99] * len(words)
+    if issue == "weak":
+        scores[-1] = .92
+    monkeypatch.setattr(ocr, "run", lambda _: SimpleNamespace(txts=words, scores=scores))
+    before = Image.fromarray(old)
+    if issue == "other_size":
+        before = before.resize((1280, 720))
+    assert Events.new_roll_story(before, Image.fromarray(new), "10" if issue == "unknown" else threshold) is (
+        issue in ("ok", "background"))

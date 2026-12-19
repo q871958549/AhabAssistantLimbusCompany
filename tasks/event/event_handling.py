@@ -417,31 +417,48 @@ class EventHandling:
         return (*identity, (timer.copy(), lamp.copy()))
 
     @staticmethod
-    def rabbit_story(image):
-        """A second narration after the check. None is unreadable, False
-        means a visibly empty story area before the first advance.
-        """
+    def new_roll_story(before, image, threshold: str) -> bool:
+        """Check newly printed text, not the brightness of the old illustration."""
         from module.ocr import ocr
 
-        if not isinstance(image, Image.Image) or image.height < 720 or abs(image.width / image.height - 16/9) > .02:
-            return None
+        if (threshold not in ("11", "22") or not isinstance(image, Image.Image)
+                or not isinstance(before, Image.Image) or before.size != image.size
+                or image.height < 720 or abs(image.width / image.height - 16/9) > .02):
+            return False
         scale = image.height / 1440
 
-        def crop(*box):
-            return np.asarray(image.crop(tuple(round(v*scale) for v in box)).convert("L"))
+        def crop(frame, *box):
+            return np.asarray(frame.crop(tuple(round(v*scale) for v in box)).convert("L"))
 
-        if (crop(22, 298, 71, 348).max() >= 20 or crop(2090, 1230, 2430, 1345).max() > 140
-                or not EventHandling._lit_question_card(np.asarray(image), scale)):
-            return None
-        story = crop(129, 645, 1313, 876)
-        if (story > 158).mean() < .001:
-            return False
+        for frame in (before, image):
+            if (crop(frame, 22, 298, 71, 348).max() >= 20 or crop(frame, 2090, 1230, 2430, 1345).max() > 140
+                    or not EventHandling._lit_question_card(np.asarray(frame), scale)):
+                return False
+        # A bright background outside the text used to veto the entire page.
+        # Require new strokes across the line, including the second row for bones.
+        strips = [(150, 673, 425, 713), (508, 673, 748, 713)]
+        if threshold == "22":
+            strips.append((180, 720, 1090, 760))
+        for strip in strips:
+            ink = crop(image, *strip) > 158
+            if ink.mean() < .08 or (crop(before, *strip)[ink] < 120).mean() < .65:
+                return False
+
+        # At 1080p the first two fragments can overlap by one character.
+        if threshold == "22" and image.height == 1080:
+            story = np.asarray(image.convert("L").resize((2560, 1440)).crop((129, 645, 1313, 876)))
+        else:
+            story = crop(image, 129, 645, 1313, 876)
         lines = ocr.run(story)
-        if (lines.txts is None or lines.scores is None or len(lines.txts) != 1 or len(lines.scores) != 1
-                or not .95 <= float(lines.scores[0]) <= 1
-                or lines.txts[0] not in ("这是只兔子。它那长长的耳朵证实了这点。", "这是只免子。它那长长的耳朵证实了这点。")):
-            return None
-        return True
+        if (lines.txts is None or lines.scores is None or len(lines.txts) != len(lines.scores)
+                or not all(.95 <= float(score) <= 1 for score in lines.scores)):
+            return False
+        if threshold == "11":
+            return len(lines.txts) == 1 and lines.txts[0] in (
+                "这是只兔子。它那长长的耳朵证实了这点。", "这是只免子。它那长长的耳朵证实了这点。")
+        return len(lines.txts) in (2, 3) and "".join(lines.txts) == (
+            "在骨头碎片之间找到了仿佛在与我沟通的骨头。我无法确定这是否就是我所寻觅之物。"
+            "或许我只是随意为那之间的某具白骨赋予了意义。")
 
     @classmethod
     def _sloth_envy_question(cls, result, frame, scale):
