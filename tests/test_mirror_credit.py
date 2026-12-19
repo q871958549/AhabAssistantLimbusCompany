@@ -915,6 +915,53 @@ def test_threshold_crossing_can_only_request_live_opening_checks(request, monkey
 
 
 @pytest.mark.parametrize("case", [
+    "missing", "different", "weak", "duplicate", "other_cost", "weak_crop", "extra",
+    "no_button", "changed", "symlink", "small", "incomplete",
+])
+def test_missing_price_needs_two_unambiguous_offer_crops(pair, monkeypatch, case):
+    from scripts.ops import inspect_screen
+
+    run, following, images, window, state = pair
+    summary = _threshold_receipts(run, run, images, start=1025, delta=136)
+    offer = run / "reward_offer.png"
+    items = images[offer][0]
+    price = items.pop()
+    if case == "different":
+        items.append(dict(price, text="-4"))
+    if case == "weak":
+        items.append(dict(price, score=.4, text="-6"))
+    if case == "duplicate":
+        items.extend([price, price])
+    if case != "small":
+        Image.new("L", (2560, 1440)).save(offer)
+    if case == "symlink":
+        offer.symlink_to(offer.rename(run / "elsewhere.png"))
+    os.utime(offer, (607, 607))
+    if case == "incomplete":
+        images[run / "reward_pending_total.png"][0][4]["text"] = "97%"
+
+    def recognize(image, *, quiet):
+        if image.width > 200:
+            return ([dict(text="领取", score=.99)] if case != "no_button" else []) + [price]
+        if case == "changed":
+            offer.write_bytes(b"other")
+        if case == "extra":
+            return [price, dict(price, text="-4", score=.55)]
+        return [dict(price, text="-3" if case == "other_cost" else "-5", score=.89 if case == "weak_crop" else .96)]
+
+    monkeypatch.setattr(inspect_screen, "_run_ocr_on_image", recognize)
+    monkeypatch.setattr(farm.recovery, "current_game_start", lambda: 50)
+    assert farm.next_launch(summary, run_dir=run) == (("endless_15f", 2) if case == "missing" else ("farm_hard", 1))
+    assert summary == read_json(run / "cycle_summary.json") and not state.exists()
+    if case == "missing":
+        assert credit.farm_credit(run, following, window, state) is None
+        images[following / "starlight_entry.png"] = _start(1161)
+        write_json(following / "cycle_summary.json", dict(read_json(following / "cycle_summary.json"),
+                                                          entry_starlight=1161))
+        assert credit.farm_credit(run, following, window, state) == 136
+
+
+@pytest.mark.parametrize("case", [
     "ok", "zero", "plain", "wrong_total", "partial", "different_offer", "conflict", "weak_delta",
     "wrong_floor", "modal", "duplicate", "comma", "old", "late", "weak", "missing", "changed", "unpaid",
 ])

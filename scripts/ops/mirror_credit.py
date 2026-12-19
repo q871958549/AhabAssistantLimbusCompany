@@ -192,7 +192,7 @@ def farm_debit_candidate(summary):
             and before - after == 5 and after >= 10)
 
 
-def _offer_region(path, box):
+def _offer_region(path, box, *, strict=False):
     from scripts.ops.inspect_screen import _run_ocr_on_image
 
     with Image.open(path) as image:
@@ -200,8 +200,24 @@ def _offer_region(path, box):
         if image.height < 720 or abs(image.width / image.height - 16/9) > .02:
             return []
         region = image.crop(tuple(round(v * scale) for v in box))
-        return [i["text"].replace(" ", "").replace("−", "-")
-                for i in _run_ocr_on_image(region, quiet=False) if .90 <= (i.get("score") or 0) <= 1]
+        items = _run_ocr_on_image(region, quiet=False)
+        words = [i["text"].replace(" ", "").replace("−", "-")
+                 for i in items if .90 <= (i.get("score") or 0) <= 1]
+        return [] if strict and len(words) != len(items) else words
+
+
+def _claim_price(path, page, cost):
+    """Only fill an absent five-module quote. Never override weak or conflicting text."""
+    if _field(page, 1723, 1090, 90, 40) != "领取":
+        return False
+    if _field(page, 1938, 1090, 50, 40) == str(-cost):
+        return True
+    items, (w, h) = page
+    if (cost != 5 or path.is_symlink()
+            or any(abs(i["cx"] * 2560 / w - 1938) < 50 and abs(i["cy"] * 1440 / h - 1090) < 40 for i in items)):
+        return False
+    return (sorted(_offer_region(path, (1530, 1030, 2010, 1150), strict=True)) == ["-5", "领取"]
+            and _offer_region(path, (1890, 1030, 1999, 1155), strict=True) == ["-5"])
 
 
 def _debit_origin(run, summary):
@@ -883,8 +899,7 @@ def check_full_boost_candidate(run, summary, session_start):
         offer = _ocr(paths[1])
         return (_field(offer, 994, 872, 90, 30) == "星芒"
                 and _field(offer, 994, 940, 90, 28) in (str(int(delta)), f"{int(delta):+d}")
-                and _field(offer, 1723, 1090, 90, 40) == "领取"
-                and _field(offer, 1938, 1090, 50, 40) == "-5"
+                and _claim_price(paths[1], offer, 5)
                 and _archived_opening(paths[0], _ocr(paths[0]), start)
                 and stamps == [_digest(p) for p in paths] and read_json(path) == summary)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError) as exc:
@@ -990,8 +1005,7 @@ def verified_farm_interval(run, following, window, state, *, save=False, earlier
                 and _receipt_dialog(*award, pending_total=True)
                 and _field(offer, 994, 872, 90, 30) == "星芒"
                 and _field(offer, 994, 940, 90, 28) in (str(delta), f"{delta:+d}")
-                and _field(offer, 1723, 1090, 90, 40) == "领取"
-                and _field(offer, 1938, 1090, 50, 40) == str(-cost)):
+                and _claim_price(paths[1], offer, cost)):
             return None
         if proof["hashes"] != [_digest(p) for p in paths]:
             return None
