@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -33,6 +34,63 @@ def capacity() -> dict:
     return _local_command("agy-quota", ["--dispatch-json", "--refresh"], 20)
 
 
+def battle_postmortem(run_dir: Path) -> dict:
+    """Read a finished, local, battle-only review. Never request inference or accept a settlement here."""
+    from module.expert.local_coach import LocalCoach
+    from scripts.ops.mirror_credit import explicit_defeat
+    from scripts.ops.mirror_recovery import loss_candidate
+
+    if (not re.fullmatch(r"run_\d{8}_\d{6}", run_dir.name)
+            or run_dir.parts[-4:-1] != ("logs", "ops", "mirror_loop") or not run_dir.is_absolute()):
+        return {}
+    summary, report, md, log = [run_dir / name for name in (
+        "cycle_summary.json", "cycle_review.json", "postmortem.md", "postmortem.log")]
+    try:
+        if any(p.is_symlink() or not p.is_file() or p.resolve() != p for p in (summary, report, md, log)):
+            return {}
+        saved, review = read_json(summary), read_json(report)
+        if (saved.get("mode") != "endless_15f" or not loss_candidate(saved)
+                or len(saved["battle_events"]) != 1 or saved["floor_decisions"] != [] or review["decisions"] != []
+                or review["run"] != run_dir.name or any(review[k] != saved[k] for k in ("mode", "outcome", "max_floor", "team"))):
+            return {}
+        fight = saved["battle_events"][0]
+        if (not explicit_defeat(fight, saved["max_floor"]) or any(
+                review["slowest_battle"][k] != fight[k] for k in ("floor", "elapsed_sec", "verified_advances", "last_wave_turn"))):
+            return {}
+
+        # Only a local, parsed and applied proposal can supply the analysis.
+        # The controller's caller still checks the digest, locks, lobby and two empty menus.
+        model = "qwen4-35b-a3b-think"
+        folder = run_dir.parents[3] / "recordings/proposals/applied"
+        line = log.read_text(encoding="utf-8").strip()
+        accepted = re.fullmatch(
+            rf"\[POSTMORTEM\] status=ok run_dir={re.escape(str(run_dir))} model={model} "
+            r"endpoint=http://127\.0\.0\.1:7842/v1 dry_run=False parsed=True gate=applied:v\d+ "
+            rf"latency_s=\d+\.\d+ proposal={re.escape(str(folder))}/(\d{{8}}_\d{{6}})_{run_dir.name}\.json", line)
+        if not accepted:
+            return {}
+        proposal = folder / f"{accepted[1]}_{run_dir.name}.json"
+        if (not proposal.is_file() or proposal.is_symlink() or proposal.resolve() != proposal
+                or not summary.stat().st_mtime <= proposal.stat().st_mtime <= md.stat().st_mtime <= log.stat().st_mtime):
+            return {}
+        data = read_json(proposal)
+        diagnosis = data.get("diagnosis")
+        if (data["run_id"] != run_dir.name or data["run_dir"] != str(run_dir) or data["model"] != model
+                or any(data[k] != saved[k] for k in ("mode", "outcome", "max_floor"))
+                or not isinstance(diagnosis, str) or not diagnosis.strip()
+                or LocalCoach._render_postmortem_md(data, run_dir, folder.parent/proposal.name) != md.read_text(encoding="utf-8")):
+            return {}
+        roster = fight["wave_rosters"]
+        first, last = roster[0]["first_visible"], roster[-1]["last_visible"]
+        facts = (f"首条在场记录 {first} 人，末条 {last} 人，不能据此推断原始编队人数或阵亡数。"
+                 f"实际核实 {fight['verified_advances']} 次推进，战败后模块未变。")
+        return dict(source="postmortem", model=model, proposal=proposal.name, mode="local",
+                    summary_digest=hashlib.sha256(json.dumps(saved, sort_keys=True).encode()).hexdigest(),
+                    analysis=f"{facts}\n本地逐局复盘推测，人数以实测为准。\n{diagnosis[:500]}")
+    except (KeyError, ValueError, TypeError, IndexError, AttributeError, OSError, RuntimeError, OverflowError):
+        return {}
+
+
 def local_review(run_dir: Path, bundle: Path, resources: dict) -> dict:
     """Cache successful local work across quota waits. Keep generated text advisory."""
     path = bundle.with_name("local-review.json")
@@ -42,11 +100,20 @@ def local_review(run_dir: Path, bundle: Path, resources: dict) -> dict:
     attempts = int(previous.get("model_attempts", 0))
     completed = (previous.get("mode") in LOCAL_REVIEW_MODES
                  and bool(str(previous.get("analysis") or "").strip()))
-    if completed or attempts >= 2:
-        return previous
-    # Only this bounded diagnostic can use the lower-memory short-text route.
     capacity_info = resources.get("local_short_text") or resources.get("local") or {}
     ready = capacity_info.get("ready") is True
+    cached = previous.get("source") == "postmortem"
+    if cached or (previous.get("mode") == "deterministic" and not ready and not attempts):
+        evidence = battle_postmortem(run_dir)
+        if evidence or cached:
+            bound = dict(run=run_dir.name, model_attempts=attempts,
+                         capacity_deferrals=int(previous.get("capacity_deferrals", 0)), digest=previous.get("digest", ""))
+            bound.update(evidence or dict(mode="deterministic", analysis=""))
+            if bound != previous:
+                write_json(path, bound)
+            return bound
+    if completed or attempts >= 2:
+        return previous
     if previous and not ready:
         return previous
     args = ["--run-dir", str(run_dir), "--log", str(run_dir.with_suffix(".log")), "--json"]

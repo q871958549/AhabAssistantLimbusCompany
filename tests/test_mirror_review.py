@@ -3848,3 +3848,81 @@ def test_confirmed_clash_card_does_not_reopen_an_empty_wheel(monkeypatch, tracke
     eb.run_extreme_battle(12, config=eb.ExtremeBattleConfig(enable_post_p_tactics=False))
     assert wheels == ([] if case == "critical" else [None, (1250,)] if case in {"eligible", "changed"} else [None])
     assert len(defenses) == int(case in {"none", "critical"})
+
+
+@pytest.mark.parametrize("fault", ["ok", "other", "malformed", "dry", "remote", "stale", "different", "paid",
+                                   "wrong_model", "missing", "unbound", "symlink", "no_text", "pending", "shop",
+                                   "changed", "timeout", "other_segment", "wrong_mode", "not_ready", "other_report"])
+def test_busy_worker_reuses_only_same_local_postmortem_without_new_inference(tmp_path, monkeypatch, fault):
+    import time
+
+    from module.expert.local_coach import LocalCoach
+
+    run = tmp_path / "logs/ops/mirror_loop/run_20261220_155354"
+    run.mkdir(parents=True)
+    bundle = run.parent / "handoff_20261220_160712_1974501/bundle.md"
+    bundle.parent.mkdir()
+    bundle.touch()
+    loss = "hopeless_forfeit_failed"
+    event = dict(floor=12, outcome="defeat", stalled=False, battle_restarts=0, last_restart_from=None,
+                 deadline_reached=fault == "timeout", fallback_recovered=False, exit_scene=None, verified_advances=5,
+                 attempt_advances=5, last_wave_turn=[1, 1, 6], last_advance_age_sec=60,
+                 hard_limit_remaining_sec=68, deadline_kind=None, elapsed_sec=617.44,
+                 wave_rosters=[dict(attempt=1, wave=1, first_turn=1, first_visible=7, last_turn=6, last_visible=2)])
+    summary = dict(mode="endless_15f", team=2, max_floor=12, modules_before=94, modules_after=89 if fault=="paid" else 94,
+                   starlight_preset="full_3", entry_starlight=1311, outcome=loss,
+                   telemetry=dict(defeats=1, hopeless_aborts=0), battle_events=[event],
+                   floor_decisions=[dict(floor=12)] if fault == "shop" else [])
+    if fault == "pending":
+        summary["outcome"] = "running"
+    review.write_json(run/"cycle_summary.json", summary)
+    review.write_json(run/"cycle_review.json", dict(run=run.name if fault != "other_report" else "other",
+                      outcome=loss, mode="endless_15f", team=2, max_floor=12, decisions=[],
+                      slowest_battle=dict(floor=12, elapsed_sec=617.44, last_wave_turn=[1, 1, 6], verified_advances=5)))
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    link = tmp_path / "recordings/proposals/applied" / f"{stamp}_{run.name}.json"
+    link.parent.mkdir(parents=True)
+    model = "qwen4-35b-a3b-think"
+    row = dict(run_dir=str(run), run_id=run.name if fault != "other" else "other", outcome=loss,
+               mode="farm_hard" if fault == "wrong_mode" else "endless_15f", max_floor=12, model=model,
+               diagnosis="本局需要复核攻击等级。" if fault != "no_text" else "",
+               verified_notes=["- 战损观测覆盖 0/1 场。"], created_at=time.strftime("%Y-%m-%d %H:%M:%S"))
+    if fault == "other_segment":
+        row["run_dir"] = str(tmp_path / run.name)
+    if fault == "wrong_model":
+        row["model"] = "other"
+    review.write_json(link, row)
+    if fault == "symlink":
+        link.symlink_to(link.rename(link.with_suffix(".copy")))
+    if fault == "missing":
+        link.unlink()
+    if fault == "stale":
+        os.utime(link, (50, 50))
+    (run/"postmortem.md").write_text(LocalCoach._render_postmortem_md(row, run, link.parent.parent/link.name)
+                                      if fault != "different" else "mismatch")
+    text = (f"[POSTMORTEM] status=ok run_dir={run} model={model} endpoint=http://127.0.0.1:7842/v1 "
+            f"dry_run=False parsed=True gate=applied:v22 latency_s=42.449 proposal={link}")
+    for name, old, new in (("dry", "dry_run=False", "dry_run=True"), ("remote", "127.0.0.1", "example.com"),
+                           ("malformed", "parsed=True", "parsed=False"), ("unbound", "applied:v22", "rejected")):
+        if name == fault:
+            text = text.replace(old, new)
+    (run/"postmortem.log").write_text(text+"\n")
+    path = bundle.with_name("local-review.json")
+    previous = dict(mode="deterministic", analysis="", run=run.name, digest="战后回合", model_attempts=0)
+    review.write_json(path, previous)
+    monkeypatch.setattr(review, "_local_command", lambda *a: pytest.fail("must not start another model"))
+    ready = {"local_short_text": {"ready": False, "reason": "前台忙"}}
+    if fault == "not_ready":
+        (run/"postmortem.log").unlink()
+    result = review.local_review(run, bundle, ready)
+    if fault not in ("ok", "changed"):
+        assert result == previous and not loop._triage_digest(result, run.name)
+        return
+    assert result["source"] == "postmortem" and result["model_attempts"] == 0 and result["model"] == model
+    assert row["diagnosis"] in result["analysis"] and "7" in result["analysis"] and "2" in result["analysis"]
+    assert result["digest"] == previous["digest"] and loop._triage_digest(result, run.name)
+    if fault == "changed":
+        link.write_text("{}")
+        assert not loop._triage_digest(review.local_review(run, bundle, ready), run.name)
+    else:
+        assert review.local_review(run, bundle, ready) == result == review.read_json(path)

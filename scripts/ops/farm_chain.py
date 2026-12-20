@@ -242,6 +242,10 @@ def start_after_push(state, bundle):
             and not confirmed_push_clear(source, summary, recovery.current_game_start())):
         return False
     local = read_json(bundle.with_name("local-review.json"))
+    if local.get("source") == "postmortem":
+        evidence = loop.review.battle_postmortem(source)
+        if not evidence or any(local.get(k) != v for k, v in evidence.items()):
+            return False
     if (loop._triage_digest(local, source.name) != state["triage_digest"]
             or not review_cycle(source, summary, reuse=True)):
         return False

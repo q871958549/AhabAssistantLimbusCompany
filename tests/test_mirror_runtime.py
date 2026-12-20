@@ -3880,6 +3880,7 @@ def test_verified_high_balance_probe_is_not_a_farm_attempt(monkeypatch, tmp_path
 @pytest.mark.parametrize("clear", [True, False])
 @pytest.mark.parametrize("condition", [
     "ok", "changed", "remote", "busy", "wrong_game", "pending", "modal", "no_unit", "rejected", "timeout",
+    "missing_postmortem",
 ])
 def test_reviewed_push_handoff_is_exclusive_and_pauses_before_launch(tmp_path, monkeypatch, condition, clear):
     import subprocess
@@ -3892,6 +3893,8 @@ def test_reviewed_push_handoff_is_exclusive_and_pauses_before_launch(tmp_path, m
     monkeypatch.setattr(farm, "confirmed_push_clear", lambda p, s, t: clear and p == run)
     monkeypatch.setattr(recovery, "current_game_start", lambda: 1)
     local = dict(run=run.name, mode="local", analysis="review")
+    if condition == "missing_postmortem":
+        local["source"] = "postmortem"
     write_json(bundle.with_name("local-review.json"), local)
     state = dict(phase="WAIT_RESOURCES", ticket="ticket", run_dir=str(run), wait_reason="no route",
                  triage_digest=loop._triage_digest(local, run.name), last_bundle=str(bundle))
