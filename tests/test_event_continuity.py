@@ -665,3 +665,45 @@ def test_rose_prompt_follows_only_the_matching_narration(monkeypatch, case):
     run.event_handling()
     expected = [8, 13] if case in {"rose", "short"} else [8]
     assert clicks == [(n, {"coordinate": (35, 315), "times": 1}) for n in expected]
+
+
+@pytest.mark.parametrize("height", [720, 1080, 1440])
+@pytest.mark.parametrize("case", [
+    "ok", "typo", "weak", "wrong_title", "mismatch", "split", "other", "extra", "bad_rec", "dim", "frozen",
+])
+def test_single_envy_requires_exact_independent_heading_and_live_clock(monkeypatch, height, case):
+    from module.ocr import ocr
+
+    scale = height / 1440
+    image = np.zeros((height, round(2560*scale)), np.uint8)
+    image[round(325*scale):round(460*scale), round(1490*scale):round(2250*scale)] = 85 if case == "dim" else 172
+    title, affinity = "让哪位罪人上前？", "嫉妒有利"
+    reads = []
+
+    def read(area):
+        w = area.shape[1]
+        if w == round(2310*scale)-round(1450*scale):
+            words = ["嫉炉有利" if case == "other" else affinity, "让哪位罪人止前？" if case == "typo" else title]
+            if case == "extra":
+                words.insert(0, "新消息")
+            return SimpleNamespace(txts=words, scores=[.99]*(len(words)-1)+[.943])
+        if w == round(2150*scale)-round(1630*scale):
+            return _read("让哪位罪人止前？" if case == "wrong_title" else title)
+        if w == round(1264*scale)-round(1176*scale):
+            return _read("RE" if case == "bad_rec" else "REC")
+        reads.append(w)
+        if case == "split":
+            return SimpleNamespace(txts=(affinity, "其他"), scores=(.99, .99))
+        return SimpleNamespace(txts=("色欲有利" if case == "mismatch" else affinity,),
+                               scores=(.92 if case == "weak" else .99,))
+
+    monkeypatch.setattr(ocr, "run", read)
+    times = iter([2281, 2281 if case == "frozen" else 2293])
+    monkeypatch.setattr(Events, "intro_clock", lambda _: next(times))
+    pair = [Events.check_question(Image.fromarray(image)) for _ in range(2)]
+    if case in ("ok", "typo", "frozen"):
+        assert pair[0] == (title, affinity, 2281)
+        assert Events.question_advanced(*pair) is (case != "frozen")
+        assert len(reads) == 2
+    else:
+        assert pair == [None, None]

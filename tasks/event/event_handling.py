@@ -267,15 +267,22 @@ class EventHandling:
                 clock = cls.intro_clock(screenshot)
                 return ("让哪位罪人上前？", affinity, clock) if clock is not None else None
             if question in ("让哪位罪人上前？", "让哪位罪人止前？"):
-                if (len(words) != 2 or not .90 <= float(scores[-1]) <= 1
-                        or not re.fullmatch("[一-鿿]?色[欲饮]有利", affinity.replace(" ", ""))):
+                if len(words) != 2 or not .90 <= float(scores[-1]) <= 1:
                     return None
-                # The single icon shifts the name. Both the title and the
-                # printed affinity must be legible away from the icon.
-                if not cls._single_affinity_heading(frame, scale):
+                # The same question has separate single-affinity pages. Never
+                # infer the name from the title, or strip part of a pair.
+                if affinity == "嫉妒有利":
+                    if not .95 <= float(scores[0]) <= 1 or not cls._lit_question_card(frame, scale):
+                        return None
+                    single = affinity
+                elif re.fullmatch("[一-鿿]?色[欲饮]有利", affinity.replace(" ", "")):
+                    single = "色欲有利"
+                else:
+                    return None
+                if not cls._single_affinity_heading(frame, scale, single=single):
                     return None
                 clock = cls.intro_clock(screenshot)
-                return ("让哪位罪人上前？", "色欲有利", clock) if clock is not None else None
+                return ("让哪位罪人上前？", single, clock) if clock is not None else None
             mansion = question == "应该让谁完成？"
             if not affinity.endswith("有利") or not .90 <= float(scores[-1]) <= 1:
                 return None
@@ -940,7 +947,7 @@ class EventHandling:
                 and cls._recording_changed(before, after))
 
     @staticmethod
-    def _single_affinity_heading(frame, scale, *, child=False, needle=False):
+    def _single_affinity_heading(frame, scale, *, child=False, needle=False, single="色欲有利"):
         from module.ocr import ocr
 
         # The English line can be split at spaces. Require every fragment,
@@ -949,10 +956,18 @@ class EventHandling:
             (1630, 325, 2150, 460), "让哪位罪人上前？", 1, .95)
         if needle:
             title = ((1580, 325, 2180, 460), EventHandling.NEEDLE_QUESTION[0], 1, .95)
-        pair = ((1810, 245, 2055, 349), "傲慢有利" if child else "色欲有利", 1, .95)
-        for box, expected, limit, confidence in (title, pair):
+        envy = single == "嫉妒有利"
+        small = envy and scale == .5
+        pair_box = (1806, 225, 2035, 364) if small else (1810, 245, 2055, 349)
+        fields = [title, (pair_box, "傲慢有利" if child else single, 1, .95)]
+        if envy:
+            fields.append(((1176, 235, 1264, 324), "REC", 1, .95))
+        for box, expected, limit, confidence in fields:
             x1, y1, x2, y2 = (round(x*scale) for x in box)
-            read = ocr.run(frame[y1:y2, x1:x2])
+            patch = frame[y1:y2, x1:x2]
+            if small and box == pair_box:
+                patch = cv2.resize(patch, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
+            read = ocr.run(patch)
             if (read.txts is None or read.scores is None or not 1 <= len(read.txts) == len(read.scores) <= limit
                     or not all(confidence <= float(score) <= 1 for score in read.scores)
                     or "".join(map(str, read.txts)).replace(" ", "").replace("?", "？") != expected):
