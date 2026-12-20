@@ -64,8 +64,8 @@ def test_short_farm_budget_keeps_useful_rolls():
 def test_farm_v2_is_separate_in_net_rate():
     from scripts.ops.mirror_validation import _strategy
 
-    current = dict(mode="farm_hard", team=1, farm_policy="dual-v2", starlight_preset="value")
-    assert _strategy(current)["farm_policy"] == "dual-v2"
+    current = dict(mode="farm_hard", team=1, farm_policy="dual-v3", starlight_preset="value")
+    assert _strategy(current)["farm_policy"] == "dual-v3"
     assert "farm_policy" not in _strategy({"starlight_preset": "value"})
 
 
@@ -104,3 +104,81 @@ def test_verified_recipe_budget_and_old_memory(monkeypatch, tmp_path, case):
             if "时间杀人" in rule["keyword"]:
                 rule["lethal_unbreakable"] = True
     assert (adv.choose_theme_pack(9, True, names, [-3, -5, -5, -5, -5], 3) == (1, False)) == (case == "normal")
+
+
+def test_two_pick_recipe_limits_and_tied_material():
+    from module.expert.hard_farm import prefer_material, prefer_pair
+
+    offers = [
+        dict(index=i, gift_name=n, net_score=s, threat_penalty=v)
+        for i, (n, s, v) in enumerate([("夜视镜", 20, 2), ("金瓮", 18, 1), ("震荡手环", 13, 1), ("仿造发电机", 8, 2)])
+    ]
+    costs = [[i, j, 0] for i in range(4) for j in range(i + 1, 4)]
+    assert prefer_pair(offers, costs, ["黏性淤浆"], noir=True)[0][1]["index"] == 2
+    assert prefer_pair(offers, costs, [], noir=True) is None
+    assert prefer_pair(offers, [], ["黏性淤浆"], noir=True) is None
+    costs[1][-1] = costs[3][-1] = 2
+    assert prefer_pair(offers, costs, ["黏性淤浆"], noir=True) is None
+    costs[1][-1] = costs[3][-1] = 0
+    offers[2]["threat_penalty"] = 3
+    assert prefer_pair(offers, costs, ["黏性淤浆"], noir=True) is None
+    tied = [
+        dict(index=i, gift_name=name, net_score=16, threat_penalty=0)
+        for i, name in enumerate(("熔化的石蜡", "黏性淤浆", "绿光果实"))
+    ]
+    assert prefer_material(tied, [], noir=True)[0]["index"] == 1
+    assert prefer_material(tied, ["黏性淤浆"], noir=True) == tied
+
+
+def test_farm_rates_are_per_verified_run_not_last_map(monkeypatch):
+    from scripts.ops.mirror_validation import _interval_run
+
+    row = dict(source="a", run="b", opened=60, reopened=4560, delta=125, team=2)
+    assert _interval_run(row)["net_starlight_per_hour"] == 100.0
+
+
+def test_badge_matched_pack_icons_and_secondary_machine_gaps(monkeypatch):
+    import numpy as np
+
+    from module.expert.gift_routes import missing_pack_materials
+    from tasks.mirror import pack_rewards as vision
+
+    signatures = {
+        "震荡手环": ("tremor", 0x7a1bc05a0e9a41ca5f478e73f23b851ce0d6),
+        "简历": ("charge", 0x2d7af57e9a9231e2026461fef05468c7d708),
+        "避雷针": ("charge", 0xe0ff1fd4bac11240d464bc23cd37cc3644ba),
+    }
+    art = np.random.default_rng(123).integers(0, 255, (64, 64), dtype=np.uint8)
+    for name, (system, signature) in signatures.items():
+        monkeypatch.setattr(vision, "_art_hash", lambda _, key=signature: key)
+        assert vision._ingredient(system, art) == name
+        assert vision._ingredient("bleed", art) is None
+    lane = [[{"system": system, "owned": False, "ingredient": n}] for n, (system, _) in signatures.items()]
+    owned = ["避雷针", "绝缘子"]
+    assert missing_pack_materials(owned, lane, noir=True) == [["震荡手环"], [], []]
+    assert missing_pack_materials(owned, lane, noir=True, farm=True) == [["震荡手环"], ["简历"], []]
+    for history in [[], ["避雷针"], owned + ["第一类永动机"], owned + ["第五类永动机"], owned + ["护腕", "物理屏蔽力场"]]:
+        assert missing_pack_materials(history, lane, farm=True) == [[], [], []]
+
+
+def test_downpour_needs_exact_pierce_ingredient_and_does_not_redirect_normal_search():
+    from module.expert.gift_routes import missing_pack_materials, refresh_order
+
+    rewards = [[dict(ingredient=name, system=system, owned=owned)] for name, system, owned in [
+        ("黏性淤浆", "pierce", False), ("黏性淤浆", "tremor", False), ("黏性淤浆", "pierce", True),
+        ("夜视镜", "pierce", False), ("震荡手环", "tremor", False)]]
+    assert missing_pack_materials(["震荡手环"], rewards, noir=True) == [["黏性淤浆"], [], [], [], []]
+    for history in [["黏性淤浆", "震荡手环"], ["暴雨"]]:
+        assert missing_pack_materials(history, rewards, noir=True) == [[]] * 5
+    assert missing_pack_materials([], rewards, noir=False) == [[]] * 5
+    assert "pierce" not in refresh_order(["震荡手环"], 4, None, noir=True)
+
+
+def test_farm_never_adds_a_spike_or_pays_for_a_redundant_machine():
+    from module.expert.hard_farm import prefer_pair, shop_plan
+
+    offers = [dict(index=i, gift_name=n, net_score=20, threat_penalty=v)
+              for i, (n, v) in enumerate([("夜视镜", 4), ("金瓮", 4), ("震荡手环", 6), ("仿造发电机", 0)])]
+    costs = [[i, j, 0] for i in range(4) for j in range(i + 1, 4)]
+    assert prefer_pair(offers, costs, ["黏性淤浆"], noir=True) is None
+    assert not shop_plan(5, ["第一类永动机", "暴雨", "避雷针", "简历"], noir=True).one_away

@@ -810,7 +810,8 @@ def test_shop_recovery_credits_verified_reward_once_and_excludes_tail_from_rates
     assert window["recoveries"][0]["recovery_sec"] == 44
     interval, = window["verified_farm_sequences"]
     assert interval["resumed_settlements"] == 1 and interval["elapsed_sec"] == 562
-    assert interval["runs"] == [dict(source=source.name, run=run.name, team=2, elapsed_sec=562, net_starlight=100)]
+    assert interval["runs"] == [dict(source=source.name, run=run.name, team=2, elapsed_sec=562, net_starlight=100,
+                                      net_starlight_per_hour=round(3600 * 100 / 562, 2))]
     assert "entry_to_entry" not in a
     assert b["entry_to_entry"]["resumed_settlements"] == 1
     assert b["entry_to_entry"]["elapsed_sec"] == 562

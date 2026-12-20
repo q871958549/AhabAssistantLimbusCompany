@@ -241,8 +241,10 @@ def _same_farm_strategy(row, paths, index, strategy, size):
 
 
 def _interval_run(row):
+    elapsed = row["reopened"] - row["opened"]
     return dict(source=row["source"], run=row["run"], team=row["team"],
-                elapsed_sec=round(row["reopened"] - row["opened"], 2), net_starlight=row["delta"])
+                elapsed_sec=round(elapsed, 2), net_starlight=row["delta"],
+                net_starlight_per_hour=round(3600 * row["delta"] / elapsed, 2) if elapsed > 0 else None)
 
 
 def _entry_to_entry(intervals):

@@ -1397,7 +1397,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
     m.shop.hollow_farm = hollow
     if m.shop.farm_hard and not hollow:
         m.expert_advisor.dual_farm = True
-        profile["farm_policy"] = "dual-v2"
+        profile["farm_policy"] = "dual-v3"
     m.expert_advisor.hollow_farm = hollow
     m.managed_formation = not hollow
     if not hollow and m.shop.second_system and m.shop.second_system_setting == 1:

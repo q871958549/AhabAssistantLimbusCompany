@@ -348,12 +348,20 @@ class MirrorExpertAdvisor:
 
         if pick_count == 2:
             _best_trial_pair(result)
-        elif self.dual_farm and pick_count == 1 and self._dual_route() and 1 <= floor <= 4 and ranked_items:
-            from module.expert.hard_farm import prefer_material
+        if self.dual_farm and self._dual_route() and 1 <= floor <= 4 and ranked_items:
+            from module.expert.hard_farm import prefer_material, prefer_pair
 
-            adjusted = prefer_material(ranked_items, self.owned_gifts, noir=self.archetype == "charge")
-            if adjusted[0] != ranked_items[0]:
-                result.update(ranked=adjusted, recommended_index=adjusted[0]["index"], farm_choice="last_material")
+            noir_team = self.archetype == "charge"
+            if pick_count == 2:
+                option = prefer_pair(result["ranked"], result.get("pair_costs"), self.owned_gifts, noir=noir_team)
+                if option:
+                    pair, net = option
+                    result.update(ranked=pair, recommended_index=pair[0]["index"], pair_net_score=net,
+                                  farm_choice="recipe_pair")
+            elif pick_count == 1:
+                adjusted = prefer_material(ranked_items, self.owned_gifts, noir=noir_team)
+                if adjusted[0] != ranked_items[0]:
+                    result.update(ranked=adjusted, recommended_index=adjusted[0]["index"], farm_choice="recipe_material")
 
         ranked = result.get("ranked") or []
         ordered_indices = [int(item["index"]) for item in ranked if 0 <= int(item["index"]) < len(cards)]
@@ -456,7 +464,7 @@ class MirrorExpertAdvisor:
                 and secondary_reward_system == self.secondary_archetype):
             from module.expert.gift_routes import missing_pack_materials
 
-            missing = missing_pack_materials(self.owned_gifts, pack_rewards, noir=self.archetype == "charge")
+            missing = missing_pack_materials(self.owned_gifts, pack_rewards, noir=self.archetype == "charge", farm=True)
             for i, names in enumerate(missing):
                 rule = self._lookup_pack_rule(pack_names[i])
                 if (names and legacy_weights[i] in (-5, 0) and rule and rule.get("lethal_unbreakable") is False
@@ -622,7 +630,8 @@ class MirrorExpertAdvisor:
                 and len(pack_rewards) == len(pack_names) == 5):
             from module.expert.gift_routes import missing_pack_materials
 
-            materials = missing_pack_materials(self.owned_gifts, pack_rewards, noir=self.archetype == "charge")
+            materials = missing_pack_materials(self.owned_gifts, pack_rewards, noir=self.archetype == "charge",
+                                               farm=self.dual_farm and 1 <= resolved_floor <= 5)
             if not should_refresh and original == best_idx and not revive_cost and any(materials):
                 danger = {int(item["index"]): item.get("danger_penalty") for item in ranked}
                 baseline = safety_key((best_score, best_idx))

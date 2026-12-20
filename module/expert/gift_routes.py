@@ -86,11 +86,26 @@ def confirmed_keyword_roll(before: int | None, after: int | None, quote: int | N
             and before - after == quote and (quote > 0 or changed is True))
 
 
-def missing_pack_materials(observed: list[str], offers: list[list[dict]], *, noir: bool = False) -> list[list[str]]:
-    """Names on eligible cards are hints only. Never mutate the acquisition ledger."""
-    view = core_progress(observed, noir=noir)
+def material_targets(observed: list[str], *, noir: bool, farm: bool,
+                     finishing_only: bool = False) -> dict[str, set[str]]:
+    """Match the ingredient's own badge, which may differ from the output's."""
+    view = core_progress(observed, noir=noir, include_alternative=farm)
     systems = ("charge", "tremor") if noir else ("bleed", "charge")
     needed = {system: set(view[core]["unseen"]) for system, core in zip(systems, view)}
+    if finishing_only:
+        needed = {system: names if len(names) == 1 else set() for system, names in needed.items()}
+    if noir and "黏性淤浆" in needed["tremor"]:
+        needed["tremor"].remove("黏性淤浆")
+        needed["pierce"] = {"黏性淤浆"}
+    if (farm and len(view["第一类永动机"]["unseen"]) > 1 and len(view[CHARGE_ALTERNATIVE]["unseen"]) == 1):
+        needed["charge"].update(view[CHARGE_ALTERNATIVE]["unseen"])
+    return needed
+
+
+def missing_pack_materials(observed: list[str], offers: list[list[dict]], *, noir: bool = False,
+                           farm: bool = False) -> list[list[str]]:
+    """Names on eligible cards are hints only. Never mutate the acquisition ledger."""
+    needed = material_targets(observed, noir=noir, farm=farm)
     return [
         sorted({name for offer in lane if offer.get("owned") is False
                 and isinstance(name := offer.get("ingredient"), str)

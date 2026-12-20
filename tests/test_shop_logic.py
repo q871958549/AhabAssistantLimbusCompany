@@ -4646,3 +4646,196 @@ def test_wealth_does_not_trigger_blind_fifth_floor_rolls(monkeypatch):
     assert not [s for s in seen if "refresh" in s or "level_III_to_buy" in s]
     assert any("shop_bleed" in s for s in seen)
     assert any("shop_charge" in s for s in seen)
+
+
+@pytest.mark.parametrize("issue", [
+    "ok", "stale", "reversed", "extra", "missing", "dim", "wrong_shelf", "wrong_price", "new", "old", "low",
+    "blank", "other", "wrong_size", "changed",
+])
+def test_skill_quote_three_to_two_requires_both_whole_amounts(monkeypatch, tmp_path, issue):
+    mod, shop, auto, clicks, *_ = _load_in_shop(monkeypatch)
+    fields, _ = _two_skill_panels(shop, auto, monkeypatch, tmp_path)
+    title = "替换堂吉诃德的技能"
+    fields.update({(438, 206, 1090, 338): title, (932, 947, 1623, 1030): "是否消耗240经费进行技能替换？",
+                   (1935, 225, 2057, 325): {"blank": "", "other": "37", "stale": "320"}.get(issue, "32")})
+    data = np.zeros((1440, 2560), dtype=np.uint8)
+    for x, w in [(1998, 22), (2028, 23), (2057, 13), (2125, 23), (2153, 15)]:
+        data[254:305, x:x+w] = 50 if issue == "dim" else 160
+    for row in range(20):
+        width = 2 * min(row+1, 20-row)
+        start = 2108 - width if issue == "reversed" else 2088
+        data[269+row, start:start+width] = 170
+    if issue == "extra":
+        data[254:305, 2178:2199] = 180
+    if issue == "missing":
+        data[:, 2055:2078] = 0
+    auto.screenshot = Image.fromarray(data)
+    if issue == "wrong_size":
+        auto.screenshot = auto.screenshot.resize((1280, 720))
+    calls = []
+
+    def read(crop):
+        calls.append(crop.shape)
+        text = "321" if len(calls) <= 2 else "81"
+        if len(calls) == {"new": 3, "changed": 4, "old": 2}.get(issue):
+            text = "82"
+        return SimpleNamespace(txts=(text,), scores=(.94 if issue == "low" else .99,))
+
+    monkeypatch.setattr(mod.ocr, "run", read)
+    offer = (title, 120 if issue == "wrong_price" else 240)
+    reason = shop._skill_quote_error(offer, 322 if issue == "wrong_shelf" else 321)
+    assert (reason is None) is (issue == "ok")
+    if issue == "ok":
+        assert len(set(calls)) == 4
+    assert not clicks
+
+
+@pytest.mark.parametrize("header", [(160, None), (-1, None), (120, 180), (160, 70)])
+def test_farm_requires_an_affordable_upgrade_quote_even_on_first_purchase(monkeypatch, header):
+    mod, shop, auto, clicks, *_ = _load_in_shop(monkeypatch)
+    _managed_farm(shop, 4, ["红染棉花"])
+    auto.screenshot = _make_shelf_img(draw_arrow=False, fill=210)
+    auto.find_map["mirror/shop/sort_button_assets.png"] = [(610, 115)]
+    auto.find_map["mirror/shop/power_up_assets.png"] = [(300, 350)]
+    monkeypatch.setattr(mod, "_upgrade_header", lambda shot: header)
+    shop.ego_gift_to_power_up()
+    assert clicks == ([(300, 350)] if header == (160, 70) else [])
+
+
+@pytest.mark.parametrize("case", ["one_more", "no_gap", "spent", "funded", "unreadable", "new_visit", "other"])
+def test_farm_shelf_skill_leaves_room_for_a_finishing_gift(monkeypatch, case):
+    _, shop, *_ = _load_in_shop(monkeypatch)
+    _managed_farm(shop, 3, ["护腕", "物理屏蔽力场"] if case == "one_more" else [])
+    shop.expert_advisor.decision_ledger.floors[3]["shops"] = [
+        dict(returned=case == "new_visit", debits=[dict(kind="skill_replacement")]
+             if case in ("spent", "new_visit", "funded", "other") else [])
+    ]
+    if case == "other":
+        shop.expert_advisor.dual_farm = False
+    balance = {"unreadable": None, "funded": 490}.get(case, 321)
+    assert shop._hold_farm_skill(balance) == (case in ("one_more", "spent", "unreadable"))
+    if case != "other":
+        assert shop._skill_sinner_indices() == [3, 9, 6, 11, 7, 1, 5]
+
+
+@pytest.mark.parametrize("case", ["ready", "absent", "other_team", "paid", "farm_core", "incomplete"])
+def test_managed_farm_uses_free_recipes_but_keeps_unverified_pairs_as_evidence_only(monkeypatch, case):
+    from tasks.mirror import fusion_preview as fp
+
+    _, shop, auto, clicks, *_ = _load_in_shop(monkeypatch)
+    history = ["心脏反应模块", "义体关节伺服电机"]
+    if case == "incomplete":
+        history.pop()
+    if case == "farm_core":
+        history = ["护腕", "物理屏蔽力场", "1B型八角螺栓"]
+    _managed_farm(shop, 5, history)
+    if case != "other_team":
+        shop.system, shop.second_system_select = "charge", "tremor"
+    shop.shop_fuse_use_starlight = case == "paid"
+    notes, tried = [], []
+    shop.expert_advisor.record_stage = lambda name, meta, **kw: notes.append(meta["targets"])
+    auto.screenshot = Image.new("L", (2560, 1440))
+    monkeypatch.setattr(fp, "available_icons", lambda *args: tried.append(1) or [])
+    assert shop._try_charge_preview(auto.screenshot.copy(), [], set()) is None
+    assert bool(tried) == (case == "farm_core")
+    shop._record_recipe_gap(None, [] if case == "absent" else [(1269, 462), (1269, 731)], [])
+    assert notes == {"ready": [["永动伺服电机"]], "farm_core": [["第一类永动机"]]}.get(case, [])
+    assert not clicks
+
+
+def test_short_farm_ranks_both_systems_on_the_same_upgrade_page(monkeypatch):
+    mod, *_ = _load_in_shop(monkeypatch)
+    image = Image.new("L", (2560, 1440))
+    a, b, c, d = (1410, 500), (1620, 500), (1800, 500), (1990, 500)
+    tiers = {a: 1, b: None, c: 3, d: 2}
+    monkeypatch.setattr(mod, "_upgrade_tier", lambda shot, point, scale: tiers[point])
+    candidates = [("charge", [a, b]), ("tremor", [c, d])]
+    assert mod._farm_upgrade_choices(image, candidates, 1) == [
+        ("tremor", [c]), ("charge", [b]), ("tremor", [d]), ("charge", [a])]
+    assert mod._farm_upgrade_choices(image, [("bleed", [a]), ("charge", [a])], 1) == []
+
+
+@pytest.mark.parametrize("case", ["ready", "unknown", "other", "dim", "two", "outside", "different_panel"])
+def test_missing_gift_checks_panel_and_shelf_independently(monkeypatch, case):
+    mod, shop, auto, clicks, *_ = _load_in_shop(monkeypatch)
+    _managed_farm(shop, 4, ["震荡手环"])
+    shop.system, shop.second_system_select = "charge", "tremor"
+    title = "黏性淤浆"
+    values = {"unknown": (), "other": ("护腕",), "two": (title, "选择")}.get(case, (title,))
+    frame = Image.new("L", (2560, 1440))
+    def read(crop):
+        return SimpleNamespace(txts=values, scores=(.86 if case == "dim" else .99,) * len(values))
+    monkeypatch.setattr(mod.ocr, "run", read)
+    badge = (1294, 1060 if case == "outside" else 880)
+    spotted = mod._shelf_recipe_name(frame, badge, 1, {title})
+    assert (spotted == title) == (case in ("ready", "different_panel"))
+    monkeypatch.setattr(mod, "_purchase_title", lambda *a, **k: "护腕" if case == "different_panel" else title)
+    assert mod._same_recipe_offer(frame, (1510, 965), spotted) == (case == "ready")
+    assert not clicks
+
+
+def test_noir_does_not_consume_pierce_while_carrying_slurry(monkeypatch):
+    _, shop, *_ = _load_in_shop(monkeypatch)
+    _managed_farm(shop, 4, ["黏性淤浆+"])
+    shop.system, shop.second_system_select = "charge", "tremor"
+    shop.shop_sell_list = ["slash", "pierce"]
+    shop.aggressive_save_systems = True
+    assert shop._protected_keywords() == ("charge", "tremor", "pierce")
+    assert shop._disposable_systems() == ["slash"]
+    shop.expert_advisor.owned_gifts.append("暴雨")
+    assert shop._protected_keywords() == ("charge", "tremor")
+    assert shop._disposable_systems() == ["slash", "pierce"]
+
+
+@pytest.mark.parametrize("case", ["exact", "wrong_panel", "other_card", "wrong_debit", "no_price", "late_panel"])
+def test_only_the_named_slurry_may_be_bought_off_keyword(monkeypatch, tmp_path, case):
+    mod, shop, auto, clicks, *_ = _load_in_shop(monkeypatch)
+    book = _track_shop(shop, auto, tmp_path, 450)
+    _managed_farm(shop, 1, ["震荡手环"])
+    shop.expert_advisor.decision_ledger = book
+    received = []
+    shop.expert_advisor.record_acquired_gift = lambda name, **kw: received.append(name)
+    shop.system, shop.second_system_select = "charge", "tremor"
+    shop.skill_replacement = False
+    shop.max_normal_refresh = shop.max_keyword_refresh = 0
+    auto.screenshot = Image.new("L", (2560, 1440), 150)
+    badge, button = (1294, 880), (1512, 965)
+    auto.find_map["mirror/shop/enhance_gifts/shop_pierce.png"] = [[badge]]
+    auto.find_map["mirror/shop/purchase_assets.png"] = [button, None if case == "late_panel" else button]
+    auto.ocr_texts = [] if case == "no_price" else ["购买", "180"]
+    monkeypatch.setattr(mod, "_shelf_recipe_name", lambda *args: "" if case == "other_card" else "黏性淤浆")
+    monkeypatch.setattr(mod, "_purchase_title", lambda *a, **kw: "夜视镜" if case == "wrong_panel" else "黏性淤浆")
+    monkeypatch.setattr(shop, "_get_cost", lambda **kw: (280 if case == "wrong_debit" else 270)
+                        if button in clicks else 450)
+    shop.buy_gifts()
+    assert clicks.count(button) == int(case in ("exact", "wrong_debit"))
+    assert received == (["黏性淤浆"] if case == "exact" else [])
+    assert len(book.floors[1]["shops"][0]["debits"]) == int(case == "exact")
+
+
+@pytest.mark.parametrize("case", ["last", "no_quote", "complete", "other_gap", "not_enough"])
+def test_last_roll_targets_actual_badge_and_reserves_item_cost(monkeypatch, tmp_path, case):
+    mod, shop, auto, clicks, actions, _ = _load_in_shop(monkeypatch)
+    book = _track_shop(shop, auto, tmp_path, 400)
+    book.record(5, "shop_open", amount=400)
+    _managed_farm(shop, 5, {"complete": ["暴雨"], "other_gap": ["黏性淤浆"]}.get(case, ["震荡手环"]))
+    shop.expert_advisor.decision_ledger = book
+    shop.system, shop.second_system_select = "charge", "tremor"
+    shop.max_keyword_refresh = shop.max_normal_refresh = 3
+    shop.skill_replacement = False
+    auto.screenshot = _make_shelf_img(draw_arrow=False, fill=210)
+    auto.find_map["mirror/shop/refresh_keyword_assets.png"] = [(800, 100)]
+    for target in ("pierce", "charge", "tremor"):
+        asset = f"mirror/shop/keyword/keyword_{target}.png"
+        auto.find_map[asset] = [(500, 250)]
+        auto.click_map[asset] = [True]
+    confirm = "mirror/shop/refresh_keyword_confirm_assets.png"
+    auto.click_map[confirm] = [True]
+    price = {"not_enough": 230, "no_quote": None}.get(case, 70)
+    monkeypatch.setattr(mod, "_refresh_quote", lambda *a: price)
+    monkeypatch.setattr(shop, "_get_cost", lambda **kw: 400)
+    monkeypatch.setattr(shop, "_visible_shelf_balance", lambda: 330)
+    shop.buy_gifts()
+    expected = {"last": ["pierce"], "other_gap": ["tremor"]}.get(case, [])
+    assert book.floors[5]["shops"][0].get("keyword_requests", []) == expected
+    assert actions.count(confirm) == len(expected)

@@ -20,7 +20,16 @@ _ART_HASHES = {
         "被扣留的颂歌": 0xF3EFFDFE1A160EC08461387599C7C24E1032,
         "蜜拉卡": 0x7A1F81FA0A9405E07FCDFCACCC4D402CE66C,
     },
+    # The second Downpour ingredient actually carries the Pierce emblem.
+    "pierce": {
+        "黏性淤浆": 0xbaaffcddcf7016d803032e8c7fc9644e0c02,
+    },
+    "tremor": {
+        "震荡手环": 0x7A1BC05A0E9A51CA5F478E73F33B851C60D2,
+    },
     "charge": {
+        "简历": 0x2d7af57e9a9231e2026461fef05468c7d708,
+        "避雷针": 0xE0FF1FD4BAC11240D464BC23CD37CC3644BA,
         "护腕": 0x3FBFFEDEC2B424A2061156B8E597899240CA,
         "物理屏蔽力场": 0xC0F7CEF56FB442486AC5BC9138166F887328,
         "1B型八角螺栓": 0xFA1F81D40BD507A0AE14F5A0DF57A32945AA,

@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from itertools import combinations
 
-from module.expert.gift_routes import core_progress
+from module.expert.gift_routes import core_progress, material_targets
 
 
 @dataclass(frozen=True)
@@ -16,29 +17,71 @@ class FarmShop:
 
 def shop_plan(floor: int, owned: list[str], *, noir: bool) -> FarmShop:
     """Late refreshes should lead to a usable gift before the last fight."""
-    view = core_progress(owned, noir=noir, include_alternative=True)
-    gaps = frozenset(c["unseen"][0] for c in view.values() if not c["seen"] and len(c["unseen"]) == 1)
+    targets = material_targets(owned, noir=noir, farm=True, finishing_only=True)
+    gaps = frozenset().union(*targets.values())
     if floor == 5:
         return FarmShop((int(bool(gaps)), 0), True, gaps)
     return FarmShop((1, 1 if floor == 4 else 2), False, gaps)
 
 
+def _recipe_gain(names: set[str], progress: dict) -> int:
+    # Eight points is the planner's small generic gift bonus. Unfinished
+    # material only breaks a tie. It never counts as an active core.
+    gain = 0
+    for item in progress.values():
+        need = set(item["unseen"])
+        if not item["seen"] and need.intersection(names):
+            gain = max(gain, 8 if need <= names else 1)
+    return gain
+
+
+def _scored(row: dict) -> bool:
+    return (type(row.get("index")) is int and isinstance(row.get("gift_name"), str)
+            and all(type(row.get(field)) in (int, float) for field in ("net_score", "threat_penalty")))
+
+
 def prefer_material(ranked: list[dict], owned: list[str], *, noir: bool) -> list[dict]:
-    """A final ingredient can outweigh a small generic bonus, never a risk increase."""
-    if len(ranked) < 2:
+    if len(ranked) < 2 or not all(_scored(row) for row in ranked):
         return ranked
-    needed = shop_plan(5, owned, noir=noir).one_away
+    progress = core_progress(owned, noir=noir, include_alternative=True)
     top = ranked[0]
-    if not needed or top.get("gift_name") in needed:
-        return ranked
-    for i, row in enumerate(ranked[1:], 1):
-        if (
-            row.get("gift_name") in needed
-            and row.get("threat_penalty", float("inf")) <= top.get("threat_penalty", -1)
-            and row.get("net_score", -1e6) >= top.get("net_score", 1e6) - 8
-        ):
-            return [row, *ranked[:i], *ranked[i + 1 :]]
-    return ranked
+
+    def score(row: dict) -> tuple[float, int]:
+        value = _recipe_gain({row["gift_name"]}, progress)
+        return row["net_score"] + (value if value == 8 else 0), value
+
+    eligible = [row for row in ranked if row["threat_penalty"] <= top["threat_penalty"]]
+    best = max(eligible, key=score)
+    return [best, *(r for r in ranked if r is not best)]
+
+
+def prefer_pair(ranked: list[dict], costs: list, owned: list[str], *, noir: bool) -> tuple[list[dict], float] | None:
+    """Compare actual pairs including their interaction penalty. Never raise total threat."""
+    if len(ranked) < 3 or not costs or not all(_scored(row) for row in ranked):
+        return None
+    penalty = {tuple(sorted((a, b))): value for a, b, value in costs}
+    progress = core_progress(owned, noir=noir, include_alternative=True)
+    worst = max(ranked[0]["threat_penalty"], ranked[1]["threat_penalty"])
+    winner = None
+    for i, (left, right) in enumerate(combinations(ranked, 2)):
+        extra = penalty.get(tuple(sorted((left["index"], right["index"]))))
+        if extra is None:
+            return None
+        risk = left["threat_penalty"] + right["threat_penalty"] + extra
+        net = left["net_score"] + right["net_score"] - extra
+        gain = _recipe_gain({left["gift_name"], right["gift_name"]}, progress)
+        if i == 0:
+            ceiling = risk
+            baseline = net
+        if max(left["threat_penalty"], right["threat_penalty"]) > worst or risk > ceiling or (gain < 8 and net < baseline):
+            continue
+        key = (net + (8 if gain == 8 else 0), gain)
+        if winner is None or key > winner[0]:
+            winner = (key, i, [left, right], net)
+    if not winner or not winner[1]:
+        return None
+    chosen = winner[2]
+    return chosen + [row for row in ranked if row not in chosen], winner[3]
 
 
 def short_route(decision: dict, nodes: list[dict], *, cost: int, alive: int | None) -> dict:

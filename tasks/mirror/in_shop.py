@@ -54,6 +54,35 @@ def _purchase_title(shot, button, *, minimum_score: float = 0) -> str:
     return ""
 
 
+def _shelf_recipe_name(shot, badge, scale, wanted):
+    """Only use a completely visible nameplate below a recognized shelf emblem."""
+    if (not wanted or getattr(shot, "size", None) != (2560, 1440) or scale != 1
+            or not 420 <= badge[1] <= 939 or not 1250 <= badge[0] <= 2250):
+        return ""
+    x, y = map(round, badge)
+    try:
+        read = ocr.run(np.asarray(shot.crop((x-183, y+74, x+97, y+147)).convert("L")))
+        if (len(read.txts or ()) == len(read.scores or ()) == 1 and .97 <= read.scores[0] <= 1
+                and read.txts[0] in wanted):
+            return read.txts[0]
+    except (AttributeError, ValueError, RuntimeError, TypeError):
+        pass
+    return ""
+
+
+def _recipe_price(button, scale):
+    if not button:
+        return None
+    x, y = button
+    box = tuple(round(v) for v in (x-140*scale, y-45*scale, x+140*scale, y+75*scale))
+    digits = re.findall(r"[0-9]+", " ".join(auto.get_text_from_screenshot(box) or []))
+    return int(digits[0]) if len(digits) == 1 and 2 <= len(digits[0]) <= 3 and int(digits[0]) >= 50 else None
+
+
+def _same_recipe_offer(shot, button, name):
+    return bool(name and _purchase_title(shot, button, minimum_score=.97) == name)
+
+
 def _blocked_purchase(for_system: str | None, *, button: tuple[int, int] | None) -> bool:
     """Use the confirmed purchase plate first, keeping the full multilingual fallback."""
     check_white = for_system == "bleed" and not cfg.not_skip_whitegossypium
@@ -801,6 +830,18 @@ def _rank_upgrade_tags(screenshot, tags, scale: float):
     return [next(ranked)[1] if tier is not None else tag for tier, tag in zip(tiers, tags)]
 
 
+def _farm_upgrade_choices(screenshot, groups, scale: float):
+    """Compare both frontline systems on one frame. Reject conflicting badge reads."""
+    systems = {}
+    for system, tags in groups:
+        for tag in tags:
+            key = tuple(tag)
+            if systems.setdefault(key, system) != system:
+                systems[key] = None
+    eligible = [tag for tag, system in systems.items() if system is not None]
+    return [(systems[tag], [tag]) for tag in _rank_upgrade_tags(screenshot, eligible, scale)]
+
+
 def _upgrade_target(screenshot, tag, scale: float):
     """System templates mark the corner emblem, not a card's center or rank."""
     if screenshot is None or scale <= 0:
@@ -1026,6 +1067,38 @@ def _three_digit_skill_balance(shot: Image.Image, before: int, price: int) -> bo
         read = ocr.run(crop(box))
         if (tuple(read.txts or ()) != (str(expected),) or len(read.scores or ()) != 1
                 or not .98 <= float(read.scores[0]) <= 1):
+            return False
+    return True
+
+
+def _shifted_skill_balance(shot, before: int, price: int) -> bool:
+    """Recover only a clipped prefix on a complete 3 → 2 skill quote at 1440p."""
+    if (getattr(shot, "size", None) != (2560, 1440) or type(before) is not int or type(price) is not int
+            or not 100 <= before <= 999 or not 10 <= before - price <= 99):
+        return False
+    import cv2
+
+    # F3: 321 → 81. The third digit starts exactly at the original crop's right edge.
+    image = np.asarray(shot.convert("L"))
+    ink = (image[225:325, 1982:2200] > 90).astype(np.uint8)
+    parts = sorted((x + w/2, y + h/2, w, h) for x, y, w, h, area in
+                   cv2.connectedComponentsWithStats(ink)[2][1:] if area > 7)
+    if len(parts) != 6:
+        return False
+    for i, (x, y, width, height) in enumerate(parts):
+        if abs(x - (27, 57, 82, 116, 154, 179)[i]) > 4 or abs(y - 54) > 3:
+            return False
+        if i == 3:
+            if (not 17 <= width <= 23 or not 17 <= height <= 23
+                    or ink[45:64, 107:111].sum() < 58 or ink[45:64, 121:126].sum() > 32):
+                return False
+        elif not (10 <= width <= 27 and 46 <= height <= 57):
+            return False
+    for crop, amount in ((image[225:325, 1980:2081], before), (image[220:329, 1984:2083], before),
+                         (image[219:324, 2109:2190], before-price), (image[230:320, 2110:2192], before-price)):
+        result = ocr.run(crop)
+        if (tuple(result.txts or ()) != (str(amount),) or len(result.scores or ()) != 1
+                or not .98 <= float(result.scores[0]) <= 1):
             return False
     return True
 
@@ -1385,6 +1458,9 @@ class Shop:
             if cur_cost < 0 and (self.endless_rich_shop or self._managed_farm() or upgrade_panel):
                 log.warning("强化页余额不明，停止本轮强化")
                 return False
+            if self._managed_farm() and (not upgrade_panel or type(expected) is not int or not 0 < expected <= cur_cost):
+                log.warning("本次强化扣费未核实，未提交操作")
+                return False
             if _is_button_unaffordable(
                 auto.screenshot,
                 btn_pos,
@@ -1584,6 +1660,7 @@ class Shop:
 
         def _attempt_purchase_selected(
             candidate, source: str, *, system: str | None = None, need_retry: bool = False, reserve: int = 0,
+            exact_name: str = "",
         ) -> bool:
             # One post-selection frame for the filter and quote. The purchase
             # and balance checks each still take their own fresh frame.
@@ -1602,7 +1679,13 @@ class Shop:
                     return False
             if system is None and (self.system == "bleed" or (self.second_system and self.second_system_select == "bleed")):
                 system = "bleed"
-            if _blocked_purchase(system, button=purchase_pos):
+            quote = _recipe_price(purchase_pos, scale) if exact_name else None
+            if exact_name and (quote is None or not _same_recipe_offer(auto.screenshot, purchase_pos, exact_name)):
+                # The purchase panel is known. Never buy a different item from a shifted shelf.
+                auto.mouse_click_blank(times=1)
+                auto.sleep(.3)
+                return False
+            if not exact_name and _blocked_purchase(system, button=purchase_pos):
                 auto.mouse_click_blank(times=1)
                 auto.sleep(0.3)
                 return False
@@ -1614,14 +1697,26 @@ class Shop:
                 min_cost=50,
                 max_cost=999,
                 reserve_after=reserve,
-                protect_reserve=bool(farm and reserve),
+                quoted_cost=quote,
+                protect_reserve=bool(exact_name or (farm and reserve)),
             ):
                 auto.mouse_click_blank(times=1)
                 auto.sleep(0.25)
                 _sync_budget()
                 return False
-            if auto.click_element("mirror/shop/purchase_assets.png", take_screenshot=True):
-                selected_name = _purchase_title(auto.screenshot, purchase_pos) if advisor is not None else ""
+            if exact_name:
+                fresh = auto.find_element("mirror/shop/purchase_assets.png", take_screenshot=True)
+                if (fresh != purchase_pos or _recipe_price(fresh, scale) != quote
+                        or not _same_recipe_offer(auto.screenshot, fresh, exact_name)):
+                    budget.update(cost=-1, broke=True)
+                    log.warning("补件报价或画面发生变化，未提交购买")
+                    return False
+                auto.mouse_action_with_pos(fresh, offset=False)
+                submitted = True
+            else:
+                submitted = auto.click_element("mirror/shop/purchase_assets.png", take_screenshot=True)
+            if submitted:
+                selected_name = exact_name or (_purchase_title(auto.screenshot, purchase_pos) if advisor is not None else "")
                 auto.sleep(0.55)
                 if need_retry and retry() is False:
                     raise self.RestartGame()
@@ -1634,6 +1729,11 @@ class Shop:
                 auto.mouse_click_blank(times=1)
                 before = budget["cost"]
                 after = _sync_budget(after_purchase=True)
+                if exact_name and before - after != quote:
+                    self._record_debit("purchase", before, None, exact_name)
+                    budget.update(cost=-1, broke=True)
+                    log.warning("补件扣费与报价不符，未登记获得，停止本次购买和刷新")
+                    return False
                 self._record_debit("purchase", before, after, selected_name)
                 if 0 <= after < before:
                     log.info(f"饰品购买已扣款 {before - after}，剩余 {after}，饰品={selected_name or '未识别'}")
@@ -1672,6 +1772,32 @@ class Shop:
                 auto.mouse_action_with_pos((gift[0], gift[1]), offset=True)
                 auto.sleep(0.55)
                 _attempt_purchase_selected(gift, "keyword", system=system_name, reserve=min_reserve or 0)
+
+        def _buy_last_parts():
+            if not (farm or (endless_rich and self._noir())) or scale != 1 or self.shopping_strategy:
+                return
+            from module.expert.gift_routes import material_targets
+
+            observed = getattr(advisor, "owned_gifts", None) or []
+            targets = material_targets(observed, noir=self._noir(), farm=bool(farm), finishing_only=True)
+            for keyword, names in targets.items():
+                if not names or not _can_afford_buying():
+                    continue
+                hits = _find_on_shelf(f"mirror/shop/enhance_gifts/shop_{keyword}.png",
+                                      find_type="image_with_multiple_targets", threshold=.85)
+                if not hits:
+                    continue
+                for pos in sort_points(hits):
+                    if _slot_visited(pos):
+                        continue
+                    name = _shelf_recipe_name(auto.screenshot, pos, scale, names)
+                    if not name or _is_shop_slot_purchased(auto.screenshot, pos, scale) or _card_too_expensive(pos):
+                        continue
+                    _mark_visited(pos)
+                    auto.mouse_action_with_pos(tuple(pos), offset=False)
+                    auto.sleep(.55)
+                    _attempt_purchase_selected(pos, "keyword", system=keyword, exact_name=name)
+                    break  # Never reuse the other coordinates from a changed panel.
 
         def _buy_team_gifts() -> None:
             if dual_order:
@@ -1712,6 +1838,7 @@ class Shop:
             # Keep must-buys first. The no-refresh trial has only this shelf
             # to find poise and sinking before generic fusion fodder.
             if endless_rich or hollow or farm:
+                _buy_last_parts()
                 _buy_team_gifts()
             # Off-keyword tier badges do not justify spending the last upgrade budget.
             reserve = max(upgrade_reserve, MIN_BUY_AFTER_REFRESH if farm and not self.do_not_enhance else 0)
@@ -1928,7 +2055,8 @@ class Shop:
 
             if farm:
                 # Recompute after actual purchases. Extra funds never reopen a completed goal.
-                kw, normal = self._farm_plan().rolls
+                farm = self._farm_plan()
+                kw, normal = farm.rolls
                 can_kw_refresh = can_kw_refresh and keyword_refresh_count < kw
                 can_norm_refresh = can_norm_refresh and normal_refresh_count < normal
 
@@ -1943,10 +2071,15 @@ class Shop:
                     if (secondary_ready and keyword_refresh_count % 2 == 1)
                     else self.system
                 )
+                # Only this exact gap warrants a Pierce roll. All other Pierce gifts
+                # remain outside the two systems and never gain purchase priority.
+                if farm and self._noir() and farm.one_away == {"黏性淤浆"} and roll_order:
+                    refresh_kw = "pierce"
+                    refresh_reserve = max(refresh_reserve, 180)
                 auto.mouse_click_blank(times=1)
                 kw_btn = auto.find_element("mirror/shop/refresh_keyword_assets.png", take_screenshot=True)
                 kw_price = _refresh_quote(auto.screenshot, kw_btn, scale)
-                if not kw_btn or _is_refresh_button_disabled(
+                if not kw_btn or (refresh_kw == "pierce" and farm and kw_price is None) or _is_refresh_button_disabled(
                     auto.screenshot,
                     kw_btn,
                     scale,
@@ -2069,12 +2202,26 @@ class Shop:
     def _charge_pair(self):
         return self._noir() or (self.system == "bleed" and self.second_system and self.second_system_select == "charge")
 
+    def _holding_slurry(self):
+        if not (self._noir() and (self.endless_rich_shop or self._managed_farm())):
+            return False
+        history = getattr(getattr(self, "expert_advisor", None), "owned_gifts", None) or []
+        seen = {name.strip().rstrip("+") for name in history if isinstance(name, str)}
+        return "黏性淤浆" in seen and "暴雨" not in seen
+
+    def _disposable_systems(self):
+        if self._holding_slurry():
+            return [s for s in self.shop_sell_list if s != "pierce"]
+        return self.shop_sell_list
+
     def _protected_keywords(self):
         """Do not consume secondary recipe materials while collecting both systems."""
         if not self.aggressive_save_systems:
             return ()
         if (self.second_system and self.second_system_action[0] and self.second_system_select != self.system
                 and (self.second_system_setting == 1 or self.fuse_IV)):
+            if self._holding_slurry():
+                return self.system, self.second_system_select, "pierce"
             return self.system, self.second_system_select
         return (self.system,)
 
@@ -2342,7 +2489,7 @@ class Shop:
                         gift_list.extend(list(g) for g in item)
                     elif isinstance(item, tuple):
                         gift_list.append(item)
-            for sell_system in self.shop_sell_list:
+            for sell_system in self._disposable_systems():
                 my_sell_system = f"mirror/shop/enhance_gifts/{sell_system}.png"
                 gift = auto.find_element(my_sell_system, find_type="image_with_multiple_targets", my_crop=bounds)
                 if gift:
@@ -2533,14 +2680,18 @@ class Shop:
         advisor = getattr(self, "expert_advisor", None)
         record = getattr(advisor, "record_stage", None)
         floor = self._decision_floor
-        if not (self.endless_rich_shop and type(floor) is int and 1 <= floor <= 15 and callable(record)
-                and self._charge_pair()
-                and self.second_system_setting == 1):
+        if not ((self.endless_rich_shop or self._managed_farm()) and type(floor) is int and 1 <= floor <= 15
+                and callable(record) and self._charge_pair() and self.second_system_setting == 1
+                and not self.shop_fuse_use_starlight):
             return
-        from module.expert.gift_routes import core_progress
+        from module.expert.gift_routes import core_progress, special_pairs
 
-        history = core_progress(getattr(advisor, "owned_gifts", None) or [], include_alternative=True, noir=self._noir())
+        observed = getattr(advisor, "owned_gifts", None) or []
+        history = core_progress(observed, include_alternative=True, noir=self._noir())
         targets = [name for name, state in history.items() if not state["seen"] and not state["unseen"]]
+        if self._noir():
+            # Two-piece III recipes cannot enter the three-piece IV confirmation path.
+            targets.extend(special_pairs(observed))
         if not targets:
             return
         # A visible list block anchors the first frame. A fusion label must
@@ -2560,8 +2711,8 @@ class Shop:
 
     def _try_charge_preview(self, first, labels, attempted):
         """Never use a recipe icon as evidence of a purchase, submission or result."""
-        if not (self.endless_rich_shop and self._charge_pair() and self.second_system_setting == 1
-                and not self.shop_fuse_use_starlight and self._decision_floor is not None):
+        if not ((self.endless_rich_shop or self._managed_farm()) and self._charge_pair()
+                and self.second_system_setting == 1 and not self.shop_fuse_use_starlight and self._decision_floor is not None):
             return None
         from tasks.mirror.fusion_preview import available_icons, eligible_charge_shapes, matches_preview
 
@@ -2791,8 +2942,8 @@ class Shop:
         for _fuse_round in range(max_fuse_rounds):
             list_view = None
             list_block = auto.find_element("mirror/shop/gifts_list_block.png", take_screenshot=True)
-            check_bonus = (_fuse_round > 0 and self.endless_rich_shop and self._decision_floor is not None
-                           and self._charge_pair())
+            check_bonus = (_fuse_round > 0 and (self.endless_rich_shop or self._managed_farm())
+                           and self._decision_floor is not None and self._charge_pair())
             if check_bonus and self._clear_fusion_bonus(previous):
                 previous = None
                 continue
@@ -2933,7 +3084,7 @@ class Shop:
                 continue
 
             if system_sell:
-                for sell_system in self.shop_sell_list:
+                for sell_system in self._disposable_systems():
                     my_sell_system = f"mirror/shop/enhance_gifts/{sell_system}.png"
                     if sell_gift := auto.find_element(my_sell_system):
                         if second is not None and protect_coordinates(sell_gift, second):
@@ -3743,14 +3894,20 @@ class Shop:
                         enhance_targets.append(syn_sys)
 
             screen_size = auto.screenshot.size if auto.screenshot is not None else None
-            for target_sys in enhance_targets:
-                if gifts := auto.find_element(
-                    f"mirror/shop/enhance_gifts/{target_sys}.png",
-                    find_type="image_with_multiple_targets",
-                ):
-                    gifts = sorted(gifts, key=lambda x: (x[1], x[0]))
-                    gifts = _filter_enhance_gift_scan_points(gifts, screen_size)
-                    if (self.endless_rich_shop or self._managed_farm()) and len(gifts) > 1:
+            def visible_groups():
+                for system in enhance_targets:
+                    points = auto.find_element(f"mirror/shop/enhance_gifts/{system}.png",
+                                               find_type="image_with_multiple_targets")
+                    if points:
+                        ordered = sorted(points, key=lambda x: (x[1], x[0]))
+                        yield system, _filter_enhance_gift_scan_points(ordered, screen_size)
+
+            groups = visible_groups()
+            if self._managed_farm():
+                groups = _farm_upgrade_choices(auto.screenshot, groups, my_scale)
+            for target_sys, gifts in groups:
+                if gifts:
+                    if self.endless_rich_shop and len(gifts) > 1:
                         gifts = _rank_upgrade_tags(auto.screenshot, gifts, my_scale)
                     for tag in gifts:
                         if self.endless_rich_shop or self._managed_farm():
@@ -3914,12 +4071,12 @@ class Shop:
             return "未识别到购买按钮"
         if self._shop_field((438, 206, 1090, 338)) != title:
             return "技能替换对象不符"
-        if requested_sinner is not None or self._noir() or self._reserve_for_frontline():
+        if requested_sinner is not None or self._noir() or self._managed_farm() or self._reserve_for_frontline():
             matches = [i for i, name in enumerate(all_sinners_name_zh) if name in title[2:-3]]
             allowed = [requested_sinner] if requested_sinner is not None else self._skill_sinner_indices()
-            if self._noir() and (self.skill_replacement_mode != 0
-                                 or requested_sinner is not None and requested_sinner not in self._skill_sinner_indices()):
-                return "充震换招对象或模式不符"
+            if (self._noir() or self._managed_farm()) and (self.skill_replacement_mode != 0 or (
+                    requested_sinner is not None and requested_sinner not in self._skill_sinner_indices())):
+                return "充震换招对象或模式不符" if self._noir() else "困五换招对象或模式不符"
             if len(matches) != 1 or matches[0] not in allowed:
                 return "技能替换对象不符"
         old = self._shop_field((1935, 225, 2057, 325), empty=None)
@@ -3931,7 +4088,8 @@ class Shop:
             before = int(old)
         if type(before) is not int or before != int(old):
             if type(before) is int and old == str(before)[:-1]:
-                if compact_skill_balance(auto.screenshot, before, price):
+                if (_shifted_skill_balance(auto.screenshot, before, price)
+                        or compact_skill_balance(auto.screenshot, before, price)):
                     return None
                 if (type(price) is int and 100 <= before-price < before and 1000 <= before <= 9999
                         and self._shop_field((2104, 223, 2227, 333)) == str(before-price)
@@ -4120,7 +4278,7 @@ class Shop:
     def _skill_sinner_indices(self):
         # Formation stores rank by portrait index, not portrait index by rank.
         limit = {0: 1, 1: 3, 2: 7}.get(self.skill_replacement_select, 12)
-        if limit > 7 and self._reserve_for_frontline():
+        if limit > 7 and (self._managed_farm() or self._reserve_for_frontline()):
             limit = 7
         ranks = self.sinner_team[:12]
         eligible = [ranks.index(rank) for rank in range(1, limit + 1) if ranks.count(rank) == 1]
@@ -4128,6 +4286,19 @@ class Shop:
             # Follow the verified deployment order, keeping support and reserve skills.
             return [idx for idx in eligible if idx in (3, 2, 0, 5) and ranks[idx] <= 7]
         return eligible
+
+    def _hold_farm_skill(self, balance: int | None) -> bool:
+        """Leave room for a purchase and upgrade before opening another skill panel."""
+        plan = self._farm_plan()
+        if plan is None:
+            return False
+        if type(balance) is not int or balance < 0:
+            return True
+        ledger = getattr(self.expert_advisor, "decision_ledger", None)
+        visits = getattr(ledger, "floors", {}).get(self._decision_floor, {}).get("shops", [])
+        paid = bool(visits and visits[-1].get("returned") is False and any(
+            d.get("kind") == "skill_replacement" for d in visits[-1].get("debits", ())))
+        return bool(plan.one_away or paid) and self._skip_extra_skill_search(balance)
 
     def id_skill_replacement(self, image_path, *, slot=0):
         """
@@ -4153,6 +4324,9 @@ class Shop:
             sinner_zh = [all_sinners_name_zh[i] for i in indices]
             if indices and auto.find_language_text(sinner_zh, sinner_en, my_crop=bbox):
                 before = self._visible_shelf_balance()
+                if self._hold_farm_skill(before):
+                    log.info(f"保留本店补件与强化预算，跳过技能栏位 {slot}（余额={before}）")
+                    return
                 auto.mouse_click(module_position[0], module_position[1] - 100 * my_scale)
                 auto.sleep(0.5)
                 self._replace_selected_skill(before=before, slot=slot, ordinary=slot == 0)

@@ -141,7 +141,7 @@ class DecisionLedger:
                 # never the presence or acquisition of a corresponding gift.
                 choice = fields.get("selection")
                 if (action == "keyword_refresh" and isinstance(choice, dict)
-                        and choice.get("requested_system") in ("bleed", "charge", "tremor")):
+                        and choice.get("requested_system") in ("bleed", "charge", "tremor", "pierce")):
                     from module.expert.gift_routes import confirmed_keyword_roll
 
                     if confirmed_keyword_roll(before, after, quote, fields.get("shelf_changed")):
