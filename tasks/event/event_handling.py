@@ -27,6 +27,8 @@ class EventHandling:
     SUCCESS_LEVEL_THRESHOLD = 0.74
     ACTION_RETRY_INTERVAL = 0.75
     SINNER_COUNT = 12
+    ROSE_QUESTION = ("让哪位罪人折断它的荆棘？", "色欲/嫉妒有利")
+    SHADOW_QUESTION = ("哪位罪人能阻止那人影？", "傲慢/嫉妒有利")
     NEEDLE_LINES = ("用翅膀拿着针线的鸡两眼闪闪地望向了罪人。", "总得有人来做。可没法对那祈求的眼神视而不见。")
     NEEDLE_QUESTION = ("最为心灵手巧的罪人是谁呢？", "色欲有利")
     HUNTER_QUESTION = ("应该让谁上前？", "傲慢有利")
@@ -159,6 +161,9 @@ class EventHandling:
             affinity = str(words[-2]).strip()
             if any(k in "".join(map(str, words)) for k in ("确认", "是否", "取消", "放弃", "购买", "退出")):
                 return None
+            if (question in (cls.ROSE_QUESTION[0], cls.SHADOW_QUESTION[0])
+                    and scale == 1 and len(words) == 3):
+                return cls._refracted_check(screenshot, frame, result, question)
             if question == cls.POLE_QUESTION[0]:
                 return cls._pole_question(result, frame, scale)
             if question == cls.STONE_QUESTION[0] and affinity in ("怠惰/忧郁有利", "怠情/忧郁有利"):
@@ -625,6 +630,49 @@ class EventHandling:
         affinity = [312, 68, 646, 114] if compact else [274, 59, 651, 124]
         expected = np.array([affinity, [279, 161, 566, 202]])
         return bool(np.max(np.abs(bounds - expected)) <= 14)
+
+    @classmethod
+    def _refracted_check(cls, screenshot, frame, result, question):
+        """The two icons can split from or overlap the first affinity on 1440p F7 rolls."""
+        from module.ocr import ocr
+
+        boxes = np.asarray(result.boxes, dtype=float)
+        if (boxes.shape != (3, 4, 2) or not np.isfinite(boxes).all()
+                or not .95 <= float(result.scores[2]) <= 1 or not cls._lit_question_card(frame, 1)):
+            return None
+        bounds = np.column_stack((boxes.min(axis=1), boxes.max(axis=1)))
+        if question == cls.ROSE_QUESTION[0]:
+            pair = cls.ROSE_QUESTION[1]
+            if (tuple(result.txts[:2]) != ("茗姆色", pair) or not 0 < float(result.scores[0]) <= .75
+                    or not .95 <= float(result.scores[1]) <= 1):
+                return None
+            expected = [[225, 63, 373, 119], [349, 69, 645, 114], [203, 161, 643, 202]]
+            # Invert only the independent crop to separate the dark second name.
+            strip, minimum = 255 - frame[232:352, 1780:2120], .93
+        else:
+            pair = cls.SHADOW_QUESTION[1]
+            if (tuple(result.txts[:2]) != ("婆"+pair, "12") or not .80 <= float(result.scores[0]) <= 1
+                    or not 0 < float(result.scores[1]) <= .75):
+                return None
+            expected = [[273, 64, 647, 119], [239, 77, 274, 100], [223, 162, 623, 201]]
+            strip, minimum = frame[225:360, 1788:2112], .95
+        if np.max(np.abs(bounds - expected)) > 10:
+            return None
+        for area, text, score in ((strip, pair, minimum), (frame[325:460, 1630:2150], question, .95),
+                                  (frame[235:324, 1176:1264], "REC", .95)):
+            reading = ocr.run(area)
+            if (tuple(reading.txts or ()) != (text,) or len(reading.scores or ()) != 1
+                    or not score <= float(reading.scores[0]) <= 1):
+                return None
+        clock = cls.intro_clock(screenshot)
+        return (question, pair, clock) if clock is not None else None
+
+    @staticmethod
+    def rose_narration(text):
+        # Only a completed, twice-read narration can reach this check. The
+        # two characters after 更为 are sometimes lost in the horizontal lines.
+        return (text in ("近看，那荆棘更为狰狞，更为锋利。", "近看，那荆棘更为挣，更为锋利。", "近看，那荆棘更为，更为锋利。")
+                or ("寄宿着血液的花瓣" in text and "茎上长满了锋利的棘刺" in text))
 
     @staticmethod
     def _paired_affinity_icons(result, scale, question):

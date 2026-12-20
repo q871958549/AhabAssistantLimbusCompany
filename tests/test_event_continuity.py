@@ -584,3 +584,84 @@ def test_late_roll_story_interrupts_only_the_passive_wait_and_requires_new_frame
         assert data["threshold"] == threshold and data["score"] == score and data["clock"] == 1626
         assert data["continuous"] is (case not in {"gap", "other_action"})
         assert [e[0] for e in records[1:]] == ["mirror_intro_timeout_f4"] * 2
+
+
+@pytest.mark.parametrize("rose", [True, False])
+@pytest.mark.parametrize("case", ["ok", "moved", "noise", "shade", "other", "weak", "rec", "multiple", "wrong_pair",
+                                  "wrong_question", "no_clock", "busy", "modal"])
+def test_refracted_check_requires_the_known_icon_layout_and_exact_second_read(monkeypatch, rose, case):
+    from module.ocr import ocr
+
+    prompt, pair = (("让哪位罪人折断它的荆棘？", "色欲/嫉妒有利") if rose
+                    else ("哪位罪人能阻止那人影？", "傲慢/嫉妒有利"))
+    frame = np.zeros((1440, 2560), np.uint8)
+    frame[330:462, 1490:2250] = 90 if case == "shade" else 186
+    if case == "busy":
+        frame[601:870, 1610:1980] = 180
+    if case == "modal":
+        frame[300:340, 22:60] = 200
+    words = ["茗姆色", pair, prompt] if rose else ["婆"+pair, "12", prompt]
+    bounds = ([[225, 63, 373, 119], [349, 69, 645, 114], [203, 161, 643, 202]] if rose
+              else [[273, 64, 647, 119], [239, 77, 274, 100], [223, 162, 623, 201]])
+    boxes = np.array([[[a, b], [c, b], [c, d], [a, d]] for a, b, c, d in bounds])
+    if case == "moved":
+        boxes[0] += 54
+    if case == "noise":
+        words[0 if rose else 1] = "重试"
+    if case == "other":
+        words[-1] = "哪位罪人能阻止其他人？"
+
+    def read(area):
+        if area.shape[1] == 860:
+            scores = (.58, .97, .98) if rose else (.85, .68, .98)
+            return SimpleNamespace(txts=words, scores=scores, boxes=boxes)
+        if area.shape[1] == 88:
+            return _read("RE" if case == "rec" else "REC")
+        if area.shape[1] == 520:
+            return _read("其他问题？" if case == "wrong_question" else prompt)
+        if case == "multiple":
+            return SimpleNamespace(txts=(pair, "确认"), scores=(.98, .97))
+        return SimpleNamespace(txts=("暴食/色欲有利" if case == "wrong_pair" else pair,),
+                               scores=(.86 if case == "weak" else .98,))
+
+    monkeypatch.setattr(ocr, "run", read)
+    monkeypatch.setattr(Events, "intro_clock", lambda _: None if case == "no_clock" else 1096)
+    assert Events.check_question(Image.fromarray(frame)) == ((prompt, pair, 1096) if case == "ok" else None)
+
+
+@pytest.mark.parametrize("case", ["rose", "short", "other", "frozen", "back", "changed", "pending", "extra"])
+def test_rose_prompt_follows_only_the_matching_narration(monkeypatch, case):
+    from tasks.mirror import mirror
+
+    run = object.__new__(mirror.Mirror)
+    run.floor, run.progress_heartbeat = 7, None
+    run.event_total_time = run.event_times = 0
+    samples, clicks = [], []
+
+    def find(name, **kw):
+        if name == "event/skip_assets.png":
+            return (2264, 1296)
+        return name == "mirror/road_in_mir/legend_assets.png" and len(samples) == 27
+
+    def page(_):
+        n = len(samples)
+        if n <= 8:
+            return ("另一段话。" if case == "other" else
+                    "近看，那荆棘更为挣，更为锋利。" if case == "short" else
+                    "寄宿着血液的花瓣，宛如随时会滴落鲜血般红艳。茎上长满了锋利的棘刺，令人毛骨悚然。"), "narration", 900+n
+        if case == "changed" and n % 2:
+            return "哪位罪人能阻止那人影？", "傲慢/嫉妒有利", 1100+n
+        return "让哪位罪人折断它的荆棘？", "色欲/嫉妒有利", {"frozen": 1100, "back": n}.get(case, 1100+n)
+
+    monkeypatch.setattr(mirror, "auto", SimpleNamespace(
+        screenshot=object(), find_element=find, click_element=lambda name, **kw:
+        case == "extra" and name == "event/continue_assets.png" and len(samples) == 12,
+        mouse_to_blank=lambda **kw: None, mouse_click_blank=lambda **kw: clicks.append((len(samples), kw))))
+    monkeypatch.setattr(mirror, "retry", lambda: samples.append(True))
+    monkeypatch.setattr(mirror.cfg, "set_win_size", 1440)
+    monkeypatch.setattr(mirror.event_handling, "check_question", page)
+    monkeypatch.setattr(mirror.event_handling, "pending_sinner_check", lambda _: case == "pending" and len(samples) > 8)
+    monkeypatch.setattr(run, "_is_event_skip_button_active", lambda *a: False)
+    run.event_handling()
+    expected = [8, 13] if case in {"rose", "short"} else [8]
+    assert clicks == [(n, {"coordinate": (35, 315), "times": 1}) for n in expected]
