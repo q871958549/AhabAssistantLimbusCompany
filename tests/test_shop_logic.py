@@ -4372,3 +4372,54 @@ def test_negative_next_upgrade_verifies_only_the_finished_payment(monkeypatch, t
     assert visit["unconfirmed"] == int(issue != "ok")
     assert visit["enhance"]["spent"] == (42 if issue == "ok" else 0)
     assert len(reads) <= 3
+
+
+@pytest.mark.parametrize("issue", [
+    "ok", "dim", "arrow", "icon", "new_digit", "changed", "missing", "quote", "extra", "no_cost",
+    "conflict", "reused", "modal", "weak", "old_header", "ambiguous",
+])
+def test_upgrade_matches_old_preview_to_new_balance_without_authorizing_a_retry(monkeypatch, issue):
+    mod, _, _, clicks, buttons, _ = _load_in_shop(monkeypatch)
+
+    def frame(after):
+        label = np.zeros((1440, 2560), np.uint8)
+        roi = label[130:280, 1800:2260]
+        coin = 166 if after else 144
+        if not after or issue != "icon":
+            roi[39:111, coin-36:coin+36] = 180
+            roi[45:105, coin-30:coin+30] = 20
+        arrow = 286 if after else 283
+        if not after or issue != "arrow":
+            for i in range(21):
+                roi[65+i, arrow:arrow+21-2*abs(i-10)] = 207
+        for x in ([218, 246] if after else [195, 217, 246]):
+            roi[49:102, x:x+(15 if x == 195 else 24)] = 116
+            roi[57:90, x+7:x+14] = 20
+        for x in ([322] if after else [317, 345]):
+            roi[49:102, x:x+24] = 45 if issue == "dim" else 187
+            roi[57:90, x+7:x+14] = 20
+        if after and issue == "new_digit":
+            roi[63:84, 218:242] = 20
+        if after and issue == "extra":
+            roi[49:102, 355:379] = 187
+        if after and issue == "ambiguous":
+            roi[49:102, 218:242] = 116
+        return Image.fromarray(label)
+
+    first = frame(False)
+    follow = first.copy() if issue == "old_header" else frame(True)
+    last = follow if issue == "reused" else follow.copy()
+    if issue == "changed":
+        last.paste(0, (2018, 179, 2042, 232))
+    states = [("quote", first), ("unreadable", follow), ("confirm" if issue == "modal" else "unreadable", last)]
+    values = iter(["72", "71" if issue == "conflict" else "72"])
+
+    def read(_):
+        if issue == "missing":
+            return None
+        return SimpleNamespace(txts=(next(values),), scores=(.89 if issue == "weak" else .995,))
+
+    monkeypatch.setattr(mod.ocr, "run", read)
+    cost = None if issue == "no_cost" else 34 if issue == "quote" else 35
+    assert mod._delayed_upgrade_receipt(states, 107, cost) == (72 if issue == "ok" else None)
+    assert not clicks and not buttons

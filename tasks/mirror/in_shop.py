@@ -585,25 +585,102 @@ def _upgrade_header(shot) -> tuple[int, int | None]:
     return current, current - preview
 
 
-def _negative_upgrade_receipt(samples: list[tuple[str, Image.Image | None]], before: int, cost: int) -> int | None:
-    """Read a completed debit only. A negative next-tier preview never authorizes a second input."""
+def _positive_upgrade_fields(shot: Image.Image, counts: tuple[int, int]) -> tuple[list, list] | None:
+    """Find the dim current amount and bright preview on a 460x150 upgrade header."""
+    import cv2
+
+    image = np.asarray(shot)
+    ink = (image >= 70).astype(np.uint8)
+    parts = sorted((int(x), int(y), int(w), int(h)) for x, y, w, h, area in
+                   cv2.connectedComponentsWithStats(ink)[2][1:] if area > 40)
+    coins = [p for p in parts if 68 <= p[2] <= 76 and 68 <= p[3] <= 76 and abs(p[1]-39) <= 2]
+    if len(coins) != 1:
+        return None
+    edge = coins[0][0] + coins[0][2]
+    parts = [p for p in parts if p[0] >= edge]
+    if len(parts) != sum(counts) + 1 or not 12 <= parts[0][0] - edge <= 19:
+        return None
+    x, y, w, h = parts[counts[0]]
+    arrow = ink[y:y+h, x:x+w]
+    if (not 18 <= w <= 22 or not 18 <= h <= 22 or abs(y-65) > 2 or not 260 <= x <= 290
+            or arrow[:, :4].mean() < .70 or arrow[:, -4:].mean() > .30):
+        return None
+    left, right = parts[:counts[0]], parts[1+counts[0]:]
+    if not (12 <= x - (left[-1][0] + left[-1][2]) <= 19 and 12 <= right[0][0] - (x+w) <= 19):
+        return None
+    for digits, low, high in ((left, 95, 130), (right, 160, 210)):
+        for x, y, w, h in digits:
+            if (abs(y-49) > 2 or not 12 <= w <= 26 or not 49 <= h <= 55
+                    or not low <= image[y:y+h, x:x+w].max() <= high):
+                return None
+    return left, right
+
+
+def _moved_upgrade_digits(quote: Image.Image, posted: Image.Image, before: int, balance: int,
+                          preview: int) -> tuple[int, int] | None:
+    """Verify that the quoted digits moved to the current side, never read the new price as a debit."""
+    import cv2
+
+    prior = _positive_upgrade_fields(quote, (len(str(before)), len(str(balance))))
+    actual = _positive_upgrade_fields(posted, (len(str(balance)), len(str(preview))))
+    if not prior or not actual:
+        return None
+
+    def glyph(image: Image.Image, box: tuple) -> np.ndarray:
+        x, y, w, h = box
+        return cv2.resize(np.asarray(image)[y:y+h, x:x+w], (24, 52))
+
+    # The three paired 1440p strips (72, 115, 1771) scored .948 or better.
+    for old, new in zip(prior[1], actual[0], strict=True):
+        a, b = glyph(quote, old), glyph(posted, new)
+        if (abs(old[2]-new[2]) > 2 or min(a.std(), b.std()) < 14
+                or cv2.matchTemplate(a, b, cv2.TM_CCOEFF_NORMED)[0, 0] < .94):
+            return None
+    return actual[0][0][0], actual[0][-1][0] + actual[0][-1][2]
+
+
+def _delayed_upgrade_receipt(samples: list[tuple[str, Image.Image | None]], before: int,
+                             cost: int | None) -> int | None:
+    """Read a completed debit only. The next preview never authorizes a second input."""
     if ([state for state, _ in samples] != ["quote", "unreadable", "unreadable"]
-            or type(before) is not int or type(cost) is not int or not 100 <= before <= 999
+            or type(before) is not int or type(cost) is not int or not 100 <= before <= 9999 or not 0 < cost <= 600
             or len({id(frame) for _, frame in samples}) != 3
             or any(getattr(frame, "size", None) != (2560, 1440) for _, frame in samples)):
         return None
     balance = before - cost
     # The next tier costs twice the first on the observed 42/60/75 upgrades.
     shortfall = 2*cost - balance
-    if not (10 <= balance <= 99 and 10 <= shortfall <= 99):
+    if balance < 10:
         return None
 
     quote, first, second = [frame.crop((1800, 130, 2260, 280)).convert("L") for _, frame in samples]
-    # The two post-confirmation headers must agree. In the observed cases
-    # the left digits are lit, followed by a bright arrow and a dim minus.
+    # No receipt if a transition or a different amount is visible in either frame.
     strip = np.asarray(first)
     if not np.array_equal(strip, np.asarray(second)):
         return None
+
+    def exact(crop: Image.Image, expected: int) -> bool:
+        try:
+            result = ocr.run(crop)
+            return (tuple(result.txts or ()) == (str(expected),) and len(result.scores or ()) == 1
+                    and .98 <= float(result.scores[0]) <= 1)
+        except (AttributeError, OSError, TypeError, ValueError, RuntimeError):
+            return False
+
+    if shortfall <= 0:
+        moved = _moved_upgrade_digits(quote, first, before, balance, -shortfall)
+        if not moved:
+            return None
+        left, right = moved
+        for shot, margin, pad in ((first, 24, 18), (second, 18, 24)):
+            current = shot.crop((left-7, margin, right+7, 150-margin))
+            if not exact(ImageOps.expand(current, border=pad, fill=0), balance):
+                return None
+        return balance
+
+    if not (before <= 999 and balance <= 99 and 10 <= shortfall <= 99):
+        return None
+    # The left digits are lit, followed by a bright arrow and a dim minus.
     arrow = strip[65:86, 260:288] >= 145
     if not (150 <= arrow.sum() <= 255 and arrow[8:13].sum() > 70 and arrow[:, :11].sum() >= 70
             and arrow[:, 19:].sum() < 55):
@@ -621,14 +698,6 @@ def _negative_upgrade_receipt(samples: list[tuple[str, Image.Image | None]], bef
         for left, right in spans.reshape(-1, 2):
             if not (12 <= right-left <= 26 and 49 <= field[:, left:right].any(axis=1).sum() <= 55):
                 return None
-
-    def exact(crop: Image.Image, expected: int) -> bool:
-        try:
-            result = ocr.run(crop)
-            return (tuple(result.txts or ()) == (str(expected),) and len(result.scores or ()) == 1
-                    and .98 <= float(result.scores[0]) <= 1)
-        except (AttributeError, OSError, TypeError, ValueError, RuntimeError):
-            return False
 
     if (not exact(quote.crop((182, 35, 270, 118)), before)
             or not exact(quote.crop((302, 30, 395, 120)), balance)):
@@ -1292,9 +1361,9 @@ class Shop:
                         if after_cost == cur_cost - expected:
                             log.info("强化扣款已在下一帧核实，未重复提交")
             if self.endless_rich_shop:
-                if after_cost < 0 and (paid := _negative_upgrade_receipt(samples, cur_cost, expected)) is not None:
+                if after_cost < 0 and (paid := _delayed_upgrade_receipt(samples, cur_cost, expected)) is not None:
                     self._record_debit("enhance", cur_cost, paid, quote=expected)
-                    log.info(f"强化扣款双帧核实，剩余 {paid}，下一级经费不足")
+                    log.info(f"强化扣款双帧核实，剩余 {paid}，不据此再次强化")
                     return False
                 self._record_debit("enhance", cur_cost, after_cost, quote=expected, upgrade_samples=samples)
                 if after_cost < 0 or after_cost >= cur_cost or (expected is not None and cur_cost - after_cost != expected):
