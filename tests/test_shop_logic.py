@@ -4839,3 +4839,41 @@ def test_last_roll_targets_actual_badge_and_reserves_item_cost(monkeypatch, tmp_
     expected = {"last": ["pierce"], "other_gap": ["tremor"]}.get(case, [])
     assert book.floors[5]["shops"][0].get("keyword_requests", []) == expected
     assert actions.count(confirm) == len(expected)
+
+
+@pytest.mark.parametrize("case", [
+    "fourth", "fifth", "early_cheap", "clipped", "expensive", "bad_keyword", "no_category", "valid",
+    "priority", "short", "low_balance",
+])
+def test_late_farm_preserves_upgrade_budget_and_exact_team_targets(monkeypatch, tmp_path, case):
+    mod, shop, auto, clicks, actions, _ = _load_in_shop(monkeypatch)
+    funds = 273 if case in ("fourth", "fifth", "clipped", "expensive", "bad_keyword", "low_balance") else 650
+    book = _track_shop(shop, auto, tmp_path, funds)
+    floor = 5 if case == "fifth" else 3 if case in ("early_cheap", "clipped", "expensive", "short") else 4
+    book.record(floor, "shop_open", amount=funds)
+    _managed_farm(shop, floor, [])
+    shop.expert_advisor.decision_ledger = book
+    shop.skill_replacement = shop.do_not_enhance = False
+    shop.max_normal_refresh = shop.max_keyword_refresh = 0
+    name = {"early_cheap": "骨桩", "priority": "缘分残片", "no_category": "", "valid": "护腕",
+            "low_balance": "护腕", "short": "骨桩"}.get(case, "盛情款待")
+    price = {"valid": 150, "clipped": 67, "short": 96, "low_balance": 157}.get(case, 267)
+    auto.screenshot = Image.new("L", (2560, 1440), 150)
+    badge, button = (1294, 880), (1512, 965)
+    if case in ("bad_keyword", "valid", "low_balance", "no_category"):
+        auto.find_map["mirror/shop/enhance_gifts/shop_charge.png"] = [[badge]]
+    elif case == "priority":
+        auto.find_map[mod.must_purchase[0]] = [badge]
+    else:
+        auto.find_map["mirror/shop/level_III_to_buy.png"] = [[badge]]
+    auto.find_map["mirror/shop/purchase_assets.png"] = [button]
+    auto.click_map["mirror/shop/purchase_assets.png"] = [True]
+    auto.ocr_texts = ["购买", str(price)]
+    monkeypatch.setattr(mod, "_purchase_title", lambda *a, **kw: name)
+    monkeypatch.setattr(shop, "_get_cost", lambda **kw: funds-price
+                        if button in clicks or "mirror/shop/purchase_assets.png" in actions else funds)
+    shop.buy_gifts()
+    buys = clicks.count(button) + actions.count("mirror/shop/purchase_assets.png")
+    assert buys == int(case in ("valid", "early_cheap", "priority"))
+    if case in ("fourth", "fifth"):
+        assert not clicks

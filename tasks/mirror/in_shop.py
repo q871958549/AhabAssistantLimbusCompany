@@ -1679,8 +1679,23 @@ class Shop:
                     return False
             if system is None and (self.system == "bleed" or (self.second_system and self.second_system_select == "bleed")):
                 system = "bleed"
+            # Never turn an optional high-tier purchase into a blind buy. The last
+            # required ingredient was independently verified on the shelf above.
+            optional = farm and not exact_name and (source == "tier" or (
+                self._decision_floor >= 4 and source == "keyword"))
+            if optional:
+                from module.expert.hard_farm import optional_purchase
+
+                exact_name = _purchase_title(auto.screenshot, purchase_pos, minimum_score=.97)
+                if not optional_purchase(exact_name, source, system):
+                    auto.mouse_click_blank(times=1)
+                    auto.sleep(.3)
+                    return False
+                if not self.do_not_enhance:
+                    reserve = max(reserve, MIN_BUY_AFTER_REFRESH)
             quote = _recipe_price(purchase_pos, scale) if exact_name else None
-            if exact_name and (quote is None or not _same_recipe_offer(auto.screenshot, purchase_pos, exact_name)):
+            if exact_name and (quote is None or (optional and quote < MIN_GIFT_PURCHASE_COST)
+                               or (not optional and not _same_recipe_offer(auto.screenshot, purchase_pos, exact_name))):
                 # The purchase panel is known. Never buy a different item from a shifted shelf.
                 auto.mouse_click_blank(times=1)
                 auto.sleep(.3)
@@ -1709,7 +1724,7 @@ class Shop:
                 if (fresh != purchase_pos or _recipe_price(fresh, scale) != quote
                         or not _same_recipe_offer(auto.screenshot, fresh, exact_name)):
                     budget.update(cost=-1, broke=True)
-                    log.warning("补件报价或画面发生变化，未提交购买")
+                    log.warning("饰品报价或画面发生变化，未提交购买")
                     return False
                 auto.mouse_action_with_pos(fresh, offset=False)
                 submitted = True
@@ -1732,7 +1747,7 @@ class Shop:
                 if exact_name and before - after != quote:
                     self._record_debit("purchase", before, None, exact_name)
                     budget.update(cost=-1, broke=True)
-                    log.warning("补件扣费与报价不符，未登记获得，停止本次购买和刷新")
+                    log.warning("饰品扣费与报价不符，未登记获得，停止本次购买和刷新")
                     return False
                 self._record_debit("purchase", before, after, selected_name)
                 if 0 <= after < before:
@@ -1842,7 +1857,7 @@ class Shop:
                 _buy_team_gifts()
             # Off-keyword tier badges do not justify spending the last upgrade budget.
             reserve = max(upgrade_reserve, MIN_BUY_AFTER_REFRESH if farm and not self.do_not_enhance else 0)
-            if not (farm and farm.fixed_only) and (self.fuse_aggressive_switch or rich_floor):
+            if not (farm and self._decision_floor >= 4) and (self.fuse_aggressive_switch or rich_floor):
                 log.debug("开始购买高阶/强化素材")
                 if self.shopping_strategy is False or (
                     self.shopping_strategy and self.shopping_strategy_select in (1, 3, 4)

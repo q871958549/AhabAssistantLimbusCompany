@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
+from functools import cache
 from itertools import combinations
 
+from module.expert import DEFAULT_KB_PATH
 from module.expert.gift_routes import core_progress, material_targets
 
 
@@ -22,6 +25,23 @@ def shop_plan(floor: int, owned: list[str], *, noir: bool) -> FarmShop:
     if floor == 5:
         return FarmShop((int(bool(gaps)), 0), True, gaps)
     return FarmShop((1, 1 if floor == 4 else 2), False, gaps)
+
+
+@cache
+def _catalogue() -> dict[str, str]:
+    try:
+        gifts = json.loads(DEFAULT_KB_PATH.read_text(encoding="utf-8"))["gifts"]
+        return {g["name"]: g["archetype"] for g in gifts if g.get("name") and g.get("archetype")}
+    except (KeyError, TypeError, ValueError, OSError):
+        return {}
+
+
+def optional_purchase(name: str, source: str, keyword: str | None) -> bool:
+    """A badge alone cannot justify spending the upgrade budget."""
+    system = _catalogue().get(name)
+    if not system or name in {"盛情款待", "赤红纠缠", "白棉花"}:
+        return False
+    return source == "tier" or (source == "keyword" and system == keyword)
 
 
 def _recipe_gain(names: set[str], progress: dict) -> int:
