@@ -270,6 +270,7 @@ def main(argv: list[str] | None = None) -> int:
                     saved["identities"],
                     deployment_order=saved["deployment_order"],
                     egos=saved["egos"],
+                    field_size=7 if num in (2, 3) else 6,
                     stats_dir=team_data.DEFAULT_COMMUNITY_STATS_DIR,
                     kb=kb,
                 )

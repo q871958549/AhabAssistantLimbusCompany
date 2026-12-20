@@ -3743,6 +3743,7 @@ def run_extreme_battle(
     eff_sp_thresh = int(tactical_params.get("proactive_sp_threshold", cfg_obj.proactive_sp_threshold))
     enable_toggle = bool(tactical_params.get("resonance_toggle_enabled", cfg_obj.enable_resonance_toggle)) and cfg_obj.enable_resonance_toggle
     archetype = str(getattr(advisor, "archetype", "bleed") or "bleed")
+    noir = archetype == "charge" and getattr(advisor, "secondary_archetype", None) == "tremor"
     req_tier = str(getattr(cfg_obj, "combat_tier", "auto") or "auto").lower()
     if req_tier in {"guard", "extreme"}:
         tier = req_tier
@@ -4426,7 +4427,15 @@ def run_extreme_battle(
             eff_heal_hp = receipts.rescue_threshold(
                 summary.floor, normal_heal_hp,
                 [s.get("hp") for c, s in zip(cols, slot_states) if c.get("is_portrait")], len(bad_cols),
+                noir=noir,
             )
+            if (noir and eff_heal_hp > normal_heal_hp and turn_min_hp is not None
+                    and 0 < turn_min_hp <= 40 and turn > last_proactive_turn):
+                # On the next turn only, let an emergency heal preempt the normal cooldown.
+                eff_proactive_cooldown = 1
+                for c, s in zip(cols, slot_states):
+                    if c.get("is_portrait") and c["owner_portrait_cx"] not in inactive:
+                        s["has_heal_ego"] = True
         for c, s in zip(cols, slot_states):
             if c["owner_portrait_cx"] in inactive:
                 s.update(has_heal_ego=False, has_sp_ego=False, can_defense=False)

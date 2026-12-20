@@ -13,6 +13,7 @@ from scripts.ops.mirror_decisions import DEBIT_KINDS, compact_decisions
 from scripts.ops.mirror_farm_history import farm_history, farm_window
 from scripts.ops.mirror_shop_history import fusion_history, observed_window, shop_history
 from scripts.ops.mirror_state import read_json, write_json
+from scripts.ops.mirror_teams import push_matches  # noqa: E402
 
 TURN = re.compile(rb"\[ExtremeBattle F(\d+) T(\d+)\] cols=(.*?)\(wave=([\d?/]+) game_turn=([\d?]+)\)")
 REJECTED = re.compile(
@@ -380,8 +381,7 @@ def analyze(summary: dict, decisions: list[dict], *, settlement: dict | None = N
                      "长按和技能图标变化分别记录，均不计作已施放。")
     cores = {}
     trial_hp = {}
-    if (summary.get("mode") == "endless_15f" and summary.get("team") == 2
-            and summary.get("gift_systems") == ["bleed", "charge"]):
+    if push_matches(summary, exact=True):
         from module.expert.gift_routes import core_progress
 
         ledger = summary.get("trial_ledger")
@@ -392,7 +392,7 @@ def analyze(summary: dict, decisions: list[dict], *, settlement: dict | None = N
                 trial_hp = dict(max_hp_pct=normal, boss_hp_pct=boss)
                 notes.append(f"苦难记录中体力上限累计增加 {normal:g}%，另有首领战专属加成 {boss}%。"
                              "仅统计已核到的词条，实际体力以敌方面板为准。")
-        cores = core_progress(summary.get("owned_gifts") or [], include_alternative=True)
+        cores = core_progress(summary.get("owned_gifts") or [], include_alternative=True, noir=summary["team"] == 3)
         for name, info in cores.items():
             info["receipts"] = sum(1 for shop in shops for item in (shop.get("fusion_prompts") or [])
                                    if isinstance(item, dict) and item.get("gift") == name)
@@ -443,7 +443,7 @@ def _reload_chain(run: Path, summary: dict) -> list[Path]:
     try:
         while (run.parent.name == "mirror_loop" and re.fullmatch(r"run_\d{8}_\d{6}", run.name)
                and summary.get("advisor_source") and not summary.get("recovery")
-               and summary.get("mode") == "endless_15f" and summary.get("team") == 2
+               and push_matches(summary)
                and summary.get("starlight_preset") == "full_3"):
             prior = _previous_run(run)
             if not prior or prior.is_symlink() or prior.name != summary["advisor_source"]:
@@ -453,7 +453,7 @@ def _reload_chain(run: Path, summary: dict) -> list[Path]:
             floor, modules, stars = summary["start_floor"], summary["modules_before"], summary["entry_starlight"]
             landing = (run / "resume_before.png").stat().st_mtime
             end = beat["last_progress_at"]
-            if (saved.get("outcome") != "running" or saved.get("modules_after") is not None
+            if (not push_matches(saved) or saved.get("outcome") != "running" or saved.get("modules_after") is not None
                     or saved.get("starlight_after") is not None
                     or any(saved.get(k) != summary[k] for k in (
                         "mode", "team", "starlight_preset", "modules_before", "entry_starlight"))
@@ -490,7 +490,8 @@ def _event_handoff(run, summary, prior):
                    or d.get("outcome") != "stuck_stale_heartbeat" for d in (saved, packet))
             or type(receipt["modules_before"]) is not int or receipt["modules_before"] < 10
             or type(receipt["entry_starlight"]) is not int or receipt["entry_starlight"] < 1100
-            or any(d.get("mode") != "endless_15f" or d.get("team") != 2
+            or not push_matches(summary) or not push_matches(saved)
+            or any(d.get("mode") != "endless_15f" or d.get("team") != summary["team"]
                    or d.get("modules_before") != receipt["modules_before"]
                    or d.get("entry_starlight") != receipt["entry_starlight"] for d in (summary, saved, receipt))
             or last.get("is_stale") is not True or beat.get("scene") != "event" or not beat.get("progress_seq")
@@ -524,7 +525,7 @@ def _quote_handoff(run, summary, prior):
             or compact_decisions(prior) != saved.get("floor_decisions")):
         return None
     try:
-        original = checkpoint(prior, "endless_15f", 2, "full_3")
+        original = checkpoint(prior, "endless_15f", summary["team"], "full_3")
     except RecoveryDenied:
         return None
     if (not original.get("paused_quote") or any(receipt.get(k) != v for k, v in original.items())
@@ -549,7 +550,7 @@ def _quote_handoff(run, summary, prior):
     return dict(floor=original["floor"], skill_balance=original["skill_balance"], recovery_sec=receipt["recovery_sec"])
 
 
-def _early_denial(denied: Path, rejected: dict, floor: int, start: float, end: float) -> bool:
+def _early_denial(denied: Path, rejected: dict, floor: int, start: float, end: float, team: int) -> bool:
     """Accounting only: playback can stop the first probe before any HUD crop is taken."""
     from scripts.ops.mirror_review import replay_case
 
@@ -566,7 +567,7 @@ def _early_denial(denied: Path, rejected: dict, floor: int, start: float, end: f
             and case.get("expected") == "STALLED" and case.get("prior_strikes") == 1
             and case.get("battles") == [] and report.get("battle_samples") == 0
             and report.get("elapsed_sec") == 0 and report.get("mode") == "endless_15f"
-            and report.get("team") == 2 and report.get("max_floor") is None
+            and report.get("team") == team and report.get("max_floor") is None
             and re.fullmatch(r"[0-9a-f]{40}", str(case.get("commit"))) is not None and replay_case(case))
 
 
@@ -582,7 +583,7 @@ def _retry_handoff(run, summary, prior):
         rejected = read_json(prior / "cycle_summary.json")
         allowed = {"cycle_summary.json", "cycle_review.json", "review-case.json", "recover_battle_1.png"}
         if (rejected.get("outcome") != "recovery_denied" or rejected.get("mode") != "endless_15f"
-                or rejected.get("team") != 2 or rejected.get("error_detail") != "未确认同一局战斗或空闲大厅"
+                or rejected.get("team") != summary["team"] or rejected.get("error_detail") != "未确认同一局战斗或空闲大厅"
                 or rejected.keys() - {"mode", "team", "outcome", "error_detail", "timestamp"}
                 or any(p.name not in allowed or p.is_symlink() for p in prior.iterdir())):
             return None
@@ -597,7 +598,7 @@ def _retry_handoff(run, summary, prior):
             or saved.get("floor_decisions") != compact_decisions(prior)):
         return None
     try:
-        original = checkpoint(prior, "endless_15f", 2, "full_3")
+        original = checkpoint(prior, "endless_15f", summary["team"], "full_3")
     except RecoveryDenied:
         return None
     floor = original["floor"]
@@ -645,7 +646,7 @@ def _retry_handoff(run, summary, prior):
         if shot.exists():
             if not packet["timestamp"] <= shot.stat().st_mtime <= stop_time:
                 return None
-        elif not _early_denial(denied, rejected, floor, stop_time, stamps[0]):
+        elif not _early_denial(denied, rejected, floor, stop_time, stamps[0], summary["team"]):
             return None
         timing["denied_run"] = denied.name
     return prior, timing

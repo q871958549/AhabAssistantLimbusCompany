@@ -350,6 +350,45 @@ def _reset_list_to_top(my_position, first_position, list_bbox, scale) -> tuple[l
 
 @begin_and_finish_time_log(task_name="寻找队伍")
 # 找队
+def _verified_top_rows(texts):
+    rows = ["".join(str(t).split()) for t in (texts or [])]
+    if len(rows) < 5 or not all(rows[:5]) or len(set(rows[:5])) != 5:
+        return None
+    numbers = [_extract_slot_number(t) for t in rows[:5]]
+    # Two renamed rows and a deleted slot shift the first visible default number.
+    if numbers in ([None, None, 4, 5, 6], [None, None, 3, 4, 5], [1, 2, 3, 4, 5]):
+        return rows[:5]
+    return None
+
+
+def _select_managed_row(num, position):
+    """Require a repeatable top anchor, then match the selected header. No drag-distance guesses."""
+    x, y = map(round, position)
+    box = _team_dropdown_crop(position, 1, auto.screenshot)
+    if not box or not auto.find_element("teams/team_code_assets.png"):
+        return False
+    scroll = getattr(auto.input_handler, "mouse_scroll_at", None)
+    if not callable(scroll):
+        return False
+    scroll(x, y + 245, 16)
+    sleep(1.1)
+    if auto.take_screenshot() is None:
+        return False
+    rows = _verified_top_rows(_ocr_dropdown_texts(box))
+    if not rows or auto.take_screenshot() is None or rows != _verified_top_rows(_ocr_dropdown_texts(box)):
+        return False
+    auto.mouse_click(x, round(y + 70 + ORDERED_TEAM_ROW_HEIGHT * (num - 1)))
+    sleep(.75)
+    for _ in range(2):
+        if (auto.take_screenshot() is None or not auto.find_element("teams/identify_assets.png")
+                or not auto.find_element("teams/team_code_assets.png")):
+            return False
+        header = auto.find_text_element("", my_crop=(400, 210, 960, 290), only_text=True)
+        if not isinstance(header, list) or "".join("".join(header).split()) != rows[num - 1]:
+            return False
+    return True
+
+
 def select_battle_team(num):
     scale = cfg.set_win_size / 1440
     my_position = [0, 150 * scale]
@@ -363,6 +402,9 @@ def select_battle_team(num):
             auto.mouse_click(back_button[0], back_button[1])
     if identify_position := auto.find_element("teams/identify_assets.png", take_screenshot=True):
         position = [identify_position[0] - 2150 * scale, identify_position[1] + 215 * scale]
+        if (num in (2, 3) and scale == 1 and cfg.select_team_by_order
+                and os.getenv("AALC_ISOLATED_DISPLAY") and hasattr(auto, "input_handler")):
+            return _select_managed_row(num, position)
         auto.mouse_click_blank()
         my_position[0] += position[0]
         my_position[1] += position[1]

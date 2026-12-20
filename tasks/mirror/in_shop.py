@@ -1727,15 +1727,16 @@ class Shop:
                   and self.second_system_action[1] and not self.shopping_strategy)
         dual_order = None
         roll_order = None
-        if (endless_rich and self.system == "bleed" and self.second_system and self.second_system_select == "charge"
+        if ((endless_rich or (self.farm_hard and self._noir())) and self._charge_pair()
                 and self.second_system_setting == 1 and self.second_system_action[1] and not self.shopping_strategy):
             from module.expert.gift_routes import confirmed_keyword_roll, keyword_order, refresh_order
 
             # Freeze the order for this visit so alternation cannot refresh the same keyword twice.
             observed = getattr(advisor, "owned_gifts", None) or []
-            dual_order = keyword_order(observed)
+            dual_order = keyword_order(observed, noir=self._noir())
             ledger = getattr(advisor, "decision_ledger", None)
-            roll_order = refresh_order(observed, self._decision_floor, getattr(ledger, "last_keyword_target", None))
+            roll_order = refresh_order(observed, self._decision_floor, getattr(ledger, "last_keyword_target", None),
+                                       noir=self._noir())
         upgrade_reserve = 0
         max_outer_passes = 16 if endless_rich else 10
         outer_passes = 0
@@ -1959,6 +1960,13 @@ class Shop:
                 continue
 
             break
+
+    def _noir(self):
+        return (self.system == "charge" and self.second_system and self.second_system_select == "tremor"
+                and self.second_system_setting == 1)
+
+    def _charge_pair(self):
+        return self._noir() or (self.system == "bleed" and self.second_system and self.second_system_select == "charge")
 
     def _protected_keywords(self):
         """Do not consume secondary recipe materials while collecting both systems."""
@@ -2425,12 +2433,12 @@ class Shop:
         record = getattr(advisor, "record_stage", None)
         floor = self._decision_floor
         if not (self.endless_rich_shop and type(floor) is int and 1 <= floor <= 15 and callable(record)
-                and self.system == "bleed" and self.second_system and self.second_system_select == "charge"
+                and self._charge_pair()
                 and self.second_system_setting == 1):
             return
         from module.expert.gift_routes import core_progress
 
-        history = core_progress(getattr(advisor, "owned_gifts", None) or [], include_alternative=True)
+        history = core_progress(getattr(advisor, "owned_gifts", None) or [], include_alternative=True, noir=self._noir())
         targets = [name for name, state in history.items() if not state["seen"] and not state["unseen"]]
         if not targets:
             return
@@ -2451,8 +2459,7 @@ class Shop:
 
     def _try_charge_preview(self, first, labels, attempted):
         """Never use a recipe icon as evidence of a purchase, submission or result."""
-        if not (self.endless_rich_shop and self.system == "bleed" and self.second_system
-                and self.second_system_select == "charge" and self.second_system_setting == 1
+        if not (self.endless_rich_shop and self._charge_pair() and self.second_system_setting == 1
                 and not self.shop_fuse_use_starlight and self._decision_floor is not None):
             return None
         from tasks.mirror.fusion_preview import available_icons, eligible_charge_shapes, matches_preview
@@ -2597,8 +2604,7 @@ class Shop:
 
     def finish_pending_charge(self, floor, preview, dialog, shape, *, check_owner, bonus_only=False):
         """Continue the outstanding question only. No selection, refresh, or repeat purchase."""
-        if not (self.endless_rich_shop and self.system == "bleed" and self.second_system
-                and self.second_system_select == "charge" and self.second_system_setting == 1
+        if not (self.endless_rich_shop and self._charge_pair() and self.second_system_setting == 1
                 and not self.shop_fuse_use_starlight and self.paid_shop_floor == self.exit_only_floor == floor
                 and 6 <= floor <= 15 and self._resumed_charge is None):
             raise FusionDialogBlocked("原店、楼层或体系不符，未继续合成")
@@ -2666,6 +2672,12 @@ class Shop:
             g = gift_name.split("_")
             if g[0] in target_systems:
                 system_gifts.append(gift)
+        if self._noir():
+            from module.expert.gift_routes import keyword_order
+
+            observed = getattr(getattr(self, "expert_advisor", None), "owned_gifts", None) or []
+            order = keyword_order(observed, noir=True)
+            system_gifts.sort(key=lambda g: order.index(g.rsplit("/", 1)[-1].split("_")[0]))
 
         if self.enter_fuse() is False:
             # No verified fusion screen. Repeating the same navigation for
@@ -2679,7 +2691,7 @@ class Shop:
             list_view = None
             list_block = auto.find_element("mirror/shop/gifts_list_block.png", take_screenshot=True)
             check_bonus = (_fuse_round > 0 and self.endless_rich_shop and self._decision_floor is not None
-                           and self.system == "bleed" and self.second_system and self.second_system_select == "charge")
+                           and self._charge_pair())
             if check_bonus and self._clear_fusion_bonus(previous):
                 previous = None
                 continue
@@ -3795,9 +3807,12 @@ class Shop:
             return "未识别到购买按钮"
         if self._shop_field((438, 206, 1090, 338)) != title:
             return "技能替换对象不符"
-        if requested_sinner is not None or self._reserve_for_frontline():
+        if requested_sinner is not None or self._noir() or self._reserve_for_frontline():
             matches = [i for i, name in enumerate(all_sinners_name_zh) if name in title[2:-3]]
             allowed = [requested_sinner] if requested_sinner is not None else self._skill_sinner_indices()
+            if self._noir() and (self.skill_replacement_mode != 0
+                                 or requested_sinner is not None and requested_sinner not in self._skill_sinner_indices()):
+                return "充震换招对象或模式不符"
             if len(matches) != 1 or matches[0] not in allowed:
                 return "技能替换对象不符"
         old = self._shop_field((1935, 225, 2057, 325), empty=None)
@@ -3968,8 +3983,7 @@ class Shop:
     def _reserve_for_frontline(self) -> bool:
         """Keep early funds for both core gifts when all seven preferred starters are available."""
         floor = self._decision_floor
-        if (not self.endless_rich_shop or self.shopping_strategy or self.system != "bleed"
-                or not self.second_system or self.second_system_select != "charge"
+        if (not self.endless_rich_shop or self.shopping_strategy or not self._charge_pair()
                 or self.second_system_setting != 1 or type(floor) is not int or not 1 <= floor <= 5):
             return False
         advisor = getattr(self, "expert_advisor", None)
@@ -3994,7 +4008,7 @@ class Shop:
         from module.expert.gift_routes import core_progress
 
         observed = getattr(advisor, "owned_gifts", None)
-        return isinstance(observed, list) and any(not item["seen"] for item in core_progress(observed).values())
+        return isinstance(observed, list) and any(not item["seen"] for item in core_progress(observed, noir=self._noir()).values())
 
     def _skill_sinner_indices(self):
         # Formation stores rank by portrait index, not portrait index by rank.
@@ -4002,7 +4016,11 @@ class Shop:
         if limit > 7 and self._reserve_for_frontline():
             limit = 7
         ranks = self.sinner_team[:12]
-        return [ranks.index(rank) for rank in range(1, limit + 1) if ranks.count(rank) == 1]
+        eligible = [ranks.index(rank) for rank in range(1, limit + 1) if ranks.count(rank) == 1]
+        if self._noir():
+            # Ryoshu, Don, Yi Sang, Hong Lu. Keep the team's support and reserve skills.
+            return [idx for idx in (3, 2, 0, 5) if idx in eligible and ranks[idx] <= 7]
+        return eligible
 
     def id_skill_replacement(self, image_path, *, slot=0):
         """

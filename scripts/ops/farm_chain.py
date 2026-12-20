@@ -26,6 +26,7 @@ from scripts.ops.mirror_credit import (
 )
 from scripts.ops.mirror_report import review_cycle
 from scripts.ops.mirror_state import read_json, write_json
+from scripts.ops.mirror_teams import PUSH_TEAM, farm_after  # noqa: E402
 from scripts.ops.run_mirror_cycle import _emit
 
 OPS = loop.ROOT / "logs" / "ops"
@@ -122,18 +123,18 @@ def next_launch(s, *, run_dir=None):
         return None
     paid = s.get("starlight_after")
     if type(paid) is int:
-        return ("endless_15f", 2) if paid >= 1100 else ("farm_hard", 3 - s["team"])
+        return ("endless_15f", PUSH_TEAM) if paid >= 1100 else ("farm_hard", 3 - s["team"])
     start, last = s.get("entry_starlight"), s.get("last_map_starlight")
     if isinstance(last, int) and last >= 1100:
         if not isinstance(start, int) or not start - 30 <= last <= start + 250:
             return None
-        return "endless_15f", 2
+        return "endless_15f", PUSH_TEAM
     # The map precedes the boss reward. A matching offer and 100% receipt
     # can warrant a 15F preflight, but only record_opening can approve full_3.
     if (run_dir is not None and type(start) is int and start + 250 >= 1100
             and check_full_boost_candidate(run_dir, s, recovery.current_game_start())):
         _emit("已核对开局、五层报价和领取回执，转十五层入口复核实际余额")
-        return "endless_15f", 2
+        return "endless_15f", PUSH_TEAM
     return "farm_hard", 3 - s["team"]
 
 
@@ -321,7 +322,7 @@ def start_for_starlight(state, summary):
                          wait_reason=f"星芒不足转困五: {summary.get('error_detail')}"[:200]))
     farm = shlex.join([str(loop.wd.PY), "-u", str(loop.wd.RUNNER_SCRIPT),
                        "--mode", "farm_hard", "--team", str(team), "--starlight-preset", "value",
-                       *_effective_farm_profile_args(team, []),
+                       # Managed rotations always use the two dedicated full formations.
                        "--min-modules", "10", "--max-minutes", "120", "--out-dir", str(run_dir)])
     # The chain reviews each finished farm and launches the next rotation or the 15F push.
     chain = shlex.join([str(loop.wd.PY), "-u", "-m", "scripts.ops.farm_chain", "--after", str(run_dir)])
@@ -411,12 +412,12 @@ def follow(run_dir, stamp):
             if debit_balance is None:
                 _emit("五层回执缺失且扣款证据不完整，保留现场")
                 return 0
-            plan = ("farm_hard", 3 - summary["team"])
+            plan = ("farm_hard", farm_after(summary["team"]))
             resume_args = ["--check-after-debit", str(run_dir)]
         if after_clear or recovery.loss_candidate(summary):
             # The next child holds the controller lock and checks the actual
             # entrance twice before initiating a different team.
-            plan = ("farm_hard", 3 - summary["team"])
+            plan = ("farm_hard", farm_after(summary["team"]))
             resume_args = ["--check-after-clear" if after_clear else "--check-after-loss", str(run_dir)]
         if controls or frozen or summary.get("outcome") in recovery.INTERRUPTED or recovery.skipped_skill_quote(summary):
             try:
@@ -511,7 +512,7 @@ def follow(run_dir, stamp):
                         str(team),
                         "--starlight-preset",
                         "value",
-                        *_effective_farm_profile_args(team, resume_args),
+                        # A saved recovery selects its original profile from its receipt.
                         *resume_args,
                         "--min-modules",
                         "10",

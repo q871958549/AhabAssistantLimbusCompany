@@ -79,9 +79,14 @@ def possible_stagger(frame, x, scale) -> bool:
     return bool(((r > 130) & (g > 95) & (b < 72) & (g > b+72) & (r > b+90)).mean() > .13)
 
 
-def rescue_threshold(floor: int, normal: int, hp: list[int | None], bad: int) -> int:
+def rescue_threshold(floor: int, normal: int, hp: list[int | None], bad: int, *, noir: bool = False) -> int:
     """Raise the threshold only when several portraits or clashes are at risk."""
-    wounded = sum(v is not None and 0 < v <= 100 for v in hp)
+    valid = [v for v in hp if type(v) is int and 0 < v]
+    if noir and floor >= 8:
+        wounded = sum(v <= 115 for v in valid)
+        if wounded >= 2 or (wounded and bad >= 2) or any(v <= 40 for v in valid):
+            return max(normal, 115)
+    wounded = sum(v <= 100 for v in valid)
     if floor >= 11 and (wounded >= 2 or (wounded and bad >= 2)):
         return max(normal, 100)
     return normal

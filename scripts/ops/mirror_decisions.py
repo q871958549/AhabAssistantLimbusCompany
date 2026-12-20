@@ -8,6 +8,7 @@ import re
 from pathlib import Path
 
 from scripts.ops.mirror_state import read_json, write_json
+from scripts.ops.mirror_teams import push_matches
 
 FILE = "floor_decisions.json"
 RECOVERY_KINDS = ("party_heal", "single_revive")
@@ -140,7 +141,7 @@ class DecisionLedger:
                 # never the presence or acquisition of a corresponding gift.
                 choice = fields.get("selection")
                 if (action == "keyword_refresh" and isinstance(choice, dict)
-                        and choice.get("requested_system") in ("bleed", "charge")):
+                        and choice.get("requested_system") in ("bleed", "charge", "tremor")):
                     from module.expert.gift_routes import confirmed_keyword_roll
 
                     if confirmed_keyword_roll(before, after, quote, fields.get("shelf_changed")):
@@ -278,7 +279,7 @@ def recent_pack_history(
     run_dir: Path, team: int, *, long_pack_floors: set[tuple[int, str]] | None = None,
 ) -> tuple[dict[tuple[int, str], int], dict[tuple[int, str], int]]:
     """Collect verified shop costs and battle retries in the same pass over recent runs."""
-    if run_dir.parent.name != "mirror_loop" or type(team) is not int or team not in (1, 2):
+    if run_dir.parent.name != "mirror_loop" or type(team) is not int or team not in (1, 2, 3):
         return {}, {}
     try:
         runs = sorted(p for p in run_dir.parent.glob("run_*") if p.name < run_dir.name
@@ -292,7 +293,7 @@ def recent_pack_history(
     for prior in runs[-96:] if long_pack_floors is not None else runs[-48:]:
         summary = read_json(prior / "cycle_summary.json")
         if (summary.get("mode") != "endless_15f" or type(summary.get("team")) is not int or summary.get("team") != team
-                or summary.get("starlight_preset") != "full_3"):
+                or (team == 3 and not push_matches(summary)) or summary.get("starlight_preset") != "full_3"):
             continue
         rows = compact_decisions(prior, all_floors=True)
         _record_pack_retries(history if prior in recent else {}, prior, summary, rows,

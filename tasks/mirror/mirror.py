@@ -2085,7 +2085,8 @@ class Mirror:
         team_setting = cfg.config.teams.get(str(self.team_order))
         if trial:
             trial.verify_roster()
-        elif team_setting and team_setting.use_team_code and team_setting.team_code:
+        elif (not getattr(self, "managed_formation", False) and team_setting
+              and team_setting.use_team_code and team_setting.team_code):
             if not load_team_code_in_game(team_setting.team_code):
                 log.warning("编队码加载失败，继续使用当前队伍配置")
         loop_count = 30

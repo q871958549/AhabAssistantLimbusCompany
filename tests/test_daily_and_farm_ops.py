@@ -144,7 +144,7 @@ CLEAR = {
 def test_only_real_clears_rotate_and_only_verified_balances_launch_endless():
     assert farm.next_launch(CLEAR) == ("farm_hard", 2)
     assert farm.next_launch(dict(CLEAR, team=2)) == ("farm_hard", 1)
-    assert farm.next_launch(dict(CLEAR, entry_starlight=1040, last_map_starlight=1100)) == ("endless_15f", 2)
+    assert farm.next_launch(dict(CLEAR, entry_starlight=1040, last_map_starlight=1100)) == ("endless_15f", 3)
     for patch in (
         dict(outcome="running"),
         dict(outcome="timeout"),

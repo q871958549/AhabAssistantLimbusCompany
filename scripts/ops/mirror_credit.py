@@ -13,6 +13,7 @@ from PIL import Image
 
 from scripts.ops.mirror_report import _receipt_dialog, receipt_balance
 from scripts.ops.mirror_state import read_json, write_json
+from scripts.ops.mirror_teams import push_matches  # noqa: E402
 
 
 def capture_offer(run: Path, shot) -> None:
@@ -163,7 +164,7 @@ def push_clear_candidate(summary):
     """A paid final floor may be checked against a receipt, never treated as a balance."""
     before, after = summary.get("modules_before"), summary.get("modules_after")
     entry, paid = summary.get("entry_starlight"), summary.get("starlight_after")
-    return (summary.get("mode") == "endless_15f" and summary.get("team") == 2
+    return (push_matches(summary)
             and summary.get("starlight_preset") == "full_3" and summary.get("max_floor") == 15
             and summary.get("outcome") == "completed" and not summary.get("error_detail")
             and type(before) is int and type(after) is int and after >= 10 and before - after == 5
@@ -470,7 +471,7 @@ def fusion_predecessor(run: Path, summary: dict, final: dict) -> tuple[Path, lis
         # A refusal before any action may leave an initial image but no heartbeat.
         denied = read_json(prior / "cycle_summary.json")
         if (prior.is_symlink() or set(denied) != {"mode", "team", "outcome", "error_detail", "timestamp"}
-                or (denied["mode"], denied["team"], denied["outcome"]) != ("endless_15f", 2, "recovery_denied")
+                or (denied["mode"], denied["team"], denied["outcome"]) != ("endless_15f", final["team"], "recovery_denied")
                 or denied["error_detail"] not in ("没有确认回到大厅，保留当前画面", "游戏、控制权或本局进度已变化",
                                                  "历史画面无法核实为同一暂停商店")
                 or {p.name for p in prior.iterdir()} - {"cycle_summary.json", "review-case.json",
@@ -484,7 +485,7 @@ def fusion_predecessor(run: Path, summary: dict, final: dict) -> tuple[Path, lis
             or receipt != read_json(run / "recovery.json") or receipt.get("resumed_scene") != "shop"
             or receipt.get("fusion_stop") is not True or summary["start_floor"] != receipt["floor"]):
         return None
-    expected = checkpoint(prior, "endless_15f", 2, "full_3")
+    expected = checkpoint(prior, "endless_15f", final["team"], "full_3")
     start = read_json(run / "last_progress.json")["started_at"]
     if (any(receipt.get(k) != v for k, v in expected.items())
             or not 0 <= start - receipt["confirmed_at"] <= 30
@@ -526,7 +527,8 @@ def _paid_push_origin(run: Path, summary: dict, session_start: float) -> bool:
     if (not session_start <= first.stat().st_mtime <= beat["started_at"] <= opening.stat().st_mtime
             <= beat["last_progress_at"] or beat["modules_before"] != summary["modules_before"]
             or log.read_text(encoding="utf-8").count(
-                "[CYCLE_START] mode=endless_15f team=2 preset=full_3 opening_cost=930 gift_systems=bleed+charge "
+                f"[CYCLE_START] mode=endless_15f team={summary['team']} preset=full_3 opening_cost=930 "
+                f"gift_systems={'+'.join(summary['gift_systems'])} "
                 f"observe_gift=False modules_before={summary['modules_before']} ") != 1):
         return False
     home = _ocr(first)
@@ -569,8 +571,8 @@ def confirmed_paid_defeat(run: Path, summary: dict, session_start: float) -> boo
     before, after = summary.get("modules_before"), summary.get("modules_after")
     start, last = summary.get("entry_starlight"), summary.get("last_map_starlight")
     if (not session_start or not paid_defeat_candidate(summary) or summary.get("mode") != "endless_15f"
-            or summary.get("team") != 2 or summary.get("starlight_preset") != "full_3"
-            or summary.get("gift_systems") != ["bleed", "charge"] or not isinstance(stats, dict)
+            or not push_matches(summary, exact=True) or summary.get("starlight_preset") != "full_3"
+            or not isinstance(stats, dict)
             or type(stats.get("defeats")) is not int or stats["defeats"] != 1
             or type(stats.get("hopeless_aborts")) is not int or stats["hopeless_aborts"] != 0
             or type(start) is not int or start < 1100 or type(last) is not int or not start-930 <= last < 1100
@@ -944,7 +946,7 @@ def verified_farm_interval(run, following, window, state, *, save=False, earlier
         before, after = prior.get("modules_before"), prior.get("modules_after")
         if any(type(v) is not int or v < 0 for v in (start, end, before, after)) or before <= after:
             return None
-        # At 1100 the managed handoff starts team 2 regardless of the farming
+        # At 1100 the managed handoff starts a dedicated push regardless of the farming
         # team. Require its additional opening confirmation before crediting the farm.
         full = nxt.get("mode") == "endless_15f"
         if full:
@@ -952,7 +954,7 @@ def verified_farm_interval(run, following, window, state, *, save=False, earlier
                     or not re.fullmatch(r"farm_[0-9]{8}_[0-9]{6}", run.name)
                     or not re.fullmatch(r"run_[0-9]{8}_[0-9]{6}", following.name)
                     or prior.get("starlight_preset") != "value" or nxt.get("starlight_preset") != "full_3"
-                    or nxt.get("start_floor") != 0 or nxt.get("team") != 2
+                    or nxt.get("start_floor") != 0 or not push_matches(nxt)
                     or end < 1100 or type(nxt.get("modules_before")) is not int
                     or not 10 <= after <= nxt["modules_before"]):
                 return None

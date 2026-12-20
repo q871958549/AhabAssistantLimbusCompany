@@ -58,6 +58,7 @@ from module.expert.progress_watchdog import (  # noqa: E402
     write_handoff_packet,
 )
 from scripts.ops import mirror_review as review  # noqa: E402
+from scripts.ops import mirror_teams  # noqa: E402
 from scripts.ops.mirror_decisions import compact_decisions  # noqa: E402
 
 ORCA = Path(os.environ.get("ORCA_CLI_COMMAND") or "/home/timmy/.config/orca/linux-orca-cli-shim/orca")
@@ -532,7 +533,7 @@ def _resume_pending_event(state, bundle):
     if not display:
         return False
     try:
-        info = recovery.checkpoint(source, "endless_15f", 2, "full_3")
+        info = recovery.checkpoint(source, "endless_15f", review.read_json(source / "cycle_summary.json").get("team"), "full_3")
         ready = (recovery.pending_sapling_ready(info, display) if info.get("sapling_stop")
                  else info.get("event_stop") and recovery.pending_event_ready(info, display))
         # Both frames must belong to the game that is still waiting for this handoff.
@@ -752,6 +753,13 @@ def _launch_runner(state: dict, *, resume_floor: int | None = None) -> bool:
     out_dir = LOOP_DIR / f"run_{stamp}"
     log_path = LOOP_DIR / f"run_{stamp}.log"
     args = list(wd.RUNNER_ARGS)
+    if resume_floor is not None or state.get("recover_from"):
+        source = state.get("run_dir") if resume_floor is not None else state["recover_from"]
+        saved = review.read_json(Path(source) / "cycle_summary.json") if source else {}
+        if not mirror_teams.push_matches(saved):
+            log("续局编队与体系未能核实，保留原局")
+            return False
+        args[args.index("--team") + 1] = str(saved["team"])
     if resume_floor is not None:
         args.extend(["--start-floor", str(resume_floor), "--resume-in-place"])
     elif state.get("recover_from"):
@@ -809,7 +817,7 @@ def _handle_runner_dead(state: dict, now: float, *, game_lost: bool = False) -> 
 
     if run_dir and summary.get("mode") == "endless_15f" and summary.get("outcome") in INTERRUPTED:
         try:
-            checkpoint(run_dir, "endless_15f", 2, "full_3")
+            checkpoint(run_dir, "endless_15f", summary.get("team"), "full_3")
         except RecoveryDenied as exc:
             summary["resume_checked"] = False
             state["wait_reason"] = str(exc)
@@ -982,7 +990,7 @@ def _retry_refused_shop(state: dict, summary: dict, games: list[int]) -> bool:
         display = _managed_probe_display()
         if not display or _farm_unit_active() or not _runner_slot_available():
             return False
-        info = recovery.checkpoint(source, "endless_15f", 2, "full_3")
+        info = recovery.checkpoint(source, "endless_15f", review.read_json(source / "cycle_summary.json").get("team"), "full_3")
         if (info.get("source") != source.name or info.get("floor") != summary["max_floor"]
                 or info.get("last_scene") != "shop" or info.get("skip_skill_floor") != info["floor"]
                 or info.get("attempt") != 1 or info.get("paused_quote")

@@ -188,6 +188,10 @@ def test_pack_history_requires_verified_retries_or_a_clear_and_the_actual_card(t
     assert recent_pack_history(current, 2)[1][13, "嘉年华"] == 3
     visit(11, next_card=True)
     assert recent_pack_history(current, 2)[1][13, "嘉年华"] == 0
+    visit(12, retries=2, team=3, formation_number=3, gift_systems=["charge", "tremor"])
+    visit(13, retries=3, team=3, formation_number=3, gift_systems=["bleed", "charge"])
+    assert recent_pack_history(current, 3)[1] == {(13, "嘉年华"): 2}
+    assert recent_pack_history(current, 2)[1][13, "嘉年华"] == 0
 
 
 def test_pack_history_requires_matching_shop_resume_before_crediting_a_clear(monkeypatch, tmp_path):

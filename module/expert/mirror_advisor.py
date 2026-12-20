@@ -99,6 +99,15 @@ def _empty_trial_ledger() -> dict[str, int | float]:
     }
 
 
+def noir_trial_penalty(effects, ledger):
+    """Penalize stacking enemy clash sources before the deep floors. Never credit unknown benefits."""
+    power = {"coin_power": 2, "base_power": 1, "clash_power": 1, "final_power": 1, "offense_level": 1 / 3}
+    prior = sum(max(0, ledger.get(k, 0)) * weight for k, weight in power.items())
+    added = sum(max(0, e.get("value") or 0) * power.get(e.get("kind"), 0) for e in effects)
+    damage = sum(max(0, e.get("value") or 0) for e in effects if e.get("kind") == "damage_dealt_pct")
+    return added * (10 + min(10, prior)) + damage * (.5 if prior + added >= 3 else .2)
+
+
 def _best_trial_pair(result: dict[str, Any]) -> None:
     """Preserve learned penalties and audit overrides when comparing two-card offers."""
     ranked = result["ranked"]
@@ -197,8 +206,11 @@ class MirrorExpertAdvisor:
         if recorder is not None:
             recorder.record(stage=stage, metadata=metadata, screenshot=screenshot)
 
+    def _dual_route(self):
+        return (self.archetype, self.secondary_archetype) in (("bleed", "charge"), ("charge", "tremor"))
+
     def _high_trial(self, floor: int, text: str) -> TrialMatch | None:
-        if self.hard_mode and self.archetype == "bleed" and self.secondary_archetype == "charge":
+        if self.hard_mode and self._dual_route():
             return complete_trial(floor, text)
         return None
 
@@ -277,12 +289,24 @@ class MirrorExpertAdvisor:
             log.debug(f"Rust 苦难评估失败（回退旧逻辑）: {exc}")
             return None
 
+        noir_costs = {}
+        if self.hard_mode and self.archetype == "charge" and self.secondary_archetype == "tremor":
+            try:
+                noir_costs = {c["index"]: noir_trial_penalty(engine.parse_trial_effects(c["trial_text"]), self.trial_ledger)
+                              for c in choices}
+            except (AttributeError, TypeError, ValueError, RuntimeError):
+                # All cards retain the baseline score if a single parse failed.
+                noir_costs = {}
         # 叠加持久化学习词条覆盖并执行自检防毒苦难纠偏
         ranked_items = list(result.get("ranked") or [])
         for item in ranked_items:
             idx = int(item.get("index", -1))
             if 0 <= idx < len(cards):
                 extra = self.watchdog.extra_trial_penalty(str(cards[idx].get("trial_text") or ""))
+                if risk := noir_costs.get(idx):
+                    item["threat_penalty"] = float(item.get("threat_penalty") or 0.0) + risk
+                    item["net_score"] = float(item.get("net_score") or 0.0) - risk
+                    item["reason"] = f"[充震拼点与伤害风险 +{risk:.1f}] {item.get('reason', '')}"
                 if extra > 0:
                     item["threat_penalty"] = float(item.get("threat_penalty") or 0.0) + extra
                     item["net_score"] = float(item.get("net_score") or 0.0) - extra
@@ -545,12 +569,12 @@ class MirrorExpertAdvisor:
         # the image match. A visible ingredient cannot pay down battle risk.
         materials = []
         retry_choice = best_idx
-        if (hard_mode and self.archetype == "bleed" and self.secondary_archetype == "charge"
-                and secondary_reward_system == "charge" and pack_rewards
+        if (hard_mode and self._dual_route()
+                and secondary_reward_system == self.secondary_archetype and pack_rewards
                 and len(pack_rewards) == len(pack_names) == 5):
             from module.expert.gift_routes import missing_pack_materials
 
-            materials = missing_pack_materials(self.owned_gifts, pack_rewards)
+            materials = missing_pack_materials(self.owned_gifts, pack_rewards, noir=self.archetype == "charge")
             if not should_refresh and original == best_idx and not revive_cost and any(materials):
                 danger = {int(item["index"]): item.get("danger_penalty") for item in ranked}
                 baseline = safety_key((best_score, best_idx))
@@ -569,7 +593,7 @@ class MirrorExpertAdvisor:
         # Repeated full budgets on BOTH adjacent floors are a time cost, not
         # evidence of defeat. A clean clear on this floor takes precedence.
         timed_choice = best_idx
-        if (hard_mode and self.secondary_archetype == "charge" and self.archetype == "bleed"
+        if (hard_mode and self._dual_route()
                 and 12 <= resolved_floor <= 14 and not request["refreshes_left"] and not should_refresh
                 and legacy_weights[best_idx] == -5 and best_idx == retry_choice == original
                 and self.pack_retries.get((resolved_floor, pack_names[best_idx])) != 0

@@ -3100,7 +3100,7 @@ def test_receipt_only_accepts_matching_signed_totals_and_uses_actual_balance():
     assert receipt_balance(items + [items[-1]], (2560, 1440), 1000) is None
     assert receipt_balance(items, (2560, 1440), None) is None
     complete = dict(mode="farm_hard", team=1, outcome="completed", max_floor=5, modules_before=87, modules_after=82)
-    assert farm.next_launch(dict(complete, starlight_after=1100, last_map_starlight=1060)) == ("endless_15f", 2)
+    assert farm.next_launch(dict(complete, starlight_after=1100, last_map_starlight=1060)) == ("endless_15f", 3)
     assert farm.next_launch(dict(complete, starlight_after=1030, last_map_starlight=1100)) == ("farm_hard", 2)
 
 

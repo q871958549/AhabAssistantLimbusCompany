@@ -37,7 +37,7 @@ GAME_SCOPE_UNIT = "aalc-game-relaunch"
 RUNNER_SCRIPT = ROOT / "scripts" / "ops" / "run_mirror_cycle.py"
 RUNNER_ARGS = [
     "--mode", "endless_15f",
-    "--team", "2",
+    "--team", "3",
     "--starlight-preset", "full_3",
     "--min-modules", "10",
     "--max-minutes", "210",

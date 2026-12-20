@@ -7,11 +7,12 @@ from pathlib import Path
 from scripts.ops.mirror_decisions import DEBIT_KINDS, _picked_title, compact_decisions
 from scripts.ops.mirror_recovery import _previous_run
 from scripts.ops.mirror_state import read_json
+from scripts.ops.mirror_teams import push_matches  # noqa: E402
 
 _NO_INPUT = {"界面不明或已有控制程序", "商店续局的主题或地图资源不符", "继续后未确认原局落点"}
 
 
-def _intervening(run: Path, source: str, landing: str) -> tuple[Path, list[Path]] | None:
+def _intervening(run: Path, source: str, landing: str, team: int) -> tuple[Path, list[Path]] | None:
     """Walk actual adjacent entries. Untrusted receipt identifiers never become paths."""
     checks = []
     for _ in range(5):
@@ -22,7 +23,7 @@ def _intervening(run: Path, source: str, landing: str) -> tuple[Path, list[Path]
             return (run, checks) if any(p.name == landing for p in checks) else None
         stopped = read_json(run / "cycle_summary.json")
         if (stopped.get("outcome") != "recovery_denied" or stopped.get("error_detail") not in _NO_INPUT
-                or stopped.get("team") != 2 or stopped.get("mode") != "endless_15f"
+                or stopped.get("team") != team or stopped.get("mode") != "endless_15f"
                 or any((run / name).exists() for name in ("last_progress.json", "floor_decisions.json"))
                 or run.name != landing and (run / "recovery.json").exists()):
             return None
@@ -65,7 +66,7 @@ def shop_history(run: Path, summary: dict) -> tuple[Path, dict] | None:
             or receipt.get("preset") != "full_3" or summary.get("opening_cost", 0) != 0
             or receipt != read_json(run / "recovery.json")):
         return None
-    chain = _intervening(run, receipt["source"], receipt["landing_source"])
+    chain = _intervening(run, receipt["source"], receipt["landing_source"], summary["team"])
     if not chain:
         return None
     source, checks = chain
@@ -75,7 +76,8 @@ def shop_history(run: Path, summary: dict) -> tuple[Path, dict] | None:
     beat = read_json(source / "last_progress.json")
     next_beat = read_json(run / "last_progress.json")
     stars, modules, resumed = receipt["entry_starlight"], receipt["modules_before"], receipt["landing_modules"]
-    if (any(d.get("mode") != "endless_15f" or d.get("team") != 2 or d.get("entry_starlight") != stars
+    if (not push_matches(summary) or not push_matches(saved)
+            or any(d.get("mode") != "endless_15f" or d.get("team") != summary["team"] or d.get("entry_starlight") != stars
             for d in (summary, receipt, saved)) or type(stars) is not int or stars < 1100
             or type(modules) is not int or type(resumed) is not int or not 10 <= modules <= resumed
             or next_beat.get("modules_before") != resumed or summary.get("modules_before") != resumed
@@ -132,8 +134,7 @@ def fusion_history(run: Path, summary: dict) -> tuple[Path, dict] | None:
     from scripts.ops.mirror_credit import fusion_predecessor
     from scripts.ops.mirror_recovery import FUSION_STOP, RecoveryDenied, checkpoint
 
-    if (run.is_symlink() or summary.get("team") != 2 or summary.get("mode") != "endless_15f"
-            or summary.get("gift_systems") != ["bleed", "charge"]):
+    if (run.is_symlink() or not push_matches(summary, exact=True)):
         return None
     try:
         link = fusion_predecessor(run, summary, summary)
@@ -173,7 +174,7 @@ def fusion_history(run: Path, summary: dict) -> tuple[Path, dict] | None:
         if not rows:
             if (summary.get("outcome") != FUSION_STOP or summary.get("battle_events") != []
                     or summary.get("battle_total_time") != 0 or not receipt.get("pending_charge")
-                    or not checkpoint(run, "endless_15f", 2, "full_3").get("charge_bonus")):
+                    or not checkpoint(run, "endless_15f", summary["team"], "full_3").get("charge_bonus")):
                 return None
         elif (rows[0]["floor"] != floor or not rows[0]["shops"]
               or rows[0]["shops"][0]["entry"] != balance):
@@ -189,8 +190,8 @@ def _debit_window(last: Path, summary: dict) -> bool:
     """Time a stopped push ending at the lobby, without certifying rewards or a clear."""
     from scripts.ops.mirror_credit import paid_defeat_candidate
 
-    if (not paid_defeat_candidate(summary) or summary.get("mode") != "endless_15f" or summary.get("team") != 2
-            or summary.get("starlight_preset") != "full_3" or summary.get("gift_systems") != ["bleed", "charge"]
+    if (not paid_defeat_candidate(summary) or not push_matches(summary, exact=True)
+            or summary.get("starlight_preset") != "full_3"
             or summary.get("starlight_after") is not None or type(summary.get("modules_after")) is not int
             or type(summary.get("modules_before")) is not int or summary["modules_before"] - summary["modules_after"] != 5
             or type((summary.get("telemetry") or {}).get("defeats")) is not int or summary["telemetry"]["defeats"] != 1):

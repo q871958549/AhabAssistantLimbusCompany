@@ -35,6 +35,7 @@ from scripts.ops.mirror_credit import capture_offer, confirmed_push_clear, farm_
 from scripts.ops.mirror_decisions import DecisionLedger, compact_decisions, recent_pack_history  # noqa: E402
 from scripts.ops.mirror_report import capture_delayed_total, capture_receipt, review_cycle  # noqa: E402
 from scripts.ops.mirror_state import read_json, write_json  # noqa: E402
+from scripts.ops.mirror_teams import farm_after  # noqa: E402
 
 _STARLIGHT_BONUS_COSTS = (10, 10, 20, 20, 30, 30, 40, 40, 50, 60)
 _STARLIGHT_PRESETS: dict[str, list[int]] = {
@@ -308,6 +309,15 @@ def _finalize_policy_and_postmortem(out_dir: Path, args: argparse.Namespace, m: 
         _spawn_postmortem(out_dir)
 
 
+def noir_frontline(decoded: dict) -> bool:
+    """The managed Noir strategy needs its five double-keyword starters, plus Liquid Sac support."""
+    identities = decoded.get("identities", [])
+    egos = decoded.get("egos", [])
+    return (len(identities) == len(egos) == 12 and "20202" in egos[1]
+            and [identities[i] for i in (3, 2, 5, 0, 8, 6, 1)]
+            == ["10416", "10315", "10617", "10117", "10917", "10717", "10216"])
+
+
 def _try_capture_and_audit_team_code(
     team_number: int,
     *,
@@ -317,8 +327,9 @@ def _try_capture_and_audit_team_code(
     stats_dir: Path | None = None,
     kb_path: Path | None = None,
     capturer: Any = None,
+    required_order: list[int] | None = None,
 ) -> bool:
-    """Opportunistically capture & audit the selected team's 560-bit code without blocking."""
+    """Read the selected loadout. A managed run must match its verified roster before updating it."""
     try:
         from module.expert.game_kb import GameKB
         from module.expert.team_data import (
@@ -338,6 +349,16 @@ def _try_capture_and_audit_team_code(
             return False
 
         team_name = f"team{int(team_number)}"
+        if required_order is not None:
+            from module.expert.team_data import load_roster, parse_team_code
+
+            known = load_roster(roster_path or DEFAULT_ROSTER_PATH).get("teams", {}).get(team_name)
+            decoded = parse_team_code(code)
+            if (not decoded or not known or decoded["deployment_order"] != required_order
+                    or any(decoded[k] != known.get(k) for k in ("identities", "egos", "deployment_order"))):
+                return False
+            if team_number == 3 and not noir_frontline(decoded):
+                return False
         kb = GameKB.load(kb_path)
         try:
             saved = import_team_code_to_roster(
@@ -350,6 +371,7 @@ def _try_capture_and_audit_team_code(
                 saved["identities"],
                 deployment_order=saved["deployment_order"],
                 egos=saved["egos"],
+                field_size=7 if required_order else 6,
                 stats_dir=stats_dir or DEFAULT_COMMUNITY_STATS_DIR,
                 kb=kb,
             )
@@ -367,7 +389,7 @@ def _try_capture_and_audit_team_code(
         )
         return True
     except Exception as exc:
-        logging.warning("自动采集编队码失败（已忽略）: %s", exc)
+        logging.warning("自动采集编队码失败: %s", exc)
         return False
 
 
@@ -840,8 +862,8 @@ def _display_socket_path(display: str) -> Path:
 
 DEDICATED_BLEED_CHARGE_FORMATION = 2
 DEDICATED_CHARGE_TREMOR_FORMATION = 3
-DEDICATED_BLEED_CHARGE_ORDER = [12, 3, 6, 7, 10, 2, 1, 8, 11, 5, 9, 4]
-DEDICATED_CHARGE_TREMOR_ORDER = [3, 7, 2, 1, 11, 8, 5, 9, 4, 10, 12, 6]
+DEDICATED_BLEED_CHARGE_ORDER = [6, 5, 8, 9, 11, 4, 1, 7, 12, 2, 10, 3]
+DEDICATED_CHARGE_TREMOR_ORDER = [4, 7, 2, 1, 11, 3, 6, 9, 5, 10, 12, 8]
 
 
 def _configure_mirror_team(base_team: Any, team_num: int, mode: str, *, hollow: bool = False) -> Any:
@@ -865,7 +887,7 @@ def _configure_mirror_team(base_team: Any, team_num: int, mode: str, *, hollow: 
         team.only_aggressive_fuse = team.only_system_fuse = False
         team.do_not_system_fuse = True
     elif team_num == 2:
-        # Row 2 (流血·镜像迷宫): Bleed 5 + Charge 5 Dual Tier-4 (15F push & Hard-5 A)
+        # Row 2 (流血·镜像迷宫): Bleed 5 + Charge 5 Dual Tier-4 (legacy 15F & Hard-5 red)
         team.team_number = DEDICATED_BLEED_CHARGE_FORMATION
         team.remark_name = ""
         team.team_system = team.opening_items_system = 1  # Bleed
@@ -879,7 +901,7 @@ def _configure_mirror_team(base_team: Any, team_num: int, mode: str, *, hollow: 
         team.sinner_order = list(DEDICATED_BLEED_CHARGE_ORDER)
         team.defense_for_solo = False
     else:
-        # Row 3 (编队 #4): Charge 5 + Tremor 5 Dual Tier-4 (Hard-5 B; never touches Row 1)
+        # Row 3 (编队 #4): Charge 5 + Tremor 5 Dual Tier-4 (15F push & Hard-5 black)
         team.team_number = DEDICATED_CHARGE_TREMOR_FORMATION
         team.remark_name = ""
         team.team_system = team.opening_items_system = 6  # Charge
@@ -891,6 +913,8 @@ def _configure_mirror_team(base_team: Any, team_num: int, mode: str, *, hollow: 
         team.sinners_be_select = 12
         team.chosen_sinners = [1] * 12
         team.sinner_order = list(DEDICATED_CHARGE_TREMOR_ORDER)
+        team.skill_replacement_mode = 0  # S1 -> S3 only. Preserve S2.
+        team.skill_replacement_select = 2
         team.defense_for_solo = False
     team.second_system_action = [1, 1, 1, 1]
     team.aggressive_save_systems = True
@@ -937,7 +961,7 @@ def _attach_hollow_farm(mirror: Any, out_dir: Path, notes: list[dict]) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run one Mirror Dungeon cycle with module gate & telemetry.")
     parser.add_argument("--mode", choices=["farm_normal", "farm_hard", "endless_15f"], default="farm_hard")
-    parser.add_argument("--team", type=int, choices=[1, 2], default=1)
+    parser.add_argument("--team", type=int, choices=[1, 2, 3], default=1)
     parser.add_argument(
         "--starlight-preset",
         choices=["none", "value", "balanced", "full_1", "full_2", "full_3"],
@@ -976,7 +1000,7 @@ def main() -> int:
         "--capture-team-code",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Opportunistically capture & audit the selected team loadout code on the team screen",
+        help="Capture the selected team code (mandatory for managed Hard and 15F runs)",
     )
     args = parser.parse_args()
     if args.hollow and (args.resume_in_place or args.start_floor or args.recover_from or args.display != ":2"
@@ -989,6 +1013,8 @@ def main() -> int:
         parser.error("An entrance check requires a fresh five-floor farm with the value preset")
     if args.recover_from and (args.resume_in_place or args.start_floor):
         parser.error("Recovery resolves its own floor and requires a verified save")
+    if args.team == 3 and (args.mode != "endless_15f" or args.starlight_preset != "full_3"):
+        parser.error("第三编队推深仅用于十五层满增益，困五轮换仍使用 1 与 2")
     args.min_modules = max(10, args.min_modules)
     return _run_exclusively(args)
 
@@ -1049,7 +1075,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
         else:
             previous = recovery.recheck_exit_balance(previous_dir, previous)
             valid = recovery.loss_candidate(previous)
-        if not valid or args.team != 3 - previous["team"]:
+        if not valid or args.team != farm_after(previous["team"]):
             raise recovery.RecoveryDenied("上一局记录不支持换队")
         initial, rc = recovery.inspect_screen(display=args.display, no_save=True, quiet=False)
         if rc or initial["scene"] != "lobby":
@@ -1296,7 +1322,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
     cfg.unsaved_set_value("fight_to_last_man", args.mode == "endless_15f")
 
     team_num = int(args.team)
-    base_team = cfg.teams.get(str(team_num)) or cfg.teams.get("1") or next(iter(cfg.teams.values()))
+    base_team = cfg.teams.get("2" if team_num == 3 else str(team_num)) or cfg.teams.get("1") or next(iter(cfg.teams.values()))
     saved = read_json(args.recover_from / "cycle_summary.json") if args.recover_from else None
     hollow = is_trial(args.mode, team_num, args.starlight_preset, explicit=getattr(args, "hollow", False),
                       fresh=not (resume or args.resume_in_place or args.start_floor), saved=saved)
@@ -1325,7 +1351,9 @@ def _run_cycle(args: argparse.Namespace) -> int:
     team_setting.max_keyword_refresh = 1
     team_setting.max_normal_refresh = 2
 
-    profile = {}
+    profile = dict(formation_number=team_setting.team_number)
+    if not hollow:
+        cfg.unsaved_set_value("select_team_by_order", True)
     if hollow:
         # Slot names and physical row numbers can diverge when a roster was deleted.
         cfg.unsaved_set_value("select_team_by_order", False)
@@ -1347,7 +1375,8 @@ def _run_cycle(args: argparse.Namespace) -> int:
     m.shop.endless_rich_shop = args.mode == "endless_15f"
     m.shop.hollow_farm = hollow
     m.expert_advisor.hollow_farm = hollow
-    if m.shop.endless_rich_shop and team_num == 2 and m.shop.second_system and m.shop.second_system_setting == 1:
+    m.managed_formation = not hollow
+    if not hollow and m.shop.second_system and m.shop.second_system_setting == 1:
         m.expert_advisor.secondary_archetype = m.shop.second_system_select
     m.settle_on_hopeless = True
     restore_event_advisor = None
@@ -1400,19 +1429,19 @@ def _run_cycle(args: argparse.Namespace) -> int:
         # An interrupted late boss should get the monitored clash controller on re-entry.
         if args.start_floor >= 5 and not resume.get("event_stop"):
             m._force_extreme_next_battle = True
-    elif (args.resume_in_place and args.mode == "endless_15f" and team_num == 2 and args.starlight_preset == "full_3"
+    elif (args.resume_in_place and args.mode == "endless_15f" and team_num in (2, 3) and args.starlight_preset == "full_3"
           and out_dir.parent.resolve() == (ROOT / "logs/ops/mirror_loop").resolve()):
-        history = recovery.restore_reload(m.expert_advisor, out_dir, args.start_floor) if reload_requested else None
+        history = recovery.restore_reload(m.expert_advisor, out_dir, args.start_floor, team=team_num) if reload_requested else None
         if history:
             advisor_source = history["source"]
             modules_before = history["modules_before"]
             m.entry_starlight = history["entry_starlight"]
             m.shop.skip_skill_floor = history["skip_skill_floor"]
             _emit(f"[RELOAD] restored opening and advisor history from {advisor_source}")
-        elif (m.shop.system, m.expert_advisor.secondary_archetype) == ("bleed", "charge"):
+        elif (m.shop.system, m.expert_advisor.secondary_archetype) in (("bleed", "charge"), ("charge", "tremor")):
             from scripts.ops.trial_history import restore_trials
 
-            trial_sources = restore_trials(m.expert_advisor, out_dir, args.start_floor)
+            trial_sources = restore_trials(m.expert_advisor, out_dir, args.start_floor, team=team_num)
             _emit(f"[RELOAD] 仅恢复已核实苦难记录 {trial_sources or '无匹配'}")
     m.observe_receipt = lambda shot: capture_receipt(m, out_dir, shot)
     if args.mode == "farm_hard" and (resume or not args.start_floor):
@@ -1434,7 +1463,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
     m.expert_advisor.decision_ledger = DecisionLedger(out_dir)
     if args.mode == "endless_15f" and args.starlight_preset == "full_3":
         m.expert_advisor.mass_revives, m.expert_advisor.pack_retries = recent_pack_history(
-            out_dir, args.team, long_pack_floors=m.expert_advisor.long_pack_floors if team_num == 2 else None,
+            out_dir, args.team, long_pack_floors=m.expert_advisor.long_pack_floors if team_num in (2, 3) else None,
         )
 
     gift_systems = [m.shop.system] + ([m.shop.second_system_select] if m.shop.second_system else [])
@@ -1521,14 +1550,14 @@ def _run_cycle(args: argparse.Namespace) -> int:
         return orig_back_menu(*a, **kw)
 
     orig_select_battle_team = mirror_module.select_battle_team
-    team_code_captured = False
 
     def guarded_select_battle_team(num: int, *a, **kw):
-        nonlocal team_code_captured
         ok = orig_select_battle_team(num, *a, **kw)
-        if ok and getattr(args, "capture_team_code", True) and not hollow and not team_code_captured:
-            team_code_captured = True
-            _try_capture_and_audit_team_code(int(num), display=args.display, out_dir=out_dir)
+        if ok and not hollow and (getattr(args, "capture_team_code", True) or args.mode in ("farm_hard", "endless_15f")):
+            order = [team_setting.sinner_order.index(rank) + 1 for rank in range(1, 13)]
+            if int(num) != team_setting.team_number or not _try_capture_and_audit_team_code(
+                    int(num), display=args.display, out_dir=out_dir, required_order=order):
+                raise recovery.RecoveryDenied("未核实原编队、出战顺序或 E.G.O，未提交队伍")
         return ok
 
     auto.take_screenshot = guarded_take

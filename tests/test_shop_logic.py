@@ -3460,7 +3460,7 @@ def test_charge_materials_are_protected_before_bloody_mist(monkeypatch):
     assert team.team_system == team.opening_items_system == 1
     assert team.second_system_select == 6 and team.second_system_setting == 1
     assert team.second_system_action == [1] * 4
-    assert [team.sinner_order.index(i) for i in range(1, 7)] == [6, 5, 1, 11, 9, 2]
+    assert [team.sinner_order.index(i) for i in range(1, 7)] == [6, 9, 11, 5, 1, 0]
     farm2 = _configure_mirror_team(base, 2, "farm_hard")
     assert farm2.team_number == 2 and farm2.second_system_select == 6 and farm2.second_system_setting == 1
     rot1 = _configure_mirror_team(base, 1, "endless_15f")
@@ -4480,3 +4480,19 @@ def test_upgrade_matches_old_preview_to_new_balance_without_authorizing_a_retry(
     cost = None if issue == "no_cost" else 34 if issue == "quote" else 35
     assert mod._delayed_upgrade_receipt(states, 107, cost) == (72 if issue == "ok" else None)
     assert not clicks and not buttons
+
+
+def test_noir_keeps_support_skills_and_both_keyword_materials(monkeypatch):
+    from scripts.ops.run_mirror_cycle import DEDICATED_CHARGE_TREMOR_ORDER
+
+    _, shop, *_ = _load_in_shop(monkeypatch)
+    _early_dual_shop(shop)
+    shop.sinner_team = DEDICATED_CHARGE_TREMOR_ORDER
+    shop.system, shop.second_system_select = "charge", "tremor"
+    shop.second_system = shop.aggressive_save_systems = True
+    shop.second_system_action = [1] * 4
+    assert shop._protected_keywords() == ("charge", "tremor")
+    assert shop._skill_sinner_indices() == [3, 2, 0, 5]
+    assert shop._reserve_for_frontline()
+    shop.expert_advisor.owned_gifts = ["第一类永动机", "暴雨"]
+    assert not shop._reserve_for_frontline()

@@ -26,9 +26,10 @@ def test_failed_write_retries_without_another_purchase(monkeypatch, tmp_path):
     assert len(attempts) == 2 and saved["trial_ledger"]["base_power"] == 2
 
 
+@pytest.mark.parametrize("team", [2, 3])
 @pytest.mark.parametrize("case", ["same", "wrong_team", "stale", "settled", "pack", "stars", "coins", "floor",
                                   "different_shelf", "bad_stat", "already_restored", "fresh", "duplicate", "missing"])
-def test_scoring_history_needs_unbroken_chain_and_adjacent_landing(tmp_path, monkeypatch, case):
+def test_scoring_history_needs_unbroken_chain_and_adjacent_landing(tmp_path, monkeypatch, case, team):
     advisor = MirrorExpertAdvisor(memory_path=tmp_path / "memory.json")
     empty = dict(advisor.trial_ledger)
     root = tmp_path / "mirror_loop"
@@ -38,6 +39,8 @@ def test_scoring_history_needs_unbroken_chain_and_adjacent_landing(tmp_path, mon
         summary = dict(mode="endless_15f", team=2, starlight_preset="full_3", gift_systems=["bleed", "charge"],
                        start_floor=start, max_floor=end, opening_cost=0, outcome=outcome, modules_after=None, starlight_after=None,
                        interrupted_at=100 * n, trial_ledger=empty, owned_gifts=[])
+        if team == 3:
+            summary.update(team=3, formation_number=3, gift_systems=["charge", "tremor"])
         summary.update(fields)
         write_json(path / "cycle_summary.json", summary)
         write_json(path / "last_progress.json", dict(floor=end, started_at=100*n-40, last_progress_at=100*n-3))
@@ -61,7 +64,7 @@ def test_scoring_history_needs_unbroken_chain_and_adjacent_landing(tmp_path, mon
     monkeypatch.setattr(history.time, "time", lambda: 357)
     if case in {"wrong_team", "settled", "bad_stat", "already_restored", "stale"}:
         saved = recovery.read_json(b / "cycle_summary.json")
-        saved.update({"wrong_team": dict(team=3), "settled": dict(modules_after=87),
+        saved.update({"wrong_team": dict(team=5-team), "settled": dict(modules_after=87),
                       "bad_stat": dict(trial_ledger=dict(empty, base_power=True)),
                       "already_restored": dict(advisor_source=a.name), "stale": dict(interrupted_at=-1)}[case])
         write_json(b / "cycle_summary.json", saved)
@@ -88,11 +91,11 @@ def test_scoring_history_needs_unbroken_chain_and_adjacent_landing(tmp_path, mon
             item("正在探索第12层", 300, 210), item("其他主题" if case == "pack" else "无尽的死路", 170, 269)]), 0
 
     monkeypatch.setattr(history, "inspect_screen", screen)
-    sources = history.restore_trials(advisor, out, 11 if case == "floor" else 12)
+    sources = history.restore_trials(advisor, out, 11 if case == "floor" else 12, team=team)
     assert not advisor.owned_gifts and not (out / "recovery.json").exists()
     if case == "same":
         assert sources == [a.name, b.name] and advisor.trial_ledger["offense_level"] == 56
-        assert not history.restore_trials(advisor, out, 12)
+        assert not history.restore_trials(advisor, out, 12, team=team)
         assert advisor.trial_ledger["base_power"] == 4
     elif case in {"already_restored", "different_shelf"}:
         assert sources == [b.name] and advisor.trial_ledger["offense_level"] == 49

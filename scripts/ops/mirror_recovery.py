@@ -15,6 +15,7 @@ import psutil
 
 from scripts.ops.inspect_screen import inspect_screen
 from scripts.ops.mirror_state import read_json, write_json
+from scripts.ops.mirror_teams import push_matches  # noqa: E402
 
 SKILL_REFUSAL = "exception:SkillQuoteRejected"
 FUSION_STOP = "exception:FusionDialogBlocked"
@@ -64,7 +65,7 @@ def record_opening(summary, value, out_dir, display, *, resuming):
 
 def skipped_skill_quote(s):
     """Only a pre-submit refusal can resume. A stuck purchase is a different failure."""
-    full = (s.get("mode"), s.get("team"), s.get("starlight_preset")) == ("endless_15f", 2, "full_3")
+    full = push_matches(s) and s.get("starlight_preset") == "full_3"
     if not full and (s.get("mode") != "farm_hard" or s.get("starlight_preset") != "value"):
         return False
     if s.get("outcome") != SKILL_REFUSAL and not (
@@ -104,7 +105,7 @@ def _reload_origin(source: Path, s, h, *, watchdog=False):
     from scripts.ops.mirror_credit import _ocr, _opening
 
     try:
-        if (s.get("mode") != "endless_15f" or s.get("team") != 2
+        if (not push_matches(s)
                 or (s.get("starlight_preset") != "full_3" and not (watchdog and "starlight_preset" not in s))
                 or s.get("entry_starlight") is not None or (not watchdog and s.get("modules_before") is not None)
                 or s.get("recovery") or (s.get("opening_cost") != 0 and not (watchdog and "opening_cost" not in s))
@@ -121,7 +122,7 @@ def _reload_origin(source: Path, s, h, *, watchdog=False):
         game = current_game_start()
         if (not game or prev.get("outcome") != "running" or prev.get("start_floor") != 0
                 or prev.get("recovery") or prev.get("modules_after") is not None
-                or (prev.get("mode"), prev.get("team"), prev.get("starlight_preset")) != ("endless_15f", 2, "full_3")
+                or not push_matches(prev) or prev.get("team") != s["team"] or prev.get("starlight_preset") != "full_3"
                 or (watchdog and before != s.get("modules_before"))
                 or type(before) is not int or before < 10 or before != beat.get("modules_before")
                 or type(balance) is not int or balance < 1100
@@ -156,7 +157,7 @@ def _watchdog_interruption(source, s, h, *, scene):
     before = s.get("modules_before")
     if (not start or not isinstance(last, dict) or last.get("is_stale") is not True
             or h.get("scene") != scene or not h.get("progress_seq")
-            or (s.get("mode"), s.get("team")) != ("endless_15f", 2)
+            or not push_matches(s)
             or packet.get("outcome") != s.get("outcome") or packet.get("max_floor") != h.get("floor")
             or packet.get("mode") != s.get("mode") or s.get("modules_after") is not None
             or s.get("starlight_after") is not None or type(before) is not int or before < 10
@@ -246,8 +247,8 @@ def _defeat_retry_checkpoint(source, s, h):
         stats = s["telemetry"]
         game = current_game_start()
         if (source.is_symlink() or source.parent.name != "mirror_loop" or not game
-                or (s["mode"], s["team"], s["starlight_preset"]) != ("endless_15f", 2, "full_3")
-                or s.get("recovery") or s["gift_systems"] != ["bleed", "charge"]
+                or not push_matches(s) or s.get("starlight_preset") != "full_3"
+                or s.get("recovery") or not push_matches(s, exact=True)
                 or s["modules_after"] is not None or s["starlight_after"] is not None
                 or type(s["modules_before"]) is not int or not 10 <= s["modules_before"] == h["modules_before"]
                 or type(s["entry_starlight"]) is not int or s["entry_starlight"] < 1100
@@ -298,7 +299,7 @@ def _stalled_battle_interruption(source, s, h):
     events = s.get("battle_events")
     stats = s.get("telemetry")
     floor = s.get("max_floor")
-    if (not game or (s.get("mode"), s.get("team"), s.get("starlight_preset")) != ("endless_15f", 2, "full_3")
+    if (not game or not push_matches(s) or s.get("starlight_preset") != "full_3"
             or floor not in (11, 15) or h.get("floor") != floor or h.get("scene") != "extreme_battle"
             or s.get("modules_after") is not None or s.get("starlight_after") is not None
             or type(s.get("modules_before")) is not int or s["modules_before"] < 10
@@ -457,7 +458,7 @@ def _paused_skill_stop(source, s, h):
         prior = _previous_run(source)
         stop = s["interrupted_at"]
         if (source.parent.name != "mirror_loop" or not prior or s.get("advisor_source") != prior.name
-                or s.get("recovery") or (s["mode"], s["team"], s["starlight_preset"]) != ("endless_15f", 2, "full_3")
+                or s.get("recovery") or not push_matches(s) or s.get("starlight_preset") != "full_3"
                 or s["outcome"] != SKILL_REFUSAL or s["error_detail"] != "技能替换报价或画面不符，未提交购买"
                 or s["modules_after"] is not None or s["starlight_after"] is not None or s["opening_cost"] != 0
                 or type(s["entry_starlight"]) is not int or s["entry_starlight"] < 1100
@@ -615,7 +616,7 @@ def _recheck_refused_skill(source: Path, s: dict, h: dict) -> dict:
     from scripts.ops.mirror_credit import _offer_region, _unchanged_drive_balance
 
     try:
-        if ((s.get("mode"), s.get("team"), s.get("starlight_preset")) != ("endless_15f", 2, "full_3")
+        if (not push_matches(s) or s.get("starlight_preset") != "full_3"
                 or s.get("outcome") != SKILL_REFUSAL or s.get("modules_after") is not None
                 or s.get("modules_consumed") is not None or s.get("starlight_after") is not None
                 or s.get("start_floor") != 0 or s.get("recovery") or h.get("scene") != "shop"
@@ -655,7 +656,7 @@ def _theme_reload_pack(source, saved, heartbeat, floor):
 
     try:
         if (source.is_symlink() or saved.get("opening_cost") != 0 or saved.get("start_floor") != floor
-                or saved.get("team") != 2 or saved.get("modules_after") is not None
+                or not push_matches(saved) or saved.get("modules_after") is not None
                 or saved.get("starlight_after") is not None or saved.get("modules_consumed") is not None
                 or heartbeat.get("modules_before") != saved.get("modules_before")):
             return None
@@ -726,7 +727,7 @@ def _checkpoint_from(source, mode, team, preset, s, h):
          and (s.get("outcome") == SKILL_REFUSAL or s.get("outcome") not in INTERRUPTED))
         or (skip_skill and h.get("scene") != "shop")
         or mode not in ("farm_hard", "endless_15f")
-        or team not in (1, 2)
+        or (team not in (1, 2) if mode == "farm_hard" else not push_matches(s))
         or (s.get("mode"), s.get("team"), s.get("starlight_preset")) != (mode, team, preset)
         or type(floor) is not int
         or not 1 <= floor <= (5 if mode == "farm_hard" else 15)
@@ -744,7 +745,7 @@ def _checkpoint_from(source, mode, team, preset, s, h):
     pack = _selected_pack(source, floor) if floor > 5 or (event_stop and floor == 2 and mode == "endless_15f") else None
     shop = {}
     if s.get("outcome") == FUSION_STOP:
-        if (mode, team, preset) != ("endless_15f", 2, "full_3") or floor <= 5:
+        if not push_matches(s) or preset != "full_3" or floor <= 5:
             raise RecoveryDenied("无法核实充能合成中断的原局")
         if count == 1 and not pack and prior.get("pending_charge") == "orbit":
             pack, shop = _charge_bonus_stop(source, s, h, prior)
@@ -835,7 +836,8 @@ def _checkpoint_from(source, mode, team, preset, s, h):
 def _resumed_event_pack(source, summary, heartbeat, prior):
     """A resumed event has no second pack selection. Verify its original receipt and selection."""
     previous = _previous_run(source)
-    if (not previous or previous.name != summary.get("advisor_source") or previous.name != prior.get("source")
+    if (not previous or prior.get("team") not in (2, 3) or summary.get("team", prior["team"]) != prior["team"]
+            or previous.name != summary.get("advisor_source") or previous.name != prior.get("source")
             or prior.get("confirmed_pack") != "地狱鸡" or prior.get("resumed_scene") != "event"
             or prior.get("event_stop") is not True or prior != read_json(source / "recovery.json")
             or summary.get("modules_before") != prior.get("modules_before")
@@ -849,7 +851,7 @@ def _resumed_event_pack(source, summary, heartbeat, prior):
             or _selected_pack(previous, 2) != prior["confirmed_pack"]):
         return None
     try:
-        receipt = checkpoint(previous, "endless_15f", 2, "full_3")
+        receipt = checkpoint(previous, "endless_15f", prior["team"], "full_3")
     except RecoveryDenied:
         return None
     if receipt.get("event_stop") and all(prior.get(k) == v for k, v in receipt.items()):
@@ -1068,7 +1070,7 @@ def _live_dance_page(target, *, idle):
     return True
 
 
-def restore_reload(advisor, out_dir, floor):
+def restore_reload(advisor, out_dir, floor, *, team=2):
     """Read an adjacent 15F handover before the new runner publishes its first heartbeat.
 
     No gameplay input, new bonus selection, or retry permission is granted here.
@@ -1085,7 +1087,7 @@ def restore_reload(advisor, out_dir, floor):
         beat = read_json(prior / "last_progress.json")
         latest = out_dir.parent.parent / "latest_progress.json"
         if (saved.get("outcome") != "running" or saved.get("mode") != "endless_15f"
-                or saved.get("team") != 2 or saved.get("starlight_preset") != "full_3"
+                or not push_matches(saved) or saved.get("team") != team or saved.get("starlight_preset") != "full_3"
                 or saved.get("modules_after") is not None or saved.get("starlight_after") is not None
                 or not beat or beat != read_json(latest) or beat.get("floor") != floor
                 or beat.get("scene") not in {"shop", "theme_pack", "search_road", "extreme_battle", "event"}
@@ -1555,7 +1557,7 @@ def _infinity_save(info, screen):
         return True
     # Some 11+ saves display only the title. Never use the OFF/ON switch,
     # the list of cleared floors, or an unverified recommendation as the pack.
-    if (info["floor"] < 11 or info.get("team") != 2 or info.get("preset") != "full_3"
+    if (info["floor"] < 11 or info.get("team") not in (2, 3) or info.get("preset") != "full_3"
             or info["entry_starlight"] < 1100 or info.get("last_scene") != "shop"
             or info.get("skip_skill_floor") != info["floor"] or type(info.get("skill_balance")) is not int
             or len(row) != 1 or row[0]["text"] != pack or (row[0].get("score") or 0) < .90):
@@ -1735,7 +1737,7 @@ def loss_candidate(summary):
                         or (stats["hopeless_aborts"] == 0 and isinstance(summary, _FallbackStop)
                             and summary.game is not None and current_game_start() == summary.game)))
         events = summary.get("battle_events")
-        if (summary.get("team") != 2 or summary.get("starlight_preset") != "full_3"
+        if (not push_matches(summary) or summary.get("starlight_preset") != "full_3"
                 or balance < 1100 or type(floor) is not int or not 11 <= floor <= 15
                 or not isinstance(events, list) or not events or not isinstance(events[-1], dict)):
             return False
@@ -2153,7 +2155,7 @@ def _fusion_stop(source, saved, beat):
         shop, = read_json(source / "floor_decisions.json")["floors"][-1]["shops"]
         stamp = (source / "unverified_after.png").stat().st_mtime
         if (saved.get("error_detail") != "已提交一次充能配方，未核实永动机回执，不重复提交"
-                or saved.get("gift_systems") != ["bleed", "charge"]
+                or not push_matches(saved, exact=True)
                 or saved.get("modules_after") is not None or saved.get("starlight_after") is not None
                 or type(saved.get("modules_before")) is not int or saved["modules_before"] < 10
                 or saved["modules_before"] != beat["modules_before"] or type(saved["entry_starlight"]) is not int
@@ -2216,7 +2218,9 @@ def _fusion_panel(info, screen, *, paused):
 def _charge_bonus_stop(source, saved, beat, prior):
     """One interrupted follow-up, linked to the paid shop and a real T-5 receipt."""
     try:
-        if (prior != read_json(source / "recovery.json") or prior.get("fusion_stop") is not True
+        receipt_team = prior.get("team")
+        if (receipt_team not in (2, 3) or saved.get("team", receipt_team) != receipt_team
+                or prior != read_json(source / "recovery.json") or prior.get("fusion_stop") is not True
                 or prior.get("resumed_scene") != "shop" or not prior.get("confirmed_pack")
                 or not re.fullmatch(r"run_[0-9]{8}_[0-9]{6}", prior["source"])
                 or prior["source"] >= source.name or saved["advisor_source"] != prior["source"]
@@ -2225,7 +2229,8 @@ def _charge_bonus_stop(source, saved, beat, prior):
                 or saved["start_floor"] != prior["floor"] or beat["scene"] != "start" or beat["progress_seq"] != 1
                 or saved.get("battle_events") or saved.get("floor_decisions") or saved.get("opening_cost") != 0
                 or saved.get("modules_after") is not None or saved.get("starlight_after") is not None
-                or saved["gift_systems"] != ["bleed", "charge"] or saved["modules_before"] != beat["modules_before"]
+                or not push_matches({"mode": prior.get("mode"), "team": receipt_team, **saved}, exact=True)
+                or saved["modules_before"] != beat["modules_before"]
                 or not 0 <= saved["interrupted_at"] - beat["started_at"] <= 60):
             raise RecoveryDenied("额外奖励与刚完成的合成不符")
         origin = source.parent / prior["source"]
@@ -2236,7 +2241,7 @@ def _charge_bonus_stop(source, saved, beat, prior):
                 or saved["owned_gifts"] != [*old["owned_gifts"], "第五类永动机"]
                 or any(saved[key] != old[key] for key in ("modules_before", "entry_starlight", "max_floor"))):
             raise RecoveryDenied("额外奖励前的原店账本不符")
-        expected = checkpoint(origin, "endless_15f", 2, "full_3")
+        expected = checkpoint(origin, "endless_15f", receipt_team, "full_3")
         if any(prior.get(key) != val for key, val in expected.items()):
             raise RecoveryDenied("原店记录在合成后发生变化")
         stamp = (source / "unverified_after.png").stat().st_mtime
@@ -2523,7 +2528,7 @@ def _timed_out_shop(source, saved, beat):
 def _paid_shop_balance(source, info):
     """Only a complete debit chain on the last open visit can justify skipping purchases."""
     try:
-        if (info.get("mode") != "endless_15f" or info.get("team") != 2 or info.get("preset") != "full_3"
+        if (info.get("mode") != "endless_15f" or info.get("team") not in (2, 3) or info.get("preset") != "full_3"
                 or info.get("last_scene") != "shop" or not info.get("confirmed_pack") or info["attempt"] != 1
                 or type(info.get("entry_starlight")) is not int or info["entry_starlight"] < 1100
                 or info.get("skip_skill_floor") is not None or not 6 <= info["floor"] <= 15):

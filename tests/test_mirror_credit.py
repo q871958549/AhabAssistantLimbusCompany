@@ -905,7 +905,7 @@ def test_threshold_crossing_can_only_request_live_opening_checks(request, monkey
     path = run / "cycle_summary.json"
     before = path.read_bytes()
     assert farm.next_launch(summary) == ("farm_hard", 1)
-    assert farm.next_launch(summary, run_dir=run) == (("endless_15f", 2) if endless else ("farm_hard", 1))
+    assert farm.next_launch(summary, run_dir=run) == (("endless_15f", 3) if endless else ("farm_hard", 1))
     assert not state.exists() and before == path.read_bytes() and summary == read_json(path)
     assert summary.get("starlight_after") is None
     assert not (following / "verified_opening.png").exists()
@@ -951,7 +951,7 @@ def test_missing_price_needs_two_unambiguous_offer_crops(pair, monkeypatch, case
 
     monkeypatch.setattr(inspect_screen, "_run_ocr_on_image", recognize)
     monkeypatch.setattr(farm.recovery, "current_game_start", lambda: 50)
-    assert farm.next_launch(summary, run_dir=run) == (("endless_15f", 2) if case == "missing" else ("farm_hard", 1))
+    assert farm.next_launch(summary, run_dir=run) == (("endless_15f", 3) if case == "missing" else ("farm_hard", 1))
     assert summary == read_json(run / "cycle_summary.json") and not state.exists()
     if case == "missing":
         assert credit.farm_credit(run, following, window, state) is None

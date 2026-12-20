@@ -9,6 +9,7 @@ from pathlib import Path
 from scripts.ops import mirror_recovery as recovery
 from scripts.ops.inspect_screen import inspect_screen
 from scripts.ops.mirror_state import read_json
+from scripts.ops.mirror_teams import push_matches  # noqa: E402
 from scripts.ops.trial_replay import reconcile_wrapped
 
 
@@ -64,7 +65,7 @@ def _matches(prior, saved, floor, shot):
     return recovery._shop_map_values(info, screen, path=shot) == (stars, coins)
 
 
-def _segment(landing, floor):
+def _segment(landing, floor, team=2):
     shot = landing / "resume_before.png"
     if shot.is_symlink() or not shot.is_file():
         return None
@@ -76,14 +77,14 @@ def _segment(landing, floor):
                 "cycle_summary.json", "last_progress.json", "floor_decisions.json")):
             return None
         s = read_json(prior / "cycle_summary.json")
-        if (s.get("mode"), s.get("team")) != ("endless_15f", 2):
+        if (s.get("mode"), s.get("team")) != ("endless_15f", team):
             return None
         if (s.get("outcome") == "recovery_denied" and not (prior / "last_progress.json").exists()
                 and set(s) <= {"mode", "team", "outcome", "timestamp", "error_detail"}):
             continue
         h = read_json(prior / "last_progress.json")
         if (s["outcome"] not in recovery.INTERRUPTED | {"stuck_stale_heartbeat"}
-                or s["starlight_preset"] != "full_3" or s["gift_systems"] != ["bleed", "charge"]
+                or s["starlight_preset"] != "full_3" or not push_matches(s, exact=True)
                 or s["max_floor"] != floor or h["floor"] != floor or s["modules_after"] is not None
                 or s["starlight_after"] is not None or not 0 <= s["start_floor"] <= floor
                 or not 0 < h["started_at"] <= h["last_progress_at"] <= s["interrupted_at"] <= stamp
@@ -94,7 +95,7 @@ def _segment(landing, floor):
                 return prior, s
             return None
         # Only pass empty same-floor battle retries. A new opening, unknown
-        # stop, purchase or changed floor is a hard boundary even on team 2.
+        # stop, purchase or changed floor is a hard boundary even on the same team.
         if (s["start_floor"] != floor or s.get("opening_cost") not in (None, 0)
                 or s.get("entry_starlight") is not None or s["owned_gifts"] or s.get("floor_decisions")
                 or not s.get("battle_events") or any(e["floor"] != floor for e in s["battle_events"])):
@@ -103,7 +104,7 @@ def _segment(landing, floor):
     return None
 
 
-def _interrupted_map(landing, floor):
+def _interrupted_map(landing, floor, team=2):
     """A late watchdog can interrupt a retry after its heartbeat budget expired.
     Match the actual last logged turn, never the earlier attempt's final turn.
     """
@@ -118,8 +119,8 @@ def _interrupted_map(landing, floor):
     shot = landing / "resume_before.png"
     origin = prior / "resume_before.png"
     if (any(p.is_symlink() for p in [log, shot, origin, prior / "cycle_summary.json", prior / "last_progress.json"])
-            or (s.get("mode"), s.get("team"), s.get("starlight_preset")) != ("endless_15f", 2, "full_3")
-            or s.get("gift_systems") != ["bleed", "charge"] or s.get("modules_after") is not None
+            or (s.get("mode"), s.get("team"), s.get("starlight_preset")) != ("endless_15f", team, "full_3")
+            or not push_matches(s, exact=True) or s.get("modules_after") is not None
             or s.get("starlight_after") is not None or s.get("recovery") or s.get("advisor_source")
             or s.get("owned_gifts") or any(s["trial_ledger"].values()) or h["scene"] != "extreme_battle"
             or s["start_floor"] != floor or s["max_floor"] != floor or h["floor"] != floor
@@ -153,7 +154,7 @@ def _interrupted_map(landing, floor):
     return None
 
 
-def restore_trials(advisor, out_dir: Path, floor: int) -> list[str]:
+def restore_trials(advisor, out_dir: Path, floor: int, *, team=2) -> list[str]:
     """Use only additive, disjoint historical segments. Never restore inventory,
     a payment, a retry, an opening balance or a control/settlement receipt.
     """
@@ -168,9 +169,9 @@ def restore_trials(advisor, out_dir: Path, floor: int) -> list[str]:
         if not 0 <= time.time() - (out_dir / "resume_before.png").stat().st_mtime <= 120:
             return []
         while floor >= 2:
-            match = _segment(out_dir, floor)
-            if not match and not sources and (prior := _interrupted_map(out_dir, floor)):
-                match = _segment(prior, floor)
+            match = _segment(out_dir, floor, team)
+            if not match and not sources and (prior := _interrupted_map(out_dir, floor, team)):
+                match = _segment(prior, floor, team)
             if not match:
                 break
             path, saved = match
