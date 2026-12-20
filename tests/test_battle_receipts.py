@@ -176,3 +176,100 @@ def test_only_verified_same_board_allows_one_rescue_gear_fallback(monkeypatch, c
     assert not eb._submit_battle_turn(1, same_turn_streak=3, preserve_manual_chain=True, rescue_turn=source)
     assert keys == ["return"]
     assert clicks == ([(1850, 1110)] if case == "same" else [])
+
+
+def _wheel_image():
+    rng = np.random.default_rng(17)
+    frame = np.zeros((1440, 2560, 3), dtype=np.uint8)
+    frame[1096:1230, 415:524] = rng.integers(35, 240, (134, 109, 3), dtype=np.uint8)
+    frame[375:611, 1440:1680] = rng.integers(25, 230, (236, 240, 3), dtype=np.uint8)
+    for x in (1375, 1814):
+        frame[340:840, x-3:x+4] = (0, 172, 254)
+    return frame
+
+
+@pytest.mark.parametrize("case", [
+    "same", "owner", "other", "unlit", "partial", "duplicate", "wrong_slot", "moving", "no_card", "blur",
+])
+def test_selected_card_requires_both_edges_the_same_owner_and_art(case):
+    wheel = _wheel_image()
+    a, b = wheel.copy(), wheel.copy()
+    x = 1572
+    if case == "owner":
+        b[1100:1220, 423:510] = 120
+    if case == "other":
+        b[380:610, 1450:1670] = 150
+    if case == "unlit":
+        a[:, 1365:1386] = 0
+    if case == "partial":
+        b[430:840, 1800:1826] = 0
+    if case == "duplicate":
+        b = a.view()
+    if case == "wrong_slot":
+        x = 942
+    if case == "moving":
+        b = np.roll(b, 14, axis=1)
+    if case == "no_card":
+        b = None
+    if case == "blur":
+        for f in (wheel, a, b):
+            f[380:610, 1450:1670] = 128
+    assert bool(receipts.same_card_preview(wheel, a, b, (x, 420))) == (case == "same")
+
+
+@pytest.mark.parametrize("case", [
+    "ok", "blocked", "changed", "masked", "faded", "released", "unsafe", "stale", "still_open", "transient", "swapped", "moved", "drawer", "original",
+])
+def test_only_an_explicit_stable_preview_can_be_confirmed_once(monkeypatch, case):
+    wheel = _wheel_image()
+    board = np.zeros_like(wheel)
+    first, second, fresh, good = [wheel.copy() for _ in range(4)]
+    final = [good, good, board]
+    if case == "still_open":
+        final = [wheel.copy() for _ in range(3)]
+    if case == "transient":
+        final = [good, board, board]
+    if case == "stale":
+        fresh = second
+    if case == "original":
+        fresh = first
+    if case == "swapped":
+        fresh[275:360, 1420:1720] = 175
+    if case == "faded":
+        fresh[340:840, 1360:1385] = 0
+    shots = iter([board, wheel, first, second, fresh, *final])
+    clicks = []
+    target = (1572, 420)
+
+    def read(f, **kw):
+        assert kw["require_preferred_match"] and kw["preferred_keywords"] == eb._CLASH_BREAK_EGO_KEYWORDS
+        if f is not wheel and case == "blocked":
+            return target, True, "确认", []
+        if f is not wheel and case == "moved":
+            return (1260, 420), True, "侵蚀概率 0%", ["空即是色"]
+        if f is not wheel and case == "unsafe":
+            return None, True, "侵蚀概率 50%", []
+        return target, True, "侵蚀概率 0%", ["空即是色"]
+
+    def marker(f, s):
+        if case == "masked":
+            return ("", "2")
+        return ("1/1", "3" if f is not wheel and case == "changed" else "2")
+
+    monkeypatch.setattr(eb, "_read_wave_turn", marker)
+    monkeypatch.setattr(eb.time, "sleep", lambda _: None)
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **kw: next(shots, board))
+    monkeypatch.setattr(eb, "_long_press_portrait", lambda *a: None)
+    monkeypatch.setattr(eb.auto, "mouse_click_settled", lambda *xy: clicks.append(xy) or True)
+    monkeypatch.setattr(eb, "_inspect_ego_wheel_once", read)
+    monkeypatch.setattr(eb, "_is_ego_wheel_open", lambda f: (f is not board and f is not good
+                        and not (case == "released" and f is first), ""))
+    monkeypatch.setattr(eb, "_dismiss_ego_wheel_if_open", lambda *a, **kw: True)
+    monkeypatch.setattr(eb, "_dismiss_battle_detail_drawer_if_present", lambda *a: False)
+    monkeypatch.setattr(receipts, "ego_badge", lambda f, x, s: f is good)
+    diag = {}
+    if case == "drawer":
+        monkeypatch.setattr(eb, "_is_ego_wheel_open", lambda f: (f is not fresh, ""))
+    ok = eb._equip_ego_on_slot(1044.4, 1., eb.ExtremeBattleConfig(), eb._CLASH_BREAK_EGO_KEYWORDS, True, diag)
+    assert clicks == [target] * (2 if case in ("ok", "still_open", "transient") else 1)
+    assert ok == diag["confirmed"] == (case == "ok")

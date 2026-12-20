@@ -143,3 +143,37 @@ def support_card(name: str, names: set[str]) -> bool:
     if name == "盲目":
         return "捕鲸叉" in names and "森罗炎象" not in names
     return True
+
+
+def same_card_preview(original, previous, current, target) -> bool:
+    """Verify the two gold rails of one highlighted card, independently of the player's portrait."""
+    if any(not isinstance(f, np.ndarray) or f.dtype != np.uint8 or f.shape != (1440, 2560, 3)
+           for f in (original, previous, current)):
+        return False
+    if (np.shares_memory(previous, current) or np.shares_memory(original, previous)
+            or np.shares_memory(original, current)):
+        return False
+    x, y = target
+    if y != 420 or not 320 <= x <= 2240:
+        return False
+    for center in (x-201, x+241):
+        rails = []
+        for f in (previous, current):
+            gold = cv2.inRange(f[340:840, center-14:center+15], (0, 127, 220), (76, 225, 255))
+            columns = np.flatnonzero((gold > 0).mean(axis=0) >= .80)
+            if not 3 <= len(columns) <= 10:
+                return False
+            rails.append(columns.mean())
+        if abs(rails[0] - rails[1]) > 3:
+            return False
+    # The portrait is independent of the hover animation. Card art can
+    # shift slightly as the highlighted panel expands.
+    for left, top, right, bottom, pad in ((427, 1110, 506, 1205, 3), (x-70, 423, x+75, 560, 18)):
+        patch = original[top:bottom, left:right]
+        if cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY).std() < 14:
+            return False
+        for f in (previous, current):
+            area = f[top-pad:bottom+pad, left-pad:right+pad]
+            if cv2.matchTemplate(area, patch, cv2.TM_CCOEFF_NORMED).max() < (.91 if pad == 3 else .80):
+                return False
+    return True

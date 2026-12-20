@@ -2195,6 +2195,36 @@ def _heal_probes(candidates: list[float], injured: float | None):
     return ((_TEAM_HEAL_EGO_KEYWORDS, candidates), (_SELF_HEAL_EGO_KEYWORDS, [injured]))
 
 
+def _confirm_card_preview(original, previous, current, target, scale, keywords, excluded):
+    """A first tap can leave just the highlighted card. Only confirm the exact live selection."""
+    if not receipts.same_card_preview(original, previous, current, target):
+        return False
+    marker = _read_wave_turn(original, scale)
+    if not all(marker) or _read_wave_turn(current, scale) != marker:
+        return False
+    checked, opened, header, _ = _inspect_ego_wheel_once(
+        current, preferred_keywords=keywords, require_preferred_match=True, exclude_x_centers=excluded,
+    )
+    if (not opened or not checked or checked[1] != target[1] or abs(checked[0]-target[0]) > 4
+            or "侵蚀" not in header or any(k in header for k in ("确认", "超频", "取消", "放弃"))):
+        return False
+    # Reacquire after OCR. Never confirm from a saved picture, a closing
+    # wheel, another turn, or a changed banner (including overclock).
+    started = time.monotonic()
+    fresh = _safe_color_screenshot(retries=1)
+    if (not receipts.same_card_preview(original, current, fresh, target) or np.shares_memory(previous, fresh)
+            or _read_wave_turn(fresh, scale) != marker or not _is_ego_wheel_open(fresh)[0]):
+        return False
+    x = target[0]
+    for box in (np.s_[260:380, x-165:x+165], np.s_[669:720, x-132:x+132]):
+        if cv2.absdiff(fresh[box], current[box]).mean() > 4:
+            return False
+    if time.monotonic() - started > 2.5:
+        return False
+    auto.check_stop()
+    return auto.mouse_click_settled(*target) is True
+
+
 def _equip_ego_on_slot(
     slot_x_1440: float,
     scale: float,
@@ -2247,19 +2277,29 @@ def _equip_ego_on_slot(
     if auto.mouse_click_settled(*target) is False:
         log.warning(f"[ExtremeBattle EGO] 槽位 {slot_x_1440:.1f} 选卡条件已变，未按下卡片")
         return False
-    # A closed wheel or a click on the enemy drawer is not an equip
-    # receipt. Wait for the owner's badge without pressing the card twice.
+    # Wheel closure is not a receipt. A persistent, independently
+    # verified preview may receive one confirmation, never another retry.
     stable = 0
-    for attempt, delay in enumerate((.32, .18, .20), start=1):
+    preview = None
+    limit = 3
+    for attempt, delay in enumerate((.32, .18, .32, .18, .20), start=1):
+        if attempt > limit:
+            break
         time.sleep(delay)
         board = _safe_color_screenshot(retries=1)
         if board is None:
             break
         if _is_ego_wheel_open(board)[0]:
             stable = 0
-            if attempt == 3:
-                log.info(f"[ExtremeBattle EGO] 槽位 {slot_x_1440:.1f} 选卡后轮盘仍打开，收起且不重复选卡")
+            if (attempt == 2 and require_preferred_match and preferred_keywords
+                    and _confirm_card_preview(frame, preview, board, target, scale,
+                                              preferred_keywords, exclude_x_centers)):
+                limit = 5
+                log.info(f"[ExtremeBattle EGO] 槽位 {slot_x_1440:.1f} 核实同一张高亮预览，确认一次")
+            elif attempt == limit:
+                log.info(f"[ExtremeBattle EGO] 槽位 {slot_x_1440:.1f} 轮盘仍打开，收起停止")
                 _dismiss_ego_wheel_if_open(board, scale, known_open=True)
+            preview = board
             continue
         if _dismiss_battle_detail_drawer_if_present(board, scale):
             break
