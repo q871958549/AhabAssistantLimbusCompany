@@ -719,6 +719,26 @@ def _classify_ribbon_at_cx_bgr(
     return "favorable"
 
 
+def _loaded_clash_recheck(initial, scale, marker, x, ribbon):
+    """Require a second forecast on the same loaded skill before replacing or cancelling it."""
+    from module.expert.screen_state import trial_status_layout
+
+    def same_slot(board):
+        return (board is not None and receipts.ego_badge(board, x, scale) and not trial_status_layout(board)
+                and _selection_buttons(board, scale) and _read_wave_turn(board, scale) == marker)
+
+    if not all(marker) or not same_slot(initial):
+        return None
+    time.sleep(.12)
+    fresh = _safe_color_screenshot(retries=1)
+    if fresh is None or np.shares_memory(initial, fresh) or not same_slot(fresh):
+        return None
+    if receipts.different_skill(receipts.skill_icon(initial, x, scale), receipts.skill_icon(fresh, x, scale)):
+        return None
+    value = _classify_ribbon_at_cx_bgr(fresh, ribbon_cx_1440=ribbon, col_x_1440=x, scale=scale, strict=True)
+    return None if value == "unknown" else value
+
+
 def _try_verified_toggle(col: dict, target_row: int, scale: float) -> bool:
     """Accept only a stable, readable forecast for the requested row."""
     x = float(col["cx"])
@@ -1597,6 +1617,7 @@ def _inspect_ego_wheel_once(
     preferred_keywords: tuple[str, ...] = (),
     require_preferred_match: bool = False,
     exclude_x_centers: tuple[int, ...] = (),
+    diag_out: dict[str, Any] | None = None,
 ) -> tuple[tuple[int, int] | None, bool, str, list[str]]:
     """单次解析展开的 E.G.O 轮盘，返回 `(target, wheel_open, header_txt, wheel_txts)`，杜绝重复 OCR。
     当命中多张卡片时按「阶位(WAW>HE>TETH) + 关键词顺位 + 卡面点数」综合择优，并跳过 exclude_x_centers 已试卡。
@@ -1724,6 +1745,7 @@ def _inspect_ego_wheel_once(
             choices += _SELF_HEAL_EGO_KEYWORDS
 
         best_choice: tuple[tuple[bool, float], tuple[int, int]] | None = None
+        eligible: list[int] = []
         for title, abs_cx, cy in titles:
             if _is_excluded(abs_cx) or (support and not receipts.support_card(title, names)):
                 continue
@@ -1741,10 +1763,14 @@ def _inspect_ego_wheel_once(
                     or banner_txt.count("%") + banner_txt.count("％") != 1):
                 continue
             kw_idx, kw = matched_pair
+            eligible.append(abs_cx)
             local_pwr = _parse_local_power(texts_with_x, abs_cx)
             score = _candidate_score(kw, kw_idx, local_pwr)
             if best_choice is None or score > best_choice[0]:
                 best_choice = (score, (abs_cx, card_y))
+        # This only warrants a new scan. Never reuse a previous target as input.
+        if diag_out is not None and use_clash_tier_rank and best_choice:
+            diag_out["clash_alternative"] = any(abs(x - best_choice[1][0]) > exclude_radius for x in eligible)
         return best_choice[1] if best_choice is not None else None
 
     # 实跑单次整轮盘扫描优先（1 次 OCR 替代 6 次逐卡 OCR）；有自定义 ocr_fn（单测）时走逐卡路径
@@ -2384,6 +2410,7 @@ def _equip_ego_on_slot(
         preferred_keywords=preferred_keywords,
         require_preferred_match=require_preferred_match,
         exclude_x_centers=exclude_x_centers,
+        diag_out=diag_out,
     )
     if diag_out is not None:
         diag_out["wheel_open"] = wheel_open
@@ -4784,10 +4811,15 @@ def run_extreme_battle(
                 )
 
             # 二级止损 Step 1：首次装填 E.G.O 后依然劣势/绝对劣势时，排除已试卡尝试换本角色另一张高阶 E.G.O（限 1 次）
+            if equipped and after_verdict in {"绝对劣势", "劣势"}:
+                after_verdict = _loaded_clash_recheck(
+                    chk_after, scale, (wave_str, game_turn_str), col_x, float(bad_col["ribbon_x"]),
+                )
             first_target_x = clash_diag.get("target_x") if (equipped and sk_clash not in no_clash_ego_slot_keys) else None
             if (
                 equipped
                 and after_verdict in {"绝对劣势", "劣势"}
+                and clash_diag.get("clash_alternative") is True
                 and isinstance(first_target_x, int)
                 and _equip_ego_on_slot is _ORIG_EQUIP_EGO_ON_SLOT
             ):
@@ -4806,22 +4838,21 @@ def run_extreme_battle(
                     ego_failed_streak = 0
                     continue
                 if alt_equipped:
-                    original_verdict = after_verdict
                     _ensure_ego_slot_chained(col_x, scale, pre_active_row=active_row)
-                    chk_retry = _safe_color_screenshot(retries=1)
-                    after_verdict = None
-                    if chk_retry is not None:
-                        retry_verdict = _classify_ribbon_at_cx_bgr(
-                            chk_retry,
-                            ribbon_cx_1440=float(bad_col["ribbon_x"]),
-                            col_x_1440=col_x,
-                            scale=scale, strict=True,
+                # Even if the second wheel had no target, the old forecast
+                # predates that interaction. Never use it to cancel the skill.
+                chk_retry = _safe_color_screenshot(retries=1)
+                after_verdict = None
+                if chk_retry is not None:
+                    ribbon = float(bad_col["ribbon_x"])
+                    after_verdict = _classify_ribbon_at_cx_bgr(
+                        chk_retry, ribbon_cx_1440=ribbon, col_x_1440=col_x, scale=scale, strict=True,
+                    )
+                    if after_verdict in {"绝对劣势", "劣势"}:
+                        after_verdict = _loaded_clash_recheck(
+                            chk_retry, scale, (wave_str, game_turn_str), col_x, ribbon,
                         )
-                        log.info(
-                            f"[ExtremeBattle F{summary.floor} T{turn}] 首次 E.G.O 仍为 {original_verdict}，"
-                            f"改换次优高阶 E.G.O 复测 verdict={retry_verdict}"
-                        )
-                        after_verdict = retry_verdict
+                    log.info(f"[ExtremeBattle F{summary.floor} T{turn}] 次选装填={alt_equipped} 复核={after_verdict}")
 
             chk_def = None
             # 二级止损 Step 2：连次优高阶 E.G.O 都仍为「绝对劣势 / 劣势」时立刻切守备退掉 E.G.O，止损省资源；

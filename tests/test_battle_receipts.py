@@ -421,3 +421,46 @@ def test_hidden_row_inspection_only_follows_verified_preview_and_three_misses(mo
     assert ok == diag["confirmed"] == (case == "covered")
     assert calls == ([True] if case in ("covered", "miss") else [])
     assert cards == [target]
+
+
+@pytest.mark.parametrize("case", ["another", "only", "dim", "unsafe", "overlap", "personal"])
+def test_clash_alternative_requires_a_distinct_eligible_card_in_first_scan(monkeypatch, case):
+    from types import SimpleNamespace
+
+    wheel = np.zeros((1440, 2560, 3), np.uint8)
+    x = 1325 if case == "overlap" else 1807
+
+    def box(cx):
+        a = cx - 240
+        return [(a-42, 130), (a+42, 130), (a+42, 160), (a-42, 160)]
+
+    raw = SimpleNamespace(txts=["永劫", "液囊" if case == "personal" else "迫近之日"],
+                          scores=[.99, .99], boxes=[box(1257), box(x)])
+    if case == "only":
+        raw.txts.pop()
+    monkeypatch.setattr(eb, "ocr", SimpleNamespace(run=lambda c: raw))
+    monkeypatch.setattr(eb, "_is_ego_wheel_open", lambda *a, **kw: (True, "更多信息"))
+    monkeypatch.setattr(receipts, "lit_title", lambda f, cx, cy: case != "dim" or cx == 1257)
+    banners = iter(["侵蚀概率 0%", "侵蚀概率 40%" if case == "unsafe" else "侵蚀概率 20%"])
+    monkeypatch.setattr(eb, "_default_ocr_text", lambda *a, **kw: next(banners))
+    diag = {}
+    target = eb._inspect_ego_wheel_once(wheel, preferred_keywords=eb._CLASH_BREAK_EGO_KEYWORDS,
+                                        require_preferred_match=True, diag_out=diag)[0]
+    assert target == (1257, 420)
+    assert diag["clash_alternative"] is (case == "another")
+
+
+@pytest.mark.parametrize("case", ["same", "unsafe", "stale", "turn", "absent", "gone", "replaced", "uncertain", "improved"])
+def test_avoid_cancelling_loaded_ego_on_transient_disadvantage(monkeypatch, case):
+    initial = np.zeros((720, 1280, 3), np.uint8)
+    after = initial if case == "stale" else None if case == "absent" else initial.copy()
+    monkeypatch.setattr(receipts, "different_skill", lambda a, b: case == "replaced")
+    monkeypatch.setattr(eb.time, "sleep", lambda *_: None)
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **kw: after)
+    monkeypatch.setattr(eb, "_read_wave_turn", lambda f, s: ("1/1", "2" if case == "turn" and f is after else "1"))
+    monkeypatch.setattr(eb, "_selection_buttons", lambda f, s: case != "unsafe")
+    monkeypatch.setattr(receipts, "ego_badge", lambda f, x, s: case != "gone" or f is initial)
+    monkeypatch.setattr(eb, "_classify_ribbon_at_cx_bgr", lambda *a, **kw:
+                        {"improved": "favorable", "uncertain": "unknown"}.get(case, "劣势"))
+    result = eb._loaded_clash_recheck(initial, .5, ("1/1", "1"), 1044.4, 1070.)
+    assert result == {"same": "劣势", "improved": "favorable"}.get(case)

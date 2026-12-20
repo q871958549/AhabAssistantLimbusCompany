@@ -3809,3 +3809,37 @@ def test_defeat_retry_checkpoint_carries_remaining_budget_once(monkeypatch):
     mirror._fight()
     assert [e["hard_limit_remaining_sec"] for e in events] == [680, 1790]
     assert mirror.battle_total_time == 20
+
+
+@pytest.mark.parametrize("case", ["none", "eligible", "changed", "unsafe", "critical"])
+def test_confirmed_clash_card_does_not_reopen_an_empty_wheel(monkeypatch, tracked_extreme, case):
+    eb = tracked_extreme.eb
+    wheels, defenses = [], []
+    phases = iter(["select", "victory"])
+    slot = dict(col_idx=0, cx=1044.4, owner_portrait_cx=1044.4, is_portrait=True, ribbon_x=1100.4)
+
+    def equip(x, *a, diag_out, **kw):
+        wheels.append(kw.get("exclude_x_centers"))
+        if len(wheels) == 1:
+            diag_out.update(confirmed=True, target_x=1250, clash_alternative=case in {"eligible", "changed", "unsafe"})
+            return True
+        if case == "changed":
+            return False
+        diag_out.update(confirmed=True, target_x=1807)
+        return True
+
+    checks = iter([None if case == "unsafe" else "绝对劣势", "favorable"])
+    monkeypatch.setattr(eb, "_detect_screen_phase", lambda *a, **kw: next(phases))
+    monkeypatch.setattr(eb, "_read_wave_turn", lambda *a: ("1/1", "2"))
+    monkeypatch.setattr(eb, "detect_battle_columns_bgr", lambda *_: [slot])
+    monkeypatch.setattr(eb, "_classify_ribbon_at_cx_bgr", lambda *a, **kw: "绝对劣势")
+    monkeypatch.setattr(eb, "read_column_vitals_bgr", lambda *_: (17 if case == "critical" else 210, 45))
+    monkeypatch.setattr(eb, "_try_verified_toggle", lambda *a: False)
+    monkeypatch.setattr(eb, "_equip_ego_on_slot", equip)
+    monkeypatch.setattr(eb, "_ORIG_EQUIP_EGO_ON_SLOT", equip)
+    monkeypatch.setattr(eb, "_ensure_ego_slot_chained", lambda *a, **kw: True)
+    monkeypatch.setattr(eb, "_loaded_clash_recheck", lambda *a: next(checks))
+    monkeypatch.setattr(eb.auto, "mouse_click", lambda *p: defenses.append(p), raising=False)
+    eb.run_extreme_battle(12, config=eb.ExtremeBattleConfig(enable_post_p_tactics=False))
+    assert wheels == ([] if case == "critical" else [None, (1250,)] if case in {"eligible", "changed"} else [None])
+    assert len(defenses) == int(case in {"none", "critical"})
