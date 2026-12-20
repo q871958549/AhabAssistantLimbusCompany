@@ -798,7 +798,7 @@ def _fielded_bar(frame: np.ndarray | None) -> tuple[int, int] | None:
     return (sum(layout), len(layout)) if layout else None
 
 
-def _outer_seven_posts(frame: np.ndarray) -> bool:
+def _outer_seven_posts(frame: np.ndarray, *, two_slot_retry: bool = False) -> bool:
     """F13's two bright portraits resembled the posts of a four-slot bar."""
     if frame.ndim != 3:
         return False
@@ -810,13 +810,32 @@ def _outer_seven_posts(frame: np.ndarray) -> bool:
         gold = (r >= 95) & (r >= g+17) & (g >= b+20) & (r <= 1.56*g) & (g <= 2.2*b)
         return gold.mean(axis=0)
 
+    if two_slot_retry:
+        # On the F12 retry two bright portraits also passed the grayscale
+        # test for a two-slot team. Neither has a continuous gold post.
+        if (not all((stripes(x) >= .85).sum() >= round(6*scale) for x in (626, 1798))
+                or any(stripes(x).max() >= .55 for x in (1031, 1393))):
+            return False
+        for i in range(-3, 4):
+            cx = round(_LATTICE_CENTER_1440 + i * _LATTICE_PITCH_1440)
+            hp = frame[round(1364*scale):round(1405*scale), round((cx-67)*scale):round((cx-6)*scale)]
+            sp = frame[round(1360*scale):round(1409*scale), round((cx+19)*scale):round((cx+65)*scale)]
+            b, g, r = cv2.split(hp.astype(np.int16))
+            orange = (r > 175) & (g > 65) & (g < 175) & (b < 85) & (r-b > 105)
+            b, _, r = cv2.split(sp.astype(np.int16))
+            blue = (b > 135) & (b-r > 45)
+            if not (.15 <= orange.mean() <= .46 and .40 <= blue.mean() <= .65):
+                return False
+        return True
+
     # In both F13 frames the real posts have at least 3 continuous gold
     # stripes at 720p, while the false posts never reach 42% coverage.
     return (all((stripes(x) >= .75).sum() >= round(6*scale) for x in (626, 1798))
             and all(stripes(x).max() < .45 for x in (869, 1555)))
 
 
-def _fielded_layout(frame: np.ndarray | None, *, check_inactive_posts: bool = False) -> list[bool] | None:
+def _fielded_layout(frame: np.ndarray | None, *, check_inactive_posts: bool = False,
+                    check_retry_posts: bool = False) -> list[bool] | None:
     """True marks a portrait, False an extra action in the same row."""
     if not isinstance(frame, np.ndarray) or frame.ndim not in (2, 3) or frame.dtype != np.uint8:
         return None
@@ -846,6 +865,10 @@ def _fielded_layout(frame: np.ndarray | None, *, check_inactive_posts: bool = Fa
     # This tie-break may only suppress input. Never infer an actionable
     # roster, targeting plan or health reading from an ambiguous layout.
     if check_inactive_posts and widths == [4, 7] and _outer_seven_posts(frame):
+        widths = [7]
+    # Only for the unassigned retry check. Independently verify all seven
+    # colored HP/SP pairs, then retain the standard per-slot checks below.
+    if check_retry_posts and widths == [2, 7] and _outer_seven_posts(frame, two_slot_retry=True):
         widths = [7]
     if len(widths) != 1:
         return None
@@ -3322,8 +3345,10 @@ def _unlit_retry_board(frame, scale):
     gear = _unlit_battle_gear(frame, scale)
     if not gear or abs(gear[0] / scale - 1830) > 8 or abs(gear[1] / scale - 1096) > 8:
         return False
-    if (_fielded_bar(frame) != (7, 7) or trial_status_layout(frame)
-            or guided_winrate_target(frame) is not None or _aim_at_probe(frame, scale)):
+    if trial_status_layout(frame) or guided_winrate_target(frame) is not None or _aim_at_probe(frame, scale):
+        return False
+    roster = _fielded_bar(frame)
+    if roster != (7, 7) and (roster is not None or _fielded_layout(frame, check_retry_posts=True) != [True]*7):
         return False
     panel = frame[round(1010 * scale):round(1220 * scale), round(1940 * scale):round(2110 * scale)]
     texts, centers = _safe_ocr(panel)
@@ -3831,6 +3856,11 @@ def run_extreme_battle(
                         auto.mouse_click(*buttons[1])
                         retry_confirmed = True
                         turn_budget.expect_retry()
+                        # Confirm sits above a skill in the next fight. Park
+                        # once so its tooltip cannot cover WAVE and TURN.
+                        park = getattr(getattr(auto, "input_handler", None), "mouse_to_blank", None)
+                        if callable(park):
+                            park((round(340 * scale), round(110 * scale)))
                         log.info(f"[ExtremeBattle F{summary.floor}] 已申请重试，等待原时限内的新战局")
                         time.sleep(1.5)
                     continue

@@ -2298,6 +2298,9 @@ def test_false_lowered_retry_requires_two_fresh_boards_after_confirm(monkeypatch
 
     eb = tracked_extreme.eb
     frame = np.zeros((48, 64, 3), np.uint8)
+    monkeypatch.setattr(eb, "_scale", lambda: 1.)
+    parked = []
+    monkeypatch.setattr(eb.auto.input_handler, "mouse_to_blank", parked.append, raising=False)
     clicks = []
     controls = ((1300, 666), (1300, 1050))
     probes = iter([controls, controls, None if case == "unconfirmed" else controls])
@@ -2317,6 +2320,7 @@ def test_false_lowered_retry_requires_two_fresh_boards_after_confirm(monkeypatch
     budget = cycle.BattleTimeBudget(tracked_extreme.clock.time())
     budget.observe("3/3", "17", budget.started)
     eb.run_extreme_battle(12, turn_budget=budget)
+    assert parked == ([] if case == "unconfirmed" else [(340, 110)])
     assert clicks == list(controls[:1] if case == "unconfirmed" else controls)
     assert tracked_extreme.actions == (["p", "submit"] if case == "ok" else [])
     assert budget.restarts == 0 and budget.last_marker == (3, 3, 17)
@@ -3625,3 +3629,43 @@ def test_unready_manual_chain_is_not_an_attempted_submission(tmp_path, mode):
     assert counts["after_ego"] == counts["reassignments"] == 1
     assert counts.get("blocked_before_submit", 0) == int(mode in {"blocked", "legacy"})
     assert counts.get("unconfirmed_submissions", 0) == int(mode in {"sent", "unrelated"})
+
+
+@pytest.mark.parametrize("scale", [1., .75, .5])
+@pytest.mark.parametrize("case", ["ok", "true_two", "weak_post", "no_hp", "no_sp", "third", "gray", "bad_labels"])
+def test_retry_seven_needs_colored_posts_and_all_seven_vitals_when_two_looks_possible(monkeypatch, scale, case):
+    import cv2
+    import numpy as np
+
+    from module.expert import extreme_battle as eb
+    from module.expert import screen_state as ss
+
+    image = np.zeros((1440, 2560, 3), np.uint8)
+    for x in (626, 1798):
+        image[1240:1399, x-6:x+6] = (94, 156, 208)
+    for x in (1031, 1393):
+        image[1240:1399, x-5:x+5] = 140
+    for i in range(-3, 4):
+        cx = round(1206.5 + i*162.125)
+        image[1364:1405, cx-63:cx-46] = (24, 112, 239)
+        image[1360:1409, cx+19:cx+42] = (235, 159, 48)
+    if case == "true_two":
+        image[1240:1399, 1025:1037] = (94, 156, 208)
+    if case == "weak_post":
+        image[1240:1399, 620:633] = 175
+    if case == "no_hp":
+        image[1364:1405, 1143:1161] = 151
+    if case == "no_sp":
+        image[1360:1409, 1225:1249] = 160
+    if case == "third":
+        for x in (869, 1555):
+            image[1240:1399, x-5:x+5] = 140
+    if case == "gray":
+        image = cv2.cvtColor(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY), cv2.COLOR_GRAY2BGR)
+    image = cv2.resize(image, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    monkeypatch.setattr(eb, "_unlit_battle_gear", lambda *_: (round(1830*scale), round(1096*scale)))
+    monkeypatch.setattr(ss, "_safe_ocr", lambda *a, **kw: (
+        ["伤害", "胜率"] if case == "bad_labels" else ["胜率", "伤害"],
+        [(round(74*scale), round(y*scale)) for y in (80, 160)]))
+    assert eb._fielded_bar(image) is None
+    assert eb._unlit_retry_board(image, scale) is (case == "ok")
