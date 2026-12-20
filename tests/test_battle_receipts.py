@@ -33,7 +33,7 @@ def test_only_a_new_stable_badge_can_confirm_equip(monkeypatch, case):
     monkeypatch.setattr(eb.time, "sleep", lambda _: None)
     monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **kw: next(shots, last))
     monkeypatch.setattr(eb, "_long_press_portrait", lambda *a: None)
-    monkeypatch.setattr(eb.auto, "mouse_click", lambda *xy: clicks.append(xy))
+    monkeypatch.setattr(eb.auto, "mouse_click_settled", lambda *xy: clicks.append(xy))
     monkeypatch.setattr(eb, "_inspect_ego_wheel_once", lambda *a, **kw: ((1200, 420), True, "", ["液囊"]))
     monkeypatch.setattr(eb, "_is_ego_wheel_open", lambda f: (f == wheel, ""))
     monkeypatch.setattr(eb, "_dismiss_ego_wheel_if_open", lambda *a, **kw: True)

@@ -384,7 +384,7 @@ def test_heal_wheel_checks_group_then_self_once_and_keeps_corrosion_filter(monke
     monkeypatch.setattr(eb, "_dismiss_battle_detail_drawer_if_present", lambda *a: False)
     monkeypatch.setattr(eb, "_dismiss_ego_wheel_if_open", lambda *a, **kw: True)
     monkeypatch.setattr(eb.time, "sleep", lambda n: None)
-    monkeypatch.setattr(eb.auto, "mouse_click", lambda x, y: clicks.append((x, y)))
+    monkeypatch.setattr(eb.auto, "mouse_click_settled", lambda x, y: clicks.append((x, y)))
 
     def select():
         badges = iter([False, True, True])

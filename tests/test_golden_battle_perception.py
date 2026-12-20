@@ -594,7 +594,7 @@ def test_card_uses_newest_capture_without_clicking_again(monkeypatch, last_captu
     clicks = []
     monkeypatch.setattr(eb, "_long_press_portrait", lambda *_: None)
     monkeypatch.setattr(eb.time, "sleep", lambda _: None)
-    monkeypatch.setattr(eb.auto, "mouse_click", lambda x, y: clicks.append((x, y)))
+    monkeypatch.setattr(eb.auto, "mouse_click_settled", lambda x, y: clicks.append((x, y)))
     monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **_: next(frames))
     monkeypatch.setattr(eb, "_inspect_ego_wheel_once", lambda *a, **kw: ((1500, 900), True, "", []))
     monkeypatch.setattr(eb, "_is_ego_wheel_open", lambda frame: (frame == "wheel", ""))

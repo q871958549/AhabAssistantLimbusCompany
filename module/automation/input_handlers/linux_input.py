@@ -180,6 +180,42 @@ class LinuxInput(AbstractInput, metaclass=SingletonMeta):
         self.wait_pause()
         return True
 
+    def mouse_click_settled(self, x: int, y: int) -> bool:
+        """A short single click for a hover-sensitive card on the isolated server."""
+        from module.my_error.my_error import ScriptStopInterrupt
+
+        display = get_isolated_x11_display()
+        if not display:
+            return super().mouse_click_settled(x, y)
+        if self.is_pause or not self._window_is_ready():
+            return False
+        from .isolated_x11 import get_isolated_x11_backend
+
+        def delay(seconds):
+            if self._stop_event is None:
+                time.sleep(seconds)
+            elif self._stop_event.wait(seconds):
+                raise ScriptStopInterrupt("用户手动急停")
+
+        backend = get_isolated_x11_backend(display)
+        point = self.pos_offset(x, y)
+        if point != self._clamp_to_active_monitor(*point):
+            return False
+        backend.moveTo(*point)
+        # Keep the cursor in place through the hover animation. A normal
+        # click can finish while the wheel is still highlighting the card.
+        delay(.18)
+        if (self.is_pause or display != get_isolated_x11_display() or not self._window_is_ready()
+                or point != self.pos_offset(x, y) or backend.position() != point):
+            return False
+        try:
+            backend.mouseDown()
+            delay(.10)
+        finally:
+            backend.mouseUp()
+        self.wait_pause()
+        return True
+
     def _drag_path(self, plan, settle_duration=0, move_back=True) -> None:
         """移到起点后再按下；途中失败也释放已按下的按钮。"""
         if not self._window_is_ready() or not plan:

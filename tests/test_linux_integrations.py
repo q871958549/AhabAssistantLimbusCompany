@@ -261,3 +261,71 @@ def test_key_press_ignores_ime_errors_and_missing_tools(monkeypatch):
     monkeypatch.setattr(linux_input.subprocess, "run", Mock(side_effect=subprocess.TimeoutExpired("fcitx5-remote", 0.5)))
     handler.key_press("enter")
     backend.press.assert_called_with("enter")
+
+
+@pytest.mark.parametrize("case", [
+    "ok", "not_ready", "new_display", "moved", "moved_window", "interrupted", "paused", "during", "error", "desktop",
+])
+def test_settled_card_click_is_a_single_short_press_on_the_same_display(monkeypatch, case):
+    import threading
+
+    from module.automation.automation import Automation
+    from module.automation.input_handlers import AbstractInput, isolated_x11
+    from module.my_error.my_error import ScriptStopInterrupt
+
+    clock = [0.]
+    calls = []
+    handler = object.__new__(linux_input.LinuxInput)
+    AbstractInput.__init__(handler)
+    stop = threading.Event()
+    handler.bind_stop_event(stop)
+    ui = Automation.__new__(Automation)
+    ui._stop_event, ui.input_handler = stop, handler
+    ui._input_lock, ui._interaction_gate = threading.RLock(), threading.Event()
+    ui._interaction_gate.set()
+    display = [None if case == "desktop" else ":7"]
+    delta = [0]
+
+    def wait(delay):
+        clock[0] += delay
+        if not calls:
+            if case == "new_display":
+                display[0] = ":8"
+            if case == "interrupted":
+                stop.set()
+            if case == "paused":
+                handler.is_pause = True
+            if case == "moved_window":
+                delta[0] = 800
+        elif case == "during":
+            stop.set()
+        elif case == "error":
+            raise RuntimeError("interrupted")
+        return stop.is_set()
+
+    moved = []
+    backend = SimpleNamespace(
+        moveTo=lambda x, y: moved.append((x, y)), position=lambda: (36, 72) if case == "moved" else moved[-1],
+        mouseDown=lambda: calls.append(("down", clock[0])), mouseUp=lambda: calls.append(("up", clock[0])),
+    )
+    monkeypatch.setattr(stop, "wait", wait)
+    monkeypatch.setattr(linux_input, "get_isolated_x11_display", lambda: display[0])
+    monkeypatch.setattr(isolated_x11, "get_isolated_x11_backend", lambda d: backend if d == ":7" else pytest.fail(d))
+    monkeypatch.setattr(handler, "_window_is_ready", lambda: case != "not_ready")
+    monkeypatch.setattr(handler, "pos_offset", lambda x, y: (x+10+delta[0], y+8))
+    monkeypatch.setattr(handler, "_clamp_to_active_monitor", lambda *xy: xy)
+    monkeypatch.setattr(handler, "mouse_click", lambda *p: calls.append(p) or True)
+    click = ui._run_business_interaction("mouse_click_settled")
+    if case in ("interrupted", "during", "error"):
+        with pytest.raises(RuntimeError if case == "error" else ScriptStopInterrupt):
+            click(1572, 420)
+    else:
+        assert click(1572, 420) is (case in ("ok", "desktop"))
+    if case == "desktop":
+        assert not moved and calls == [(1572, 420)]
+    elif case in ("ok", "during", "error"):
+        assert moved == [(1582, 428)]
+        assert [action for action, _ in calls] == ["down", "up"]
+        assert .12 <= calls[0][1] <= .25 and .08 <= calls[1][1]-calls[0][1] < .18
+    else:
+        assert not calls

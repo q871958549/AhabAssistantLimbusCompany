@@ -2244,7 +2244,9 @@ def _equip_ego_on_slot(
             _dismiss_ego_wheel_if_open(frame, scale, known_open=True)
         return False
 
-    auto.mouse_click(target[0], target[1])
+    if auto.mouse_click_settled(*target) is False:
+        log.warning(f"[ExtremeBattle EGO] 槽位 {slot_x_1440:.1f} 选卡条件已变，未按下卡片")
+        return False
     # A closed wheel or a click on the enemy drawer is not an equip
     # receipt. Wait for the owner's badge without pressing the card twice.
     stable = 0
@@ -2256,6 +2258,7 @@ def _equip_ego_on_slot(
         if _is_ego_wheel_open(board)[0]:
             stable = 0
             if attempt == 3:
+                log.info(f"[ExtremeBattle EGO] 槽位 {slot_x_1440:.1f} 选卡后轮盘仍打开，收起且不重复选卡")
                 _dismiss_ego_wheel_if_open(board, scale, known_open=True)
             continue
         if _dismiss_battle_detail_drawer_if_present(board, scale):

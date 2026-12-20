@@ -84,6 +84,10 @@ class AbstractInput:
         """
         raise InterruptedError(f"未实现的输入方法 {self.__class__.__name__}.mouse_click")
 
+    def mouse_click_settled(self, x: int, y: int) -> bool:
+        """移至目标，等待悬停生效后短按一次。默认沿用已有点击方式。"""
+        return self.mouse_click(x, y)
+
     def mouse_click_blank(self, coordinate=(1, 1), times=1, move_back=False) -> bool:
         """在空白位置点击鼠标
         Args:

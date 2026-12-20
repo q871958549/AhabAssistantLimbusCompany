@@ -964,7 +964,7 @@ def test_equip_ego_on_slot_dismisses_detail_drawer_after_click(monkeypatch) -> N
     monkeypatch.setattr(eb, "_safe_color_screenshot", lambda retries=1: frame)
     monkeypatch.setattr(eb, "_inspect_ego_wheel_once", lambda _fr, **_kw: ((1500, 900), True, "", []))
     monkeypatch.setattr(eb, "_is_ego_wheel_open", lambda _fr: (False, ""))
-    monkeypatch.setattr(eb.auto, "mouse_click", lambda x, y, **_kw: True)
+    monkeypatch.setattr(eb.auto, "mouse_click_settled", lambda x, y, **_kw: True)
     monkeypatch.setattr(eb.auto, "input_handler", SimpleNamespace(key_press=lambda k, **_kw: keys.append(str(k))))
     monkeypatch.setattr(screen_state_mod, "detect_battle_detail_drawer_bgr", fake_detect)
 
