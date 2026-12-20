@@ -1990,7 +1990,7 @@ def _ensure_ego_slot_chained(
         return True
 
     _, _, top_active = classify_column_sins_bgr(chk, slot_x_1440, scale)
-    if pre_active_row == 1 or top_active:
+    if (pre_active_row == 1 or top_active) and not receipts.ego_badge(chk, slot_x_1440, scale):
         auto.mouse_click(cx_px, cy_px)
         time.sleep(0.25)
         log.info(
@@ -2255,6 +2255,85 @@ def _confirm_card_preview(original, previous, current, target, scale, keywords, 
     return auto.mouse_click_settled(*target) is True
 
 
+def _reveal_covered_ego(before, preview, first, last, slot, target) -> bool:
+    """Select the covered lower skill once. Never reopen or confirm a card here."""
+    from module.expert.screen_state import detect_battle_detail_drawer_bgr, trial_status_layout
+
+    x, y = target
+    if (y != 420 or not 1252 <= x <= 1260 or np.shares_memory(first, last)
+            or receipts.changed_sin_rows(before, preview) != ()
+            or not _bright_upper_skill(before, slot, 1.) or receipts.ego_badge(before, slot, 1.)):
+        return False
+    try:
+        title = ocr.run(preview[659:733, x-165:x+190])
+        if (len(title.txts or ()) != 1 or len(title.scores or ()) != 1
+                or not .95 <= float(title.scores[0]) <= 1):
+            return False
+    except (AttributeError, TypeError, ValueError, RuntimeError, cv2.error):
+        return False
+    # The hidden icon alone is not enough. Require the exact live card and
+    # its resource rows, with all other counters unchanged across captures.
+    expected = {"迫近之日": (0, 1), "液囊": (1, 4, 6)}.get(title.txts[0])
+    if not expected or receipts.changed_sin_rows(preview, first) != expected:
+        return False
+    marker = _read_wave_turn(preview, 1.)
+    if not all(marker) or _read_wave_turn(before, 1.) != marker:
+        return False
+    columns = [{"cx": round(_LATTICE_CENTER_1440 + i*_LATTICE_PITCH_1440, 1),
+                "is_portrait": True} for i in range(-3, 4)]
+    faces = _portrait_samples(before, columns)
+    owner = round(slot, 1)
+
+    def same_board(f):
+        return (f is not None and receipts.changed_sin_rows(first, f) == ()
+                and _fielded_bar(f) == (7, 7) and not trial_status_layout(f)
+                and not receipts.possible_stagger(f, slot, 1.)
+                and _portrait_moves(faces, _portrait_samples(f, columns)).get(owner) == owner
+                and _read_wave_turn(f, 1.) == marker)
+
+    def covered(f):
+        return (same_board(f) and _bright_upper_skill(f, slot, 1.) and not receipts.ego_badge(f, slot, 1.)
+                and _selection_buttons(f, 1.) and _detect_focused_enemy_slots_bgr(f, 1.))
+
+    if not covered(first) or not covered(last):
+        return False
+    checked = _safe_color_screenshot(retries=1)
+    if (checked is None or any(np.shares_memory(checked, old) for old in (first, last, before, preview))
+            or not covered(checked) or _is_ego_wheel_open(checked)[0] or detect_battle_detail_drawer_bgr(checked)[0]):
+        return False
+    # OCR of the wheel and drawer can take several seconds. Reacquire
+    # afterwards and veto a moved tile, changed controls or new overlay.
+    started = time.monotonic()
+    live = _safe_color_screenshot(retries=1)
+    if (live is None or any(np.shares_memory(live, old) for old in (first, last, before, preview, checked))
+            or not covered(live)):
+        return False
+    sx = round(slot)
+    for region in (np.s_[1030:1210, sx-50:sx+50], np.s_[1060:1190, 1960:2100],
+                   np.s_[445:820, 890:1610], np.s_[120:445, 70:490]):
+        if cv2.absdiff(checked[region], live[region]).mean() > 6:
+            return False
+    if time.monotonic() - started > 2.5:
+        return False
+    auto.check_stop()
+    if auto.mouse_click_settled(round(slot), 1145) is not True:
+        return False
+
+    # Reuse the usual lower-skill coordinate, never press Enter, and do not
+    # count the resource change or the selection as a successful equip.
+    log.info(f"[ExtremeBattle EGO] 上排遮挡，已单次切至下排核实 cx={slot:.1f}")
+    last = live
+    for delay in (.32, .18):
+        time.sleep(delay)
+        board = _safe_color_screenshot(retries=1)
+        if (board is None or np.shares_memory(board, last) or not same_board(board)
+                or _is_ego_wheel_open(board)[0] or detect_battle_detail_drawer_bgr(board)[0]
+                or _bright_upper_skill(board, slot, 1.) or not receipts.ego_badge(board, slot, 1.)):
+            return False
+        last = board
+    return True
+
+
 def _equip_ego_on_slot(
     slot_x_1440: float,
     scale: float,
@@ -2310,7 +2389,8 @@ def _equip_ego_on_slot(
     # Wheel closure is not a receipt. A persistent, independently
     # verified preview may receive one confirmation, never another retry.
     stable = 0
-    preview = None
+    preview = confirmed_preview = None
+    covered_boards = []
     limit = 3
     for attempt, delay in enumerate((.32, .18, .32, .18, .20), start=1):
         if attempt > limit:
@@ -2325,6 +2405,8 @@ def _equip_ego_on_slot(
                     and _confirm_card_preview(frame, preview, board, target, scale,
                                               preferred_keywords, exclude_x_centers)):
                 limit = 5
+                if not replacing and scale == 1.:
+                    confirmed_preview = board
                 log.info(f"[ExtremeBattle EGO] 槽位 {slot_x_1440:.1f} 核实同一张高亮预览，确认一次")
             elif attempt == limit:
                 log.info(f"[ExtremeBattle EGO] 槽位 {slot_x_1440:.1f} 轮盘仍打开，收起停止")
@@ -2336,6 +2418,8 @@ def _equip_ego_on_slot(
         if (not receipts.ego_badge(board, slot_x_1440, scale)
                 or (replacing and not receipts.different_skill(old_icon, receipts.skill_icon(board, slot_x_1440, scale)))):
             stable = 0
+            if confirmed_preview is not None:
+                covered_boards.append(board)
             continue
         stable += 1
         if stable == 2:
@@ -2343,6 +2427,12 @@ def _equip_ego_on_slot(
                 diag_out["confirmed"] = True
             log.info(f"[ExtremeBattle EGO] 槽位 {slot_x_1440:.1f} 两帧确认装填")
             return True
+    if (len(covered_boards) == 3 and _reveal_covered_ego(
+            before, confirmed_preview, covered_boards[-2], covered_boards[-1], slot_x_1440, target)):
+        if diag_out is not None:
+            diag_out["confirmed"] = True
+        log.info(f"[ExtremeBattle EGO] 槽位 {slot_x_1440:.1f} 换行后两帧确认装填")
+        return True
     log.warning(f"[ExtremeBattle EGO] 槽位 {slot_x_1440:.1f} 未核实装填，保留原计数")
     return False
 

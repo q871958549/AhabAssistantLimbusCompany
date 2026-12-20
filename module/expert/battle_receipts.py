@@ -177,3 +177,22 @@ def same_card_preview(original, previous, current, target) -> bool:
             if cv2.matchTemplate(area, patch, cv2.TM_CCOEFF_NORMED).max() < (.91 if pad == 3 else .80):
                 return False
     return True
+
+
+def changed_sin_rows(before, after) -> tuple[int, ...] | None:
+    """Which right-hand counters changed? Never use this as proof of equip or spend."""
+    if any(not isinstance(f, np.ndarray) or f.shape != (1440, 2560, 3) or f.dtype != np.uint8
+           for f in (before, after)):
+        return None
+    changed = []
+    for row in range(7):
+        cy = round(305 + 65.5 * row)
+        region = np.s_[cy-24:cy+24, 2475:2516]
+        diff = cv2.absdiff(before[region], after[region]).mean(axis=2)
+        # An unchanged digit bank stays nearly identical under combat lighting.
+        if (diff > 45).sum() <= 8 and diff.mean() <= 3:
+            continue
+        if not (100 <= (diff > 45).sum() <= 940 and (diff > 100).sum() >= 55):
+            return None
+        changed.append(row)
+    return tuple(changed)

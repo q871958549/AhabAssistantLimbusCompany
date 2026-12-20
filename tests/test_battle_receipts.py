@@ -329,3 +329,95 @@ def test_manual_chain_records_only_an_actual_submit_key(monkeypatch, case):
     assert eb._submit_battle_turn(1., preserve_manual_chain=True, turn_log=log) is (case == "sent")
     assert log["submit_key_attempted"] is (case in ("sent", "unconfirmed"))
     assert keys == (["return"] if log["submit_key_attempted"] else [])
+
+
+@pytest.mark.parametrize("case", [
+    "ok", "clash", "wrong_resource", "partial", "unchanged", "weak", "wrong_card", "wrong_turn", "owner",
+    "no_gear", "drawer", "wheel", "wrong_bar", "lower", "extra", "missing", "stale", "same",
+    "lost_after", "not_equipped", "only_one", "already", "staggered", "late", "badge_before", "overlay", "reused",
+])
+def test_only_a_verified_covered_skill_can_get_one_lower_row_selection(monkeypatch, case):
+    cx = 1206.5
+    before = np.zeros((1440, 2560, 3), np.uint8)
+    wheel = before.copy()
+    a = before.copy()
+    for row in ((0, 1) if case == "clash" else (1, 4, 6)):
+        y = round(305 + 65.5*row)
+        a[y-9:y+9, 2483:2498] = 200
+    if case == "wrong_resource":
+        a[300:312, 2483:2498] = 200
+    if case == "partial":
+        a[685:737, 2475:2516] = 0
+    if case == "unchanged":
+        a[:] = 0
+    b, fresh = a.copy(), a.copy()
+    if case == "late":
+        fresh[555:578, 2475:2516] = 0
+    if case == "same":
+        b = a
+    one, two = a.copy(), a.copy()
+    live = fresh if case == "reused" else fresh.copy()
+    if case == "overlay":
+        live[445:820, 890:1610] = 196
+    seq = iter([b if case == "stale" else None if case == "missing" else fresh, live, one,
+                None if case == "lost_after" else two])
+    clicks = []
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **kw: next(seq))
+    monkeypatch.setattr(eb.time, "sleep", lambda _: None)
+    monkeypatch.setattr(eb.auto, "check_stop", lambda: None)
+    monkeypatch.setattr(eb.auto, "mouse_click_settled", lambda *p: clicks.append(p) or True)
+    monkeypatch.setattr(eb, "_read_wave_turn", lambda f, _: ("1/3", "6" if case == "wrong_turn" and f is fresh else "5"))
+    monkeypatch.setattr(eb, "_fielded_bar", lambda f: (6, 7) if case == "wrong_bar" and f is b else (7, 7))
+    monkeypatch.setattr(eb, "_selection_buttons", lambda f, s: not (case == "no_gear" and f is fresh))
+    monkeypatch.setattr(eb, "_detect_focused_enemy_slots_bgr", lambda *_: [(1600, 580)])
+    monkeypatch.setattr(eb, "_bright_upper_skill", lambda f, x, s: not (
+        (case == "lower" and f is fresh) or f is one or f is two))
+    monkeypatch.setattr(eb, "_is_ego_wheel_open", lambda f: (case == "wheel" and f is fresh, ""))
+    monkeypatch.setattr(ss, "detect_battle_detail_drawer_bgr", lambda f: (case == "drawer" and f is fresh, []))
+    monkeypatch.setattr(eb, "_portrait_samples", lambda f, _: f)
+    monkeypatch.setattr(eb, "_portrait_moves", lambda f, g: {cx: 882.2 if case == "owner" and g is fresh else cx})
+    monkeypatch.setattr(receipts, "possible_stagger", lambda f, x, s: case == "staggered")
+    monkeypatch.setattr(receipts, "ego_badge", lambda f, x, s: (
+        (case == "badge_before" and f is before) or (case == "already" and f is a)
+        or (f is one and case != "not_equipped") or (f is two and case not in ("not_equipped", "only_one"))))
+    name = "迫近之日" if case == "clash" else "其他卡片" if case == "wrong_card" else "液囊"
+    result = type("Result", (), dict(txts=(name,), scores=(.91 if case == "weak" else .99,)))()
+    monkeypatch.setattr(eb.ocr, "run", lambda *_: result)
+    target = (1807, 420) if case == "extra" else (1258, 420)
+    assert eb._reveal_covered_ego(before, wheel, a, b, cx, target) is (case in ("ok", "clash"))
+    assert clicks == ([(1206, 1145)] if case in ("ok", "clash", "only_one", "lost_after", "not_equipped") else [])
+
+
+@pytest.mark.parametrize("case", ["covered", "miss", "badge_once", "never_confirmed", "wheel_returned", "replace"])
+def test_hidden_row_inspection_only_follows_verified_preview_and_three_misses(monkeypatch, case):
+    frames = [np.full((16, 16, 3), i, np.uint8) for i in range(7)]
+    before, wheel, _, preview, _, previous, last = frames
+    samples = iter(frames)
+    calls, cards = [], []
+    target = (1256, 420)
+
+    def inspect_row(start, card, a, b, slot, pick):
+        assert start is before and card is preview and a is previous and b is last
+        assert slot == 1206.5 and pick == target
+        calls.append(True)
+        return case == "covered"
+
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **kw: next(samples))
+    monkeypatch.setattr(eb.time, "sleep", lambda _: None)
+    monkeypatch.setattr(eb, "_long_press_portrait", lambda *a: None)
+    monkeypatch.setattr(eb.auto, "mouse_click_settled", lambda *xy: cards.append(xy) or True)
+    monkeypatch.setattr(eb, "_inspect_ego_wheel_once", lambda *a, **kw: (target, True, "侵蚀概率 0%", ["迫近之日"]))
+    monkeypatch.setattr(eb, "_is_ego_wheel_open", lambda f: (int(f[0, 0, 0]) <= 3
+                        or (case == "wheel_returned" and f is last), ""))
+    monkeypatch.setattr(eb, "_dismiss_ego_wheel_if_open", lambda *a, **kw: True)
+    monkeypatch.setattr(eb, "_dismiss_battle_detail_drawer_if_present", lambda *a: False)
+    monkeypatch.setattr(eb, "_confirm_card_preview", lambda *a: case != "never_confirmed")
+    monkeypatch.setattr(receipts, "ego_badge", lambda f, *a: (case == "replace" and f is before)
+                        or (case == "badge_once" and f is previous))
+    monkeypatch.setattr(eb, "_reveal_covered_ego", inspect_row)
+    diag = {}
+    ok = eb._equip_ego_on_slot(1206.5, 1., eb.ExtremeBattleConfig(), eb._CLASH_BREAK_EGO_KEYWORDS,
+                               True, diag, (941,) if case == "replace" else ())
+    assert ok == diag["confirmed"] == (case == "covered")
+    assert calls == ([True] if case in ("covered", "miss") else [])
+    assert cards == [target]
