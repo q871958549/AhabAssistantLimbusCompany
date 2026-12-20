@@ -949,17 +949,92 @@ def _handle_analyzing(state: dict, now: float) -> str:
     return "ANALYZING"
 
 
+def _retry_refused_shop(state: dict, summary: dict, games: list[int]) -> bool:
+    """A lobby is not proof of an empty dungeon. Bind the child to the exact rejected purchase."""
+    from scripts.ops import autoheal
+    from scripts.ops import mirror_recovery as recovery
+    from scripts.ops.inspect_screen import _managed_probe_display
+
+    source = Path(state.get("run_dir") or "")
+    if (summary.get("outcome") != recovery.SKILL_REFUSAL or source.parent != LOOP_DIR or source.is_symlink()
+            or not re.fullmatch(r"run_[0-9]{8}_[0-9]{6}", source.name) or state.get("recover_from")
+            or len(games) != 1 or not game_in_loop_scope(games)):
+        return False
+
+    def latest() -> bool:
+        return not any(p.name > source.name and p.is_dir() for p in LOOP_DIR.glob("run_*"))
+
+    report = source / "review-case.json"
+    case = review.read_json(report)
+    prior = case.get("prior_strikes")
+    try:
+        if (report.is_symlink() or (source / "cycle_summary.json").is_symlink()
+                or case.get("run") != source.name or case.get("resume_checked") is not False
+                or not case.get("commit") or case["commit"] != state.get("commit_at_launch")
+                or case.get("expected") != "STALLED" or not review.replay_case(case)
+                or case["issue"] != state.get("previous_issue") or case["issue"] != review.issue_key(summary)
+                or case["battles"] != (summary.get("battle_events") or [])
+                or case["detail"] != str(summary.get("error_detail") or "")[:500]
+                or type(prior) is not int or prior < 0 or state.get("infra_strikes") != prior + 1
+                or review.recovery_action(dict(summary, resume_checked=True), case.get("previous_issue"), prior)
+                != "STARTING" or not latest()):
+            return False
+        display = _managed_probe_display()
+        if not display or _farm_unit_active() or not _runner_slot_available():
+            return False
+        info = recovery.checkpoint(source, "endless_15f", 2, "full_3")
+        if (info.get("source") != source.name or info.get("floor") != summary["max_floor"]
+                or info.get("last_scene") != "shop" or info.get("skip_skill_floor") != info["floor"]
+                or info.get("attempt") != 1 or info.get("paused_quote")
+                or type(info.get("skill_balance")) is not int or info["skill_balance"] < 0
+                or wd.scan_procs() != ([], games) or _managed_probe_display() != display):
+            return False
+        scene, danger = autoheal.probe(display)
+        return (scene == "lobby" and not danger and not _farm_unit_active() and _runner_slot_available()
+                and latest() and latest_summary(state) == summary and review.read_json(report) == case
+                and wd.scan_procs() == ([], games) and game_in_loop_scope(games)
+                and _managed_probe_display() == display)
+    except (OSError, KeyError, IndexError, TypeError, ValueError, recovery.RecoveryDenied):
+        return False
+
+
 def _autoheal_stall(state: dict, now: float) -> bool:
     """Retry a STALLED loop with backoff when the game is idle; escalate the rest once."""
     from scripts.ops import autoheal
+    from scripts.ops import mirror_recovery as recovery
 
+    summary = latest_summary(state) or {}
+    shops = (recovery.SKILL_REFUSAL, recovery.FUSION_STOP)
+    shop = (summary.get("outcome") in shops
+            or str(state.get("previous_issue") or "").startswith(tuple(k + ":F" for k in shops)))
+    original = load_state() if shop else None
+    if shop and (state != original or state.get("phase") != "STALLED"):
+        return False
     rec = autoheal.stall_record(state, now)
     runners, games = wd.scan_procs()
     in_scope = bool(games) and game_in_loop_scope(games)
-    scene, danger = autoheal.probe(":2" if in_scope else ":0") if games and not runners else (None, [])
-    action = autoheal.stall_action(rec, now=now, runners=runners, games=games,
-                                   in_scope=in_scope, scene=scene, danger=danger,
-                                   wait_reason=str(state.get("wait_reason") or ""))
+    reason = str(state.get("wait_reason") or "")
+    if shop:
+        # Respect the normal limits before doing any OCR. An unresolved fusion
+        # needs its own panel, and must never fall through to a fresh lobby run.
+        action = autoheal.stall_action(rec, now=now, runners=runners, games=games, in_scope=in_scope,
+                                       scene=None, danger=[], wait_reason=reason)
+        if action != "wait":
+            if (action != "farm" and rec.get("attempts", 0) < autoheal.STALL_DAILY_LIMIT
+                    and _retry_refused_shop(state, summary, games)):
+                action = autoheal.stall_action(rec, now=now, runners=runners, games=games, in_scope=in_scope,
+                                               scene="lobby", danger=[], wait_reason=reason)
+                if action == "proceed":
+                    state["recover_from"] = state["run_dir"]
+            else:
+                action = "escalate"
+        if load_state() != original:
+            return False
+        scene = "商店续局证据不足"
+    else:
+        scene, danger = autoheal.probe(":2" if in_scope else ":0") if games and not runners else (None, [])
+        action = autoheal.stall_action(rec, now=now, runners=runners, games=games,
+                                       in_scope=in_scope, scene=scene, danger=danger, wait_reason=reason)
     if action == "escalate":
         autoheal.notify_once("mirror_stalled", f"镜牢协调器卡住且无法自愈：{state.get('wait_reason') or scene}")
     if action == "farm":
