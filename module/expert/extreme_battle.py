@@ -3967,6 +3967,7 @@ def run_extreme_battle(
             ended_cleanly = True
             break
         if phase == "defeat":
+            observed_turns.defeat_confirmed = True
             summary.outcome = "defeat"
             from tasks.battle import battle as _battle_mod
 

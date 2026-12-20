@@ -23,6 +23,7 @@ if str(ROOT) not in sys.path:
 from module.expert.battle_telemetry import iter_battles  # noqa: E402
 from module.expert.hollow_farm import FORMATION_NUMBER, HOLLOW, is_trial, order_for  # noqa: E402
 from module.expert.progress_watchdog import (  # noqa: E402
+    BATTLE_HARD_LIMIT_SEC,
     BattleDeadlineReached,
     BattleTimeBudget,
     ProgressHeartbeat,
@@ -132,7 +133,7 @@ def repeated_stall(events: list[dict[str, Any]]) -> bool:
     )
 
 
-def watch_battles(mirror: Any, events: list[dict[str, Any]], *, on_record=None) -> None:
+def watch_battles(mirror: Any, events: list[dict[str, Any]], *, on_record=None, retry_remaining=None) -> None:
     """Count one dispatch including any fallback as a single battle."""
     from tasks.mirror.hollow_farm import TrialStopped
 
@@ -141,9 +142,15 @@ def watch_battles(mirror: Any, events: list[dict[str, Any]], *, on_record=None) 
 
     def watched_fight():
         nonlocal interrupted_fight
+        settlement_pending = getattr(mirror, "_request_forfeit_settle", False)
         before = mirror.battle_total_time
         before_seq = mirror.progress_heartbeat.progress_seq
-        budget = BattleTimeBudget(time.time())
+        dispatch_start = time.time()
+        budget = BattleTimeBudget(dispatch_start)
+        if not events and retry_remaining is not None:
+            # Retain the interrupted dispatch's remaining allowance. Wall time
+            # reported below must still count only this runner's own work.
+            budget.started -= BATTLE_HARD_LIMIT_SEC - retry_remaining
         # Only this runner owns the same-floor streak. A legacy cross-floor
         # counter must not request settlement before the fallback is assessed.
         if hasattr(mirror, "_consecutive_battle_stalls"):
@@ -170,11 +177,11 @@ def watch_battles(mirror: Any, events: list[dict[str, Any]], *, on_record=None) 
             # an unfinished dispatch needs to be added to the running total.
             dispatch_error = exc
             if mirror.battle_total_time == before:
-                mirror.battle_total_time += max(0.0, time.time() - budget.started)
+                mirror.battle_total_time += max(0.0, time.time() - dispatch_start)
                 interrupted = not budget.exit_scene
         except BattleDeadlineReached:
             budget.expired = True
-            mirror.battle_total_time += time.time() - budget.started
+            mirror.battle_total_time += time.time() - dispatch_start
             mirror._save_forensic_screenshot()
             result = None
         finally:
@@ -192,6 +199,13 @@ def watch_battles(mirror: Any, events: list[dict[str, Any]], *, on_record=None) 
             if hasattr(mirror, "_consecutive_battle_stalls"):
                 mirror._consecutive_battle_stalls = 0
         stalled = budget.expired or (not interrupted and not confirmed and (flagged or (elapsed >= 1200 and updates == 0)))
+        # A double-checked defeat is terminal, not a failed progress probe.
+        # Preserve the controller's decision without arming settlement ourselves.
+        defeat = (budget.defeat_confirmed and not settlement_pending and not budget.expired
+                  and not budget.exit_scene and dispatch_error is None and getattr(mirror, "settle_on_hopeless", False)
+                  and getattr(mirror, "_request_forfeit_settle", False))
+        if defeat:
+            stalled = False
         if stalled and not budget.expired and not interrupted:
             interrupted_fight = (mirror.floor, heartbeat.progress_seq, budget)
         trial = getattr(mirror, "farm_strategy", None)
@@ -208,6 +222,7 @@ def watch_battles(mirror: Any, events: list[dict[str, Any]], *, on_record=None) 
             "deadline_reached": budget.expired,
             "exit_scene": budget.exit_scene,
             "fallback_recovered": recovered,
+            **({"outcome": "defeat"} if defeat else {}),
             "stalled": stalled,
             **({"interrupted_by": interruption} if interrupted else {}),
         })
@@ -1074,6 +1089,10 @@ def _run_cycle(args: argparse.Namespace) -> int:
             recovery.return_from_paused_skill(auto, args.recover_from, out_dir, resume, initial, args.display)
             args.resume_in_place = True
             modules_before = resume["modules_before"]
+        elif resume.get("defeat_retry"):
+            recovery.verify_retry_page(args.recover_from, out_dir, resume, initial, args.display)
+            args.resume_in_place = True
+            modules_before = resume["modules_before"]
         elif resume.get("crab_stop"):
             recovery.check_screen(initial)
             if initial["scene"] != "battle" or not recovery.verify_crab_board(
@@ -1160,7 +1179,10 @@ def _run_cycle(args: argparse.Namespace) -> int:
         shot_resume.save(out_dir / "resume_before.png")
         # 主题卡包页（选择N层主题卡包）：游戏停在选包界面，直接交由 Mirror.run() 主循环接管，
         # 不走 _ensure_in_lobby()，避免把副本进度踢回大厅。
-        if auto.find_element("mirror/theme_pack/feature_theme_pack_assets.png"):
+        if resume and resume.get("defeat_retry"):
+            # Never feed a defeat dialog to the generic pause/menu handler.
+            _emit("[RECOVERY] 两帧全灭页吻合，仅由极难战斗核对重试")
+        elif auto.find_element("mirror/theme_pack/feature_theme_pack_assets.png"):
             _emit("[RESUME_IN_PLACE] Detected theme-pack page; handing over to Mirror.run() without lobby reset")
         else:
             r_res = ocr.run(np.asarray(shot_resume.convert("RGB")))
@@ -1361,7 +1383,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
         if recovery.restore_advisor(m.expert_advisor, args.recover_from, out_dir, resume):
             advisor_source = resume["source"]
             _emit(f"[RECOVERY] restored advisor history from {advisor_source}")
-        elif resume.get("fusion_stop") or resume.get("hollow_restart"):
+        elif resume.get("fusion_stop") or resume.get("hollow_restart") or resume.get("defeat_retry"):
             raise recovery.RecoveryDenied("中断后无法恢复原局账本，停止操作")
         if resume.get("hollow_controls"):
             if not advisor_source:
@@ -1447,7 +1469,9 @@ def _run_cycle(args: argparse.Namespace) -> int:
         provisional_summary.update(battle_events=battle_events, battle_total_time=round(m.battle_total_time, 2))
         write_json(out_dir / "cycle_summary.json", provisional_summary)
 
-    watch_battles(m, battle_events, on_record=persist_fights if args.mode == "endless_15f" or hollow else None)
+    retry_remaining = resume["retry_remaining"] if resume and resume.get("defeat_retry") else None
+    watch_battles(m, battle_events, on_record=persist_fights if args.mode == "endless_15f" or hollow else None,
+                  retry_remaining=retry_remaining)
     def check_opening(value):
         if debit_balance is not None and value != debit_balance:
             raise recovery.RecoveryDenied("加护页与五层入口星芒不一致，停止选择加成")
@@ -1549,6 +1573,16 @@ def _run_cycle(args: argparse.Namespace) -> int:
                 _finalize_policy_and_postmortem(out_dir, args, m)
                 return 22
         else:
+            if retry_remaining is not None:
+                # ExtremeBattle must still see two labelled controls and recheck
+                # after selection. Never route a missed retry to generic clicks.
+                fresh, rc = recovery.inspect_screen(display=args.display, no_save=True)
+                game = recovery.current_game_start()
+                if (rc or not recovery.matches_retry_page(fresh, m.floor, args.display) or not game
+                        or game > resume["started_at"] or not m.expert_advisor.is_enabled or not m.hard_mode):
+                    raise recovery.RecoveryDenied("重试前未核实同一游戏和原战败页")
+                if m._dispatch_fight() or not battle_events or battle_events[-1]["stalled"]:
+                    raise RepeatedBattleStall("未核实新战局完成，保留现场")
             res_ok = bool(m.run())
         max_floor_seen = max(max_floor_seen, int(getattr(m, "floor", 0) or 0))
         if getattr(m, "oscillation_abort_reason", None):

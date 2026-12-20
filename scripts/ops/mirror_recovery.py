@@ -203,6 +203,88 @@ def _crab_board(frame, *, targeting):
         return int(turn), int(hp[1])
 
 
+def matches_retry_page(screen, floor, display):
+    """Permit only the unspent, three-option wipe panel, never a generic confirmation."""
+    fields = {
+        "当前阶层": (928, 552), f"{floor}/15": (927, 627), "参加战斗的全体罪人已经死亡。": (918, 778),
+        "当前剩余人员：": (825, 872), "0/12": (992, 870), "前往关卡入场界面": (1405, 485),
+        "重试关卡": (1338, 667), "接受结果并前往关卡入场界面": (1489, 850), "确认": (1330, 1053),
+    }
+    descriptions = {"前往关卡入场界面。", "您可在此重新设定编队顺序。", "从第一波次开始重新挑战关卡。继续保持编队界面中的",
+                    "编队顺序。", "接受罪人死亡等当前的战斗结果，并前往关卡入场界面"}
+    try:
+        rows = screen["ocr_items"]
+        if (screen["source"] != "live_display" or screen["display"] != display or not screen["display_alive"]
+                or screen["danger_flags"] or screen.get("capture_error") or screen["scene"] != "unknown"
+                or screen["processes"]["ops_runners"] or not screen["processes"]["limbus"]
+                or screen["image_size"] != [2560, 1440] or screen.get("ocr_total", len(rows)) != len(rows)):
+            return False
+        for row in rows:
+            word = row["text"].strip()
+            if word in descriptions:
+                descriptions.remove(word)
+                continue
+            x, y = fields.pop(word)
+            if not (.90 <= row["score"] <= 1 and abs(row["cx"]-x) < 50 and abs(row["cy"]-y) < 22):
+                return False
+        return not fields
+    except (TypeError, ValueError, KeyError, AttributeError):
+        return False
+
+
+def _defeat_retry_checkpoint(source, s, h):
+    """Legacy runner stopped between a confirmed loss and the next screenshot.
+
+    Only an explicit --recover-from may send this old, unclaimed attempt back
+    through ExtremeBattle. A new run, a prior recovery or any debit invalidates it.
+    """
+    packet = read_json(source / "handoff_packet.json")
+    try:
+        stop = packet["timestamp"]
+        floor = h["floor"]
+        first, last = s["battle_events"][-2:]
+        stats = s["telemetry"]
+        game = current_game_start()
+        if (source.is_symlink() or source.parent.name != "mirror_loop" or not game
+                or (s["mode"], s["team"], s["starlight_preset"]) != ("endless_15f", 2, "full_3")
+                or s.get("recovery") or s["gift_systems"] != ["bleed", "charge"]
+                or s["modules_after"] is not None or s["starlight_after"] is not None
+                or type(s["modules_before"]) is not int or not 10 <= s["modules_before"] == h["modules_before"]
+                or type(s["entry_starlight"]) is not int or s["entry_starlight"] < 1100
+                or h["scene"] != "extreme_battle" or not 11 <= floor <= 15 or not _selected_pack(source, floor)
+                or not game <= h["started_at"] <= h["last_progress_at"] <= stop <= time.time() <= stop + 1800
+                or read_json(source.parent.parent / "latest_progress.json") != h
+                or any(packet["last_progress"][key] != h[key] for key in
+                       ("floor", "scene", "progress_seq", "started_at", "last_progress_at", "modules_before"))
+                or packet["outcome"] != s["outcome"] or packet["max_floor"] != floor
+                or packet["reason"] != s["error_detail"] or packet["reason"] != f"floor={floor} consecutive_stalls=2"
+                or stats != packet["telemetry"] or stats["defeats"] != 1 or stats["hopeless_aborts"] != 0
+                or any(e["floor"] != floor or e["stalled"] is not True or e["deadline_reached"] is not False
+                       or e.get("exit_scene") or e.get("interrupted_by") or e.get("outcome")
+                       or e["verified_advances"] < 2 for e in (first, last))
+                or first["battle_restarts"] or last["battle_restarts"] != 2 or last["attempt_advances"] < 2
+                or type(last["hard_limit_remaining_sec"]) not in (int, float)
+                or not 0 < last["hard_limit_remaining_sec"] <= 1800 - last["elapsed_sec"] + 1
+                or packet["last_battle"] != {k: v for k, v in last.items() if k != "recent_wave_turns"}
+                or last["last_wave_turn"] != last["recent_wave_turns"][-1] or last["last_wave_turn"][:2] != [1, 1]):
+            raise RecoveryDenied("战败记录与当前未结算原局不符")
+        return dict(s, interrupted_at=stop), "defeat_retry", last["last_wave_turn"]
+    except (TypeError, ValueError, KeyError, IndexError, AttributeError) as exc:
+        raise RecoveryDenied("战败记录不全") from exc
+
+
+def verify_retry_page(source, out_dir, info, screen, display):
+    game = current_game_start()
+    if (not game or game > info["started_at"] or source.parent != out_dir.parent
+            or _previous_run(out_dir) != source or not matches_retry_page(screen, info["floor"], display)):
+        raise RecoveryDenied("无法核实原局重试页")
+    fresh, rc = inspect_screen(display=display, save_path=out_dir / "retry_page.png")
+    if (rc or not matches_retry_page(fresh, info["floor"], display) or current_game_start() != game
+            or checkpoint(source, info["mode"], info["team"], info["preset"]) != info):
+        raise RecoveryDenied("原战败页或记录已变化")
+    record_resume(info, out_dir, "battle")
+
+
 def _stalled_battle_interruption(source, s, h):
     """Require the stopped battle and its last capture to agree before recovery."""
     import cv2
@@ -613,7 +695,11 @@ def _checkpoint_from(source, mode, team, preset, s, h):
     panel = None
     marker = (h.get("battle") or {}).get("last_wave_turn")
     if s.get("outcome") == "stuck_repeated_battle":
-        s, panel, marker = _stalled_battle_interruption(source, s, h)
+        stats = s.get("telemetry")
+        if isinstance(stats, dict) and stats.get("defeats") == 1:
+            s, panel, marker = _defeat_retry_checkpoint(source, s, h)
+        else:
+            s, panel, marker = _stalled_battle_interruption(source, s, h)
     if unassigned_hollow_stop(s):
         proof = _unassigned_hollow_checkpoint(source, s, h)
         if not proof:
@@ -723,6 +809,7 @@ def _checkpoint_from(source, mode, team, preset, s, h):
         **({"event_stop": True} if event_stop else {}),
         **shop,
         **({panel: True} if panel else {}),
+        **({"retry_remaining": last["hard_limit_remaining_sec"]} if panel == "defeat_retry" else {}),
         **({"controls_hashes": proof["controls_hashes"]} if panel == "hollow_controls" else {}),
         **({"crab_hp": s["crab_hp"]} if panel == "crab_stop" else {}),
         **({"opening_source": origin["opening_source"]} if origin else {}),

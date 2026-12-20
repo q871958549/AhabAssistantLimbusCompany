@@ -2143,6 +2143,7 @@ def test_extreme_retry_stays_in_the_same_budget_and_requires_a_real_restart(monk
     assert clicks == ([] if case in ("single", "changed") else [controls[0]] if case == "stale" else list(controls))
     assert budget.restarts == int(case in ("new_battle", "second")) and budget.started == start
     assert battle.fail_times == int(case == "second")
+    assert budget.defeat_confirmed is (case == "second")
     assert result.outcome == ("defeat" if case == "second" else "victory")
     if case == "second":
         assert hasattr(reports[0]["screenshot"], "save")
@@ -3669,3 +3670,142 @@ def test_retry_seven_needs_colored_posts_and_all_seven_vitals_when_two_looks_pos
         [(round(74*scale), round(y*scale)) for y in (80, 160)]))
     assert eb._fielded_bar(image) is None
     assert eb._unlit_retry_board(image, scale) is (case == "ok")
+
+
+@pytest.mark.parametrize("case", ["confirmed", "flag_only", "no_settlement", "expired", "previous_request"])
+def test_terminal_defeat_is_not_a_second_stall(case):
+    mirror = SimpleNamespace(floor=12, battle_total_time=0, progress_heartbeat=SimpleNamespace(progress_seq=0),
+                             settle_on_hopeless=True, _request_forfeit_settle=case == "previous_request")
+
+    def fight():
+        mirror._last_battle_stalled = True
+        mirror._battle_budget.defeat_confirmed = case != "flag_only"
+        mirror._battle_budget.expired = case == "expired"
+        mirror._request_forfeit_settle = case != "no_settlement"
+        mirror.battle_total_time += 1105
+
+    mirror._fight = fight
+    events = [dict(floor=12, stalled=True)]
+    cycle.watch_battles(mirror, events)
+    if case != "confirmed":
+        with pytest.raises(cycle.RepeatedBattleStall):
+            mirror._fight()
+        return
+    mirror._fight()
+    assert events[-1]["outcome"] == "defeat" and not cycle.repeated_stall(events)
+    assert not events[-1]["fallback_recovered"] and not events[-1]["exit_scene"]
+    assert mirror._request_forfeit_settle and events[0]["stalled"]
+
+
+def _dead_page(floor=12):
+    words = {"当前阶层": (928, 552), f"{floor}/15": (927, 627), "参加战斗的全体罪人已经死亡。": (918, 778),
+             "当前剩余人员：": (825, 872), "0/12": (992, 870), "前往关卡入场界面": (1405, 485),
+             "重试关卡": (1338, 667), "接受结果并前往关卡入场界面": (1489, 850), "确认": (1330, 1053)}
+    return dict(display=":2", display_alive=True, danger_flags=[], source="live_display",
+                scene="unknown", image_size=[2560, 1440], processes=dict(limbus=[{}], ops_runners=[]),
+                ocr_items=[dict(text=t, cx=x, cy=y, score=.96) for t, (x, y) in words.items()])
+
+
+@pytest.mark.parametrize("case", ["valid", "wrong_floor", "missing", "living", "extra", "moved", "confidence",
+                                  "duplicate", "foreign", "runner", "stale", "conflict", "capture"])
+def test_resume_needs_full_wipe_and_one_safe_retry(case):
+    from scripts.ops import mirror_recovery as r
+
+    screen = _dead_page(13 if case == "wrong_floor" else 12)
+    rows = screen["ocr_items"]
+    if case == "missing":
+        rows.pop(5)
+    if case == "living":
+        rows[4]["text"] = "1/12"
+    if case == "extra":
+        rows.append(dict(rows[-1], text="是否花费"))
+    if case == "moved":
+        rows[6]["cy"] = 872
+    if case == "confidence":
+        rows[-1]["score"] = .75
+    if case == "duplicate":
+        rows.append(rows[-1])
+    if case == "foreign":
+        screen["display"] = ":99"
+    if case == "runner":
+        screen["processes"]["ops_runners"] = [{}]
+    if case == "stale":
+        screen["source"] = "image"
+    if case == "conflict":
+        screen["danger_flags"] = ["purchase"]
+    if case == "capture":
+        screen["capture_error"] = "lost"
+    assert r.matches_retry_page(screen, 12, ":2") is (case == "valid")
+
+
+@pytest.mark.parametrize("case", ["ok", "stale", "other_game", "heartbeat", "settled", "unverified",
+                                  "retry", "expired", "old", "no_progress", "wrong_slot", "pack", "changed"])
+def test_defeat_retry_checkpoint_is_bound_to_one_unsettled_run(tmp_path, monkeypatch, case):
+    from scripts.ops import mirror_recovery as r
+
+    src = tmp_path / "mirror_loop" / "run_20261220_141109"
+    dst = src.parent / "run_20261220_154000"
+    src.mkdir(parents=True)
+    dst.mkdir()
+    h = dict(scene="extreme_battle", floor=12, modules_before=94, started_at=100, last_progress_at=2100, progress_seq=103)
+    last = dict(floor=12, stalled=True, battle_restarts=2, deadline_reached=False, verified_advances=9,
+                last_wave_turn=[1, 1, 4], recent_wave_turns=[[1, 1, 3], [1, 1, 4]], attempt_advances=3,
+                elapsed_sec=1105, hard_limit_remaining_sec=690)
+    s = dict(mode="endless_15f", team=2, starlight_preset="full_3", outcome="stuck_repeated_battle", max_floor=12,
+             modules_before=94, modules_after=None, starlight_after=None, entry_starlight=1311,
+             gift_systems=["bleed", "charge"], error_detail="floor=12 consecutive_stalls=2",
+             telemetry=dict(defeats=1, hopeless_aborts=0), battle_events=[dict(last, battle_restarts=0), last])
+    packet = dict(timestamp=2300, last_progress=h, outcome=s["outcome"], reason=s["error_detail"], max_floor=12,
+                  telemetry=s["telemetry"], last_battle={k: v for k, v in last.items() if k != "recent_wave_turns"})
+    if case == "settled":
+        s["modules_after"] = 89
+    if case == "unverified":
+        s["telemetry"]["defeats"] = 0
+    if case == "retry":
+        s["recovery"] = {"attempt": 1}
+    if case == "expired":
+        last["hard_limit_remaining_sec"] = packet["last_battle"]["hard_limit_remaining_sec"] = 0
+    if case == "no_progress":
+        last["attempt_advances"] = packet["last_battle"]["attempt_advances"] = 1
+    if case == "wrong_slot":
+        s["team"] = 1
+    if case == "heartbeat":
+        packet["last_progress"] = dict(h, modules_before=91)
+    for name, item in (("last_progress", h), ("handoff_packet", packet), ("cycle_summary", s)):
+        (src / (name + ".json")).write_text(json.dumps(item))
+    (tmp_path / "latest_progress.json").write_text(json.dumps(h if case != "stale" else {}))
+    monkeypatch.setattr(r, "time", SimpleNamespace(time=lambda: 5000 if case == "old" else 2500))
+    monkeypatch.setattr(r, "current_game_start", lambda: 150 if case == "other_game" else 50)
+    monkeypatch.setattr(r, "_selected_pack", lambda *a: None if case == "pack" else "充满祝福的嘉年华")
+    monkeypatch.setattr(r, "inspect_screen", lambda **kw: (_dead_page(11 if case == "changed" else 12), 0))
+
+    def start():
+        info = r.checkpoint(src, "endless_15f", 2, "full_3")
+        r.verify_retry_page(src, dst, info, _dead_page(), ":2")
+        return info
+
+    if case == "ok":
+        info = start()
+        assert info["defeat_retry"] and info["retry_remaining"] == 690 and info["resumed_scene"] == "battle"
+    else:
+        with pytest.raises(r.RecoveryDenied):
+            start()
+        assert not (dst / "recovery.json").exists()
+
+
+def test_defeat_retry_checkpoint_carries_remaining_budget_once(monkeypatch):
+    clock = [9000.]
+    monkeypatch.setattr(cycle, "time", SimpleNamespace(time=lambda: clock[0]))
+    mirror = SimpleNamespace(floor=12, battle_total_time=0, progress_heartbeat=SimpleNamespace(progress_seq=0))
+
+    def fight():
+        clock[0] += 10
+        mirror.battle_total_time += 10
+
+    mirror._fight = fight
+    events = []
+    cycle.watch_battles(mirror, events, retry_remaining=690)
+    mirror._fight()
+    mirror._fight()
+    assert [e["hard_limit_remaining_sec"] for e in events] == [680, 1790]
+    assert mirror.battle_total_time == 20

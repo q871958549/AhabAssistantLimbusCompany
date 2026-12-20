@@ -188,6 +188,7 @@ class BattleTimeBudget:
     _wave_rosters: list[dict[str, int]] = field(default_factory=list)
     _handover_retry: tuple[int, int, int] | None = None
     _verified_handover: bool = False
+    defeat_confirmed: bool = False
 
     def inherit_retry(self, previous: BattleTimeBudget) -> None:
         """Carry an unanswered retry confirmation, never its clock or old HUD readings."""
