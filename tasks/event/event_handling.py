@@ -53,6 +53,7 @@ class EventHandling:
         ".........................",
     ))
     PAIRED_ICON_QUESTIONS = ("让哪位罪人追击？", "让谁来拥抱呢？", "应该让谁来安慰它？", "应该让谁阅读？")
+    STEP_QUESTION = ("让哪位罪人上前？", "暴怒/色欲有利")
     SLOTH_ENVY_QUESTION = ("让哪位罪人上前？", "怠惰/嫉妒有利")
     HUNTER_LINES = ("套索精准地瞄准了我们。", "一瞬间，充满力量的套索向罪人们挥来。")
     TEACHING_QUESTION = ("Who will put his teaching into practice?", "暴食有利")
@@ -231,6 +232,14 @@ class EventHandling:
                     return None
                 clock = cls.intro_clock(screenshot)
                 return (*cls.NEEDLE_QUESTION, clock) if clock is not None else None
+            if question == cls.STEP_QUESTION[0] and affinity in (cls.STEP_QUESTION[1], "茗" + cls.STEP_QUESTION[1]):
+                # The shared title also occurs on Lust and Sloth/Envy cards.
+                # Verify both printed lines away from the icons before using REC.
+                if not cls._wrath_lust_heading(result, scale, step=True):
+                    return None
+                pair = cls._sinner_intro_pair(frame, scale, question, affinity)
+                clock = cls.intro_clock(screenshot) if pair == cls.STEP_QUESTION[1] else None
+                return (*cls.STEP_QUESTION, clock) if clock is not None else None
             if (question, affinity) == cls.SLOTH_ENVY_QUESTION:
                 return cls._sloth_envy_question(result, frame, scale)
             if question == "让哪位罪人止前？" and affinity in ("怠情/暴食有利", "怠惰/暴食有利"):
@@ -318,7 +327,7 @@ class EventHandling:
                 if question == "让哪位罪人尝试？" and affinity == "茗暴怒/色欲有利":
                     # The lust icon is attached to the printed line in the amber dusk event.
                     # Only that layout may go on to the independent REC, question and pair reads.
-                    if not cls._joined_attempt_heading(result, scale):
+                    if not cls._wrath_lust_heading(result, scale):
                         return None
                 elif question in cls.PAIRED_ICON_QUESTIONS and (len(words) != 2 or affinity.startswith("必业")):
                     if not cls._paired_affinity_icons(result, scale, question):
@@ -560,16 +569,21 @@ class EventHandling:
         return None
 
     @staticmethod
-    def _joined_attempt_heading(result: object, scale: float) -> bool:
+    def _wrath_lust_heading(result: object, scale: float, *, step=False) -> bool:
         scores = getattr(result, "scores", ())
-        if len(scores) != 2 or not .85 <= float(scores[0]) <= 1 or not .95 <= float(scores[1]) <= 1:
+        compact = step and scale == .5 and result.txts[0] == "暴怒/色欲有利"
+        if (len(scores) != 2 or not (.90 if compact else .85) <= float(scores[0]) <= 1
+                or not (.90 if step else .95) <= float(scores[1]) <= 1):
+            return False
+        if step and not compact and result.txts[0] != "茗暴怒/色欲有利":
             return False
         boxes = np.asarray(getattr(result, "boxes", None), dtype=float)
         if boxes.shape != (2, 4, 2) or not np.isfinite(boxes).all():
             return False
         # Relative to the 860x297 heading crop on the 1440p question card.
         bounds = np.column_stack((boxes.min(axis=1), boxes.max(axis=1))) / scale
-        expected = np.array([[274, 59, 651, 124], [279, 161, 566, 202]])
+        affinity = [312, 68, 646, 114] if compact else [274, 59, 651, 124]
+        expected = np.array([affinity, [279, 161, 566, 202]])
         return bool(np.max(np.abs(bounds - expected)) <= 14)
 
     @staticmethod
@@ -707,7 +721,7 @@ class EventHandling:
                 return ""
             return str(result.txts[0]).strip().replace("?", "？")
 
-        paired_icons = question in cls.PAIRED_ICON_QUESTIONS
+        paired_icons = question in cls.PAIRED_ICON_QUESTIONS or question == cls.STEP_QUESTION[0]
         # The flashing dot on this page can read as an extra O.
         rec_box = (1176, 235, 1264, 324) if paired_icons else (1160, 244, 1270, 319)
         if label(rec_box) != "REC" or label((1630, 325, 2150, 460)) != question:
