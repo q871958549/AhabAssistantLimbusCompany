@@ -278,7 +278,7 @@ def verify_retry_page(source, out_dir, info, screen, display):
     if (not game or game > info["started_at"] or source.parent != out_dir.parent
             or _previous_run(out_dir) != source or not matches_retry_page(screen, info["floor"], display)):
         raise RecoveryDenied("无法核实原局重试页")
-    fresh, rc = inspect_screen(display=display, save_path=out_dir / "retry_page.png")
+    fresh, rc = inspect_screen(display=display, save_path=out_dir / "retry_page.png", quiet=False)
     if (rc or not matches_retry_page(fresh, info["floor"], display) or current_game_start() != game
             or checkpoint(source, info["mode"], info["team"], info["preset"]) != info):
         raise RecoveryDenied("原战败页或记录已变化")

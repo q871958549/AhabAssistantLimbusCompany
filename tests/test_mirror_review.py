@@ -3777,7 +3777,12 @@ def test_defeat_retry_checkpoint_is_bound_to_one_unsettled_run(tmp_path, monkeyp
     monkeypatch.setattr(r, "time", SimpleNamespace(time=lambda: 5000 if case == "old" else 2500))
     monkeypatch.setattr(r, "current_game_start", lambda: 150 if case == "other_game" else 50)
     monkeypatch.setattr(r, "_selected_pack", lambda *a: None if case == "pack" else "充满祝福的嘉年华")
-    monkeypatch.setattr(r, "inspect_screen", lambda **kw: (_dead_page(11 if case == "changed" else 12), 0))
+
+    def inspect(*, quiet=True, **kwargs):
+        assert not quiet, "a silent probe disables the remaining battle log"
+        return _dead_page(11 if case == "changed" else 12), 0
+
+    monkeypatch.setattr(r, "inspect_screen", inspect)
 
     def start():
         info = r.checkpoint(src, "endless_15f", 2, "full_3")

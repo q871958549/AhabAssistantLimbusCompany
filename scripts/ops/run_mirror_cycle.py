@@ -1576,7 +1576,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
             if retry_remaining is not None:
                 # ExtremeBattle must still see two labelled controls and recheck
                 # after selection. Never route a missed retry to generic clicks.
-                fresh, rc = recovery.inspect_screen(display=args.display, no_save=True)
+                fresh, rc = recovery.inspect_screen(display=args.display, no_save=True, quiet=False)
                 game = recovery.current_game_start()
                 if (rc or not recovery.matches_retry_page(fresh, m.floor, args.display) or not game
                         or game > resume["started_at"] or not m.expert_advisor.is_enabled or not m.hard_mode):
