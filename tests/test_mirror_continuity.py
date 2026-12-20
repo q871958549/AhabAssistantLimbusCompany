@@ -227,3 +227,160 @@ def test_isolated_capture_never_prefers_another_games_larger_window(monkeypatch,
                for n in range(limbus_count)]
     monkeypatch.setattr(capture, "_run_kwin_script", lambda *a, **kw: [json.dumps(r) for r in others+players])
     assert capture.find_kwin_window_info() == (("game0", 1600, 900) if limbus_count == 1 else None)
+
+
+@pytest.mark.parametrize("case", ["lasting", "restored", "stop", "vanished", "swapped", "mid_frame", "flap"])
+def test_isolated_runner_bounds_frame_loss_even_when_the_socket_survives(tmp_path, monkeypatch, case):
+    from scripts.ops import run_mirror_cycle as cycle
+
+    class Stop(BaseException):
+        pass
+
+    clock = [11.]
+    path = tmp_path / "display"
+    path.touch()
+    stale, fresh = object(), object()
+    calls, invalidated, waits = [], [], []
+    monkeypatch.setattr(cycle, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+
+    def update():
+        path.rename(tmp_path / "retired")
+        path.touch()
+
+    def pause(seconds):
+        assert 0 < seconds <= 1
+        waits.append(seconds)
+        if case == "stop":
+            raise Stop
+        clock[0] += seconds
+
+    def capture(gray=True):
+        calls.append(gray)
+        if case == "mid_frame":
+            update()
+        if case in ("mid_frame", "swapped") or (case == "restored" and len(calls) in (2, 4)):
+            auto.screenshot = fresh
+            return fresh
+        return None
+
+    auto = SimpleNamespace(take_screenshot=capture, screenshot=stale, sleep=pause, check_stop=lambda: None,
+                           invalidate_screenshot_cache=lambda: invalidated.append(1))
+    take = cycle._CycleCapture(auto, path)
+    if case == "swapped":
+        update()
+    if case in ("vanished", "flap"):
+        path.rename(tmp_path / "retired")
+    if case == "stop":
+        with pytest.raises(Stop):
+            take()
+        assert auto.screenshot is None and invalidated and len(calls) == 1
+        return
+    if case == "restored":
+        assert take() is None and auto.screenshot is None
+        clock[0] += 55
+        assert take(False) is fresh and auto.screenshot is fresh
+        clock[0] += 55
+        assert take() is None and auto.screenshot is None
+        assert take(gray=False) is fresh
+        assert calls == [True, False, True, False] and len(waits) == 2
+        return
+    if case == "flap":
+        assert take() is None and not calls
+        (tmp_path / "retired").rename(path)
+    with pytest.raises(cycle._DisplayLostError):
+        for _ in range(300):
+            assert take() is None and auto.screenshot is None
+    assert auto.screenshot is None and invalidated
+    if case in ("lasting", "flap"):
+        assert 60 <= clock[0]-11 <= 62 and 60 <= len(calls) < 300
+    elif case == "mid_frame":
+        assert calls == [True]
+    else:
+        assert not calls
+    count = len(calls)
+    with pytest.raises(cycle._DisplayLostError):
+        take()
+    assert len(calls) == count
+
+
+def test_real_find_loop_yields_on_blank_frames_and_never_reads_cached_prompt(tmp_path, monkeypatch):
+    import threading
+
+    from PIL import Image
+
+    from module.automation import automation as driver
+    from module.my_error.my_error import ScriptStopInterrupt
+    from scripts.ops import run_mirror_cycle as cycle
+
+    path = tmp_path / "X3"
+    path.touch()
+    clock = [100.]
+    attempts = []
+    ui = driver.Automation.__new__(driver.Automation)
+    ui._stop_event = threading.Event()
+    ui._screenshot_lock = threading.RLock()
+    ui._latest_screenshot = ui.screenshot = Image.new("L", (48, 48))
+    ui._latest_screenshot_monotonic = clock[0]
+    ui.model = "clam"
+    ui.last_screenshot_time = 0
+    fake_time = SimpleNamespace(monotonic=lambda: clock[0], time=lambda: clock[0])
+    monkeypatch.setattr(cycle, "time", fake_time)
+    monkeypatch.setattr(driver, "time", fake_time)
+    monkeypatch.setattr(driver, "get_isolated_x11_display", lambda: ":3")
+    monkeypatch.setattr(driver, "is_isolated_display_socket_alive", lambda d: True)
+
+    def empty(gray):
+        attempts.append(gray)
+        if len(attempts) > 200:
+            pytest.fail("capture spin with a live socket")
+
+    monkeypatch.setattr(driver.ScreenShot, "take_screenshot", staticmethod(empty))
+    monkeypatch.setattr(ui, "sleep", lambda n: clock.__setitem__(0, clock[0]+n))
+    ui.take_screenshot = cycle._CycleCapture(ui, path)
+    with pytest.raises(cycle._DisplayLostError, match="usable frame"):
+        ui.find_element("unused", take_screenshot=True)
+    assert not ui._latest_screenshot_monotonic and ui.screenshot is None
+    assert 160 <= clock[0] < 161
+    ui._stop_event.set()
+    with pytest.raises(ScriptStopInterrupt):
+        ui.take_screenshot()
+
+
+def test_capture_exception_cannot_trigger_a_retry_on_a_replaced_socket(tmp_path):
+    from module.my_error.my_error import withOutGameWinError
+    from scripts.ops import run_mirror_cycle as cycle
+
+    path = tmp_path / "X3"
+    path.touch()
+
+    def gone(**kwargs):
+        path.rename(tmp_path / "old")
+        path.touch()
+        raise withOutGameWinError("window lost")
+
+    auto = SimpleNamespace(take_screenshot=gone, screenshot=object(), invalidate_screenshot_cache=lambda: None,
+                           check_stop=lambda: None)
+    capture = cycle._CycleCapture(auto, path)
+    with pytest.raises(cycle._DisplayLostError):
+        capture(gray=False)
+    assert auto.screenshot is None and capture.failure
+
+
+def test_missing_socket_deadline_escapes_perception_fallback(tmp_path, monkeypatch):
+    from scripts.ops import run_mirror_cycle as cycle
+
+    clock = [1.]
+    monkeypatch.setattr(cycle, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    path = tmp_path / "display"
+    path.touch()
+    auto = SimpleNamespace(take_screenshot=lambda: pytest.fail("no display"), screenshot=object(),
+                           sleep=lambda n: None, check_stop=lambda: None, invalidate_screenshot_cache=lambda: None)
+    capture = cycle._CycleCapture(auto, path)
+    path.unlink()
+    assert capture() is None
+    clock[0] += 30
+    with pytest.raises(cycle._DisplayLostError, match="vanished"):
+        try:
+            capture()
+        except Exception:
+            pytest.fail("an ordinary fallback could send input to an unverified display")

@@ -56,6 +56,70 @@ class _CycleTimeout(Exception):
     """The whole run ran out of time, independent of a single battle's deadline."""
 
 
+class _DisplayLostError(BaseException):
+    """Escape broad perception fallbacks before they send input to an unverified display."""
+
+
+class _CycleCapture:
+    """Bound frame loss across callers. A live X socket does not prove the game is drawing."""
+
+    def __init__(self, auto: Any, socket_path: Path) -> None:
+        self.auto = auto
+        self.capture = auto.take_screenshot
+        self.path = socket_path
+        self.socket = self._identity()
+        self.absent = 0
+        self.empty_since: float | None = None
+        self.failure = ""
+
+    def _identity(self) -> tuple[int, int] | None:
+        try:
+            info = self.path.stat()
+            return info.st_dev, info.st_ino
+        except OSError:
+            return None
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        self.auto.check_stop()
+        if self.failure:
+            raise _DisplayLostError(self.failure)
+        owner = self._identity()
+        shot = None
+        if owner is not None and owner == self.socket:
+            from module.my_error.my_error import withOutGameWinError
+
+            try:
+                shot = self.capture(*args, **kwargs)
+            except withOutGameWinError as exc:
+                self.failure = f"isolated capture unavailable: {exc}"
+            owner = self._identity()
+        if owner is not None and owner == self.socket and shot is not None:
+            self.absent = 0
+            self.empty_since = None
+            return shot
+
+        # Some callers immediately request another frame. Preserve the miss,
+        # discard any previous confirmation and wait through the stop-aware gate.
+        self.auto.screenshot = None
+        self.auto.invalidate_screenshot_cache()
+        self.auto.check_stop()
+        now = time.monotonic()
+        if self.empty_since is None:
+            self.empty_since = now
+        self.absent = self.absent + 1 if owner is None else 0
+        if owner is not None and owner != self.socket:
+            self.failure = f"isolated display {self.path.name} changed during capture"
+        elif self.absent >= 3 or (self.absent and now - self.empty_since >= 30):
+            self.failure = f"isolated display {self.path.name} vanished"
+        elif now - self.empty_since >= 60:
+            # Match the automation capture exception timeout for repeated None.
+            self.failure = f"isolated display {self.path.name} produced no usable frame for 60s"
+        if self.failure:
+            raise _DisplayLostError(self.failure)
+        self.auto.sleep(.4)
+        return None
+
+
 def repeated_stall(events: list[dict[str, Any]]) -> bool:
     """A floor change or an intervening successful battle clears the streak."""
     if len(events) < 2:
@@ -1402,14 +1466,9 @@ def _run_cycle(args: argparse.Namespace) -> int:
     orig_get_floor = mirror_module.get_floor
     orig_back_menu = mirror_module.back_init_menu
 
-    class _DisplayLostError(Exception):
-        pass
-
-    missing_display_since: float | None = None
-    missing_shots = 0
+    capture_frame = _CycleCapture(auto, socket_path)
 
     def guarded_take(*a, **kw):
-        nonlocal missing_display_since, missing_shots
         recovery.save_advisor_changes(m.expert_advisor, provisional_summary, out_dir)
         # Perception fallback handlers can catch a dispatch exception.
         if repeated_stall(battle_events):
@@ -1418,26 +1477,11 @@ def _run_cycle(args: argparse.Namespace) -> int:
             raise BattleDeadlineReached(f"floor={m.floor} deadline reached")
         if time.monotonic() >= deadline:
             raise _CycleTimeout(f"max_minutes={args.max_minutes} reached")
-        if not socket_path.exists():
-            missing_shots += 1
-            if missing_display_since is None:
-                missing_display_since = time.monotonic()
-            if missing_shots >= 3 or (time.monotonic() - missing_display_since) >= 30.0:
-                raise _DisplayLostError(f"isolated display {args.display} vanished")
-        shot = orig_take(*a, **kw)
+        shot = capture_frame(*a, **kw)
         if hollow and getattr(m, "_battle_budget", None) is not None:
             m.farm_strategy.sample_playback(shot, budget=m._battle_budget)
         if getattr(m, "_awaiting_farm_total", False):
             capture_delayed_total(m, out_dir, shot)
-        if not socket_path.exists():
-            missing_shots += 1
-            if missing_display_since is None:
-                missing_display_since = time.monotonic()
-            if missing_shots >= 3 or (time.monotonic() - missing_display_since) >= 30.0:
-                raise _DisplayLostError(f"isolated display {args.display} vanished")
-        else:
-            missing_display_since = None
-            missing_shots = 0
         return shot
 
     def guarded_get_floor(previous_floor: int = 0, setting_assets: str = "mirror/road_in_mir/setting_assets.png") -> int:
@@ -1539,6 +1583,10 @@ def _run_cycle(args: argparse.Namespace) -> int:
         if restore_event_advisor is not None:
             restore_event_advisor()
 
+    # A perception fallback can catch exceptions. Do not send any lobby
+    # or settlement input after a terminal capture failure.
+    if capture_frame.failure:
+        outcome, error_detail = "display_lost", capture_frame.failure
     interrupted_at = time.time() if outcome in recovery.INTERRUPTED else None
     max_floor_seen = max(max_floor_seen, int(getattr(m, "floor", 0) or 0))
     blocked_road = outcome.startswith("stuck_oscillation:") and getattr(m, "_last_scene_name", None) == "search_road"
