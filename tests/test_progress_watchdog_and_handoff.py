@@ -1439,7 +1439,10 @@ def test_clash_ego_pool_separation_tier_ranking_and_exclude_retry() -> None:
     for team_heal_kw in ("液囊", "水袋"):
         assert team_heal_kw in eb._TEAM_HEAL_EGO_KEYWORDS
 
-    # Build a synthetic 3-card wheel where left=表象放射器(TETH/ZAYIN, 19 +4), right=盲目(WAW, 29 +10)
+    assert '表象放射器' not in eb._CLASH_BREAK_EGO_KEYWORDS
+    assert '表象放射器' in eb._SP_EGO_KEYWORDS
+
+    # Build a synthetic 3-card wheel where left=迫近之日(19 +4), right=盲目(WAW, 29 +10)
     frame = np.full((1440, 2560, 3), 60, dtype=np.uint8)
     left_cx = int(round(0.285 * 2560))
     right_cx = int(round(0.715 * 2560))
@@ -1453,12 +1456,12 @@ def test_clash_ego_pool_separation_tier_ranking_and_exclude_retry() -> None:
             return "更多信息 侵蚀概率 0%"
         mx = int(crop.max())
         if mx == 111:
-            return "表象放射器 19 +4"
+            return "迫近之日 19 +4"
         if mx == 222:
             return "盲目 29 +10"
         return "0%"
 
-    # 1. Must pick rightmost WAW 盲目 over leftmost 表象放射器!
+    # 1. Must pick rightmost WAW 盲目 over leftmost 迫近之日!
     best = eb.detect_ego_wheel_card_target(
         frame,
         ocr_fn=fake_ocr,

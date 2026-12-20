@@ -87,7 +87,7 @@ _TEAM_HEAL_EGO_KEYWORDS: tuple[str, ...] = ("液囊", "水袋", "执行", "荆�
 _SELF_HEAL_EGO_KEYWORDS: tuple[str, ...] = ("提灯",)
 _HEAL_EGO_KEYWORDS: tuple[str, ...] = _TEAM_HEAL_EGO_KEYWORDS + _SELF_HEAL_EGO_KEYWORDS
 _SP_EGO_KEYWORDS: tuple[str, ...] = ("液囊", "水袋", "表象放射器", "太虚幻境", "空即是色", "盲目")
-# 拼点破局池与群奶池分家：移除低拼点纯奶（液囊/水袋/提灯），按 WAW/高点数 HE -> TETH 顺序排列
+# 表象放射器保留回理和玫瑰清花用途。不能仅因没有其他候选就把它当作破局牌。
 _CLASH_BREAK_EGO_KEYWORDS: tuple[str, ...] = (
     "永劫",
     "蔑视与敬畏",
@@ -112,7 +112,6 @@ _CLASH_BREAK_EGO_KEYWORDS: tuple[str, ...] = (
     "渴血",
     "太虚幻境",
     "空即是色",
-    "表象放射器",
 )
 _EGO_CLASH_TIER_BONUS: dict[str, float] = {
     "永劫": 40.0,
@@ -138,7 +137,6 @@ _EGO_CLASH_TIER_BONUS: dict[str, float] = {
     "迫近之日": 14.0,
     "太虚幻境": 14.0,
     "空即是色": 12.0,
-    "表象放射器": 6.0,
 }
 _AOE_BURST_EGO_KEYWORDS: tuple[str, ...] = (
     "水袋",
@@ -2424,9 +2422,16 @@ def _equip_ego_on_slot(
 
     hdr_diag = f" hdr={header_txt[:36]!r}" if (target is None and header_txt) else ""
     wheel_diag = f" wheel={wheel_txts[:8]}" if (target is None and wheel_txts) else ""
+    title = (diag_out or {}).get("selected_title") if target is not None else None
+    purpose = ("拼点" if preferred_keywords == _CLASH_BREAK_EGO_KEYWORDS else
+               "回理" if preferred_keywords == _SP_EGO_KEYWORDS else
+               "清花" if preferred_keywords == _AOE_BURST_EGO_KEYWORDS else
+               "治疗" if preferred_keywords in (_HEAL_EGO_KEYWORDS, _TEAM_HEAL_EGO_KEYWORDS, _SELF_HEAL_EGO_KEYWORDS)
+               else "其他")
     log.info(
         f"[ExtremeBattle EGO] slot_x={slot_x_1440:.1f} target={target} "
-        f"req_pref={require_preferred_match} kw={list(preferred_keywords[:3])}{hdr_diag}{wheel_diag}"
+        f"req_pref={require_preferred_match} kw={list(preferred_keywords[:3])}{hdr_diag}{wheel_diag} "
+        f"用途={purpose} 目标={title or '未识别'}"
     )
     if target is None or not wheel_open:
         if not wheel_open and frame is not None:
@@ -4483,9 +4488,13 @@ def run_extreme_battle(
             proactive_used = True
             # 过滤掉本场已确认不含对应 EGO 或连续两次无法展开轮盘的槽位，杜绝每回合盲扫全队
             skip_set = no_heal_slot_keys if healing else no_sp_slot_keys
+            # A morale-only request must not claim a losing caster before
+            # its clash or defense check. Emergency HP support stays available.
+            sp_blocked = {float(c["owner_portrait_cx"]) for c in bad_cols
+                          if not healing and summary.floor >= 11 and c.get("verdict") == "绝对劣势"}
             cand_portraits = [
                 px for px in hp_by_owner
-                if px not in inactive and px not in defense_fallbacks and _slot_key(px) not in skip_set
+                if px not in sp_blocked and px not in inactive and px not in defense_fallbacks and _slot_key(px) not in skip_set
                 and unopenable_slot_fails.get(_slot_key(px), 0) < 2
             ]
             if not cand_portraits:
@@ -4826,6 +4835,11 @@ def run_extreme_battle(
                             no_sp_slot_keys.add(sk_clash)
                     elif clash_diag.get("wheel_open") is False:
                         unopenable_slot_fails[sk_clash] = unopenable_slot_fails.get(sk_clash, 0) + 1
+            action = None
+            if observation is not None and clash_diag.get("target_x") is not None:
+                action = dict(x=portrait_x, before=bad_col["verdict"], title=clash_diag.get("selected_title"),
+                              loaded=clash_diag.get("confirmed") is True)
+                observation.setdefault("clash_cards", []).append(action)
             if not equipped and clash_diag.get("target_x") is not None:
                 inactive.add(portrait_x)
                 ego_failed_streak = 0
@@ -4867,6 +4881,9 @@ def run_extreme_battle(
                     diag_out=retry_diag,
                     exclude_x_centers=(first_target_x,),
                 )
+                if action is not None and retry_diag.get("target_x") is not None:
+                    action.update(alternative=retry_diag.get("selected_title"),
+                                  alternative_loaded=retry_diag.get("confirmed") is True)
                 if not alt_equipped and retry_diag.get("target_x") is not None:
                     inactive.add(portrait_x)
                     ego_failed_streak = 0
@@ -4900,6 +4917,9 @@ def run_extreme_battle(
                     equipped or depleted or (hp is not None and 0 < hp <= 115)
                 ))
             )
+            if action is not None and action["loaded"]:
+                action.update(recheck=after_verdict, defense_requested=need_def_fallback)
+                log.info(f"[ExtremeBattle F{summary.floor} T{turn}] 拼点复核 {action}")
             if need_def_fallback:
                 if portrait_x not in defense_fallbacks:
                     auto.mouse_click(int(round(portrait_x * scale)), int(round(_SLOT_PORTRAIT_Y_1440 * scale)))
@@ -4910,6 +4930,8 @@ def run_extreme_battle(
                     if (equipped and portrait_x in ego_equipped
                             and not receipts.ego_badge(chk_def, portrait_x, scale)):
                         ego_equipped.remove(portrait_x)
+                        if action is not None:
+                            action["badge_gone"] = True
                     after_verdict = _classify_ribbon_at_cx_bgr(
                         chk_def,
                         ribbon_cx_1440=float(bad_col["ribbon_x"]),

@@ -108,6 +108,11 @@ def test_gold_portrait_alone_never_proves_stagger():
     ("sp", ["桑丘之血", "液囊"], None),
     ("sp", ["森罗炎象", "盲目"], None),
     ("sp", ["捕鲸叉", "盲目"], 1),
+    ("sp", ["表象放射器", "空洞"], 0),
+    ("sp", ["表象放射器", "液囊", "空洞"], 1),
+    ("clash", ["表象放射器", "液囊", "空洞"], None),
+    ("clash", ["表象放射器"], None),
+    ("clash", ["表象放射器", "拘束"], 1),
     ("clash", ["森罗炎象", "第四根火柴之焰", "轻蔑，敬畏"], 2),
     ("clash", ["森罗炎象", "轻蔑,敬畏"], 1),
     ("team", ["触发后执行攻击"], None),
@@ -423,7 +428,7 @@ def test_hidden_row_inspection_only_follows_verified_preview_and_three_misses(mo
     assert cards == [target]
 
 
-@pytest.mark.parametrize("case", ["another", "only", "dim", "unsafe", "overlap", "personal"])
+@pytest.mark.parametrize("case", ["another", "only", "dim", "unsafe", "overlap", "personal", "emitter"])
 def test_clash_alternative_requires_a_distinct_eligible_card_in_first_scan(monkeypatch, case):
     from types import SimpleNamespace
 
@@ -436,6 +441,8 @@ def test_clash_alternative_requires_a_distinct_eligible_card_in_first_scan(monke
 
     raw = SimpleNamespace(txts=["永劫", "液囊" if case == "personal" else "迫近之日"],
                           scores=[.99, .99], boxes=[box(1257), box(x)])
+    if case == "emitter":
+        raw.txts[1] = "表象放射器"
     if case == "only":
         raw.txts.pop()
     monkeypatch.setattr(eb, "ocr", SimpleNamespace(run=lambda c: raw))
@@ -448,6 +455,7 @@ def test_clash_alternative_requires_a_distinct_eligible_card_in_first_scan(monke
                                         require_preferred_match=True, diag_out=diag)[0]
     assert target == (1257, 420)
     assert diag["clash_alternative"] is (case == "another")
+    assert diag["selected_title"] == "永劫"
 
 
 @pytest.mark.parametrize("case", ["same", "unsafe", "stale", "turn", "absent", "gone", "replaced", "uncertain", "improved"])

@@ -3970,7 +3970,40 @@ def test_high_floor_evidence_through_actual_dispatch(tracked_extreme, monkeypatc
     assert stats["boards"] == 2
     if case == "clash":
         assert stats["hopeless"] == 2 and stats["ego_favorable"] > 0
+        action = t.events[0]["clash_observations"][0]["clash_cards"][0]
+        assert action["title"] == "迫近之日" and action["loaded"] and action["before"] == "绝对劣势"
+        assert not action["defense_requested"] and action["recheck"] == "favorable"
     else:
         assert stats["support_loaded"] == 1
         assert stats["higher_hp"] == int(case == "retained")
         assert stats["support_departed"] == int(case in ("retained", "identity_lost"))
+
+
+@pytest.mark.parametrize("bad,expected", [(True, [880.]), (False, [720.])])
+def test_morale_request_cannot_block_a_hopeless_caster_defense(tracked_extreme, monkeypatch, bad, expected):
+    t = tracked_extreme
+    eb = t.eb
+    phases = iter(["select", "victory"])
+    probes = []
+    slots = [dict(col_idx=i, cx=x, owner_portrait_cx=x, is_portrait=True, ribbon_x=x+56) for i, x in enumerate((720., 880.))]
+    monkeypatch.setattr(eb, "_detect_screen_phase", lambda *a, **kw: next(phases, "victory"))
+    monkeypatch.setattr(eb, "_read_wave_turn", lambda *_: ("1/1", "2"))
+    monkeypatch.setattr(eb, "detect_battle_columns_bgr", lambda *_: slots)
+    monkeypatch.setattr(eb, "_classify_ribbon_at_cx_bgr", lambda *a, **kw:
+                        "绝对劣势" if bad and kw["col_x_1440"] == 720 else "favorable")
+    monkeypatch.setattr(eb, "read_column_vitals_bgr", lambda *_: (230, 15))
+    monkeypatch.setattr(eb, "plan_post_p_board", lambda *a, **kw:
+                        {"actions": [dict(slot_idx=0, action="use_sp_ego")]})
+    monkeypatch.setattr(eb, "_try_verified_toggle", lambda *_: False)
+    monkeypatch.setattr(eb, "_ensure_ego_slot_chained", lambda *a, **kw: True)
+    monkeypatch.setattr(eb.auto, "mouse_click", lambda *_: None, raising=False)
+    def equip(x, *a, preferred_keywords, **kw):
+        if preferred_keywords == eb._SP_EGO_KEYWORDS:
+            probes.append(x)
+            return True
+        assert "表象放射器" not in preferred_keywords
+        return False
+    monkeypatch.setattr(eb, "_equip_ego_on_slot", equip)
+    result = eb.run_extreme_battle(11)
+    assert probes == expected
+    assert result.turn_logs[0]["defense_fallbacks"] == ([720.] if bad else [])
