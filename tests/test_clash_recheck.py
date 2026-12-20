@@ -42,3 +42,28 @@ def test_blank_or_conflicting_banner_cannot_confirm_a_switch():
 def test_ordinary_disadvantage_escalates_only_with_risk(floor, bad, hp, sp, expected):
     assert eb._needs_clash_ego(floor, "劣势", bad, hp, sp) is expected
     assert eb._needs_clash_ego(floor, "绝对劣势", bad, hp, sp)
+
+
+@pytest.mark.parametrize("scale", [1., .75, .5])
+@pytest.mark.parametrize("case", ["raised", "lower", "both", "dim", "flat", "ambiguous", "shifted", "extra_slot"])
+def test_bright_upper_skill_needs_color_and_edge_contrast_on_standard_bar(monkeypatch, scale, case):
+    import cv2
+
+    f = np.full((1440, 2560, 3), 85, np.uint8)
+    # An opaque upper icon over a bright stage. The empty lower row
+    # remains too bright to satisfy the old darkness heuristic.
+    stripe = np.full((81, 90, 3), (187, 40, 13), np.uint8)
+    stripe[:, ::5] = 230  # Preserve visible edges after 2:1 area downsampling.
+    if case == "flat":
+        stripe[:] = (187, 40, 13)
+    elif case == "dim":
+        stripe //= 2
+    if case != "lower":
+        f[1030:1111, 1173:1263] = stripe
+    if case in ("both", "lower"):
+        f[1154:1210, 1173:1263] = stripe[:56]
+    bar = {"ambiguous": None, "extra_slot": (7, 8)}.get(case, (7, 7))
+    monkeypatch.setattr(eb, "_fielded_bar", lambda _: bar)
+    frame = cv2.resize(f, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    x = 1218.5 if case == "shifted" else 1206.5
+    assert bool(eb.classify_column_sins_bgr(frame, x, scale)[2]) is (case == "raised")

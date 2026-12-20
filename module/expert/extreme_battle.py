@@ -488,6 +488,34 @@ def _parse_ribbon_text(txt: str, crimson_px: int = 0, scale2: float = 1.0) -> st
     return None
 
 
+def _bright_upper_skill(frame: np.ndarray, x: float, scale: float) -> bool:
+    """Resolve a raised skill when the stage shines through the empty lower tile."""
+    if (not .5 <= scale <= 1 or frame.shape != (round(1440*scale), round(2560*scale), 3)
+            or frame.dtype != np.uint8 or not np.isfinite(x)):
+        return False
+    index = round((x - _LATTICE_CENTER_1440) / _LATTICE_PITCH_1440)
+    if abs(index) > 3 or abs(x - (_LATTICE_CENTER_1440 + index * _LATTICE_PITCH_1440)) > 1:
+        return False
+    # Perspective brings the outside action icons closer to the center
+    # than their portraits. Compare their painted areas, away from the seam.
+    cx = 1280 + .84 * (x - 1280)
+    column = frame[:, round((cx-45)*scale):round((cx+45)*scale)]
+    upper = column[round(1030*scale):round(1111*scale)]
+    lower = column[round(1154*scale):round(1210*scale)]
+
+    def colored(tile):
+        return cv2.inRange(cv2.cvtColor(tile, cv2.COLOR_BGR2HSV), (0, 183, 151), (179, 255, 255)).mean() / 255
+
+    def edges(tile):
+        gray = cv2.cvtColor(tile, cv2.COLOR_BGR2GRAY)
+        return np.abs(cv2.Sobel(gray, cv2.CV_16S, 1, 0)).mean()
+
+    if colored(lower) > .01 or colored(upper) < .06:
+        return False
+    strength = edges(upper)
+    return bool(strength >= 55 and strength >= 1.15 * edges(lower) and _fielded_bar(frame) == (7, 7))
+
+
 def _classify_ribbon_at_cx_bgr(
     frame_bgr: np.ndarray | None,
     ribbon_cx_1440: float,
@@ -523,7 +551,8 @@ def _classify_ribbon_at_cx_bgr(
     top_mean = float(top_box.mean()) if top_box.size else 0.0
     bot_mean = float(bot_box.mean()) if bot_box.size else 0.0
     top_max = float(top_box.max()) if top_box.size else 0.0
-    top_active = (top_std > bot_std * 1.08 and top_mean > 40.0) or (bot_mean < 48.0 and top_max > 60.0)
+    top_active = ((top_std > bot_std * 1.08 and top_mean > 40.0) or (bot_mean < 48.0 and top_max > 60.0)
+                  or (expected_row is None and _bright_upper_skill(frame_bgr, col_x_1440, scale)))
 
     half_w = max(8, int(round(72 * scale)))
     half_h = max(8, int(round(44 * scale)))
@@ -1488,7 +1517,8 @@ def classify_column_sins_bgr(
     ]
     bot_mean = float(bot_hex.mean()) if bot_hex.size else 0.0
     top_p90 = float(np.percentile(top_hex, 90)) if top_hex.size else 0.0
-    top_active = (bot_mean < 52.0) and (top_p90 > 38.0)
+    top_active = ((bot_mean < 52.0 and top_p90 > 38.0)
+                  or _bright_upper_skill(frame_bgr, col_x_1440, scale))
 
     if engine is not None and hasattr(engine, "classify_sin_rois"):
         try:
