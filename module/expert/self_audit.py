@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import time
 from copy import deepcopy
@@ -239,11 +240,11 @@ class SelfAuditWatchdog:
             file_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         return payload
 
-    def extra_trial_penalty(self, trial_text: str) -> float:
+    def _trial_weights(self, trial_text: str) -> list[float]:
         """结合持久化学习覆盖词条计算额外苦难惩罚。"""
         overrides = self.memory.get("trial_keyword_overrides") or {}
         if not overrides or not trial_text:
-            return 0.0
+            return []
         # Match the Rust parser's clipped header guard. Gift text alone
         # must never acquire a trial penalty from the learned overrides.
         if _contains_trial_header(trial_text):
@@ -251,17 +252,31 @@ class SelfAuditWatchdog:
         elif clipped := re.search(r"(?m)^追加的苦\n(?=敌方等级增加\n\+\d{1,3}\s*$)", trial_text):
             section = trial_text[clipped.end():]
         elif any(tag in trial_text.replace(" ", "") for tag in ("获得E.G.O", "已持有", "人格专属")):
-            return 0.0
+            return []
         else:
             section = trial_text
-        extra = 0.0
+        weights = []
         for kw, penalty in overrides.items():
             if kw and kw in section:
                 try:
-                    extra += max(0.0, float(penalty))
-                except (TypeError, ValueError):
+                    weight = float(penalty)
+                    if math.isfinite(weight) and weight > 0:
+                        weights.append(weight)
+                except (TypeError, ValueError, OverflowError):
                     continue
-        return extra
+        return weights
+
+    def extra_trial_penalty(self, trial_text: str) -> float:
+        return sum(self._trial_weights(trial_text))
+
+    def calibrated_trial_penalty(self, trial_text: str, threat: float) -> tuple[float, float]:
+        """Price the strongest prior once. The native planner has already priced every effect."""
+        weights = self._trial_weights(trial_text)
+        raw = sum(weights)
+        # One memory hint stays below one tier of gift value. Cheap HP and defense
+        # cards cannot inherit the same cost as stacked coin or power modifiers.
+        hint = min(6.0, max(weights, default=0.0) / 10)
+        return raw, min(hint, max(0.0, threat) * .2)
 
     def extra_pack_danger(self, pack_name: str) -> float:
         """读取战损后自动加权的主题卡包危险惩罚（含 CJK 单字 OCR 误差容错）。"""

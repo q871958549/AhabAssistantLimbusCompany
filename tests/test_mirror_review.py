@@ -3926,3 +3926,51 @@ def test_busy_worker_reuses_only_same_local_postmortem_without_new_inference(tmp
         assert not loop._triage_digest(review.local_review(run, bundle, ready), run.name)
     else:
         assert review.local_review(run, bundle, ready) == result == review.read_json(path)
+
+
+@pytest.mark.parametrize("case", ["retained", "badge_lost", "no_cast", "identity_lost", "clash"])
+def test_high_floor_evidence_through_actual_dispatch(tracked_extreme, monkeypatch, case):
+    t = tracked_extreme
+    eb = t.eb
+    phases = iter(["select", "animating", "select", "victory"])
+    steps = iter(["1", "2"])
+    hp = iter([38, 206, 97, 200])
+    t.mirror.expert_advisor.archetype, t.mirror.expert_advisor.secondary_archetype = "charge", "tremor"
+    slots = [dict(col_idx=i, cx=x, owner_portrait_cx=x, is_portrait=True, ribbon_x=x+56) for i, x in enumerate((720., 880.))]
+    monkeypatch.setattr(eb, "_detect_screen_phase", lambda *a, **kw: next(phases, "victory"))
+    monkeypatch.setattr(eb, "_read_wave_turn", lambda *a: ("1/1", next(steps)))
+    monkeypatch.setattr(eb, "count_fielded_portraits", lambda _: 2)
+    monkeypatch.setattr(eb, "detect_battle_columns_bgr", lambda *_: slots)
+    monkeypatch.setattr(eb, "_portrait_samples", lambda *_: {720.: "a", 880.: "b"})
+    monkeypatch.setattr(eb, "_portrait_moves", lambda a, b: {720.: 720., 880.: 880.} if a and case != "identity_lost" else {})
+    monkeypatch.setattr(eb, "_classify_ribbon_at_cx_bgr", lambda *a, **kw:
+                        "绝对劣势" if case == "clash" and kw["col_x_1440"] == 880 and not kw.get("strict") else "favorable")
+    monkeypatch.setattr(eb, "read_column_vitals_bgr", lambda *_: (next(hp), 45))
+    monkeypatch.setattr(eb, "plan_post_p_board", lambda *a, **kw: {"actions": []})
+    monkeypatch.setattr(eb, "_try_verified_toggle", lambda *_: False)
+    monkeypatch.setattr(eb.auto, "find_element", lambda *_a, **_kw: None, raising=False)
+    monkeypatch.setattr(eb.auto, "mouse_click", lambda *_: None, raising=False)
+
+    def equip(x, *args, diag_out, preferred_keywords, **kw):
+        healing = preferred_keywords == eb._TEAM_HEAL_EGO_KEYWORDS
+        if case == "clash" and healing:
+            return False
+        diag_out.update(target_x=1060, confirmed=True, selected_title="液囊" if healing else "迫近之日")
+        return True
+
+    monkeypatch.setattr(eb, "_equip_ego_on_slot", equip)
+    monkeypatch.setattr(eb, "_ORIG_EQUIP_EGO_ON_SLOT", equip)
+    monkeypatch.setattr(eb, "_ensure_ego_slot_chained", lambda *a, **kw: True)
+    monkeypatch.setattr(eb, "_manual_chain_ready", lambda s, frames=None: frames is None or not frames.append("ready"))
+    monkeypatch.setattr(eb.receipts, "ego_badge", lambda f, *a: isinstance(f, str) and case != "badge_lost")
+    monkeypatch.setattr(eb, "_submission_state", lambda *_a, **kw: "unverified" if case == "no_cast" else "departed")
+    monkeypatch.setattr(eb, "_submit_battle_turn", t.original_submit)
+    t.mirror._fight()
+    stats = report.analyze(dict(mode="endless_15f", battle_events=t.events), [])["high_floor_clashes"]
+    assert stats["boards"] == 2
+    if case == "clash":
+        assert stats["hopeless"] == 2 and stats["ego_favorable"] > 0
+    else:
+        assert stats["support_loaded"] == 1
+        assert stats["higher_hp"] == int(case == "retained")
+        assert stats["support_departed"] == int(case in ("retained", "identity_lost"))

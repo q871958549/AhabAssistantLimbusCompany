@@ -189,6 +189,7 @@ class BattleTimeBudget:
     _handover_retry: tuple[int, int, int] | None = None
     _verified_handover: bool = False
     defeat_confirmed: bool = False
+    clash_observations: list[dict[str, Any]] = field(default_factory=list)
 
     def inherit_retry(self, previous: BattleTimeBudget) -> None:
         """Carry an unanswered retry confirmation, never its clock or old HUD readings."""

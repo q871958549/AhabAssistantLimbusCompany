@@ -66,3 +66,83 @@ def iter_battles(lines: Iterable[str]) -> Iterator[dict]:
             yield record
     if pending is not None:
         yield pending
+
+
+class BattleObservations:
+    """Observe existing high-floor frames. Nothing here authorizes input or extends the clock."""
+
+    def __init__(self, rows, match_faces):
+        self.rows = rows
+        self.match_faces = match_faces
+        self.last = None
+        self.pending = None
+
+    def start(self, marker, attempt, cols, states, faces):
+        hp = {float(c["owner_portrait_cx"]): s["hp"] for c, s in zip(cols, states)
+              if c.get("is_portrait") and type(s.get("hp")) is int and s["hp"] > 0}
+        if self.pending:
+            earlier, old_hp, portraits = self.pending
+            self.pending = None
+            prior = earlier["marker"]
+            if (marker and attempt == earlier["attempt"] and marker[:2] == prior[:2]
+                    and marker[2] == prior[2] + 1):
+                moved = self.match_faces(portraits, faces) if portraits and faces else {}
+                earlier["support"]["hp_pairs"] = [[old_hp[x], hp[y]] for x, y in moved.items()
+                                                  if x in old_hp and y in hp]
+        bad = {float(c["cx"]) for c in cols if c.get("verdict") in ("绝对劣势", "劣势")}
+        row = dict(marker=marker, attempt=attempt, slots=len(cols), bad=len(bad),
+                   hopeless=sum(c.get("verdict") == "绝对劣势" for c in cols))
+        self.last = row, hp, faces, bad
+        self.rows.append(row)
+        return row
+
+    def support(self, x, diag, healing):
+        if self.last and diag.get("target_x") is not None:
+            self.last[0]["support"] = dict(x=x, healing=healing, title=diag.get("selected_title"),
+                                          loaded=diag.get("confirmed") is True)
+
+    def finish(self, row, turn_log, departed, toggled):
+        current, hp, faces, bad = self.last
+        self.last = None
+        if row is not current:
+            return
+        row["switched"] = len(bad.intersection(toggled))
+        row["key"] = turn_log.get("submit_key_attempted") is True
+        row["departed"] = row["key"] and departed is True
+        support = row.get("support")
+        if support:
+            support["retained"] = turn_log.get("support_badge") is True
+            if (row["marker"] and row["departed"] and support["loaded"] and support["retained"]
+                    and (support["healing"] or support["title"] in ("液囊", "水袋"))):
+                self.pending = (row, hp, faces)
+
+
+def summarize_clashes(events):
+    """Count one initial forecast per verified turn. A prediction is not an actual clash result."""
+    counts = dict(boards=0, slots=0, bad=0, hopeless=0, switched=0, ego_rechecks=0, ego_favorable=0,
+                  support_targeted=0, support_loaded=0, support_departed=0, hp_pairs=0, higher_hp=0)
+    for event in events:
+        if type(event.get("floor")) is not int or not 11 <= event["floor"] <= 15:
+            continue
+        seen = set()
+        for row in event.get("clash_observations") or []:
+            marker = row.get("marker")
+            if marker and (key := (row["attempt"], *marker)) not in seen:
+                seen.add(key)
+                counts["boards"] += 1
+                for field in ("slots", "bad", "hopeless", "switched"):
+                    counts[field] += row.get(field, 0)
+                for forecast in row.get("ego_rechecks", []):
+                    counts["ego_rechecks"] += forecast in ("劣势", "绝对劣势", "favorable")
+                    counts["ego_favorable"] += forecast == "favorable"
+            # Receipts count distinct card selections, not deduplicated boards.
+            if support := row.get("support"):
+                counts["support_targeted"] += 1
+                if support["loaded"]:
+                    counts["support_loaded"] += 1
+                    if support.get("retained") and row.get("departed"):
+                        counts["support_departed"] += 1
+                        for before, after in support.get("hp_pairs", []):
+                            counts["hp_pairs"] += 1
+                            counts["higher_hp"] += after > before
+    return counts if counts["boards"] or counts["support_targeted"] else {}

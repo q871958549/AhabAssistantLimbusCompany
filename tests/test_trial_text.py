@@ -144,4 +144,6 @@ def test_pair_scoring_prices_second_coin_against_first_without_booking(tmp_path,
     assert adv.choose_trial_gift_order(8, cards, 1) == [0]
     assert not any(adv.trial_ledger.values()) and not adv.owned_gifts
     adv.watchdog.memory["trial_keyword_overrides"] = {"体力上限": 100}
-    assert adv.choose_trial_gift_order(8, cards, 2) == [0, 1]
+    # Even a legacy weight beyond the current cap cannot hide the cost of a second coin.
+    assert adv.choose_trial_gift_order(8, cards, 2) == [0, 2]
+    assert adv.watchdog.memory["trial_keyword_overrides"]["体力上限"] == 100

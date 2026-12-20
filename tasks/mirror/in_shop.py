@@ -886,13 +886,20 @@ def _ordinary_skill_border(shot, coins, height):
 def _four_digit_skill_balance(shot: Image.Image, before: int, price: int, *, clipped_old=False) -> bool:
     """Verify an intact four-digit quote when the normal field crops hit an edge."""
     if (getattr(shot, "size", None) != (2560, 1440) or type(before) is not int or type(price) is not int
-            or not 1000 <= before-price < before <= 9999):
+            or not 1000 <= before <= 9999 or not (100 if clipped_old else 1000) <= before-price < before):
         return False
     import cv2
 
     # Narrow ones in 1231 → 1111 shift the coin and arrow right. The usual
     # x=2057 boundary cuts through the fourth digit. Exclude the coin rim.
-    if clipped_old:
+    if clipped_old and before-price < 1000:
+        # A shorter result shifts the old amount right (1039 → 919). The
+        # original field sees only 103. Both complete amounts must agree twice.
+        left = 1957
+        centers = (1973, 1999, 2030, 2060, 2098, 2136, 2161, 2187)
+        reads = (((1958, 225, 2075, 325), before), ((1962, 225, 2080, 325), before),
+                 ((2114, 224, 2217, 330), before-price), ((2116, 233, 2207, 323), before-price))
+    elif clipped_old:
         left = 1956
         centers = (1978, 2004, 2034, 2058, 2093, 2125, 2145, 2165, 2186)
         reads = (((1958, 225, 2075, 325), before), ((1964, 233, 2072, 324), before),
@@ -3826,7 +3833,7 @@ class Shop:
             if type(before) is int and old == str(before)[:-1]:
                 if compact_skill_balance(auto.screenshot, before, price):
                     return None
-                if (type(price) is int and 1000 <= before-price < before <= 9999
+                if (type(price) is int and 100 <= before-price < before and 1000 <= before <= 9999
                         and self._shop_field((2104, 223, 2227, 333)) == str(before-price)
                         and _four_digit_skill_balance(auto.screenshot, before, price, clipped_old=True)):
                     return None

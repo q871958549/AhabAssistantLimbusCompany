@@ -4496,3 +4496,32 @@ def test_noir_keeps_support_skills_and_both_keyword_materials(monkeypatch):
     assert shop._reserve_for_frontline()
     shop.expert_advisor.owned_gifts = ["第一类永动机", "暴雨"]
     assert not shop._reserve_for_frontline()
+
+
+@pytest.mark.parametrize("case", ["ok", "old", "expected", "arrow", "extra", "missing", "weak", "prefix", "shelf"])
+def test_skill_four_to_three_quote_must_match_shelf_and_two_full_amounts(monkeypatch, tmp_path, case):
+    mod, shop, auto, clicks, buttons, _ = _load_in_shop(monkeypatch)
+    fields, _ = _two_skill_panels(shop, auto, monkeypatch, tmp_path)
+    title = "替换李箱的技能"
+    fields.update({(438, 206, 1090, 338): title,
+                   (932, 947, 1623, 1030): "是否消耗120经费进行技能替换？",
+                   (1935, 225, 2057, 325): "104" if case == "prefix" else "103",
+                   (2104, 223, 2227, 333): "919"})
+    frame = np.zeros((1440, 2560), np.uint8)
+    for x, w in ((1966, 14), (1988, 22), (2019, 22), (2049, 22), (2124, 24), (2153, 15), (2175, 23)):
+        frame[254:305, x:x+w] = 180
+    for i in range(20):
+        width = 2 * min(i+1, 20-i)
+        x = 2108-width if case == "arrow" else 2088
+        frame[269+i, x:x+width] = 180
+    if case == "missing":
+        frame[:, 2049:2071] = 0
+    if case == "extra":
+        frame[270:301, 2207:2212] = 180
+    auto.screenshot = Image.fromarray(frame)
+    reads = iter(["1038" if case == "old" else "1039", "1039", "919", "919" if case != "expected" else "918"])
+    monkeypatch.setattr(auto, "get_text_from_screenshot", lambda box: [fields[box]])
+    monkeypatch.setattr(mod.ocr, "run", lambda im: SimpleNamespace(
+        txts=(next(reads),), scores=(.93 if case == "weak" else .99,)))
+    assert (shop._skill_quote_error((title, 120), 1038 if case == "shelf" else 1039) is None) == (case == "ok")
+    assert not clicks and not buttons

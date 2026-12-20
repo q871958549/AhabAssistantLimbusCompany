@@ -101,11 +101,26 @@ def _empty_trial_ledger() -> dict[str, int | float]:
 
 def noir_trial_penalty(effects, ledger):
     """Penalize stacking enemy clash sources before the deep floors. Never credit unknown benefits."""
-    power = {"coin_power": 2, "base_power": 1, "clash_power": 1, "final_power": 1, "offense_level": 1 / 3}
+    # Weight repeated coin effects above two flat power increases in close offers.
+    power = {"coin_power": 2.25, "base_power": 1, "clash_power": 1, "final_power": 1, "offense_level": 1 / 3}
     prior = sum(max(0, ledger.get(k, 0)) * weight for k, weight in power.items())
     added = sum(max(0, e.get("value") or 0) * power.get(e.get("kind"), 0) for e in effects)
     damage = sum(max(0, e.get("value") or 0) for e in effects if e.get("kind") == "damage_dealt_pct")
-    return added * (10 + min(10, prior)) + damage * (.5 if prior + added >= 3 else .2)
+    return added * (14 + min(10, prior)) + damage * (.5 if prior + added >= 3 else .2)
+
+
+def _relative_level_costs(choices):
+    """Only compare complete enemy-level rows. Do not add levels to the observed offense ledger."""
+    levels = {}
+    for choice in choices:
+        text = choice["trial_text"]
+        matches = re.findall(r"(?m)^追加的苦难\n敌方等级增加\n\+([12])$", text)
+        if text.count("追加的苦难") != 1 or len(matches) != 1:
+            return {}
+        levels[choice["index"]] = int(matches[0])
+    # About the base planner's cost of one additional attack level.
+    lowest = min(levels.values(), default=0)
+    return {i: 3 * (value - lowest) for i, value in levels.items()}
 
 
 def _best_trial_pair(result: dict[str, Any]) -> None:
@@ -289,35 +304,46 @@ class MirrorExpertAdvisor:
             log.debug(f"Rust 苦难评估失败（回退旧逻辑）: {exc}")
             return None
 
+        level_costs = {}
         noir_costs = {}
         if self.hard_mode and self.archetype == "charge" and self.secondary_archetype == "tremor":
             try:
                 noir_costs = {c["index"]: noir_trial_penalty(engine.parse_trial_effects(c["trial_text"]), self.trial_ledger)
                               for c in choices}
+                level_costs = _relative_level_costs(request["choices"])
             except (AttributeError, TypeError, ValueError, RuntimeError):
                 # All cards retain the baseline score if a single parse failed.
                 noir_costs = {}
-        # 叠加持久化学习词条覆盖并执行自检防毒苦难纠偏
+        # A learned cost must never mask a native zero on a lethal trial.
+        self.watchdog.hard_mode = bool(self.hard_mode)
+        result, _ = self.watchdog.audit_trial_decision(request["floor"], cards, result)
+        calibrated = self.hard_mode and self._dual_route()
         ranked_items = list(result.get("ranked") or [])
         for item in ranked_items:
             idx = int(item.get("index", -1))
             if 0 <= idx < len(cards):
-                extra = self.watchdog.extra_trial_penalty(str(cards[idx].get("trial_text") or ""))
-                if risk := noir_costs.get(idx):
-                    item["threat_penalty"] = float(item.get("threat_penalty") or 0.0) + risk
-                    item["net_score"] = float(item.get("net_score") or 0.0) - risk
-                    item["reason"] = f"[充震拼点与伤害风险 +{risk:.1f}] {item.get('reason', '')}"
-                if extra > 0:
-                    item["threat_penalty"] = float(item.get("threat_penalty") or 0.0) + extra
-                    item["net_score"] = float(item.get("net_score") or 0.0) - extra
-                    item["reason"] = f"[记忆避雷 +{extra:.0f}] {item.get('reason', '')}"
+                if calibrated:
+                    raw, extra = self.watchdog.calibrated_trial_penalty(
+                        choices[idx]["trial_text"], float(item.get("threat_penalty") or 0))
+                    item.update(memory_raw=raw, memory_applied=round(extra, 3))
+                else:
+                    extra = self.watchdog.extra_trial_penalty(str(cards[idx].get("trial_text") or ""))
+                cost = level_costs.get(idx, 0)
+                if level_costs:
+                    item["level_cost"] = cost
+                risk = noir_costs.get(idx, 0.0)
+                total = cost + risk + extra
+                if total:
+                    item["threat_penalty"] = float(item.get("threat_penalty") or 0.0) + total
+                    item["net_score"] = float(item.get("net_score") or 0.0) - total
+                    reasons = (("记忆避雷", extra), ("充震拼点与伤害风险", risk), ("敌方等级差惩罚", cost))
+                    prefix = "".join(f"[{name} +{value:.2f}] " for name, value in reasons if value)
+                    item["reason"] = prefix + str(item.get("reason", ""))
         ranked_items.sort(key=lambda it: (-float(it.get("net_score") or 0.0), int(it.get("index") or 0)))
         result = {**result, "ranked": ranked_items}
         if ranked_items:
             result["recommended_index"] = int(ranked_items[0]["index"])
 
-        self.watchdog.hard_mode = bool(self.hard_mode)
-        result, _ = self.watchdog.audit_trial_decision(request["floor"], cards, result)
         if pick_count == 2:
             _best_trial_pair(result)
 

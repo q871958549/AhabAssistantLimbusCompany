@@ -9,6 +9,7 @@ import math
 import re
 from pathlib import Path
 
+from module.expert.battle_telemetry import summarize_clashes
 from scripts.ops.mirror_decisions import DEBIT_KINDS, compact_decisions
 from scripts.ops.mirror_farm_history import farm_history, farm_window
 from scripts.ops.mirror_shop_history import fusion_history, observed_window, shop_history
@@ -397,7 +398,16 @@ def analyze(summary: dict, decisions: list[dict], *, settlement: dict | None = N
             info["receipts"] = sum(1 for shop in shops for item in (shop.get("fusion_prompts") or [])
                                    if isinstance(item, dict) and item.get("gift") == name)
         notes.append("本段合成回执按实际产物计数，素材记录和配方选择均不能证明合成或战斗触发。")
+    clashes = summarize_clashes(events)
+    if clashes:
+        notes.append(f"高层 {clashes['boards']} 个已核回合，初判劣势 {clashes['bad']}/{clashes['slots']} 槽，"
+                     f"含绝对劣势 {clashes['hopeless']} 槽。换招后两帧转好 {clashes['switched']} 槽。")
+        if clashes["support_targeted"]:
+            notes.append(f"支援 E.G.O 已装填 {clashes['support_loaded']} 次，提交前保留并离开选牌 "
+                         f"{clashes['support_departed']} 次。次回合同一头像血量上升 "
+                         f"{clashes['higher_hp']}/{clashes['hp_pairs']}，无法单独归因于治疗。")
     return {
+        **({"high_floor_clashes": clashes} if clashes else {}),
         **({"core_gifts": cores} if cores else {}),
         **({"trial_hp": trial_hp} if trial_hp else {}),
         **({"farm_trial": trial} if trial else {}),
@@ -713,8 +723,9 @@ def _reload_segment(run: Path) -> dict:
     segment = dict(run=run.name, through_floor=beat["floor"], **{
         k: data[k] for k in ("decisions", "route_fallbacks", "shop_discrepancies", "unconfirmed_debits")
     })
-    if "core_gifts" in data:
-        segment["core_gifts"] = data["core_gifts"]
+    for field in ("core_gifts", "high_floor_clashes"):
+        if field in data:
+            segment[field] = data[field]
     if saved.get("battle_events"):
         segment.update({k: data[k] for k in ("battle_samples", "slowest_battle", "stalls", "restarts")})
         if "battle_sample_sec" in data:
@@ -795,6 +806,10 @@ def _linked_evidence(parts: list[dict]) -> dict:
         "unconfirmed_debits": sum(p.get("unconfirmed_debits") or 0 for p in parts) if shops else None,
         "shop_discrepancies": [dict(gap, run=p["run"]) for p in parts for gap in p["shop_discrepancies"]],
     }
+    observed = [part["high_floor_clashes"] for part in parts if part.get("high_floor_clashes")]
+    if observed:
+        result["high_floor_clashes"] = {key: sum(row[key] for row in observed) for key in observed[0]}
+        result["segments_with_clashes"] = len(observed)
     if fighting and not missing and all("battle_sample_sec" in p for p in fighting):
         result["battle_sample_sec"] = round(sum(p["battle_sample_sec"] for p in fighting), 2)
     for key in ("stalls", "restarts"):

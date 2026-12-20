@@ -21,6 +21,7 @@ from module.automation import auto
 from module.automation.screenshot import ScreenShot
 from module.config import cfg
 from module.expert import battle_receipts as receipts
+from module.expert.battle_telemetry import BattleObservations
 from module.expert.progress_watchdog import (
     BATTLE_HARD_LIMIT_SEC,
     NON_COMBAT_REJECT_MARKERS,
@@ -1768,6 +1769,8 @@ def _inspect_ego_wheel_once(
             score = _candidate_score(kw, kw_idx, local_pwr)
             if best_choice is None or score > best_choice[0]:
                 best_choice = (score, (abs_cx, card_y))
+                if diag_out is not None:
+                    diag_out["selected_title"] = title
         # This only warrants a new scan. Never reuse a previous target as input.
         if diag_out is not None and use_clash_tier_rank and best_choice:
             diag_out["clash_alternative"] = any(abs(x - best_choice[1][0]) > exclude_radius for x in eligible)
@@ -3513,7 +3516,7 @@ def _same_rejected_selection(prior: dict[str, Any], before: np.ndarray, after: n
     return previous == (wave or _pre_assignment_wave(before, after, scale, game_turn))
 
 
-def _manual_chain_ready(scale: float) -> bool:
+def _manual_chain_ready(scale: float, ready=None) -> bool:
     """Confirm the controls are back before Enter can act on a manual selection."""
     from module.expert.screen_state import detect_battle_detail_drawer_bgr, trial_status_layout
 
@@ -3528,6 +3531,8 @@ def _manual_chain_ready(scale: float) -> bool:
     if (not dismissed and _detect_orange_gear_center(frame, scale) is not None
             and not _dim_five_controls(frame, scale) and not _unlit_retry_board(frame, scale)
             and not _inactive_full_bar(frame, scale)):
+        if ready is not None:
+            ready.append(frame)
         return True
 
     # Enemy targeting can open its details over an already prepared chain.
@@ -3540,7 +3545,11 @@ def _manual_chain_ready(scale: float) -> bool:
     if (_detect_orange_gear_center(restored, scale) is None or _dim_five_controls(restored, scale)
             or _unlit_retry_board(restored, scale) or _inactive_full_bar(restored, scale)):
         return False
-    return _detect_screen_phase(restored, scale, check_victory_ocr=False) == "select"
+    if _detect_screen_phase(restored, scale, check_victory_ocr=False) != "select":
+        return False
+    if ready is not None:
+        ready.append(restored)
+    return True
 
 
 def _retry_rescue_gear(first: np.ndarray, scale: float, marker: tuple[str, str]) -> None:
@@ -3574,10 +3583,15 @@ def _submit_battle_turn(
     A persistent dim board needs a new assignment, never a second Enter.
     A still interactive board can receive one verified gear fallback.
     """
-    if preserve_manual_chain and not _manual_chain_ready(scale):
-        if turn_log is not None:
-            turn_log["submit_key_attempted"] = False
-        return False
+    if preserve_manual_chain:
+        support_x = (turn_log or {}).get("support_x")
+        ready = []
+        if not (_manual_chain_ready(scale, ready) if support_x is not None else _manual_chain_ready(scale)):
+            if turn_log is not None:
+                turn_log["submit_key_attempted"] = False
+            return False
+        if ready and turn_log is not None:
+            turn_log["support_badge"] = receipts.ego_badge(ready.pop(), support_x, scale)
     if turn_log is not None:
         turn_log["submit_key_attempted"] = True
     auto.input_handler.key_press("return")
@@ -3700,6 +3714,8 @@ def run_extreme_battle(
     # standalone controller's monotonic clock when there is no shared budget.
     evidence_clock = time.time if turn_budget is not None else time.monotonic
     observed_turns = turn_budget if turn_budget is not None else BattleTimeBudget(evidence_clock())
+    observer = BattleObservations(observed_turns.clash_observations, _portrait_moves) if (
+        summary.floor >= 11 and isinstance(observed_turns, BattleTimeBudget)) else None
 
     def check_deadline() -> None:
         if turn_budget is not None:
@@ -4440,6 +4456,13 @@ def run_extreme_battle(
             if c["owner_portrait_cx"] in inactive:
                 s.update(has_heal_ego=False, has_sp_ego=False, can_defense=False)
 
+        observation = None
+        if observer is not None:
+            marker = observed_turns.last_marker
+            if marker and (wave_str, game_turn_str) != (f"{marker[0]}/{marker[1]}", str(marker[2])):
+                marker = None
+            observation = observer.start(marker, observed_turns.restarts, cols, slot_states, previous_faces)
+
         def _try_proactive_ego(start_portrait_x: float, keywords: tuple[str, ...], counter_attr: str) -> None:
             nonlocal last_proactive_turn, last_heal_portrait_x, proactive_used
             # Extra action columns have neither a separate wheel nor independent HP.
@@ -4520,6 +4543,8 @@ def run_extreme_battle(
                             preferred_keywords=pass_kw,
                             require_preferred_match=True,
                         )
+                    if observer is not None:
+                        observer.support(px_try, diag, healing)
                     if ok_eq:
                         _remember_liquid_sac(liquid_sac_face, previous_faces, px_try, diag.get("wheel_txts") or [])
                         matching_row = None
@@ -4863,6 +4888,9 @@ def run_extreme_battle(
                         )
                     log.info(f"[ExtremeBattle F{summary.floor} T{turn}] 次选装填={alt_equipped} 复核={after_verdict}")
 
+            if (observation is not None and equipped and not adjusted_bar
+                    and clash_diag.get("confirmed") and after_verdict in ("绝对劣势", "劣势", "favorable")):
+                observation.setdefault("ego_rechecks", []).append(after_verdict)
             chk_def = None
             # 二级止损 Step 2：连次优高阶 E.G.O 都仍为「绝对劣势 / 劣势」时立刻切守备退掉 E.G.O，止损省资源；
             # 绝不因轮盘未能展开且拼点已转优/未知而误切守备自废输出。
@@ -4985,12 +5013,16 @@ def run_extreme_battle(
                  and callable(getattr(advisor, "record_stage", None)))
         check_rejection = (ego_equipped and summary.floor >= 11 and turn_budget is not None
                            and not wave_str and game_turn_str and not guide_clicked and frame is assigned_frame)
+        if observation and (support := observation.get("support")) and support["loaded"]:
+            summary.turn_logs[-1]["support_x"] = support["x"]
         submitted = _submit_battle_turn(
             scale, same_turn_streak=eff_streak, preserve_manual_chain=preserve_chain,
             rescue_turn=(wave_str, game_turn_str),
             on_pending=pending.append if trace or check_rejection else None,
             turn_log=summary.turn_logs[-1],
         )
+        if observer is not None:
+            observer.finish(observation, summary.turn_logs[-1], submitted, toggled_slots)
         if trace and pending:
             pending_recorded = True
             _record_pending_assignment(advisor, summary.floor, summary.turn_logs[-1], assigned_frame, pending[-1])
