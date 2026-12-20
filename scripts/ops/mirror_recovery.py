@@ -566,6 +566,40 @@ def _recheck_refused_skill(source: Path, s: dict, h: dict) -> dict:
     return s
 
 
+def _theme_reload_pack(source, saved, heartbeat, floor):
+    """A hard-limit retry can straddle the verified handoff just after pack selection."""
+    from scripts.ops.mirror_decisions import compact_decisions
+    from scripts.ops.mirror_report import _reload_chain
+
+    try:
+        if (source.is_symlink() or saved.get("opening_cost") != 0 or saved.get("start_floor") != floor
+                or saved.get("team") != 2 or saved.get("modules_after") is not None
+                or saved.get("starlight_after") is not None or saved.get("modules_consumed") is not None
+                or heartbeat.get("modules_before") != saved.get("modules_before")):
+            return None
+        prior = _previous_run(source)
+        if (not prior or prior.is_symlink() or prior.name != saved.get("advisor_source")
+                or any((path / name).is_symlink() for path in (source, prior)
+                       for name in ("floor_decisions.json", "cycle_summary.json", "last_progress.json", "resume_before.png"))
+                or _reload_chain(source, saved)[-1:] != [prior]):
+            return None
+        before = read_json(prior / "cycle_summary.json")
+        landed = (source / "resume_before.png").stat().st_mtime
+        if (read_json(prior / "last_progress.json").get("scene") != "theme_pack"
+                or not landed <= heartbeat["started_at"] <= landed + 30
+                or not isinstance(saved.get("owned_gifts"), list) or not isinstance(saved.get("trial_ledger"), dict)
+                or any(before.get(key) != saved[key] for key in ("owned_gifts", "trial_ledger"))):
+            return None
+        rows = compact_decisions(source)
+        if (rows != saved.get("floor_decisions") or len(rows) != 1 or rows[0]["floor"] != floor
+                or rows[0]["pack_screens"] or rows[0]["pack_exit"] or rows[0]["last_pack"]
+                or not rows[0]["routes"]):
+            return None
+        return _selected_pack(prior, floor)
+    except (KeyError, TypeError, ValueError, OSError, IndexError):
+        return None
+
+
 def _checkpoint_from(source, mode, team, preset, s, h):
     floor = h.get("floor")
     origin = {}
@@ -657,7 +691,7 @@ def _checkpoint_from(source, mode, team, preset, s, h):
     # that observation, and only on this same one-wave encounter.
     beat = h.get("battle") or {}
     pending_retry = (
-        mode == "endless_15f" and preset == "full_3" and floor >= 11 and pack
+        mode == "endless_15f" and preset == "full_3" and floor >= 11
         and s.get("outcome") == "stuck_battle_timeout" and h.get("scene") == "extreme_battle"
         and re.fullmatch(rf"floor {floor} fallback_turn_submit #\d+", str(h.get("detail", "")))
         and isinstance(marker, list) and len(marker) == 3 and all(type(n) is int for n in marker)
@@ -672,6 +706,9 @@ def _checkpoint_from(source, mode, team, preset, s, h):
         and type(s.get("interrupted_at")) in (float, int) and type(h["last_progress_at"]) in (float, int)
         and 0 <= s["interrupted_at"] - h["last_progress_at"] <= 180
     )
+    if pending_retry and not pack:
+        pack = _theme_reload_pack(source, s, h, floor)
+        pending_retry = bool(pack)
     transition = (mode == "endless_15f" and s.get("outcome") == "timeout" and h.get("scene") == "extreme_battle"
                   and last.get("floor") == floor and last.get("interrupted_by") == "cycle_timeout"
                   and last.get("deadline_reached") is False and last.get("last_wave_turn") == marker
@@ -757,7 +794,7 @@ def restore_advisor(advisor, source: Path, out_dir: Path, info: dict) -> bool:
         return False
     _restore_fusion_history(advisor, source, info["floor"])
     _restore_selected_pack(advisor, source, info["floor"])
-    if (info.get("aim_stop") or info.get("paused_quote") or info.get("charge_bonus") or info.get("hollow_restart") or (
+    if (expected.get("pending_retry") or info.get("aim_stop") or info.get("paused_quote") or info.get("charge_bonus") or info.get("hollow_restart") or (
             info.get("event_stop") and info.get("confirmed_pack"))) and not advisor.current_pack_name:
         advisor.current_pack_name = info["confirmed_pack"]
         advisor.confirmed_pack = (info["floor"], info["confirmed_pack"])

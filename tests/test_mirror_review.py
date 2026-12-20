@@ -3522,3 +3522,64 @@ def test_transition_during_assignment_cannot_submit_or_report_an_animation(track
     assert test.actions == (["p", "p", "submit"] if skip else ["p", "submit", "p", "submit"])
     assert len(progress) == len(result.turn_logs) == (1 if skip else 2)
     assert result.outcome == "victory" and result.turn_logs[-1]["game_turn"] == "3"
+
+
+@pytest.mark.parametrize("case", [
+    "valid", "stale", "different", "settled", "floor", "missing", "refresh", "reselected", "symlink",
+    "wrong_origin", "gifts", "ledger", "landing", "wrong_team", "new_entry", "no_retry", "contradiction",
+])
+def test_pending_turn_two_requires_the_adjacent_verified_theme_reload(tmp_path, case):
+    from scripts.ops.mirror_decisions import DecisionLedger
+    from scripts.ops.mirror_recovery import checkpoint
+
+    parent = tmp_path / "mirror_loop"
+    old, source = [parent / f"run_20261220_{n}0000" for n in (10, 11)]
+    shared = dict(mode="endless_15f", team=2, starlight_preset="full_3", modules_before=91, entry_starlight=1311,
+                  owned_gifts=["创可贴"], trial_ledger={"clash_power": 3})
+    pack = "习蛮的顾客"
+    book = DecisionLedger(old)
+    book.record(13, "pack", candidate=pack, refresh=case == "refresh")
+    book.record(13, "pack_exit", title=pack, left_screen=case != "missing")
+    before = dict(shared, outcome="running")
+    if case == "settled":
+        before["modules_after"] = 86
+    if case == "wrong_team":
+        before["team"] = 1
+    if case == "gifts":
+        before["owned_gifts"] = []
+    if case == "ledger":
+        before["trial_ledger"] = {"clash_power": 2}
+    review.write_json(old / "cycle_summary.json", before)
+    review.write_json(old / "last_progress.json", dict(
+        floor=12 if case == "floor" else 13, scene="theme_pack", started_at=10, last_progress_at=100,
+        last_touch_at=100, progress_seq=22, modules_before=91,
+    ))
+    if case == "symlink":
+        (old / "floor_decisions.json").rename(old / "renamed.json")
+        (old / "floor_decisions.json").symlink_to(old / "renamed.json")
+    if case == "different":
+        (parent / "run_20261220_103000").mkdir()
+    book = DecisionLedger(source)
+    book.record(13, "route", direction="M", map_alive=12)
+    if case == "reselected":
+        book.record(13, "pack", candidate="别的卡包", refresh=False)
+    signal = dict(last_wave_turn=[1, 1, 5], unconfirmed_wave_turn=[1, 1, 1], battle_restarts=3)
+    last = dict(signal, floor=13, recent_wave_turns=[[1, 1, 5], [1, 1, 1]], deadline_kind="hard_limit",
+                hard_limit_remaining_sec=0, deadline_reached=True, stalled=True)
+    summary = dict(shared, outcome="stuck_battle_timeout", max_floor=13, interrupted_at=1920, start_floor=13,
+                   opening_cost=930 if case == "new_entry" else 0, advisor_source="other" if case == "wrong_origin" else old.name,
+                   floor_decisions=report.compact_decisions(source), battle_events=[last])
+    if case == "contradiction":
+        summary["floor_decisions"] = []
+    beat = dict(floor=13, scene="extreme_battle", started_at=140 if case == "stale" else 110,
+                last_progress_at=1910, modules_before=91, battle=signal,
+                detail="floor 13 fallback_turn_submit #30" if case != "no_retry" else "floor 13 turn_submit #4")
+    review.write_json(source / "cycle_summary.json", summary)
+    review.write_json(source / "last_progress.json", beat)
+    when = 133 if case == "stale" else 114 if case == "landing" else 106
+    (source / "resume_before.png").touch()
+    os.utime(source / "resume_before.png", (when, when))
+    info = checkpoint(source, "endless_15f", 2, "full_3")
+    assert info.get("pending_retry", False) == (case == "valid")
+    assert info.get("confirmed_pack") == (pack if case == "valid" else None)
+    assert info["last_wave_turn"] == [1, 1, 5] and info["attempt"] == 1
