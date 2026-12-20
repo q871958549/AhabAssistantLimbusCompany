@@ -528,6 +528,44 @@ def _frozen_hollow_checkpoint(source, s, h):
         return None
 
 
+def _recheck_refused_skill(source: Path, s: dict, h: dict) -> dict:
+    """Fill an absent after-balance only in memory, from both original lobbies."""
+    from scripts.ops.mirror_credit import _offer_region, _unchanged_drive_balance
+
+    try:
+        if ((s.get("mode"), s.get("team"), s.get("starlight_preset")) != ("endless_15f", 2, "full_3")
+                or s.get("outcome") != SKILL_REFUSAL or s.get("modules_after") is not None
+                or s.get("modules_consumed") is not None or s.get("starlight_after") is not None
+                or s.get("start_floor") != 0 or s.get("recovery") or h.get("scene") != "shop"
+                or h["floor"] != s["max_floor"] or type(s["modules_before"]) is not int
+                or s["modules_before"] < 10 or h["modules_before"] != s["modules_before"]
+                or source.is_symlink() or (source / "unverified_after.png").exists()):
+            return s
+        refusal = s["floor_decisions"][-1]["shops"][-1]["skill_refusal"]
+        files = [source / name for name in ("lobby_before.png", "skill_refusal_choice_frame.png",
+                                            "skill_refusal_quote_frame.png", "lobby_after.png", "cycle_summary.json")]
+        game = current_game_start()
+        if (not game or refusal["choice_frame"] != files[1].name or refusal["quote_frame"] != files[2].name
+                or any(p.is_symlink() or not p.is_file() for p in files)):
+            return s
+        before, choice, quote, after, report = [p.stat().st_mtime for p in files]
+        stop = s["interrupted_at"]
+        if not (game <= before <= h["started_at"] <= before+30 and h["started_at"] <= h["last_touch_at"]
+                <= choice <= quote <= stop <= after <= report and stop-choice <= 10
+                and after-stop <= 30 and report-after <= 5):
+            return s
+        digits = _offer_region(files[3], (854, 1245, 976, 1315), strict=True)
+        if digits != [str(s["modules_before"])]:
+            return s
+        verified = dict(s, modules_after=int(digits[0]))
+        if (skipped_skill_quote(verified) and _unchanged_drive_balance([files[0], files[3]], verified["modules_after"])
+                and game == current_game_start()):
+            return verified
+    except (AttributeError, KeyError, IndexError, OSError, RuntimeError, TypeError, ValueError):
+        pass
+    return s
+
+
 def _checkpoint_from(source, mode, team, preset, s, h):
     floor = h.get("floor")
     origin = {}
@@ -556,6 +594,7 @@ def _checkpoint_from(source, mode, team, preset, s, h):
         s = dict(s, interrupted_at=frozen["interrupted_at"])
         panel, marker = "hollow_restart", [1, 1, 1]
     if s.get("outcome") == SKILL_REFUSAL and mode == "endless_15f":
+        s = _recheck_refused_skill(source, s, h)
         origin = _reload_origin(source, s, h) or {}
         s = s | origin
     paused = _paused_skill_stop(source, s, h) if s.get("outcome") == SKILL_REFUSAL and mode == "endless_15f" else None

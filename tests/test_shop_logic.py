@@ -4275,3 +4275,27 @@ def test_three_digit_quote_requires_blank_read_and_complete_matched_quote(monkey
     if case in ("wrong_sinner", "wrong_price", "two_tokens", "unreadable", "numeric_conflict"):
         assert not reads
     assert not clicks and not buttons
+
+
+@pytest.mark.parametrize("case", ["ok", "weak", "conflict", "missing", "wrong_arrow", "extra", "old"])
+def test_double_dotted_price_requires_intact_four_digits_and_clean_crops(monkeypatch, case):
+    import numpy as np
+    from PIL import Image
+
+    mod, shop, auto, clicks, buttons, _ = _load_in_shop(monkeypatch)
+    arr = np.zeros((1440, 2560), np.uint8)
+    for x in (1962, 1988, 2018, 2047, 2115, 2141, 2171, 2200):
+        arr[254:305, x-8:x+8] = 185
+    for i in range(20):
+        arr[269+i, 2073:2093-2*min(abs(i-10), 9)] = 180
+    if case == "wrong_arrow":
+        arr[269:289, 2073:2093] = 185
+    if case == "missing":
+        arr[:, 2186:] = 0
+    if case == "extra":
+        arr[280:300, 2215:2220] = 200
+    answers = iter(["1280" if case == "old" else "1287", "1047", "1041" if case == "conflict" else "1047"])
+    monkeypatch.setattr(mod.ocr, "run", lambda f: SimpleNamespace(
+        txts=(next(answers),), scores=(.80 if case == "weak" else .995,)))
+    assert mod._four_digit_skill_balance(Image.fromarray(arr), 1287, 240) is (case == "ok")
+    assert not clicks and not buttons

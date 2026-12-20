@@ -162,3 +162,82 @@ def test_pending_panel_handoff_follows_the_same_isolated_game(tmp_path, monkeypa
     assert launches == ([str(run)] if case in {"legacy", "managed", "refused"} else [])
     if case == "refused":
         assert state == loop.load_state() and "recover_from" not in state
+
+
+@pytest.mark.parametrize("case", ["ok", "debit", "disagree", "missing", "stale", "bad_menu", "foreign",
+                                  "confirmed", "low", "other", "late", "replacement", "returned"])
+def test_refused_skill_needs_two_bound_lobbies_before_resuming(tmp_path, monkeypatch, case):
+    import os
+
+    from scripts.ops import mirror_credit as credit
+    from scripts.ops import mirror_recovery as recovery
+
+    source = tmp_path / "run_20261220_072556"
+    source.mkdir()
+    for name, stamp in (("lobby_before.png", 99), ("skill_refusal_choice_frame.png", 173),
+                        ("skill_refusal_quote_frame.png", 174), ("lobby_after.png", 184),
+                        ("cycle_summary.json", 185)):
+        f = source / name
+        if case == "missing" and name.startswith("lobby_before"):
+            continue
+        f.touch()
+        if case == "stale" and name == "lobby_after.png":
+            stamp = 95
+        os.utime(f, (stamp, stamp))
+    h = dict(scene="shop", floor=3, modules_before=91, started_at=100, last_touch_at=160)
+    refusal = dict(before=1287, slot=0, reason="预计余额与报价不符", offer=["替换希斯克利夫的技能", 240],
+                   choice_frame="skill_refusal_choice_frame.png", quote_frame="skill_refusal_quote_frame.png")
+    shop = dict(entry=1407, exit=None, returned=case == "returned", unconfirmed=1, skill_refusal=refusal)
+    s = dict(outcome=recovery.SKILL_REFUSAL, mode="endless_15f", starlight_preset="full_3", team=2, start_floor=0,
+             error_detail="技能替换报价或画面不符，未提交购买", modules_before=91, modules_after=None, entry_starlight=1311,
+             interrupted_at=175, max_floor=3, floor_decisions=[dict(floor=3, shops=[shop])])
+    if case == "late":
+        h["last_touch_at"] = 180
+    if case == "foreign":
+        s["team"] = 1
+    if case == "confirmed":
+        s["modules_after"] = 86
+    if case == "other":
+        s["outcome"] = "exception:RuntimeError"
+    if case == "low":
+        h["modules_before"] = s["modules_before"] = 9
+    monkeypatch.setattr(recovery, "current_game_start", lambda: 150 if case == "replacement" else 10)
+    monkeypatch.setattr(credit, "_unchanged_drive_balance",
+                        lambda files, amount: len(files) == 2 and amount == 91 and case != "bad_menu")
+    monkeypatch.setattr(credit, "_offer_region", lambda f, *a, **kw:
+                        ["86"] if case == "debit" else ["91", "9"] if case == "disagree" else ["91"])
+    checked = recovery._recheck_refused_skill(source, s, h)
+    if case == "ok":
+        assert checked == dict(s, modules_after=91) and recovery.skipped_skill_quote(checked)
+        assert s["modules_after"] is None
+    else:
+        assert checked == s
+
+
+@pytest.mark.parametrize("case", ["ok", "weak", "mixed", "no_engine", "conflict", "missing", "rotated"])
+def test_isolated_balance_requires_two_upright_reads_without_conflict(monkeypatch, case):
+    import numpy as np
+    from PIL import Image
+
+    from scripts.ops import run_mirror_cycle as runner
+
+    def detect(patch):
+        width = patch.shape[1]
+        if width in (370, 772):
+            large = width == 772
+            x, y = (564, 110) if large else (274, 47)
+            stamina = (280, 236) if large else (132, 110)
+            return SimpleNamespace(txts=("19" if case == "conflict" and not large else "LG", "13/135"),
+                                   boxes=([(x, y)], [stamina]), scores=(.99 if case == "conflict" and not large else .73, .99))
+        if width == 180 and case != "missing":
+            return SimpleNamespace(txts=("91",), boxes=(), scores=(.83 if case == "weak" else .99,))
+        return SimpleNamespace(txts=("LG",), boxes=(), scores=(.68,))
+
+    ocr = SimpleNamespace(run=detect)
+    if case != "no_engine":
+        ocr.engine = object()
+    answers = iter(["91", "19" if case == "mixed" else "16" if case == "rotated" else "91"])
+    monkeypatch.setattr(runner.recovery, "upright_digits", lambda engine, pixels: next(answers))
+    monkeypatch.setattr(runner, "_load_runtime", lambda: dict(auto=None, ScreenShot=None, np=np, ocr=ocr))
+    result = runner.read_lobby_resources(Image.new("RGB", (2560, 1440)))
+    assert result[:3] == (91 if case == "ok" else None, 13, 135)

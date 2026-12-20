@@ -758,6 +758,39 @@ def _ordinary_skill_border(shot, coins, height):
     return "right" if borders == [False, False, True] else None
 
 
+def _four_digit_skill_balance(shot: Image.Image, before: int, price: int) -> bool:
+    """Resolve repeated edge punctuation on an intact 1440p four-digit quote."""
+    if (getattr(shot, "size", None) != (2560, 1440) or type(before) is not int or type(price) is not int
+            or not 1000 <= before-price < before <= 9999):
+        return False
+    import cv2
+
+    # In the 1287 → 1047 frame x=2227 includes a lit edge after the last digit.
+    gray = shot.convert("L")
+    mask = (np.asarray(gray.crop((1945, 230, 2225, 325))) > 90).astype(np.uint8)
+    parts = sorted((x+w/2+1945, y+h/2+230, w, h) for x, y, w, h, area in
+                   cv2.connectedComponentsWithStats(mask)[2][1:] if area > 7)
+    centers = (1962, 1988, 2018, 2047, 2083, 2115, 2141, 2171, 2200)
+    if len(parts) != len(centers):
+        return False
+    for center, (x, y, width, height) in zip(centers, parts):
+        if abs(x-center) > 4 or abs(y-279) > 3:
+            return False
+        if center == 2083:
+            if (not 17 <= width <= 23 or not 17 <= height <= 23
+                    or mask[39:59, 128:132].sum() < 56 or mask[39:59, 143:148].sum() > 35):
+                return False
+        elif not (10 <= width <= 27 and 46 <= height <= 57):
+            return False
+    for box, expected in (((1935, 225, 2057, 325), before), ((2095, 228, 2221, 322), before-price),
+                          ((2100, 233, 2220, 325), before-price)):
+        res = ocr.run(gray.crop(box))
+        if (tuple(res.txts or ()) != (str(expected),) or len(res.scores or ()) != 1
+                or not .98 <= float(res.scores[0]) <= 1):
+            return False
+    return True
+
+
 def _three_digit_skill_balance(shot: Image.Image, before: int, price: int) -> bool:
     """Only rescue a missing old amount on an intact 3→3 skill quote."""
     if (type(before) is not int or type(price) is not int or not 100 <= before-price < before <= 999
@@ -3643,8 +3676,10 @@ class Shop:
         # Never accept a stripped value without two clean reads and the debit equation.
         if re.fullmatch(r"[1-9][0-9]{3}\.", new) and new == f"{before - price}.":
             inner = self._shop_field((2104, 234, 2221, 320))
-            if inner == str(before - price) and self._shop_field((2104, 225, 2234, 325)) == inner:
-                new = inner
+            if inner == str(before - price):
+                wide = self._shop_field((2104, 225, 2234, 325))
+                if wide == inner or (wide == new and _four_digit_skill_balance(auto.screenshot, before, price)):
+                    new = inner
         if not re.fullmatch(r"[0-9]{1,5}", new) or before - price != int(new):
             return "预计余额与报价不符"
         return None
