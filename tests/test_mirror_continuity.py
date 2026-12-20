@@ -384,3 +384,29 @@ def test_missing_socket_deadline_escapes_perception_fallback(tmp_path, monkeypat
             capture()
         except Exception:
             pytest.fail("an ordinary fallback could send input to an unverified display")
+
+
+@pytest.mark.parametrize("missing", ["none", "empty", "scalar", "matcher"])
+def test_end_of_battle_missing_frame_cannot_dispatch_or_poison_next_match(monkeypatch, missing):
+    import numpy as np
+
+    from module.automation.automation import Automation, ImageUtils, log
+
+    frame = np.arange(48*48, dtype=np.uint8).reshape(48, 48)
+    absent = {"none": None, "empty": frame[:0], "scalar": np.asarray(None), "matcher": frame}
+    errors, loads, probes = [], [], []
+    controller = SimpleNamespace(
+        screenshot=absent[missing], memory_protection=False, check_stop=lambda: None,
+        _load_template_for_path=lambda *args: loads.append(True) or (frame[:4, :4], None),
+        _is_valid_match=Automation._is_valid_match, _path_state_is_known=lambda: True,
+    )
+    monkeypatch.setattr(log, "error", errors.append)
+    monkeypatch.setattr(ImageUtils, "existing_image_paths", lambda _: ["default"])
+    monkeypatch.setattr(ImageUtils, "match_template", lambda *a: probes.append(True))
+
+    assert Automation.find_image_element(controller, "target.png", .9) is None
+    assert not errors and len(loads) == len(probes) == int(missing == "matcher")
+    controller.screenshot = frame.copy()
+    monkeypatch.setattr(ImageUtils, "match_template", lambda *a: ((11, 30), .96))
+    assert Automation.find_image_element(controller, "target.png", .9) == (11, 30)
+    assert not errors

@@ -1019,6 +1019,10 @@ class Automation(metaclass=SingletonMeta):
                     log.debug(f"当前系统内存总占用率: {current_percent}%，释放图片缓存")
                     self.clear_img_cache()
 
+            # A missed capture deliberately clears the previous frame.
+            # No cached target is usable until the caller supplies a new one.
+            if self.screenshot is None:
+                return None
             existing_paths = ImageUtils.existing_image_paths(target)
             if not existing_paths:
                 log.error(f"未找到图片： {target} ")
@@ -1029,12 +1033,17 @@ class Automation(metaclass=SingletonMeta):
             if my_crop:
                 screenshot = ImageUtils.crop(screenshot, my_crop)
 
+            if screenshot.ndim not in (2, 3) or not screenshot.size:
+                return None
             results = []
             for loaded_path in existing_paths:
                 template, bbox = self._load_template_for_path(target, loaded_path, cacheable)
                 if template is None:
                     continue
-                center, matchVal = ImageUtils.match_template(screenshot, template, bbox, model)
+                match = ImageUtils.match_template(screenshot, template, bbox, model)
+                if match is None:
+                    return None
+                center, matchVal = match
                 matched = self._is_valid_match(matchVal, threshold)
                 if 0.70 < matchVal < 0.90 and int(matchVal * 1000 + 1e-9) % 10 >= 5:
                     match_fmt = ".3f"
