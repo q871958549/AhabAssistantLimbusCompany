@@ -445,3 +445,62 @@ def test_three_affinities_need_the_whole_line_and_recording(monkeypatch, height,
     monkeypatch.setattr(ocr, "run", read)
     monkeypatch.setattr(Events, "intro_clock", staticmethod(lambda _: None if fault == "clock" else 2618))
     assert Events.check_question(image) == ((question, line, 2618) if fault == "ok" else None)
+
+
+@pytest.mark.parametrize("height", [1440, 1080, 720])
+@pytest.mark.parametrize("issue", [
+    "moving", "frozen", "one_area", "jump", "weak", "extra", "wrong_title", "weak_title", "wrong_pair",
+    "weak_pair", "shifted", "dim", "occupied", "margin", "changed", "no_texture", "invalid",
+])
+def test_fairy_choice_checks_both_lines_and_moving_recording(monkeypatch, height, issue):
+    from module.ocr import ocr
+
+    title, pair = "该如何抉择？", "暴食/忧郁有利"
+    scale = height / 1440
+    frame = np.zeros((1440, 2560), dtype=np.uint8)
+    frame[207:504, 1450:2310] = 70 if issue == "dim" else 178
+    frame[365:400, 1820:1880] = 35
+    if issue == "occupied":
+        frame[600:890, 1570:2120] = 150
+    if issue == "margin":
+        frame[300:314, 38:52] = 206
+    other = frame.copy()
+    for i, (left, top, right, bottom) in enumerate(((273, 242, 400, 322), (1155, 248, 1178, 290))):
+        frame[top:bottom, left:right] = 60
+        if issue != "no_texture":
+            frame[top:bottom, left:(left+right)//2] = 162
+        motion = 0 if issue == "frozen" or (i and issue == "one_area") else 35 if issue == "jump" else 10
+        other[top:bottom, left:right] = frame[top:bottom, left:right] + motion
+    boxes = np.array([[[350, 69], [645, 69], [645, 114], [350, 114]],
+                      [[318, 162], [529, 162], [529, 201], [318, 201]]], dtype=float) * scale
+    if issue == "shifted":
+        boxes[0] += 32 * scale
+    if issue == "invalid":
+        boxes[0, 0, 0] = np.nan
+
+    def read(crop):
+        width = crop.shape[1]
+        if abs(width/scale - 860) < 3:
+            words = [pair, title]
+            if issue == "extra":
+                words.insert(0, "购买")
+            return SimpleNamespace(txts=words, scores=[.87 if issue == "weak" else .967, .867], boxes=boxes)
+        if width in (650, 975):
+            assert set(np.unique(crop)) == {0, 255}
+            return SimpleNamespace(txts=["该如何快择？" if issue == "wrong_title" else title],
+                                   scores=[.85 if issue == "weak_title" else .96])
+        if abs(width/scale - 322) < 3:
+            return SimpleNamespace(txts=["暴食/优郁有利" if issue == "wrong_pair" else pair],
+                                   scores=[.94 if issue == "weak_pair" else .97])
+        return _read("")
+
+    monkeypatch.setattr(ocr, "run", read)
+    shots = [Image.fromarray(a).resize((round(2560*scale), height)) for a in (frame, other)]
+    a, b = (Events.check_question(f) for f in shots)
+    if issue in ("frozen", "one_area", "jump", "changed", "moving"):
+        assert a and b and a[:2] == b[:2] == (title, pair)
+        if issue == "changed":
+            b = title, "忧郁/怠惰有利", b[2]
+        assert Events.question_advanced(a, b) == (issue == "moving")
+    else:
+        assert a is None and b is None

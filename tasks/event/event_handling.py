@@ -55,6 +55,7 @@ class EventHandling:
     PAIRED_ICON_QUESTIONS = ("让哪位罪人追击？", "让谁来拥抱呢？", "应该让谁来安慰它？", "应该让谁阅读？")
     # The localized Sloth glyph reads as 怠情 on both independent strips.
     TRIPLE_QUESTION = ("应该让谁完成？", "怠情/色欲/傲慢有利")
+    FAIRY_CHOICE = ("该如何抉择？", "暴食/忧郁有利")
     STEP_QUESTION = ("让哪位罪人上前？", "暴怒/色欲有利")
     SLOTH_ENVY_QUESTION = ("让哪位罪人上前？", "怠惰/嫉妒有利")
     HUNTER_LINES = ("套索精准地瞄准了我们。", "一瞬间，充满力量的套索向罪人们挥来。")
@@ -193,6 +194,8 @@ class EventHandling:
                     return None
                 clock = cls.intro_clock(screenshot)
                 return ("Who will help the child?", affinity, clock) if clock is not None else None
+            if (question, affinity) == cls.FAIRY_CHOICE:
+                return cls._fairy_choice(result, frame, scale)
             if question in ("谁将给出我们的答案？", "该如何抉择？", "该如何快择？", "该如何扶择？"):
                 # Preserve the observed pair as the key for the next frame.
                 # An OCR variant must never choose a sinner or a skill.
@@ -441,6 +444,39 @@ class EventHandling:
                 or not matches(clock, "00:00", .90) or not matches(rec, "REC", .95)):
             return None
         return title, affinity, (clock, rec)
+
+    @classmethod
+    def _fairy_choice(cls, reading, frame, scale):
+        """The forest crosses the timer and REC. Verify the choice card before sampling motion."""
+        from module.ocr import ocr
+
+        boxes = np.asarray(getattr(reading, "boxes", None), dtype=float)
+        if (len(reading.txts) != 2 or boxes.shape != (2, 4, 2) or not np.isfinite(boxes).all()
+                or not .95 <= float(reading.scores[0]) <= 1 or not .85 <= float(reading.scores[1]) <= 1
+                or not cls._lit_question_card(frame, scale)):
+            return None
+        bounds = np.column_stack((boxes.min(axis=1), boxes.max(axis=1))) / scale
+        if np.max(np.abs(bounds - [[350, 69, 645, 114], [318, 162, 529, 201]])) > 12:
+            return None
+
+        def crop(x1, y1, x2, y2):
+            area = frame[round(y1*scale):round(y2*scale), round(x1*scale):round(x2*scale)]
+            return cv2.cvtColor(area, cv2.COLOR_RGB2GRAY) if area.ndim == 3 else area
+
+        # Isolate 抉 from the bars behind the title. Keep the original
+        # resolution for the second line so the icons stay outside the crop.
+        size = (975, 164) if scale == .5 else (650, 109)
+        title = cv2.resize(crop(1550, 337, 2200, 446), size, interpolation=cv2.INTER_CUBIC)
+        ink = cv2.threshold(title, 90, 255, cv2.THRESH_BINARY)[1]
+        for image, expected in zip((ink, crop(1788, 248, 2110, 344)), cls.FAIRY_CHOICE):
+            text = ocr.run(image)
+            if (text.txts is None or text.scores is None or len(text.txts) != 1 or len(text.scores) != 1
+                    or str(text.txts[0]).replace("?", "？") != expected or not .95 <= float(text.scores[0]) <= 1):
+                return None
+        timer, lamp = crop(273, 242, 400, 322), crop(1155, 248, 1178, 290)
+        if min(timer.std(), lamp.std()) < 20:
+            return None
+        return (*cls.FAIRY_CHOICE, (timer.copy(), lamp.copy()))
 
     @classmethod
     def _bright_question(cls, reading, frame, scale, identity):
@@ -852,7 +888,7 @@ class EventHandling:
             return after > before
         return (previous[:2] in (("让谁去交谈？", "忧郁/傲慢有利"), cls.TEACHING_QUESTION, cls.HUNTER_QUESTION,
                                  cls.PRAYER_QUESTION, cls.SLOTH_ENVY_QUESTION, cls.GLARE_QUESTION,
-                                 cls.PRIDE_QUESTION, cls.STONE_QUESTION, cls.POLE_QUESTION)
+                                 cls.PRIDE_QUESTION, cls.STONE_QUESTION, cls.POLE_QUESTION, cls.FAIRY_CHOICE)
                 and cls._recording_changed(before, after))
 
     @staticmethod
