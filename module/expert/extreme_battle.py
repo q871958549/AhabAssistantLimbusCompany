@@ -2756,7 +2756,7 @@ def _battle_button_crop(frame: np.ndarray, scale: float, gear: tuple[int, int]) 
     # On the five-action board the orange mask only sees the right
     # edge of the gear. A crop based on that edge cuts off both labels.
     if (1740 <= gear[0] / scale <= 1810 and 1040 <= gear[1] / scale <= 1160
-            and _fielded_bar(frame) == (1, 5)):
+            and _fielded_bar(frame) in ((1, 5), (4, 5))):
         left = round(1770 * scale)
     top = min(h - 1, round(1030 * scale))
     return frame[top:round(1405 * scale), left:round(2260 * scale)]
@@ -2932,8 +2932,8 @@ def _assignment_target(
     return matches[0] if len(matches) == 1 else None
 
 
-def _dim_solo_controls(frame: np.ndarray | None, scale: float) -> bool:
-    """F12: one survivor with four bonus actions, a dark gear and two stacked controls."""
+def _dim_five_controls(frame: np.ndarray | None, scale: float) -> bool:
+    """F12 solo and F13 four survivors share a dark gear and a five-action bar."""
     from module.expert.screen_state import _match_template_presence
 
     if (not isinstance(frame, np.ndarray) or frame.dtype != np.uint8 or scale < .5
@@ -2951,7 +2951,7 @@ def _dim_solo_controls(frame: np.ndarray | None, scale: float) -> bool:
 
     if (not matches("gear_right", (1596, 1010, 1786, 1220), 1680, 1097, .92)
             or not matches("win_rate_card", (1776, 1040, 1826, 1216), 1801, 1128, .70)
-            or _fielded_bar(frame) != (1, 5)):
+            or _fielded_bar(frame) not in ((1, 5), (4, 5))):
         return False
     for y in (1090, 1170):
         label = frame[round((y-26)*scale):round((y+26)*scale), round(1813*scale):round(1911*scale)]
@@ -3017,7 +3017,7 @@ def _click_winrate_and_start(
     cur_frame = _safe_color_screenshot(retries=1)
     if (not click_winrate or press_start) and _inactive_full_bar(cur_frame, scale):
         return False
-    if _dim_solo_controls(cur_frame, scale):
+    if _dim_five_controls(cur_frame, scale):
         # Reassign only. A fresh, lit bar must be seen by the caller before Enter.
         if (press_start or not click_winrate or trial_status_layout(cur_frame)
                 or guided_winrate_target(cur_frame) is not None or detect_battle_detail_drawer_bgr(cur_frame)[0]):
@@ -3082,7 +3082,7 @@ def _submission_state(frame: np.ndarray | None, scale: float, *, verify_only: bo
     # save. Skip only the immediate repeated input, not the departure check.
     if not verify_only and _inactive_full_bar(frame, scale):
         return "dim_controls"
-    if _dim_solo_controls(frame, scale):
+    if _dim_five_controls(frame, scale):
         return "pending" if verify_only else "unverified"
     if verify_only:
         # After the last input we only need to check whether START vanished.
@@ -3289,7 +3289,7 @@ def _manual_chain_ready(scale: float) -> bool:
     # On the seven-slot board a portrait glow at (1837, 1244) passed the
     # orange mask while the real START gear at (1830, 1096) was still dark.
     if (not dismissed and _detect_orange_gear_center(frame, scale) is not None
-            and not _dim_solo_controls(frame, scale) and not _unlit_retry_board(frame, scale)
+            and not _dim_five_controls(frame, scale) and not _unlit_retry_board(frame, scale)
             and not _inactive_full_bar(frame, scale)):
         return True
 
@@ -3300,7 +3300,7 @@ def _manual_chain_ready(scale: float) -> bool:
     if (restored is None or trial_status_layout(restored) or lowered_six_targets(restored, scale)
             or detect_battle_detail_drawer_bgr(restored)[0]):
         return False
-    if (_detect_orange_gear_center(restored, scale) is None or _dim_solo_controls(restored, scale)
+    if (_detect_orange_gear_center(restored, scale) is None or _dim_five_controls(restored, scale)
             or _unlit_retry_board(restored, scale) or _inactive_full_bar(restored, scale)):
         return False
     return _detect_screen_phase(restored, scale, check_victory_ocr=False) == "select"

@@ -2204,7 +2204,8 @@ def test_pending_frame_is_reused_only_on_confirmed_failed_departure(monkeypatch,
     "winrate", "damage", "wrong owner", "guide", "trial", "no template", "moved", "no card",
     "wrong labels", "drawer", "press only", "stale orange",
 ])
-def test_f12_dim_five_actions_only_allow_verified_reassignment(monkeypatch, case):
+@pytest.mark.parametrize("owners", [1, 4])
+def test_dim_five_actions_only_allow_verified_reassignment(monkeypatch, case, owners):
     import numpy as np
 
     from module.expert import extreme_battle as eb
@@ -2218,7 +2219,7 @@ def test_f12_dim_five_actions_only_allow_verified_reassignment(monkeypatch, case
     monkeypatch.setattr(eb, "time", SimpleNamespace(sleep=lambda *_: None))
     monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **kw: board)
     monkeypatch.setattr(eb, "_detect_orange_gear_center", lambda *_: (1865, 1138) if case == "stale orange" else None)
-    monkeypatch.setattr(eb, "_fielded_bar", lambda *_: (2, 5) if case == "wrong owner" else (1, 5))
+    monkeypatch.setattr(eb, "_fielded_bar", lambda *_: (2, 5) if case == "wrong owner" else (owners, 5))
     monkeypatch.setattr(ss, "guided_winrate_target", lambda *_: (12, 24) if case == "guide" else None)
     monkeypatch.setattr(ss, "trial_status_layout", lambda *_: case == "trial")
     monkeypatch.setattr(ss, "detect_battle_detail_drawer_bgr", lambda *_: (case == "drawer", []))
