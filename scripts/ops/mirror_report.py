@@ -18,6 +18,10 @@ TURN = re.compile(rb"\[ExtremeBattle F(\d+) T(\d+)\] cols=(.*?)\(wave=([\d?/]+) 
 REJECTED = re.compile(
     rb"\[ExtremeBattle F(\d+) T(\d+)\] [^(]*\(submit_failed_streak=[1-4], game_turn=(\d{1,3}|\?)\)"
 )
+BLOCKED = re.compile(
+    rb"\[ExtremeBattle F(\d+) T(\d+)\] [^(]*\(chain_blocked_streak=[1-4], game_turn=(\d{1,3}|\?)\)"
+)
+LEGACY_UNREADY = "[ExtremeBattle] 手动连线未就绪，保留等待或补链".encode()
 
 
 def turn_evidence(path: Path) -> dict[int, dict]:
@@ -27,19 +31,27 @@ def turn_evidence(path: Path) -> dict[int, dict]:
     counts = {}
     prior = None
     rejected = False
+    unready = False
     with path.open("rb") as stream:
         for line in stream:
+            # Older builds used the same warning for both outcomes. Require
+            # the immediately preceding veto and a matching floor/selection.
+            veto, unready = unready, line.rstrip().endswith(LEGACY_UNREADY)
             m = TURN.search(line)
             if not m:
                 # An explicit failure is useful even under the alternating ENEMY
                 # counter. It neither proves another turn nor a reassignment.
-                if prior and not rejected and b"submit_failed_streak=" in line:
-                    failure = REJECTED.search(line)
+                if prior and not rejected and b"_streak=" in line:
+                    blocked = BLOCKED.search(line)
+                    failure = blocked or REJECTED.search(line)
                     if (failure and (int(failure[1]), int(failure[2])) == prior[:2]
                             and failure[3] == prior[3]):
                         bucket = counts[prior[0]]
-                        bucket["unconfirmed_submissions"] = bucket.get("unconfirmed_submissions", 0) + 1
-                        bucket["unconfirmed_after_ego"] = bucket.get("unconfirmed_after_ego", 0) + int(prior[4])
+                        if blocked or veto:
+                            bucket["blocked_before_submit"] = bucket.get("blocked_before_submit", 0) + 1
+                        else:
+                            bucket["unconfirmed_submissions"] = bucket.get("unconfirmed_submissions", 0) + 1
+                            bucket["unconfirmed_after_ego"] = bucket.get("unconfirmed_after_ego", 0) + int(prior[4])
                         rejected = True
                 continue
             rejected = False
@@ -912,6 +924,8 @@ def review_cycle(run_dir: Path, summary: dict, *, reuse: bool = False) -> dict:
         if turns:
             report["turn_evidence"] = {str(f): b for f, b in turns.items()}
             for floor, bucket in turns.items():
+                if blocked := bucket.get("blocked_before_submit"):
+                    report["review"].append(f"第 {floor} 层有 {blocked} 次连线未就绪，未发回车。")
                 if failed := bucket.get("unconfirmed_submissions"):
                     report["review"].append(
                         f"第 {floor} 层提交后 {failed} 次未确认离开选牌界面，"

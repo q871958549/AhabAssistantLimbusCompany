@@ -3608,3 +3608,20 @@ def test_pending_turn_two_requires_the_adjacent_verified_theme_reload(tmp_path, 
     assert info.get("pending_retry", False) == (case == "valid")
     assert info.get("confirmed_pack") == (pack if case == "valid" else None)
     assert info["last_wave_turn"] == [1, 1, 5] and info["attempt"] == 1
+
+
+@pytest.mark.parametrize("mode", ["blocked", "legacy", "unrelated", "sent", "late", "unmatched"])
+def test_unready_manual_chain_is_not_an_attempted_submission(tmp_path, mode):
+    row = "[ExtremeBattle F11 T1] cols=7 ego=1 def=1 (wave=1/3 game_turn=1)\n"
+    fail = "[ExtremeBattle F11 T1] 回合提交未离开选牌界面 (submit_failed_streak=1, game_turn=1)\n"
+    blocked = "[ExtremeBattle F11 T1] 手动连线未就绪，未发回车 (chain_blocked_streak=1, game_turn=1)\n"
+    old = "[ExtremeBattle] 手动连线未就绪，保留等待或补链\n"
+    retry = "[ExtremeBattle F11 T2] cols=7 ego=0 def=0 retry=1 (wave=1/3 game_turn=1)\n"
+    lines = {"blocked": blocked * 2, "legacy": old + fail * 2, "sent": fail, "unrelated": old + "other\n" + fail,
+             "late": blocked.replace("turn=1", "turn=3"), "unmatched": blocked.replace("T1", "T3")}
+    path = tmp_path / "first.log"
+    path.write_text(row + lines[mode] + retry)
+    counts = report.turn_evidence(path)[11]
+    assert counts["after_ego"] == counts["reassignments"] == 1
+    assert counts.get("blocked_before_submit", 0) == int(mode in {"blocked", "legacy"})
+    assert counts.get("unconfirmed_submissions", 0) == int(mode in {"sent", "unrelated"})

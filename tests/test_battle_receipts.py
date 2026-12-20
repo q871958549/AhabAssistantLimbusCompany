@@ -305,3 +305,27 @@ def test_pause_badge_disambiguates_orange_attack_effects_after_enter(monkeypatch
     assert eb._submit_battle_turn(scale, rescue_turn=("", "3")) is (case == "animation")
     assert inputs == ["return"]
     assert (eb._submission_state(frame, scale, verify_only=True) == "departed") is (case == "animation")
+
+
+@pytest.mark.parametrize("case", ["animation", "late_animation", "unconfirmed", "sent"])
+def test_manual_chain_records_only_an_actual_submit_key(monkeypatch, case):
+    keys, log = [], {}
+    first, last = np.zeros((16, 16, 3), np.uint8), np.ones((16, 16, 3), np.uint8)
+    shots = iter([first, last, last])
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **kw: next(shots, None))
+    monkeypatch.setattr(eb.time, "sleep", lambda _: None)
+    monkeypatch.setattr(eb.auto.input_handler, "key_press", keys.append)
+    monkeypatch.setattr(eb, "_dismiss_battle_detail_drawer_if_present", lambda *_: False)
+    monkeypatch.setattr(ss, "detect_battle_detail_drawer_bgr", lambda *_: (False, []))
+    monkeypatch.setattr(eb, "_dim_five_controls", lambda *_: False)
+    monkeypatch.setattr(eb, "_unlit_retry_board", lambda *_: False)
+    monkeypatch.setattr(eb, "_inactive_full_bar", lambda *_: False)
+    monkeypatch.setattr(eb, "_detect_orange_gear_center", lambda f, s:
+                        None if f is first and case == "late_animation" else (1800, 1320))
+    monkeypatch.setattr(eb, "_playback_without_bar", lambda f, s:
+                        case == "animation" or (case == "late_animation" and f is last))
+    monkeypatch.setattr(eb, "_detect_screen_phase", lambda *a, **kw: "select")
+    monkeypatch.setattr(eb, "_submission_state", lambda *_: "unverified" if case == "unconfirmed" else "departed")
+    assert eb._submit_battle_turn(1., preserve_manual_chain=True, turn_log=log) is (case == "sent")
+    assert log["submit_key_attempted"] is (case in ("sent", "unconfirmed"))
+    assert keys == (["return"] if log["submit_key_attempted"] else [])

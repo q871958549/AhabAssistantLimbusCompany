@@ -3348,6 +3348,8 @@ def _manual_chain_ready(scale: float) -> bool:
     frame = _safe_color_screenshot(retries=1)
     if frame is None or trial_status_layout(frame) or lowered_six_targets(frame, scale):
         return False
+    if _playback_without_bar(frame, scale):
+        return False
     dismissed = _dismiss_battle_detail_drawer_if_present(frame, scale)
     # On the seven-slot board a portrait glow at (1837, 1244) passed the
     # orange mask while the real START gear at (1830, 1096) was still dark.
@@ -3361,7 +3363,7 @@ def _manual_chain_ready(scale: float) -> bool:
     time.sleep(0.25)
     restored = _safe_color_screenshot(retries=1)
     if (restored is None or trial_status_layout(restored) or lowered_six_targets(restored, scale)
-            or detect_battle_detail_drawer_bgr(restored)[0]):
+            or detect_battle_detail_drawer_bgr(restored)[0] or _playback_without_bar(restored, scale)):
         return False
     if (_detect_orange_gear_center(restored, scale) is None or _dim_five_controls(restored, scale)
             or _unlit_retry_board(restored, scale) or _inactive_full_bar(restored, scale)):
@@ -3393,6 +3395,7 @@ def _submit_battle_turn(
     preserve_manual_chain: bool = False,
     rescue_turn: tuple[str, str] | None = None,
     on_pending: Callable[[np.ndarray], None] | None = None,
+    turn_log: dict[str, Any] | None = None,
 ) -> bool:
     """One keyboard submit per assignment. Confirm the transition separately.
 
@@ -3400,8 +3403,11 @@ def _submit_battle_turn(
     A still interactive board can receive one verified gear fallback.
     """
     if preserve_manual_chain and not _manual_chain_ready(scale):
-        log.info("[ExtremeBattle] 手动连线未就绪，保留等待或补链")
+        if turn_log is not None:
+            turn_log["submit_key_attempted"] = False
         return False
+    if turn_log is not None:
+        turn_log["submit_key_attempted"] = True
     auto.input_handler.key_press("return")
     time.sleep(1.2)
     first = _safe_color_screenshot(retries=1)
@@ -3430,6 +3436,17 @@ def _submit_battle_turn(
     if final == "pending" and on_pending is not None and last_check is not None:
         on_pending(last_check)
     return final == "departed"
+
+
+def _log_unfinished_chain(summary, turn, streak, game_turn):
+    # Keep one consecutive-failure budget even when a readiness check
+    # prevented input. A missing receipt only applies to an attempted key.
+    prefix = f"[ExtremeBattle F{summary.floor} T{turn}]"
+    if summary.turn_logs[-1].get("submit_key_attempted") is False:
+        log.info(f"{prefix} 连线未就绪，未发回车 (chain_blocked_streak={streak}, game_turn={game_turn or '?'})")
+    else:
+        log.warning(f"{prefix} 回合提交后未确认离开选牌界面 "
+                    f"(submit_failed_streak={streak}, game_turn={game_turn or '?'})")
 
 
 def _record_pending_assignment(
@@ -4120,17 +4137,20 @@ def run_extreme_battle(
             check_deadline()
             if retry_assignment and (not assigned or not _manual_chain_ready(scale)):
                 submitted_fast = False
+                summary.turn_logs[-1]["submit_key_attempted"] = False
             else:
                 # Even a rebuilt chain belongs to its original HUD. A new
                 # selection may already have appeared after the first Enter.
                 submitted_fast = _submit_battle_turn(
                     scale, same_turn_streak=eff_streak, rescue_turn=(wave_str, game_turn_str),
+                    turn_log=summary.turn_logs[-1],
                 )
             if submitted_fast is False:
                 submit_failed_streak += 1
+                _log_unfinished_chain(summary, turn, submit_failed_streak, game_turn_str)
                 if submit_failed_streak >= 4:
                     log.warning(
-                        f"[ExtremeBattle F{summary.floor} T{turn}] 连续 {submit_failed_streak} 次提交未能离开选牌界面，判定回合卡死"
+                        f"[ExtremeBattle F{summary.floor} T{turn}] 连续 {submit_failed_streak} 次未能确认离开选牌界面，判定回合卡死"
                     )
                     summary.outcome = "stalled"
                     ended_cleanly = True
@@ -4778,6 +4798,7 @@ def run_extreme_battle(
             scale, same_turn_streak=eff_streak, preserve_manual_chain=preserve_chain,
             rescue_turn=(wave_str, game_turn_str),
             on_pending=pending.append if trace or check_rejection else None,
+            turn_log=summary.turn_logs[-1],
         )
         if trace and pending:
             pending_recorded = True
@@ -4796,14 +4817,10 @@ def run_extreme_battle(
                 if verified:
                     summary.turn_logs[-1]["rejected_selection_wave"] = verified
             pending.clear()
-            log.warning(
-                f"[ExtremeBattle F{summary.floor} T{turn}] 回合提交未离开选牌界面 "
-                f"(submit_failed_streak={submit_failed_streak}, game_turn={game_turn_str or '?'})，"
-                f"下轮升级补链/胜率破局"
-            )
+            _log_unfinished_chain(summary, turn, submit_failed_streak, game_turn_str)
             if submit_failed_streak >= 4:
                 log.warning(
-                    f"[ExtremeBattle F{summary.floor} T{turn}] 连续 {submit_failed_streak} 次提交未能离开选牌界面，判定回合卡死"
+                    f"[ExtremeBattle F{summary.floor} T{turn}] 连续 {submit_failed_streak} 次未能确认离开选牌界面，判定回合卡死"
                 )
                 summary.outcome = "stalled"
                 ended_cleanly = True
