@@ -4007,3 +4007,63 @@ def test_morale_request_cannot_block_a_hopeless_caster_defense(tracked_extreme, 
     result = eb.run_extreme_battle(11)
     assert probes == expected
     assert result.turn_logs[0]["defense_fallbacks"] == ([720.] if bad else [])
+
+
+@pytest.mark.parametrize("case", ["known", "conflict", "unproven", "other", "defer", "alone"])
+def test_liquid_sac_hint_requires_faust_and_falls_back_after_an_unconfirmed_target(case):
+    import numpy as np
+
+    from module.expert import extreme_battle as eb
+    rng = np.random.default_rng(12)
+    faces = {x: rng.integers(0, 255, (69, 68), dtype=np.uint8) for x in (720., 882., 1044.)}
+    hint = {}
+    names = {"conflict": ["表象放射器", "桑丘之血", "液囊"], "unproven": ["液囊"],
+             "other": ["桑丘之血", "液囊"]}.get(case, ["表象放射器", "液囊", "空洞"])
+    eb._remember_liquid_sac(hint, faces, 1044., names)
+    assert bool(hint) == (case in ("known", "defer", "alone"))
+    delayed = {882.: faces[1044.]} if case in ("defer", "alone") else {}
+    order = [1044.] if case == "alone" else [720., 1044., 882.]
+    actual = eb._support_wheel_order(hint, faces, eb._TEAM_HEAL_EGO_KEYWORDS, order, delayed)
+    assert actual == {"known": [1044., 720., 882.], "defer": [720., 882., 1044.]}.get(case, order)
+    assert not (set(actual) ^ set(order))
+
+
+def test_clash_scan_informs_next_heal_without_replaying_a_failed_card(tracked_extreme, monkeypatch):
+    """Reproduce F13. Only another turn can change the caster, and then only by current portrait."""
+    import numpy as np
+    t = tracked_extreme
+    eb = t.eb
+    phases = iter(["select", "select", "select", "victory"])
+    slot_x = (720., 882., 1044.)
+    slots = [dict(col_idx=i, cx=x, owner_portrait_cx=x, is_portrait=True, ribbon_x=x+56) for i, x in enumerate(slot_x)]
+    team = np.random.default_rng(110).integers(0, 255, (3, 69, 68), dtype=np.uint8)
+    reader = {"n": 0}
+    calls = []
+    def marker(*a):
+        reader["n"] += 1
+        return "2/2", str(6+reader["n"])
+    def scan(x, *a, preferred_keywords, diag_out, **kw):
+        n = reader["n"]
+        if preferred_keywords == eb._CLASH_BREAK_EGO_KEYWORDS:
+            diag_out.update(wheel_open=True, wheel_txts=["表象放射器", "液囊", "空洞"])
+            return False
+        calls.append((n, x))
+        diag_out.update(wheel_open=True, target_x=1252, confirmed=n == 3, selected_title="我出剪刀，你呢？" if n == 1 else "液囊")
+        return n == 3
+    monkeypatch.setattr(eb, "_detect_screen_phase", lambda *a, **kw: next(phases, "victory"))
+    monkeypatch.setattr(eb, "_read_wave_turn", marker)
+    monkeypatch.setattr(eb, "detect_battle_columns_bgr", lambda *_: slots)
+    monkeypatch.setattr(eb, "_portrait_samples", lambda *_: dict(zip(slot_x, team)))
+    monkeypatch.setattr(eb, "_classify_ribbon_at_cx_bgr", lambda *a, **kw:
+                        "绝对劣势" if reader["n"] == 1 and kw["col_x_1440"] == 1044. else "favorable")
+    monkeypatch.setattr(eb, "read_column_vitals_bgr", lambda *_: (180, 42))
+    monkeypatch.setattr(eb, "plan_post_p_board", lambda *a, **kw:
+                        {"actions": [dict(slot_idx=0, action="use_heal_ego")]})
+    monkeypatch.setattr(eb, "_try_verified_toggle", lambda *_: False)
+    monkeypatch.setattr(eb, "_ensure_ego_slot_chained", lambda *a, **kw: True)
+    monkeypatch.setattr(eb.auto, "mouse_click", lambda *_: None, raising=False)
+    monkeypatch.setattr(eb, "_equip_ego_on_slot", scan)
+    monkeypatch.setattr(eb, "_ORIG_EQUIP_EGO_ON_SLOT", scan)
+    result = eb.run_extreme_battle(13)
+    assert calls == [(1, 720.), (2, 1044.), (3, 720.)]
+    assert result.proactive_heals == 1

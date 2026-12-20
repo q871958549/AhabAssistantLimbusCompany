@@ -2163,22 +2163,25 @@ def _portrait_moves(previous: dict[float, np.ndarray], current: dict[float, np.n
 
 
 def _remember_liquid_sac(cache: dict[float, np.ndarray], faces: dict[float, np.ndarray],
-                         x: float, names: list[str]) -> None:
+                         x: float, names: list[str]) -> bool:
     """Keep one local portrait hint. Never retain a slot number without its image."""
-    if x in faces and any(name.strip() in ("液囊", "水袋") for name in names):
+    titles = {name.strip() for name in names}
+    if x in faces and titles.intersection({"液囊", "水袋"}) and receipts.support_card("液囊", titles):
         cache.clear()
         cache[x] = faces[x].copy()
+        return True
+    return False
 
 
 def _support_wheel_order(cache: dict[float, np.ndarray], faces: dict[float, np.ndarray],
-                         keywords: tuple[str, ...], candidates: list[float]) -> list[float]:
-    """Liquid Sac can be requested for either SP or HP. Still verify its wheel on every use."""
-    if not cache or keywords not in (_SP_EGO_KEYWORDS, _TEAM_HEAL_EGO_KEYWORDS, _HEAL_EGO_KEYWORDS):
+                         keywords: tuple[str, ...], candidates: list[float],
+                         deferred: dict[float, np.ndarray] | None = None) -> list[float]:
+    """Hints affect probe order only. Always verify the live wheel before targeting any card."""
+    if keywords not in (_SP_EGO_KEYWORDS, _TEAM_HEAL_EGO_KEYWORDS, _HEAL_EGO_KEYWORDS):
         return candidates
     owner = next(iter(_portrait_moves(cache, faces).values()), None)
-    if owner not in candidates:
-        return candidates
-    return sorted(candidates, key=lambda x: x != owner)
+    failed = next(iter(_portrait_moves(deferred, faces).values()), None) if deferred else None
+    return sorted(candidates, key=lambda x: (x == failed, x != owner))
 
 
 def deployment_portraits(shot: Any) -> dict[int, np.ndarray]:
@@ -3781,6 +3784,7 @@ def run_extreme_battle(
     last_heal_portrait_x: float | None = None
     previous_faces: dict[float, np.ndarray] = {}
     liquid_sac_face: dict[float, np.ndarray] = {}
+    deferred_healer: dict[float, np.ndarray] = {}
 
     def _slot_key(px_val: float) -> int:
         return int(round(px_val / 50.0))
@@ -3941,7 +3945,7 @@ def run_extreme_battle(
                 same_game_turn_streak = submit_failed_streak = consec_hopeless_turns = 0
                 prev_turn_all_unmitigated = False
                 last_proactive_turn = -99
-                for cache in (previous_faces, liquid_sac_face, no_heal_slot_keys, no_sp_slot_keys,
+                for cache in (previous_faces, liquid_sac_face, deferred_healer, no_heal_slot_keys, no_sp_slot_keys,
                               no_clash_ego_slot_keys, unopenable_slot_fails,
                               last_valid_col_hp, low_hp_confirm_streak, last_streak_turn, aoe_portrait_cxs):
                     cache.clear()
@@ -4502,8 +4506,13 @@ def run_extreme_battle(
                 return
 
             cand_portraits.sort(key=lambda px: (px != cached, px != start_portrait_x))
-            if cached not in cand_portraits:
-                cand_portraits = _support_wheel_order(liquid_sac_face, previous_faces, keywords, cand_portraits)
+            # In F13 a conditional heal captured four successive attempts
+            # despite an earlier clash wheel showing Faust and Liquid Sac.
+            if cached not in cand_portraits or (healing and (deferred_healer or eff_heal_hp > normal_heal_hp)):
+                cand_portraits = _support_wheel_order(liquid_sac_face, previous_faces, keywords, cand_portraits,
+                                                     deferred_healer if healing else None)
+            if healing:
+                deferred_healer.clear()
             # An unavailable cached healer must not exclude every other
             # caster in an emergency. Stop as soon as we have a receipt.
             urgent = healing and tier == "extreme" and summary.floor >= 11 and (
@@ -4554,8 +4563,9 @@ def run_extreme_battle(
                         )
                     if observer is not None:
                         observer.support(px_try, diag, healing)
-                    if ok_eq:
+                    if diag.get("wheel_open"):
                         _remember_liquid_sac(liquid_sac_face, previous_faces, px_try, diag.get("wheel_txts") or [])
+                    if ok_eq:
                         matching_row = None
                         for s in slot_states:
                             c = col_lookup.get(int(s["slot_idx"]))
@@ -4576,6 +4586,10 @@ def run_extreme_battle(
                         # A late selection may still appear. Do not open
                         # another wheel or toggle the same portrait over it.
                         inactive.add(px_try)
+                        if healing and px_try in previous_faces:
+                            deferred_healer[px_try] = previous_faces[px_try].copy()
+                            if px_try == last_heal_portrait_x:
+                                last_heal_portrait_x = None
                         log.info(f"[ExtremeBattle] 治疗或理智技能尚未确认，保留槽位 {px_try:.1f}")
                         return
                     if diag:
@@ -4824,6 +4838,9 @@ def run_extreme_battle(
                         preferred_keywords=_CLASH_BREAK_EGO_KEYWORDS,
                         require_preferred_match=True,
                     )
+                if clash_diag.get("wheel_open") and _remember_liquid_sac(
+                        liquid_sac_face, previous_faces, portrait_x, clash_diag.get("wheel_txts") or []):
+                    no_heal_slot_keys.discard(sk_clash)
                 if not equipped and clash_diag:
                     if clash_diag.get("wheel_open") and clash_diag.get("wheel_txts"):
                         wheel_joined = " ".join(clash_diag.get("wheel_txts") or [])
