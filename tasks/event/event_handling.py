@@ -29,6 +29,8 @@ class EventHandling:
     SINNER_COUNT = 12
     ROSE_QUESTION = ("让哪位罪人折断它的荆棘？", "色欲/嫉妒有利")
     SHADOW_QUESTION = ("哪位罪人能阻止那人影？", "傲慢/嫉妒有利")
+    KNIGHT_QUESTION = ("哪位罪人能够获得骑士的加护？", "傲慢有利")
+    KNIGHT_STORY = "骑士伸出手来，在她冰冷的触摸之下，难以忍受的悲伤如潮水般涌来。"
     NEEDLE_LINES = ("用翅膀拿着针线的鸡两眼闪闪地望向了罪人。", "总得有人来做。可没法对那祈求的眼神视而不见。")
     NEEDLE_QUESTION = ("最为心灵手巧的罪人是谁呢？", "色欲有利")
     HUNTER_QUESTION = ("应该让谁上前？", "傲慢有利")
@@ -164,6 +166,17 @@ class EventHandling:
             if (question in (cls.ROSE_QUESTION[0], cls.SHADOW_QUESTION[0])
                     and scale == 1 and len(words) == 3):
                 return cls._refracted_check(screenshot, frame, result, question)
+            if question == cls.KNIGHT_QUESTION[0]:
+                if ((question, affinity) != cls.KNIGHT_QUESTION or len(words) != 2
+                        or not all(.95 <= float(s) <= 1 for s in scores) or not cls._lit_question_card(frame, scale)):
+                    return None
+                story = ocr.run(frame[round(645*scale):round(876*scale), round(129*scale):round(1313*scale)])
+                if (not story.txts or len(story.txts) != 2 or "".join(story.txts) != cls.KNIGHT_STORY
+                        or story.scores is None or len(story.scores) != 2
+                        or not all(.95 <= float(s) <= 1 for s in story.scores)):
+                    return None
+                clock = cls.intro_clock(screenshot)
+                return (*cls.KNIGHT_QUESTION, clock) if clock is not None else None
             if question == cls.POLE_QUESTION[0]:
                 return cls._pole_question(result, frame, scale)
             if question == cls.STONE_QUESTION[0] and affinity in ("怠惰/忧郁有利", "怠情/忧郁有利"):
@@ -543,7 +556,7 @@ class EventHandling:
         """Check newly printed text, not the brightness of the old illustration."""
         from module.ocr import ocr
 
-        if (threshold not in ("11", "22") or not isinstance(image, Image.Image)
+        if (threshold not in ("11", "16", "22") or not isinstance(image, Image.Image)
                 or not isinstance(before, Image.Image) or before.size != image.size
                 or image.height < 720 or abs(image.width / image.height - 16/9) > .02):
             return False
@@ -561,6 +574,10 @@ class EventHandling:
         strips = [(150, 673, 425, 713), (508, 673, 748, 713)]
         if threshold == "22":
             strips.append((180, 720, 1090, 760))
+        elif threshold == "16":
+            # Knight: the previous story also filled row one. Look at the
+            # new second line beyond 来。 and the previously empty third line.
+            strips = [(310, 720, 480, 760), (508, 720, 752, 760), (180, 765, 970, 803)]
         for strip in strips:
             ink = crop(image, *strip) > 158
             if ink.mean() < .08 or (crop(before, *strip)[ink] < 120).mean() < .65:
@@ -578,6 +595,10 @@ class EventHandling:
         if threshold == "11":
             return len(lines.txts) == 1 and lines.txts[0] in (
                 "这是只兔子。它那长长的耳朵证实了这点。", "这是只免子。它那长长的耳朵证实了这点。")
+        if threshold == "16":
+            return (len(lines.txts) == 3 and lines.txts[0] == "渐渐涌上心头的悲伤席卷了罪人良秀。"
+                    and lines.txts[1] in ("骑士的手所触之处，都萦绕着彻骨的寒意。", "骑士的手所触之处，都蒙绕着彻骨的寒意。")
+                    and lines.txts[2] == "这余留下来的究竟是自尊还是绝望，尚且无从得知。")
         return len(lines.txts) in (2, 3) and "".join(lines.txts) == (
             "在骨头碎片之间找到了仿佛在与我沟通的骨头。我无法确定这是否就是我所寻觅之物。"
             "或许我只是随意为那之间的某具白骨赋予了意义。")

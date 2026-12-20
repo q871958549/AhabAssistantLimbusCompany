@@ -2409,7 +2409,7 @@ class Mirror:
         story_roll = story_before = story_probe = story_iteration = None
         prior_question = None
         gift_probe = None
-        rose_iteration = None
+        followup_iteration = None
         advanced_page = None
         teaching_story = False
         page_budget = 2
@@ -2602,7 +2602,7 @@ class Mirror:
                         and not event_handling.pending_sinner_check(auto)
                         and auto.find_element("event/skip_assets.png", threshold=.81, model="clam")):
                     result_advanced = True
-                    if (not teaching and result[0] in ("11", "22") and type(result[2]) is int
+                    if (not teaching and result[0] in ("11", "16", "22") and type(result[2]) is int
                             and int(result[1]) >= int(result[0])):
                         story_roll, story_before, story_iteration = result, auto.screenshot, iteration
                         roll_source = iteration, result, story_before
@@ -2643,12 +2643,14 @@ class Mirror:
             # the portraits. Neither the question nor a click selects anyone.
             needle = (advanced_page is not None and advanced_page[1] == "narration"
                       and advanced_page[0] == "".join(event_handling.NEEDLE_LINES))
-            # A separate rose question may follow the story, but never
+            # A separate rose or knight question may follow the story, but never
             # bridge an intervening action, overlay or lost page.
-            if rose_iteration is not None:
-                rose_iteration = iteration if idle_panel and rose_iteration == iteration - 1 else None
-            expected_check = (event_handling.NEEDLE_QUESTION if needle else
-                              event_handling.ROSE_QUESTION if rose_iteration is not None else None)
+            if followup_iteration is not None:
+                followup_iteration = iteration if idle_panel and followup_iteration == iteration - 1 else None
+            expected_check = event_handling.NEEDLE_QUESTION if needle else None
+            if followup_iteration is not None:
+                expected_check = (event_handling.KNIGHT_QUESTION if advanced_page[0] == event_handling.KNIGHT_STORY
+                                  else event_handling.ROSE_QUESTION)
             early_probe = intro_hint is not None and advanced_page is None and loop_count in (14, 13)
             # Snow can obscure one timestamp. Use up to two subsequent
             # ordinary frames, without extra waits or carrying a read across an input.
@@ -2685,8 +2687,9 @@ class Mirror:
                     advanced_page = (*question, event_chance)
                     intro_samples.clear()
                     page_budget = 0 if expected_check else page_budget - 1
-                    rose_iteration = (iteration if question[1] == "narration" and page_budget
-                                      and event_handling.rose_narration(question[0]) else None)
+                    followup_iteration = (iteration if question[1] == "narration" and page_budget
+                                          and (event_handling.rose_narration(question[0])
+                                               or question[0] == event_handling.KNIGHT_STORY) else None)
                     prior_question = None
                     auto.mouse_click_blank(coordinate=(round(35 * scale), round(315 * scale)), times=1)
                     log.info("已核实连续两帧，点一次空白推进当前页并重新识别")

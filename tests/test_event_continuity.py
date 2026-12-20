@@ -164,7 +164,7 @@ def test_chicken_debate_needs_full_page_cue_and_two_moving_regions(monkeypatch, 
     assert second is not None
     assert Events.question_advanced(first, second) is (case == "ok")
 
-@pytest.mark.parametrize("threshold", ["11", "22"])
+@pytest.mark.parametrize("threshold", ["11", "16", "22"])
 @pytest.mark.parametrize("issue", [
     "ok", "background", "stale", "one_change", "partial", "mismatched", "faded", "active_skip", "unknown",
     "other_size", "weak", "extra", "missing_line",
@@ -178,8 +178,10 @@ def test_result_story_needs_new_ink_and_complete_matching_lines(monkeypatch, thr
         old[796:840, 817:1112] = 198
     new = old.copy()
     new[678:705, 161:735:2] = 200
-    if threshold == "22":
+    if threshold in ("16", "22"):
         new[723:752, 201:1118:2] = 200
+    if threshold == "16":
+        new[767:797, 201:1118:2] = 200
     if issue == "active_skip":
         new[1279:1300, 2200:2300] = 192
     if issue == "stale":
@@ -188,12 +190,17 @@ def test_result_story_needs_new_ink_and_complete_matching_lines(monkeypatch, thr
         new[207:504, 1450:2310] = 98
     if issue == "one_change":
         old[:, 480:] = new[:, 480:]
+        if threshold == "16":
+            old[765:803] = new[765:803]
     if issue == "missing_line":
         new[675:786, 480:] = 0
     rabbit = ["这是只兔子。它那长长的耳朵证实了这点。"]
     bones = ["在骨头碎片之间找到了仿佛在与我沟通的骨头。", "我无法确定这是否就",
              "是我所寻觅之物。或许我只是随意为那之间的某具白骨赋予了意义。"]
     words = rabbit if (threshold == "11") != (issue == "mismatched") else bones
+    if threshold == "16" and issue != "mismatched":
+        words = ["渐渐涌上心头的悲伤席卷了罪人良秀。", "骑士的手所触之处，都蒙绕着彻骨的寒意。",
+                 "这余留下来的究竟是自尊还是绝望，尚且无从得知。"]
     if issue == "extra":
         words += ["确认"]
     if issue == "partial":
@@ -506,7 +513,7 @@ def test_fairy_choice_checks_both_lines_and_moving_recording(monkeypatch, height
         assert a is None and b is None
 
 
-@pytest.mark.parametrize("case", ["rabbit", "bones", "old", "gap", "frozen", "missed", "pending", "other_action"])
+@pytest.mark.parametrize("case", ["rabbit", "bones", "knight", "old", "gap", "frozen", "missed", "pending", "other_action"])
 def test_late_roll_story_interrupts_only_the_passive_wait_and_requires_new_frames(monkeypatch, case):
     from tasks.mirror import mirror
 
@@ -514,7 +521,7 @@ def test_late_roll_story_interrupts_only_the_passive_wait_and_requires_new_frame
     run.floor, run.progress_heartbeat, run.defense_for_solo = 4, None, False
     run.event_total_time = run.event_times = 0
     samples, waits, inputs, records = [], [], [], []
-    threshold = "22" if case == "bones" else "11"
+    threshold = {"bones": "22", "knight": "16"}.get(case, "11")
     score = "22" if case == "bones" else "16"
 
     def capture():
@@ -574,7 +581,7 @@ def test_late_roll_story_interrupts_only_the_passive_wait_and_requires_new_frame
     monkeypatch.setattr(mirror.event_handling, "new_roll_story", story)
     run.event_handling()
     assert len(waits) == (36 if case in {"old", "gap", "other_action"} else 3)
-    if case in {"rabbit", "bones"}:
+    if case in {"rabbit", "bones", "knight"}:
         assert inputs == [26, 37] and not records
     else:
         assert inputs == [26]
@@ -629,7 +636,8 @@ def test_refracted_check_requires_the_known_icon_layout_and_exact_second_read(mo
     assert Events.check_question(Image.fromarray(frame)) == ((prompt, pair, 1096) if case == "ok" else None)
 
 
-@pytest.mark.parametrize("case", ["rose", "short", "other", "frozen", "back", "changed", "pending", "extra"])
+@pytest.mark.parametrize("case", ["rose", "short", "other", "frozen", "back", "changed", "pending", "extra",
+                                  "knight", "knight_wrong", "knight_extra", "knight_pending", "knight_back"])
 def test_rose_prompt_follows_only_the_matching_narration(monkeypatch, case):
     from tasks.mirror import mirror
 
@@ -645,6 +653,12 @@ def test_rose_prompt_follows_only_the_matching_narration(monkeypatch, case):
 
     def page(_):
         n = len(samples)
+        if case.startswith("knight"):
+            if n <= 8:
+                return "骑士伸出手来，在她冰冷的触摸之下，难以忍受的悲伤如潮水般涌来。", "narration", 900+n
+            if case == "knight_wrong":
+                return "应该让谁上前？", "傲慢有利", 1100+n
+            return "哪位罪人能够获得骑士的加护？", "傲慢有利", n if case == "knight_back" else 1100+n
         if n <= 8:
             return ("另一段话。" if case == "other" else
                     "近看，那荆棘更为挣，更为锋利。" if case == "short" else
@@ -655,15 +669,15 @@ def test_rose_prompt_follows_only_the_matching_narration(monkeypatch, case):
 
     monkeypatch.setattr(mirror, "auto", SimpleNamespace(
         screenshot=object(), find_element=find, click_element=lambda name, **kw:
-        case == "extra" and name == "event/continue_assets.png" and len(samples) == 12,
+        case in ("extra", "knight_extra") and name == "event/continue_assets.png" and len(samples) == 12,
         mouse_to_blank=lambda **kw: None, mouse_click_blank=lambda **kw: clicks.append((len(samples), kw))))
     monkeypatch.setattr(mirror, "retry", lambda: samples.append(True))
     monkeypatch.setattr(mirror.cfg, "set_win_size", 1440)
     monkeypatch.setattr(mirror.event_handling, "check_question", page)
-    monkeypatch.setattr(mirror.event_handling, "pending_sinner_check", lambda _: case == "pending" and len(samples) > 8)
+    monkeypatch.setattr(mirror.event_handling, "pending_sinner_check", lambda _: case in ("pending", "knight_pending") and len(samples) > 8)
     monkeypatch.setattr(run, "_is_event_skip_button_active", lambda *a: False)
     run.event_handling()
-    expected = [8, 13] if case in {"rose", "short"} else [8]
+    expected = [8, 13] if case in {"rose", "short", "knight"} else [8]
     assert clicks == [(n, {"coordinate": (35, 315), "times": 1}) for n in expected]
 
 
@@ -707,3 +721,30 @@ def test_single_envy_requires_exact_independent_heading_and_live_clock(monkeypat
         assert len(reads) == 2
     else:
         assert pair == [None, None]
+
+
+@pytest.mark.parametrize("fault", ["ok", "question", "low", "wrong", "clock", "prompt", "short", "weak", "other"])
+def test_knight_check_needs_exact_question_affinity_and_story(monkeypatch, fault):
+    from module.ocr import ocr
+    prompt = "哪位罪人能够获得骑士的加护？"
+    lines = ["骑士伸出手来，在她冰冷的触摸之下，难以忍受的悲伤如潮水般涌", "来。"]
+    pair = "傲慢有利"
+    heading = [pair if fault != "wrong" else "暴食有利", prompt]
+    if fault == "question":
+        heading[1] = "哪位罪人能够获得加护？"
+    if fault == "prompt":
+        heading += ["购买"]
+    if fault == "short":
+        lines.pop()
+    if fault == "other":
+        lines[0] = "她将手伸向我们。"
+    def read(area):
+        if area.shape[1] == 860:
+            return SimpleNamespace(txts=heading, scores=[.92 if fault == "low" else .999] * len(heading))
+        return SimpleNamespace(txts=lines, scores=[.89 if fault == "weak" else .99] * len(lines))
+    monkeypatch.setattr(ocr, "run", read)
+    monkeypatch.setattr(Events, "intro_clock", lambda _: None if fault == "clock" else 2240)
+    frame = np.zeros((1440, 2560), np.uint8)
+    frame[207:504, 1450:2310] = 170
+    image = Image.fromarray(frame)
+    assert Events.check_question(image) == ((prompt, pair, 2240) if fault == "ok" else None)
