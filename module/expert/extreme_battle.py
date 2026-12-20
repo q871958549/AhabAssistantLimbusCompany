@@ -2597,6 +2597,19 @@ def _request_morositas(scale: float) -> bool:
     return False
 
 
+def _selection_buttons(frame: np.ndarray, scale: float) -> bool:
+    """An orange hit effect can put a false gear over a damage caption."""
+    gear = _detect_orange_gear_center(frame, scale)
+    if gear is None:
+        return False
+    crop = _battle_button_crop(frame, scale, gear)
+    if not crop.size:
+        return False
+    text = _default_ocr_text(crop)
+    return ("胜率" in text or any(k in text.upper() for k in ("START", "WIN RATE", "WINRATE"))
+            or ("伤害" in text and _fielded_bar(frame) is not None))
+
+
 def _detect_screen_phase(frame: np.ndarray | None, scale: float, *, check_victory_ocr: bool = True) -> str:
     from module.expert.screen_state import trial_status_layout
 
@@ -2607,18 +2620,8 @@ def _detect_screen_phase(frame: np.ndarray | None, scale: float, *, check_victor
         return "trial_status"
     h, w = frame.shape[:2]
 
-    # 仅当右下角有齿轮线索时才识读按钮。动画轮询未命中时跳过 OCR。
-    gear_pt = _detect_orange_gear_center(frame, scale)
-    if gear_pt is not None:
-        btn_crop = _battle_button_crop(frame, scale, gear_pt)
-        if btn_crop.size > 0:
-            txt_btn = _default_ocr_text(btn_crop)
-            if (
-                any(k in txt_btn.upper() for k in ("START", "WIN RATE", "WINRATE"))
-                or "胜率" in txt_btn
-                or "伤害" in txt_btn
-            ):
-                return "select"
+    if _selection_buttons(frame, scale):
+        return "select"
 
     if not check_victory_ocr:
         return "animating"
@@ -3778,6 +3781,14 @@ def run_extreme_battle(
             continue
         assigned_frame = frame
         wave_str, game_turn_str = _read_wave_turn(frame, scale)
+        # Playback may start between selection detection and the post-P
+        # capture. Do not manufacture slots from attack artwork or queue
+        # another Enter when both the HUD and the action bar disappeared.
+        if (turn_budget is not None and not wave_str and not game_turn_str
+                and _fielded_bar(frame) is None and not _selection_buttons(frame, scale)):
+            check_deadline()
+            log.info(f"[ExtremeBattle F{summary.floor}] 指派后未见回合、行动栏或选牌按钮，跳过提交")
+            continue
         reported_advance = False
         if game_turn_str:
             before = observed_turns.advances

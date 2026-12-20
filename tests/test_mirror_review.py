@@ -3479,3 +3479,45 @@ def test_failed_submit_callback_cannot_send_a_second_key(tracked_extreme, monkey
     with pytest.raises(TypeError, match="after input"):
         eb.run_extreme_battle(12, config=eb.ExtremeBattleConfig(enable_post_p_tactics=False))
     assert len(submitted) == 1
+
+
+@pytest.mark.parametrize("label,bar,expected", [
+    ("伤害 +10%", None, False), ("伤害", None, False), ("伤害", (1, 5), True), ("胜率", None, True),
+])
+def test_orange_damage_flash_is_not_a_start_gear(monkeypatch, label, bar, expected):
+    import numpy as np
+
+    from module.expert import extreme_battle as eb
+
+    image = np.zeros((1440, 2560, 3), np.uint8)
+    monkeypatch.setattr(eb, "_detect_orange_gear_center", lambda *_: (1886, 1249))
+    monkeypatch.setattr(eb, "_default_ocr_text", lambda *_: label)
+    monkeypatch.setattr(eb, "_fielded_bar", lambda *_: bar)
+    assert (eb._detect_screen_phase(image, 1., check_victory_ocr=False) == "select") == expected
+
+
+@pytest.mark.parametrize("case", ["playback", "masked", "solo", "legible", "no_controls"])
+def test_transition_during_assignment_cannot_submit_or_report_an_animation(tracked_extreme, monkeypatch, case):
+    import numpy as np
+
+    test = tracked_extreme
+    eb = test.eb
+    frame = np.zeros((1440, 2560, 3), np.uint8)
+    phases = iter(["select", "select", "victory"])
+    markers = iter([("1/3", "2") if case == "legible" else ("", ""), ("1/3", "3")])
+    progress = []
+    monkeypatch.setattr(eb, "_detect_screen_phase", lambda *a, **kw: next(phases))
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **kw: frame)
+    monkeypatch.setattr(eb, "_read_wave_turn", lambda *_: next(markers))
+    monkeypatch.setattr(eb, "_fielded_bar", lambda *_: (1, 5) if case == "solo" else None)
+    monkeypatch.setattr(eb, "_detect_orange_gear_center", lambda *_: None if case == "no_controls" else (1886, 1249))
+    monkeypatch.setattr(eb, "_default_ocr_text", lambda *a, **kw: "胜率 伤害" if case == "masked" else "18")
+    budget = cycle.BattleTimeBudget(test.clock.time())
+    result = eb.run_extreme_battle(
+        12, config=eb.ExtremeBattleConfig(enable_post_p_tactics=False), turn_budget=budget,
+        on_turn_progress=lambda *p: progress.append(p),
+    )
+    skip = case in ("playback", "no_controls")
+    assert test.actions == (["p", "p", "submit"] if skip else ["p", "submit", "p", "submit"])
+    assert len(progress) == len(result.turn_logs) == (1 if skip else 2)
+    assert result.outcome == "victory" and result.turn_logs[-1]["game_turn"] == "3"
