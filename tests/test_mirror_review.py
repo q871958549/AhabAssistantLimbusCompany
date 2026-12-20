@@ -338,6 +338,7 @@ def test_unverified_event_never_imports_another_segments_records(tmp_path, fault
 @pytest.mark.parametrize("case", [
     "ok", "direct", "different receipt", "wrong wave", "old turn", "no handoff", "other source", "other pack",
     "wrong team", "paid", "wrong floor", "no restart", "progress", "denial after landing", "other denial",
+    "early ok", "early missing", "early issue", "early started", "early late", "early other", "early changed",
     "active segment", "extra segment", "missing frame", "late frame", "wrong balance", "stale", "no credit",
 ])
 def test_pending_retry_links_only_a_proven_battle_across_one_read_only_denial(tmp_path, case):
@@ -402,7 +403,31 @@ def test_pending_retry_links_only_a_proven_battle_across_one_read_only_denial(tm
     if case in ("ok", "direct"):
         assert report.review_cycle(run, summary, reuse=True) == initial
         return
-    if case == "different receipt":
+    if case.startswith("early "):
+        (denied / "recover_battle_1.png").unlink()
+        declined = review.read_json(denied / "cycle_summary.json")
+        review.save_case(denied, declined, "a"*40, "stuck_battle_timeout:F13", 1)
+        record = denied / "review-case.json"
+        case_data = review.read_json(record)
+        if case == "early issue":
+            case_data["previous_issue"] = "stuck_battle_timeout:F12"
+        if case == "early other":
+            case_data["run"] = source.name
+        if case == "early started":
+            case_data["battles"] = [last]
+        review.write_json(record, case_data)
+        stamp(record, 749 if case == "early late" else 640)
+        stamp(denied / "cycle_review.json", 641)
+        if case == "early missing":
+            record.unlink()
+        if case in ("early ok", "early changed"):
+            assert report.review_cycle(run, summary, reuse=True)["linked_evidence"] == linked
+            if case == "early ok":
+                return
+            case_data["expected"] = "STARTING"
+            review.write_json(record, case_data)
+            stamp(record, 640)
+    elif case == "different receipt":
         (run / "recovery.json").unlink()
     elif case in ("wrong wave", "old turn", "other pack", "stale"):
         receipt.update({"wrong wave": dict(verified_hud=["WAVE 1/2", 2]), "old turn": dict(verified_hud=["WAVE 1/1", 4]),

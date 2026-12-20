@@ -537,6 +537,27 @@ def _quote_handoff(run, summary, prior):
     return dict(floor=original["floor"], skill_balance=original["skill_balance"], recovery_sec=receipt["recovery_sec"])
 
 
+def _early_denial(denied: Path, rejected: dict, floor: int, start: float, end: float) -> bool:
+    """Accounting only: playback can stop the first probe before any HUD crop is taken."""
+    from scripts.ops.mirror_review import replay_case
+
+    path = denied / "review-case.json"
+    review = denied / "cycle_review.json"
+    if not path.is_file() or not review.is_file():
+        return False
+    case, report = read_json(path), read_json(review)
+    return (start <= path.stat().st_mtime <= review.stat().st_mtime < end
+            and case.get("run") == report.get("run") == denied.name
+            and case.get("outcome") == report.get("outcome") == "recovery_denied"
+            and case.get("previous_issue") == f"stuck_battle_timeout:F{floor}"
+            and case.get("detail") == rejected["error_detail"]
+            and case.get("expected") == "STALLED" and case.get("prior_strikes") == 1
+            and case.get("battles") == [] and report.get("battle_samples") == 0
+            and report.get("elapsed_sec") == 0 and report.get("mode") == "endless_15f"
+            and report.get("team") == 2 and report.get("max_floor") is None
+            and re.fullmatch(r"[0-9a-f]{40}", str(case.get("commit"))) is not None and replay_case(case))
+
+
 def _retry_handoff(run, summary, prior):
     """Link a last-second retry only when two live HUD reads resolved the pending first turn."""
     from scripts.ops.mirror_recovery import RecoveryDenied, _previous_run, checkpoint
@@ -605,8 +626,14 @@ def _retry_handoff(run, summary, prior):
         return None
     timing = dict(floor=floor, pack=original["confirmed_pack"], recovery_sec=receipt["recovery_sec"])
     if denied:
-        shot = (denied / "recover_battle_1.png").stat().st_mtime
-        if not packet["timestamp"] <= shot <= (denied / "cycle_summary.json").stat().st_mtime < stamps[0]:
+        shot = denied / "recover_battle_1.png"
+        stop_time = (denied / "cycle_summary.json").stat().st_mtime
+        if not packet["timestamp"] <= stop_time < stamps[0]:
+            return None
+        if shot.exists():
+            if not packet["timestamp"] <= shot.stat().st_mtime <= stop_time:
+                return None
+        elif not _early_denial(denied, rejected, floor, stop_time, stamps[0]):
             return None
         timing["denied_run"] = denied.name
     return prior, timing
