@@ -1000,7 +1000,10 @@ class Mirror:
             if auto.take_screenshot() is None:
                 continue
 
-            retry()
+            # CONNECTING still exposes the previous start button. A timed-out
+            # retry leaves that frame in the cache, so dispatch nothing from it.
+            if retry() is False:
+                continue
 
             if cfg.floor_3_exit and self.floor >= 4:
                 if auto.click_element("mirror/road_in_mir/towindow&forfeit_confirm_assets.png"):
@@ -1170,7 +1173,8 @@ class Mirror:
                     "mirror/claim_reward/complete_mirror_100%_assets.png"
                 ):
                     break
-                retry()
+                if retry() is False:
+                    continue
                 # 楼层未知且本层尚未识别失败才尝试；失败后不再重试，等进入新的层（卡包页）再识别。
                 if self.floor == 0 and not self.floor_detect_failed:
                     self.floor = get_floor(self.floor)
@@ -1441,7 +1445,8 @@ class Mirror:
             if self._dismiss_battle_detail_drawer_if_present():
                 continue
             auto.mouse_click_blank()
-            retry()
+            if retry() is False:
+                continue
             main_loop_count -= 1
             if main_loop_count % 10 == 0:
                 log.debug(f"镜牢道中识别次数剩余{main_loop_count}次")

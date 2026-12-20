@@ -147,6 +147,41 @@ def test_victory_requires_a_second_stable_capture_and_bounds_rechecks(monkeypatc
         run._dismiss_battle_victory()
 
 
+@pytest.mark.parametrize("timeouts", [1, 3])
+def test_mirror_connection_timeout_cannot_redispatch_a_visible_start_button(monkeypatch, timeouts):
+    from tasks.mirror import mirror
+
+    class Ready(Exception):
+        pass
+
+    run = object.__new__(mirror.Mirror)
+    run.LOOP_COUNT, run.floor = 250, 5
+    captures, dispatches = [], []
+
+    def capture():
+        assert len(captures) <= timeouts
+        captures.append(len(captures) + 1)
+        return object()
+
+    def find(path, **kw):
+        # The real CONNECTING overlay still matches both team and start assets.
+        if not captures:
+            return False
+        dispatches.append(len(captures))
+        if len(captures) > timeouts:
+            raise Ready
+        pytest.fail(f"stale selection frame dispatched to {path}")
+
+    monkeypatch.setattr(mirror, "auto", SimpleNamespace(
+        take_screenshot=capture, find_element=find, click_element=find))
+    monkeypatch.setattr(mirror, "ImageUtils", SimpleNamespace(get_bbox=lambda _: (), load_image=lambda _: None))
+    monkeypatch.setattr(mirror, "retry", lambda: False if len(captures) <= timeouts else None)
+    monkeypatch.setattr(mirror, "cfg", SimpleNamespace(floor_3_exit=False))
+    with pytest.raises(Ready):
+        run.run()
+    assert dispatches == [timeouts + 1]
+
+
 @pytest.mark.parametrize("height", [1440, 1080, 720])
 def test_victory_main_loop_acknowledges_once_and_preserves_dungeon_claim(monkeypatch, height):
     import numpy as np
