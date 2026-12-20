@@ -4525,3 +4525,59 @@ def test_skill_four_to_three_quote_must_match_shelf_and_two_full_amounts(monkeyp
         txts=(next(reads),), scores=(.93 if case == "weak" else .99,)))
     assert (shop._skill_quote_error((title, 120), 1038 if case == "shelf" else 1039) is None) == (case == "ok")
     assert not clicks and not buttons
+
+
+@pytest.mark.parametrize("balance", [57, 109])
+@pytest.mark.parametrize("fault", [
+    "ok", "price", "wrong_balance", "discount", "dim", "arrow", "dash", "extra", "preview", "unreadable",
+    "reused", "missing", "header", "moved", "transition", "confirm", "bad_digit", "weak",
+])
+def test_shortfall_preview_separates_dark_minus_from_current_credit(monkeypatch, balance, fault):
+    mod, _, _, clicks, buttons, _ = _load_in_shop(monkeypatch)
+
+    def frame():
+        pixels = np.zeros((1440, 2560), np.uint8)
+        strip = pixels[130:280, 1800:2260]
+        wide = balance == 109
+        x, dash = (281, 320) if wide else (260, 297)
+        for pos, width in ([(190, 15), (212, 23), (242, 23)] if wide else [(194, 23), (222, 24)]):
+            strip[49:102, pos:pos+width] = 116
+        if fault == "bad_digit":
+            strip[:, 215:250] = 0
+        if fault != "arrow":
+            for i in range(21):
+                strip[65+i, x:x+21-2*abs(10-i)] = 207
+        if fault != "dash":
+            strip[76:82, dash:dash+14] = 43
+        for pos, width in ([(340, 14), (360, 14)] if wide else [(319, 22), (350, 22)]):
+            strip[50:102, pos:pos+width] = 196 if fault == "preview" else 45
+        if fault == "extra":
+            strip[50:102, 378:390] = 42
+        if fault == "dim":
+            strip[50:102, :270] = 42
+        if fault == "moved":
+            strip[:, :] = np.roll(strip, 12, axis=1)
+        return Image.fromarray(pixels)
+
+    before = balance + 60
+    quoted = Image.new("L", (2560, 1440))
+    first = frame()
+    last = first if fault == "reused" else first.copy()
+    if fault == "transition":
+        last.paste(0, (1995, 180, 2008, 207))
+    samples = [("quote", quoted), ("unreadable", first), ("confirm" if fault == "confirm" else "unreadable", last)]
+    monkeypatch.setattr(mod, "_positive_upgrade_fields", lambda *_: None if fault == "header" else ([(182, 49, 15, 53)],
+                        [(302, 49, 24, 53), (359, 49, 23, 53)]))
+    expected = [before, balance, balance, 120-balance, balance, 120-balance]
+    def read(_):
+        index = len(expected)
+        value = expected.pop(0)
+        if (index, fault) in {(6, "price"), (2, "wrong_balance"), (1, "discount")}:
+            value += 1
+        if fault == "missing":
+            return None
+        return SimpleNamespace(txts=(str(value),) if fault != "unreadable" else ("?", str(value)),
+                               scores=(.90 if fault == "weak" else .999,))
+    monkeypatch.setattr(mod.ocr, "run", read)
+    assert mod._delayed_upgrade_receipt(samples, before, 60) == (balance if fault == "ok" else None)
+    assert not clicks and not buttons

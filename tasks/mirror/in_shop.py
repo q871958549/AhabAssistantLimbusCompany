@@ -639,6 +639,46 @@ def _moved_upgrade_digits(quote: Image.Image, posted: Image.Image, before: int, 
     return actual[0][0][0], actual[0][-1][0] + actual[0][-1][2]
 
 
+def _shortfall_fields(strip, digits):
+    """Locate the dim minus and both following digits separately from the posted balance."""
+    import cv2
+
+    # The arrow and the sign both move right when the new balance has three digits.
+    wide = digits == 3
+    if digits not in (2, 3):
+        return None
+    field = strip[39:112, 181:402]
+    ink = (field >= 37).astype(np.uint8)
+    parts = sorted((int(x+181), int(y+39), int(w), int(h)) for x, y, w, h, area in
+                   cv2.connectedComponentsWithStats(ink)[2][1:] if area > 7)
+    if len(parts) != digits + 4:
+        return None
+    current, (ax, ay, aw, ah), (mx, my, mw, mh) = parts[:digits], parts[digits], parts[digits+1]
+    arrow = strip[ay:ay+ah, ax:ax+aw] >= 145
+    # The faint outline can precede the bright triangle by two pixels.
+    lit = np.flatnonzero(arrow.sum(axis=0) >= 2)
+    if not len(lit):
+        return None
+    arrow = arrow[:, lit[0]:lit[-1]+1]
+    if not 17 <= arrow.shape[1] <= 22:
+        return None
+    if (abs(ax-(281 if wide else 260)) > 2 or abs(ay-65) > 2 or not 18 <= aw <= 23 or not 19 <= ah <= 23
+            or not 165 <= arrow.sum() <= 260 or arrow[:, :4].mean() < .7 or arrow[:, -4:].mean() > .3):
+        return None
+    if (abs(mx-(320 if wide else 297)) > 2 or not 11 <= mw <= 16 or not 6 <= mh <= 13
+            or abs(my+mh/2-80) > 3 or not 65 <= (strip[my:my+mh, mx:mx+mw] >= 37).sum() <= 115
+            or strip[39:112, ax+aw:402].max() > 60):
+        return None
+    for x, y, w, h in [*current, *parts[-2:]]:
+        if (not 12 <= w <= 27 or abs(y-49) > 2 or not 49 <= h <= 55
+                or x < ax and not 95 <= strip[y:y+h, x:x+w].max() <= 130):
+            return None
+    if (not 12 <= ax - current[-1][0] - current[-1][2] <= 19 or not 5 <= parts[-2][0] - (mx+mw) <= 11
+            or any(not 2 <= b[0]-a[0]-a[2] <= 10 for group in (current, parts[-2:]) for a, b in zip(group, group[1:]))):
+        return None
+    return current[0][0], ax, parts[-2][0], parts[-1][0] + parts[-1][2]
+
+
 def _delayed_upgrade_receipt(samples: list[tuple[str, Image.Image | None]], before: int,
                              cost: int | None) -> int | None:
     """Read a completed debit only. The next preview never authorizes a second input."""
@@ -675,6 +715,23 @@ def _delayed_upgrade_receipt(samples: list[tuple[str, Image.Image | None]], befo
         for shot, margin, pad in ((first, 24, 18), (second, 18, 24)):
             current = shot.crop((left-7, margin, right+7, 150-margin))
             if not exact(ImageOps.expand(current, border=pad, fill=0), balance):
+                return None
+        return balance
+
+    if cost == 60 and 10 <= shortfall <= 99:
+        # A leading minus touching the OCR box was read as a digit. Require
+        # the physical sign separately, then read only the magnitude twice.
+        fields = _shortfall_fields(strip, len(str(balance)))
+        if not fields or not _positive_upgrade_fields(quote, (len(str(before)), len(str(balance)))):
+            return None
+        left, arrow, start, end = fields
+        if not exact(quote.crop((182, 35, 270, 118)), before) or not exact(quote.crop((302, 30, 395, 120)), balance):
+            return None
+        for shot, pad, y in ((first, 14, 34), (second, 18, 31)):
+            current = shot.crop((left-9, y-10, arrow-1, 160-y))
+            preview = shot.crop((start-5, y, end+7, 150-y)).point(lambda v: 255 if v > 36 else 0)
+            if (not exact(ImageOps.expand(current, border=pad, fill=0), balance)
+                    or not exact(ImageOps.expand(preview, border=pad, fill=0), shortfall)):
                 return None
         return balance
 
