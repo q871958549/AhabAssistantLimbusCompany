@@ -53,6 +53,8 @@ class EventHandling:
         ".........................",
     ))
     PAIRED_ICON_QUESTIONS = ("让哪位罪人追击？", "让谁来拥抱呢？", "应该让谁来安慰它？", "应该让谁阅读？")
+    # The localized Sloth glyph reads as 怠情 on both independent strips.
+    TRIPLE_QUESTION = ("应该让谁完成？", "怠情/色欲/傲慢有利")
     STEP_QUESTION = ("让哪位罪人上前？", "暴怒/色欲有利")
     SLOTH_ENVY_QUESTION = ("让哪位罪人上前？", "怠惰/嫉妒有利")
     HUNTER_LINES = ("套索精准地瞄准了我们。", "一瞬间，充满力量的套索向罪人们挥来。")
@@ -273,7 +275,7 @@ class EventHandling:
                 return cls._glare_question(result, frame, scale)
             if (question, affinity) in (
                 ("应该让谁完成？", "色欲/忧郁有利"), cls.WRATH_QUESTION,
-                ("应该让谁完成？", "暴食/忧郁有利"),
+                ("应该让谁完成？", "暴食/忧郁有利"), cls.TRIPLE_QUESTION,
             ):
                 # Same question as other events, different printed affinities.
                 # Check the two separate lines before reading each one again.
@@ -281,7 +283,8 @@ class EventHandling:
                 if (len(words) != 2 or boxes.shape != (2, 4, 2) or not np.isfinite(boxes).all()
                         or not .95 <= float(scores[1]) <= 1):
                     return None
-                if not .95 <= float(scores[0]) <= 1:
+                triple = (question, affinity) == cls.TRIPLE_QUESTION
+                if not (.90 if triple else .95) <= float(scores[0]) <= 1:
                     # On the 720p and 1080p captures the correct line scores
                     # .92-.94. Require the complete two-line card again at .95.
                     if ((question, affinity) != cls.WRATH_QUESTION or not .90 <= float(scores[0]) < .95
@@ -293,7 +296,8 @@ class EventHandling:
                             or not all(.95 <= float(v) <= 1 for v in card.scores)):
                         return None
                 bounds = np.column_stack((boxes.min(axis=1), boxes.max(axis=1))) / scale
-                if (np.max(np.abs(bounds - [[351, 68, 645, 115], [298, 161, 546, 202]])) > 12
+                line = [324, 69, 731, 114] if triple else [351, 68, 645, 115]
+                if (np.max(np.abs(bounds - [line, [298, 161, 546, 202]])) > 12
                         or cls._sinner_intro_pair(frame, scale, question, affinity) != affinity):
                     return None
                 clock = cls.intro_clock(screenshot)
@@ -721,11 +725,15 @@ class EventHandling:
                 return ""
             return str(result.txts[0]).strip().replace("?", "？")
 
+        triple = (question, affinity) == cls.TRIPLE_QUESTION
         paired_icons = question in cls.PAIRED_ICON_QUESTIONS or question == cls.STEP_QUESTION[0]
         # The flashing dot on this page can read as an extra O.
-        rec_box = (1176, 235, 1264, 324) if paired_icons else (1160, 244, 1270, 319)
+        rec_box = (1176, 235, 1264, 324) if paired_icons or triple else (1160, 244, 1270, 319)
         if label(rec_box) != "REC" or label((1630, 325, 2150, 460)) != question:
             return None
+        if triple:
+            # The ordinary two-name crop cuts off both ends of this line.
+            return affinity if label((1750, 230, 2228, 360)) == affinity else None
         pair_box = (1792, 238, 2120, 343) if paired_icons else (1785, 245, 2120, 349)
         if (question, affinity) in (cls.WRATH_QUESTION, ("应该让谁完成？", "暴食/忧郁有利")):
             # The standard crop includes a scanline that can turn 忧 into 优.

@@ -404,3 +404,44 @@ def test_wrath_lust_step_forward_needs_intact_question_and_moving_clock(monkeypa
         assert Events.question_advanced(a, b) == (fault == "ok")
     else:
         assert b is None
+
+
+@pytest.mark.parametrize("height", [720, 1080, 1440])
+@pytest.mark.parametrize("fault", ["ok", "moved", "covered", "button", "weak", "title", "truncated", "misread",
+                                   "mismatch", "no_rec", "low_strip", "shifted", "clock", "prompt", "extra"])
+def test_three_affinities_need_the_whole_line_and_recording(monkeypatch, height, fault):
+    from module.ocr import ocr
+
+    frame = np.zeros((1440, 2560), np.uint8)
+    frame[338:378, 1532:2242] = 90 if fault == "covered" else 176
+    if fault == "button":
+        frame[550:920, 1550:2210] = 151
+    image = Image.fromarray(frame).resize((round(2560*height/1440), height))
+    question, line = "应该让谁完成？", "怠情/色欲/傲慢有利"
+    words = [{"misread": "怠情/色饮/傲慢有利", "prompt": "购买"}.get(fault, line), question]
+    if fault == "extra":
+        words.insert(0, "未知")
+    boxes = np.array([[[324, 69], [731, 69], [731, 114], [324, 114]],
+                      [[298, 161], [546, 161], [546, 202], [298, 202]]], dtype=float)
+    if fault == "moved":
+        boxes[1] += 35
+    if fault == "shifted":
+        boxes[0, :, 0] -= 90
+    heading = SimpleNamespace(txts=words, scores=[.89 if fault == "weak" else .93, .98], boxes=boxes*height/1440)
+
+    def read(crop):
+        width = crop.shape[1]*1440/height
+        if abs(width-860) < 3:
+            return heading
+        if abs(width-520) < 3:
+            return _read("应该让谁去呢？" if fault == "title" else question)
+        if abs(width-478) < 3:
+            text = {"truncated": "怠情/色欲有利", "mismatch": "色欲/怠情/傲慢有利"}.get(fault, line)
+            return SimpleNamespace(txts=[text], scores=[.94 if fault == "low_strip" else .96])
+        if abs(width-88) < 3:
+            return _read("RE" if fault == "no_rec" else "REC")
+        return _read("")
+
+    monkeypatch.setattr(ocr, "run", read)
+    monkeypatch.setattr(Events, "intro_clock", staticmethod(lambda _: None if fault == "clock" else 2618))
+    assert Events.check_question(image) == ((question, line, 2618) if fault == "ok" else None)
