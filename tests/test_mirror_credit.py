@@ -1354,3 +1354,49 @@ def test_explicit_loss_is_only_evidence_for_checking_the_entrance(issue):
     if issue == "later":
         summary["battle_events"].append(dict(floor=12, stalled=False))
     assert rec.loss_candidate(summary) is (issue in ("ok", "after_stall"))
+
+
+@pytest.mark.parametrize("case", [
+    "ok", "wrong_number", "duplicate", "wrong_symbol", "modal", "wrong_size", "symbol_missing", "lost_digit",
+    "read_conflict", "read_empty", "strong", "no_anchor", "other_position", "four_digits", "extra_digit",
+])
+def test_farm_report_separates_only_a_verified_badge_from_three_digits(tmp_path, monkeypatch, case):
+    from PIL import ImageDraw
+
+    from module import ocr as ocr_module
+    from scripts.ops import mirror_recovery as recovery
+
+    amount = 1809 if case == "four_digits" else 809
+    path = tmp_path / "starlight_entry.png"
+    screen = _start({"wrong_number": "本803", "wrong_symbol": "余809"}.get(case, f"本{amount}"))
+    items = screen[0]
+    items[2]["score"] = .92 if case == "strong" else .766
+    if case == "duplicate":
+        items.append(dict(items[2]))
+    if case == "no_anchor":
+        items.pop(1)
+    if case == "other_position":
+        items[2]["cx"] += 65
+    if case == "modal":
+        items.append(dict(text="取消", cx=800, cy=1000, score=.99))
+    frame = Image.new("L", (2560, 1440))
+    draw = ImageDraw.Draw(frame)
+    if case != "symbol_missing":
+        draw.rectangle((1618, 78, 1652, 113), outline=154, width=2)
+    for x in [1664, 1684, 1704]:
+        if x != 1684 or case != "lost_digit":
+            draw.rectangle((x, 79, x+13, 112), fill=171)
+    if case == "extra_digit":
+        draw.rectangle((1725, 79, 1737, 112), fill=180)
+    if case == "wrong_size":
+        frame = frame.resize((1280, 720))
+    frame.save(path)
+    readings = iter(["809", {"read_conflict": "309", "read_empty": None}.get(case, "809")])
+    widths = []
+    monkeypatch.setattr(ocr_module, "ocr", SimpleNamespace(engine=object()))
+    monkeypatch.setattr(recovery, "upright_digits", lambda _, crop: widths.append(crop.shape[1]) or next(readings))
+    assert not credit._archived_opening(path, screen, amount)
+    assert not widths
+    assert credit._report_opening(path, screen, amount) is (case == "ok")
+    if case == "ok":
+        assert len(set(widths)) == 2

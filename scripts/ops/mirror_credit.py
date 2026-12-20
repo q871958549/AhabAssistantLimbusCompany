@@ -81,7 +81,7 @@ def _opening(screen, balance):
 _OWNED_CROPS = ((1560, 60, 1775, 125), (1608, 53, 1742, 131))
 
 
-def _owned_field_visible(path, screen, balance):
+def _owned_field_visible(path, screen, balance, *, report_icon=False):
     """Check the anchors and reject numeric conflicts before any cropped reads."""
     items, (width, height) = screen
     if (type(balance) is not int or not 100 <= balance <= 9999 or path.is_symlink()
@@ -96,6 +96,10 @@ def _owned_field_visible(path, screen, balance):
     if len(candidates) != 1:
         return False
     token = candidates[0]
+    if report_icon:
+        return (100 <= balance <= 999 and (width, height) == (2560, 1440)
+                and token.get("text") == f"本{balance}" and 0 < (token.get("score") or 0) < .85
+                and abs(token["cx"]-1669) <= 10 and abs(token["cy"]-98) <= 6)
     clean = str(token.get("text") or "").replace(" ", "").replace(",", "")
     return (_opening(screen, balance)
             or (0 < (token.get("score") or 0) < .85 and abs(token["cx"] * 2560 / width - 1667) <= 25
@@ -126,6 +130,41 @@ def _archived_opening(path, screen, balance):
         for box in _OWNED_CROPS:
             digits = image.crop(tuple(round(x * height / 1440) for x in box)).convert("RGB")
             if upright_digits(ocr.engine, np.asarray(digits)) != str(balance):
+                return False
+    return True
+
+
+def _report_opening(path, screen, balance):
+    """Reporting only. A star merged into 本809 needs both the artwork and two numeric reads."""
+    if _archived_opening(path, screen, balance):
+        return True
+    if not _owned_field_visible(path, screen, balance, report_icon=True):
+        return False
+
+    import cv2
+    import numpy as np
+
+    from module.ocr import ocr
+    from scripts.ops.mirror_recovery import upright_digits
+
+    with Image.open(path) as image:
+        if image.size != screen[1]:
+            return False
+        band = np.asarray(image.crop((1590, 60, 1745, 125)).convert("L"))
+        parts = sorted((x, y, w, h, area) for x, y, w, h, area in
+                       cv2.connectedComponentsWithStats((band > 120).astype(np.uint8))[2][1:] if area > 15)
+        if not parts:
+            return False
+        x, y, w, h, area = parts[0]
+        if (abs(x-28) > 2 or abs(y-18) > 2 or abs(w-35) > 2 or abs(h-36) > 2 or not 230 <= area <= 340):
+            return False
+        digits = [p for p in parts if p[0] >= x+w]
+        if len(digits) != 3 or any(abs(left-center) > 2 or abs(top-19) > 2 or not 9 <= width <= 17
+                                   or not 32 <= height <= 36
+                                   for (left, top, width, height, _), center in zip(digits, (74, 94, 114), strict=True)):
+            return False
+        for box in ((1560, 60, 1775, 125), (1647, 64, 1733, 125)):
+            if upright_digits(ocr.engine, np.asarray(image.crop(box).convert("RGB"))) != str(balance):
                 return False
     return True
 
@@ -1017,8 +1056,8 @@ def verified_farm_interval(run, following, window, state, *, save=False, earlier
         if read_json(cache) == proof:
             return interval
         entry, offer, award, *next_entries = map(_ocr, paths)
-        if not (_archived_opening(paths[0], entry, start)
-                and all(_archived_opening(p, frame, end) for p, frame in zip(paths[3:], next_entries, strict=True))
+        if not (_report_opening(paths[0], entry, start)
+                and all(_report_opening(p, frame, end) for p, frame in zip(paths[3:], next_entries, strict=True))
                 and _receipt_dialog(*award, pending_total=True)
                 and _field(offer, 994, 872, 90, 30) == "星芒"
                 and _field(offer, 994, 940, 90, 28) in (str(delta), f"{delta:+d}")
