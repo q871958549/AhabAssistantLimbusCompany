@@ -33,6 +33,7 @@ class EventHandling:
     STONE_QUESTION = ("谁来放下石头？", "怠惰/忧郁有利")
     WRATH_QUESTION = ("应该让谁上前？", "暴怒/忧郁有利")
     GIFT_QUESTION = "让哪位罪人带上礼物？"
+    POLE_QUESTION = ("让哪位罪人去把电线杆拔出来？", "傲慢/嫉妒有利")
     PRIDE_QUESTION = ("应该让谁去呢？", "傲慢/嫉妒有利")
     GLARE_QUESTION = ("应该让谁完成？", "暴食/嫉妒有利")
     # Coarse strokes of the three REC letters. In a near-white scene the
@@ -154,6 +155,8 @@ class EventHandling:
             affinity = str(words[-2]).strip()
             if any(k in "".join(map(str, words)) for k in ("确认", "是否", "取消", "放弃", "购买", "退出")):
                 return None
+            if question == cls.POLE_QUESTION[0]:
+                return cls._pole_question(result, frame, scale)
             if question == cls.STONE_QUESTION[0] and affinity in ("怠惰/忧郁有利", "怠情/忧郁有利"):
                 return cls._bright_question(result, frame, scale, cls.STONE_QUESTION)
             if question == cls.PRIDE_QUESTION[0] and affinity in ("业姿傲慢/嫉妒有利", "业姿傲慢/嫉炉有利"):
@@ -380,6 +383,51 @@ class EventHandling:
         if clock is None:
             return None
         return question, affinity, clock
+
+    @classmethod
+    def _pole_question(cls, reading: object, frame: np.ndarray, scale: float) -> tuple | None:
+        """The moon hides the running digits. Require the printed clock prefix and REC instead."""
+        from module.ocr import ocr
+
+        title, affinity = cls.POLE_QUESTION
+        # The pride icon can be a separate glyph at 1080p. The icon and
+        # its merged variants are never evidence for the actual affinity.
+        prefixes = {
+            ("姿傲慢/嫉妒有利",): [[273, 64, 647, 117]],
+            ("业", "姿傲慢/嫉妒有利"): [[233, 72, 292, 107], [269, 65, 647, 117]],
+            ("业傲慢/嫉炉有利",): [[226, 62, 648, 118]],
+            (affinity,): [[351, 68, 645, 115]],
+        }
+        lines = prefixes.get(tuple(reading.txts[:-1]))
+        boxes = np.asarray(getattr(reading, "boxes", None), dtype=float)
+        if (not lines or boxes.shape != (len(lines)+1, 4, 2) or not np.isfinite(boxes).all()
+                or not .85 <= float(reading.scores[-2]) <= 1 or not .95 <= float(reading.scores[-1]) <= 1
+                or not cls._lit_question_card(frame, scale)):
+            return None
+        bounds = np.column_stack((boxes.min(axis=1), boxes.max(axis=1))) / scale
+        if np.max(np.abs(bounds - [*lines, [165, 163, 681, 201]])) > 12:
+            return None
+
+        def crop(x1: int, y1: int, x2: int, y2: int) -> np.ndarray:
+            area = frame[round(y1*scale):round(y2*scale), round(x1*scale):round(x2*scale)]
+            if area.ndim == 3:
+                area = cv2.cvtColor(area, cv2.COLOR_RGB2GRAY)
+            return cv2.resize(area, (x2-x1, y2-y1))
+
+        def matches(area: np.ndarray, expected: str, confidence: float) -> bool:
+            line = ocr.run(area)
+            return (line.txts is not None and len(line.txts) == 1 and line.scores is not None
+                    and len(line.scores) == 1 and confidence <= float(line.scores[0]) <= 1
+                    and str(line.txts[0]).strip().replace("?", "？") == expected)
+
+        clock, rec = crop(152, 242, 265, 310), crop(1160, 244, 1270, 319)
+        if (min(clock.std(), rec.std()) < 20 or (crop(273, 242, 400, 322) > 215).mean() < .50
+                or not matches(crop(1560, 330, 2190, 455), title, .95)
+                or not matches(crop(1785, 245, 2120, 349), affinity, .85 if scale == .5 else .90)
+                or (scale == .5 and not matches(crop(1788, 248, 2110, 344), affinity, .89))
+                or not matches(clock, "00:00", .90) or not matches(rec, "REC", .95)):
+            return None
+        return title, affinity, (clock, rec)
 
     @classmethod
     def _bright_question(cls, reading, frame, scale, identity):
@@ -782,7 +830,7 @@ class EventHandling:
             return after > before
         return (previous[:2] in (("让谁去交谈？", "忧郁/傲慢有利"), cls.TEACHING_QUESTION, cls.HUNTER_QUESTION,
                                  cls.PRAYER_QUESTION, cls.SLOTH_ENVY_QUESTION, cls.GLARE_QUESTION,
-                                 cls.PRIDE_QUESTION, cls.STONE_QUESTION)
+                                 cls.PRIDE_QUESTION, cls.STONE_QUESTION, cls.POLE_QUESTION)
                 and cls._recording_changed(before, after))
 
     @staticmethod

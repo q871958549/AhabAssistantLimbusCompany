@@ -288,3 +288,74 @@ def test_snowy_timer_can_use_fresh_adjacent_frames_only(monkeypatch, case):
     target = {"first_missed": 9, "second_missed": 10}.get(case)
     assert clicks == ([(target, {"coordinate": (35, 315), "times": 1})] if target else [])
     assert len(reads) <= (2 if case in ("weak", "unrelated") else 4)
+
+
+@pytest.mark.parametrize("height", [1440, 1080, 720])
+@pytest.mark.parametrize("fault", [
+    "ok", "translated", "prompt", "weak", "split", "panel", "modal", "faded", "card_move",
+    "wrong_pair", "clock", "rec", "still", "one_area", "different", "weak_rec", "weak_pair",
+])
+def test_pole_question_requires_exact_text_and_both_recording_marks(monkeypatch, height, fault):
+    from module.ocr import ocr
+
+    title = "让哪位罪人去把电线杆拔出来？"
+    affinity = "傲慢/嫉妒有利"
+    frame = np.zeros((1440, 2560), np.uint8)
+    frame[207:504, 1450:2310] = 70 if fault == "faded" else 170
+    frame[242:322, 273:400] = 242
+    frame[240:310, 145:265] = np.tile(np.arange(120, dtype=np.uint8) + 35, (70, 1))
+    frame[244:319, 1160:1270] = np.tile(np.arange(110, dtype=np.uint8) + 55, (75, 1))
+    if fault == "panel":
+        frame[640:720, 1465:2010] = 162
+    labels = ["业傲慢/嫉炉有利" if height == 720 else "姿傲慢/嫉妒有利", title]
+    boxes = [[226 if height == 720 else 273, 64, 647, 117], [165, 163, 681, 201]]
+    if height == 1080:
+        labels.insert(0, "业")
+        boxes.insert(0, [233, 72, 292, 107])
+    if fault == "split":
+        labels.insert(0, "未知")
+        boxes.insert(0, [233, 72, 292, 107])
+    if fault == "card_move":
+        boxes[-1][0] += 48
+    if fault in ("translated", "modal"):
+        labels[-2] = "姿傲慢/色欲有利" if fault == "translated" else "是否确认"
+    coords = np.array([[[x, y], [r, y], [r, b], [x, b]] for x, y, r, b in boxes])
+    header = SimpleNamespace(txts=labels, scores=[.87]*(len(labels)-1)+[.81 if fault == "weak" else .98],
+                             boxes=coords*height/1440)
+
+    def recognize(crop):
+        h, w = np.asarray(crop).shape[:2]
+        if (h, w) == (round(504*height/1440)-round(207*height/1440),
+                      round(2310*height/1440)-round(1450*height/1440)):
+            return header
+        if w == 630:
+            return _read("应该让谁去呢？" if fault == "prompt" else title)
+        if w in (335, 322):
+            if fault == "weak_pair":
+                return SimpleNamespace(txts=(affinity,), scores=(.74,))
+            return _read("傲慢/色欲有利" if fault == "wrong_pair" else affinity)
+        if w == 113:
+            return _read("00:09" if fault == "clock" else "00:00")
+        if w == 110:
+            return SimpleNamespace(txts=("???",) if fault == "rec" else ("REC",),
+                                   scores=(.74 if fault == "weak_rec" else .99,))
+        return _read("")
+
+    monkeypatch.setattr(ocr, "run", recognize)
+
+    def read():
+        return Events.check_question(Image.fromarray(frame).resize((height*16//9, height)))
+
+    first = read()
+    if fault not in ("ok", "still", "one_area", "different"):
+        assert first is None
+        return
+    assert first[:2] == (title, affinity)
+    if fault != "still":
+        frame[240:310, 145:265] += 8
+    if fault not in ("still", "one_area"):
+        frame[244:319, 1160:1270] += 6
+    second = read()
+    if fault == "different":
+        second = (*Events.PRIDE_QUESTION, second[2])
+    assert Events.question_advanced(first, second) is (fault == "ok")
