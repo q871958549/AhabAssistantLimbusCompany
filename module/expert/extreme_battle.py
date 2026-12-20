@@ -3108,6 +3108,26 @@ def _click_winrate_and_start(
     return after_click is not None and remaining is None
 
 
+def _playback_without_bar(frame: np.ndarray, scale: float) -> bool:
+    """During an attack, the pause glyph replaces the selection arrow above the skills."""
+    from module.expert.screen_state import _get_template
+
+    if (not isinstance(frame, np.ndarray) or frame.dtype != np.uint8 or not .5 <= scale <= 1
+            or frame.shape != (round(1440*scale), round(2560*scale), 3)):
+        return False
+    # Orange chain links and hit effects can sit in the START search area.
+    # Check both lit strokes and their dark gap before matching the fixed HUD.
+    patch = frame[round(42*scale):round(121*scale), round(2322*scale):round(2398*scale)]
+    icon = cv2.resize(patch, (76, 79))
+    red = icon[18:43, :, 2]
+    if min(red[:, 23:30].mean(), red[:, 45:51].mean()) < 155 or red[:, 36:39].mean() > 35:
+        return False
+    template = _get_template("assets/images/default/share/battle/pause_assets.png")
+    return bool(template is not None and template.shape == (1440, 2560, 3)
+                and cv2.matchTemplate(icon, template[42:121, 2322:2398], cv2.TM_CCOEFF_NORMED)[0, 0] >= .90
+                and _fielded_bar(frame) is None and not _selection_buttons(frame, scale))
+
+
 def _submission_state(frame: np.ndarray | None, scale: float, *, verify_only: bool = False) -> str:
     """Only report a departure on an unobstructed frame. Never click through a drawer."""
     from module.expert.screen_state import trial_status_layout
@@ -3124,6 +3144,9 @@ def _submission_state(frame: np.ndarray | None, scale: float, *, verify_only: bo
         return "dim_controls"
     if _dim_five_controls(frame, scale):
         return "pending" if verify_only else "unverified"
+    if _playback_without_bar(frame, scale):
+        # Departure only. The next wave, turn and any E.G.O still need their own receipts.
+        return "departed"
     if verify_only:
         # After the last input we only need to check whether START vanished.
         # Do not consume the next phase or use missing button text as success.

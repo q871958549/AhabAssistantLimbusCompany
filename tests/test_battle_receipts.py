@@ -7,6 +7,7 @@ import pytest
 
 from module.expert import battle_receipts as receipts
 from module.expert import extreme_battle as eb
+from module.expert import screen_state as ss
 
 GOLDEN = Path(__file__).parent / "fixtures/golden"
 
@@ -273,3 +274,34 @@ def test_only_an_explicit_stable_preview_can_be_confirmed_once(monkeypatch, case
     ok = eb._equip_ego_on_slot(1044.4, 1., eb.ExtremeBattleConfig(), eb._CLASH_BREAK_EGO_KEYWORDS, True, diag)
     assert clicks == [target] * (2 if case in ("ok", "still_open", "transient") else 1)
     assert ok == diag["confirmed"] == (case == "ok")
+
+
+@pytest.mark.parametrize("scale", [1., .75, .5])
+@pytest.mark.parametrize("case", ["animation", "board", "dim", "missing", "one_bar", "moved", "drawer", "trial"])
+def test_pause_badge_disambiguates_orange_attack_effects_after_enter(monkeypatch, scale, case):
+
+    asset = ss._get_template("assets/images/default/share/battle/pause_assets.png")
+    frame = np.zeros((1440, 2560, 3), np.uint8)
+    x = 2300 if case == "moved" else 2322
+    frame[42:121, x:x+76] = asset[42:121, 2322:2398]
+    if case == "one_bar":
+        frame[55:112, 2360:2385] = 0
+    if case == "dim":
+        frame //= 2
+    if case == "missing":
+        monkeypatch.setattr(ss, "_get_template", lambda _: None)
+    frame[1315:1360, 1787:1837] = (12, 131, 239)
+    frame = cv2.resize(frame, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    inputs = []
+    monkeypatch.setattr(eb, "_fielded_bar", lambda _: (7, 9) if case == "board" else None)
+    monkeypatch.setattr(eb, "_dismiss_battle_detail_drawer_if_present", lambda *_: case == "drawer")
+    monkeypatch.setattr(ss, "trial_status_layout", lambda _: case == "trial")
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **kw: frame)
+    monkeypatch.setattr(eb, "_default_ocr_text", lambda _: "")
+    monkeypatch.setattr(eb.time, "sleep", lambda _: None)
+    monkeypatch.setattr(eb.auto.input_handler, "key_press", inputs.append)
+    monkeypatch.setattr(eb.auto, "mouse_click", lambda *xy: inputs.append(xy), raising=False)
+    assert eb._detect_orange_gear_center(frame, scale) is not None
+    assert eb._submit_battle_turn(scale, rescue_turn=("", "3")) is (case == "animation")
+    assert inputs == ["return"]
+    assert (eb._submission_state(frame, scale, verify_only=True) == "departed") is (case == "animation")
