@@ -2988,7 +2988,7 @@ def _click_winrate_and_start(
     click_winrate: bool = True,
 ) -> bool:
     """鼠标直点『胜率/伤害』并可选点『START 齿轮』，绕过 Focused Encounter 或 X11 失焦下的 P+Enter 死锁。
-    当 click_winrate=False 时，跳过胜率/伤害点击，直接点击 START 齿轮并回车，保护人工切链与 E.G.O 槽位。
+    当 click_winrate=False 时只尝试点击 START 齿轮，不追加回车。
     """
     from module.expert.screen_state import (
         _match_template_presence,
@@ -3301,7 +3301,7 @@ def _manual_chain_ready(scale: float) -> bool:
 
 
 def _retry_rescue_gear(first: np.ndarray, scale: float, marker: tuple[str, str]) -> None:
-    """Keep a selected heal or guard intact. No extra key or auto-assignment."""
+    """Retry only the original assignment. No extra key or auto-assignment."""
     from module.expert.screen_state import guided_winrate_target
 
     if not all(marker) or _read_wave_turn(first, scale) != marker:
@@ -3361,9 +3361,6 @@ def _submit_battle_turn(
     if final == "pending" and on_pending is not None and last_check is not None:
         on_pending(last_check)
     return final == "departed"
-
-
-_ORIG_SUBMIT_BATTLE_TURN = _submit_battle_turn
 
 
 def _record_pending_assignment(
@@ -4047,7 +4044,11 @@ def run_extreme_battle(
             if retry_assignment and (not assigned or not _manual_chain_ready(scale)):
                 submitted_fast = False
             else:
-                submitted_fast = _submit_battle_turn(scale, same_turn_streak=eff_streak)
+                # Even a rebuilt chain belongs to its original HUD. A new
+                # selection may already have appeared after the first Enter.
+                submitted_fast = _submit_battle_turn(
+                    scale, same_turn_streak=eff_streak, rescue_turn=(wave_str, game_turn_str),
+                )
             if submitted_fast is False:
                 submit_failed_streak += 1
                 if submit_failed_streak >= 4:
@@ -4691,25 +4692,19 @@ def run_extreme_battle(
         check_deadline()
         eff_streak = max(same_game_turn_streak, submit_failed_streak)
         pending = []
-        if _submit_battle_turn is _ORIG_SUBMIT_BATTLE_TURN:
-            trace = (not pending_recorded and ego_equipped and summary.floor >= 11 and turn_budget is not None
-                     and getattr(cfg, "experimental_record_keyframes", False)
-                     and callable(getattr(advisor, "record_stage", None)))
-            check_rejection = (ego_equipped and summary.floor >= 11 and turn_budget is not None
-                               and not wave_str and game_turn_str and not guide_clicked and frame is assigned_frame)
-            submitted = _submit_battle_turn(
-                scale, same_turn_streak=eff_streak, preserve_manual_chain=preserve_chain,
-                rescue_turn=(wave_str, game_turn_str) if ego_equipped or defense_fallbacks or inactive else None,
-                on_pending=pending.append if trace or check_rejection else None,
-            )
-            if trace and pending:
-                pending_recorded = True
-                _record_pending_assignment(advisor, summary.floor, summary.turn_logs[-1], assigned_frame, pending[-1])
-        else:
-            try:
-                submitted = _submit_battle_turn(scale, same_turn_streak=eff_streak, preserve_manual_chain=preserve_chain)
-            except TypeError:
-                submitted = _submit_battle_turn(scale, same_turn_streak=eff_streak)
+        trace = (not pending_recorded and ego_equipped and summary.floor >= 11 and turn_budget is not None
+                 and getattr(cfg, "experimental_record_keyframes", False)
+                 and callable(getattr(advisor, "record_stage", None)))
+        check_rejection = (ego_equipped and summary.floor >= 11 and turn_budget is not None
+                           and not wave_str and game_turn_str and not guide_clicked and frame is assigned_frame)
+        submitted = _submit_battle_turn(
+            scale, same_turn_streak=eff_streak, preserve_manual_chain=preserve_chain,
+            rescue_turn=(wave_str, game_turn_str),
+            on_pending=pending.append if trace or check_rejection else None,
+        )
+        if trace and pending:
+            pending_recorded = True
+            _record_pending_assignment(advisor, summary.floor, summary.turn_logs[-1], assigned_frame, pending[-1])
 
         if submitted is False:
             submit_failed_streak += 1

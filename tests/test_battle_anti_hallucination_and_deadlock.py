@@ -443,7 +443,7 @@ def test_proactive_ego_caches_non_heal_slots_across_turns(monkeypatch, replaceme
 
     monkeypatch.setattr(eb, "_safe_color_screenshot", lambda retries=5: dummy_frame)
     monkeypatch.setattr(eb, "_read_wave_turn", lambda _f, _s: ("1/1", str(turn_box["t"] + 1)))
-    monkeypatch.setattr(eb, "_submit_battle_turn", lambda _s, same_turn_streak=0: None)
+    monkeypatch.setattr(eb, "_submit_battle_turn", lambda _s, **kw: None)
     monkeypatch.setattr(eb.time, "sleep", lambda _s: None)
     monkeypatch.setattr(
         eb,

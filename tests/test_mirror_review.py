@@ -2012,10 +2012,12 @@ def tracked_extreme(tmp_path, monkeypatch):
     monkeypatch.setattr(eb, "detect_battle_columns_bgr", lambda *_a: [])
     monkeypatch.setattr(eb, "_click_winrate_and_start", lambda *a, **kw: True)
     monkeypatch.setattr(eb, "_manual_chain_ready", lambda *_a: True)
+    original_submit = eb._submit_battle_turn
     monkeypatch.setattr(eb, "_submit_battle_turn", lambda *a, **kw: actions.append("submit") or True)
     monkeypatch.setattr(mir, "battle", SimpleNamespace(fight=lambda **kw: pytest.fail("unexpected fallback")))
     cycle.watch_battles(mirror, events)
-    return SimpleNamespace(mirror=mirror, eb=eb, clock=clock, battle=mir.battle, actions=actions, events=events, shots=shots)
+    return SimpleNamespace(mirror=mirror, eb=eb, clock=clock, battle=mir.battle, actions=actions,
+                           events=events, shots=shots, original_submit=original_submit)
 
 
 @pytest.mark.parametrize("scale", [0.5, 1.0])
@@ -3084,7 +3086,6 @@ def test_rejected_ego_can_recover_wave_without_advancing_the_watchdog(tracked_ex
     monkeypatch.setattr(eb, "_ensure_ego_slot_chained", lambda *a, **kw: True)
     monkeypatch.setattr(eb.auto, "mouse_click", lambda *a: None, raising=False)
     monkeypatch.setattr(eb, "_submit_battle_turn", submit)
-    monkeypatch.setattr(eb, "_ORIG_SUBMIT_BATTLE_TURN", submit)
     budget = cycle.BattleTimeBudget(tracked_extreme.clock.time())
     budget.observe("1/1", "2", tracked_extreme.clock.time(), visible=7)
     result = eb.run_extreme_battle(11, config=eb.ExtremeBattleConfig(enable_post_p_tactics=False), turn_budget=budget)
@@ -3396,7 +3397,7 @@ def test_resolving_turn_persistent_dim_bar_can_still_rebuild(tracked_extreme, mo
     actions = []
     monkeypatch.setattr(eb, "_detect_screen_phase", lambda *a, **kw: next(phases))
     monkeypatch.setattr(eb, "_read_wave_turn", lambda *_: ("1/3", "1"))
-    monkeypatch.setattr(eb, "_submit_battle_turn", eb._ORIG_SUBMIT_BATTLE_TURN)
+    monkeypatch.setattr(eb, "_submit_battle_turn", tracked_extreme.original_submit)
     monkeypatch.setattr(eb, "_submission_state", lambda *a, **kw: next(states))
     monkeypatch.setattr(eb, "_click_winrate_and_start", lambda *a, **kw: actions.append(kw) or True)
     test.mirror._fight()
@@ -3405,3 +3406,76 @@ def test_resolving_turn_persistent_dim_bar_can_still_rebuild(tracked_extreme, mo
     assert test.mirror.progress_heartbeat.progress_seq == 0
     assert test.events[0]["verified_advances"] == 0
     assert test.events[0]["battle_restarts"] == 0
+
+
+@pytest.mark.parametrize("path", ["ordinary", "guard", "rebuilt"])
+@pytest.mark.parametrize("case", ["same", "next", "new_wave", "masked", "late_change", "source_masked"])
+def test_extreme_gear_only_retries_the_submitted_assignment(tracked_extreme, monkeypatch, path, case):
+    import numpy as np
+
+    from module.expert import screen_state as ss
+
+    eb = tracked_extreme.eb
+    retries = 2 if path == "rebuilt" else 0
+    phases = iter(["select"] * (retries + 1) + ["victory"])
+    source = ("", "4") if case == "source_masked" else ("1/2", "4")
+    seen = {"next": ("1/2", "5"), "new_wave": ("2/2", "4"), "masked": ("", "4")}.get(case, ("1/2", "4"))
+    board, after, fresh = [np.full((48, 64, 3), i, np.uint8) for i in range(3)]
+    gear = (1850, 1130)
+    clicks, reassignments = [], []
+
+    def capture(**kwargs):
+        if tracked_extreme.actions.count("return") <= retries:
+            return board
+        return fresh if after_seen else after
+
+    after_seen = []
+
+    def state(frame, scale, *, verify_only=False):
+        if frame is board:
+            return "pending" if verify_only else "dim_controls"
+        if frame is after:
+            after_seen.append(True)
+        return "departed" if verify_only else "select"
+
+    def read(frame, scale):
+        if frame is board:
+            return source
+        if frame is fresh and case == "late_change":
+            return ("1/2", "5")
+        return seen
+
+    monkeypatch.setattr(eb, "_detect_screen_phase", lambda *a, **kw: next(phases))
+    monkeypatch.setattr(eb, "_safe_color_screenshot", capture)
+    monkeypatch.setattr(eb, "_submission_state", state)
+    monkeypatch.setattr(eb, "_read_wave_turn", read)
+    monkeypatch.setattr(eb, "_submit_battle_turn", tracked_extreme.original_submit)
+    monkeypatch.setattr(eb, "_click_winrate_and_start", lambda *a, **kw: reassignments.append(kw) or True)
+    monkeypatch.setattr(eb, "_detect_orange_gear_center", lambda *a: gear)
+    monkeypatch.setattr(eb, "_unlit_retry_board", lambda *a: False)
+    monkeypatch.setattr(eb, "_inactive_full_bar", lambda *a: False)
+    monkeypatch.setattr(ss, "guided_winrate_target", lambda f: None)
+    monkeypatch.setattr(eb.auto, "mouse_click", lambda *p: clicks.append(p), raising=False)
+    result = eb.run_extreme_battle(12, config=eb.ExtremeBattleConfig(
+        combat_tier="guard" if path == "guard" else "extreme", enable_post_p_tactics=False,
+    ))
+    assert result.outcome == "victory"
+    assert bool(result.turn_logs[-1].get("retry_assignment")) == (path == "rebuilt" and bool(source[0]))
+    assert tracked_extreme.actions == ["p"] + ["return"] * (retries + 1)
+    assert reassignments == [dict(use_damage=i > 0, press_start=False) for i in range(retries)]
+    assert clicks == ([gear] if case == "same" else [])
+
+
+def test_failed_submit_callback_cannot_send_a_second_key(tracked_extreme, monkeypatch):
+    eb = tracked_extreme.eb
+    submitted = []
+
+    def submit(scale, **kw):
+        submitted.append(kw)
+        raise TypeError("error after input")
+
+    monkeypatch.setattr(eb, "_read_wave_turn", lambda *_: ("1/2", "4"))
+    monkeypatch.setattr(eb, "_submit_battle_turn", submit)
+    with pytest.raises(TypeError, match="after input"):
+        eb.run_extreme_battle(12, config=eb.ExtremeBattleConfig(enable_post_p_tactics=False))
+    assert len(submitted) == 1
