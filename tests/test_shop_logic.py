@@ -4527,7 +4527,7 @@ def test_skill_four_to_three_quote_must_match_shelf_and_two_full_amounts(monkeyp
     assert not clicks and not buttons
 
 
-@pytest.mark.parametrize("balance", [57, 109])
+@pytest.mark.parametrize("balance", [57, 109, 116])
 @pytest.mark.parametrize("fault", [
     "ok", "price", "wrong_balance", "discount", "dim", "arrow", "dash", "extra", "preview", "unreadable",
     "reused", "missing", "header", "moved", "transition", "confirm", "bad_digit", "weak",
@@ -4538,9 +4538,16 @@ def test_shortfall_preview_separates_dark_minus_from_current_credit(monkeypatch,
     def frame():
         pixels = np.zeros((1440, 2560), np.uint8)
         strip = pixels[130:280, 1800:2260]
-        wide = balance == 109
+        wide = balance >= 100
         x, dash = (281, 320) if wide else (260, 297)
-        for pos, width in ([(190, 15), (212, 23), (242, 23)] if wide else [(194, 23), (222, 24)]):
+        current = [(190, 15), (212, 23), (242, 23)] if wide else [(194, 23), (222, 24)]
+        remaining = [(340, 14), (360, 14)] if wide else [(319, 22), (350, 22)]
+        if balance == 116:
+            import cv2
+
+            current, remaining = [(200, 15), (220, 16), (241, 26)], [(342, 22)]
+            cv2.circle(strip, (149, 75), 34, 200, 3)
+        for pos, width in current:
             strip[49:102, pos:pos+width] = 116
         if fault == "bad_digit":
             strip[:, 215:250] = 0
@@ -4549,7 +4556,7 @@ def test_shortfall_preview_separates_dark_minus_from_current_credit(monkeypatch,
                 strip[65+i, x:x+21-2*abs(10-i)] = 207
         if fault != "dash":
             strip[76:82, dash:dash+14] = 43
-        for pos, width in ([(340, 14), (360, 14)] if wide else [(319, 22), (350, 22)]):
+        for pos, width in remaining:
             strip[50:102, pos:pos+width] = 196 if fault == "preview" else 45
         if fault == "extra":
             strip[50:102, 378:390] = 42
@@ -4568,7 +4575,8 @@ def test_shortfall_preview_separates_dark_minus_from_current_credit(monkeypatch,
     samples = [("quote", quoted), ("unreadable", first), ("confirm" if fault == "confirm" else "unreadable", last)]
     monkeypatch.setattr(mod, "_positive_upgrade_fields", lambda *_: None if fault == "header" else ([(182, 49, 15, 53)],
                         [(302, 49, 24, 53), (359, 49, 23, 53)]))
-    expected = [before, balance, balance, 120-balance, balance, 120-balance]
+    magnitude = 444 if balance == 116 else 120-balance
+    expected = [before, balance, balance, magnitude, balance, magnitude]
     def read(_):
         index = len(expected)
         value = expected.pop(0)

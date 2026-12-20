@@ -669,19 +669,30 @@ def _moved_upgrade_digits(quote: Image.Image, posted: Image.Image, before: int, 
     return actual[0][0][0], actual[0][-1][0] + actual[0][-1][2]
 
 
-def _shortfall_fields(strip, digits):
-    """Locate the dim minus and both following digits separately from the posted balance."""
+def _shortfall_fields(strip, digits, magnitude_digits=2):
+    """Separate the faint negative preview from the posted balance."""
     import cv2
 
     # The arrow and the sign both move right when the new balance has three digits.
     wide = digits == 3
     if digits not in (2, 3):
         return None
-    field = strip[39:112, 181:402]
+    start = 181
+    if magnitude_digits == 1:
+        # With 116 → -4 the currency ring reaches into the former digit
+        # crop. Verify the full ring and the clear gap before isolating it.
+        if not wide:
+            return None
+        coins = [x+w for x, y, w, h, area in cv2.connectedComponentsWithStats(
+            (strip >= 70).astype(np.uint8))[2][1:] if 68 <= w <= 76 and 68 <= h <= 76 and abs(y-39) <= 2]
+        if len(coins) != 1 or not 182 <= coins[0] <= 188 or np.any(strip[39:112, 190:197] >= 37):
+            return None
+        start = 190
+    field = strip[39:112, start:402]
     ink = (field >= 37).astype(np.uint8)
-    parts = sorted((int(x+181), int(y+39), int(w), int(h)) for x, y, w, h, area in
+    parts = sorted((int(x+start), int(y+39), int(w), int(h)) for x, y, w, h, area in
                    cv2.connectedComponentsWithStats(ink)[2][1:] if area > 7)
-    if len(parts) != digits + 4:
+    if len(parts) != digits + 2 + magnitude_digits:
         return None
     current, (ax, ay, aw, ah), (mx, my, mw, mh) = parts[:digits], parts[digits], parts[digits+1]
     arrow = strip[ay:ay+ah, ax:ax+aw] >= 145
@@ -699,14 +710,15 @@ def _shortfall_fields(strip, digits):
             or abs(my+mh/2-80) > 3 or not 65 <= (strip[my:my+mh, mx:mx+mw] >= 37).sum() <= 115
             or strip[39:112, ax+aw:402].max() > 60):
         return None
-    for x, y, w, h in [*current, *parts[-2:]]:
+    magnitude = parts[-magnitude_digits:]
+    for x, y, w, h in [*current, *magnitude]:
         if (not 12 <= w <= 27 or abs(y-49) > 2 or not 49 <= h <= 55
                 or x < ax and not 95 <= strip[y:y+h, x:x+w].max() <= 130):
             return None
-    if (not 12 <= ax - current[-1][0] - current[-1][2] <= 19 or not 5 <= parts[-2][0] - (mx+mw) <= 11
-            or any(not 2 <= b[0]-a[0]-a[2] <= 10 for group in (current, parts[-2:]) for a, b in zip(group, group[1:]))):
+    if (not 12 <= ax - current[-1][0] - current[-1][2] <= 19 or not 5 <= magnitude[0][0] - (mx+mw) <= 11
+            or any(not 2 <= b[0]-a[0]-a[2] <= 10 for group in (current, magnitude) for a, b in zip(group, group[1:]))):
         return None
-    return current[0][0], ax, parts[-2][0], parts[-1][0] + parts[-1][2]
+    return current[0][0], ax, magnitude[0][0], magnitude[-1][0] + magnitude[-1][2]
 
 
 def _delayed_upgrade_receipt(samples: list[tuple[str, Image.Image | None]], before: int,
@@ -748,10 +760,10 @@ def _delayed_upgrade_receipt(samples: list[tuple[str, Image.Image | None]], befo
                 return None
         return balance
 
-    if cost == 60 and 10 <= shortfall <= 99:
+    if cost == 60 and 1 <= shortfall <= 99:
         # A leading minus touching the OCR box was read as a digit. Require
         # the physical sign separately, then read only the magnitude twice.
-        fields = _shortfall_fields(strip, len(str(balance)))
+        fields = _shortfall_fields(strip, len(str(balance)), len(str(shortfall)))
         if not fields or not _positive_upgrade_fields(quote, (len(str(before)), len(str(balance)))):
             return None
         left, arrow, start, end = fields
@@ -759,9 +771,17 @@ def _delayed_upgrade_receipt(samples: list[tuple[str, Image.Image | None]], befo
             return None
         for shot, pad, y in ((first, 14, 34), (second, 18, 31)):
             current = shot.crop((left-9, y-10, arrow-1, 160-y))
-            preview = shot.crop((start-5, y, end+7, 150-y)).point(lambda v: 255 if v > 36 else 0)
+            left_pad, right_pad = (7, 8) if shortfall < 10 else (5, 7)
+            preview = shot.crop((start-left_pad, y, end+right_pad, 150-y))
+            preview = preview.point(lambda v: 255 if v > 36 else 0)
+            expected = shortfall
+            if shortfall < 10:
+                # Same technique as compact_skill_balance. The detector needs
+                # horizontal context after the sign was verified separately.
+                preview = Image.fromarray(np.tile(np.asarray(preview), 3))
+                expected = shortfall * 111
             if (not exact(ImageOps.expand(current, border=pad, fill=0), balance)
-                    or not exact(ImageOps.expand(preview, border=pad, fill=0), shortfall)):
+                    or not exact(ImageOps.expand(preview, border=pad, fill=0), expected)):
                 return None
         return balance
 
