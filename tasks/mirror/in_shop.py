@@ -585,6 +585,62 @@ def _upgrade_header(shot) -> tuple[int, int | None]:
     return current, current - preview
 
 
+def _negative_upgrade_receipt(samples: list[tuple[str, Image.Image | None]], before: int, cost: int) -> int | None:
+    """Read a completed debit only. A negative next-tier preview never authorizes a second input."""
+    if ([state for state, _ in samples] != ["quote", "unreadable", "unreadable"]
+            or type(before) is not int or type(cost) is not int or not 100 <= before <= 999
+            or len({id(frame) for _, frame in samples}) != 3
+            or any(getattr(frame, "size", None) != (2560, 1440) for _, frame in samples)):
+        return None
+    balance = before - cost
+    # The next tier costs twice the first on the observed 42/60/75 upgrades.
+    shortfall = 2*cost - balance
+    if not (10 <= balance <= 99 and 10 <= shortfall <= 99):
+        return None
+
+    quote, first, second = [frame.crop((1800, 130, 2260, 280)).convert("L") for _, frame in samples]
+    # The two post-confirmation headers must agree. In the observed cases
+    # the left digits are lit, followed by a bright arrow and a dim minus.
+    strip = np.asarray(first)
+    if not np.array_equal(strip, np.asarray(second)):
+        return None
+    arrow = strip[65:86, 260:288] >= 145
+    if not (150 <= arrow.sum() <= 255 and arrow[8:13].sum() > 70 and arrow[:, :11].sum() >= 70
+            and arrow[:, 19:].sum() < 55):
+        return None
+    minus = strip[70:92, 296:320] >= 37
+    if (not 65 <= minus.sum() <= 115 or (strip[40:110, 295:392] > 60).any()
+            or minus[:3].any() or minus[-3:].any()):
+        return None
+
+    # Reject truncated or extra digits even if OCR drops a glyph.
+    for field in (strip[40:110, 182:260] >= 80, strip[40:110, 319:392] >= 37):
+        spans = np.flatnonzero(np.diff(np.r_[0, field.any(axis=0).astype(int), 0]))
+        if len(spans) != 4:
+            return None
+        for left, right in spans.reshape(-1, 2):
+            if not (12 <= right-left <= 26 and 49 <= field[:, left:right].any(axis=1).sum() <= 55):
+                return None
+
+    def exact(crop: Image.Image, expected: int) -> bool:
+        try:
+            result = ocr.run(crop)
+            return (tuple(result.txts or ()) == (str(expected),) and len(result.scores or ()) == 1
+                    and .98 <= float(result.scores[0]) <= 1)
+        except (AttributeError, OSError, TypeError, ValueError, RuntimeError):
+            return False
+
+    if (not exact(quote.crop((182, 35, 270, 118)), before)
+            or not exact(quote.crop((302, 30, 395, 120)), balance)):
+        return None
+    for shot, box in ((first, (176, 20, 260, 130)), (second, (179, 27, 259, 123))):
+        current = ImageOps.expand(shot.crop(box), border=18, fill=0)
+        preview = shot.crop((290, 35, 382, 115)).point(lambda p: 255 if p > 36 else 0)
+        if not exact(current, balance) or not exact(preview, shortfall):
+            return None
+    return balance
+
+
 def _upgrade_center(tag, scale):
     return tuple(round(p - 58 * scale) for p in tag)
 
@@ -1236,6 +1292,10 @@ class Shop:
                         if after_cost == cur_cost - expected:
                             log.info("强化扣款已在下一帧核实，未重复提交")
             if self.endless_rich_shop:
+                if after_cost < 0 and (paid := _negative_upgrade_receipt(samples, cur_cost, expected)) is not None:
+                    self._record_debit("enhance", cur_cost, paid, quote=expected)
+                    log.info(f"强化扣款双帧核实，剩余 {paid}，下一级经费不足")
+                    return False
                 self._record_debit("enhance", cur_cost, after_cost, quote=expected, upgrade_samples=samples)
                 if after_cost < 0 or after_cost >= cur_cost or (expected is not None and cur_cost - after_cost != expected):
                     log.warning("强化后未确认扣款，停止重复操作")

@@ -4299,3 +4299,76 @@ def test_double_dotted_price_requires_intact_four_digits_and_clean_crops(monkeyp
         txts=(next(answers),), scores=(.80 if case == "weak" else .995,)))
     assert mod._four_digit_skill_balance(Image.fromarray(arr), 1287, 240) is (case == "ok")
     assert not clicks and not buttons
+
+
+@pytest.mark.parametrize("issue", ["ok", "arrow", "dash", "preview", "changed", "same_frame", "low",
+                                   "missing", "old", "after", "extra", "quote", "receipt", "modal",
+                                   "left_extra", "timeout", "second", "debt"])
+def test_negative_next_upgrade_verifies_only_the_finished_payment(monkeypatch, tmp_path, issue):
+    from scripts.ops.mirror_decisions import compact_decisions
+
+    mod, shop, auto, clicks, *_ = _load_in_shop(monkeypatch)
+    _track_shop(shop, auto, tmp_path, 111)
+    shop.endless_rich_shop = True
+    auto.find_map["mirror/shop/sort_button_assets.png"] = [(610, 115)]
+    auto.find_map["mirror/shop/power_up_assets.png"] = [(300, 350)]
+    confirm = (650, 410)
+    auto.find_map["mirror/shop/power_up_confirm_assets.png"] = [confirm, None, confirm if issue == "modal" else None]
+    monkeypatch.setattr(mod, "_is_selected_gift_maxed", lambda: False)
+    monkeypatch.setattr(mod, "_is_button_unaffordable", lambda *a, **kw: False)
+    monkeypatch.setattr(shop, "_read_cost_quiet", lambda **kw: pytest.fail("no shelf fallback"))
+
+    pixels = np.zeros((1440, 2560), np.uint8)
+    label = pixels[130:280, 1800:2260]
+    label[49:102, 197:220] = 116
+    label[49:102, 227:250] = 116
+    if issue != "arrow":
+        for i in range(21):
+            label[65+i, 266:287-2*abs(10-i)] = 207
+    if issue != "dash":
+        label[76:82, 304:318] = 43
+    label[50:102, 324:338] = 45
+    label[50:102, 346:369] = 45
+    if issue == "extra":
+        label[50:102, 376:386] = 45
+    if issue == "left_extra":
+        label[50:102, 178:193] = 110
+    if issue == "preview":
+        label[50:102, 324:369] = 190
+    first = Image.fromarray(pixels)
+    second = first if issue == "same_frame" else first.copy()
+    if issue == "changed":
+        second.paste(0, (1997, 179, 2020, 232))
+    before = Image.new("L", first.size, 210)
+    frames = [before, first, second]
+    reads = []
+
+    def capture(**kw):
+        auto.screenshot = frames[len(reads)]
+        return auto.screenshot
+
+    def header(shot):
+        reads.append(shot)
+        return (111, 42) if len(reads) == 1 else (-1, None)
+
+    def recognize(image):
+        i = len(crops)
+        if issue == "timeout":
+            raise RuntimeError("OCR timeout")
+        crops.append(image.size)
+        text = ["111", "69", "69", "15", "69", "15"][i]
+        if issue == "missing":
+            return SimpleNamespace(txts=None, scores=None)
+        key = ("old", "quote", "after", "debt", "second", "receipt")[i]
+        return SimpleNamespace(txts=("14" if issue == key else text,), scores=(.71 if issue == "low" else .999,))
+
+    crops = []
+    monkeypatch.setattr(auto, "take_screenshot", capture)
+    monkeypatch.setattr(mod, "_upgrade_header", header)
+    monkeypatch.setattr(mod.ocr, "run", recognize)
+    assert shop.ego_gift_to_power_up() is False
+    assert clicks == [(300, 350), confirm]
+    visit, = compact_decisions(tmp_path)[0]["shops"]
+    assert visit["unconfirmed"] == int(issue != "ok")
+    assert visit["enhance"]["spent"] == (42 if issue == "ok" else 0)
+    assert len(reads) <= 3
