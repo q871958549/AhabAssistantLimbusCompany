@@ -2273,7 +2273,7 @@ class Mirror:
             return True
 
     def _wait_for_event_transition(self, clock: int, scale: float, *, result: bool,
-                                   allow_hint: bool = True) -> tuple[str, str, int] | None:
+                                   allow_hint: bool = True, story=None) -> tuple[str, str, int] | None:
         """Return a page hint on a moving intro. This passive wait never sends input."""
         # One bounded wait per stage. The slowest observed REC advanced about
         # 0.14 seconds per real second. Leave early when the panel changes.
@@ -2293,6 +2293,12 @@ class Mirror:
                 new_clock = event_handling.intro_clock(auto.screenshot, result=result)
                 if new_clock is None or new_clock <= clock:
                     return
+                # On the rabbit and bone rolls REC keeps ticking after the
+                # story appears. End only the wait, never reuse this frame
+                # as either of the two confirmations required for input.
+                if (result and story and step in (2, 11, 23)
+                        and event_handling.new_roll_story(story[0], auto.screenshot, story[1])):
+                    return
                 # A question can appear while REC keeps moving. Reuse at most
                 # three clock samples instead of waiting out all 36 captures.
                 if (allow_hint and not result and step in (2, 11, 23)
@@ -2302,12 +2308,21 @@ class Mirror:
                         return page
                 clock = new_clock
 
-    def _record_intro_timeout(self, samples: list, extended: bool, phase: str) -> None:
-        """Only retain the final adjacent probe pair when normal recognition failed."""
+    def _record_intro_timeout(self, samples: list, extended: bool, phase: str, *, roll_source=None,
+                              continuous=False) -> None:
+        """Retain the last probe pair and, on a stuck story, the original roll for comparison."""
         record = getattr(getattr(self, "expert_advisor", None), "record_stage", None)
         if (not callable(record) or len(samples) != 2 or samples[0][0] + 1 != samples[1][0]
                 or samples[0][1] is samples[1][1]):
             return
+        if phase == "after_result" and roll_source is not None:
+            iteration, result, frame = roll_source
+            try:
+                record(f"mirror_roll_before_f{self.floor}",
+                       {"floor": self.floor, "iteration": iteration, "phase": phase, "continuous": continuous,
+                        "threshold": result[0], "score": result[1], "clock": result[2]}, screenshot=frame)
+            except (OSError, ValueError, RuntimeError) as exc:
+                log.warning(f"判定前帧未能保存，继续保留末尾画面 {exc}")
         for iteration, image in samples:
             try:
                 record(f"mirror_intro_timeout_f{self.floor}",
@@ -2384,6 +2399,7 @@ class Mirror:
         check_selected = False
         last_result = None
         result_advanced = False
+        roll_source = None
         story_roll = story_before = story_probe = story_iteration = None
         prior_question = None
         gift_probe = None
@@ -2582,6 +2598,7 @@ class Mirror:
                     if (not teaching and result[0] in ("11", "22") and type(result[2]) is int
                             and int(result[1]) >= int(result[0])):
                         story_roll, story_before, story_iteration = result, auto.screenshot, iteration
+                        roll_source = iteration, result, story_before
                     intro_samples.clear()
                     auto.mouse_click_blank(coordinate=(round(35 * scale), round(315 * scale)), times=1)
                     log.info("已复核判定结果和画面变化，推进结果页后重新识别")
@@ -2593,7 +2610,8 @@ class Mirror:
                 story_roll = story_before = None
             if story_roll:
                 story_iteration = iteration
-            if story_roll and loop_count in (19, 18, 12, 11, 6, 5, 4, 3, 2):
+            if story_roll and (loop_count in (19, 18, 12, 11, 6, 5, 4, 3, 2)
+                               or (extended_intro and loop_count in (14, 13))):
                 current = event_handling.completed_roll(auto.screenshot)
                 if (current and current[:2] == story_roll[:2] and type(current[2]) is int
                         and current[2] > story_roll[2] and not current[3]
@@ -2682,9 +2700,13 @@ class Mirror:
                     log.info("事件计时仍在前进，等待判定面板出现")
                     # Only a first page can use an early hint. A repeated line
                     # after advancing must not cut the next animation short.
-                    intro_hint = self._wait_for_event_transition(
-                        clock, scale, result=check_selected,
-                        allow_hint=not check_selected and advanced_page is None and page_budget > 0)
+                    if story_roll:
+                        self._wait_for_event_transition(clock, scale, result=True, allow_hint=False,
+                                                        story=(story_before, story_roll[0]))
+                    else:
+                        intro_hint = self._wait_for_event_transition(
+                            clock, scale, result=check_selected,
+                            allow_hint=not check_selected and advanced_page is None and page_budget > 0)
                     continue
             if loop_count % 3 == 0:
                 log.debug(f"事件处理识别次数剩余{loop_count}次")
@@ -2702,7 +2724,8 @@ class Mirror:
                     phase = "after_result" if result_advanced else "result"
                 else:
                     phase = "after_page" if advanced_page is not None else "intro"
-                self._record_intro_timeout(intro_samples, extended_intro, phase)
+                self._record_intro_timeout(intro_samples, extended_intro, phase, roll_source=roll_source,
+                                           continuous=story_roll is not None)
                 log.error("无法解决事件,尝试回到初始界面")
                 back_init_menu()
                 break

@@ -504,3 +504,83 @@ def test_fairy_choice_checks_both_lines_and_moving_recording(monkeypatch, height
         assert Events.question_advanced(a, b) == (issue == "moving")
     else:
         assert a is None and b is None
+
+
+@pytest.mark.parametrize("case", ["rabbit", "bones", "old", "gap", "frozen", "missed", "pending", "other_action"])
+def test_late_roll_story_interrupts_only_the_passive_wait_and_requires_new_frames(monkeypatch, case):
+    from tasks.mirror import mirror
+
+    run = object.__new__(mirror.Mirror)
+    run.floor, run.progress_heartbeat, run.defense_for_solo = 4, None, False
+    run.event_total_time = run.event_times = 0
+    samples, waits, inputs, records = [], [], [], []
+    threshold = "22" if case == "bones" else "11"
+    score = "22" if case == "bones" else "16"
+
+    def capture():
+        samples.append(len(samples) + 1)
+        controller.screenshot = Image.new("L", (8, 8), len(samples))
+        return True
+
+    def find(name, **kw):
+        if name == "event/skip_assets.png":
+            return (2264, 1296)
+        if name == "event/perform_the_check_feature_assets.png":
+            return len(samples) == 1
+        if name == "event/choices_assets.png":
+            return case == "gap" and len(samples) == 27
+        return False
+
+    def roll(image):
+        n = len(samples)
+        if n < 25 or (26 < n <= 32):
+            return None
+        if n > 32 and case == "frozen":
+            return threshold, score, 1674, False
+        if n > 32 and case == "missed":
+            return threshold, "15", 1600+n, False
+        return threshold, score, 1600+n, n <= 26
+
+    def story(before, now, value):
+        assert value == threshold and before.getpixel((0, 0)) == 26 and now is controller.screenshot
+        return len(samples) > 32 and case != "old"
+
+    def record(stage, metadata, screenshot):
+        records.append((stage, metadata, screenshot.getpixel((0, 0))))
+
+    def click(**kw):
+        assert kw == {"coordinate": (35, 315), "times": 1}
+        inputs.append(len(samples))
+
+    controller = SimpleNamespace(
+        find_element=find, sleep=waits.append, take_screenshot=capture,
+        click_element=lambda name, **kw: (case == "other_action" and len(samples) == 27
+                                          and name == "event/proceed_assets.png"),
+        mouse_to_blank=lambda **kw: None, mouse_click_blank=click)
+    run.expert_advisor = SimpleNamespace(record_stage=record)
+    monkeypatch.setattr(mirror, "auto", controller)
+    monkeypatch.setattr(mirror, "retry", capture)
+    monkeypatch.setattr(mirror, "back_init_menu", lambda: None)
+    monkeypatch.setattr(mirror.cfg, "set_win_size", 1440)
+    monkeypatch.setattr(run, "_late_event_transition", lambda _: len(inputs) == 2)
+    monkeypatch.setattr(run, "_is_event_skip_button_active", lambda *a: False)
+    monkeypatch.setattr(mirror.event_handling, "intro_clock", lambda *a, **kw: 1600+len(samples))
+    monkeypatch.setattr(mirror.event_handling, "decision_event_handling", lambda: True)
+    monkeypatch.setattr(mirror.event_handling, "pending_sinner_check",
+                        lambda _: case == "pending" and len(samples) > 32)
+    monkeypatch.setattr(mirror.event_handling, "check_continue_visible", lambda _: False)
+    monkeypatch.setattr(mirror.event_handling, "check_result_visible", lambda _: True)
+    monkeypatch.setattr(mirror.event_handling, "completed_roll", roll)
+    monkeypatch.setattr(mirror.event_handling, "new_roll_story", story)
+    run.event_handling()
+    assert len(waits) == (36 if case in {"old", "gap", "other_action"} else 3)
+    if case in {"rabbit", "bones"}:
+        assert inputs == [26, 37] and not records
+    else:
+        assert inputs == [26]
+        assert len(records) == 3
+        name, data, source = records[0]
+        assert name == "mirror_roll_before_f4" and source == data["iteration"] == 26
+        assert data["threshold"] == threshold and data["score"] == score and data["clock"] == 1626
+        assert data["continuous"] is (case not in {"gap", "other_action"})
+        assert [e[0] for e in records[1:]] == ["mirror_intro_timeout_f4"] * 2
