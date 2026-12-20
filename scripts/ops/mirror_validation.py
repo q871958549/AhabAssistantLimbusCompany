@@ -210,7 +210,7 @@ def _prior_rosters(summary, started, history):
 def _strategy(summary):
     """A rotation slot can run different formations and gift strategies across builds."""
     fields = {}
-    for name in ("farm_profile", "formation_number", "gift_systems", "starlight_preset"):
+    for name in ("farm_profile", "farm_policy", "formation_number", "gift_systems", "starlight_preset"):
         value = summary.get(name)
         if value is None:
             continue

@@ -552,11 +552,25 @@ class EventHandling:
         return (*identity, (timer.copy(), lamp.copy()))
 
     @staticmethod
+    def _needle_result(result) -> bool:
+        """The two short chirps have low OCR confidence. Require all five narration lines."""
+        lines, scores = result.txts, result.scores
+        if (lines is None or scores is None or len(lines) != 7 or len(scores) != 7
+                or any(not (.7 if i in (1, 5) else .92 if i == 6 else .95) <= float(v) <= 1
+                       for i, v in enumerate(scores))):
+            return False
+        actor = re.fullmatch(r"缝合刚一结束，那只鸡就扑进了罪人[【\[]([一-龥]{2,6})[】\]]的怀里，像是想表达感", lines[3])
+        return bool(actor and lines[0] == "动作虽然略显笨拙，但还是用规范的手法缝了起来。"
+                    and lines[1].strip('“”"') == "叽。" and lines[2] == "幸好，鸡似乎感觉不到缝针的痛楚。"
+                    and lines[4] == "激。" and lines[5].strip('“”"') == "叽叽！"
+                    and lines[6].replace("【", "[").replace("】", "]") == f"罪人[{actor[1]}]十分困惑。")
+
+    @staticmethod
     def new_roll_story(before, image, threshold: str) -> bool:
         """Check newly printed text, not the brightness of the old illustration."""
         from module.ocr import ocr
 
-        if (threshold not in ("11", "16", "22") or not isinstance(image, Image.Image)
+        if (threshold not in ("11", "14", "16", "22") or not isinstance(image, Image.Image)
                 or not isinstance(before, Image.Image) or before.size != image.size
                 or image.height < 720 or abs(image.width / image.height - 16/9) > .02):
             return False
@@ -572,7 +586,9 @@ class EventHandling:
         # A bright background outside the text used to veto the entire page.
         # Require new strokes across the line, including the second row for bones.
         strips = [(150, 673, 425, 713), (508, 673, 748, 713)]
-        if threshold == "22":
+        if threshold == "14":
+            strips = [(166, 762, 592, 799), (162, 806, 977, 846)]
+        elif threshold == "22":
             strips.append((180, 720, 1090, 760))
         elif threshold == "16":
             # Knight: the previous story also filled row one. Look at the
@@ -583,6 +599,8 @@ class EventHandling:
             if ink.mean() < .08 or (crop(before, *strip)[ink] < 120).mean() < .65:
                 return False
 
+        if threshold == "14":
+            return EventHandling._needle_result(ocr.run(crop(image, 129, 645, 1313, 1035)))
         # At 1080p the first two fragments can overlap by one character.
         if threshold == "22" and image.height == 1080:
             story = np.asarray(image.convert("L").resize((2560, 1440)).crop((129, 645, 1313, 876)))

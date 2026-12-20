@@ -16,6 +16,7 @@ from module.expert import DEFAULT_KB_PATH, ExpertEngine
 from module.expert.battle_telemetry import merge_battle
 from module.expert.gemini_coach import GeminiCoach
 from module.expert.health_gate import FloorHealthGate
+from module.expert.noir_route import costly_final_pack, goal_for, preboss_funds
 from module.expert.recorder import GameplayRecorder
 from module.expert.self_audit import (
     DEFAULT_LEARNED_MEMORY_PATH,
@@ -158,6 +159,7 @@ class MirrorExpertAdvisor:
         self.hard_mode = bool(hard_mode)
         self._engine = engine
         self._engine_failed = False
+        self.dual_farm = False
         self._recorder = recorder
         self.decision_ledger = None
         self.mass_revives: dict[tuple[int, str], int] = {}
@@ -346,6 +348,12 @@ class MirrorExpertAdvisor:
 
         if pick_count == 2:
             _best_trial_pair(result)
+        elif self.dual_farm and pick_count == 1 and self._dual_route() and 1 <= floor <= 4 and ranked_items:
+            from module.expert.hard_farm import prefer_material
+
+            adjusted = prefer_material(ranked_items, self.owned_gifts, noir=self.archetype == "charge")
+            if adjusted[0] != ranked_items[0]:
+                result.update(ranked=adjusted, recommended_index=adjusted[0]["index"], farm_choice="last_material")
 
         ranked = result.get("ranked") or []
         ordered_indices = [int(item["index"]) for item in ranked if 0 <= int(item["index"]) < len(cards)]
@@ -443,6 +451,18 @@ class MirrorExpertAdvisor:
                 for idx, name in enumerate(pack_names)
             ],
         }
+        if (self.dual_farm and hard_mode and self._dual_route() and 1 <= resolved_floor <= 5
+                and pack_rewards and len(pack_rewards) == len(pack_names) == len(legacy_weights) == 5
+                and secondary_reward_system == self.secondary_archetype):
+            from module.expert.gift_routes import missing_pack_materials
+
+            missing = missing_pack_materials(self.owned_gifts, pack_rewards, noir=self.archetype == "charge")
+            for i, names in enumerate(missing):
+                rule = self._lookup_pack_rule(pack_names[i])
+                if (names and legacy_weights[i] in (-5, 0) and rule and rule.get("lethal_unbreakable") is False
+                        and rule.get("min_safe_floor", 99) <= resolved_floor <= rule.get("max_safe_floor", 0)
+                        and rule["base_danger"] <= 10 and not self.watchdog.extra_pack_danger(pack_names[i])):
+                    request["candidates"][i]["reward_gifts"] = names
         try:
             decision = engine.rank_theme_packs(request)
         except Exception as exc:
@@ -514,7 +534,8 @@ class MirrorExpertAdvisor:
         # Break score ties only. A defeat on another floor or another
         # archetype, or a controller timeout, says nothing about this offer.
         recent: dict[str, str] = {}
-        if hard_mode and resolved_floor >= 11:
+        noir = hard_mode and self.archetype == "charge" and self.secondary_archetype == "tremor"
+        if hard_mode and (resolved_floor >= 11 or noir):
             for result in (getattr(self.watchdog, "memory", {}).get("extreme_battles") or []):
                 if (isinstance(result, dict) and result.get("floor") == resolved_floor
                         and result.get("archetype") == self.archetype and isinstance(result.get("pack_name"), str)
@@ -526,7 +547,8 @@ class MirrorExpertAdvisor:
             known = hard_mode and resolved_floor >= 6 and self._lookup_pack_base_danger(pack_names[idx]) is not None
             lost = recent.get(_battle_pack_title(pack_names[idx])) == "defeat"
             costly = forced_avoid and (lost or (resolved_floor, pack_names[idx]) in self.mass_revives)
-            return -score, costly, -legacy_weights[idx], not known, lost
+            return (-score, costly, -legacy_weights[idx],
+                    noir and (lost or costly_final_pack(resolved_floor, pack_names[idx])), not known, lost)
 
         def rank_key(pair):
             primary, secondary = priority[pair[1]]
@@ -641,13 +663,42 @@ class MirrorExpertAdvisor:
                 best_idx = idx
                 break
 
-        duration_note = {"duration_tiebreak": pack_names[timed_choice]} if timed_choice != best_idx else {}
+        # A free reroll also discards the whole offer. A verified route can keep
+        # a neutral page, but cannot undo a more specific existing safety decision.
+        target = {}
+        if (noir and resolved_floor >= 6 and preferred_threshold == 0 and max_legacy <= 0
+                and original == best_idx == retry_choice == timed_choice and not revive_cost
+                and len(pack_names) == len(legacy_weights) == 5 and not retry_risk
+                and (resolved_floor >= 11 or not self.watchdog.memory.get("needs_shop_revive"))):
+            funds = preboss_funds(self.decision_ledger, resolved_floor)
+            for score, idx in combined:
+                name = pack_names[idx]
+                key = resolved_floor, name
+                past = recent.get(_battle_pack_title(name))
+                if (legacy_weights[idx] != -5 or past == "defeat" or self.mass_revives.get(key)
+                        or self.pack_retries.get(key) or key in self.long_pack_floors or pack_names.count(name) != 1):
+                    continue
+                learned = self.watchdog.extra_pack_danger(name)
+                goal = goal_for(resolved_floor, name, self.owned_gifts, funds,
+                                self._lookup_pack_rule(name), learned, proven=past == "victory")
+                if (not goal or (self.watchdog.memory.get("needs_shop_revive")
+                                 and name not in ("仲春夜之梦2", "精灵童话"))):
+                    continue
+                # Prior penalties are shared by all teams. Apply a bounded part only
+                # to a funded recipe opportunity, without changing stored history.
+                adjusted = score + learned - min(6, learned / 10)
+                if adjusted < best_score or (not should_refresh and adjusted == best_score and idx != best_idx):
+                    continue
+                best_idx, best_score, should_refresh = idx, adjusted, False
+                target = dict(noir_goal=goal, pack_funds=funds, history_cost=learned)
+                break
+        duration_note = {"duration_tiebreak": pack_names[timed_choice]} if timed_choice != best_idx and not target else {}
         if self.decision_ledger is not None:
             self.decision_ledger.record(
                 resolved_floor, "pack", refresh=should_refresh, left=request["refreshes_left"],
                 candidate=str(pack_names[best_idx])[:48], missing=list(priority[best_idx]),
                 **({"core_offers": materials[best_idx]} if materials and materials[best_idx] else {}),
-                **duration_note,
+                **duration_note, **target,
                 alternatives=[str(name)[:48] for name in pack_names[:5]],
             )
         self.confirmed_pack = None
@@ -668,7 +719,7 @@ class MirrorExpertAdvisor:
                 "new_team_rewards": priority,
                 **({"core_offers": materials} if materials else {}),
                 **({"ingredient_tiebreak": pack_names[retry_choice]} if retry_choice != timed_choice else {}),
-                **duration_note,
+                **duration_note, **target,
                 "initial_revive_cost": revive_cost,
                 **({"retry_tiebreak": {"original": pack_names[original],
                     "retries": self.pack_retries[resolved_floor, pack_names[original]]}}
@@ -810,6 +861,10 @@ class MirrorExpertAdvisor:
             log.debug(f"Rust 路线规划失败（回退旧逻辑）: {exc}")
             return None
 
+        if self.dual_farm and self.hard_mode and self._dual_route() and resolved_floor <= 5:
+            from module.expert.hard_farm import short_route
+
+            decision = short_route(decision, nodes, cost=cost, alive=confirmed_alive)
         log.info(
             f"Rust 专家第 {resolved_floor} 层路线建议：首选节点「{decision.get('recommended_node_id')}」，"
             f"前瞻路径={decision.get('best_path')}"

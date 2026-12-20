@@ -748,3 +748,30 @@ def test_knight_check_needs_exact_question_affinity_and_story(monkeypatch, fault
     frame[207:504, 1450:2310] = 170
     image = Image.fromarray(frame)
     assert Events.check_question(image) == ((prompt, pair, 2240) if fault == "ok" else None)
+
+
+@pytest.mark.parametrize("case", ["ok", "missing", "stale", "other", "weak", "modal", "mismatch"])
+def test_needle_result_story_requires_full_new_page(monkeypatch, case):
+    from module.ocr import ocr
+    old = np.zeros((1440, 2560), dtype=np.uint8)
+    old[207:504, 1450:2310] = 170
+    new = old.copy()
+    new[675:980, 145:1140:2] = 200
+    lines = ["动作虽然略显笨拙，但还是用规范的手法缝了起来。", "“叽。", "幸好，鸡似乎感觉不到缝针的痛楚。",
+             "缝合刚一结束，那只鸡就扑进了罪人[格里高尔】的怀里，像是想表达感", "激。", "“叽叽！", "罪人[格里高尔]十分困惑。"]
+    if case == "stale":
+        old[:] = new
+    if case == "missing":
+        lines.pop()
+    if case == "modal":
+        lines.append("确认")
+    if case == "other":
+        lines[2] = "其他判定"
+    if case == "mismatch":
+        lines[-1] = "罪人[良秀]十分困惑。"
+    scores = [.99] * len(lines)
+    scores[1] = .71
+    if case == "weak":
+        scores[3] = .5
+    monkeypatch.setattr(ocr, "run", lambda _: SimpleNamespace(txts=lines, scores=scores))
+    assert Events.new_roll_story(Image.fromarray(old), Image.fromarray(new), "14") == (case == "ok")

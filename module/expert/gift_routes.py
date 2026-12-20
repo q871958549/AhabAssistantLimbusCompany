@@ -97,3 +97,42 @@ def missing_pack_materials(observed: list[str], offers: list[list[dict]], *, noi
                 and name in needed.get(offer.get("system"), ())})
         for lane in offers
     ]
+
+
+# Pack-specific two-piece recipes. Keep these separate from universal three-piece cores.
+# Only a live selection and an acquisition screen prove inventory and production.
+RERUN_PAIRS = {
+    "永动伺服电机": ("心脏反应模块", "义体关节伺服电机"),
+    "过度充能电池": ("生物发电电池", "血液结晶"),
+    "怀表：Type E": ("锈蚀的指针", "银色的表壳"),
+    "怀表：Type Y": ("蚀刻的指针", "褪色的表壳"),
+    "怀表：Type P": ("锈蚀的指针", "褪色的表壳"),
+    "怀表：Type L": ("蚀刻的指针", "银色的表壳"),
+    "自动式关节": ("义体关节伺服电机", "生物发电电池"),
+    "心动力宝石": ("心脏反应模块", "血液结晶"),
+}
+RERUN_TARGETS = {
+    "WARP快车谋杀案复刻": ("charge", "永动伺服电机"),
+    "时间杀人时间复刻": ("tremor", "怀表：Type E"),
+}
+
+
+def special_pairs(observed: list[str]) -> tuple[str, ...]:
+    """Reserve disjoint pairs in priority order without double counting consumed materials."""
+    seen = {g.strip().rstrip("+") for g in observed if isinstance(g, str)}
+    for result, pair in RERUN_PAIRS.items():
+        if result in seen:
+            seen.difference_update(pair)
+    planned = []
+    for result, pair in RERUN_PAIRS.items():
+        if result not in seen and seen.issuperset(pair):
+            planned.append(result)
+            seen.difference_update(pair)
+    return tuple(planned)
+
+
+def special_keyword(title: str, observed: list[str]) -> str | None:
+    route = RERUN_TARGETS.get(title)
+    if route and route[1] not in observed and route[1] not in special_pairs(observed):
+        return route[0]
+    return None

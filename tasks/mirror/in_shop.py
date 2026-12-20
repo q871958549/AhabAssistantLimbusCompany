@@ -314,9 +314,10 @@ def _is_button_unaffordable(
     max_cost: int = 999,
     reserve_after: int = 0,
     quoted_cost: int | None = None,
+    protect_reserve: bool = False,
 ) -> bool:
     """Return True if button region shows red text, insufficient text, or parsed price > remaining_money."""
-    protect_upgrades = reserve_after >= INFINITY_UPGRADE_RESERVE
+    protect_upgrades = reserve_after >= INFINITY_UPGRADE_RESERVE or protect_reserve
     if screenshot is None or not btn_pos:
         return protect_upgrades and (remaining_money is None or remaining_money < reserve_after + max_cost)
     width, height = screenshot.size
@@ -1279,6 +1280,8 @@ class Shop:
         advisor = getattr(self, "expert_advisor", None)
         ledger = getattr(advisor, "decision_ledger", None)
         remember = getattr(advisor, "record_acquired_gift", None)
+        if method == "normal" and name and "残片" not in name and "罪孽" not in name:
+            self._new_fusion_material = True
         log.info(f"合成回执：{name or '产物未核实'}")
         if ledger is not None and self._decision_floor is not None:
             ledger.record(self._decision_floor, "fusion_prompt", method=method, recipe=recipe, gift=name)
@@ -1334,6 +1337,19 @@ class Shop:
         value = _upgrade_header(auto.screenshot)[0]
         return value, "unreadable" if value < 0 else "read"
 
+    def _managed_farm(self) -> bool:
+        return (self.farm_hard and not self.hollow_farm and not self.endless_rich_shop
+                and getattr(getattr(self, "expert_advisor", None), "dual_farm", False) is True
+                and type(self._decision_floor) is int and 1 <= self._decision_floor <= 5
+                and self._charge_pair() and self.second_system_setting == 1)
+
+    def _farm_plan(self):
+        if not self._managed_farm():
+            return None
+        from module.expert.hard_farm import shop_plan
+
+        return shop_plan(self._decision_floor, self.expert_advisor.owned_gifts, noir=self._noir())
+
     def ego_gift_to_power_up(self):
         """Upgrade the currently selected gift at most twice (0 -> + -> ++), stopping cleanly on ++/dimmed/low Cost."""
         auto.model = "clam"
@@ -1366,7 +1382,7 @@ class Shop:
             if verified_balance is not None and (cur_cost != verified_balance or expected is None):
                 log.warning("第二次强化的起始余额或报价未核实，停止重复操作")
                 return False
-            if cur_cost < 0 and (self.endless_rich_shop or upgrade_panel):
+            if cur_cost < 0 and (self.endless_rich_shop or self._managed_farm() or upgrade_panel):
                 log.warning("强化页余额不明，停止本轮强化")
                 return False
             if _is_button_unaffordable(
@@ -1423,7 +1439,7 @@ class Shop:
             else:
                 after_cost, reason = self._upgrade_balance_after()
                 samples.append((reason, auto.screenshot))
-                if self.endless_rich_shop and after_cost < 0:
+                if (self.endless_rich_shop or self._managed_farm()) and after_cost < 0:
                     # A transition can hide the post-purchase balance. Read
                     # one more frame, never re-submit or replace a conflicting read.
                     previous = auto.screenshot
@@ -1437,7 +1453,7 @@ class Shop:
                         samples.append((reason, fresh))
                         if after_cost == cur_cost - expected:
                             log.info("强化扣款已在下一帧核实，未重复提交")
-            if self.endless_rich_shop:
+            if self.endless_rich_shop or self._managed_farm():
                 if after_cost < 0 and (paid := _delayed_upgrade_receipt(samples, cur_cost, expected)) is not None:
                     self._record_debit("enhance", cur_cost, paid, quote=expected)
                     log.info(f"强化扣款双帧核实，剩余 {paid}，不据此再次强化")
@@ -1479,6 +1495,7 @@ class Shop:
 
     def buy_gifts(self):
         scale = cfg.set_win_size / 1440
+        farm = self._farm_plan()
 
         def sort_points(points, threshold=40):
             """Sort detected shelf coordinates row-major and deduplicate close matches."""
@@ -1597,6 +1614,7 @@ class Shop:
                 min_cost=50,
                 max_cost=999,
                 reserve_after=reserve,
+                protect_reserve=bool(farm and reserve),
             ):
                 auto.mouse_click_blank(times=1)
                 auto.sleep(0.25)
@@ -1693,10 +1711,11 @@ class Shop:
                 return
             # Keep must-buys first. The no-refresh trial has only this shelf
             # to find poise and sinking before generic fusion fodder.
-            if endless_rich or hollow:
+            if endless_rich or hollow or farm:
                 _buy_team_gifts()
-            reserve = upgrade_reserve
-            if self.fuse_aggressive_switch or rich_floor:
+            # Off-keyword tier badges do not justify spending the last upgrade budget.
+            reserve = max(upgrade_reserve, MIN_BUY_AFTER_REFRESH if farm and not self.do_not_enhance else 0)
+            if not (farm and farm.fixed_only) and (self.fuse_aggressive_switch or rich_floor):
                 log.debug("开始购买高阶/强化素材")
                 if self.shopping_strategy is False or (
                     self.shopping_strategy and self.shopping_strategy_select in (1, 3, 4)
@@ -1731,8 +1750,11 @@ class Shop:
                             auto.sleep(0.55)
                             _attempt_purchase_selected(t_pos, "tier", need_retry=True, reserve=reserve)
 
-            if not (endless_rich or hollow):
+            if not (endless_rich or hollow or farm):
                 _buy_team_gifts()
+
+            if farm:
+                return
 
             if (
                 rich_floor
@@ -1791,7 +1813,7 @@ class Shop:
                   and self.second_system_action[1] and not self.shopping_strategy)
         dual_order = None
         roll_order = None
-        if ((endless_rich or (self.farm_hard and self._noir())) and self._charge_pair()
+        if ((endless_rich or farm or (self.farm_hard and self._noir())) and self._charge_pair()
                 and self.second_system_setting == 1 and self.second_system_action[1] and not self.shopping_strategy):
             from module.expert.gift_routes import confirmed_keyword_roll, keyword_order, refresh_order
 
@@ -1801,6 +1823,15 @@ class Shop:
             ledger = getattr(advisor, "decision_ledger", None)
             roll_order = refresh_order(observed, self._decision_floor, getattr(ledger, "last_keyword_target", None),
                                        noir=self._noir())
+            if endless_rich and self._noir():
+                from module.expert.gift_routes import special_keyword
+
+                selected = getattr(advisor, "confirmed_pack", None)
+                if selected and selected[0] == self._decision_floor:
+                    primary = special_keyword(selected[1], observed)
+                    if primary and primary in dual_order:
+                        dual_order = (primary, next(k for k in dual_order if k != primary))
+                        roll_order = dual_order
         upgrade_reserve = 0
         max_outer_passes = 16 if endless_rich else 10
         outer_passes = 0
@@ -1894,6 +1925,12 @@ class Shop:
                 normal_refresh_count < self.max_normal_refresh
                 or (normal_refresh_count < eff_norm_max and my_remaining_money >= 1000)
             )
+
+            if farm:
+                # Recompute after actual purchases. Extra funds never reopen a completed goal.
+                kw, normal = self._farm_plan().rolls
+                can_kw_refresh = can_kw_refresh and keyword_refresh_count < kw
+                can_norm_refresh = can_norm_refresh and normal_refresh_count < normal
 
             if my_remaining_money < 0:
                 log.warning("无法读取剩余金钱，跳过本次刷新")
@@ -2999,6 +3036,9 @@ class Shop:
             if self.fuse_system_gifts() is False:
                 return False
             auto.mouse_click_blank(times=1)
+        farm = self._farm_plan()
+        if farm and farm.fixed_only:
+            return
         # 激进合成
         if self.fuse_aggressive_switch and not self.only_system_fuse:
             log.debug("开始执行第一次激进合成")
@@ -3011,6 +3051,8 @@ class Shop:
                 log.debug("合成四级后跳过商店，执行最后一次升级饰品")
                 self.enhance_gifts()
             return
+        # A second aggressive pass only gains new inputs after a real normal fusion.
+        self._new_fusion_material = False
         # 普通合成
         if self.only_aggressive_fuse or self.only_system_fuse:
             pass
@@ -3022,7 +3064,8 @@ class Shop:
             auto.mouse_click_blank(times=1)
 
         # 再次激进合成
-        if self.fuse_aggressive_switch and self.fuse_IV is not True and not self.only_system_fuse:
+        if (self.fuse_aggressive_switch and self.fuse_IV is not True and not self.only_system_fuse
+                and (not (self.farm_hard or self.endless_rich_shop) or self._new_fusion_material)):
             log.debug("开始执行第二次激进合成")
             if self.enter_fuse() is False:
                 return False
@@ -3694,7 +3737,7 @@ class Shop:
                 and self.second_system_select not in enhance_targets
             ):
                 enhance_targets.append(self.second_system_select)
-            if self.second_system:
+            if self.second_system and not self._managed_farm():
                 for syn_sys in ("poise", "tremor"):
                     if syn_sys not in self.shop_sell_list and syn_sys not in enhance_targets:
                         enhance_targets.append(syn_sys)
@@ -3707,10 +3750,10 @@ class Shop:
                 ):
                     gifts = sorted(gifts, key=lambda x: (x[1], x[0]))
                     gifts = _filter_enhance_gift_scan_points(gifts, screen_size)
-                    if self.endless_rich_shop and len(gifts) > 1:
+                    if (self.endless_rich_shop or self._managed_farm()) and len(gifts) > 1:
                         gifts = _rank_upgrade_tags(auto.screenshot, gifts, my_scale)
                     for tag in gifts:
-                        if self.endless_rich_shop:
+                        if self.endless_rich_shop or self._managed_farm():
                             gift = _upgrade_target(auto.screenshot, tag, my_scale)
                         else:
                             gift = tag if not _is_enhance_card_unupgradable(auto.screenshot, tag, my_scale) else None
@@ -3729,9 +3772,9 @@ class Shop:
                             break
                         self.enhance_gifts_list.append(gift)
                         next_gift = False
-                        if self.endless_rich_shop:
+                        if self.endless_rich_shop or self._managed_farm():
                             break  # Re-read the shelf after each attempted enhancement.
-                if cost_exhausted or (self.endless_rich_shop and not next_gift):
+                if cost_exhausted or ((self.endless_rich_shop or self._managed_farm()) and not next_gift):
                     break
 
             if cost_exhausted:
@@ -3762,7 +3805,7 @@ class Shop:
                     continue
 
             if not next_gift:
-                if not self.endless_rich_shop:
+                if not (self.endless_rich_shop or self._managed_farm()):
                     break
                 stale_count = 0
                 continue
@@ -4082,8 +4125,8 @@ class Shop:
         ranks = self.sinner_team[:12]
         eligible = [ranks.index(rank) for rank in range(1, limit + 1) if ranks.count(rank) == 1]
         if self._noir():
-            # Ryoshu, Don, Yi Sang, Hong Lu. Keep the team's support and reserve skills.
-            return [idx for idx in (3, 2, 0, 5) if idx in eligible and ranks[idx] <= 7]
+            # Follow the verified deployment order, keeping support and reserve skills.
+            return [idx for idx in eligible if idx in (3, 2, 0, 5) and ranks[idx] <= 7]
         return eligible
 
     def id_skill_replacement(self, image_path, *, slot=0):
@@ -4116,6 +4159,9 @@ class Shop:
 
     def _skip_extra_skill_search(self, balance: int | None) -> bool:
         """Leave room for healing, a gift and a keyword roll after a paid shelf skill."""
+        if self._managed_farm():
+            # Only search after accounting for a core gift and an upgrade.
+            return type(balance) is not int or balance < SEARCH_ALLOWANCE + MIN_GIFT_PURCHASE_COST + MIN_BUY_AFTER_REFRESH
         if self.do_not_buy or not self.max_keyword_refresh or not self._reserve_for_frontline():
             return False
         row = self.expert_advisor.decision_ledger.floors[self._decision_floor]
@@ -4269,7 +4315,7 @@ class Shop:
                         ledger.record(layer, "fusion_prompt", method="system", recipe=recipe, gift=name)
                         self._resumed_charge = None
 
-                if self.skill_replacement and skill is False:
+                if self.skill_replacement and not skill and (heal or not self._managed_farm()):
                     self.replacement_skill()
                     skill = True
                     continue
@@ -4282,6 +4328,8 @@ class Shop:
                     hard_endless_shop = bool(getattr(advisor, "hard_mode", False)) and int(layer or 0) >= 6
                     if self.do_not_heal and not needs_revive and not hard_endless_shop:
                         heal = True
+                        if self._managed_farm() and self.skill_replacement and not skill:
+                            continue
                     else:
                         self.heal_sinner(always_check_revive=hard_endless_shop)
                         heal = True

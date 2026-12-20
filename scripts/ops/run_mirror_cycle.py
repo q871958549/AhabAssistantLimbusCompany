@@ -35,7 +35,7 @@ from scripts.ops.mirror_credit import capture_offer, confirmed_push_clear, farm_
 from scripts.ops.mirror_decisions import DecisionLedger, compact_decisions, recent_pack_history  # noqa: E402
 from scripts.ops.mirror_report import capture_delayed_total, capture_receipt, review_cycle  # noqa: E402
 from scripts.ops.mirror_state import read_json, write_json  # noqa: E402
-from scripts.ops.mirror_teams import farm_after  # noqa: E402
+from scripts.ops.mirror_teams import NOIR_LINE, farm_after, reorder_noir  # noqa: E402
 
 _STARLIGHT_BONUS_COSTS = (10, 10, 20, 20, 30, 30, 40, 40, 50, 60)
 _STARLIGHT_PRESETS: dict[str, list[int]] = {
@@ -329,6 +329,7 @@ def _try_capture_and_audit_team_code(
     kb_path: Path | None = None,
     capturer: Any = None,
     required_order: list[int] | None = None,
+    migrate_noir: bool = False,
 ) -> bool:
     """Read the selected loadout. A managed run must match its verified roster before updating it."""
     try:
@@ -355,10 +356,24 @@ def _try_capture_and_audit_team_code(
 
             known = load_roster(roster_path or DEFAULT_ROSTER_PATH).get("teams", {}).get(team_name)
             decoded = parse_team_code(code)
-            if (not decoded or not known or decoded["deployment_order"] != required_order
-                    or any(decoded[k] != known.get(k) for k in ("identities", "egos", "deployment_order"))):
+            if not decoded or not known:
                 return False
-            if team_number == 3 and not noir_frontline(decoded):
+            if team_number == 3:
+                if required_order != list(NOIR_LINE) or not noir_frontline(decoded):
+                    return False
+                apply = None
+                if migrate_noir:
+                    from functools import partial
+
+                    from tasks.teams.team_formation import change_noir_order
+                    apply = partial(change_noir_order, display=display)
+                code = reorder_noir(code, known, apply)
+                if not code:
+                    return False
+                if decoded["deployment_order"] != required_order:
+                    _emit("[TEAM_AUDIT] 黑派新顺位已在原编队读回，十二人格和 E.G.O 一致")
+            elif (decoded["deployment_order"] != required_order
+                  or any(decoded[k] != known.get(k) for k in ("identities", "egos", "deployment_order"))):
                 return False
         kb = GameKB.load(kb_path)
         try:
@@ -864,7 +879,7 @@ def _display_socket_path(display: str) -> Path:
 DEDICATED_BLEED_CHARGE_FORMATION = 2
 DEDICATED_CHARGE_TREMOR_FORMATION = 3
 DEDICATED_BLEED_CHARGE_ORDER = [6, 5, 8, 9, 11, 4, 1, 7, 12, 2, 10, 3]
-DEDICATED_CHARGE_TREMOR_ORDER = [4, 7, 2, 1, 11, 3, 6, 9, 5, 10, 12, 8]
+DEDICATED_CHARGE_TREMOR_ORDER = [NOIR_LINE.index(i) + 1 for i in range(1, 13)]
 
 
 def _configure_mirror_team(base_team: Any, team_num: int, mode: str, *, hollow: bool = False) -> Any:
@@ -917,6 +932,11 @@ def _configure_mirror_team(base_team: Any, team_num: int, mode: str, *, hollow: 
         team.skill_replacement_mode = 0  # S1 -> S3 only. Preserve S2.
         team.skill_replacement_select = 2
         team.defense_for_solo = False
+    if mode == "farm_hard" and not hollow:
+        team.aggressive_also_enhance = True
+        team.do_not_enhance = False
+        team.skill_replacement_mode = 0
+        team.skill_replacement_select = 2
     team.second_system_action = [1, 1, 1, 1]
     team.aggressive_save_systems = True
     return team
@@ -1375,6 +1395,9 @@ def _run_cycle(args: argparse.Namespace) -> int:
     m.shop.farm_hard = args.mode == "farm_hard"
     m.shop.endless_rich_shop = args.mode == "endless_15f"
     m.shop.hollow_farm = hollow
+    if m.shop.farm_hard and not hollow:
+        m.expert_advisor.dual_farm = True
+        profile["farm_policy"] = "dual-v2"
     m.expert_advisor.hollow_farm = hollow
     m.managed_formation = not hollow
     if not hollow and m.shop.second_system and m.shop.second_system_setting == 1:
@@ -1557,7 +1580,8 @@ def _run_cycle(args: argparse.Namespace) -> int:
         if ok and not hollow and (getattr(args, "capture_team_code", True) or args.mode in ("farm_hard", "endless_15f")):
             order = [team_setting.sinner_order.index(rank) + 1 for rank in range(1, 13)]
             if int(num) != team_setting.team_number or not _try_capture_and_audit_team_code(
-                    int(num), display=args.display, out_dir=out_dir, required_order=order):
+                    int(num), display=args.display, out_dir=out_dir, required_order=order,
+                    migrate_noir=(num == 3 and not (resume or args.resume_in_place or args.start_floor))):
                 raise recovery.RecoveryDenied("未核实原编队、出战顺序或 E.G.O，未提交队伍")
         return ok
 

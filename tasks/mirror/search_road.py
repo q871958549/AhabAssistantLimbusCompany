@@ -853,6 +853,19 @@ def _map_cost(digits):
 
 
 def _battle_resources(advisor, floor, frame, kind):
+    if (kind == "boss" and type(floor) is int and 5 <= floor <= 9 and getattr(advisor, "hard_mode", False)
+            and getattr(advisor, "archetype", None) == "charge"
+            and getattr(advisor, "secondary_archetype", None) == "tremor"
+            and getattr(frame, "size", None) == (2560, 1440)):
+        # Both boxes read the cost field on this map, never the adjacent star count.
+        try:
+            wide = _map_cost(auto.find_text_element("", my_crop=(2185, 45, 2310, 135), only_text=True))
+            tight = _map_cost(auto.find_text_element("", my_crop=(2198, 56, 2306, 128), only_text=True))
+            if wide is not None and wide == tight:
+                return {"pack_funds": wide}
+        except (TypeError, ValueError, RuntimeError) as exc:
+            log.debug(f"未核实末次地图经费，保留原选包策略 {exc}")
+        return {}
     if not getattr(advisor, "hollow_farm", False):
         return {}
     from tasks.mirror.hollow_farm import read_map_sins

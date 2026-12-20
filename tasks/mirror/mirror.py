@@ -2602,7 +2602,7 @@ class Mirror:
                         and not event_handling.pending_sinner_check(auto)
                         and auto.find_element("event/skip_assets.png", threshold=.81, model="clam")):
                     result_advanced = True
-                    if (not teaching and result[0] in ("11", "16", "22") and type(result[2]) is int
+                    if (not teaching and result[0] in ("11", "14", "16", "22") and type(result[2]) is int
                             and int(result[1]) >= int(result[0])):
                         story_roll, story_before, story_iteration = result, auto.screenshot, iteration
                         roll_source = iteration, result, story_before

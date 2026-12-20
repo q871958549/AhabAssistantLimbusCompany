@@ -598,7 +598,7 @@ def _save_load_code_diag() -> None:
 
 
 @begin_and_finish_time_log(task_name="加载编队码")
-def load_team_code_in_game(team_code: str) -> bool:
+def load_team_code_in_game(team_code: str, *, isolated_display: str | None = None) -> bool:
     """在游戏中加载编队码
 
     Args:
@@ -616,7 +616,7 @@ def load_team_code_in_game(team_code: str) -> bool:
         return False
 
     # 最多重试3次
-    max_retries = 3
+    max_retries = 1 if isolated_display else 3
     for _ in range(1, max_retries + 1):
         while auto.take_screenshot() is None:
             continue
@@ -647,7 +647,12 @@ def load_team_code_in_game(team_code: str) -> bool:
             _dismiss_team_code_modal()
             continue
 
-        auto.input_text(team_code)
+        if isolated_display:
+            if not _paste_isolated_code(team_code, isolated_display):
+                _dismiss_team_code_modal()
+                return False
+        else:
+            auto.input_text(team_code)
         sleep(0.5)
 
         for _ in range(3):
@@ -669,7 +674,7 @@ def load_team_code_in_game(team_code: str) -> bool:
 
     _save_load_code_diag()
     _dismiss_team_code_modal()
-    log.warning(f"加载编队码失败，已重试{max_retries}次: {team_code}")
+    log.warning(f"加载编队码失败，已尝试{max_retries}次")
     return False
 
 
@@ -1191,3 +1196,43 @@ def ensure_daily_team_formation(team_number: int) -> bool:
         log.info(f"检测到当前日常编队为空（0人出战），按{source_label}自动编队（共 {selected_total} 人）")
     team_formation(sinner_order, clear_first=clear_first)
     return True
+
+
+def _noir_header(display: str) -> bool:
+    if (not re.fullmatch(r":[2-9]", display) or os.getenv("AALC_ISOLATED_DISPLAY") != display
+            or not cfg.select_team_by_order or cfg.set_win_size != 1440
+            or auto.take_screenshot() is None or not auto.find_element("teams/identify_assets.png")
+            or not auto.find_element("teams/team_code_assets.png")):
+        return False
+    title = auto.find_text_element("", my_crop=(400, 210, 960, 290), only_text=True)
+    return isinstance(title, list) and "".join("".join(title).split()) == "编队#4"
+
+
+def _paste_isolated_code(code: str, display: str) -> bool:
+    """Never fall back to the desktop clipboard on a managed roster change."""
+    if (not re.fullmatch(r":[2-9]", display) or os.getenv("AALC_ISOLATED_DISPLAY") != display
+            or not shutil.which("xclip") or not auto.input_handler._window_is_ready()):
+        return False
+    try:
+        subprocess.run(["xclip", "-i", "-selection", "clipboard"], env={**os.environ, "DISPLAY": display},
+                       input=code.encode(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       timeout=2, check=True)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if _read_x11_clipboard(display) != code or not auto.input_handler._window_is_ready():
+        return False
+    auto.input_handler.backend.hotkey("ctrl", "v")
+    return True
+
+
+def change_noir_order(code: str, *, display: str) -> str | None:
+    """Called under the managed runner lock just after reading row three."""
+    if not all(_noir_header(display) for _ in range(2)):
+        return None
+    if not load_team_code_in_game(code, isolated_display=display):
+        return None
+    sleep(1)
+    if not _noir_header(display):
+        return None
+    fresh = capture_team_code_in_game(display=display)
+    return fresh if fresh and _noir_header(display) else None

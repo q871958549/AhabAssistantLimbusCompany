@@ -4492,7 +4492,7 @@ def test_noir_keeps_support_skills_and_both_keyword_materials(monkeypatch):
     shop.second_system = shop.aggressive_save_systems = True
     shop.second_system_action = [1] * 4
     assert shop._protected_keywords() == ("charge", "tremor")
-    assert shop._skill_sinner_indices() == [3, 2, 0, 5]
+    assert shop._skill_sinner_indices() == [2, 0, 3, 5]
     assert shop._reserve_for_frontline()
     shop.expert_advisor.owned_gifts = ["第一类永动机", "暴雨"]
     assert not shop._reserve_for_frontline()
@@ -4581,3 +4581,68 @@ def test_shortfall_preview_separates_dark_minus_from_current_credit(monkeypatch,
     monkeypatch.setattr(mod.ocr, "run", read)
     assert mod._delayed_upgrade_receipt(samples, before, 60) == (balance if fault == "ok" else None)
     assert not clicks and not buttons
+
+
+@pytest.mark.parametrize("receipt,expected", [(None, 1), ("残片", 1), ("金瓮", 2)])
+def test_noir_avoids_unchanged_second_fusion(monkeypatch, receipt, expected):
+    _, shop, auto, *_ = _load_in_shop(monkeypatch)
+    _early_dual_shop(shop, 14)
+    shop.system, shop.second_system, shop.second_system_select = "charge", True, "tremor"
+    shop.fuse_switch = shop.fuse_aggressive_switch = True
+    shop.only_system_fuse = shop.only_aggressive_fuse = shop.do_not_system_fuse = shop.fuse_IV = False
+    attempts = []
+    shop.enter_fuse = lambda: True
+    shop.fuse_system_gifts = lambda: True
+    shop.fuse_useless_gifts_aggressive = lambda: attempts.append("aggressive")
+    def regular():
+        if receipt:
+            shop._remember_fusion(receipt, "normal", None)
+    shop.fuse_useless_gifts = regular
+    shop.expert_advisor.decision_ledger = None
+    shop.fuse_gift()
+    assert len(attempts) == expected
+
+
+def _managed_farm(shop, floor, gifts):
+    _early_dual_shop(shop, floor)
+    shop.farm_hard = shop.second_system = True
+    shop.second_system_action = [1, 1, 1, 1]
+    shop.endless_rich_shop = shop.hollow_farm = shop.shopping_strategy = False
+    shop.expert_advisor.dual_farm = True
+    shop.expert_advisor.owned_gifts = gifts
+    shop.system, shop.second_system_select = "bleed", "charge"
+    shop.fuse_aggressive_switch = shop.fuse_switch = True
+    shop.only_aggressive_fuse = shop.only_system_fuse = shop.do_not_system_fuse = False
+
+
+def test_last_farm_store_runs_fixed_recipes_only(monkeypatch):
+    _, shop, *_ = _load_in_shop(monkeypatch)
+    _managed_farm(shop, 5, [])
+    actions = []
+    shop.enter_fuse = lambda: True
+    shop.fuse_system_gifts = lambda: actions.append("recipe")
+    shop.fuse_useless_gifts_aggressive = lambda: actions.append("random")
+    shop.fuse_useless_gifts = lambda: actions.append("normal")
+    shop.fuse_gift()
+    assert actions == ["recipe"]
+    assert shop._skip_extra_skill_search(300)
+    assert not shop._skip_extra_skill_search(650)
+
+
+def test_wealth_does_not_trigger_blind_fifth_floor_rolls(monkeypatch):
+    mod, shop, auto, *_ = _load_in_shop(monkeypatch)
+    _managed_farm(shop, 5, ["血雾", "第一类永动机"])
+    shop.skill_replacement = False
+    shop.max_keyword_refresh, shop.max_normal_refresh = 1, 2
+    auto.screenshot = _make_shelf_img(draw_arrow=False, fill=200)
+    seen = []
+    original = auto.find_element
+    def find(name, *args, **kwargs):
+        seen.append(name)
+        return original(name,*args,**kwargs)
+    monkeypatch.setattr(auto, "find_element", find)
+    monkeypatch.setattr(shop, "_get_cost", lambda **kw: 2000)
+    shop.buy_gifts()
+    assert not [s for s in seen if "refresh" in s or "level_III_to_buy" in s]
+    assert any("shop_bleed" in s for s in seen)
+    assert any("shop_charge" in s for s in seen)
