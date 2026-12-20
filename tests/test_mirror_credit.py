@@ -1214,7 +1214,8 @@ def test_offer_observer_uses_the_same_frame_and_no_extra_input(monkeypatch, tmp_
     "no_return", "replayed", "receipt", "modal", "no_mvp", "no_retry_log", "other_floor",
     "pending_total", "live_change", "wrong_first_balance", "wrong_opening", "edited", "new_runner",
 ])
-def test_paid_defeat_only_grants_empty_menu_check(tmp_path, monkeypatch, fault):
+@pytest.mark.parametrize("explicit", [False, True])
+def test_paid_defeat_only_grants_empty_menu_check(tmp_path, monkeypatch, fault, explicit):
     import json
     import time
 
@@ -1229,6 +1230,8 @@ def test_paid_defeat_only_grants_empty_menu_check(tmp_path, monkeypatch, fault):
                  attempt_advances=4, verified_advances=7, last_wave_turn=[1, 1, 5],
                  last_advance_age_sec=31, deadline_reached=fault == "timeout",
                  hard_limit_remaining_sec=-1 if fault == "invalid_clock" else 953, deadline_kind=None)
+    if explicit:
+        event.update(stalled=False, outcome="defeat")
     summary = dict(mode="endless_15f", team=1 if fault == "other_party" else 2, starlight_preset="full_3",
                    max_floor=15 if fault == "clear" else 14, gift_systems=["bleed", "charge"], opening_cost=930,
                    start_floor=0, modules_before=108, modules_after=108 if fault == "no_debit" else 103,
@@ -1308,3 +1311,45 @@ def test_paid_defeat_only_grants_empty_menu_check(tmp_path, monkeypatch, fault):
     menu["ocr_items"][-1]["text"] = "20"
     with pytest.raises(rec.RecoveryDenied):
         rec.check_empty_entrance(checked, menu)
+
+
+@pytest.mark.parametrize("issue", ["ok", "after_stall", "missing", "budget", "exit", "debit", "deadline",
+                                   "wrong_floor", "running", "aborted", "other", "no_turn", "wrong_team", "later"])
+def test_explicit_loss_is_only_evidence_for_checking_the_entrance(issue):
+    from scripts.ops import mirror_recovery as rec
+
+    event = dict(floor=12, outcome="defeat", stalled=False, battle_restarts=0, last_restart_from=None,
+                 deadline_reached=False, fallback_recovered=False, exit_scene=None, verified_advances=3,
+                 attempt_advances=3, last_wave_turn=[1, 1, 4], last_advance_age_sec=32.5,
+                 hard_limit_remaining_sec=338, deadline_kind=None)
+    summary = dict(mode="endless_15f", team=2, starlight_preset="full_3", max_floor=12, modules_before=94,
+                   modules_after=94, entry_starlight=1311, starlight_after=None, error_detail="",
+                   telemetry=dict(defeats=1, hopeless_aborts=0), outcome="hopeless_forfeit_failed",
+                   battle_events=[event])
+    if issue in ("after_stall", "budget", "deadline", "wrong_floor"):
+        summary["battle_events"].insert(0, dict(floor=12, stalled=True))
+    if issue == "missing":
+        del event["outcome"]
+    if issue == "budget":
+        event["attempt_advances"] = 8
+    if issue == "exit":
+        event["exit_scene"] = "mirror_map"
+    if issue == "debit":
+        summary["modules_after"] = 89
+    if issue == "deadline":
+        event.update(deadline_kind="hard_limit", deadline_reached=True, hard_limit_remaining_sec=0)
+    if issue == "wrong_floor":
+        event["floor"] = 11
+    if issue == "running":
+        summary["outcome"] = "running"
+    if issue == "aborted":
+        summary["telemetry"]["hopeless_aborts"] = 1
+    if issue == "other":
+        event["outcome"] = "victory"
+    if issue == "no_turn":
+        event.update(last_wave_turn=None, verified_advances=0, attempt_advances=0, last_advance_age_sec=None)
+    if issue == "wrong_team":
+        summary["team"] = 1
+    if issue == "later":
+        summary["battle_events"].append(dict(floor=12, stalled=False))
+    assert rec.loss_candidate(summary) is (issue in ("ok", "after_stall"))

@@ -536,6 +536,19 @@ def _paid_push_origin(run: Path, summary: dict, session_start: float) -> bool:
             and _opening(_ocr(opening), summary["entry_starlight"]) and stamps == [_digest(p) for p in files])
 
 
+def explicit_defeat(event: dict, floor: int) -> bool:
+    """Recognize only a confirmed terminal battle. This never proves payment or an empty save."""
+    from scripts.ops.mirror_review import _valid_battle_budget
+
+    return (event.get("outcome") == "defeat" and event.get("floor") == floor
+            and event.get("stalled") is False and event.get("deadline_reached") is False
+            and event.get("fallback_recovered") is False and "exit_scene" in event and event["exit_scene"] is None
+            and "interrupted_by" not in event and type(event.get("attempt_advances")) is int
+            and event["attempt_advances"] > 0 and _valid_battle_budget(event)
+            and type(event.get("hard_limit_remaining_sec")) in (float, int)
+            and event["hard_limit_remaining_sec"] > 0)
+
+
 def paid_defeat_candidate(summary: dict) -> bool:
     """This signature directs a stopped run to review, never a retry of the claim."""
     events = summary.get("battle_events") or summary.get("battles")
@@ -544,7 +557,8 @@ def paid_defeat_candidate(summary: dict) -> bool:
             and summary.get("error_detail", summary.get("detail")) == "无法核实奖励回执，保留当前画面"
             and type(floor) is int and 11 <= floor < 15 and isinstance(events, list) and bool(events)
             and isinstance(events[-1], dict) and events[-1].get("floor") == floor
-            and events[-1].get("stalled") is True and events[-1].get("battle_restarts") == 1)
+            and events[-1].get("battle_restarts") == 1
+            and (explicit_defeat(events[-1], floor) if "outcome" in events[-1] else events[-1].get("stalled") is True))
 
 
 def confirmed_paid_defeat(run: Path, summary: dict, session_start: float) -> bool:
@@ -589,7 +603,8 @@ def _confirmed_stop(run: Path, summary: dict, session_start: float, *, paid: boo
         last = summary["battle_events"][-1]
         floor = summary["max_floor"]
         if (type(floor) is not int or not 11 <= floor <= 15 or last["floor"] != floor
-                or last["stalled"] is not True or last["exit_scene"] is not None
+                or (last["stalled"] is not True and not (paid and explicit_defeat(last, floor)))
+                or last["exit_scene"] is not None
                 or last["fallback_recovered"] is not False or last["deadline_reached"] is not False
                 or not _valid_battle_budget(last) or not (last["battle_restarts"] == 1 if paid
                                                           else 2 <= last["battle_restarts"] <= 4)

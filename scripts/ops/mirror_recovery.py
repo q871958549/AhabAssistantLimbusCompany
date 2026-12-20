@@ -1734,11 +1734,20 @@ def loss_candidate(summary):
                    and (stats["hopeless_aborts"] == 1
                         or (stats["hopeless_aborts"] == 0 and isinstance(summary, _FallbackStop)
                             and summary.game is not None and current_game_start() == summary.game)))
-        return (summary.get("team") == 2 and summary.get("starlight_preset") == "full_3"
-                and balance >= 1100 and type(floor) is int and 11 <= floor <= 15
-                and (stats["defeats"] > 0 or stopped)
-                and any(isinstance(e, dict) and e.get("floor") == floor and e.get("stalled") is True
-                        for e in (summary.get("battle_events") or [])))
+        events = summary.get("battle_events")
+        if (summary.get("team") != 2 or summary.get("starlight_preset") != "full_3"
+                or balance < 1100 or type(floor) is not int or not 11 <= floor <= 15
+                or not isinstance(events, list) or not events or not isinstance(events[-1], dict)):
+            return False
+        # An earlier stall must not stand in for the last explicit result.
+        if any(isinstance(event, dict) and "outcome" in event for event in events):
+            from scripts.ops.mirror_credit import explicit_defeat
+
+            return (stats["defeats"] == 1 and type(stats.get("hopeless_aborts")) is int
+                    and stats["hopeless_aborts"] == 0 and summary.get("modules_consumed") in (None, 0)
+                    and explicit_defeat(events[-1], floor))
+        return ((stats["defeats"] > 0 or stopped)
+                and any(isinstance(e, dict) and e.get("floor") == floor and e.get("stalled") is True for e in events))
     return (
         summary.get("mode") == "farm_hard"
         and summary.get("starlight_preset") == "value"
