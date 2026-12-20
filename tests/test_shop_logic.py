@@ -4277,6 +4277,63 @@ def test_three_digit_quote_requires_blank_read_and_complete_matched_quote(monkey
     assert not clicks and not buttons
 
 
+@pytest.mark.parametrize("case", [
+    "ok", "wrong_prefix", "full_conflict", "ambiguous", "wrong_sinner", "wrong_price", "new_conflict",
+    "weak", "first_old", "second_old", "first_new", "second_new", "arrow", "extra", "missing", "not_clipped",
+])
+def test_clipped_four_digit_balance_needs_visible_last_digit_and_two_exact_pairs(monkeypatch, tmp_path, case):
+    mod, shop, auto, clicks, buttons, _ = _load_in_shop(monkeypatch)
+    fields, _ = _two_skill_panels(shop, auto, monkeypatch, tmp_path)
+    title = "替换浮士德的技能"
+    fields.update({
+        (438, 206, 1090, 338): title,
+        (932, 947, 1623, 1030): "是否消耗120经费进行技能替换？",
+        (1935, 225, 2057, 325): {"wrong_prefix": "124", "full_conflict": "1237"}.get(case, "123"),
+        (2104, 223, 2227, 333): "1117" if case == "new_conflict" else "1111",
+    })
+    frame = np.zeros((1440, 2560), np.uint8)
+    frame[254:303, 1945:1954] = 160  # Coin rim
+    for x, w in ((1971, 14), (1993, 22), (2023, 22), (2052, 13),
+                 (2118, 14), (2138, 15), (2158, 15), (2178, 16)):
+        frame[254:305, x:x+w] = 180
+    for i in range(20):
+        width = 2 * min(i+1, 20-i)
+        x = 2103-width if case == "arrow" else 2083
+        frame[269+i, x:x+width] = 180
+    if case == "extra":
+        frame[279:288, 2204:2212] = 180
+    if case == "missing":
+        frame[:, 2052:2065] = 0
+    if case == "not_clipped":
+        frame[:, 2052:2065] = 0
+        frame[254:305, 2046:2056] = 180
+    auto.screenshot = Image.fromarray(frame)
+    reads = []
+
+    def read(box):
+        if case == "ambiguous" and box[0] == 1935:
+            return ["123", "?"]
+        return [fields[box]]
+
+    def amount(crop):
+        idx = len(reads)
+        reads.append(crop.size)
+        value = "1231" if idx < 2 else "1111"
+        if case == ("first_old", "second_old", "first_new", "second_new")[idx]:
+            value = "1237"
+        return SimpleNamespace(txts=(value,), scores=(.91 if case == "weak" else .995,))
+
+    monkeypatch.setattr(auto, "get_text_from_screenshot", read)
+    monkeypatch.setattr(mod.ocr, "run", amount)
+    offer = ("替换李箱的技能" if case == "wrong_sinner" else title, 84 if case == "wrong_price" else 120)
+    assert (shop._skill_quote_error(offer, 1231) is None) is (case == "ok")
+    if case == "ok":
+        assert len(reads) == len(set(reads)) == 4
+    if case in {"wrong_prefix", "full_conflict", "ambiguous", "wrong_sinner", "wrong_price", "new_conflict"}:
+        assert not reads
+    assert not clicks and not buttons
+
+
 @pytest.mark.parametrize("case", ["ok", "weak", "conflict", "missing", "wrong_arrow", "extra", "old"])
 def test_double_dotted_price_requires_intact_four_digits_and_clean_crops(monkeypatch, case):
     import numpy as np

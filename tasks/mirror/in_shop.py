@@ -883,32 +883,45 @@ def _ordinary_skill_border(shot, coins, height):
     return "right" if borders == [False, False, True] else None
 
 
-def _four_digit_skill_balance(shot: Image.Image, before: int, price: int) -> bool:
-    """Resolve repeated edge punctuation on an intact 1440p four-digit quote."""
+def _four_digit_skill_balance(shot: Image.Image, before: int, price: int, *, clipped_old=False) -> bool:
+    """Verify an intact four-digit quote when the normal field crops hit an edge."""
     if (getattr(shot, "size", None) != (2560, 1440) or type(before) is not int or type(price) is not int
             or not 1000 <= before-price < before <= 9999):
         return False
     import cv2
 
-    # In the 1287 → 1047 frame x=2227 includes a lit edge after the last digit.
+    # Narrow ones in 1231 → 1111 shift the coin and arrow right. The usual
+    # x=2057 boundary cuts through the fourth digit. Exclude the coin rim.
+    if clipped_old:
+        left = 1956
+        centers = (1978, 2004, 2034, 2058, 2093, 2125, 2145, 2165, 2186)
+        reads = (((1958, 225, 2075, 325), before), ((1964, 233, 2072, 324), before),
+                 ((2108, 246, 2204, 312), before-price), ((2113, 237, 2199, 322), before-price))
+    else:
+        # In the 1287 → 1047 frame x=2227 includes a lit edge after the last digit.
+        left = 1945
+        centers = (1962, 1988, 2018, 2047, 2083, 2115, 2141, 2171, 2200)
+        reads = (((1935, 225, 2057, 325), before), ((2095, 228, 2221, 322), before-price),
+                 ((2100, 233, 2220, 325), before-price))
     gray = shot.convert("L")
-    mask = (np.asarray(gray.crop((1945, 230, 2225, 325))) > 90).astype(np.uint8)
-    parts = sorted((x+w/2+1945, y+h/2+230, w, h) for x, y, w, h, area in
+    mask = (np.asarray(gray.crop((left, 230, 2225, 325))) > 90).astype(np.uint8)
+    parts = sorted((x+w/2+left, y+h/2+230, w, h) for x, y, w, h, area in
                    cv2.connectedComponentsWithStats(mask)[2][1:] if area > 7)
-    centers = (1962, 1988, 2018, 2047, 2083, 2115, 2141, 2171, 2200)
     if len(parts) != len(centers):
         return False
-    for center, (x, y, width, height) in zip(centers, parts):
+    for i, (center, (x, y, width, height)) in enumerate(zip(centers, parts)):
         if abs(x-center) > 4 or abs(y-279) > 3:
             return False
-        if center == 2083:
+        if i == 4:
+            col = center - left
             if (not 17 <= width <= 23 or not 17 <= height <= 23
-                    or mask[39:59, 128:132].sum() < 56 or mask[39:59, 143:148].sum() > 35):
+                    or mask[39:59, col-10:col-6].sum() < 56 or mask[39:59, col+5:col+10].sum() > 35):
                 return False
         elif not (10 <= width <= 27 and 46 <= height <= 57):
             return False
-    for box, expected in (((1935, 225, 2057, 325), before), ((2095, 228, 2221, 322), before-price),
-                          ((2100, 233, 2220, 325), before-price)):
+        if clipped_old and i == 3 and not x-width/2 < 2057 < x+width/2:
+            return False
+    for box, expected in reads:
         res = ocr.run(gray.crop(box))
         if (tuple(res.txts or ()) != (str(expected),) or len(res.scores or ()) != 1
                 or not .98 <= float(res.scores[0]) <= 1):
@@ -3795,8 +3808,13 @@ class Shop:
         if before is None and self._decision_floor is None:
             before = int(old)
         if type(before) is not int or before != int(old):
-            if old == str(before)[:-1] and compact_skill_balance(auto.screenshot, before, price):
-                return None
+            if type(before) is int and old == str(before)[:-1]:
+                if compact_skill_balance(auto.screenshot, before, price):
+                    return None
+                if (type(price) is int and 1000 <= before-price < before <= 9999
+                        and self._shop_field((2104, 223, 2227, 333)) == str(before-price)
+                        and _four_digit_skill_balance(auto.screenshot, before, price, clipped_old=True)):
+                    return None
             return "当前余额与货架不符"
         # On a 4→3 digit change the separator arrow extends to x=2101.
         # Including it can produce a second OCR token beside the actual quote.
