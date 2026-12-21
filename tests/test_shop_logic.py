@@ -4976,9 +4976,10 @@ def test_skill_quote_ending_in_one_requires_complete_aligned_fields(monkeypatch,
 
 @pytest.mark.parametrize("issue", [
     "ok", "price", "changed", "other", "prior", "other_title", "dialog", "no_owner", "second_discount",
-    "wrong_button", "other_effect", "absent", "no_recognition",
+    "wrong_button", "other_effect", "absent", "no_recognition", "fresh_stars", "old_stars", "other_recipe",
 ])
-def test_discount_reward_acknowledges_only_the_exact_unpaid_bonus(monkeypatch, issue):
+@pytest.mark.parametrize("previous,bonus", [("震颤耦合", "翻新的商品"), ("绝缘子", "天使所私")])
+def test_acknowledge_only_the_exact_unpaid_bonus(monkeypatch, issue, previous, bonus):
     mod, shop, auto, clicks, other, _ = _load_in_shop(monkeypatch)
     first = Image.new("L", (2560, 1440), 2)
     second = first.copy()
@@ -4987,6 +4988,12 @@ def test_discount_reward_acknowledges_only_the_exact_unpaid_bonus(monkeypatch, i
         second.putpixel((1132, 530), 14)
     if issue == "prior":
         original.putpixel((950, 870), 14)
+    if issue == "fresh_stars":
+        second.putpixel((2060, 211), 14)
+    if issue == "old_stars":
+        original.putpixel((2060, 211), 14)
+    if issue == "other_recipe":
+        previous = "绝缘子" if previous == "震颤耦合" else "震颤耦合"
     menu = Image.new("L", first.size, 9)
     auto.screenshot = first
     auto.screenshots_queue = [second, first.copy(), menu] if issue == "second_discount" else [second, menu]
@@ -5011,18 +5018,18 @@ def test_discount_reward_acknowledges_only_the_exact_unpaid_bonus(monkeypatch, i
 
     monkeypatch.setattr(auto, "find_element", find)
     monkeypatch.setattr(mod, "_fusion_field", read)
-    monkeypatch.setattr(mod, "_fusion_receipt_name", lambda *a, **kw: "微茫的残影" if issue == "other" else "翻新的商品")
-    monkeypatch.setattr(mod, "_discount_reward", lambda shot: issue not in ("no_recognition", "price", "other_effect"))
+    monkeypatch.setattr(mod, "_fusion_receipt_name", lambda *a, **kw: "微茫的残影" if issue == "other" else bonus)
+    monkeypatch.setattr(mod, "_verified_bonus_card", lambda shot, name: name == bonus and issue not in ("no_recognition", "price", "other_effect"))
     guard = None if issue == "no_owner" else lambda: None
     if issue == "ok" or issue == "second_discount":
-        assert shop._clear_fusion_bonus("震颤耦合", check_owner=guard, pending_discount=original)
-        assert acquired == [("翻新的商品", "fusion_bonus")]
+        assert shop._clear_fusion_bonus(previous, check_owner=guard, pending_bonus=original)
+        assert acquired == [(bonus, "fusion_bonus")]
         assert clicks == [(1204, 1063)]
     elif issue == "absent":
-        assert not shop._clear_fusion_bonus("震颤耦合", check_owner=guard, pending_discount=original)
+        assert not shop._clear_fusion_bonus(previous, check_owner=guard, pending_bonus=original)
     else:
         with pytest.raises(mod.FusionDialogBlocked):
-            shop._clear_fusion_bonus("震颤耦合", check_owner=guard, pending_discount=original)
+            shop._clear_fusion_bonus(previous, check_owner=guard, pending_bonus=original)
         assert not clicks and not acquired
     assert not other
 
@@ -5047,7 +5054,7 @@ def test_shop_discount_requires_the_full_effect_not_a_currency_substring(monkeyp
         return SimpleNamespace(txts=(word, "花费") if issue == "extra" else (word,),
                                scores=(.91 if issue == "dim" else .99,))
     monkeypatch.setattr(mod.ocr, "run", read)
-    assert mod._discount_reward(Image.new("L", (2560, 1440))) == (issue in ("exact", "zero"))
+    assert mod._verified_bonus_card(Image.new("L", (2560, 1440)), "翻新的商品") == (issue in ("exact", "zero"))
     assert not clicks and not actions
 
 
@@ -5055,20 +5062,21 @@ def test_shop_discount_requires_the_full_effect_not_a_currency_substring(monkeyp
     "ok", "passive", "wrong_floor", "other_team", "spend", "duplicate", "missing", "mismatch", "stale",
     "lost_control", "new_dialog", "missing_frame",
 ])
-def test_recover_discount_requires_exit_only_and_two_shelf_balances(monkeypatch, case):
+@pytest.mark.parametrize("floor,previous,bonus", [(9, "震颤耦合", "翻新的商品"), (2, "绝缘子", "天使所私")])
+def test_recover_bonus_requires_exit_only_and_two_shelf_balances(monkeypatch, case, floor, previous, bonus):
     mod, shop, auto, clicks, other, _ = _load_in_shop(monkeypatch)
     shop.endless_rich_shop = True
     shop.system, shop.second_system = "charge", True
     shop.second_system_select, shop.second_system_setting = "tremor", 1
     shop.shop_fuse_use_starlight = case == "spend"
-    shop.exit_only_floor = shop.paid_shop_floor = 9
+    shop.exit_only_floor = shop.paid_shop_floor = floor
     if case == "other_team":
         shop.system = "bleed"
     if case == "wrong_floor":
         shop.exit_only_floor = 8
-    gifts = [] if case == "missing" else ["震颤耦合"]
+    gifts = [] if case == "missing" else [previous]
     if case == "duplicate":
-        gifts.append("翻新的商品")
+        gifts.append(bonus)
     shop.expert_advisor = SimpleNamespace(owned_gifts=gifts)
     original = Image.new("L", (2560, 1440), 8)
     menu = original.copy()
@@ -5077,8 +5085,8 @@ def test_recover_discount_requires_exit_only_and_two_shelf_balances(monkeypatch,
                               shelf, shelf if case == "stale" else shelf.copy()]
     emitted, owners = [], []
 
-    def clear(name, *, check_owner, pending_discount):
-        assert pending_discount is original and name == "震颤耦合"
+    def clear(name, *, check_owner, pending_bonus):
+        assert pending_bonus is original and name == previous
         check_owner()
         emitted.append(name)
         return True
@@ -5097,11 +5105,33 @@ def test_recover_discount_requires_exit_only_and_two_shelf_balances(monkeypatch,
     monkeypatch.setattr(shop, "_clear_fusion_bonus", clear)
     monkeypatch.setattr(shop, "_visible_shelf_balance", lambda: next(amounts))
     if case == "ok":
-        shop.finish_pending_discount(9, original, 586, check_owner=check)
+        shop.finish_pending_reward(floor, original, 586, bonus=bonus, check_owner=check)
         assert next(amounts, None) is None and len(owners) >= 5
     else:
         with pytest.raises(mod.FusionDialogBlocked):
-            shop.finish_pending_discount(9, original, 586, check_owner=None if case == "passive" else check)
-    assert emitted == (["震颤耦合"] if case in {"ok", "stale", "mismatch", "new_dialog"} else [])
+            shop.finish_pending_reward(floor, original, 586, bonus=bonus, check_owner=None if case == "passive" else check)
+    assert emitted == ([previous] if case in {"ok", "stale", "mismatch", "new_dialog"} else [])
     assert clicks == ([(1000, 1170)] if case in {"ok", "stale", "mismatch"} else [])
     assert not other and shop._decision_floor is None
+
+
+@pytest.mark.parametrize("fault", ["ok", "other", "price", "extra", "amount", "weak", "button", "title", "header"])
+def test_poise_reward_requires_the_full_status_effect(monkeypatch, fault):
+    mod, _, _, clicks, actions, _ = _load_in_shop(monkeypatch)
+    effect = ("回合结束时，%呼吸法强度高于20级的友方单", "位消耗1级%呼吸法强度并获得1层呼吸法")
+
+    def read(crop):
+        words = {560: ("获得E.G.O饰品！",), 372: ("天使所私",), 440: ("确认",), 877: effect}[crop.shape[1]]
+        if words == effect and fault == "extra":
+            words += ("消耗经费",)
+        if fault in ("amount", "price"):
+            words = tuple(w.replace("消耗1级", "消耗1经费" if fault == "price" else "消耗10级") for w in words)
+        if fault in ("button", "title", "header"):
+            key = {"button": "确认", "title": "天使所私", "header": "获得E.G.O饰品！"}[fault]
+            words = tuple(w.replace(key, "购买") for w in words)
+        return SimpleNamespace(txts=words, scores=(.90 if fault == "weak" else .99,)*len(words))
+
+    monkeypatch.setattr(mod.ocr, "run", read)
+    title = "其他" if fault == "other" else "天使所私"
+    assert mod._verified_bonus_card(Image.new("L", (2560, 1440)), title) == (fault == "ok")
+    assert not clicks and not actions

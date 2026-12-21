@@ -745,9 +745,14 @@ def _checkpoint_from(source, mode, team, preset, s, h):
     pack = _selected_pack(source, floor) if floor > 5 or (event_stop and floor == 2 and mode == "endless_15f") else None
     shop = {}
     if s.get("outcome") == FUSION_STOP:
-        if not push_matches(s) or preset != "full_3" or floor <= 5:
+        if not push_matches(s) or preset != "full_3" or (floor <= 5 and floor != 2):
             raise RecoveryDenied("无法核实充能合成中断的原局")
-        if count == 1 and not pack and prior.get("pending_charge") == "orbit":
+        if floor == 2:
+            pack = _selected_pack(source, floor)
+            if count or not pack or prior:
+                raise RecoveryDenied("未确认二层绝缘子原局或卡包")
+            shop = _fusion_stop(source, s, h)
+        elif count == 1 and not pack and prior.get("pending_charge") == "orbit":
             pack, shop = _charge_bonus_stop(source, s, h, prior)
         elif count or not pack:
             raise RecoveryDenied("无法核实充能合成中断的原局")
@@ -2351,6 +2356,33 @@ def _discount_stop(saved, shop, last, balance, stamp):
     return dict(fusion_stop=True, discount_bonus=True, paid_shop_balance=balance, pause_at=stamp, bonus_stars=stars)
 
 
+def _insulator_stop(source: Path, saved: dict, beat: dict, shop: dict, last: dict, balance: int, stamp: float) -> dict:
+    """Prove the early full opening, completed recipe and every paid action before an award check."""
+    from scripts.ops.mirror_credit import _ocr, _opening
+
+    gifts = saved["owned_gifts"]
+    stars = saved["last_map_starlight"]
+    pages = [source / name for name in ("starlight_entry.png", "verified_opening.png")]
+    sales = [d for d in shop["debits"] if d["kind"] == "purchase"]
+    if (saved["team"] != 3 or saved["start_floor"] != 0 or saved["opening_cost"] != 930
+            or saved.get("recovery") or saved.get("advisor_source") or saved.get("trial_sources")
+            or saved.get("modules_consumed") is not None or type(stars) is not int or stars < 0
+            or type(balance) is not int or balance < 0 or not 0 <= stamp - saved["interrupted_at"] <= 10
+            or not isinstance(gifts, list) or gifts[-1] != "绝缘子" or "天使所私" in gifts
+            or not {"不间断电源装置", "微型电线杆"} <= set(gifts) or last["last_route"].get("map_alive") != 12
+            or shop.get("fusion_prompts") != [dict(method="system", recipe="charge_1.png", gift="绝缘子")]
+            or shop["unconfirmed"] != 0 or shop.get("unconfirmed_actions")
+            or any(d["kind"] not in ("skill_replacement", "party_heal", "purchase")
+                   or type(d["before"]) is not int or type(d["after"]) is not int for d in shop["debits"])
+            or not sales or any(not d.get("gift") or d["gift"] not in gifts for d in sales)
+            or last["shops"][0]["purchase"] != dict(count=len(sales), spent=sum(d["cost"] for d in sales))
+            or source.is_symlink() or any(path.is_symlink() for path in pages)
+            or not beat["started_at"] <= pages[0].stat().st_mtime < pages[1].stat().st_mtime <= beat["last_progress_at"]
+            or not all(_opening(_ocr(path), saved["entry_starlight"]) for path in pages)):
+        raise RecoveryDenied("未核实二层开局、扣款或绝缘子回执")
+    return dict(fusion_stop=True, poise_bonus=True, paid_shop_balance=balance, pause_at=stamp, bonus_stars=stars)
+
+
 def _fusion_stop(source, saved, beat):
     """Only a fully accounted paid shop with a recorded pause can be exited in place."""
     from scripts.ops.mirror_decisions import compact_decisions
@@ -2360,8 +2392,8 @@ def _fusion_stop(source, saved, beat):
         last = visits[-1]
         shop, = read_json(source / "floor_decisions.json")["floors"][-1]["shops"]
         stamp = (source / "unverified_after.png").stat().st_mtime
-        discount = saved.get("error_detail") == "未核实残影奖励或返回合成页，保留画面，停止后续合成"
-        if ((not discount and saved.get("error_detail") != "已提交一次充能配方，未核实永动机回执，不重复提交")
+        bonus = saved.get("error_detail") == "未核实残影奖励或返回合成页，保留画面，停止后续合成"
+        if ((not bonus and saved.get("error_detail") != "已提交一次充能配方，未核实永动机回执，不重复提交")
                 or not push_matches(saved, exact=True)
                 or saved.get("modules_after") is not None or saved.get("starlight_after") is not None
                 or type(saved.get("modules_before")) is not int or saved["modules_before"] < 10
@@ -2371,7 +2403,7 @@ def _fusion_stop(source, saved, beat):
                 or stamp - beat["last_touch_at"] > 90 or visits != saved["floor_decisions"]
                 or last["floor"] != beat["floor"] or last["last_route"]["path"] != ["shop"]
                 or last["last_route"]["enter_clicked"] is not True or shop["returned"] is not False
-                or shop["exit"] is not None or (not discount and shop["unconfirmed"] != 0) or shop.get("skill_refusal")):
+                or shop["exit"] is not None or (not bonus and shop["unconfirmed"] != 0) or shop.get("skill_refusal")):
             raise RecoveryDenied("未核实原局商店、余额或中断现场")
         balance = shop["entry"]
         purchases = []
@@ -2383,7 +2415,11 @@ def _fusion_stop(source, saved, beat):
             balance -= cost
             if debit["kind"] == "purchase" and debit.get("gift") in saved["owned_gifts"]:
                 purchases.append([debit["gift"], cost])
-        if discount:
+        if beat["floor"] == 2:
+            if not bonus:
+                raise RecoveryDenied("二层仅允许核实绝缘子后的额外赠品")
+            return _insulator_stop(source, saved, beat, shop, last, balance, stamp)
+        if bonus:
             return _discount_stop(saved, shop, last, balance, stamp)
         if purchases and len(purchases) == last["shops"][0]["purchase"]["count"]:
             return dict(fusion_stop=True, paid_shop_balance=balance, paid_items=purchases, pause_at=stamp)
@@ -2556,46 +2592,59 @@ def _charge_pair(source, info, recordings):
     return pairs[0]
 
 
-def _discount_panel(screen, stars):
-    """Require a single award on the fusion page. The star icon can be read as 本."""
-    if (screen.get("scene") != "shop" or screen.get("capture_error") or screen.get("danger_flags") != []
+def _bonus_panel(screen: dict, stars: int, *, poise: bool = False) -> bool:
+    """The Poise effect begins with 回合. The coarse detector calls that card a battle."""
+    if (screen.get("scene") != ("battle" if poise else "shop") or screen.get("capture_error") or screen.get("danger_flags") != []
             or screen.get("image_size") != [2560, 1440] or screen.get("wave_hint") or screen.get("floor_hint")
             or type(stars) is not int or stars < 0):
         return False
     expected = {
         "合成E.G.O饰品": (1282, 212), str(stars): (2039, 211), "合成指南": (1921, 323),
         "按等级排序": (2148, 324), "获得E.G.O饰品！": (1265, 366),
-        "商店强化E.G.O饰品所需经费减少30%": (1392, 527), "翻新的商品": (821, 896),
         "预期结果": (492, 934), "确认": (1293, 1068),
     }
+    if poise:
+        expected.update({"回合结束时，8呼吸法强度高于20级的友方单": (1465, 526),
+                         "位消耗1级%呼吸法强度并获得1层呼吸法": (1435, 577), "天使所私": (822, 894)})
+    else:
+        expected.update({"商店强化E.G.O饰品所需经费减少30%": (1392, 527), "翻新的商品": (821, 896)})
     for item in screen.get("ocr_items") or ():
         text = item["text"]
         if item["cy"] >= 1300 and not re.search(r"[一-鿿]", text):
             continue
         key = str(stars) if text == f"本{stars}" else text
         pos = expected.pop(key, None)
+        # The merged star icon read .733 on F2. The number alone must pass
+        # both independent crops and match the two live frames pixel for pixel.
+        star_threshold = .73 if poise and text == f"本{stars}" else .86
         if (not pos or abs(item["cx"] - pos[0]) > 25 or abs(item["cy"] - pos[1]) > 20
-                or not (.86 if key == str(stars) else .94) <= (item.get("score") or 0) <= 1):
+                or not (star_threshold if key == str(stars) else .94) <= (item.get("score") or 0) <= 1):
             return False
     return not expected
 
 
-def _discount_dialog(source, info, initial):
+def _bonus_dialog(source: Path, info: dict, initial: dict):
     from PIL import Image
 
     from scripts.ops.inspect_screen import _run_ocr_on_image
 
     path = source / "unverified_after.png"
-    if path.is_symlink() or not path.is_file() or not _discount_panel(initial, info["bonus_stars"]):
-        raise RecoveryDenied("未核实原店强化折扣赠品")
+    poise = info.get("poise_bonus") is True
+    if (path.is_symlink() or not path.is_file() or not _bonus_panel(initial, info["bonus_stars"], poise=poise)
+            or poise == bool(info.get("discount_bonus"))):
+        raise RecoveryDenied("未核实原店赠品")
     old, rc = inspect_screen(image_path=path, no_save=True, quiet=False)
-    if rc or old.get("source") != "offline_image" or not _discount_panel(old, info["bonus_stars"]):
+    if rc or old.get("source") != "offline_image" or not _bonus_panel(old, info["bonus_stars"], poise=poise):
         raise RecoveryDenied("原店赠品画面不一致")
     with Image.open(path) as shot:
-        digits = _run_ocr_on_image(shot.convert("RGB").crop((2024, 152, 2168, 265)), quiet=False)
-        if (len(digits) != 1 or digits[0]["text"] != str(info["bonus_stars"])
-                or not .98 <= digits[0]["score"] <= 1):
-            raise RecoveryDenied("未核实原店星芒余额")
+        regions = [(2024, 152, 2168, 265)]
+        if poise:
+            regions.append((2031, 148, 2171, 262))
+        for box in regions:
+            digits = _run_ocr_on_image(shot.convert("RGB").crop(box), quiet=False)
+            if (len(digits) != 1 or digits[0]["text"] != str(info["bonus_stars"])
+                    or not .98 <= digits[0]["score"] <= 1):
+                raise RecoveryDenied("未核实原店星芒余额")
         return shot.convert("L")
 
 
@@ -2637,21 +2686,22 @@ def resume_paid_fusion(auto, source, out_dir, info, initial, display):
                 or refused["error_detail"] != "没有确认回到大厅，保留当前画面"):
             raise RecoveryDenied("原店之后出现其他运行记录")
         evidence.append(prior / "unverified_before.png")
-    if info.get("discount_bonus") or info.get("charge_bonus") or _pending_charge_panel(initial):
+    extra = info.get("discount_bonus") or info.get("poise_bonus")
+    if extra or info.get("charge_bonus") or _pending_charge_panel(initial):
         if (len(evidence) != 1 or initial.get("source") != "live_display" or initial.get("display") != display
                 or not initial.get("display_alive") or initial["processes"]["ops_runners"]
                 or current_game_start(candidates=initial["processes"]["limbus"]) != game
                 or read_json(source / "last_progress.json") != read_json(source.parent.parent / "latest_progress.json")
                 or checkpoint(source, info["mode"], info["team"], info["preset"]) != info):
             raise RecoveryDenied("无法关联原店材料确认页面")
-        if info.get("discount_bonus"):
+        if extra:
             if (_previous_run(out_dir) != source or info.get("charge_bonus") or info.get("pending_charge")
                     or source.is_symlink()):
                 raise RecoveryDenied("赠品前出现其他运行或合成请求")
-            dialog = _discount_dialog(source, info, initial)
+            dialog = _bonus_dialog(source, info, initial)
             verify_charge_owner(game)
             record_resume(info, out_dir, "shop")
-            return None, dialog, "discount", game
+            return None, dialog, "bonus", game
         bonus = info.get("charge_bonus")
         if bonus:
             words = _words(initial)

@@ -1253,15 +1253,23 @@ def _charge_tokens(result, expected):
             and set(words) == expected and all(.94 <= score <= 1 for score in scores))
 
 
-def _discount_reward(shot) -> bool:
-    """Match the complete free shop discount, including the only action on its award card."""
-    if getattr(shot, "mode", None) != "L" or shot.size != (2560, 1440):
+_RECEIPT_BONUSES = {"震颤耦合": "翻新的商品", "绝缘子": "天使所私"}
+
+
+def _verified_bonus_card(shot: Image.Image, name: str) -> bool:
+    """A status cost in this exact gift description isn't a purchase offer."""
+    if getattr(shot, "mode", None) != "L" or shot.size != (2560, 1440) or name not in _RECEIPT_BONUSES.values():
         return False
     pixels = np.asarray(shot)
     effect = ocr.run(pixels[478:950, 1038:1915])
-    return (any(_charge_tokens(effect, {f"商店强化E.G.{letter}饰品所需经费减少30%"}) for letter in ("O", "0"))
-            and _charge_fusion_text(pixels[251:408, 990:1550], {"获得E.G.O饰品！"})
-            and _charge_fusion_text(pixels[848:956, 636:1008], {"翻新的商品"})
+    if name == "天使所私":
+        # The cyan Poise icons read as % in the two independent F2 crops.
+        lines = ("回合结束时，%呼吸法强度高于20级的友方单", "位消耗1级%呼吸法强度并获得1层呼吸法")
+        matches = _charge_tokens(effect, set(lines)) and tuple(effect.txts) == lines
+    else:
+        matches = any(_charge_tokens(effect, {f"商店强化E.G.{letter}饰品所需经费减少30%"}) for letter in ("O", "0"))
+    return (matches and _charge_fusion_text(pixels[251:408, 990:1550], {"获得E.G.O饰品！"})
+            and _charge_fusion_text(pixels[848:956, 636:1008], {name})
             and _charge_fusion_text(pixels[1005:1135, 1060:1500], {"确认"}))
 
 
@@ -2681,7 +2689,7 @@ class Shop:
             raise self.RestartGame()
 
     def _clear_fusion_bonus(self, previous: str | None, *, check_owner=None, pending_judgment=None,
-                            pending_discount=None) -> bool:
+                            pending_bonus=None) -> bool:
         """Handle the known free reward and an optional afterimage, never a second paid operation."""
         button = "mirror/road_in_mir/ego_gift_get_confirm_assets.png"
         pos = auto.find_element(button, model="clam", threshold=.90)
@@ -2717,7 +2725,10 @@ class Shop:
                 if (anchor != pos or old is auto.screenshot or not np.array_equal(
                         np.asarray(old)[309:947, 600:1966], np.asarray(auto.screenshot)[309:947, 600:1966])
                         or text((1060, 1005, 1500, 1135)) != "确认"
-                        or (name == "翻新的商品" and not _discount_reward(auto.screenshot))):
+                        or (name in _RECEIPT_BONUSES.values() and not _verified_bonus_card(auto.screenshot, name))
+                        or (pending_bonus is not None and not np.array_equal(
+                            np.asarray(pending_bonus)[152:265, 2024:2168],
+                            np.asarray(auto.screenshot)[152:265, 2024:2168]))):
                     break
                 if check_owner:
                     check_owner()
@@ -2732,12 +2743,14 @@ class Shop:
                 continue
             allow_judgment = previous == "第五类永动机" and not sent
             name = _fusion_receipt_name(auto.screenshot, verify_bonus=allow_judgment)
-            if attempt == 0 and pending_discount is not None:
-                if (not check_owner or pending_judgment is not None or previous != "震颤耦合"
-                        or name != "翻新的商品" or not np.array_equal(
-                            np.asarray(pending_discount)[309:947, 600:1966],
+            if attempt == 0 and pending_bonus is not None:
+                if (not check_owner or pending_judgment is not None or previous not in _RECEIPT_BONUSES
+                        or name != _RECEIPT_BONUSES[previous] or not np.array_equal(
+                            np.asarray(pending_bonus)[152:265, 2024:2168],
+                            np.asarray(auto.screenshot)[152:265, 2024:2168]) or not np.array_equal(
+                            np.asarray(pending_bonus)[309:947, 600:1966],
                             np.asarray(auto.screenshot)[309:947, 600:1966])):
-                    raise FusionDialogBlocked("额外折扣与原记录不符，未确认")
+                    raise FusionDialogBlocked("额外赠品与原记录不符，未确认")
             if attempt == 0 and pending_judgment is not None:
                 if (name != "宣判之刻" or not np.array_equal(
                         np.asarray(pending_judgment)[309:947, 600:1966], np.asarray(auto.screenshot)[309:947, 600:1966])):
@@ -2753,8 +2766,9 @@ class Shop:
                 break
             if name == "宣判之刻" and allow_judgment:
                 pass
-            elif name == "翻新的商品":
-                if sent or pending_judgment is not None or not _discount_reward(auto.screenshot):
+            elif name in _RECEIPT_BONUSES.values():
+                if (sent or pending_judgment is not None or not _verified_bonus_card(auto.screenshot, name)
+                        or (name == "天使所私" and previous != "绝缘子")):
                     break
             elif name in tiers:
                 if (sent & set(tiers) or text((1040, 480, 1910, 680)) !=
@@ -2982,22 +2996,23 @@ class Shop:
         finally:
             self._decision_floor = None
 
-    def finish_pending_discount(self, floor, dialog, balance, *, check_owner):
+    def finish_pending_reward(self, floor, dialog, balance, *, bonus, check_owner):
         """Acknowledge the identified free reward only. Never use this to start a fusion."""
+        previous = "绝缘子" if floor == 2 else "震颤耦合"
         if not (self.endless_rich_shop and self._noir() and not self.shop_fuse_use_starlight
-                and self.paid_shop_floor == self.exit_only_floor == floor and 6 <= floor <= 15
-                and type(balance) is int and balance >= 0 and check_owner
-                and "震颤耦合" in self.expert_advisor.owned_gifts
-                and "翻新的商品" not in self.expert_advisor.owned_gifts):
+                and self.paid_shop_floor == self.exit_only_floor == floor and (floor == 2 or 6 <= floor <= 15)
+                and type(balance) is int and balance >= 0 and check_owner and dialog is not None
+                and _RECEIPT_BONUSES[previous] == bonus and previous in self.expert_advisor.owned_gifts
+                and bonus not in self.expert_advisor.owned_gifts):
             raise FusionDialogBlocked("无法确认赠品的原店或合成记录")
         self._decision_floor = floor
         try:
             check_owner()
             shot = auto.take_screenshot()
             if (shot is None or shot is not auto.screenshot or not self._clear_fusion_bonus(
-                    "震颤耦合", check_owner=check_owner, pending_discount=dialog)):
-                raise FusionDialogBlocked("未核实折扣赠品按钮")
-            self._close_reward_list("震颤耦合", check_owner)
+                    previous, check_owner=check_owner, pending_bonus=dialog)):
+                raise FusionDialogBlocked("未核实额外赠品按钮")
+            self._close_reward_list(previous, check_owner)
             old = None
             for _ in range(2):
                 check_owner()
@@ -3005,7 +3020,7 @@ class Shop:
                 if fresh is None or fresh is old or self._visible_shelf_balance() != balance:
                     raise FusionDialogBlocked("额外奖励后未核实原店余额，保留现场")
                 old = fresh
-            log.info(f"已核实折扣赠品及离店前余额 {balance}，不再交易")
+            log.info(f"已核实赠品{bonus}及离店前余额 {balance}，不再交易")
         finally:
             self._decision_floor = None
 
@@ -3017,8 +3032,8 @@ class Shop:
             if shot is None:
                 continue
             if auto.find_element(button, model="clam", threshold=.9):
-                if name == "震颤耦合":
-                    raise FusionDialogBlocked("已确认折扣赠品，出现新的确认页，保留现场")
+                if name in _RECEIPT_BONUSES:
+                    raise FusionDialogBlocked("已确认额外赠品，出现新的确认页，保留现场")
                 check_owner()
                 self._clear_fusion_bonus(name, check_owner=check_owner)
                 continue
