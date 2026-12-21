@@ -42,6 +42,7 @@ class EventHandling:
     ROSE_QUESTION = ("让哪位罪人折断它的荆棘？", "色欲/嫉妒有利")
     SHADOW_QUESTION = ("哪位罪人能阻止那人影？", "傲慢/嫉妒有利")
     KNIGHT_QUESTION = ("哪位罪人能够获得骑士的加护？", "傲慢有利")
+    KROMER_QUESTION = ("谁能抓住这个破绽？", "暴怒有利")
     KNIGHT_STORY = "骑士伸出手来，在她冰冷的触摸之下，难以忍受的悲伤如潮水般涌来。"
     NEEDLE_LINES = ("用翅膀拿着针线的鸡两眼闪闪地望向了罪人。", "总得有人来做。可没法对那祈求的眼神视而不见。")
     NEEDLE_QUESTION = ("最为心灵手巧的罪人是谁呢？", "色欲有利")
@@ -178,6 +179,13 @@ class EventHandling:
             if (question in (cls.ROSE_QUESTION[0], cls.SHADOW_QUESTION[0])
                     and scale == 1 and len(words) == 3):
                 return cls._refracted_check(screenshot, frame, result, question)
+            if question == cls.KROMER_QUESTION[0]:
+                if (scale != 1 or (question, affinity) != cls.KROMER_QUESTION or len(words) != 2
+                        or not all(.95 <= float(s) <= 1 for s in scores) or not cls._lit_question_card(frame, scale)
+                        or not cls._kromer_intro(frame, result)):
+                    return None
+                clock = cls.intro_clock(screenshot)
+                return (*cls.KROMER_QUESTION, clock) if clock is not None else None
             if question == cls.KNIGHT_QUESTION[0]:
                 if ((question, affinity) != cls.KNIGHT_QUESTION or len(words) != 2
                         or not all(.95 <= float(s) <= 1 for s in scores) or not cls._lit_question_card(frame, scale)):
@@ -585,6 +593,31 @@ class EventHandling:
         if min(timer.std(), lamp.std()) < 20:
             return None
         return (*identity, (timer.copy(), lamp.copy()))
+
+    @classmethod
+    def _kromer_intro(cls, frame, heading) -> bool:
+        """Match the complete mid-fight narration before the portrait panel opens."""
+        from module.ocr import ocr
+
+        boxes = np.asarray(getattr(heading, "boxes", None), dtype=float)
+        if boxes.shape != (2, 4, 2) or not np.isfinite(boxes).all():
+            return False
+        bounds = np.column_stack((boxes.min(axis=1), boxes.max(axis=1)))
+        if np.max(np.abs(bounds - [[378, 68, 560, 116], [259, 162, 585, 201]])) > 10:
+            return False
+        title, affinity = cls.KROMER_QUESTION
+        for patch, word in ((frame[235:324, 1176:1264], "REC"), (frame[242:342, 1800:2050], affinity),
+                            (frame[330:453, 1600:2150], title)):
+            line = ocr.run(patch)
+            if (tuple(line.txts or ()) != (word,) or len(line.scores or ()) != 1
+                    or not .95 <= float(line.scores[0]) <= 1):
+                return False
+        story = ocr.run(frame[645:954, 129:1313])
+        lines = tuple(story.txts or ())
+        return (len(lines) == len(story.scores or ()) == 3 and all(.95 <= float(s) <= 1 for s in story.scores)
+                and lines[0].removesuffix("。") == "克罗默深深地喘着气。或许正是她成为那副姿态的代价"
+                and lines[1] == "她的姿势凌乱，眼神则不知凝视着何方。"
+                and lines[2] == "克罗默已经精神涣散，如今正是给她致命一击的时机。")
 
     @staticmethod
     def _needle_result(result) -> bool:

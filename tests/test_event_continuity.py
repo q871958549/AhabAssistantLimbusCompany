@@ -12,6 +12,58 @@ def _read(text):
     return SimpleNamespace(txts=(text,), scores=(.99,))
 
 
+@pytest.mark.parametrize("case", [
+    "ok", "period", "wrong_header", "weak", "extra", "moved", "dim", "panel", "wrong_title", "wrong_sin",
+    "no_rec", "partial", "different", "low_story", "modal", "no_time", "same", "reverse", "other_ending",
+])
+def test_kromer_intro_requires_a_complete_story_and_moving_recording(monkeypatch, case):
+    from module.ocr import ocr
+
+    title, sin = "谁能抓住这个破绽？", "暴怒有利"
+    frame = np.zeros((1440, 2560), np.uint8)
+    frame[338:378, 1532:2242] = 110 if case == "dim" else 180
+    if case == "panel":
+        frame[650:780, 1560:2050] = 120
+    labels = ["傲慢有利" if case == "wrong_header" else sin, title]
+    if case == "extra":
+        labels.insert(0, "不明")
+    boxes = np.array([[[378, 69], [560, 68], [560, 114], [378, 116]],
+                      [[259, 163], [585, 162], [585, 201], [260, 201]]])
+    lines = ["克罗默深深地喘着气。或许正是她成为那副姿态的代价", "她的姿势凌乱，眼神则不知凝视着何方。",
+             "克罗默已经精神涣散，如今正是给她致命一击的时机。"]
+    if case == "period":
+        lines[0] += "。"
+    if case == "partial":
+        lines.pop()
+    if case == "different":
+        lines[1] = "其他故事。"
+    if case == "modal":
+        lines.append("确认")
+
+    def read(area):
+        width = area.shape[1]
+        if width == 860:
+            return SimpleNamespace(txts=labels, boxes=boxes+30 if case == "moved" else boxes,
+                                   scores=[.93 if case == "weak" else .99]*len(labels))
+        if width == 1184:
+            return SimpleNamespace(txts=lines, scores=[.93 if case == "low_story" else .99]*len(lines))
+        return _read({88: "RE" if case == "no_rec" else "REC", 250: "傲慢有利" if case == "wrong_sin" else sin,
+                      550: "其他问题？" if case == "wrong_title" else title}[width])
+
+    stamps = iter((2080, {"same": 2080, "reverse": 1970, "no_time": None}.get(case, 2340)))
+    monkeypatch.setattr(ocr, "run", read)
+    monkeypatch.setattr(Events, "intro_clock", staticmethod(lambda _: next(stamps)))
+    first = Events.check_question(frame)
+    if case == "other_ending":
+        lines[-1] = "克罗默已经精神涣散。"
+    second = Events.check_question(frame.copy())
+    if case not in ("ok", "period", "same", "reverse"):
+        assert second is None
+        return
+    assert first == (title, sin, 2080)
+    assert Events.question_advanced(first, second) is (case in ("ok", "period"))
+
+
 @pytest.mark.parametrize("title,pair,heading,x", [
     ("谁来放下石头？", "怠惰/忧郁有利", "怠情/忧郁有利", 349),
     ("应该让谁去呢？", "傲慢/嫉妒有利", "业姿傲慢/嫉妒有利", 224),
