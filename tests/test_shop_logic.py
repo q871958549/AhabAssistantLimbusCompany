@@ -5198,6 +5198,7 @@ def test_centered_upgrade_reconciles_the_deduction_not_the_next_price(monkeypatc
     (111, 35, [(109, 114), (99, 118)]),
     (114, 50, [(106, 114), (104, 104)]),
     (122, 60, [(126, 138), (138, 162)]),
+    (127, 60, [(123, 138), (135, 162)]),
 ])
 @pytest.mark.parametrize("issue", ["ok", "weak", "changed", "conflict", "identical", "shift", "extra", "ambiguous"])
 def test_narrow_upgrade_receipt_requires_both_independent_readings(monkeypatch, balance, cost, dimensions, issue):
@@ -5226,8 +5227,17 @@ def test_narrow_upgrade_receipt_requires_both_independent_readings(monkeypatch, 
         111: (119, [(206, 15), (226, 15), (246, 15)], 278, [(314, 25), (343, 16)]),
         114: (114, [(201, 15), (221, 15), (244, 23)], 283, [(318, 15), (340, 24)]),
         122: (119, [(206, 15), (228, 24), (259, 23)], 298, [(335, 24)]),
+        127: (123, [(211, 14), (233, 23), (261, 23)], 298, [(333, 24)]),
     }[balance]
-    quote = header(99, [(186, 15), (208, 23), (238, 23)], 278, [(x-left[0][0]+314, w) for x, w in left])
+    if balance == 127:
+        # The actual arrow stayed at x=298 while both outside edges moved.
+        quote = header(98, [(185, 15), (207, 23), (236, 23)], 273, [(308, 15), (330, 24), (358, 24)])
+    else:
+        quote = header(99, [(186, 15), (208, 23), (238, 23)], 278, [(x-left[0][0]+314, w) for x, w in left])
+    if issue == "ok" and balance in (122, 127):
+        # The header is still centred, but the preview gap no longer matches.
+        wrong = header(coin, left, arrow, [(338 if balance == 122 else 331, 24)], posted=True)
+        assert mod._positive_upgrade_fields(wrong.crop((1800, 130, 2260, 280)), (3, 1)) is None
     posted = header(coin, left, arrow, right, posted=True)
     last = posted if issue == "identical" else posted.copy()
     if issue == "changed":

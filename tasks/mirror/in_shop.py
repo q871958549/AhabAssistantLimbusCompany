@@ -636,7 +636,10 @@ def _positive_upgrade_fields(shot: Image.Image, counts: tuple[int, int]) -> tupl
     # the arrow 8 px farther right. The coin and last digit stay centred.
     if counts in ((3, 1), (3, 2)) and abs(coins[0][0] + parts[-1][0] + parts[-1][2] - 478) > 4:
         return None
-    single_preview = counts == (3, 1) and 296 <= x <= 300 and 117 <= coins[0][0] <= 121
+    # In the 122 → 2 and 127 → 7 receipts the coin starts at 119 and 123.
+    # The outer gaps (coin to digits, arrow to preview) agree within 2 px.
+    single_preview = (counts == (3, 1) and 296 <= x <= 300 and 117 <= coins[0][0] <= 125
+                      and abs((parts[0][0] - edge) - (parts[-1][0] - x - w)) <= 2)
     if (not 18 <= w <= 22 or not 18 <= h <= 22 or abs(y-65) > 2 or not (260 <= x <= 290 or single_preview)
             or arrow[:, :4].mean() < .70 or arrow[:, -4:].mean() > .30):
         return None
