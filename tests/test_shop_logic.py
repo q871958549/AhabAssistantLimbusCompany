@@ -4972,3 +4972,136 @@ def test_skill_quote_ending_in_one_requires_complete_aligned_fields(monkeypatch,
     monkeypatch.setattr(mod.ocr, "run", read)
     assert (shop._skill_quote_error((title, 120), before) is None) == (issue == "ok")
     assert not clicks and not buttons
+
+
+@pytest.mark.parametrize("issue", [
+    "ok", "price", "changed", "other", "prior", "other_title", "dialog", "no_owner", "second_discount",
+    "wrong_button", "other_effect", "absent", "no_recognition",
+])
+def test_discount_reward_acknowledges_only_the_exact_unpaid_bonus(monkeypatch, issue):
+    mod, shop, auto, clicks, other, _ = _load_in_shop(monkeypatch)
+    first = Image.new("L", (2560, 1440), 2)
+    second = first.copy()
+    original = first.copy()
+    if issue == "changed":
+        second.putpixel((1132, 530), 14)
+    if issue == "prior":
+        original.putpixel((950, 870), 14)
+    menu = Image.new("L", first.size, 9)
+    auto.screenshot = first
+    auto.screenshots_queue = [second, first.copy(), menu] if issue == "second_discount" else [second, menu]
+    button = "mirror/road_in_mir/ego_gift_get_confirm_assets.png"
+    acquired = []
+    shop.expert_advisor = SimpleNamespace(record_acquired_gift=lambda name, source: acquired.append((name, source)))
+
+    def find(key, **kwargs):
+        if key == button and auto.screenshot.getpixel((0, 0)) == 2 and issue != "absent":
+            return (980, 1050) if issue == "wrong_button" else (1204, 1063)
+        if "gifts_list_block" in key:
+            return (2248, 484)
+
+    def read(box):
+        if box[0] == 915:
+            return "别的页面" if issue == "other_title" else "合成EGO饰品"
+        if box[0] == 1060:
+            return "取消" if issue == "dialog" else "确认"
+        if auto.screenshot.getpixel((0, 0)) == 9:
+            return ""
+        return "获得EGO饰品！" if box[0] == 990 else "商店强化EGO饰品所需经费减少30%"
+
+    monkeypatch.setattr(auto, "find_element", find)
+    monkeypatch.setattr(mod, "_fusion_field", read)
+    monkeypatch.setattr(mod, "_fusion_receipt_name", lambda *a, **kw: "微茫的残影" if issue == "other" else "翻新的商品")
+    monkeypatch.setattr(mod, "_discount_reward", lambda shot: issue not in ("no_recognition", "price", "other_effect"))
+    guard = None if issue == "no_owner" else lambda: None
+    if issue == "ok" or issue == "second_discount":
+        assert shop._clear_fusion_bonus("震颤耦合", check_owner=guard, pending_discount=original)
+        assert acquired == [("翻新的商品", "fusion_bonus")]
+        assert clicks == [(1204, 1063)]
+    elif issue == "absent":
+        assert not shop._clear_fusion_bonus("震颤耦合", check_owner=guard, pending_discount=original)
+    else:
+        with pytest.raises(mod.FusionDialogBlocked):
+            shop._clear_fusion_bonus("震颤耦合", check_owner=guard, pending_discount=original)
+        assert not clicks and not acquired
+    assert not other
+
+
+@pytest.mark.parametrize("issue", ["exact", "zero", "charge", "amount", "header", "title", "button", "dim", "extra"])
+def test_shop_discount_requires_the_full_effect_not_a_currency_substring(monkeypatch, issue):
+    mod, _, _, clicks, actions, _ = _load_in_shop(monkeypatch)
+    def read(crop):
+        word = {560: "获得E.G.O饰品！", 372: "翻新的商品", 440: "确认", 877: "商店强化E.G.O饰品所需经费减少30%"}[crop.shape[1]]
+        if issue == "zero":
+            word = word.replace("G.O饰品所需", "G.0饰品所需")
+        if issue == "charge":
+            word = word.replace("商店强化", "消耗30经费商店强化")
+        if issue == "amount":
+            word = word.replace("30%", "3%")
+        if issue == "header":
+            word = word.replace("获得", "购买")
+        if issue == "title":
+            word = word.replace("翻新的商品", "其他商品")
+        if issue == "button":
+            word = word.replace("确认", "取消")
+        return SimpleNamespace(txts=(word, "花费") if issue == "extra" else (word,),
+                               scores=(.91 if issue == "dim" else .99,))
+    monkeypatch.setattr(mod.ocr, "run", read)
+    assert mod._discount_reward(Image.new("L", (2560, 1440))) == (issue in ("exact", "zero"))
+    assert not clicks and not actions
+
+
+@pytest.mark.parametrize("case", [
+    "ok", "passive", "wrong_floor", "other_team", "spend", "duplicate", "missing", "mismatch", "stale",
+    "lost_control", "new_dialog", "missing_frame",
+])
+def test_recover_discount_requires_exit_only_and_two_shelf_balances(monkeypatch, case):
+    mod, shop, auto, clicks, other, _ = _load_in_shop(monkeypatch)
+    shop.endless_rich_shop = True
+    shop.system, shop.second_system = "charge", True
+    shop.second_system_select, shop.second_system_setting = "tremor", 1
+    shop.shop_fuse_use_starlight = case == "spend"
+    shop.exit_only_floor = shop.paid_shop_floor = 9
+    if case == "other_team":
+        shop.system = "bleed"
+    if case == "wrong_floor":
+        shop.exit_only_floor = 8
+    gifts = [] if case == "missing" else ["震颤耦合"]
+    if case == "duplicate":
+        gifts.append("翻新的商品")
+    shop.expert_advisor = SimpleNamespace(owned_gifts=gifts)
+    original = Image.new("L", (2560, 1440), 8)
+    menu = original.copy()
+    shelf = original.copy()
+    auto.screenshots_queue = [None if case == "missing_frame" else original.copy(), menu, menu.copy(),
+                              shelf, shelf if case == "stale" else shelf.copy()]
+    emitted, owners = [], []
+
+    def clear(name, *, check_owner, pending_discount):
+        assert pending_discount is original and name == "震颤耦合"
+        check_owner()
+        emitted.append(name)
+        return True
+
+    def check():
+        owners.append(True)
+        if case == "lost_control" and len(owners) == 2:
+            raise mod.FusionDialogBlocked("控制权变化")
+
+    def find(path, **kwargs):
+        return "gifts_list_block" in path or (case == "new_dialog" and "get_confirm" in path)
+
+    amounts = iter([586, 585 if case == "mismatch" else 586])
+    monkeypatch.setattr(auto, "find_element", find)
+    monkeypatch.setattr(mod, "_fusion_field", lambda box: {915: "合成EGO饰品", 923: "关闭"}.get(box[0], ""))
+    monkeypatch.setattr(shop, "_clear_fusion_bonus", clear)
+    monkeypatch.setattr(shop, "_visible_shelf_balance", lambda: next(amounts))
+    if case == "ok":
+        shop.finish_pending_discount(9, original, 586, check_owner=check)
+        assert next(amounts, None) is None and len(owners) >= 5
+    else:
+        with pytest.raises(mod.FusionDialogBlocked):
+            shop.finish_pending_discount(9, original, 586, check_owner=None if case == "passive" else check)
+    assert emitted == (["震颤耦合"] if case in {"ok", "stale", "mismatch", "new_dialog"} else [])
+    assert clicks == ([(1000, 1170)] if case in {"ok", "stale", "mismatch"} else [])
+    assert not other and shop._decision_floor is None

@@ -356,3 +356,85 @@ def test_farm_reentry_matches_only_the_exact_sold_gift(tmp_path, issue, monkeypa
         else:
             assert rec._confirm_sold_farm_gift(probe, run, ":2", screen)
             assert probe["paid_shop_balance"] == 301
+
+
+@pytest.mark.parametrize("issue", [
+    "ok", "duplicate", "stars", "formation", "recipe", "prompt", "balance", "quote", "purchase", "paid",
+    "stale", "remaining", "missing", "unexpected", "wrong_gift", "mismatched",
+])
+def test_tremor_bonus_only_reconciles_the_original_paid_shop(tmp_path, issue):
+    from scripts.ops import mirror_recovery as recovery
+
+    source, _, _, _ = fusion_runs(tmp_path)
+    saved = read_json(source / "cycle_summary.json")
+    gifts = ["护腕", "震颤耦合"]
+    if issue == "duplicate":
+        gifts.insert(0, "翻新的商品")
+    if issue == "wrong_gift":
+        gifts.reverse()
+    saved.update(team=3, formation_number=2 if issue == "formation" else 3,
+                 gift_systems=["charge", "tremor"], last_map_starlight=None if issue == "stars" else 342,
+                 interrupted_at=460 if issue == "stale" else 499.5, owned_gifts=gifts,
+                 error_detail="未核实残影奖励或返回合成页，保留画面，停止后续合成")
+    path = source / "floor_decisions.json"
+    record = read_json(path)
+    record["floors"][-1]["routes"][-1]["map_alive"] = 12
+    shop, = record["floors"][-1]["shops"]
+    shop["debits"].append(dict(kind="purchase", before=2420, after=2219, cost=201, gift="", selection=None))
+    prompt = dict(method="system", recipe="tremor_hard_1.png", gift="震颤耦合")
+    shop.update(fusion_prompts=[prompt], unconfirmed=1, unconfirmed_actions=[
+        dict(kind="normal_refresh", before=2219, after=None, quote=0, shelf_changed=False)])
+    action, = shop["unconfirmed_actions"]
+    if issue == "recipe":
+        prompt["recipe"] = "other"
+    if issue == "prompt":
+        shop["fusion_prompts"].append(prompt)
+    if issue == "balance":
+        shop["debits"][1]["after"] = 2218
+    if issue == "quote":
+        action["quote"] = 1
+    if issue == "paid":
+        action["after"] = 2209
+    if issue == "purchase":
+        action["kind"] = "purchase"
+    if issue == "remaining":
+        action["before"] -= 1
+    if issue == "missing":
+        del shop["unconfirmed_actions"]
+    if issue == "unexpected":
+        shop["debits"][0]["gift"] = "未入账的饰品"
+    write_json(path, record)
+    if issue != "mismatched":
+        saved["floor_decisions"] = compact_decisions(source)
+    write_json(source / "cycle_summary.json", saved)
+    if issue == "ok":
+        info = recovery.checkpoint(source, "endless_15f", 3, "full_3")
+        assert info["discount_bonus"] and info["fusion_stop"] and info["skip_skill_floor"] == 12
+        assert info["paid_shop_balance"] == 2219 and info["bonus_stars"] == 342
+        assert "pending_charge" not in info and "paid_items" not in info
+        assert read_json(path) == record
+    else:
+        with pytest.raises(recovery.RecoveryDenied):
+            recovery.checkpoint(source, "endless_15f", 3, "full_3")
+
+
+@pytest.mark.parametrize("issue", ["ok", "duplicate", "payment", "stars", "confidence", "position", "danger", "scene"])
+def test_check_discount_bonus_screen_is_unique_and_free(issue):
+    from scripts.ops.mirror_recovery import _discount_panel
+
+    fields = [("合成E.G.O饰品", 1282, 212), ("本342", 2039, 211), ("合成指南", 1921, 323),
+              ("按等级排序", 2148, 324), ("获得E.G.O饰品！", 1265, 366),
+              ("商店强化E.G.O饰品所需经费减少30%", 1392, 527), ("翻新的商品", 821, 896),
+              ("预期结果", 492, 934), ("确认", 1293, 1068)]
+    items = [dict(text=text, cx=x, cy=y, score=.99) for text, x, y in fields]
+    if issue == "duplicate":
+        items.append(items[-1])
+    if issue == "payment":
+        items.append(dict(text="消耗", cx=1366, cy=1358, score=.98))
+    if issue == "position":
+        items[-1]["cx"] += 120
+    if issue == "confidence":
+        items[-1]["score"] = .76
+    screen = dict(image_size=[2560, 1440], scene="shop" if issue != "scene" else "unknown",
+                  danger_flags=["has_abandon_button"] if issue == "danger" else [], ocr_items=items)
+    assert _discount_panel(screen, 343 if issue == "stars" else 342) == (issue == "ok")

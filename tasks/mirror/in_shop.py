@@ -1253,6 +1253,18 @@ def _charge_tokens(result, expected):
             and set(words) == expected and all(.94 <= score <= 1 for score in scores))
 
 
+def _discount_reward(shot) -> bool:
+    """Match the complete free shop discount, including the only action on its award card."""
+    if getattr(shot, "mode", None) != "L" or shot.size != (2560, 1440):
+        return False
+    pixels = np.asarray(shot)
+    effect = ocr.run(pixels[478:950, 1038:1915])
+    return (any(_charge_tokens(effect, {f"商店强化E.G.{letter}饰品所需经费减少30%"}) for letter in ("O", "0"))
+            and _charge_fusion_text(pixels[251:408, 990:1550], {"获得E.G.O饰品！"})
+            and _charge_fusion_text(pixels[848:956, 636:1008], {"翻新的商品"})
+            and _charge_fusion_text(pixels[1005:1135, 1060:1500], {"确认"}))
+
+
 def _judgment_reward(shot, *, header=None, title=None):
     """A specific free follow-up with the third/fourth-position Slash effect."""
     if getattr(shot, "mode", None) != "L" or shot.size != (2560, 1440):
@@ -2668,7 +2680,8 @@ class Shop:
         if retry() is False:
             raise self.RestartGame()
 
-    def _clear_fusion_bonus(self, previous: str | None, *, check_owner=None, pending_judgment=None) -> bool:
+    def _clear_fusion_bonus(self, previous: str | None, *, check_owner=None, pending_judgment=None,
+                            pending_discount=None) -> bool:
         """Handle the known free reward and an optional afterimage, never a second paid operation."""
         button = "mirror/road_in_mir/ego_gift_get_confirm_assets.png"
         pos = auto.find_element(button, model="clam", threshold=.90)
@@ -2703,7 +2716,8 @@ class Shop:
                 name, anchor, old = prior
                 if (anchor != pos or old is auto.screenshot or not np.array_equal(
                         np.asarray(old)[309:947, 600:1966], np.asarray(auto.screenshot)[309:947, 600:1966])
-                        or text((1060, 1005, 1500, 1135)) != "确认"):
+                        or text((1060, 1005, 1500, 1135)) != "确认"
+                        or (name == "翻新的商品" and not _discount_reward(auto.screenshot))):
                     break
                 if check_owner:
                     check_owner()
@@ -2718,6 +2732,12 @@ class Shop:
                 continue
             allow_judgment = previous == "第五类永动机" and not sent
             name = _fusion_receipt_name(auto.screenshot, verify_bonus=allow_judgment)
+            if attempt == 0 and pending_discount is not None:
+                if (not check_owner or pending_judgment is not None or previous != "震颤耦合"
+                        or name != "翻新的商品" or not np.array_equal(
+                            np.asarray(pending_discount)[309:947, 600:1966],
+                            np.asarray(auto.screenshot)[309:947, 600:1966])):
+                    raise FusionDialogBlocked("额外折扣与原记录不符，未确认")
             if attempt == 0 and pending_judgment is not None:
                 if (name != "宣判之刻" or not np.array_equal(
                         np.asarray(pending_judgment)[309:947, 600:1966], np.asarray(auto.screenshot)[309:947, 600:1966])):
@@ -2733,6 +2753,9 @@ class Shop:
                 break
             if name == "宣判之刻" and allow_judgment:
                 pass
+            elif name == "翻新的商品":
+                if sent or pending_judgment is not None or not _discount_reward(auto.screenshot):
+                    break
             elif name in tiers:
                 if (sent & set(tiers) or text((1040, 480, 1910, 680)) !=
                         f"视作{tiers[name]}级EGO饰品可在商店中进行售卖或作为合成材料使用"):
@@ -2955,35 +2978,67 @@ class Shop:
                 self.expert_advisor.record_acquired_gift(name, source="fusion")
             self._resumed_charge = (name, f"charge_{shape}")
             log.info(f"原店已核实合成回执：{name}")
-            button = "mirror/road_in_mir/ego_gift_get_confirm_assets.png"
-            for _ in range(6):
-                auto.sleep(.35)
-                shot = auto.take_screenshot()
-                if shot is None:
-                    continue
-                if auto.find_element(button, model="clam", threshold=.9):
-                    check_owner()
-                    self._clear_fusion_bonus(name, check_owner=check_owner)
-                    continue
-                if (_fusion_field((915, 149, 1614, 280)) != "合成EGO饰品"
-                        or _fusion_field((923, 1135, 1083, 1210)) != "关闭"
-                        or not auto.find_element("mirror/shop/gifts_list_block.png", model="clam")):
-                    continue
-                fresh = auto.take_screenshot()
-                if (fresh is None or fresh is shot or fresh.size != (2560, 1440)
-                        or auto.find_element(button, model="clam")
-                        or not auto.find_element("mirror/shop/gifts_list_block.png", model="clam")
-                        or _fusion_field((915, 149, 1614, 280)) != "合成EGO饰品"
-                        or _fusion_field((923, 1135, 1083, 1210)) != "关闭"
-                        or "获得" in _fusion_field((990, 251, 1550, 408))):
-                    break
-                check_owner()
-                auto.mouse_click(1000, 1170)
-                auto.sleep(.6)
-                return
-            raise FusionDialogBlocked("成品已核实，未确认返回配方列表，停止操作")
+            self._close_reward_list(name, check_owner)
         finally:
             self._decision_floor = None
+
+    def finish_pending_discount(self, floor, dialog, balance, *, check_owner):
+        """Acknowledge the identified free reward only. Never use this to start a fusion."""
+        if not (self.endless_rich_shop and self._noir() and not self.shop_fuse_use_starlight
+                and self.paid_shop_floor == self.exit_only_floor == floor and 6 <= floor <= 15
+                and type(balance) is int and balance >= 0 and check_owner
+                and "震颤耦合" in self.expert_advisor.owned_gifts
+                and "翻新的商品" not in self.expert_advisor.owned_gifts):
+            raise FusionDialogBlocked("无法确认赠品的原店或合成记录")
+        self._decision_floor = floor
+        try:
+            check_owner()
+            shot = auto.take_screenshot()
+            if (shot is None or shot is not auto.screenshot or not self._clear_fusion_bonus(
+                    "震颤耦合", check_owner=check_owner, pending_discount=dialog)):
+                raise FusionDialogBlocked("未核实折扣赠品按钮")
+            self._close_reward_list("震颤耦合", check_owner)
+            old = None
+            for _ in range(2):
+                check_owner()
+                fresh = auto.take_screenshot()
+                if fresh is None or fresh is old or self._visible_shelf_balance() != balance:
+                    raise FusionDialogBlocked("额外奖励后未核实原店余额，保留现场")
+                old = fresh
+            log.info(f"已核实折扣赠品及离店前余额 {balance}，不再交易")
+        finally:
+            self._decision_floor = None
+
+    def _close_reward_list(self, name, check_owner):
+        button = "mirror/road_in_mir/ego_gift_get_confirm_assets.png"
+        for _ in range(6):
+            auto.sleep(.35)
+            shot = auto.take_screenshot()
+            if shot is None:
+                continue
+            if auto.find_element(button, model="clam", threshold=.9):
+                if name == "震颤耦合":
+                    raise FusionDialogBlocked("已确认折扣赠品，出现新的确认页，保留现场")
+                check_owner()
+                self._clear_fusion_bonus(name, check_owner=check_owner)
+                continue
+            if (_fusion_field((915, 149, 1614, 280)) != "合成EGO饰品"
+                    or _fusion_field((923, 1135, 1083, 1210)) != "关闭"
+                    or not auto.find_element("mirror/shop/gifts_list_block.png", model="clam")):
+                continue
+            fresh = auto.take_screenshot()
+            if (fresh is None or fresh is shot or fresh.size != (2560, 1440)
+                    or auto.find_element(button, model="clam")
+                    or not auto.find_element("mirror/shop/gifts_list_block.png", model="clam")
+                    or _fusion_field((915, 149, 1614, 280)) != "合成EGO饰品"
+                    or _fusion_field((923, 1135, 1083, 1210)) != "关闭"
+                    or "获得" in _fusion_field((990, 251, 1550, 408))):
+                break
+            check_owner()
+            auto.mouse_click(1000, 1170)
+            auto.sleep(.6)
+            return
+        raise FusionDialogBlocked("成品已核实，未确认返回配方列表，停止操作")
 
     def fuse_system_gifts(self):
         """合成主/副双体系公式饰品（如镇魂、盗来的火焰、血雾等）"""
