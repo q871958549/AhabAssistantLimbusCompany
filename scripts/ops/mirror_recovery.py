@@ -683,6 +683,42 @@ def _theme_reload_pack(source, saved, heartbeat, floor):
         return None
 
 
+def _last_unlabelled_turn(source, saved, heartbeat, event, marker):
+    """Keep a partial TURN separate from verified wave progress. It cannot renew any clock."""
+    if saved.get("outcome") != "stuck_battle_timeout" or not isinstance(marker, list) or len(marker) != 3:
+        return None
+    try:
+        floor = heartbeat["floor"]
+        wave, total, number = marker
+        detail = re.fullmatch(rf"floor {floor} turn_submit #(\d+)", heartbeat["detail"])
+        log = source.with_suffix(".log")
+        if (not detail or floor < 11 or saved.get("modules_consumed") is not None
+                or not push_matches(saved, exact=True) or saved.get("modules_after") is not None
+                or heartbeat["scene"] != "extreme_battle" or heartbeat["battle"]["battle_restarts"] != 0
+                or not all(type(n) is int for n in marker) or not 2 <= wave == total <= 9 or not 1 <= number <= 997
+                or event["floor"] != floor or event["last_wave_turn"] != marker or event["battle_restarts"] != 0
+                or event["attempt_advances"] < 2 or event.get("interrupted_by") or event.get("exit_scene")
+                or event["deadline_kind"] != "hard_limit" or event["hard_limit_remaining_sec"] != 0
+                or event["deadline_reached"] is not True or event["stalled"] is not True
+                or not 0 <= saved["interrupted_at"] - heartbeat["last_progress_at"] <= 180
+                or source.is_symlink() or log.is_symlink() or not log.is_file() or log.stat().st_size > 8_000_000):
+            return None
+        prior, last = event["clash_observations"][-2:]
+        if (prior["marker"] != marker or last["marker"] is not None
+                or prior["departed"] is not True or last["departed"] is not True):
+            return None
+        # A controller sequence number is not a game TURN. Require the unique
+        # assignment record immediately before the matching submit heartbeat.
+        prefix = f"[INFO] [ExtremeBattle F{floor} T{detail[1]}] cols="
+        line, = (row for row in log.read_text(encoding="utf-8").splitlines() if row[10:].startswith(prefix))
+        times = {time.strftime("[%H:%M:%S]", time.localtime(heartbeat["last_progress_at"] - i)) for i in range(16)}
+        if line[:10] in times and line.endswith(f" tier=extreme (wave=? game_turn={number + 1})"):
+            return number + 1
+    except (AttributeError, IndexError, KeyError, TypeError, OSError, OverflowError, ValueError):
+        pass
+    return None
+
+
 def _checkpoint_from(source, mode, team, preset, s, h):
     floor = h.get("floor")
     origin = {}
@@ -778,6 +814,7 @@ def _checkpoint_from(source, mode, team, preset, s, h):
     # selection. Only the interrupted battle itself may support a new wave.
     events = s.get("battle_events")
     last = events[-1] if isinstance(events, list) and events and isinstance(events[-1], dict) else {}
+    partial = _last_unlabelled_turn(source, s, h, last, marker) if mode == "endless_15f" and preset == "full_3" else None
     # A fallback retry may show TURN 1 just before the absolute deadline.
     # Keep the last confirmed turn. Only a live, stable TURN 2 may complete
     # that observation, and only on this same one-wave encounter.
@@ -809,6 +846,7 @@ def _checkpoint_from(source, mode, team, preset, s, h):
                   and 0 <= s["interrupted_at"] - h["last_progress_at"] <= 180)
     return dict(
         source=source.name,
+        **({"submitted_turn_only": partial} if partial else {}),
         **({"cycle_playback": True} if transition else {}),
         **({"pending_retry": True} if pending_retry else {}),
         **(paused or ({"confirmed_pack": pack} if pack else {})),
@@ -3447,7 +3485,7 @@ def same_battle(info, screen, game_start):
     return screen.get("wave_hint") == f"WAVE {marker[0]}/{marker[1]}"
 
 
-def _battle_hud(path, *, pending_retry=False):
+def _battle_hud(path, *, pending_retry=False, allow_slide=False):
     """The full-screen OCR can keep WAVE and TURN but drop the fraction between them."""
     from PIL import Image
 
@@ -3460,6 +3498,12 @@ def _battle_hud(path, *, pending_retry=False):
                 return None
             crop = image.crop((0, 0, round(236 * h / 1440), round(195 * h / 1440)))
             items = _run_ocr_on_image(crop, quiet=False)
+            # The top panel can slide entirely off screen instead of dimming.
+            # A labelled TURN alone can only delay a second read, never confirm WAVE.
+            if (allow_slide and len(items) == 2 and items[0].get("text") == "TURN"
+                    and re.fullmatch(r"[1-9][0-9]{0,2}", items[1].get("text", ""))
+                    and all(.90 <= (item.get("score") or 0) <= 1 for item in items)):
+                return "SLIDE", int(items[1]["text"])
             # On the F13 retry the full header recognized "2" at only 76%.
             # Require both upright digit crops to agree with the original
             # token. Never repair an unlabeled, competing or ENEMY reading.
@@ -3693,11 +3737,33 @@ def _live_solo_pair(source, out_dir, display, game):
     return current_game_start() == game
 
 
+def _corner_items(screen):
+    return [t for t in screen["ocr_items"] if 0 <= t.get("cx", -1) < 215 and 38 <= t.get("cy", -1) < 186]
+
+
+def _matches_split_header(screen, hud):
+    """Require the full-frame labels and digits to agree with the independent corner crop."""
+    if list(screen.get("image_size") or []) != [2560, 1440]:
+        return False
+    header = _corner_items(screen)
+    words = ["TURN", str(hud[1])]
+    positions = [(58, 147), (143, 147)]
+    if hud[0] != "SLIDE":
+        words[:0] = ["WAVE", hud[0].removeprefix("WAVE ")]
+        positions[:0] = [(58, 74), (143, 74)]
+    if [t.get("text") for t in header] != words or not all(.90 <= (t.get("score") or 0) <= 1 for t in header):
+        return False
+    return all(abs(t["cx"] - x) <= 20 and abs(t["cy"] - y) <= 15
+               for t, (x, y) in zip(header, positions, strict=True))
+
+
 def verify_surviving_battle(info, initial, out_dir, display):
     """Confirm missing HUD fields or a single adjacent wave after a cycle cutoff."""
     start = current_game_start()
     pending = info.get("pending_retry") is True
-    if same_battle(info, initial, start) and not pending:
+    partial = info.get("submitted_turn_only")
+    matched = same_battle(info, initial, start)
+    if matched and not pending and partial is None:
         return True
     marker = info.get("last_wave_turn")
     if (not start or start > (info.get("started_at") or 0) or (info.get("modules_before") or 0) < 10
@@ -3710,7 +3776,18 @@ def verify_surviving_battle(info, initial, out_dir, display):
     next_wave = None
     if info.get("cycle_playback") is True and marker[0] < marker[1]:
         next_wave = f"WAVE {marker[0] + 1}/{marker[1]}"
-    if initial.get("wave_hint") not in (None, next_wave) and not (pending and initial.get("wave_hint") == "WAVE 1/1"):
+    if partial is not None:
+        header = _corner_items(initial)
+        first = [t.get("text") for t in header if t["cy"] < 110]
+        turn = [t for t in header if t["cy"] >= 110]
+        if (pending or next_wave or marker[0] != marker[1] or type(partial) is not int or partial != marker[2] + 1
+                or not 0 <= time.time() - info["interrupted_at"] <= 1800
+                or [t.get("text") for t in turn] != ["TURN", str(partial + 1)]
+                or not all(.90 <= (t.get("score") or 0) <= 1 for t in turn)
+                or ("WAVE" in first and first != ["WAVE", f"{marker[0]}/{marker[1]}"])
+                or (initial.get("wave_hint") is not None and not matched)):
+            return False
+    elif initial.get("wave_hint") not in (None, next_wave) and not (pending and initial.get("wave_hint") == "WAVE 1/1"):
         return False
     previous = seen_turn = None
     for i in range(1, 7):
@@ -3719,19 +3796,30 @@ def verify_surviving_battle(info, initial, out_dir, display):
         if rc or screen.get("saved_path") != str(path):
             return False
         check_screen(screen)
-        hud = _battle_hud(path, pending_retry=True) if pending else _battle_hud(path)
+        options = {"pending_retry": True} if pending else ({"allow_slide": True} if partial is not None else {})
+        hud = _battle_hud(path, **options)
         if (not hud or screen["scene"] != "battle" or screen.get("floor_hint") not in (None, info["floor"])
                 or (seen_turn is not None and hud[1] != seen_turn)):
             return False
         seen_turn = hud[1]
+        if hud[0] == "SLIDE":
+            if (partial is None or hud[1] != partial + 1 or screen.get("wave_hint") is not None
+                    or not _matches_split_header(screen, hud)):
+                return False
+            continue
         if hud[0] in ("ENEMY", "FADE") and screen.get("wave_hint") is None:
+            if partial is not None and (hud[1] != partial + 1 or any(t.get("text") == "WAVE" for t in _corner_items(screen))):
+                return False
             time.sleep(.35)
             continue
         if ((previous and previous != hud) or initial.get("wave_hint") not in (None, hud[0])
                 or screen.get("wave_hint") not in (None, hud[0])):
             return False
         expected = info
-        if next_wave and hud[0] == next_wave:
+        if partial is not None:
+            if hud[1] != partial + 1 or not _matches_split_header(screen, hud):
+                return False
+        elif next_wave and hud[0] == next_wave:
             if not 1 <= hud[1] - marker[2] <= 3:
                 return False
             expected = dict(info, last_wave_turn=[marker[0] + 1, marker[1], hud[1]])
