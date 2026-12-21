@@ -5192,3 +5192,57 @@ def test_centered_upgrade_reconciles_the_deduction_not_the_next_price(monkeypatc
                                                                scores=(.92 if fault == "weak" else .999,)))
     assert mod._delayed_upgrade_receipt(samples, before, cost) == (balance if fault == "ok" else None)
     assert not clicks and not actions
+
+
+@pytest.mark.parametrize("balance,cost,dimensions", [
+    (111, 35, [(109, 114), (99, 118)]),
+    (114, 50, [(106, 114), (104, 104)]),
+    (122, 60, [(126, 138), (138, 162)]),
+])
+@pytest.mark.parametrize("issue", ["ok", "weak", "changed", "conflict", "identical", "shift", "extra", "ambiguous"])
+def test_narrow_upgrade_receipt_requires_both_independent_readings(monkeypatch, balance, cost, dimensions, issue):
+    mod, _, _, clicks, buttons, _ = _load_in_shop(monkeypatch)
+
+    def header(coin, left, arrow, right, *, posted=False):
+        frame = np.zeros((1440, 2560), np.uint8)
+        pixels = frame[130:280, 1800:2260]
+        pixels[39:111, coin:coin+72] = 186
+        pixels[45:105, coin+6:coin+66] = 20
+        for i in range(21):
+            pixels[65+i, arrow:arrow+21-2*abs(i-10)] = 197
+        for digits, value in ((left, 113), (right, 187)):
+            for x, width in digits:
+                pixels[49:102, x:x+width] = value
+                pixels[57:90, x+4:x+10] = 20
+        if issue == "shift" and posted:
+            pixels[:] = np.roll(pixels, 9, axis=1)
+        if issue == "extra" and posted:
+            pixels[49:102, 373:388] = 187
+        if issue == "ambiguous" and posted:
+            pixels[49:102, left[0][0]:left[0][0]+15] = 110
+        return Image.fromarray(frame)
+
+    coin, left, arrow, right = {
+        111: (119, [(206, 15), (226, 15), (246, 15)], 278, [(314, 25), (343, 16)]),
+        114: (114, [(201, 15), (221, 15), (244, 23)], 283, [(318, 15), (340, 24)]),
+        122: (119, [(206, 15), (228, 24), (259, 23)], 298, [(335, 24)]),
+    }[balance]
+    quote = header(99, [(186, 15), (208, 23), (238, 23)], 278, [(x-left[0][0]+314, w) for x, w in left])
+    posted = header(coin, left, arrow, right, posted=True)
+    last = posted if issue == "identical" else posted.copy()
+    if issue == "changed":
+        last.paste(0, (2021, 179, 2050, 230))
+    reads = []
+
+    def read(crop):
+        reads.append(crop.size)
+        text = str(balance+1 if issue == "conflict" and len(reads) == 2 else balance)
+        return SimpleNamespace(txts=(text,), scores=(.979 if issue == "weak" else .995,))
+
+    monkeypatch.setattr(mod.ocr, "run", read)
+    samples = [("quote", quote), ("unreadable", posted), ("unreadable", last)]
+    accepted = issue == "ok"
+    assert mod._delayed_upgrade_receipt(samples, balance+cost, cost) == (balance if accepted else None)
+    if accepted:
+        assert reads == dimensions
+    assert not clicks and not buttons

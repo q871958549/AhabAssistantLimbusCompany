@@ -632,7 +632,12 @@ def _positive_upgrade_fields(shot: Image.Image, counts: tuple[int, int]) -> tupl
         return None
     x, y, w, h = parts[counts[0]]
     arrow = ink[y:y+h, x:x+w]
-    if (not 18 <= w <= 22 or not 18 <= h <= 22 or abs(y-65) > 2 or not 260 <= x <= 290
+    # A three-digit balance with a one-digit preview (122 → 2) shifts
+    # the arrow 8 px farther right. The coin and last digit stay centred.
+    if counts in ((3, 1), (3, 2)) and abs(coins[0][0] + parts[-1][0] + parts[-1][2] - 478) > 4:
+        return None
+    single_preview = counts == (3, 1) and 296 <= x <= 300 and 117 <= coins[0][0] <= 121
+    if (not 18 <= w <= 22 or not 18 <= h <= 22 or abs(y-65) > 2 or not (260 <= x <= 290 or single_preview)
             or arrow[:, :4].mean() < .70 or arrow[:, -4:].mean() > .30):
         return None
     left, right = parts[:counts[0]], parts[1+counts[0]:]
@@ -782,8 +787,15 @@ def _delayed_upgrade_receipt(samples: list[tuple[str, Image.Image | None]], befo
         if not moved:
             return None
         left, right = moved
-        for shot, margin, pad in ((first, 24, 18), (second, 18, 24)):
-            current = shot.crop((left-7, margin, right+7, 150-margin))
+        # Two or three narrow 1s occupy 66 or 55 px instead of ~76 px.
+        # Choose both crops by geometry before OCR. Never retry a weak read.
+        crops = ((7, 24, 18), (7, 18, 24))
+        if 100 <= balance <= 999 and 53 <= right - left <= 58:
+            crops = ((12, 33, 15), (12, 26, 10))
+        elif 100 <= balance <= 999 and 63 <= right - left <= 68:
+            crops = ((8, 30, 12), (5, 37, 14))
+        for shot, (side, margin, pad) in zip((first, second), crops, strict=True):
+            current = shot.crop((left-side, margin, right+side, 150-margin))
             if not exact(ImageOps.expand(current, border=pad, fill=0), balance):
                 return None
         return balance
