@@ -15,7 +15,9 @@ def preboss_funds(ledger, floor: int) -> int | None:
     if not routes:
         return None
     route = routes[-1]
-    funds = route.get("pack_funds")
+    if "post_alive" in route and route["post_alive"] != 12:
+        return None
+    funds = route.get("post_funds", route.get("pack_funds"))
     if (
         route.get("path") == ["boss"]
         and route.get("enter_clicked") is True
@@ -33,6 +35,8 @@ def goal_for(
     """Exact names only. Never cancel a retry/defeat veto or infer a receipt from a title."""
     if rule and not (rule.get("min_safe_floor", 99) <= floor <= rule.get("max_safe_floor", 0)):
         return None
+    if title == "精灵童话" and floor != 15:
+        return None
     if 11 <= floor <= 15 and title in _DEEP and not learned:
         if rule and rule.get("lethal_unbreakable") is not False:
             return None
@@ -43,7 +47,7 @@ def goal_for(
         not 6 <= floor <= 10
         or not rule
         or funds is None
-        or funds < _MIN_ROUTE_COST
+        or funds < (_PAIR_BUDGET if title == "时间杀人时间复刻" and _mature(inventory) else _MIN_ROUTE_COST)
         or learned > 24
         or not special_keyword(title, inventory)
     ):
@@ -57,3 +61,40 @@ def goal_for(
 
 def costly_final_pack(floor: int, name: str) -> bool:
     return floor >= 14 and (name in {"刁蛮的顾客", "5号线"} or name.startswith("6号线"))
+
+
+# Both Type E materials list at 180. Ring-fence another 240 for a roll
+# and recovery. This is a routing threshold only, never a purchase receipt.
+_PAIR_BUDGET = 2 * 180 + 240
+
+
+def _mature(inventory: list[str]) -> bool:
+    return {"第一类永动机", "暴雨"}.issubset(inventory)
+
+
+def special_materials(floor: int, pack: tuple[int, str] | None, inventory: list[str]) -> dict[str, set[str]]:
+    """Only the confirmed current rerun unlocks priority for its named parts."""
+    from module.expert.gift_routes import RERUN_PAIRS
+
+    if not pack or pack[0] != floor or not (key := special_keyword(pack[1], inventory)):
+        return {}
+    pair = RERUN_PAIRS[RERUN_TARGETS[pack[1]][1]]
+    missing = set(pair).difference(item.rstrip("+") for item in inventory)
+    return {key: missing} if missing else {}
+
+
+def route_reserve(floor: int | None, pack: tuple[int, str] | None, inventory: list[str]) -> int:
+    """Save for the next opportunity only after both universal cores are observed."""
+    if (type(floor) is not int or not 5 <= floor <= 9 or not pack or pack[0] != floor
+            or pack[1] in RERUN_TARGETS or not _mature(inventory)):
+        return 0
+    return _PAIR_BUDGET if any(special_keyword(title, inventory) for title in RERUN_TARGETS) else 0
+
+def track_offer(title: str) -> bool:
+    return title in _DEEP or title in RERUN_TARGETS
+
+
+def offer_priority(title: str) -> int:
+    # Change order only for qualifying equal-score choices. Keep higher scores first.
+    return {"即刻处刑时间": 0, "WARP快车谋杀案复刻": 0,
+            "仲春夜之梦2": 1, "精灵童话": 1}.get(title, 2)

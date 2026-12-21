@@ -33,6 +33,7 @@ from tasks.battle.battle import DefenseForSoloState
 from tasks.event import event_handling
 from tasks.mirror.get_floor import get_floor
 from tasks.mirror.in_shop import Shop
+from tasks.mirror.node_entry import NodeHeld, deep_route, enter_node, intercept
 from tasks.mirror.reward_card import get_reward_card
 from tasks.mirror.search_road import (
     MirrorMap,
@@ -262,7 +263,7 @@ class Mirror:
 
                 ledger = getattr(self.expert_advisor, "decision_ledger", None)
                 routes = getattr(ledger, "floors", {}).get(self.floor, {}).get("routes", [])
-                if retry_straight_shop(routes):
+                if retry_straight_shop(routes, self):
                     ledger.record(self.floor, "route_click", clicked=True)
                     log.info("方向键未进入商店，复核唯一连线后改用鼠标，等待切换场景")
                 return False
@@ -362,7 +363,12 @@ class Mirror:
                 if auto.find_element("mirror/road_in_mir/legend_assets.png", model="clam") or (
                     not wait_for_map and auto.find_element("mirror/road_in_mir/enter_assets.png", model="clam")
                 ):
-                    return "map", count_alive_sinners_from_bar(shot, max_slots=12), shot
+                    alive = count_alive_sinners_from_bar(shot, max_slots=12)
+                    if wait_for_map and 5 <= (getattr(self, "floor", 0) or 0) <= 9:
+                        from tasks.mirror.search_road import record_settled_funds
+
+                        record_settled_funds(getattr(self, "expert_advisor", None), self.floor, shot, alive)
+                    return "map", alive, shot
                 if wait_for_map and (
                     auto.find_element("mirror/road_in_mir/select_encounter_reward_card_assets.png", model="clam")
                     or auto.find_element("mirror/road_in_mir/acquire_ego_gift_card.png", model="clam")
@@ -766,52 +772,9 @@ class Mirror:
         return True
 
     def _try_escape_hidden_encounter(self) -> bool:
-        """进入高层节点前识别『次元反转区域 / 脱离』隐藏 Boss 警告并自动脱离。"""
-        if not auto.find_element("mirror/road_in_mir/enter_assets.png"):
+        if 0 < self.floor < 11:
             return False
-
-        shot = getattr(auto, "screenshot", None)
-        if shot is None:
-            shot = auto.take_screenshot()
-        if shot is None:
-            return False
-        arr = np.array(shot)
-        if arr.ndim < 2 or arr.size == 0:
-            return False
-
-        h, w = arr.shape[:2]
-        x1, x2 = int(w * 0.50), int(w * 0.98)
-        y1, y2 = int(h * 0.21), int(h * 0.84)
-        res = ocr.run(arr[y1:y2, x1:x2])
-        txts = [str(t) for t in (getattr(res, "txts", None) or [])]
-        boxes = getattr(res, "boxes", None)
-        joined = " ".join(txts)
-        has_hidden_marker = any(k in joined for k in ("次元反转", "认知错误", "HIDDEN"))
-        has_escape_btn = "脱离" in joined
-        if not (has_hidden_marker or (has_escape_btn and ("进入" in joined or "战斗" in joined))):
-            return False
-
-        scale = max(int(getattr(cfg, "set_win_size", 1440) or 1440), 720) / 1440.0
-        target = (int(round(1988 * scale)), int(round(1088 * scale)))
-        if boxes is not None and len(boxes) == len(txts):
-            for box, txt in zip(boxes, txts):
-                if "脱离" in txt:
-                    cx = x1 + int(np.mean([p[0] for p in box]))
-                    cy = y1 + int(np.mean([p[1] for p in box]))
-                    target = (cx, cy)
-                    break
-
-        auto.mouse_click(target[0], target[1])
-        auto.sleep(1.0)
-        advisor = getattr(self, "expert_advisor", None)
-        if advisor is not None and hasattr(advisor, "on_hidden_encounter"):
-            advisor.on_hidden_encounter(
-                floor=self.floor or 11,
-                avoided=True,
-                detail=joined[:120],
-                screenshot=shot,
-            )
-        return True
+        return intercept(self, auto)
 
     def _handle_challenge_constraints_if_present(self) -> bool:
         """识别高层『设置制约 / 累计制约点数 / 挑战』界面，点击「挑战」推进并上报心跳。"""
@@ -2131,6 +2094,7 @@ class Mirror:
         return None
 
     @begin_and_finish_time_log(task_name="镜牢寻路")
+    @deep_route
     def search_road(self, *, map_alive=None):
         if cfg.mirror_keyboard_simple_pathfinding:
             ledger = getattr(getattr(self, "expert_advisor", None), "decision_ledger", None)
@@ -2161,6 +2125,8 @@ class Mirror:
                 if self.mirror_map.enter_next_node(next_node):
                     return True
             log.debug("未能构建路线图，尝试使用最近节点法重新寻路")
+        except NodeHeld:
+            raise
         except Exception as e:
             log.debug(f"使用onnx模型寻路出错:{e}")
         finally:
@@ -2172,7 +2138,7 @@ class Mirror:
                 if search_road_default_distance():
                     auto.sleep(1)
                     return True
-                if auto.click_element("mirror/road_in_mir/enter_assets.png"):
+                if enter_node(auto):
                     return True
                 if retry() is False:
                     return False
@@ -2192,7 +2158,7 @@ class Mirror:
         except Exception as e:
             log.error(f"寻路出错:{e}")
             return False
-        if auto.click_element("mirror/road_in_mir/enter_assets.png", take_screenshot=True):
+        if enter_node(auto, take_screenshot=True):
             return True
         start_time = time.time()
         log.info("寻路出错, 尝试重进镜牢")
@@ -2214,7 +2180,7 @@ class Mirror:
             if save_click:
                 break
             auto.mouse_to_blank()
-            if auto.click_element("mirror/road_in_mir/enter_assets.png"):
+            if enter_node(auto):
                 return True
             if auto.click_element("home/drive_assets.png") or auto.find_element("home/window_assets.png"):
                 auto.sleep(0.5)

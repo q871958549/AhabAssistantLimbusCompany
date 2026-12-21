@@ -472,3 +472,37 @@ def test_avoid_cancelling_loaded_ego_on_transient_disadvantage(monkeypatch, case
                         {"improved": "favorable", "uncertain": "unknown"}.get(case, "劣势"))
     result = eb._loaded_clash_recheck(initial, .5, ("1/1", "1"), 1044.4, 1070.)
     assert result == {"same": "劣势", "improved": "favorable"}.get(case)
+
+
+def test_deep_rescue_moves_before_mass_stagger():
+    assert receipts.rescue_threshold(13, 70, [314, 190, 222, 320], 2, noir=True) == 190
+    assert receipts.rescue_threshold(13, 70, [314, None, 222, 320], 2, noir=True) == 70
+    assert receipts.rescue_threshold(13, 70, [314, 190, 222, 320], 1, noir=True) == 70
+    assert receipts.rescue_threshold(13, 70, [314, 190, 222, 320], 1, noir=True, staggered=2) == 190
+    assert receipts.rescue_threshold(9, 70, [314, 190, 222, 320], 2, noir=True) == 70
+    assert not receipts.support_card("我出剪刀，你呢？", {"我出剪刀，你呢？"})
+    assert not receipts.support_card("我出剪刀，你呢？", {"致奥德修斯", "我出剪刀，你呢？"})
+    assert receipts.support_card("我出剪刀，你呢？", {"桑丘之血", "我出剪刀，你呢？"})
+
+
+@pytest.mark.parametrize("case", ["lost", "late", "unknown", "changed", "ready"])
+def test_support_requires_badge_before_single_submit(monkeypatch, case):
+    log = {"support_x": 1044.4}
+    inputs = []
+    frames = iter([1, 2])
+    def ready(scale, result):
+        result.append(next(frames))
+        return True
+    monkeypatch.setattr(eb, "_manual_chain_ready", ready)
+    monkeypatch.setattr(eb.time, "sleep", lambda _: None)
+    monkeypatch.setattr(eb.auto.input_handler, "key_press", inputs.append)
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **kw: 3)
+    monkeypatch.setattr(eb, "_submission_state", lambda *a, **kw: "departed")
+    monkeypatch.setattr(eb, "_read_wave_turn", lambda f, s:
+                        ("", "") if case == "unknown" else ("1/1", "5" if case == "changed" and f == 2 else "4"))
+    monkeypatch.setattr(receipts, "ego_badge", lambda f, x, s: case == "ready" or (f == 2 and case != "lost"))
+    sent = eb._submit_battle_turn(1, preserve_manual_chain=True, rescue_turn=("1/1", "4"), turn_log=log)
+    assert sent is (case in ("late", "ready"))
+    assert inputs == (["return"] if sent else [])
+    assert log["submit_key_attempted"] is sent
+    assert log["support_badge"] is sent

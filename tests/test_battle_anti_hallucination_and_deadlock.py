@@ -394,12 +394,14 @@ def test_heal_wheel_checks_group_then_self_once_and_keeps_corrosion_filter(monke
 
     assert select() and clicks == [(1807, 420)]
     texts[0] = "我出剪刀"
+    assert select() and clicks[-1] == (1807, 420)  # clipped and unidentified caster
+    texts[:2] = ["我出剪刀，你呢？", "桑丘之血"]
     assert select() and clicks[-1] == (703, 420)
     banners[False] = "40%"
     assert select() and clicks[-1] == (1807, 420)
     banners[True] = "40%"
     assert not select()
-    assert len(presses) == len(scans) == 4 and len(clicks) == 3
+    assert len(presses) == len(scans) == 5 and len(clicks) == 4
 
 
 @pytest.mark.parametrize("height", [720, 1080, 1440])

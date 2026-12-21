@@ -289,6 +289,27 @@ def _capture_live_image(display: str, *, quiet: bool = True) -> tuple[Any | None
     return img, None
 
 
+def _battle_wave(image: Any, items: list[dict]) -> str | None:
+    """Recover a dropped fraction only from the same labelled HUD. Never infer it from the save."""
+    if image.size != (2560, 1440):
+        return None
+    # Full-frame OCR on the F1 workshop fight retained TURN 2 and WAVE,
+    # but dropped 1/1. Require unique full-frame labels and no competing text.
+    header = [r for r in items if 0 <= r.get("cx", -1) < 215 and 38 <= r.get("cy", -1) < 186]
+    if (len(header) != 3 or [x.get("text") for x in header[:2]] != ["WAVE", "TURN"]
+            or not re.fullmatch(r"[1-9][0-9]{0,2}", header[-1].get("text", ""))
+            or not all(.90 <= (x.get("score") or 0) <= 1 for x in header)
+            or not (header[0]["cx"] < 92 and header[0]["cy"] < 103 and header[1]["cx"] < 92
+                    and header[1]["cy"] > 110 and header[-1]["cx"] > 95 and header[-1]["cy"] > 110)):
+        return None
+    row = _run_ocr_on_image(image.crop((24, 40, 200, 104)), quiet=True)
+    if (len(row) != 2 or row[0].get("text") != "WAVE" or not all(.90 <= (x.get("score") or 0) <= 1 for x in row)
+            or not row[0]["cx"] < 70 < row[1]["cx"]):
+        return None
+    match = re.fullmatch(r"([1-9])/([1-9])", row[1].get("text", ""))
+    return f"WAVE {match[0]}" if match and int(match[1]) <= int(match[2]) else None
+
+
 def inspect_screen(
     *,
     display: str = ":2",
@@ -350,6 +371,8 @@ def inspect_screen(
 
     items = _run_ocr_on_image(img, quiet=quiet)
     cls = classify_screen(items)
+    if cls["scene"] == "battle" and not cls["danger_flags"] and cls["wave_hint"] is None:
+        cls["wave_hint"] = _battle_wave(img, items)
     capped_items = items[: max(0, int(max_lines))]
 
     payload = {

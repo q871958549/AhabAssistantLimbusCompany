@@ -186,3 +186,109 @@ def test_noir_recipe_pair_planner():
     assert special_keyword("时间杀人时间", []) is None
     assert special_keyword("WARP快车谋杀案复刻", servo + ["永动伺服电机"]) is None
     assert special_keyword("WARP快车谋杀案复刻", []) == "charge"
+
+
+def test_noir_live_budget_and_price_basis(monkeypatch, tmp_path):
+    from module.expert.noir_route import preboss_funds, route_reserve, special_materials
+
+    a = _noir_map(tmp_path, monkeypatch, 9, funds=614)
+    ledger = a.decision_ledger
+    names = ["暴食重临", "时间杀人时间复刻", "破竹之势", "经验记忆", "WARP快车谋杀案复刻"]
+    a.watchdog.memory["pack_danger_overrides"] = {names[1]: 24}
+    assert a.choose_theme_pack(10, True, names, [-5]*5, 1) == (1, False)
+    ledger.record(9, "boss_balance", balance=490, alive=12)
+    assert preboss_funds(ledger, 10) == 490
+    assert a.choose_theme_pack(10, True, names, [-5]*5, 1) != (1, False)
+    ledger.record(9, "boss_balance", balance=1488, alive=12)
+    assert preboss_funds(ledger, 10) == 1488
+    assert a.choose_theme_pack(10, True, names, [-5]*5, 1) == (1, False)
+    assert special_materials(9, (9, names[1]), ["银色的表壳"]) == {"tremor": {"锈蚀的指针"}}
+    assert not special_materials(9, (8, names[1]), [])
+    assert not special_materials(9, (9, names[1]), ["怀表：Type E"])
+    assert route_reserve(8, (8, "教材"), a.owned_gifts) == 600
+    assert not route_reserve(8, (8, names[1]), a.owned_gifts)
+    assert not route_reserve(8, (8, "教材"), ["第一类永动机"])
+    assert not route_reserve(10, (10, "教材"), a.owned_gifts)
+    ledger.record(9, "boss_balance", balance=1488, alive=10)
+    assert preboss_funds(ledger, 10) is None
+
+
+def test_only_confirmed_boss_routes_train_package_risk(tmp_path, monkeypatch):
+    a = _noir_map(tmp_path, monkeypatch, 12)
+    ledger = a.decision_ledger
+    a.current_pack_name = "N公司新九人会"
+    a.confirmed_pack = 13, a.current_pack_name
+    ledger.record(13, "route", direction=None, map_alive=12)
+    report = dict(outcome="defeat", turns=4, turn_logs=[dict(unmitigated_bad_clashes=[1])])
+    a.on_extreme_battle_finished(floor=13, summary=report)
+    a.on_battle_finished(floor=13, pre_alive=12, post_alive=None, elapsed_sec=920,
+                         async_coach=False, used_extreme_battle=True, unmitigated_bad_clashes=1)
+    assert not a.watchdog.extra_pack_danger(a.current_pack_name)
+    assert "pack_name" not in a.watchdog.memory["extreme_battles"][-1]
+    ledger.record(13, "route", direction="M", path=["boss"], enter_clicked=True, map_alive=12)
+    a.on_extreme_battle_finished(floor=13, summary=dict(report, outcome="victory"))
+    a.on_battle_finished(floor=13, pre_alive=12, post_alive=None, elapsed_sec=398,
+                         async_coach=False, used_extreme_battle=True, unmitigated_bad_clashes=1)
+    assert a.watchdog.extra_pack_danger(a.current_pack_name) == 6
+    assert a.watchdog.memory["extreme_battles"][-1]["pack_name"] == a.current_pack_name
+
+
+def test_noir_deep_priorities_and_veto_reasons(tmp_path, monkeypatch):
+    a = _noir_map(tmp_path, monkeypatch, 12)
+    names = ["精灵童话", "即刻处刑时间", "身负重担者们", "3号线", "紫色编码"]
+    assert a.choose_theme_pack(13, True, names, [-5]*5, 5) == (1, False)
+    a.watchdog.memory["needs_shop_revive"] = True
+    assert a.choose_theme_pack(13, True, names, [-5]*5, 5)[1]
+    assert a.decision_ledger.floors[13]["packs"][-1]["noir_checks"]["即刻处刑时间"] == "revive"
+    names[1] = "血腥味"
+    assert a.choose_theme_pack(13, True, names, [-5]*5, 5)[1]
+    assert a.choose_theme_pack(15, True, names, [-5]*5, 5) == (0, False)
+
+
+def test_noir_trial_pressure_is_bounded():
+    from module.expert.mirror_advisor import noir_trial_penalty
+    effects = [dict(kind="max_hp_pct", value=40), dict(kind="damage_dealt_pct", value=15)]
+    baseline = noir_trial_penalty(effects, {})
+    assert baseline < noir_trial_penalty(effects, dict(max_hp_pct=350, damage_dealt_pct=115)) <= baseline + 12
+    assert noir_trial_penalty([dict(kind="damage_dealt_pct", value=-10)], {"max_hp_pct": 400}) == 0
+
+
+def test_review_separates_route_attempts_from_gifts_and_hidden_fights(tmp_path):
+    from scripts.ops.mirror_decisions import DecisionLedger, compact_decisions
+    from scripts.ops.mirror_report import analyze
+    book = DecisionLedger(tmp_path)
+    book.record(10, "pack", candidate="时间杀人时间复刻", refresh=False, noir_goal="怀表：Type E",
+                noir_checks={"时间杀人时间复刻": "keep"}, pack_funds=614)
+    book.record(10, "pack_exit", title="时间杀人时间复刻", left_screen=True)
+    book.record(10, "shop_open", amount=1400)
+    book.record(10, "fusion_prompt", method="system", recipe="怀表：Type E", gift="摩擦残片")
+    book.record(13, "node_guard", status="avoided")
+    book.record(13, "node_guard", status="warning")
+    rows = compact_decisions(tmp_path, all_floors=True)
+    rpt = analyze(push(), rows)
+    assert rpt["core_gifts"]["怀表：Type E"]["receipts"] == 0
+    assert rpt["entry_checks"] == {"avoided": 1, "warning": 1}
+    assert rpt["noir_offers"][0]["pack_funds"] == 614
+    assert not rpt["core_gifts"]["怀表：Type E"]["seen"]
+
+
+def test_balance_requires_named_boss_and_two_equal_ocr_reads(monkeypatch, tmp_path):
+    from PIL import Image
+
+    from module.expert.noir_route import preboss_funds
+    from tasks.mirror import search_road
+    a = _noir_map(tmp_path, monkeypatch, 9, funds=614)
+    frame = Image.new("L", (2560, 1440))
+    reads = iter([["1488"], ["488"], ["1488"], ["1488"]])
+    monkeypatch.setattr(search_road.auto, "find_text_element", lambda *a, **kw: next(reads), raising=False)
+    for expect in (614, 1488):
+        search_road.record_settled_funds(a, 9, frame, 12)
+        assert preboss_funds(a.decision_ledger, 10) == expect
+
+
+def test_high_floor_resume_is_flagged_if_history_lost():
+    from scripts.ops.mirror_report import analyze
+    row = dict(push(), start_floor=11, trial_sources=[], recovery=None, advisor_source=None)
+    assert analyze(row, [])["history_incomplete"] is True
+    assert "history_incomplete" not in analyze(dict(row, advisor_source="run_20261221_135635"), [])
+    assert "history_incomplete" not in analyze(dict(row, start_floor=1), [])

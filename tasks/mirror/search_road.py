@@ -13,6 +13,7 @@ from module.config import cfg
 from module.logger import log
 from module.my_error.my_error import InputAttributeError
 from tasks.base.retry import retry
+from tasks.mirror.node_entry import enter_node, intercept
 
 # 道路网格参数基于 2560×1440 游戏截图标定。
 ROAD_COLUMN_GAP = 520
@@ -74,11 +75,11 @@ class MirrorMap:
         if next_position := self._get_next_position(next_step):
             auto.mouse_click(next_position[0], next_position[1])
             sleep(1.25)
-            if auto.click_element("mirror/road_in_mir/enter_assets.png", take_screenshot=True):
+            if enter_node(auto, take_screenshot=True):
                 return True
         if auto.click_element("mirror/mybus_default_distance.png", take_screenshot=True):
             sleep(1.25)
-            if auto.click_element("mirror/road_in_mir/enter_assets.png", take_screenshot=True):
+            if enter_node(auto, take_screenshot=True):
                 return True
         return False
 
@@ -142,7 +143,7 @@ def _keyboard_enter_succeeded() -> bool:
 
     成功条件：点击到"进入"按钮。
     """
-    if auto.click_element("mirror/road_in_mir/enter_assets.png", take_screenshot=True):
+    if enter_node(auto, take_screenshot=True):
         return True
     return False
 
@@ -250,7 +251,7 @@ def _recover_bus_to_viewport(scale: float) -> tuple[str, list | tuple | None]:
         for key in ("right", "up", "down"):
             auto.key_press(key)
             sleep(0.7)
-            if auto.click_element("mirror/road_in_mir/enter_assets.png", take_screenshot=True):
+            if enter_node(auto, take_screenshot=True):
                 return "entered", None
             if bus_pos := auto.find_element("mirror/mybus_default_distance.png", take_screenshot=True):
                 return "bus", bus_pos
@@ -295,7 +296,7 @@ def search_road_default_distance():
             if 0 < road[0] < cfg.set_win_size * 16 / 9 and 0 < road[1] < cfg.set_win_size:
                 auto.mouse_click(road[0], road[1])
                 sleep(0.75)
-                if auto.click_element("mirror/road_in_mir/enter_assets.png", take_screenshot=True):
+                if enter_node(auto, take_screenshot=True):
                     return True
     # 如果中、下两个节点没有权重3的节点，查看所有节点的权重，选择权重最大的节点进入
     if bus_position := auto.find_element("mirror/mybus_default_distance.png", take_screenshot=True):
@@ -330,7 +331,7 @@ def search_road_default_distance():
             if 0 < road[0] < cfg.set_win_size * 16 / 9 and 0 < road[1] < cfg.set_win_size:
                 auto.mouse_click(road[0], road[1])
                 sleep(0.75)
-                if auto.click_element("mirror/road_in_mir/enter_assets.png", take_screenshot=True):
+                if enter_node(auto, take_screenshot=True):
                     return True
     return False
 
@@ -357,10 +358,10 @@ def search_road_farthest_distance():
             if 0 < road[0] < cfg.set_win_size * 16 / 9 and 0 < road[1] < cfg.set_win_size:
                 auto.mouse_click(road[0], road[1])
                 sleep(0.75)
-                if auto.click_element("mirror/road_in_mir/enter_assets.png", take_screenshot=True):
+                if enter_node(auto, take_screenshot=True):
                     return True
         auto.mouse_click(bus_position[0], bus_position[1])
-        if auto.click_element("mirror/road_in_mir/enter_assets.png", take_screenshot=True):
+        if enter_node(auto, take_screenshot=True):
             return True
     return False
 
@@ -371,7 +372,7 @@ def search_road_from_road_map(hard_mode=False):
 
     if auto.click_element("mirror/mybus_default_distance.png", take_screenshot=True):
         sleep(0.75)
-        if auto.click_element("mirror/road_in_mir/enter_assets.png", take_screenshot=True):
+        if enter_node(auto, take_screenshot=True):
             return True, True
 
     bus_pos = auto.find_element("mirror/mybus_default_distance.png", take_screenshot=True)
@@ -816,7 +817,7 @@ def _straight_shop() -> tuple[int, int, int, int] | None:
     return bus[0], bus[1], x, y
 
 
-def retry_straight_shop(routes: list[dict]) -> bool:
+def retry_straight_shop(routes: list[dict], owner=None) -> bool:
     """One pointer retry inside the existing recovery budget. True means Enter sent, not arrival."""
     if len(routes) < 2 or not all(
         r.get("direction") == "M" and r.get("available") == {"M": "shop"}
@@ -840,6 +841,8 @@ def retry_straight_shop(routes: list[dict]) -> bool:
     button = auto.find_element("mirror/road_in_mir/enter_assets.png", model="clam", threshold=.90)
     if not button or not np.allclose(button, (2200 * scale, 1084 * scale), atol=30 * scale, rtol=0):
         return False
+    if owner is not None and owner.floor >= 11 and intercept(owner, auto, present=True):
+        return False
     return bool(auto.mouse_click(*button))
 
 
@@ -850,6 +853,17 @@ def _map_cost(digits):
     if re.fullmatch(r"(?:[0-9]{1,5}|[0-9]{1,2},[0-9]{3})", raw):
         return int(raw.replace(",", ""))
     return None
+
+
+def record_settled_funds(advisor, floor: int, shot, alive: int | None) -> None:
+    """Only called on the settled map using its existing automation frame."""
+    ledger = getattr(advisor, "decision_ledger", None)
+    routes = getattr(ledger, "floors", {}).get(floor, {}).get("routes") or []
+    if not routes or routes[-1].get("path") != ["boss"] or routes[-1].get("enter_clicked") is not True:
+        return
+    result = _battle_resources(advisor, floor, shot, "boss")
+    if "pack_funds" in result:
+        ledger.record(floor, "boss_balance", balance=result["pack_funds"], alive=alive)
 
 
 def _battle_resources(advisor, floor, frame, kind):

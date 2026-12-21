@@ -86,6 +86,10 @@ class ExtremeBattleSummary:
 _TEAM_HEAL_EGO_KEYWORDS: tuple[str, ...] = ("液囊", "水袋", "执行", "荆棘花园", "我出剪刀")
 _SELF_HEAL_EGO_KEYWORDS: tuple[str, ...] = ("提灯",)
 _HEAL_EGO_KEYWORDS: tuple[str, ...] = _TEAM_HEAL_EGO_KEYWORDS + _SELF_HEAL_EGO_KEYWORDS
+# Don's scissors need a clash win. Do not rely on a conditional heal on
+# a losing / staggered board. Keep owner checks for all other wheels.
+_DIRECT_TEAM = tuple(k for k in _TEAM_HEAL_EGO_KEYWORDS if k != "我出剪刀")
+_DIRECT_HEAL = _DIRECT_TEAM + _SELF_HEAL_EGO_KEYWORDS
 _SP_EGO_KEYWORDS: tuple[str, ...] = ("液囊", "水袋", "表象放射器", "太虚幻境", "空即是色", "盲目")
 # 表象放射器保留回理和玫瑰清花用途。不能仅因没有其他候选就把它当作破局牌。
 _CLASH_BREAK_EGO_KEYWORDS: tuple[str, ...] = (
@@ -1649,7 +1653,7 @@ def _inspect_ego_wheel_once(
         tier_bonus = _EGO_CLASH_TIER_BONUS.get(matched_kw, 0.0) if use_clash_tier_rank else 0.0
         power_bonus = float(min(max(local_power, 0), 50)) * (0.6 if use_clash_tier_rank else 0.1)
         # A personal heal is a fallback even when it has a higher roll than a party heal.
-        personal = preferred_keywords == _HEAL_EGO_KEYWORDS and matched_kw in _SELF_HEAL_EGO_KEYWORDS
+        personal = preferred_keywords in (_HEAL_EGO_KEYWORDS, _DIRECT_HEAL) and matched_kw in _SELF_HEAL_EGO_KEYWORDS
         return not personal, tier_bonus + kw_priority + power_bonus
 
     def _parse_local_power(texts_with_x: list[tuple[str, int]], target_cx: int) -> int:
@@ -1738,9 +1742,10 @@ def _inspect_ego_wheel_once(
                 titles.append((receipts.wheel_title(text), x, y))
         wheel_txts_cache = [name for name, _, _ in titles]
         names = set(wheel_txts_cache)
-        support = preferred_keywords in (_TEAM_HEAL_EGO_KEYWORDS, _HEAL_EGO_KEYWORDS, _SP_EGO_KEYWORDS)
+        support = preferred_keywords in (_TEAM_HEAL_EGO_KEYWORDS, _HEAL_EGO_KEYWORDS, _SP_EGO_KEYWORDS,
+                                         _DIRECT_HEAL, _DIRECT_TEAM)
         choices = preferred_keywords
-        if preferred_keywords == _TEAM_HEAL_EGO_KEYWORDS and receipts.group_lantern(names):
+        if preferred_keywords in (_TEAM_HEAL_EGO_KEYWORDS, _DIRECT_TEAM) and receipts.group_lantern(names):
             choices += _SELF_HEAL_EGO_KEYWORDS
 
         best_choice: tuple[tuple[bool, float], tuple[int, int]] | None = None
@@ -2429,7 +2434,8 @@ def _equip_ego_on_slot(
     purpose = ("拼点" if preferred_keywords == _CLASH_BREAK_EGO_KEYWORDS else
                "回理" if preferred_keywords == _SP_EGO_KEYWORDS else
                "清花" if preferred_keywords == _AOE_BURST_EGO_KEYWORDS else
-               "治疗" if preferred_keywords in (_HEAL_EGO_KEYWORDS, _TEAM_HEAL_EGO_KEYWORDS, _SELF_HEAL_EGO_KEYWORDS)
+               "治疗" if preferred_keywords in (_HEAL_EGO_KEYWORDS, _TEAM_HEAL_EGO_KEYWORDS, _SELF_HEAL_EGO_KEYWORDS,
+                                                     _DIRECT_HEAL, _DIRECT_TEAM)
                else "其他")
     log.info(
         f"[ExtremeBattle EGO] slot_x={slot_x_1440:.1f} target={target} "
@@ -3577,6 +3583,24 @@ def _retry_rescue_gear(first: np.ndarray, scale: float, marker: tuple[str, str])
     auto.mouse_click(*gear)
 
 
+def _support_ready(scale: float, x: float, marker: tuple[str, str] | None) -> bool:
+    """Wait once for a delayed badge. No Enter or new assignment during verification."""
+    if not marker or not all(marker):
+        return False
+    for attempt in range(2):
+        if attempt:
+            time.sleep(.25)
+        frames = []
+        if not _manual_chain_ready(scale, frames) or not frames:
+            return False
+        frame = frames[-1]
+        if _read_wave_turn(frame, scale) != marker:
+            return False
+        if receipts.ego_badge(frame, x, scale):
+            return True
+    return False
+
+
 def _submit_battle_turn(
     scale: float,
     *,
@@ -3593,13 +3617,15 @@ def _submit_battle_turn(
     """
     if preserve_manual_chain:
         support_x = (turn_log or {}).get("support_x")
-        ready = []
-        if not (_manual_chain_ready(scale, ready) if support_x is not None else _manual_chain_ready(scale)):
+        if support_x is not None:
+            turn_log["support_badge"] = _support_ready(scale, support_x, rescue_turn)
+            ready = turn_log["support_badge"]
+        else:
+            ready = _manual_chain_ready(scale)
+        if not ready:
             if turn_log is not None:
                 turn_log["submit_key_attempted"] = False
             return False
-        if ready and turn_log is not None:
-            turn_log["support_badge"] = receipts.ego_badge(ready.pop(), support_x, scale)
     if turn_log is not None:
         turn_log["submit_key_attempted"] = True
     auto.input_handler.key_press("return")
@@ -4445,6 +4471,7 @@ def run_extreme_battle(
 
         inactive = {float(c["owner_portrait_cx"]) for c in cols if c.get("is_portrait")
                     and receipts.staggered(frame, float(c["owner_portrait_cx"]), scale, _default_ocr_text)}
+        staggered_count = len(inactive)
         inactive.update(reserved)
         inactive.update(float(c["owner_portrait_cx"]) for c in cols
                         if c.get("is_portrait") and receipts.ego_badge(frame, float(c["cx"]), scale))
@@ -4452,7 +4479,7 @@ def run_extreme_battle(
             eff_heal_hp = receipts.rescue_threshold(
                 summary.floor, normal_heal_hp,
                 [s.get("hp") for c, s in zip(cols, slot_states) if c.get("is_portrait")], len(bad_cols),
-                noir=noir,
+                noir=noir, staggered=staggered_count,
             )
             if (noir and eff_heal_hp > normal_heal_hp and turn_min_hp is not None
                     and 0 < turn_min_hp <= 40 and turn > last_proactive_turn):
@@ -4537,6 +4564,11 @@ def run_extreme_battle(
 
             found_ego = False
             for pass_kw, pass_cands in probe_passes:
+                if healing and summary.floor >= 11 and (urgent or bad_cols or staggered_count):
+                    if pass_kw == _TEAM_HEAL_EGO_KEYWORDS:
+                        pass_kw = _DIRECT_TEAM
+                    elif pass_kw == _HEAL_EGO_KEYWORDS:
+                        pass_kw = _DIRECT_HEAL
                 for px_try in pass_cands:
                     check_deadline()
                     if _slot_key(px_try) in skip_set or unopenable_slot_fails.get(_slot_key(px_try), 0) >= 2:
@@ -4577,7 +4609,7 @@ def run_extreme_battle(
                         ego_equipped.append(px_try)
                         found_ego = True
                         # Only a group-only match can identify a healer for other portraits.
-                        if healing and pass_kw == _TEAM_HEAL_EGO_KEYWORDS:
+                        if healing and pass_kw in (_TEAM_HEAL_EGO_KEYWORDS, _DIRECT_TEAM):
                             last_heal_portrait_x = px_try
                         break
                     # 缓存未命中结果，防止后续回合对同一非治疗/仅带基础 ZAYIN/不可开轮盘罪人反复长按空扫
@@ -5071,6 +5103,21 @@ def run_extreme_battle(
         )
         if observer is not None:
             observer.finish(observation, summary.turn_logs[-1], submitted, toggled_slots)
+            care = observation.get("support") or {}
+            if care.get("healing") and care.get("loaded"):
+                confirmed = bool(observation["departed"] and care["retained"])
+                summary.turn_logs[-1]["heal_submitted"] = confirmed
+                if not confirmed:
+                    # An unverified cast cannot consume the next turn's heal
+                    # cooldown or identify a reliable healer. Preserve this
+                    # turn's submission/slot guards.
+                    summary.proactive_heals = max(0, summary.proactive_heals - 1)
+                    last_proactive_turn = turn - max(0, normal_cooldown - 1)
+                    x = care["x"]
+                    if x == last_heal_portrait_x:
+                        last_heal_portrait_x = None
+                    if x in previous_faces:
+                        deferred_healer[x] = previous_faces[x]
         if trace and pending:
             pending_recorded = True
             _record_pending_assignment(advisor, summary.floor, summary.turn_logs[-1], assigned_frame, pending[-1])

@@ -282,7 +282,7 @@ def test_try_escape_hidden_encounter_detects_and_clicks_escape(tmp_path: Path, m
     clicks: list[tuple[int, int]] = []
     fake_auto = SimpleNamespace(
         screenshot=np.zeros((1440, 2560, 3), dtype=np.uint8),
-        find_element=lambda path, **kw: path == "mirror/road_in_mir/enter_assets.png",
+        find_element=lambda path, **kw: path.endswith("legend_assets.png" if clicks else "enter_assets.png"),
         take_screenshot=lambda: np.zeros((1440, 2560, 3), dtype=np.uint8),
         mouse_click=lambda x, y, **kw: clicks.append((x, y)),
         sleep=lambda _s: None,
@@ -298,7 +298,7 @@ def test_try_escape_hidden_encounter_detects_and_clicks_escape(tmp_path: Path, m
         )
     )
     monkeypatch.setattr(mirror_mod, "auto", fake_auto)
-    monkeypatch.setattr(mirror_mod, "ocr", fake_ocr)
+    monkeypatch.setattr("tasks.mirror.node_entry.ocr", fake_ocr)
 
     assert Mirror._try_escape_hidden_encounter(m) is True
     assert len(clicks) == 1
@@ -306,6 +306,7 @@ def test_try_escape_hidden_encounter_detects_and_clicks_escape(tmp_path: Path, m
     assert cx > 1900 and cy > 900
     assert m.expert_advisor.watchdog.memory["run_stats"]["hidden_encounters_avoided"] == 1
 
+    clicks.clear()
     # Normal battle node (no 次元反转 / 脱离) must return False
     fake_ocr.run = lambda _img: SimpleNamespace(txts=("常规遭遇战", "进入战斗"), boxes=[])
     assert Mirror._try_escape_hidden_encounter(m) is False

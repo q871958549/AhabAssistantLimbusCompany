@@ -380,6 +380,21 @@ def analyze(summary: dict, decisions: list[dict], *, settlement: dict | None = N
             notes.append(f"凶弹开战前地图资源偏低，改用空洞编队 {misses} 次。入场资源增益另核。")
         notes.append(f"沿用正确出战队列 {trial['retained']} 次，未核实操作栏 {trial['bar_unconfirmed']} 次。"
                      "长按和技能图标变化分别记录，均不计作已施放。")
+    checks = {}
+    offers = []
+    for row in decisions:
+        for status, n in (row.get("entry_checks") or {}).items():
+            if type(n) is int and n > 0:
+                checks[status] = checks.get(status, 0) + n
+        offers.extend(dict(offer, floor=row["floor"]) for offer in row.get("noir_offers", []))
+    if checks:
+        notes.append(f"隐藏战确认脱离 {checks.get('avoided', 0)} 次，"
+                     f"其余入口拦截 {sum(checks.values()) - checks.get('avoided', 0)} 次，按检查次数统计。")
+    partial_history = (push_matches(summary, exact=True) and type(summary.get("start_floor")) is int
+                       and summary["start_floor"] > 1 and not summary.get("advisor_source")
+                       and not summary.get("recovery") and not summary.get("trial_sources"))
+    if partial_history:
+        notes.append("续局缺少可核对的前段苦难与饰品记录，当前数值仅代表续局段。")
     cores = {}
     trial_hp = {}
     if push_matches(summary, exact=True):
@@ -394,6 +409,13 @@ def analyze(summary: dict, decisions: list[dict], *, settlement: dict | None = N
                 notes.append(f"苦难记录中体力上限累计增加 {normal:g}%，另有首领战专属加成 {boss}%。"
                              "仅统计已核到的词条，实际体力以敌方面板为准。")
         cores = core_progress(summary.get("owned_gifts") or [], include_alternative=True, noir=summary["team"] == 3)
+        if summary["team"] == 3:
+            from module.expert.gift_routes import RERUN_PAIRS
+
+            seen = set(summary.get("owned_gifts") or [])
+            for name in ("永动伺服电机", "怀表：Type E"):
+                cores[name] = dict(seen=name in seen, unseen=[] if name in seen else
+                                   [part for part in RERUN_PAIRS[name] if part not in seen])
         for name, info in cores.items():
             info["receipts"] = sum(1 for shop in shops for item in (shop.get("fusion_prompts") or [])
                                    if isinstance(item, dict) and item.get("gift") == name)
@@ -408,6 +430,9 @@ def analyze(summary: dict, decisions: list[dict], *, settlement: dict | None = N
                          f"{clashes['higher_hp']}/{clashes['hp_pairs']}，无法单独归因于治疗。")
     return {
         **({"high_floor_clashes": clashes} if clashes else {}),
+        **({"history_incomplete": True} if partial_history else {}),
+        **({"entry_checks": checks} if checks else {}),
+        **({"noir_offers": offers} if offers else {}),
         **({"core_gifts": cores} if cores else {}),
         **({"trial_hp": trial_hp} if trial_hp else {}),
         **({"farm_trial": trial} if trial else {}),

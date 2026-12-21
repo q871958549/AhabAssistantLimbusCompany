@@ -5303,3 +5303,33 @@ def test_farm_unpriced_detail_emblem_does_not_hide_the_inventory(monkeypatch, ca
     else:
         assert attempts == [(emblem, "opening")]
     assert not buttons and (1609, 1171) not in clicks
+
+
+@pytest.mark.parametrize("case", ["exact", "wrong_title", "changed_price", "missing_debit"])
+def test_noir_rerun_part_rechecks_selected_panel(monkeypatch, tmp_path, case):
+    mod, shop, auto, clicks, *_ = _load_in_shop(monkeypatch)
+    book = _track_shop(shop, auto, tmp_path, 780)
+    book.record(9, "shop_open", amount=780)
+    _managed_farm(shop, 9, ["第一类永动机", "暴雨", "锈蚀的指针"])
+    shop.farm_hard, shop.endless_rich_shop = False, True
+    shop.expert_advisor.decision_ledger = book
+    shop.expert_advisor.confirmed_pack = 9, "时间杀人时间复刻"
+    received = []
+    shop.expert_advisor.record_acquired_gift = lambda name, **kw: received.append(name)
+    shop.system, shop.second_system_select = "charge", "tremor"
+    shop.skill_replacement = False
+    shop.max_normal_refresh = shop.max_keyword_refresh = 0
+    auto.screenshot = Image.new("L", (2560, 1440), 150)
+    badge, button = (1294, 880), (1512, 965)
+    auto.find_map["mirror/shop/enhance_gifts/shop_tremor.png"] = [[badge]]
+    auto.find_map["mirror/shop/purchase_assets.png"] = [button, button]
+    monkeypatch.setattr(mod, "_shelf_recipe_name", lambda *a: "银色的表壳" if "银色的表壳" in a[-1] else "")
+    monkeypatch.setattr(mod, "_purchase_title", lambda *a, **kw: "护腕" if case == "wrong_title" else "银色的表壳")
+    quotes = iter([180, 280 if case == "changed_price" else 180])
+    monkeypatch.setattr(mod, "_recipe_price", lambda *a: next(quotes))
+    monkeypatch.setattr(shop, "_get_cost", lambda **kw: (610 if case == "missing_debit" else 600)
+                        if button in clicks else 780)
+    shop.buy_gifts()
+    assert clicks.count(button) == int(case in ("exact", "missing_debit"))
+    assert received == (["银色的表壳"] if case == "exact" else [])
+    assert len(book.floors[9]["shops"][0]["debits"]) == int(case == "exact")

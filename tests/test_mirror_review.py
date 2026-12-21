@@ -3938,7 +3938,7 @@ def test_high_floor_evidence_through_actual_dispatch(tracked_extreme, monkeypatc
     t.mirror.expert_advisor.archetype, t.mirror.expert_advisor.secondary_archetype = "charge", "tremor"
     slots = [dict(col_idx=i, cx=x, owner_portrait_cx=x, is_portrait=True, ribbon_x=x+56) for i, x in enumerate((720., 880.))]
     monkeypatch.setattr(eb, "_detect_screen_phase", lambda *a, **kw: next(phases, "victory"))
-    monkeypatch.setattr(eb, "_read_wave_turn", lambda *a: ("1/1", next(steps)))
+    monkeypatch.setattr(eb, "_read_wave_turn", lambda *a: ("1/1", "1" if isinstance(a[0], str) else next(steps)))
     monkeypatch.setattr(eb, "count_fielded_portraits", lambda _: 2)
     monkeypatch.setattr(eb, "detect_battle_columns_bgr", lambda *_: slots)
     monkeypatch.setattr(eb, "_portrait_samples", lambda *_: {720.: "a", 880.: "b"})
@@ -3952,7 +3952,7 @@ def test_high_floor_evidence_through_actual_dispatch(tracked_extreme, monkeypatc
     monkeypatch.setattr(eb.auto, "mouse_click", lambda *_: None, raising=False)
 
     def equip(x, *args, diag_out, preferred_keywords, **kw):
-        healing = preferred_keywords == eb._TEAM_HEAL_EGO_KEYWORDS
+        healing = preferred_keywords in (eb._TEAM_HEAL_EGO_KEYWORDS, eb._DIRECT_TEAM)
         if case == "clash" and healing:
             return False
         diag_out.update(target_x=1060, confirmed=True, selected_title="液囊" if healing else "迫近之日")
@@ -4040,6 +4040,8 @@ def test_clash_scan_informs_next_heal_without_replaying_a_failed_card(tracked_ex
     reader = {"n": 0}
     calls = []
     def marker(*a):
+        if isinstance(a[0], str):
+            return "2/2", str(6+reader["n"])
         reader["n"] += 1
         return "2/2", str(6+reader["n"])
     def scan(x, *a, preferred_keywords, diag_out, **kw):
@@ -4064,7 +4066,12 @@ def test_clash_scan_informs_next_heal_without_replaying_a_failed_card(tracked_ex
     monkeypatch.setattr(eb.auto, "mouse_click", lambda *_: None, raising=False)
     monkeypatch.setattr(eb, "_equip_ego_on_slot", scan)
     monkeypatch.setattr(eb, "_ORIG_EQUIP_EGO_ON_SLOT", scan)
+    monkeypatch.setattr(eb, "_submit_battle_turn", t.original_submit)
+    monkeypatch.setattr(eb, "_manual_chain_ready", lambda s, frames=None: frames is None or not frames.append("ready"))
+    monkeypatch.setattr(eb.receipts, "ego_badge", lambda f, *a: isinstance(f, str))
+    monkeypatch.setattr(eb, "_submission_state", lambda *_a, **kw: "departed")
     result = eb.run_extreme_battle(13)
+    assert result.turn_logs[-1]["heal_submitted"]
     assert calls == [(1, 720.), (2, 1044.), (3, 720.)]
     assert result.proactive_heals == 1
 

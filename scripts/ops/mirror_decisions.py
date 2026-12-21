@@ -98,6 +98,17 @@ class DecisionLedger:
         elif action == "route":
             row["routes"].append(fields)
             row["routes"] = row["routes"][-24:]
+        elif action == "node_guard":
+            status = fields.get("status")
+            if status not in ("avoided", "warning", "unknown", "unconfirmed"):
+                return
+            counts = row.setdefault("entry_checks", {})
+            counts[status] = counts.get(status, 0) + 1
+        elif action == "boss_balance" and row["routes"]:
+            last = row["routes"][-1]
+            if last.get("path") != ["boss"] or last.get("enter_clicked") is not True:
+                return
+            last.update(post_funds=_balance(fields.get("balance")), post_alive=fields.get("alive"))
         elif action == "route_click" and row["routes"]:
             row["routes"][-1]["enter_clicked"] = fields["clicked"]
         elif action == "shop_open":
@@ -240,6 +251,12 @@ def _record_pack_retries(history, run, summary, rows, *, long_pack_floors=None):
         floor = row["floor"]
         if floor < 11:
             continue
+        last = row.get("last_route")
+        # Legacy resumed shops sometimes have only a direction; the
+        # matching recovery receipt below remains necessary in that case.
+        if (last and ("path" in last or last.get("direction") is None)
+                and (last.get("path") != ["boss"] or last.get("enter_clicked") is not True)):
+            continue
         fights = [e for e in events if e["floor"] == floor]
         if not fights or not all(type(e.get("verified_advances")) is int and e["verified_advances"] > 0
                                  and type(e.get("battle_restarts")) is int and _valid_battle_budget(e)
@@ -336,6 +353,12 @@ def _compact(floors: list[dict], *, all_floors: bool = False) -> list[dict]:
                      "pack_exit": row.get("pack_exit"), "routes": len(routes),
                      "fallbacks": sum(r["direction"] is None for r in routes),
                      "last_route": routes[-1] if routes else None, "shops": []}
+            if row.get("entry_checks"):
+                entry["entry_checks"] = row["entry_checks"]
+            offers = [{k: p[k] for k in ("candidate", "left", "refresh", "pack_funds", "noir_goal", "noir_checks")
+                       if k in p} for p in packs if p.get("noir_checks")]
+            if offers:
+                entry["noir_offers"] = offers
             # Route order only. A map seen after rewards cannot fill a battle's missing post_alive
             # or stand in for a shop decision's independent second read.
             if any("map_alive" in r for r in routes):

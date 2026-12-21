@@ -79,9 +79,14 @@ def possible_stagger(frame, x, scale) -> bool:
     return bool(((r > 130) & (g > 95) & (b < 72) & (g > b+72) & (r > b+90)).mean() > .13)
 
 
-def rescue_threshold(floor: int, normal: int, hp: list[int | None], bad: int, *, noir: bool = False) -> int:
+def rescue_threshold(floor: int, normal: int, hp: list[int | None], bad: int, *, noir: bool = False,
+                     staggered: int = 0) -> int:
     """Raise the threshold only when several portraits or clashes are at risk."""
     valid = [v for v in hp if type(v) is int and 0 < v]
+    # F13: the minimum fell from 190 to 86 while two clashes were
+    # already losing. Trigger one turn earlier only on a populated board.
+    if noir and floor >= 11 and len(valid) >= 4 and (bad >= 2 or staggered >= 2) and min(valid) <= 190:
+        return max(normal, 190)
     if noir and floor >= 8:
         wounded = sum(v <= 115 for v in valid)
         if wounded >= 2 or (wounded and bad >= 2) or any(v <= 40 for v in valid):
@@ -143,6 +148,10 @@ def group_lantern(names: set[str]) -> bool:
 
 def support_card(name: str, names: set[str]) -> bool:
     """The same localized title can belong to a different sinner on the current wheel."""
+    if name.startswith("我出剪刀"):
+        # Outis needs a hit with an unbroken coin and eligible recipients.
+        # Do not promote it as a generic heal based on the title alone.
+        return name in {"我出剪刀，你呢？", "我出剪刀，你呢?"} and "桑丘之血" in names and "致奥德修斯" not in names
     if name in {"液囊", "水袋"}:
         return "表象放射器" in names and "桑丘之血" not in names
     if name == "盲目":

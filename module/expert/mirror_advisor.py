@@ -16,7 +16,7 @@ from module.expert import DEFAULT_KB_PATH, ExpertEngine
 from module.expert.battle_telemetry import merge_battle
 from module.expert.gemini_coach import GeminiCoach
 from module.expert.health_gate import FloorHealthGate
-from module.expert.noir_route import costly_final_pack, goal_for, preboss_funds
+from module.expert.noir_route import costly_final_pack, goal_for, offer_priority, preboss_funds, track_offer
 from module.expert.recorder import GameplayRecorder
 from module.expert.self_audit import (
     DEFAULT_LEARNED_MEMORY_PATH,
@@ -107,7 +107,12 @@ def noir_trial_penalty(effects, ledger):
     prior = sum(max(0, ledger.get(k, 0)) * weight for k, weight in power.items())
     added = sum(max(0, e.get("value") or 0) * power.get(e.get("kind"), 0) for e in effects)
     damage = sum(max(0, e.get("value") or 0) for e in effects if e.get("kind") == "damage_dealt_pct")
-    return added * (14 + min(10, prior)) + damage * (.5 if prior + added >= 3 else .2)
+    # Long fights compound damage exposure. Limit the correction to less
+    # than one point of base power, even late in a high-HP run.
+    hp = sum(max(0, e.get("value") or 0) for e in effects if e.get("kind") == "max_hp_pct")
+    exposure = (hp * min(1, max(0, ledger.get("damage_dealt_pct", 0)) / 100) * .12
+                + damage * min(1, max(0, ledger.get("max_hp_pct", 0)) / 300) * .4)
+    return added * (14 + min(10, prior)) + damage * (.5 if prior + added >= 3 else .2) + min(12, exposure)
 
 
 def _relative_level_costs(choices):
@@ -675,33 +680,44 @@ class MirrorExpertAdvisor:
         # A free reroll also discards the whole offer. A verified route can keep
         # a neutral page, but cannot undo a more specific existing safety decision.
         target = {}
+        checks = {n: "safety_or_preference" for n in pack_names if noir and track_offer(n)}
+        funds = preboss_funds(self.decision_ledger, resolved_floor) if checks else None
         if (noir and resolved_floor >= 6 and preferred_threshold == 0 and max_legacy <= 0
                 and original == best_idx == retry_choice == timed_choice and not revive_cost
                 and len(pack_names) == len(legacy_weights) == 5 and not retry_risk
                 and (resolved_floor >= 11 or not self.watchdog.memory.get("needs_shop_revive"))):
-            funds = preboss_funds(self.decision_ledger, resolved_floor)
-            for score, idx in combined:
+            for score, idx in sorted(combined, key=lambda p: (-p[0], offer_priority(pack_names[p[1]]))):
                 name = pack_names[idx]
+                if name not in checks:
+                    continue
                 key = resolved_floor, name
                 past = recent.get(_battle_pack_title(name))
                 if (legacy_weights[idx] != -5 or past == "defeat" or self.mass_revives.get(key)
                         or self.pack_retries.get(key) or key in self.long_pack_floors or pack_names.count(name) != 1):
+                    checks[name] = "history_or_weight"
                     continue
                 learned = self.watchdog.extra_pack_danger(name)
                 goal = goal_for(resolved_floor, name, self.owned_gifts, funds,
                                 self._lookup_pack_rule(name), learned, proven=past == "victory")
-                if (not goal or (self.watchdog.memory.get("needs_shop_revive")
-                                 and name not in ("仲春夜之梦2", "精灵童话"))):
+                if not goal:
+                    checks[name] = "budget_or_recipe" if resolved_floor <= 10 else "floor_or_inventory_or_risk"
+                    continue
+                if self.watchdog.memory.get("needs_shop_revive") and name not in ("仲春夜之梦2", "精灵童话"):
+                    checks[name] = "revive"
                     continue
                 # Prior penalties are shared by all teams. Apply a bounded part only
                 # to a funded recipe opportunity, without changing stored history.
                 adjusted = score + learned - min(6, learned / 10)
                 if adjusted < best_score or (not should_refresh and adjusted == best_score and idx != best_idx):
+                    checks[name] = "lower_score"
                     continue
+                checks[name] = "keep"
                 best_idx, best_score, should_refresh = idx, adjusted, False
                 target = dict(noir_goal=goal, pack_funds=funds, history_cost=learned)
                 break
-        duration_note = {"duration_tiebreak": pack_names[timed_choice]} if timed_choice != best_idx and not target else {}
+        if checks:
+            target.update(noir_checks=checks, pack_funds=funds)
+        duration_note = {"duration_tiebreak": pack_names[timed_choice]} if timed_choice != best_idx and "noir_goal" not in target else {}
         if self.decision_ledger is not None:
             self.decision_ledger.record(
                 resolved_floor, "pack", refresh=should_refresh, left=request["refreshes_left"],
@@ -974,6 +990,18 @@ class MirrorExpertAdvisor:
             log.warning(f"[HealthGate] 第 {report.floor} 层健康检查={report.status}: {report.violations}")
         return payload
 
+    def _battle_pack(self, floor: int) -> str:
+        """Unverified events before a boss cannot train the theme's win/loss history."""
+        if floor < 11 or self.decision_ledger is None:
+            return self.current_pack_name
+        routes = getattr(self.decision_ledger, "floors", {}).get(floor, {}).get("routes") or []
+        if not routes or routes[-1].get("path") != ["boss"] or routes[-1].get("enter_clicked") is not True:
+            return ""
+        if not self.confirmed_pack or self.confirmed_pack[0] != floor:
+            return ""
+        title = _battle_pack_title(self.confirmed_pack[1])
+        return title if title == _battle_pack_title(self.current_pack_name) else ""
+
     def on_battle_finished(
         self,
         *,
@@ -988,6 +1016,7 @@ class MirrorExpertAdvisor:
     ) -> dict[str, Any] | None:
         """战后核查：检测减员或卡顿并持久化，触发本地自省与单层健康门禁。"""
         floor_num = max(1, int(floor or 1))
+        battle_pack = self._battle_pack(floor_num)
         casualties = (
             max(0, int(pre_alive) - int(post_alive))
             if (pre_alive is not None and post_alive is not None)
@@ -995,13 +1024,13 @@ class MirrorExpertAdvisor:
         )
         pending, self._pending_extreme = self._pending_extreme, None
         if not (used_extreme_battle and pending and pending["floor"] == floor_num
-                and pending["pack"] == self.current_pack_name and pending["archetype"] == self.archetype):
+                and pending["pack"] == battle_pack and pending["archetype"] == self.archetype):
             pending = None
         already_counted_extreme = pending is not None and self.health_gate.battles_count > 0
         prior_loss = int(already_counted_extreme and pending["outcome"] == "defeat")
         recorded_casualties = max(0, casualties - prior_loss)
         bad_clashes = max(0, int(unmitigated_bad_clashes or 0))
-        pack_base_danger = self._lookup_pack_base_danger(self.current_pack_name)
+        pack_base_danger = self._lookup_pack_base_danger(battle_pack)
         allow_pack_penalty = bool(
             used_extreme_battle or (pack_base_danger is None) or (pack_base_danger > 12.0)
         )
@@ -1015,7 +1044,7 @@ class MirrorExpertAdvisor:
         )
         ev = self.watchdog.audit_battle_outcome(
             floor=floor_num,
-            pack_name=self.current_pack_name,
+            pack_name=battle_pack,
             pre_alive=pre_alive,
             post_alive=post_alive,
             elapsed_sec=float(elapsed_sec),
@@ -1027,7 +1056,7 @@ class MirrorExpertAdvisor:
         telemetry_rec = {
             "source": "extreme_battle_post" if used_extreme_battle else "legacy_battle",
             "floor": floor_num,
-            "pack": self.current_pack_name,
+            "pack": battle_pack,
             "archetype": self.archetype,
             "pre_alive": pre_alive,
             "post_alive": post_alive,
@@ -1048,13 +1077,17 @@ class MirrorExpertAdvisor:
             # Only new loss evidence can warrant another update. Retain the
             # original healing actions so a map read cannot invent a missed heal.
             self.watchdog.learn_from_battle_telemetry(merge_battle(pending, telemetry_rec))
+        # The extreme summary already charged this same clash. A second
+        # slow-battle event is not another lost clash.
+        if already_counted_extreme and bad_clashes:
+            bad_clashes = 0
         if ev is not None or casualties > 0 or bad_clashes > 0:
             self.watchdog.reflect_on_anomaly(
                 event=ev
                 or {
                     "kind": "battle_anomaly",
                     "floor": floor_num,
-                    "details": {"pack_name": self.current_pack_name, "casualties": casualties},
+                    "details": {"pack_name": battle_pack, "casualties": casualties},
                 },
                 used_extreme_battle=bool(used_extreme_battle),
                 unmitigated_bad_clashes=bad_clashes,
@@ -1112,10 +1145,11 @@ class MirrorExpertAdvisor:
         screenshot: Any = None,
     ) -> dict[str, Any] | None:
         floor_num = max(1, int(floor or 11))
+        battle_pack = self._battle_pack(floor_num)
         verified_name = ""
         if self.hard_mode and self.confirmed_pack and self.confirmed_pack[0] == floor_num:
             name = _battle_pack_title(self.confirmed_pack[1])
-            if name == _battle_pack_title(self.current_pack_name):
+            if name == _battle_pack_title(battle_pack):
                 verified_name = name
         ev = self.watchdog.record_extreme_battle_summary(
             floor=floor_num,
@@ -1125,7 +1159,7 @@ class MirrorExpertAdvisor:
             "source": "extreme_battle",
             "battle_id": uuid4().hex,
             "floor": floor_num,
-            "pack": self.current_pack_name,
+            "pack": battle_pack,
             "archetype": self.archetype,
             "turns": int(summary.get("turns", 0) or 0),
             "ego_overrides": int(summary.get("ego_overrides", 0) or 0),
@@ -1165,23 +1199,23 @@ class MirrorExpertAdvisor:
                 or {
                     "kind": "battle_stall" if battle_outcome.lower() == "timeout" else "extreme_battle_unmitigated_clash",
                     "floor": floor_num,
-                    "pack_name": self.current_pack_name,
+                    "pack_name": battle_pack,
                     "details": {
-                        "pack_name": self.current_pack_name,
+                        "pack_name": battle_pack,
                         "casualties": casualties_cnt,
                         "outcome": battle_outcome,
                     },
                 },
                 used_extreme_battle=True,
                 unmitigated_bad_clashes=unmitigated,
-                pack_base_danger=self._lookup_pack_base_danger(self.current_pack_name),
+                pack_base_danger=self._lookup_pack_base_danger(battle_pack),
             )
         health_report = self.evaluate_floor_health(floor_num)
         if health_report.get("status") == "halt":
             self.last_health_halt = health_report
         self.record_stage(
             f"extreme_battle_f{floor_num}",
-            {"summary": dict(summary), "anomaly": ev},
+            {"summary": dict(summary), "anomaly": ev, "credited_pack": verified_name},
             screenshot=screenshot,
         )
         return ev

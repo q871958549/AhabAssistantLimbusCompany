@@ -1716,6 +1716,17 @@ class Shop:
         min_buy_cost = int(tac.get("min_shop_buy_cost", MIN_GIFT_PURCHASE_COST) or MIN_GIFT_PURCHASE_COST)
         min_refresh_reserve = int(tac.get("min_shop_refresh_reserve", MIN_BUY_AFTER_REFRESH) or MIN_BUY_AFTER_REFRESH)
 
+        saved_for_route = 0
+        rerun_parts = {}
+        if self.endless_rich_shop and self._noir() and not self.shopping_strategy and advisor:
+            from module.expert.noir_route import route_reserve, special_materials
+
+            observed = getattr(advisor, "owned_gifts", None) or []
+            pack = getattr(advisor, "confirmed_pack", None)
+            saved_for_route = route_reserve(self._decision_floor, pack, observed)
+            rerun_parts = special_materials(self._decision_floor, pack, observed)
+            min_refresh_reserve = max(min_refresh_reserve, saved_for_route)
+
         visited_slots: list[tuple[float, float]] = []
         budget = {"cost": -1, "broke": False}
 
@@ -1833,6 +1844,8 @@ class Shop:
                 auto.mouse_click_blank(times=1)
                 auto.sleep(0.3)
                 return False
+            if saved_for_route and not exact_name and source != "priority":
+                reserve = max(reserve, saved_for_route)
             if _is_button_unaffordable(
                 auto.screenshot,
                 purchase_pos,
@@ -1842,7 +1855,7 @@ class Shop:
                 max_cost=999,
                 reserve_after=reserve,
                 quoted_cost=quote,
-                protect_reserve=bool(exact_name or (farm and reserve)),
+                protect_reserve=bool(exact_name or ((farm or saved_for_route) and reserve)),
             ):
                 auto.mouse_click_blank(times=1)
                 auto.sleep(0.25)
@@ -1917,13 +1930,14 @@ class Shop:
                 auto.sleep(0.55)
                 _attempt_purchase_selected(gift, "keyword", system=system_name, reserve=min_reserve or 0)
 
-        def _buy_last_parts():
+        def _buy_last_parts(*, special=False):
             if not (farm or (endless_rich and self._noir())) or scale != 1 or self.shopping_strategy:
                 return
             from module.expert.gift_routes import material_targets
 
             observed = getattr(advisor, "owned_gifts", None) or []
-            targets = material_targets(observed, noir=self._noir(), farm=bool(farm), finishing_only=True)
+            targets = rerun_parts if special else material_targets(
+                observed, noir=self._noir(), farm=bool(farm), finishing_only=True)
             for keyword, names in targets.items():
                 if not names or not _can_afford_buying():
                     continue
@@ -1931,7 +1945,7 @@ class Shop:
                                       find_type="image_with_multiple_targets", threshold=.85)
                 if not hits:
                     continue
-                for pos in sort_points(hits):
+                for pos in sort_points([hits] if isinstance(hits, tuple) else hits):
                     if _slot_visited(pos):
                         continue
                     name = _shelf_recipe_name(auto.screenshot, pos, scale, names)
@@ -1940,7 +1954,8 @@ class Shop:
                     _mark_visited(pos)
                     auto.mouse_action_with_pos(tuple(pos), offset=False)
                     auto.sleep(.55)
-                    _attempt_purchase_selected(pos, "keyword", system=keyword, exact_name=name)
+                    if _attempt_purchase_selected(pos, "keyword", system=keyword, exact_name=name) and special:
+                        names.discard(name)
                     break  # Never reuse the other coordinates from a changed panel.
 
         def _buy_team_gifts() -> None:
@@ -1959,6 +1974,13 @@ class Shop:
             shelf_frame = None
             if not _can_afford_buying():
                 return
+            # Each purchase invalidates the shelf. Re-read at most once for the mate.
+            if rerun_parts:
+                for _ in range(2):
+                    before = sum(map(len, rerun_parts.values()))
+                    _buy_last_parts(special=True)
+                    if not _can_afford_buying() or sum(map(len, rerun_parts.values())) >= before:
+                        break
             if self.shopping_strategy is False or (
                 self.shopping_strategy and self.shopping_strategy_select in (0, 1, 5)
             ):
@@ -1983,9 +2005,11 @@ class Shop:
             # to find poise and sinking before generic fusion fodder.
             if endless_rich or hollow or farm:
                 _buy_last_parts()
+                if saved_for_route and budget["cost"] < saved_for_route + min_buy_cost:
+                    return
                 _buy_team_gifts()
             # Off-keyword tier badges do not justify spending the last upgrade budget.
-            reserve = max(upgrade_reserve, MIN_BUY_AFTER_REFRESH if farm and not self.do_not_enhance else 0)
+            reserve = max(saved_for_route, upgrade_reserve, MIN_BUY_AFTER_REFRESH if farm and not self.do_not_enhance else 0)
             if not (farm and self._decision_floor >= 4) and (self.fuse_aggressive_switch or rich_floor):
                 log.debug("开始购买高阶/强化素材")
                 if self.shopping_strategy is False or (
