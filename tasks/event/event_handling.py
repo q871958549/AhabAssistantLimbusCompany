@@ -270,7 +270,7 @@ class EventHandling:
             if question == cls.STEP_QUESTION[0] and affinity in (cls.STEP_QUESTION[1], "茗" + cls.STEP_QUESTION[1]):
                 # The shared title also occurs on Lust and Sloth/Envy cards.
                 # Verify both printed lines away from the icons before using REC.
-                if not cls._wrath_lust_heading(result, scale, step=True):
+                if not cls._wrath_lust_heading(result, scale, question):
                     return None
                 pair = cls._sinner_intro_pair(frame, scale, question, affinity)
                 clock = cls.intro_clock(screenshot) if pair == cls.STEP_QUESTION[1] else None
@@ -377,10 +377,10 @@ class EventHandling:
                 clock = cls.intro_clock(screenshot)
                 return (question, pair, clock) if clock is not None else None
             if not mansion and question not in {"应该让谁去呢？", "让谁去交谈？", "让哪位罪人靠近？", "让哪位罪人带上礼物？"}:
-                if question == "让哪位罪人尝试？" and affinity == "茗暴怒/色欲有利":
-                    # The lust icon is attached to the printed line in the amber dusk event.
-                    # Only that layout may go on to the independent REC, question and pair reads.
-                    if not cls._wrath_lust_heading(result, scale):
+                if question in ("让哪位罪人尝试？", cls.WRATH_QUESTION[0]) and affinity == "茗暴怒/色欲有利":
+                    # The icon merges with the line on two different cards. Check
+                    # the title width before the independent REC, title and pair reads.
+                    if not cls._wrath_lust_heading(result, scale, question):
                         return None
                 elif question in cls.PAIRED_ICON_QUESTIONS and (len(words) != 2 or affinity.startswith("必业")):
                     if not cls._paired_affinity_icons(result, scale, question):
@@ -741,8 +741,12 @@ class EventHandling:
         return bool(np.max(np.abs(bounds - [[223, 61, 650, 122], [279, 161, 566, 202]])) <= 10)
 
 
-    @staticmethod
-    def _wrath_lust_heading(result: object, scale: float, *, step=False) -> bool:
+    @classmethod
+    def _wrath_lust_heading(cls, result: object, scale: float, question: str) -> bool:
+        step = question == cls.STEP_QUESTION[0]
+        short = question == cls.WRATH_QUESTION[0]
+        if short and scale != 1:
+            return False
         scores = getattr(result, "scores", ())
         compact = step and scale == .5 and result.txts[0] == "暴怒/色欲有利"
         if (len(scores) != 2 or not (.90 if compact else .85) <= float(scores[0]) <= 1
@@ -756,7 +760,8 @@ class EventHandling:
         # Relative to the 860x297 heading crop on the 1440p question card.
         bounds = np.column_stack((boxes.min(axis=1), boxes.max(axis=1))) / scale
         affinity = [312, 68, 646, 114] if compact else [274, 59, 651, 124]
-        expected = np.array([affinity, [279, 161, 566, 202]])
+        title = [298, 161, 547, 201] if short else [279, 161, 566, 202]
+        expected = np.array([affinity, title])
         return bool(np.max(np.abs(bounds - expected)) <= 14)
 
     @classmethod

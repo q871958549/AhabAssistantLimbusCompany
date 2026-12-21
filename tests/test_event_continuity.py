@@ -368,6 +368,55 @@ def test_pole_question_requires_exact_text_and_both_recording_marks(monkeypatch,
     assert Events.question_advanced(first, second) is (fault == "ok")
 
 
+@pytest.mark.parametrize("fault", [
+    "ok", "long_title", "moved", "bad_icon", "weak", "weak_title", "extra", "price", "choice", "dim",
+    "no_rec", "other_title", "other_pair", "weak_pair", "no_clock", "frozen", "reverse", "changed",
+])
+def test_short_wrath_lust_card_requires_its_own_title_and_clean_pair(monkeypatch, fault):
+    from module.ocr import ocr
+
+    title, pair = "应该让谁上前？", "暴怒/色欲有利"
+    frame = np.zeros((1440, 2560), np.uint8)
+    frame[338:378, 1532:2242] = 90 if fault == "dim" else 180
+    if fault == "choice":
+        frame[550:920, 1550:2210] = 128
+    boxes = np.array([[[275, 60], [651, 60], [651, 123], [275, 123]],
+                      [[298, 161], [547, 162], [547, 201], [298, 201]]])
+    if fault == "long_title":
+        boxes[1, :, 0] = [279, 566, 566, 279]
+    if fault == "moved":
+        boxes[0] += 35
+    heading = {"bad_icon": "茶" + pair, "price": "购买"}.get(fault, "茗" + pair)
+    words = [heading, title]
+    scores = [.84 if fault == "weak" else .885, .93 if fault == "weak_title" else .985]
+    if fault == "extra":
+        words.insert(0, "未知")
+        scores.insert(0, .99)
+
+    def read(area):
+        if area.shape[1] == 860:
+            return SimpleNamespace(txts=words, scores=scores, boxes=boxes)
+        if area.shape[1] == 520:
+            return _read("让哪位罪人上前？" if fault == "other_title" else title)
+        if area.shape[1] == 110:
+            return _read("RE" if fault == "no_rec" else "REC")
+        assert area.shape[1] == 335
+        return SimpleNamespace(txts=("暴怒/忧郁有利" if fault == "other_pair" else pair,),
+                               scores=(.94 if fault == "weak_pair" else .961,))
+
+    stamps = iter((2659, {"no_clock": None, "frozen": 2659, "reverse": 2658}.get(fault, 2906)))
+    monkeypatch.setattr(ocr, "run", read)
+    monkeypatch.setattr(Events, "intro_clock", staticmethod(lambda _: next(stamps)))
+    first, second = Events.check_question(frame), Events.check_question(frame.copy())
+    if fault not in ("ok", "frozen", "reverse", "changed"):
+        assert second is None
+        return
+    assert first == (title, pair, 2659)
+    if fault == "changed":
+        second = (*Events.WRATH_QUESTION, second[2])
+    assert Events.question_advanced(first, second) is (fault == "ok")
+
+
 @pytest.mark.parametrize("pair", ["暴怒/色欲有利", "色欲/暴食有利"])
 @pytest.mark.parametrize("height", [720, 1080, 1440])
 @pytest.mark.parametrize("fault", ["ok", "shift", "weak", "other", "prompt", "icon", "dim", "choice", "rec",
