@@ -1197,6 +1197,22 @@ def restore_reload(advisor, out_dir, floor, *, team=2):
         saved = read_json(prior / "cycle_summary.json")
         beat = read_json(prior / "last_progress.json")
         latest = out_dir.parent.parent / "latest_progress.json"
+        if saved.get("outcome") == "stuck_stale_heartbeat" and beat.get("scene") == "event":
+            from scripts.ops.mirror_rejoin import rejoined_map
+
+            game = current_game_start()
+            landing = out_dir / "resume_before.png"
+            match = rejoined_map(prior, landing, saved, beat, floor, team, game, time.time(), _selected_pack(prior, floor))
+            if (not match or current_game_start() != game or beat != read_json(latest)
+                    or _previous_run(out_dir) != prior or saved != read_json(prior / "cycle_summary.json")
+                    or time.time() - landing.stat().st_mtime > 30 or not _restore_history(advisor, saved)):
+                return None
+            before, pack = match
+            _restore_fusion_history(advisor, prior, floor)
+            advisor.current_pack_name = pack
+            advisor.confirmed_pack = (floor, pack)
+            return dict(source=prior.name, entry_starlight=saved["entry_starlight"], modules_before=before,
+                        skip_skill_floor=None)
         if (saved.get("outcome") != "running" or saved.get("mode") != "endless_15f"
                 or not push_matches(saved) or saved.get("team") != team or saved.get("starlight_preset") != "full_3"
                 or saved.get("modules_after") is not None or saved.get("starlight_after") is not None
