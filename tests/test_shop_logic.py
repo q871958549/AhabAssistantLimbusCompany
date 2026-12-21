@@ -4929,3 +4929,46 @@ def test_farm_skill_recognizes_only_the_coin_ornament(monkeypatch, case):
         frame = frame.resize((1280, 720))
     assert mod._coin_skill_quote(frame, 301, 120) is (case == "ok")
     assert not clicks and not actions
+
+
+@pytest.mark.parametrize("issue", [
+    "ok", "short", "reverse", "hidden", "shift", "fourth_wide", "first_wide", "right_wide", "clipped",
+    "two", "weak", "wrong_debit", "changed_balance", "wrong_shelf", "other_digits", "different_amount",
+])
+def test_skill_quote_ending_in_one_requires_complete_aligned_fields(monkeypatch, tmp_path, issue):
+    mod, shop, auto, clicks, buttons, _ = _load_in_shop(monkeypatch)
+    fields, _ = _two_skill_panels(shop, auto, monkeypatch, tmp_path)
+    before = 1022 if issue == "other_digits" else 1021
+    title = "替换李箱的技能"
+    fields.update({(438, 206, 1090, 338): title,
+                   (932, 947, 1623, 1030): "是否消耗120经费进行技能替换？",
+                   (1935, 225, 2057, 325): "103" if issue == "wrong_shelf" else "102",
+                   (2104, 223, 2227, 333): "900" if issue == "different_amount" else str(before - 120)})
+    frame = np.zeros((1440, 2560), np.uint8)
+    for x, w in ((1971, 14), (1993, 22), (2023, 23), (2052, 13), (2119, 24), (2150, 23), (2178, 15)):
+        if x == 2052 and issue == "hidden":
+            continue
+        if x == {"fourth_wide": 2052, "first_wide": 1971, "right_wide": 2178}.get(issue):
+            x, w = x-4, 22
+        if x == 2052 and issue == "clipped":
+            x += 6
+        frame[254:305, x:x+w] = 178
+    for i in range(20):
+        width = 2 * min(i+1, 20-i)
+        x = 2103-width if issue == "reverse" else 2083
+        frame[269+i, x:x+width] = 180
+    if issue == "short":
+        frame[254:280, 2119:2143] = 0
+    if issue == "shift":
+        frame = np.roll(frame, 8, axis=1)
+    auto.screenshot = Image.fromarray(frame)
+    answers = iter([before, before + int(issue == "changed_balance"),
+                    before - 120, before - 120 - int(issue == "wrong_debit")])
+    def read(_):
+        answer = str(next(answers))
+        return SimpleNamespace(txts=(answer, "1") if issue == "two" else (answer,),
+                               scores=(.92 if issue == "weak" else .995,))
+    monkeypatch.setattr(auto, "get_text_from_screenshot", lambda box: [fields[box]])
+    monkeypatch.setattr(mod.ocr, "run", read)
+    assert (shop._skill_quote_error((title, 120), before) is None) == (issue == "ok")
+    assert not clicks and not buttons

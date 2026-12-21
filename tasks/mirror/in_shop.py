@@ -1009,13 +1009,18 @@ def _four_digit_skill_balance(shot: Image.Image, before: int, price: int, *, cli
         return False
     import cv2
 
+    narrow_ends = False
     # Narrow ones in 1231 → 1111 shift the coin and arrow right. The usual
     # x=2057 boundary cuts through the fourth digit. Exclude the coin rim.
     if clipped_old and before-price < 1000:
         # A shorter result shifts the old amount right (1039 → 919). The
         # original field sees only 103. Both complete amounts must agree twice.
         left = 1957
-        centers = (1973, 1999, 2030, 2060, 2098, 2136, 2161, 2187)
+        # 1021 → 901 ends with a narrow one on each side. The amounts
+        # remain centered as a group and the separator moves five pixels.
+        narrow_ends = bool(re.fullmatch(r"1[02-9]{2}1/[2-9][02-9]1", f"{before}/{before-price}"))
+        centers = ((1978, 2004, 2034, 2059, 2093, 2131, 2162, 2186) if narrow_ends
+                   else (1973, 1999, 2030, 2060, 2098, 2136, 2161, 2187))
         reads = (((1958, 225, 2075, 325), before), ((1962, 225, 2080, 325), before),
                  ((2114, 224, 2217, 330), before-price), ((2116, 233, 2207, 323), before-price))
     elif clipped_old:
@@ -1045,6 +1050,10 @@ def _four_digit_skill_balance(shot: Image.Image, before: int, price: int, *, cli
                 return False
         elif not (10 <= width <= 27 and 46 <= height <= 57):
             return False
+        if narrow_ends and i != 4:
+            low, high = (11, 17) if i in (0, 3, 7) else (19, 26)
+            if not low <= width <= high:
+                return False
         if clipped_old and i == 3 and not x-width/2 < 2057 < x+width/2:
             return False
     for box, expected in reads:
