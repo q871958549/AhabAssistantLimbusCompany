@@ -1677,6 +1677,21 @@ def check_save(info, screen, *, dialog):
     return _save_fields(info, screen, dialog=dialog)
 
 
+def _late_playback(info):
+    """A verified cycle cutoff during a late fight, on the same game process."""
+    mark = info.get("last_wave_turn")
+    start, progress, stop = (info.get(k) for k in ("started_at", "last_progress_at", "interrupted_at"))
+    return (info.get("cycle_playback") is True and info.get("last_scene") == "extreme_battle"
+            and info.get("mode") == "endless_15f" and info.get("preset") == "full_3" and info.get("team") in (2, 3)
+            and type(info.get("floor")) is int and 11 <= info["floor"] <= 15 and info.get("attempt") == 1
+            and type(info.get("modules_before")) is int and info["modules_before"] >= 10
+            and type(info.get("entry_starlight")) is int and info["entry_starlight"] >= 1100
+            and isinstance(mark, list) and len(mark) == 3 and all(type(n) is int and n > 0 for n in mark)
+            and mark[0] <= mark[1] and all(type(t) in (int, float) and math.isfinite(t) for t in (start, progress, stop))
+            and (current_game_start() or math.inf) <= start <= progress <= stop <= time.time()
+            and stop - progress <= 180)
+
+
 def _infinity_save(info, screen):
     """Use the active pack row, never the Infinity switch or the history of cleared floors."""
     pack = info.get("confirmed_pack")
@@ -1693,11 +1708,20 @@ def _infinity_save(info, screen):
         return True
     # Some 11+ saves display only the title. Never use the OFF/ON switch,
     # the list of cleared floors, or an unverified recommendation as the pack.
+    shop = (info.get("last_scene") == "shop" and info.get("skip_skill_floor") == info["floor"]
+            and type(info.get("skill_balance")) is int)
     if (info["floor"] < 11 or info.get("team") not in (2, 3) or info.get("preset") != "full_3"
-            or info["entry_starlight"] < 1100 or info.get("last_scene") != "shop"
-            or info.get("skip_skill_floor") != info["floor"] or type(info.get("skill_balance")) is not int
+            or info["entry_starlight"] < 1100 or not (shop or _late_playback(info))
             or len(row) != 1 or row[0]["text"] != pack or (row[0].get("score") or 0) < .90):
         return False
+    if not shop:
+        # The entry and the progress dialog both show the opening balance.
+        # A second amount, a weak reading or an unrelated UI is not evidence.
+        stars = [i for i in screen["ocr_items"] if .86 * width < i["cx"] < .96 * width
+                 and .11 * height < i["cy"] < .20 * height]
+        if (len(stars) != 1 or stars[0]["text"] != str(info["entry_starlight"])
+                or not .95 <= (stars[0].get("score") or 0) <= 1):
+            return False
     headers = [i for i in screen["ocr_items"] if .79 * width < i["cx"] < .94 * width
                and .19 * height < i["cy"] < .24 * height and "西西弗之镜" in i["text"]]
     if len(headers) != 1 or headers[0]["text"] != title or (headers[0].get("score") or 0) < .90:
@@ -3247,9 +3271,10 @@ def verify_in_place_menu(source, out_dir, info, initial, *, read_resources):
 
 def _verify_prior_menu(source, out_dir, info, read_resources):
     prior = _previous_run(out_dir)
+    shop = info.get("last_scene") == "shop" and info.get("skip_skill_floor") == info["floor"]
     if (not prior or _previous_run(prior) != source
             or not (current_game_start() or math.inf) <= (info.get("started_at") or 0)
-            or info.get("last_scene") != "shop" or info.get("skip_skill_floor") != info["floor"]
+            or not (shop or _late_playback(info))
             or type(info.get("interrupted_at")) not in (float, int) or type(info.get("modules_before")) is not int):
         raise RecoveryDenied("无法关联上次暂停的无限镜牢入口")
     stopped = read_json(prior / "cycle_summary.json")

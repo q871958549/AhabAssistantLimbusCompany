@@ -1850,6 +1850,89 @@ def test_late_untagged_shop_is_bound_to_the_actual_title_and_header(dialog, issu
             recovery.check_save(info, screen, dialog=dialog)
 
 
+@pytest.mark.parametrize("issue", [
+    "ok", "no_playback", "wrong_scene", "bad_marker", "retry", "changed_game", "stale", "prior_dialog",
+    "floor", "wrong_team", "prior_title", "other_title", "weak", "balance", "modules", "spent",
+    "no_hard", "moved", "unknown", "duplicate", "dialog_title", "no_proof", "changed_after", "not_full",
+])
+def test_unlabelled_playback_save_after_a_daily_needs_matching_frames(tmp_path, monkeypatch, issue):
+    import time
+
+    from PIL import Image
+
+    source, prior, target = (tmp_path / f"run_20261222_{stamp}" for stamp in ("013322", "052207", "052500"))
+    for path in (source, prior, target):
+        path.mkdir()
+    now = time.time()
+    start = now - 13000
+    info = dict(source=source.name, mode="endless_15f", team=3, preset="full_3", floor=14, attempt=1,
+                confirmed_pack="紫色编码", entry_starlight=1277, modules_before=74, last_scene="extreme_battle",
+                cycle_playback=True, last_wave_turn=[1, 3, 5], started_at=start, last_progress_at=now-1205,
+                interrupted_at=now-1160)
+    for key, value in {"no_playback": ("cycle_playback", False), "wrong_scene": ("last_scene", "shop"),
+                       "retry": ("attempt", 2), "bad_marker": ("last_wave_turn", [0, 3, 5]),
+                       "stale": ("last_progress_at", now-1600), "wrong_team": ("team", 1),
+                       "not_full": ("preset", "value")}.items():
+        if issue == key:
+            info[value[0]] = value[1]
+    write_json(prior / "cycle_summary.json", dict(outcome="recovery_denied", mode="endless_15f", team=3,
+                                                  error_detail="无法核实同一困难镜牢存档"))
+    for name in ("lobby_before", "recover_lobby", "recover_menu"):
+        Image.new("L", (3, 3)).save(prior / f"{name}.png")
+    if issue == "prior_dialog":
+        (prior / "recover_dialog.png").touch()
+    if issue == "no_proof":
+        (prior / "recover_menu.png").unlink()
+
+    def screen(dialog=False):
+        s = _infinity_screen(dialog)
+        s["floor_hint"] = 14
+        items = s["ocr_items"]
+        items[1].update(text="西西弗之镜第14层", cx=2215, cy=316, score=.99)
+        items[3].update(text="1277", score=.99)
+        items[4].update(text="紫色编码", score=.99)
+        items.append(dict(text="平行叠加模式：OFF", cx=2110, cy=690))
+        if dialog and issue != "no_hard":
+            items.append(dict(text="[HARD]", cx=1105, cy=657, score=.98))
+        return s
+
+    menu, saved, dialog = screen(), screen() | {"source": "offline_image"}, screen(True)
+    if issue == "floor":
+        menu["floor_hint"] = 13
+    if issue == "prior_title":
+        saved["ocr_items"][4]["text"] = "另一卡包"
+    if issue == "balance":
+        saved["ocr_items"][3]["text"] = "1278"
+    if issue == "weak":
+        menu["ocr_items"][3]["score"] = .4
+    if issue == "other_title":
+        menu["ocr_items"][4]["text"] = "紫色"
+    if issue == "moved":
+        menu["ocr_items"][4]["cy"] = 700
+    if issue == "unknown":
+        menu["danger_flags"].append("unknown_modal")
+    if issue == "duplicate":
+        dialog["ocr_items"].append(dict(text="继续", cx=1281, cy=796))
+    if issue == "dialog_title":
+        dialog["ocr_items"][4]["text"] = "另一卡包"
+    monkeypatch.setattr(recovery, "current_game_start", lambda: start + (1 if issue == "changed_game" else -1))
+    monkeypatch.setattr(recovery, "inspect_screen", lambda **kwargs: (saved, 0))
+    amounts = iter([73, 73] if issue == "spent" else [81, 80 if issue == "modules" else 81])
+
+    def check():
+        recovery.verify_in_place_menu(source, target, info, menu, read_resources=lambda _: (next(amounts),))
+        if issue == "changed_after":
+            monkeypatch.setattr(recovery, "current_game_start", lambda: start+1)
+        return recovery.check_save(info, dialog, dialog=True)
+
+    if issue == "ok":
+        assert check() == (1281, 796)
+        assert info["landing_modules"] == 81 and info["landing_source"] == prior.name
+    else:
+        with pytest.raises(recovery.RecoveryDenied):
+            check()
+
+
 @pytest.mark.parametrize("change", [None, "game", "old", "another", "clicked", "balance", "entry", "saved", "live"])
 def test_rejected_infinity_entrance_checks_the_adjacent_attempt_before_entering(monkeypatch, tmp_path, change):
     from PIL import Image
