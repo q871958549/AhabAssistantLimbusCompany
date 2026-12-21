@@ -810,7 +810,7 @@ def _delayed_upgrade_receipt(samples: list[tuple[str, Image.Image | None]], befo
         return balance
 
     ring = _upgrade_currency_span(strip)
-    if 1 <= shortfall <= 99 and (cost == 60 or (ring is not None and cost in (42, 50, 75))):
+    if 1 <= shortfall <= 99 and (cost == 60 or (ring is not None and cost in (35, 42, 50, 75))):
         # A leading minus touching the OCR box was read as a digit. Require
         # the physical sign separately, then read only the magnitude twice.
         fields = _shortfall_fields(strip, len(str(balance)), len(str(shortfall)), ring=ring)

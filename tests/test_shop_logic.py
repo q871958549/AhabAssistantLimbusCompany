@@ -5137,7 +5137,7 @@ def test_poise_reward_requires_the_full_status_effect(monkeypatch, fault):
     assert not clicks and not actions
 
 
-@pytest.mark.parametrize("before,cost", [(109, 42), (117, 42), (108, 50), (160, 60), (126, 75), (140, 50)])
+@pytest.mark.parametrize("before,cost", [(102, 35), (109, 42), (117, 42), (108, 50), (160, 60), (126, 75), (140, 50)])
 @pytest.mark.parametrize("fault", ["ok", "weak", "missing_sign", "arrow", "shifted", "no_price", "moving",
                                     "extra", "magnitude", "new_balance", "bright", "stale", "modal",
                                     "detached_sign", "old", "next_price", "clipped_arrow", "shifted_icon"])
@@ -5147,6 +5147,7 @@ def test_centered_upgrade_reconciles_the_deduction_not_the_next_price(monkeypatc
     mod, _, _, clicks, actions, _ = _load_in_shop(monkeypatch)
     # F8: the balance moves right to make room for a narrow 1 in the preview.
     coin, current, arrow, minus, remaining = {
+        102: (119, [(208, 25), (237, 25)], 274, 312, [(334, 23)]),
         140: (106, [(196, 24), (226, 25)], 266, 304, [(324, 14), (346, 23)]),
         109: (111, [(200, 25), (229, 25)], 266, 304, [(324, 14), (344, 23)]),
         117: (119, [(206, 25), (234, 25)], 274, 312, [(334, 23)]),
