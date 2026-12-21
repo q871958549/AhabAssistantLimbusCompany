@@ -4067,3 +4067,20 @@ def test_clash_scan_informs_next_heal_without_replaying_a_failed_card(tracked_ex
     result = eb.run_extreme_battle(13)
     assert calls == [(1, 720.), (2, 1044.), (3, 720.)]
     assert result.proactive_heals == 1
+
+
+def test_reload_never_uses_a_route_click_as_a_safe_boundary(tmp_path):
+    path = tmp_path / "last_progress.json"
+    hb = cycle.ProgressHeartbeat(path, now=100, modules_before=90)
+    hb.mark_progress("shop", floor=11, now=102)
+    hb.mark_progress("search_road", floor=11, detail="floor 11", now=108)
+    for now in (108, 117.2):
+        _, info = loop.check_heartbeat_staleness(path, now=now)
+        assert not loop._reload_boundary(info, now)
+    hb.touch("extreme_battle", floor=11, now=117.3)
+    _, info = loop.check_heartbeat_staleness(path, now=117.4)
+    assert not loop._reload_boundary(info, 117.4)
+    hb.mark_progress("theme_pack", floor=12, now=200)
+    _, info = loop.check_heartbeat_staleness(path, now=201)
+    assert loop._reload_boundary(info, 201)
+    assert not loop._reload_boundary(info, 210)

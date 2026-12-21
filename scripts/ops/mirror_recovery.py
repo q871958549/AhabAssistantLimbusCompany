@@ -1070,6 +1070,108 @@ def _live_dance_page(target, *, idle):
     return True
 
 
+def _route_boss_history(source: Path, saved: dict, beat: dict, game: float) -> dict | None:
+    """Reconcile one interrupted route dispatch, only after its boss was played.
+
+    The old coordinator could observe a completed route, then retire the runner
+    during the first battle touch. The next segment started with empty history.
+    Rebuild observations in memory, never synthesize a payment or retry receipt.
+    """
+    prior = _previous_run(source)
+    if (not prior or not game or source.parent.name != "mirror_loop"
+            or not re.fullmatch(r"run_[0-9]{8}_[0-9]{6}", source.name)
+            or any(path.is_symlink() for root in (source, prior) for path in (
+                root, root / "last_progress.json", root / "cycle_summary.json", root / "floor_decisions.json",
+                root / "resume_before.png", root / "recovery.json"))
+            or (source / "recovery.json").exists() or (source / "starlight_entry.png").exists()
+            or saved.get("recovery") or saved.get("advisor_source") or saved.get("trial_sources") != []
+            or saved.get("entry_starlight") is not None or saved.get("modules_before") is not None
+            or beat.get("modules_before") is not None or beat.get("scene") not in ("theme_pack", "shop")):
+        return None
+    origin = read_json(prior / "cycle_summary.json")
+    old = read_json(prior / "last_progress.json")
+    receipt = read_json(prior / "recovery.json")
+    previous = _previous_run(prior)
+    floor = saved["start_floor"]
+    if (not previous or previous.is_symlink() or not 11 <= floor < beat["floor"] <= 15
+            or type(origin["modules_before"]) is not int or origin["modules_before"] < 10
+            or type(origin["entry_starlight"]) is not int or origin["entry_starlight"] < 1100
+            or any(not push_matches(row, exact=True) or row["team"] != saved["team"]
+                   or row["starlight_preset"] != "full_3" or row["outcome"] != "running"
+                   or any(row.get(k) is not None for k in ("modules_after", "starlight_after", "modules_consumed"))
+                   for row in (origin, saved))
+            or origin.get("recovery") != receipt or receipt["source"] != previous.name
+            or origin["advisor_source"] != previous.name or receipt.get("resumed_scene") != "shop"
+            or receipt.get("fusion_stop") is not True or not origin["start_floor"] == receipt["floor"] < floor
+            or origin["modules_before"] != old["modules_before"] or not 0 <= old["started_at"] - receipt["confirmed_at"] <= 30
+            or any(origin[k] != receipt[k] for k in ("team", "modules_before", "entry_starlight"))
+            or any(receipt.get(k) != v for k, v in checkpoint(previous, "endless_15f", saved["team"], "full_3").items())):
+        return None
+    transition = old["recent_transitions"][-1]
+    landing = source / "resume_before.png"
+    stamp = landing.stat().st_mtime
+    decision = read_json(prior / "floor_decisions.json")
+    row = decision["floors"][-1]
+    route = row["routes"][-1]
+    fight = saved["battle_events"][0]
+    if (old.get("scene") != "extreme_battle" or old.get("battle")
+            or transition["scene"] != "search_road" or transition["seq"] != old["progress_seq"]
+            or not transition["floor"] == old["floor"] == row["floor"] == fight["floor"] == floor
+            or not game <= old["started_at"] <= transition["timestamp"] == old["last_progress_at"]
+            < old["last_touch_at"] <= stamp <= beat["started_at"] <= old["last_progress_at"] + 30
+            or old["last_touch_at"] - old["last_progress_at"] > 15 or stamp - old["last_touch_at"] > 5
+            or decision["run"] != prior.name or route["path"] != ["boss"] or route["enter_clicked"] is not True
+            or not _selected_pack(prior, floor) or fight.get("stalled") is not False
+            or fight["battle_restarts"] != 0 or fight["verified_advances"] < 1
+            or fight["last_wave_turn"][:2] != [1, 1] or fight["last_wave_turn"][2] <= 1
+            or _battle_hud(landing) != ("WAVE 1/1", 1) or old != read_json(prior / "last_progress.json")
+            or origin != read_json(prior / "cycle_summary.json") or decision != read_json(prior / "floor_decisions.json")):
+        return None
+    from module.expert.mirror_advisor import _empty_trial_ledger
+
+    template = _empty_trial_ledger()
+    earlier, later = origin["trial_ledger"], saved["trial_ledger"]
+    if any(not valid_trial_ledger(template, ledger) for ledger in (earlier, later)):
+        return None
+    combined = {k: earlier.get(k, 0) + later.get(k, 0) for k in earlier.keys() | later.keys()}
+    if not valid_trial_ledger(template, combined) or any(
+            not isinstance(row["owned_gifts"], list) or not all(isinstance(x, str) and x for x in row["owned_gifts"])
+            for row in (origin, saved)):
+        return None
+    return dict(saved, modules_before=origin["modules_before"], entry_starlight=origin["entry_starlight"],
+                trial_ledger=combined, owned_gifts=list(dict.fromkeys(origin["owned_gifts"] + saved["owned_gifts"])))
+
+
+def reload_memory_ready(source: Path) -> bool:
+    """Keep a live runner if the next process would lose the opening and the ledger."""
+    from module.expert.mirror_advisor import _empty_trial_ledger
+
+    try:
+        saved = read_json(source / "cycle_summary.json")
+        beat = read_json(source / "last_progress.json")
+        game = current_game_start()
+        receipt = saved.get("recovery")
+        if (source.is_symlink() or source.parent.name != "mirror_loop"
+                or not re.fullmatch(r"run_[0-9]{8}_[0-9]{6}", source.name)
+                or not game or not game <= beat["started_at"] <= beat["last_progress_at"]
+                or beat["scene"] not in ("theme_pack", "shop") or beat["last_touch_at"] != beat["last_progress_at"]
+                or not push_matches(saved) or saved.get("starlight_preset") != "full_3" or saved.get("outcome") != "running"
+                or saved.get("modules_after") is not None or saved.get("starlight_after") is not None
+                or beat != read_json(source.parent.parent / "latest_progress.json")
+                or not valid_trial_ledger(_empty_trial_ledger(), saved["trial_ledger"])
+                or not isinstance(saved["owned_gifts"], list) or not all(isinstance(s, str) for s in saved["owned_gifts"])
+                or (receipt and (receipt != read_json(source / "recovery.json") or not receipt.get("confirmed_at")
+                                 or receipt.get("entry_starlight") != saved["entry_starlight"]))):
+            return False
+        if saved.get("modules_before") is None:
+            return _route_boss_history(source, saved, beat, game) is not None
+        return (type(saved["modules_before"]) is int and saved["modules_before"] >= 10
+                and saved["modules_before"] == beat.get("modules_before")
+                and type(saved["entry_starlight"]) is int and saved["entry_starlight"] >= 1100)
+    except (OSError, TypeError, ValueError, KeyError, IndexError, AttributeError, RuntimeError):
+        return False
+
+
 def restore_reload(advisor, out_dir, floor, *, team=2):
     """Read an adjacent 15F handover before the new runner publishes its first heartbeat.
 
@@ -1099,8 +1201,15 @@ def restore_reload(advisor, out_dir, floor, *, team=2):
         battle = beat["scene"] == "extreme_battle"
         event = beat["scene"] == "event"
         limit = 900 if battle else 240 if event else 30
-        if (type(before) is not int or before < 10 or before != beat.get("modules_before")
-                or type(balance) is not int or balance < 1100 or not game
+        history = saved
+        if before is None:
+            history = _route_boss_history(prior, saved, beat, game)
+            if not history or current_game_start() != game:
+                return None
+            before, balance = history["modules_before"], history["entry_starlight"]
+        elif before != beat.get("modules_before"):
+            return None
+        if (type(before) is not int or before < 10 or type(balance) is not int or balance < 1100 or not game
                 or not game <= beat["started_at"] <= stop <= landing <= time.time() <= stop + limit):
             return None
         recovery = saved.get("recovery") or {}
@@ -1115,13 +1224,15 @@ def restore_reload(advisor, out_dir, floor, *, team=2):
             return None
         if saved != read_json(prior / "cycle_summary.json") or beat != read_json(latest):
             return None
-        if not _restore_history(advisor, saved):
+        if not _restore_history(advisor, history):
             return None
+        if history is not saved:
+            logging.info("已核实寻路进战交接，合并两段饰品及苦难记录，未重放任何操作")
         _restore_fusion_history(advisor, prior, floor)
         _restore_selected_pack(advisor, prior, floor)
         return dict(source=prior.name, entry_starlight=balance, modules_before=before,
                     skip_skill_floor=floor if recovery.get("skip_skill_floor") == floor else None)
-    except (OSError, TypeError, ValueError, KeyError, AttributeError, RuntimeError):
+    except (OSError, TypeError, ValueError, KeyError, IndexError, AttributeError, RuntimeError):
         return None
 
 

@@ -161,3 +161,111 @@ def test_legacy_correction_only_with_unique_complete_receipt_chain(tmp_path, mon
     snapshot = dict(after, offense_level=41) if case == "gap" else after
     actual = trial_replay.reconcile_wrapped(ExpertEngine(), 150 if case == "stale" else 50, 200, snapshot)
     assert actual == (dict(after, base_power=2, defense_level=5) if case == "wrapped" else snapshot)
+
+
+@pytest.mark.parametrize("issue", [
+    "ok", "wrong_floor", "late", "new_game", "recovery", "after_payment", "no_enter", "other_route",
+    "changed", "other_pack", "not_first", "receipt", "team", "prior_attempt", "duplicate", "partial",
+    "wrong_hud", "intervening", "raw_balance", "no_battle", "bad_stat", "invalid_gift", "old_touch",
+])
+def test_verified_route_to_boss_reconnect_only_combines_disjoint_history(tmp_path, monkeypatch, issue):
+    from scripts.ops.mirror_decisions import DecisionLedger
+
+    root = tmp_path / "mirror_loop"
+    first, before, current, target = [root / f"run_20261221_1300{i}0" for i in range(4)]
+    first.mkdir(parents=True)
+    adv = MirrorExpertAdvisor(memory_path=tmp_path / "memory.json")
+    base = dict(adv.trial_ledger)
+    shared = dict(mode="endless_15f", team=3, formation_number=3, gift_systems=["charge", "tremor"],
+                  outcome="running", starlight_preset="full_3", modules_after=None, starlight_after=None)
+    receipt = dict(source=first.name, floor=9, preset="full_3", team=3, mode="endless_15f",
+                   confirmed_at=99, resumed_scene="shop", entry_starlight=1179, modules_before=90,
+                   fusion_stop=True, discount_bonus=True)
+    original = dict(shared, start_floor=9, recovery=receipt, advisor_source=first.name,
+                    entry_starlight=1179, modules_before=90, owned_gifts=["雷击木", "震颤耦合"],
+                    trial_ledger=dict(base, offense_level=42, max_hp_pct=377.5, boss_hp_pct=60))
+    if issue == "team":
+        original.update(team=2, formation_number=2, gift_systems=["bleed", "charge"])
+    if issue == "after_payment":
+        original["modules_after"] = 85
+    if issue == "invalid_gift":
+        original["owned_gifts"] = [None]
+    if issue == "bad_stat":
+        original["trial_ledger"]["max_hp_pct"] = "377"
+    write_json(before / "cycle_summary.json", original)
+    write_json(before / "recovery.json", dict(receipt, modules_before=99) if issue == "receipt" else receipt)
+    book = DecisionLedger(before)
+    book.record(11, "pack", refresh=False, candidate="仲春夜之梦2")
+    book.record(11, "pack_exit", left_screen=True, title="其他" if issue == "other_pack" else "仲春夜之梦2")
+    book.record(11, "route", direction="M", path=["shop" if issue == "other_route" else "boss"], enter_clicked=issue != "no_enter")
+    road = dict(seq=60, floor=11, scene="search_road", timestamp=300)
+    old = dict(started_at=100, last_progress_at=300, last_touch_at=298 if issue == "old_touch" else 309,
+               progress_seq=60, floor=11, scene="extreme_battle", recent_transitions=[road], modules_before=90)
+    if issue == "prior_attempt":
+        old["battle"] = dict(last_wave_turn=[1, 1, 2])
+    if issue == "changed":
+        road["seq"] = 59
+    write_json(before / "last_progress.json", old)
+    if issue == "intervening":
+        (root / "run_20261221_130015").mkdir()
+    event = dict(floor=11, battle_restarts=0, stalled=False, verified_advances=2, last_wave_turn=[1, 1, 3])
+    later = dict(shared, start_floor=10 if issue == "wrong_floor" else 11, entry_starlight=None, modules_before=None,
+                 trial_ledger=dict(base, offense_level=3), owned_gifts=["雷击木", "简历"], recovery=None,
+                 advisor_source=None, trial_sources=[], battle_events=[event])
+    if issue == "partial":
+        later["modules_before"] = 90
+    if issue == "raw_balance":
+        later["entry_starlight"] = 1160
+    if issue == "duplicate":
+        later["trial_sources"] = [before.name]
+    if issue == "no_battle":
+        later["battle_events"] = []
+    if issue == "not_first":
+        event["floor"] = 12
+    if issue == "recovery":
+        later["recovery"] = receipt
+    write_json(current / "cycle_summary.json", later)
+    beat = dict(started_at=335 if issue == "late" else 311, last_progress_at=500, last_touch_at=500,
+                scene="theme_pack", floor=12, progress_seq=10, modules_before=None)
+    write_json(current / "last_progress.json", beat)
+    write_json(tmp_path / "latest_progress.json", beat)
+    target.mkdir()
+    for path, t in [(current, 310), (target, 501)]:
+        shot = path / "resume_before.png"
+        shot.touch()
+        os.utime(shot, (t, t))
+    monkeypatch.setattr(recovery, "current_game_start", lambda: 160 if issue == "new_game" else 80)
+    monkeypatch.setattr(recovery, "time", type("Clock", (), {"time": lambda: 502}))
+    monkeypatch.setattr(recovery, "_battle_hud", lambda f: ("WAVE 1/1", 2 if issue == "wrong_hud" else 1))
+    monkeypatch.setattr(recovery, "checkpoint", lambda *a: dict(receipt))
+    assert recovery.reload_memory_ready(current) == (issue == "ok")
+    result = recovery.restore_reload(adv, target, 12, team=3)
+    if issue == "ok":
+        assert result["entry_starlight"] == 1179 and result["modules_before"] == 90
+        assert result["source"] == current.name and not result.get("skip_skill_floor")
+        assert adv.owned_gifts == ["雷击木", "震颤耦合", "简历"]
+        assert adv.trial_ledger == dict(base, offense_level=45, max_hp_pct=377.5, boss_hp_pct=60)
+        assert not recovery.restore_reload(adv, target, 12, team=3)
+    else:
+        assert not result and not adv.owned_gifts and not any(adv.trial_ledger.values())
+
+
+@pytest.mark.parametrize("case", ["ok", "wrong_source", "in_shop", "modules", "missing_ledger", "missing_receipt",
+                                  "partial", "settled", "wrong_game", "wrong_gifts"])
+def test_reload_precheck_requires_recoverable_opening_and_history(tmp_path, monkeypatch, case):
+    source = tmp_path / "mirror_loop/run_20261221_123456"
+    adv = MirrorExpertAdvisor(memory_path=tmp_path / "memory.json")
+    beat = dict(scene="shop", started_at=55, last_progress_at=100,
+                last_touch_at=101 if case == "in_shop" else 100, modules_before=90)
+    write_json(source / "last_progress.json", beat)
+    write_json(tmp_path / "latest_progress.json", {} if case == "wrong_source" else beat)
+    saved = dict(outcome="running", mode="endless_15f", team=3, formation_number=3, gift_systems=["charge", "tremor"],
+                 starlight_preset="full_3", entry_starlight=None if case == "partial" else 1179,
+                 modules_before=91 if case == "modules" else 90, modules_after=85 if case == "settled" else None,
+                 trial_ledger={} if case == "missing_ledger" else adv.trial_ledger,
+                 owned_gifts=[None] if case == "wrong_gifts" else ["雷击木"])
+    if case == "missing_receipt":
+        saved["recovery"] = dict(confirmed_at=50, entry_starlight=1179)
+    write_json(source / "cycle_summary.json", saved)
+    monkeypatch.setattr(recovery, "current_game_start", lambda: 57 if case == "wrong_game" else 50)
+    assert recovery.reload_memory_ready(source) == (case == "ok")

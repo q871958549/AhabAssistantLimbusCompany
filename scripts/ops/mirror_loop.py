@@ -307,17 +307,18 @@ def _reload_boundary(heartbeat: dict, now: float) -> bool:
     """Only reload immediately after a completed dispatch, never on an in-shop touch."""
     progressed = heartbeat.get("last_progress_at")
     scene = heartbeat.get("scene")
-    # Legacy theme-pack transitions may lack a sequence number. A shop step
-    # can be a transaction, so require a completed dispatch after startup.
-    shop = scene == "shop"
+    # A completed route click already leads into a battle or event. On F11
+    # the first battle touch raced the coordinator nine seconds after the click.
+    # Only legacy pack markers lack a sequence number.
+    legacy = scene == "theme_pack" and not heartbeat.get("progress_seq")
     return (
         heartbeat.get("status") == "ok"
-        and scene in {"theme_pack", "search_road", "shop"}
+        and scene in {"theme_pack", "shop"}
         and 1 <= heartbeat.get("floor", 0) <= 15
-        and (not shop or heartbeat.get("progress_seq", 0) >= 2)
+        and (legacy or heartbeat.get("progress_seq", 0) >= 2)
         and type(progressed) in (int, float)
         and heartbeat.get("last_touch_at") == progressed
-        and 0 <= now - progressed <= (5 if shop else 15)
+        and 0 <= now - progressed <= (15 if legacy else 4)
     )
 
 
@@ -1301,11 +1302,17 @@ def tick() -> int:
                     if runner_head and cur_head and cur_head != runner_head:
                         scene = str(hb_info.get("scene", ""))
                         if _reload_boundary(hb_info, now) and not _coordinator_only_change(runner_head, cur_head):
-                            # A new action may have started during the version check.
+                            from scripts.ops.mirror_recovery import reload_memory_ready
+
+                            # Read the heartbeat last. Ownership checks and history
+                            # validation may take long enough for a new dispatch.
+                            if ((hb_info["progress_seq"] and not reload_memory_ready(hb_file.parent))
+                                    or not _still_owns_push(state, runners, games)):
+                                save_state(state)
+                                return 0
                             _, latest = check_heartbeat_staleness(hb_file)
                             fields = ("progress_seq", "floor", "scene", "last_progress_at")
-                            if (not _still_owns_push(state, runners, games)
-                                    or any(latest.get(k) != hb_info[k] for k in fields)
+                            if (any(latest.get(k) != hb_info[k] for k in fields)
                                     or not _reload_boundary(latest, time.time())):
                                 save_state(state)
                                 return 0
