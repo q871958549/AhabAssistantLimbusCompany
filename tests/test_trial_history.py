@@ -238,6 +238,14 @@ def test_verified_route_to_boss_reconnect_only_combines_disjoint_history(tmp_pat
     monkeypatch.setattr(recovery, "time", type("Clock", (), {"time": lambda: 502}))
     monkeypatch.setattr(recovery, "_battle_hud", lambda f: ("WAVE 1/1", 2 if issue == "wrong_hud" else 1))
     monkeypatch.setattr(recovery, "checkpoint", lambda *a: dict(receipt))
+    terminal = dict(later, outcome="hopeless_forfeit_failed", modules_after=90)
+    finish = dict(beat, scene="extreme_battle")
+    assert recovery._route_boss_history(current, terminal, finish, 80) is None
+    if issue == "ok":
+        joined = recovery._route_boss_history(current, terminal, finish, 80, terminal=True)
+        assert joined["modules_before"] == 90 and joined["entry_starlight"] == 1179
+        terminal.update(modules_after=85)
+        assert recovery._route_boss_history(current, terminal, finish, 80, terminal=True) is None
     assert recovery.reload_memory_ready(current) == (issue == "ok")
     result = recovery.restore_reload(adv, target, 12, team=3)
     if issue == "ok":
@@ -269,3 +277,74 @@ def test_reload_precheck_requires_recoverable_opening_and_history(tmp_path, monk
     write_json(source / "cycle_summary.json", saved)
     monkeypatch.setattr(recovery, "current_game_start", lambda: 57 if case == "wrong_game" else 50)
     assert recovery.reload_memory_ready(source) == (case == "ok")
+
+
+@pytest.mark.parametrize("fault", [
+    "ok", "changed_game", "source", "wrong_balance", "other_ending", "modal", "missing_hud", "paid", "receipt",
+    "newer_run", "not_stalled", "no_stop", "changed_summary", "no_history", "wrong_floor", "stale", "budget",
+])
+def test_boss_handoff_exit_only_supports_the_existing_empty_gate(tmp_path, monkeypatch, fault):
+    import json
+    import time
+
+    from scripts.ops import mirror_credit as credit
+    from scripts.ops.mirror_state import read_json
+
+    run = tmp_path / "mirror_loop/run_20261221_143159"
+    event = dict(floor=12, stalled=fault != "not_stalled", verified_advances=5, last_wave_turn=[1, 1, 7],
+                 deadline_reached=False, fallback_recovered=False, exit_scene=None)
+    if fault == "budget":
+        event["deadline_kind"] = "hard_limit"
+    saved = dict(mode="endless_15f", team=3, formation_number=3, gift_systems=["charge", "tremor"],
+                 starlight_preset="full_3", start_floor=11, max_floor=12, modules_before=None, entry_starlight=None,
+                 modules_after=85 if fault == "paid" else 90, modules_consumed=None, opening_cost=0,
+                 starlight_after=None, pass_coins=None, elapsed_sec=1131, timestamp=time.strftime(
+                     "%Y-%m-%d %H:%M:%S", time.localtime(1231)), battle_events=[dict(floor=11), event],
+                 telemetry=dict(defeats=0, hopeless_aborts=0 if fault == "other_ending" else 1),
+                 outcome="hopeless_forfeit_failed", error_detail="")
+    beat = dict(floor=11 if fault == "wrong_floor" else 12, started_at=100, last_progress_at=1156,
+                last_touch_at=1156, scene="extreme_battle", modules_before=None)
+    write_json(run / "last_progress.json", beat)
+    write_json(run / "cycle_summary.json", saved)
+    write_json(tmp_path / "latest_progress.json", beat)
+    lobby = run / "lobby_after.png"
+    lobby.write_bytes(b"test")
+    log = run.with_suffix(".log")
+    stop = "[HopelessSettle] 极难战斗 outcome=hopeless_abort，触发放弃镜牢直接结算"
+    log.write_text(("" if fault == "no_stop" else stop) + "\n开始进行镜牢奖励领取\n[CYCLE_SUMMARY] " +
+                   json.dumps(dict(saved, max_floor=13) if fault == "changed_summary" else saved), encoding="utf-8")
+    for path, stamp in [(run / "last_progress.json", 1156), (run / "cycle_summary.json", 1231),
+                        (lobby, 1220 if fault == "stale" else 1231), (log, 1231)]:
+        os.utime(path, (stamp, stamp))
+    if fault == "receipt":
+        (run / "reward_offer.png").touch()
+    if fault == "newer_run":
+        (run.parent / "run_20261221_145959").mkdir()
+    if fault == "source":
+        write_json(tmp_path / "latest_progress.json", dict(beat, floor=14))
+
+    def history(source, report, heartbeat, game, *, terminal=False):
+        assert terminal and source == run and report == saved and beat == heartbeat and game == 50
+        return None if fault == "no_history" else dict(saved, entry_starlight=1179, modules_before=90)
+
+    times = iter([50, 60] if fault == "changed_game" else [])
+    monkeypatch.setattr(recovery, "current_game_start", lambda: next(times, 50))
+    monkeypatch.setattr(recovery, "_route_boss_history", history)
+    words = [("玻璃窗", 1648, 1322), ("驾驶席", 1963, 1311), ("89" if fault == "wrong_balance" else "90", 922, 1282)]
+    if fault == "modal":
+        words.append(("确认", 900, 900))
+    if fault == "missing_hud":
+        words.pop()
+    monkeypatch.setattr(credit, "_ocr", lambda path: (
+        [dict(text=t, cx=x, cy=y, score=.99) for t, x, y in words], (2560, 1440)))
+    checked = recovery.recheck_exit_balance(run, saved)
+    assert read_json(run / "cycle_summary.json") == saved
+    if fault == "ok":
+        assert recovery.loss_candidate(checked)
+        assert checked["entry_starlight"] == 1179 and checked["modules_before"] == checked["modules_after"] == 90
+        assert checked["outcome"] == "hopeless_forfeit_failed" and not checked.get("starlight_after")
+        assert not recovery.loss_candidate(dict(checked))
+        checked["max_floor"] = 13
+        assert not recovery.loss_candidate(checked)
+    else:
+        assert checked is saved and not recovery.loss_candidate(checked)

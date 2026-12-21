@@ -1070,7 +1070,7 @@ def _live_dance_page(target, *, idle):
     return True
 
 
-def _route_boss_history(source: Path, saved: dict, beat: dict, game: float) -> dict | None:
+def _route_boss_history(source: Path, saved: dict, beat: dict, game: float, *, terminal: bool = False) -> dict | None:
     """Reconcile one interrupted route dispatch, only after its boss was played.
 
     The old coordinator could observe a completed route, then retire the runner
@@ -1078,6 +1078,7 @@ def _route_boss_history(source: Path, saved: dict, beat: dict, game: float) -> d
     Rebuild observations in memory, never synthesize a payment or retry receipt.
     """
     prior = _previous_run(source)
+    scenes = ("extreme_battle",) if terminal else ("theme_pack", "shop")
     if (not prior or not game or source.parent.name != "mirror_loop"
             or not re.fullmatch(r"run_[0-9]{8}_[0-9]{6}", source.name)
             or any(path.is_symlink() for root in (source, prior) for path in (
@@ -1086,7 +1087,7 @@ def _route_boss_history(source: Path, saved: dict, beat: dict, game: float) -> d
             or (source / "recovery.json").exists() or (source / "starlight_entry.png").exists()
             or saved.get("recovery") or saved.get("advisor_source") or saved.get("trial_sources") != []
             or saved.get("entry_starlight") is not None or saved.get("modules_before") is not None
-            or beat.get("modules_before") is not None or beat.get("scene") not in ("theme_pack", "shop")):
+            or beat.get("modules_before") is not None or beat.get("scene") not in scenes):
         return None
     origin = read_json(prior / "cycle_summary.json")
     old = read_json(prior / "last_progress.json")
@@ -1096,9 +1097,12 @@ def _route_boss_history(source: Path, saved: dict, beat: dict, game: float) -> d
     if (not previous or previous.is_symlink() or not 11 <= floor < beat["floor"] <= 15
             or type(origin["modules_before"]) is not int or origin["modules_before"] < 10
             or type(origin["entry_starlight"]) is not int or origin["entry_starlight"] < 1100
+            or origin["outcome"] != "running" or origin.get("modules_after") is not None
+            or saved["outcome"] != ("hopeless_forfeit_failed" if terminal else "running")
+            or saved.get("modules_after") != (origin["modules_before"] if terminal else None)
             or any(not push_matches(row, exact=True) or row["team"] != saved["team"]
-                   or row["starlight_preset"] != "full_3" or row["outcome"] != "running"
-                   or any(row.get(k) is not None for k in ("modules_after", "starlight_after", "modules_consumed"))
+                   or row["starlight_preset"] != "full_3"
+                   or any(row.get(k) is not None for k in ("starlight_after", "modules_consumed"))
                    for row in (origin, saved))
             or origin.get("recovery") != receipt or receipt["source"] != previous.name
             or origin["advisor_source"] != previous.name or receipt.get("resumed_scene") != "shop"
@@ -1755,6 +1759,65 @@ class _TrialLoss(_VerifiedLoss):
     """A verified early formation 9 defeat, no debit and an observed lobby."""
 
 
+def _recheck_route_exit(run: Path, summary: dict) -> dict:
+    """A stopped split run can only request an empty-entrance check. Never infer a reward."""
+    import json
+
+    from scripts.ops.mirror_credit import _field, _ocr
+    from scripts.ops.mirror_review import _valid_battle_budget
+
+    try:
+        game = current_game_start()
+        report, progress, lobby, log = (run / "cycle_summary.json", run / "last_progress.json",
+                                         run / "lobby_after.png", run.with_suffix(".log"))
+        if (not game or run.is_symlink() or any(p.is_symlink() or not p.is_file() for p in (report, progress, lobby, log))
+                or any((run / name).exists() for name in (
+                    "reward_offer.png", "reward_pending_total.png", "verified_reward.png", "unverified_receipt.png"))
+                or any(p.name > run.name and p.is_dir() for p in run.parent.glob("run_*"))
+                or summary != read_json(report) or summary.get("opening_cost") != 0 or summary.get("pass_coins") is not None
+                or summary.get("error_detail") or summary.get("modules_consumed") is not None
+                or summary.get("starlight_after") is not None or type(summary["modules_after"]) is not int
+                or summary["modules_after"] < 10 or summary["telemetry"]["hopeless_aborts"] != 1
+                or summary["telemetry"]["defeats"] != 0):
+            return summary
+        beat = read_json(progress)
+        last = summary["battle_events"][-1]
+        stamp = time.mktime(time.strptime(summary["timestamp"], "%Y-%m-%d %H:%M:%S"))
+        end = report.stat().st_mtime
+        home = lobby.stat().st_mtime
+        if (beat != read_json(run.parent.parent / "latest_progress.json") or beat["scene"] != "extreme_battle"
+                or not last["floor"] == beat["floor"] == summary["max_floor"]
+                or not game <= beat["started_at"] < beat["last_progress_at"] == beat["last_touch_at"] < home <= end
+                or not 0 <= home - beat["last_progress_at"] <= 120
+                or max(abs(stamp - end), abs(end - home), abs(log.stat().st_mtime - end),
+                       abs(progress.stat().st_mtime - beat["last_progress_at"]),
+                       abs(end - beat["started_at"] - summary["elapsed_sec"])) > 3
+                or last.get("stalled") is not True or last.get("deadline_reached") is not False
+                or last.get("exit_scene") is not None or last.get("fallback_recovered") is not False
+                or not _valid_battle_budget(last) or last["verified_advances"] < 1):
+            return summary
+        text, separator, raw = log.read_text(encoding="utf-8").rpartition("[CYCLE_SUMMARY] ")
+        stop = "[HopelessSettle] 极难战斗 outcome=hopeless_abort，触发放弃镜牢直接结算"
+        if (not separator or json.loads(raw) != summary or text.count("[HopelessSettle]") != 1
+                or not 0 <= text.find(stop) < text.rfind("开始进行镜牢奖励领取")):
+            return summary
+        merged = _route_boss_history(run, summary, beat, game, terminal=True)
+        if not merged or merged["modules_before"] != summary["modules_after"]:
+            return summary
+        screen = _ocr(lobby)
+        if (any(word in i["text"].replace(" ", "") for i in screen[0]
+                for word in ("放弃", "确认", "取消", "购买", "领取", "退出", "是否", "确定", "获得奖励"))
+                or _field(screen, 922, 1282, 80, 36) != str(summary["modules_after"])
+                or _field(screen, 1963, 1311, 70, 35) != "驾驶席" or _field(screen, 1648, 1322, 70, 35) != "玻璃窗"
+                or read_json(report) != summary or read_json(progress) != beat or current_game_start() != game):
+            return summary
+        checked = _VerifiedLoss(dict(summary, modules_before=merged["modules_before"],
+                                     entry_starlight=merged["entry_starlight"], route_probe=True), game)
+        return checked if loss_candidate(checked) else summary
+    except (OSError, TypeError, ValueError, KeyError, IndexError, AttributeError, OverflowError, RuntimeError):
+        return summary
+
+
 def recheck_exit_balance(run_dir, summary):
     """Re-read a late lobby transition without rewriting the report or inferring any rewards."""
     from PIL import Image
@@ -1767,6 +1830,11 @@ def recheck_exit_balance(run_dir, summary):
         confirmed_second_floor_loss,
         paid_defeat_candidate,
     )
+
+    if (summary.get("mode") == "endless_15f" and summary.get("outcome") == "hopeless_forfeit_failed"
+            and summary.get("modules_before") is None and summary.get("entry_starlight") is None
+            and summary.get("modules_after") is not None):
+        return _recheck_route_exit(run_dir, summary)
 
     if (summary.get("mode") == "farm_hard" and summary.get("outcome") == "hopeless_forfeit_failed"
             and summary.get("max_floor") in (1, 2) and summary.get("farm_profile") == "hollow"):
@@ -1830,6 +1898,10 @@ def loss_candidate(summary):
     """A failed run may warrant a read-only check of the entrance, never a presumed clear."""
     if isinstance(summary, (_DebitedLoss, _TrialLoss)):
         return bool(summary.game and summary == summary.original and current_game_start() == summary.game)
+    if summary.get("route_probe") or type(summary) is _VerifiedLoss:
+        if (type(summary) is not _VerifiedLoss or summary != summary.original
+                or not summary.game or current_game_start() != summary.game):
+            return False
     balance = summary.get("entry_starlight")
     modules = summary.get("modules_after")
     if (summary.get("outcome") != "hopeless_forfeit_failed" or summary.get("error_detail")
