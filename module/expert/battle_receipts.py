@@ -1,6 +1,8 @@
 """Read-only evidence for E.G.O selection and emergency care."""
 from __future__ import annotations
 
+from copy import copy
+
 import cv2
 import numpy as np
 
@@ -157,6 +159,41 @@ def support_card(name: str, names: set[str]) -> bool:
     if name == "盲目":
         return "捕鲸叉" in names and "森罗炎象" not in names
     return True
+
+
+def preview_zero_field(frame, x, y, engine):
+    """Locate an isolated green zero and percent sign on a raised 1440p card."""
+    if engine is None or frame.shape != (1440, 2560, 3) or not 690 <= y <= 702 or not 320 <= x <= 2240:
+        return None
+    box = np.s_[y-377:y-332, x-27:x+43]
+    field = frame[box]
+    blue, green, red = cv2.split(field)
+    # Include the space for a tens digit, even if its colour differs.
+    if field[8:39, :30].max() >= 100 or green[10:36, 32:44].max() < 160:
+        return None
+    ink = (green.astype(np.int16) - np.maximum(blue, red) > 50).astype(np.uint8)
+    _, _, stats, _ = cv2.connectedComponentsWithStats(ink)
+    if len(stats) != 3:
+        return None
+    (left, top, w, h, area), (right, row, pw, ph, pct) = sorted(stats[1:].tolist())
+    if (not 32 <= left <= 36 or not 11 <= top <= 15 or not 8 <= w <= 10 or not 19 <= h <= 21
+            or not 140 <= area <= 175 or not 1 <= right-left-w <= 3 or abs(row-top) > 1
+            or not 18 <= pw <= 20 or not 19 <= ph <= 21 or not 190 <= pct <= 255 or right+pw+4 > field.shape[1]):
+        return None
+    try:
+        # Bypass detection only on a private reader. Both polarities must
+        # independently read the entire token, never substitute D for 0.
+        reader = copy(engine)
+        for channel, pad in ((green, 4), (255-green, 2)):
+            crop = channel[top-pad:top+h+pad, left-4:right+pw+4]
+            view = cv2.resize(crop, (90, 48), interpolation=cv2.INTER_CUBIC)
+            result = reader(cv2.cvtColor(view, cv2.COLOR_GRAY2BGR), use_det=False, use_cls=False)
+            if (tuple(result.txts) != ("0%",) or len(result.scores) != 1
+                    or not .97 <= float(result.scores[0]) <= 1):
+                return None
+    except (AttributeError, IndexError, TypeError, RuntimeError, ValueError, cv2.error):
+        return None
+    return box
 
 
 def same_card_preview(original, previous, current, target) -> bool:

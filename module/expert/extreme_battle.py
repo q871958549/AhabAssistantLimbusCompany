@@ -1621,6 +1621,7 @@ def _inspect_ego_wheel_once(
     require_preferred_match: bool = False,
     exclude_x_centers: tuple[int, ...] = (),
     diag_out: dict[str, Any] | None = None,
+    preview_target: tuple[int, int] | None = None,
 ) -> tuple[tuple[int, int] | None, bool, str, list[str]]:
     """单次解析展开的 E.G.O 轮盘，返回 `(target, wheel_open, header_txt, wheel_txts)`，杜绝重复 OCR。
     当命中多张卡片时按「阶位(WAW>HE>TETH) + 关键词顺位 + 卡面点数」综合择优，并跳过 exclude_x_centers 已试卡。
@@ -1763,7 +1764,12 @@ def _inspect_ego_wheel_once(
             banner = frame_bgr[cy-round(493*h/1440):cy-round(278*h/1440), bx1:bx2]
             banner_txt = _default_ocr_text(banner)
             pcts = re.findall(r"(\d+)\s*[%％]", banner_txt)
-            if (len(pcts) != 1 or int(pcts[0]) >= 40 or re.search(r"\d\s+\d+\s*[%％]", banner_txt)
+            zero_field = None
+            if (preview_target and diag_out is not None and preview_target[1] == card_y
+                    and abs(preview_target[0] - abs_cx) <= 4 and banner_txt.count("侵蚀概率") == 1
+                    and re.fullmatch(r"[^%％]*侵蚀概率\s+D%", banner_txt.strip())):
+                zero_field = receipts.preview_zero_field(frame_bgr, abs_cx, cy, getattr(ocr, "engine", None))
+            if zero_field is None and (len(pcts) != 1 or int(pcts[0]) >= 40 or re.search(r"\d\s+\d+\s*[%％]", banner_txt)
                     or banner_txt.count("%") + banner_txt.count("％") != 1):
                 continue
             kw_idx, kw = matched_pair
@@ -1774,6 +1780,8 @@ def _inspect_ego_wheel_once(
                 best_choice = (score, (abs_cx, card_y))
                 if diag_out is not None:
                     diag_out["selected_title"] = title
+                    if preview_target:
+                        diag_out["zero_field"] = zero_field
         # This only warrants a new scan. Never reuse a previous target as input.
         if diag_out is not None and use_clash_tier_rank and best_choice:
             diag_out["clash_alternative"] = any(abs(x - best_choice[1][0]) > exclude_radius for x in eligible)
@@ -2290,8 +2298,10 @@ def _confirm_card_preview(original, previous, current, target, scale, keywords, 
     marker = _read_wave_turn(original, scale)
     if not all(marker) or _read_wave_turn(current, scale) != marker:
         return False
+    diagnostics = {}
     checked, opened, header, _ = _inspect_ego_wheel_once(
         current, preferred_keywords=keywords, require_preferred_match=True, exclude_x_centers=excluded,
+        diag_out=diagnostics, preview_target=target,
     )
     if (not opened or not checked or checked[1] != target[1] or abs(checked[0]-target[0]) > 4
             or "侵蚀" not in header or any(k in header for k in ("确认", "超频", "取消", "放弃"))):
@@ -2304,6 +2314,9 @@ def _confirm_card_preview(original, previous, current, target, scale, keywords, 
             or _read_wave_turn(fresh, scale) != marker or not _is_ego_wheel_open(fresh)[0]):
         return False
     x = target[0]
+    zero = diagnostics.get("zero_field")
+    if zero is not None and any(cv2.absdiff(f[zero], current[zero]).max() > 3 for f in (previous, fresh)):
+        return False
     for box in (np.s_[260:380, x-165:x+165], np.s_[669:720, x-132:x+132]):
         if cv2.absdiff(fresh[box], current[box]).mean() > 4:
             return False

@@ -195,6 +195,64 @@ def _wheel_image():
 
 
 @pytest.mark.parametrize("case", [
+    "ok", "leading", "gap", "dim", "no_digit", "weak", "disagree", "no_engine", "excluded",
+    "other_slot", "overclock", "mixed", "wrong_title", "split", "high", "changed", "stale", "turn",
+])
+def test_selected_zero_corrosion_requires_both_digit_reads_and_an_unchanged_preview(monkeypatch, case):
+    from types import SimpleNamespace
+
+    x, y = 1572, 697
+    target = (x, 420)
+    wheel = _wheel_image()
+    wheel[y-8:y+8, x-20:x+20] = 220
+    field = wheel[320:365, x-27:x+43]
+    field[13:33, 34:43, 1] = 195
+    field[17:29, 38, 1] = 0
+    field[13:33, 45:64, 1] = 195
+    field[14:21, 46:57, 1] = 0
+    field[25:32, 51:62, 1] = 0
+    if case == "leading":
+        field[13:33, 21:30, 1] = 195
+    if case == "gap":
+        field[13:33, 21:30, 2] = 195
+    if case == "no_digit":
+        field[13:33, 34:43] = 0
+    if case == "dim":
+        field //= 3
+    a, b, fresh = [wheel.copy() for _ in range(3)]
+    if case == "changed":
+        fresh[335:350, x-3:x+1, 1] = 190
+    if case == "stale":
+        fresh = b
+    clicks, reads = [], []
+
+    def digits(im, **kw):
+        assert not kw["use_det"] and not kw["use_cls"]
+        reads.append(im)
+        value = "40%" if case == "disagree" and len(reads) == 2 else "0%"
+        return SimpleNamespace(txts=[value], scores=[.82 if case == "weak" else .98])
+
+    offset = 45 if case == "other_slot" else 0
+    title = "别的卡" if case == "wrong_title" else "空即是色"
+    result = SimpleNamespace(txts=[title], scores=[.99], boxes=[[(x-240+offset, y-550)]*4])
+    monkeypatch.setattr(eb, "ocr", SimpleNamespace(run=lambda _: result, engine=None if case == "no_engine" else digits))
+    text = {"mixed": "0% 侵蚀概率 D%", "split": "侵蚀概率 4 D%", "high": "侵蚀概率 40%"}.get(case, "侵蚀概率 D%")
+    monkeypatch.setattr(eb, "_default_ocr_text", lambda *a, **kw: text)
+    monkeypatch.setattr(eb, "_read_wave_turn", lambda f, _: ("1/2", "2" if case == "turn" and f is fresh else "1"))
+    monkeypatch.setattr(eb, "_is_ego_wheel_open", lambda _, **kw: (True, "超频 侵蚀" if case == "overclock" else "侵蚀概率 D%"))
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **kw: fresh)
+    monkeypatch.setattr(eb.auto, "check_stop", lambda: None)
+    monkeypatch.setattr(eb.auto, "mouse_click_settled", lambda *xy: clicks.append(xy) or True)
+    keys = eb._CLASH_BREAK_EGO_KEYWORDS
+    assert eb.detect_ego_wheel_card_target(wheel, preferred_keywords=keys, require_preferred_match=True) is None
+    assert not reads
+    assert eb._confirm_card_preview(wheel, a, b, target, 1., keys, (x,) if case == "excluded" else ()) is (case == "ok")
+    assert clicks == ([target] if case == "ok" else [])
+    if case == "ok":
+        assert len(reads) == 2 and not np.array_equal(*reads)
+
+
+@pytest.mark.parametrize("case", [
     "same", "owner", "other", "unlit", "partial", "duplicate", "wrong_slot", "moving", "no_card", "blur",
 ])
 def test_selected_card_requires_both_edges_the_same_owner_and_art(case):
