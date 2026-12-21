@@ -5135,3 +5135,60 @@ def test_poise_reward_requires_the_full_status_effect(monkeypatch, fault):
     title = "其他" if fault == "other" else "天使所私"
     assert mod._verified_bonus_card(Image.new("L", (2560, 1440)), title) == (fault == "ok")
     assert not clicks and not actions
+
+
+@pytest.mark.parametrize("before,cost", [(109, 42), (117, 42), (108, 50), (160, 60), (126, 75)])
+@pytest.mark.parametrize("fault", ["ok", "weak", "missing_sign", "arrow", "shifted", "no_price", "moving",
+                                    "extra", "magnitude", "new_balance", "bright", "stale", "modal",
+                                    "detached_sign", "old", "next_price", "clipped_arrow", "shifted_icon"])
+def test_centered_upgrade_reconciles_the_deduction_not_the_next_price(monkeypatch, before, cost, fault):
+    import cv2
+
+    mod, _, _, clicks, actions, _ = _load_in_shop(monkeypatch)
+    # F8: the balance moves right to make room for a narrow 1 in the preview.
+    coin, current, arrow, minus, remaining = {
+        109: (111, [(200, 25), (229, 25)], 266, 304, [(324, 14), (344, 23)]),
+        117: (119, [(206, 25), (234, 25)], 274, 312, [(334, 23)]),
+        108: (102, [(191, 24), (221, 25)], 261, 299, [(321, 23), (352, 22)]),
+        160: (91, [(179, 16), (201, 25), (232, 24)], 271, 310, [(331, 23), (362, 22)]),
+        126: (106, [(196, 25), (225, 16)], 256, 294, [(316, 22), (346, 23)]),
+    }[before]
+    image = np.zeros((1440, 2560), np.uint8)
+    strip = image[130:280, 1800:2260]
+    cv2.circle(strip, (coin+37-(6 if fault == "shifted_icon" else 0), 75), 34, 200, 5)
+    for x, w in current:
+        strip[49:102, x:x+w] = 116
+    if fault != "arrow":
+        for i in range(21):
+            strip[65+i, arrow:arrow+21-2*abs(10-i)] = 207
+    if fault == "clipped_arrow":
+        strip[65:71, arrow:arrow+21] = 0
+    if fault == "detached_sign":
+        minus -= 8
+    if fault != "missing_sign":
+        strip[76:82, minus:minus+14] = 44
+    for x, w in remaining:
+        strip[50:102, x:x+w] = 200 if fault == "bright" else 45
+    if fault == "shifted":
+        strip[:] = np.roll(strip, -8, axis=1)
+    if fault == "extra":
+        strip[48:102, 388:399] = 50
+    first = Image.fromarray(image)
+    second = first if fault == "stale" else first.copy()
+    if fault == "moving":
+        second.putpixel((2050, 182), 88)
+    quote = Image.new("L", first.size)
+    samples = [("quote", quote), ("unreadable", first), ("confirm" if fault == "modal" else "unreadable", second)]
+    fields = ([(193, 49, 15, 53), (215, 49, 23, 53), (246, 49, 23, 53)],
+              [(321, 49, 25, 53), (350, 49, 24, 53)])
+    monkeypatch.setattr(mod, "_positive_upgrade_fields", lambda *_: None if fault == "no_price" else fields)
+    balance = before - cost
+    due = 2 * cost - balance
+    magnitude = due * 111 if due < 10 else due
+    expected = iter([before + (fault == "old"), balance + (fault == "next_price"),
+                     balance, magnitude, balance + (fault == "new_balance"),
+                     magnitude + (fault == "magnitude")])
+    monkeypatch.setattr(mod.ocr, "run", lambda _: SimpleNamespace(txts=(str(next(expected)),),
+                                                               scores=(.92 if fault == "weak" else .999,)))
+    assert mod._delayed_upgrade_receipt(samples, before, cost) == (balance if fault == "ok" else None)
+    assert not clicks and not actions

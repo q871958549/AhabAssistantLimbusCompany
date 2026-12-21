@@ -669,7 +669,18 @@ def _moved_upgrade_digits(quote: Image.Image, posted: Image.Image, before: int, 
     return actual[0][0][0], actual[0][-1][0] + actual[0][-1][2]
 
 
-def _shortfall_fields(strip, digits, magnitude_digits=2):
+def _upgrade_currency_span(strip: np.ndarray) -> tuple[int, int] | None:
+    """Locate the only currency ring on a 460×150 header, including its faint outline."""
+    import cv2
+
+    coins = [(int(x), int(x+w)) for x, y, w, h, _ in cv2.connectedComponentsWithStats(
+        (strip >= 37).astype(np.uint8))[2][1:]
+        if 72 <= w <= 77 and 72 <= h <= 77 and 35 <= y <= 40 and 88 <= x <= 124]
+    return coins[0] if len(coins) == 1 else None
+
+
+def _shortfall_fields(strip: np.ndarray, digits: int, magnitude_digits: int = 2, *,
+                      ring: tuple[int, int] | None = None) -> tuple[int, int, int, int] | None:
     """Separate the faint negative preview from the posted balance."""
     import cv2
 
@@ -678,7 +689,9 @@ def _shortfall_fields(strip, digits, magnitude_digits=2):
     if digits not in (2, 3):
         return None
     start = 181
-    if magnitude_digits == 1:
+    if ring is not None:
+        start = ring[1]
+    elif magnitude_digits == 1:
         # With 116 → -4 the currency ring reaches into the former digit
         # crop. Verify the full ring and the clear gap before isolating it.
         if not wide:
@@ -703,10 +716,25 @@ def _shortfall_fields(strip, digits, magnitude_digits=2):
     arrow = arrow[:, lit[0]:lit[-1]+1]
     if not 17 <= arrow.shape[1] <= 22:
         return None
-    if (abs(ax-(281 if wide else 260)) > 2 or abs(ay-65) > 2 or not 18 <= aw <= 23 or not 19 <= ah <= 23
+    if ring is not None:
+        # The text is centered as a group. A narrow 1 shifts the arrow and sign.
+        # All 13 captured negative headers span a midpoint of 237.5–239 px.
+        # Ignore only the dark rows above/below the bright triangle. The
+        # outline adds 2–4 rows on the 108, 126 and 163 opening balances.
+        rows = np.flatnonzero(arrow.any(axis=1))
+        arrow = arrow[rows[0]:rows[-1]+1]
+        if not 17 <= arrow.shape[0] <= 22:
+            return None
+        end = parts[-1][0] + parts[-1][2]
+        if (not 474 <= ring[0] + end <= 480 or not 12 <= current[0][0] - start <= 17
+                or not 255 <= ax <= 283 or not 15 <= mx - (ax + aw) <= 19):
+            return None
+    elif abs(ax-(281 if wide else 260)) > 2 or abs(mx-(320 if wide else 297)) > 2:
+        return None
+    if (abs(ay-65) > 2 or not 18 <= aw <= 23 or not 19 <= ah <= 23
             or not 165 <= arrow.sum() <= 260 or arrow[:, :4].mean() < .7 or arrow[:, -4:].mean() > .3):
         return None
-    if (abs(mx-(320 if wide else 297)) > 2 or not 11 <= mw <= 16 or not 6 <= mh <= 13
+    if (not 11 <= mw <= 16 or not 6 <= mh <= 13
             or abs(my+mh/2-80) > 3 or not 65 <= (strip[my:my+mh, mx:mx+mw] >= 37).sum() <= 115
             or strip[39:112, ax+aw:402].max() > 60):
         return None
@@ -760,16 +788,20 @@ def _delayed_upgrade_receipt(samples: list[tuple[str, Image.Image | None]], befo
                 return None
         return balance
 
-    if cost == 60 and 1 <= shortfall <= 99:
+    ring = _upgrade_currency_span(strip)
+    if 1 <= shortfall <= 99 and (cost == 60 or (ring is not None and cost in (42, 50, 75))):
         # A leading minus touching the OCR box was read as a digit. Require
         # the physical sign separately, then read only the magnitude twice.
-        fields = _shortfall_fields(strip, len(str(balance)), len(str(shortfall)))
+        fields = _shortfall_fields(strip, len(str(balance)), len(str(shortfall)), ring=ring)
         if not fields or not _positive_upgrade_fields(quote, (len(str(before)), len(str(balance)))):
             return None
         left, arrow, start, end = fields
         if not exact(quote.crop((182, 35, 270, 118)), before) or not exact(quote.crop((302, 30, 395, 120)), balance):
             return None
-        for shot, pad, y in ((first, 14, 34), (second, 18, 31)):
+        # More padding can turn a tiled 1 into a weak read. Keep two
+        # distinct crops with the same confidence requirement.
+        second_crop = (16, 35) if shortfall < 10 else (18, 31)
+        for shot, pad, y in ((first, 14, 34), (second, *second_crop)):
             current = shot.crop((left-9, y-10, arrow-1, 160-y))
             left_pad, right_pad = (7, 8) if shortfall < 10 else (5, 7)
             preview = shot.crop((start-left_pad, y, end+right_pad, 150-y))
