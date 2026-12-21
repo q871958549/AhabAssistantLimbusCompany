@@ -985,3 +985,75 @@ def test_printed_result_needs_two_matching_complete_stories(monkeypatch, failed,
     if fault == "ok":
         assert first and second and first[:4] == ("11", "8" if failed else "16", 1636, False)
     assert bool(first and second and Events.roll_advanced(first, second)) == (fault == "ok")
+
+
+@pytest.mark.parametrize("case", [
+    "ok", "score16", "early", "one_frame", "other_story", "weak", "confirm", "choice", "covered", "gap",
+    "new_number", "failed", "old_clock", "jump", "different_timer", "missing_roll", "lit_skip",
+    "initial_dark", "still_flashing", "different_event", "no_prior", "reused", "not_result",
+])
+def test_unchanged_rabbit_only_shortens_passive_wait(monkeypatch, case):
+    from module.ocr import ocr
+    from tasks.mirror import mirror
+
+    def image(n):
+        frame = np.zeros((1440, 2560), dtype=np.uint8)
+        frame[207:504, 1450:2310] = 95 if n == 1 and case == "covered" else 170
+        if n == 2 and case == "lit_skip":
+            frame[1250:1295, 2200:2270] = 190
+        frame[0, 0] = n
+        return Image.fromarray(frame)
+
+    frames = [image(i) for i in range(3)]
+    waits = []
+    initial = 333
+    first = {"early": 421, "old_clock": 311}.get(case, 1650)
+    second = first + (450 if case == "jump" else 15)
+
+    def take():
+        n = 1 if len(waits) <= 3 or case == "reused" else 2
+        controller.screenshot = frames[n]
+        return controller.screenshot
+
+    def find(name, **kw):
+        if name == "event/skip_assets.png":
+            return 2264, 1296
+        return name == "event/choices_assets.png" and case == "choice" and len(waits) == 3
+
+    def roll(frame):
+        n = frame.getpixel((0, 0))
+        if case == "missing_roll" and n == 1:
+            return None
+        score = "16" if case == "score16" else "8" if case == "failed" else "13"
+        if case == "new_number" and n == 2:
+            score = "16"
+        t = (initial, first, second)[n]
+        marker = (n == 0 and case != "initial_dark") or (n == 1 and case == "still_flashing")
+        return ("11", score, t + int(case == "different_timer" and n == 2), marker)
+
+    def read(patch):
+        assert patch.shape[:2] == (231, 1184)
+        lines = ["这是只兔子。它那长长的耳朵证实了这点。"]
+        if case == "other_story" or (case == "one_frame" and len(texts) == 1):
+            lines[0] = "其他故事。"
+        if case == "confirm":
+            lines.append("确认")
+        texts.append(True)
+        return SimpleNamespace(txts=lines, scores=[.94 if case == "weak" else .99] * len(lines))
+
+    texts = []
+    controller = SimpleNamespace(find_element=find, sleep=waits.append, take_screenshot=take)
+    run = object.__new__(mirror.Mirror)
+    monkeypatch.setattr(mirror, "auto", controller)
+    monkeypatch.setattr(run, "_is_event_skip_button_active", lambda *a: False)
+    monkeypatch.setattr(mirror.event_handling, "intro_clock", lambda *a, **kw: first if len(waits) == 3
+                        else second + len(waits) - 6)
+    monkeypatch.setattr(Events, "completed_roll", staticmethod(roll))
+    monkeypatch.setattr(mirror.event_handling, "new_roll_story", lambda *a: False)
+    monkeypatch.setattr(mirror.event_handling, "check_result_visible", lambda _: True)
+    monkeypatch.setattr(ocr, "run", read)
+    story = None if case == "no_prior" else (frames[0], "22" if case == "different_event" else "11")
+    if case == "gap":
+        story = (image(0).resize((1280, 720)), "11")
+    assert run._wait_for_event_transition(300, 1, result=case != "not_result", story=story, allow_hint=False) is None
+    assert len(waits) == (6 if case in ("ok", "score16") else 36)

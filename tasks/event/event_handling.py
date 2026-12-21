@@ -20,6 +20,7 @@ class _PrintedRoll(NamedTuple):
 
 
 class EventHandling:
+    RABBIT_ENDINGS = ("这是只兔子。它那长长的耳朵证实了这点。", "这是只免子。它那长长的耳朵证实了这点。")
     BONE_ENDING = (
         "在骨头碎片之间找到了仿佛在与我沟通的骨头。我无法确定这是否就是我所寻觅之物。"
         "或许我只是随意为那之间的某具白骨赋予了意义。")
@@ -595,6 +596,39 @@ class EventHandling:
                     and lines[4] == "激。" and lines[5].strip('“”"') == "叽叽！"
                     and lines[6].replace("【", "[").replace("】", "]") == f"罪人[{actor[1]}]十分困惑。")
 
+    @classmethod
+    def rabbit_story_unchanged(cls, before: Image.Image, first: Image.Image, second: Image.Image,
+                               first_clock: int, second_clock: int) -> bool:
+        """The complete rabbit ending was already printed before the roll input. Never authorize another click."""
+        from module.ocr import ocr
+
+        frames = (before, first, second)
+        if (len({id(f) for f in frames}) != 3
+                or any(not isinstance(f, Image.Image) or f.size != (2560, 1440) for f in frames)
+                or not 0 < second_clock - first_clock <= 300):
+            return False
+        # In three recorded stalls the marker turned dark but the same success
+        # (11 vs 13/16) and the entire ending remained for 2.29–13.32 REC seconds.
+        try:
+            start = cls.completed_roll(before)
+            if (not start or start[:2] not in (("11", "13"), ("11", "16")) or start[3] is not True
+                    or type(start[2]) is not int or not 200 <= first_clock - start[2] <= 1500):
+                return False
+            for shot, stamp in ((first, first_clock), (second, second_clock)):
+                if cls.completed_roll(shot) != (*start[:2], stamp, False):
+                    return False
+            for shot in frames:
+                pixels = np.asarray(shot.convert("L"))
+                if not cls._lit_question_card(pixels, 1) or pixels[1230:1345, 2090:2430].max() > 60:
+                    return False
+                story = ocr.run(pixels[645:876, 129:1313])
+                if (not story.txts or not story.scores or len(story.txts) != 1 or len(story.scores) != 1
+                        or story.txts[0] not in cls.RABBIT_ENDINGS or not .95 <= float(story.scores[0]) <= 1):
+                    return False
+            return True
+        except (AttributeError, TypeError, ValueError, RuntimeError, cv2.error):
+            return False
+
     @staticmethod
     def new_roll_story(before, image, threshold: str) -> bool:
         """Check newly printed text, not the brightness of the old illustration."""
@@ -641,8 +675,7 @@ class EventHandling:
                 or not all(.95 <= float(score) <= 1 for score in lines.scores)):
             return False
         if threshold == "11":
-            return len(lines.txts) == 1 and lines.txts[0] in (
-                "这是只兔子。它那长长的耳朵证实了这点。", "这是只免子。它那长长的耳朵证实了这点。")
+            return len(lines.txts) == 1 and lines.txts[0] in EventHandling.RABBIT_ENDINGS
         if threshold == "16":
             return (len(lines.txts) == 3 and lines.txts[0] == "渐渐涌上心头的悲伤席卷了罪人良秀。"
                     and lines.txts[1] in ("骑士的手所触之处，都萦绕着彻骨的寒意。", "骑士的手所触之处，都蒙绕着彻骨的寒意。")
