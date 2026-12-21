@@ -1036,8 +1036,59 @@ def test_printed_result_needs_two_matching_complete_stories(monkeypatch, failed,
     assert bool(first and second and Events.roll_advanced(first, second)) == (fault == "ok")
 
 
+@pytest.mark.parametrize("fault", [
+    "ok", "different", "unknown", "digit", "strong", "shift", "bad_box", "weak", "missing",
+    "extra", "weak_again", "other_title", "no_rec", "busy", "frozen", "reset",
+])
+def test_hug_timer_rechecks_the_entire_clock_without_the_background(monkeypatch, fault):
+    from module.ocr import ocr
+
+    title = "应该让谁阅读？" if fault == "other_title" else "让谁来拥抱呢？"
+    pair = "暴食/傲慢有利"
+    frame = np.zeros((1440, 2560), np.uint8)
+    frame[338:378, 1532:2242] = 170
+    frame[265:293, 182:368:2] = 220
+    if fault == "busy":
+        frame[550:920, 1550:2210] = 128
+    heading = np.array([[[227, 64], [340, 64], [340, 118], [227, 118]],
+                        [[350, 69], [645, 69], [645, 114], [350, 114]],
+                        [[298, 161], [546, 164], [546, 203], [298, 200]]])
+    boxes = np.array([[[27, 26], [217, 25], [218, 55], [27, 56]],
+                      [[244, 62], [259, 63], [258, 75], [243, 73]]], dtype=float)
+    if fault == "shift":
+        boxes[1] -= 30
+    if fault == "bad_box":
+        boxes[1, 0, 0] = np.nan
+    stamp = "00:00:03:" + {"frozen": "71", "reset": "63"}.get(fault, "95")
+
+    def read(area):
+        width = area.shape[1]
+        if width == 860:
+            return SimpleNamespace(txts=("必业", pair, title), scores=(.54, .98, .99), boxes=heading)
+        if width == 271:
+            suffix = {"unknown": "购买", "digit": "8"}.get(fault, "号")
+            return SimpleNamespace(txts=(stamp, suffix), boxes=boxes,
+                                   scores=(.91 if fault == "weak" else .957, .98 if fault == "strong" else .746))
+        if width == 251:
+            if fault == "extra":
+                return SimpleNamespace(txts=(stamp, "号"), scores=(.97, .6))
+            return SimpleNamespace(txts=({"different": "00:00:03:94", "missing": "03:95"}.get(fault, stamp),),
+                                   scores=(.94 if fault == "weak_again" else .968,))
+        return _read({88: "RE" if fault == "no_rec" else "REC", 520: title, 328: pair}[width])
+
+    monkeypatch.setattr(ocr, "run", read)
+    assert Events.intro_clock(frame) is None
+    current = Events.check_question(frame)
+    if fault not in ("ok", "reset", "frozen"):
+        assert current is None
+    else:
+        assert current == (title, pair, int(stamp[-2:]) + 300)
+        assert Events.question_advanced((title, pair, 371), current) is (fault == "ok")
+
+
 @pytest.mark.parametrize("case", [
     "ok", "score16", "early", "one_frame", "other_story", "weak", "confirm", "choice", "covered", "gap",
+    "reread", "different_line", "bad_position", "weak_again", "extra_line",
     "new_number", "failed", "old_clock", "jump", "different_timer", "missing_roll", "lit_skip",
     "initial_dark", "still_flashing", "different_event", "no_prior", "reused", "not_result",
 ])
@@ -1081,7 +1132,18 @@ def test_unchanged_rabbit_only_shortens_passive_wait(monkeypatch, case):
         return ("11", score, t + int(case == "different_timer" and n == 2), marker)
 
     def read(patch):
+        if patch.shape[:2] == (85, 750):
+            assert case in ("reread", "different_line", "weak_again", "extra_line")
+            lines = ["其他故事。" if case == "different_line" else Events.RABBIT_ENDINGS[1]]
+            if case == "extra_line":
+                lines.append("确认")
+            return SimpleNamespace(txts=lines, scores=[.94 if case == "weak_again" else .961] * len(lines))
         assert patch.shape[:2] == (231, 1184)
+        if len(texts) == 1 and case in ("reread", "different_line", "bad_position", "weak_again", "extra_line"):
+            box = np.array([[[20, 23], [657, 29], [657, 80], [19, 73]]])
+            texts.append(True)
+            return SimpleNamespace(txts=[Events.RABBIT_ENDINGS[1]], scores=[.94998],
+                                   boxes=box+50 if case == "bad_position" else box)
         lines = ["这是只兔子。它那长长的耳朵证实了这点。"]
         if case == "other_story" or (case == "one_frame" and len(texts) == 1):
             lines[0] = "其他故事。"
@@ -1105,4 +1167,4 @@ def test_unchanged_rabbit_only_shortens_passive_wait(monkeypatch, case):
     if case == "gap":
         story = (image(0).resize((1280, 720)), "11")
     assert run._wait_for_event_transition(300, 1, result=case != "not_result", story=story, allow_hint=False) is None
-    assert len(waits) == (6 if case in ("ok", "score16") else 36)
+    assert len(waits) == (6 if case in ("ok", "score16", "reread") else 36)
