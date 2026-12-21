@@ -263,6 +263,15 @@ class EventHandling:
                 pair = cls._sinner_intro_pair(frame, scale, question, affinity)
                 clock = cls.intro_clock(screenshot) if pair == cls.STEP_QUESTION[1] else None
                 return (*cls.STEP_QUESTION, clock) if clock is not None else None
+            if question in (cls.STEP_QUESTION[0], "让哪位罪人止前？") and affinity.startswith(("茗必", "基必")):
+                # A fused icon or 止 is never enough. Read the printed title,
+                # both affinities and REC again without those two icons.
+                title, pair = cls.STEP_QUESTION[0], "色欲/暴食有利"
+                if (not cls._lust_gluttony_heading(result, scale)
+                        or cls._sinner_intro_pair(frame, scale, title, pair) != pair):
+                    return None
+                clock = cls.intro_clock(screenshot)
+                return (title, pair, clock) if clock is not None else None
             if (question, affinity) == cls.SLOTH_ENVY_QUESTION:
                 return cls._sloth_envy_question(result, frame, scale)
             if question == "让哪位罪人止前？" and affinity in ("怠情/暴食有利", "怠惰/暴食有利"):
@@ -668,6 +677,27 @@ class EventHandling:
         if stamp and word((139, 241, 427, 333), .95) == timer:
             return (*cls.SLOTH_ENVY_QUESTION, int(stamp[1]) * 100 + int(stamp[2]))
         return None
+
+    @staticmethod
+    def _lust_gluttony_heading(result: object, scale: float) -> bool:
+        # Two F10 illustrations share this 1440p layout. The joined line
+        # reads .835–.877 at the three scales, its separate crop above .97.
+        labels = {
+            1.: ("茗必色欲/暴食有利",),
+            .75: ("基必色欲/暴食有利", "基必色饮/暴食有利"),
+            .5: ("茗必色欲/暴食有利",),
+        }
+        title = "让哪位罪人止前？" if scale == 1 else "让哪位罪人上前？"
+        if (len(result.txts) != 2 or result.txts[0] not in labels.get(scale, ())
+                or result.txts[1].replace("?", "？") != title or not .83 <= float(result.scores[0]) <= 1
+                or not .92 <= float(result.scores[1]) <= 1):
+            return False
+        boxes = np.asarray(getattr(result, "boxes", None), dtype=float)
+        if boxes.shape != (2, 4, 2) or not np.isfinite(boxes).all():
+            return False
+        bounds = np.column_stack((boxes.min(axis=1), boxes.max(axis=1))) / scale
+        return bool(np.max(np.abs(bounds - [[223, 61, 650, 122], [279, 161, 566, 202]])) <= 10)
+
 
     @staticmethod
     def _wrath_lust_heading(result: object, scale: float, *, step=False) -> bool:

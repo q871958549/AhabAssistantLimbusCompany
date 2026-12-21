@@ -368,27 +368,51 @@ def test_pole_question_requires_exact_text_and_both_recording_marks(monkeypatch,
     assert Events.question_advanced(first, second) is (fault == "ok")
 
 
+@pytest.mark.parametrize("pair", ["暴怒/色欲有利", "色欲/暴食有利"])
 @pytest.mark.parametrize("height", [720, 1080, 1440])
 @pytest.mark.parametrize("fault", ["ok", "shift", "weak", "other", "prompt", "icon", "dim", "choice", "rec",
-                                   "title", "pair", "price", "frozen", "missing"])
-def test_wrath_lust_step_forward_needs_intact_question_and_moving_clock(monkeypatch, height, fault):
+                                   "title", "pair", "price", "frozen", "missing", "shift_title", "extra",
+                                   "weak_title", "nan", "reverse", "cross"])
+def test_step_forward_needs_intact_question_and_moving_clock(monkeypatch, pair, height, fault):
     from module.ocr import ocr
 
     scale = height / 1440
-    question, pair = "让哪位罪人上前？", "暴怒/色欲有利"
+    question = "让哪位罪人上前？"
+    gluttony = pair == "色欲/暴食有利"
     frame = np.zeros((height, round(2560*scale)), np.uint8)
     frame[round(338*scale):round(378*scale), round(1532*scale):round(2242*scale)] = 85 if fault == "dim" else 180
     if fault == "choice":
         frame[round(550*scale):round(920*scale), round(1550*scale):round(2210*scale)] = 128
     left, top, right, bottom = (312, 68, 646, 114) if height == 720 else (274, 59, 651, 124)
+    if gluttony:
+        left, top, right, bottom = 223, 61, 650, 122
     boxes = np.array([[[left, top], [right, top], [right, bottom], [left, bottom]],
                       [[279, 161], [566, 161], [566, 202], [279, 202]]], dtype=float) * scale
     if fault == "shift":
         boxes[0] += 25 * scale
+    if fault == "shift_title":
+        boxes[1] += 25 * scale
+    if fault == "nan":
+        boxes[0, 2, 1] = np.nan
     heading = ("" if height == 720 else "茗") + pair
+    main_title = question
+    scores = [.93 if height == 720 else .854, .924]
+    if gluttony:
+        heading = ("基必" if height == 1080 else "茗必") + pair
+        main_title = "让哪位罪人止前？" if height == 1440 else question
+        scores = [.84004, .93042] if height == 1440 else [.859, .97]
     heading = {"icon": "茶"+pair, "price": "购买", "other": "暴怒/嫉妒有利"}.get(fault, heading)
-    full = SimpleNamespace(txts=[heading, "让哪位罪人止前？" if fault == "prompt" else question],
-                           scores=[.80 if fault == "weak" else (.93 if height == 720 else .854), .924], boxes=boxes)
+    if fault == "weak":
+        scores[0] = .80
+    if fault == "weak_title":
+        scores[1] = .85
+    if fault == "prompt":
+        main_title = "让哪位罪人靠近？" if gluttony else "让哪位罪人止前？"
+    full = SimpleNamespace(txts=[heading, main_title], scores=scores, boxes=boxes)
+
+    if fault == "extra":
+        full.txts.append("领取")
+        full.scores.append(.99)
 
     def read(crop):
         width = crop.shape[1] / scale
@@ -397,16 +421,18 @@ def test_wrath_lust_step_forward_needs_intact_question_and_moving_clock(monkeypa
         if abs(width-520) < 3:
             return _read("让哪位罪人尝试？" if fault == "title" else question)
         if abs(width-328) < 3:
+            if fault == "cross":
+                return _read("暴怒/色欲有利" if gluttony else "色欲/暴食有利")
             return _read("色欲有利" if fault == "pair" else pair)
         if abs(width-88) < 3:
             return _read("RE" if fault == "rec" else "REC")
         return _read("")
 
-    clock = iter([2013, {"missing": None, "frozen": 2013}.get(fault, 2023)])
+    clock = iter([2013, {"missing": None, "frozen": 2013, "reverse": 2012}.get(fault, 2023)])
     monkeypatch.setattr(ocr, "run", read)
     monkeypatch.setattr(Events, "intro_clock", staticmethod(lambda f: next(clock)))
     a, b = Events.check_question(frame), Events.check_question(frame.copy())
-    if fault in ("ok", "frozen"):
+    if fault in ("ok", "frozen", "reverse"):
         assert a == (question, pair, 2013)
         assert Events.question_advanced(a, b) == (fault == "ok")
     else:
