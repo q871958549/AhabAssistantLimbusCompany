@@ -635,6 +635,35 @@ def confirmed_fallback_stop(run, summary, session_start):
     return _confirmed_stop(run, summary, session_start, paid=False)
 
 
+def _verified_shop_start(run: Path, summary: dict, session_start: float, started: float,
+                         heartbeat: float, log: str) -> bool:
+    """Only after _paid_push_origin has verified the entire fusion chain and original opening."""
+    receipt = summary.get("recovery")
+    if (not isinstance(receipt, dict) or receipt.get("poise_bonus") is not True
+            or receipt.get("fusion_stop") is not True or receipt.get("resumed_scene") != "shop"
+            or summary["team"] != 3 or summary["start_floor"] != 2 or summary["opening_cost"] != 0
+            or not re.fullmatch(r"run_\d{8}_\d{6}", receipt["source"])
+            or receipt["source"] != summary["advisor_source"]):
+        return False
+
+    # The runner starts its timer before OCR. In the F2 bonus replay that costs 3.66 s,
+    # then restoring shop history costs 1.74 s. Bound both intervals independently.
+    launch = time.mktime(time.strptime(run.name, "run_%Y%m%d_%H%M%S"))
+    confirmed = receipt["confirmed_at"]
+    prior = run.parent / receipt["source"] / "unverified_after.png"
+    record, frame = run / "recovery.json", run / "resume_before.png"
+    if (any(p.is_symlink() or not p.is_file() for p in (prior, record, frame))
+            or not session_start <= prior.stat().st_mtime == receipt["pause_at"] <= launch <= started <= launch + 3
+            or not started <= confirmed <= started + 6
+            or not confirmed <= record.stat().st_mtime <= frame.stat().st_mtime <= heartbeat <= confirmed + 3
+            or receipt != read_json(record) or _digest(prior) != _digest(frame)):
+        return False
+    restored = f"[RECOVERY] restored advisor history from {receipt['source']}\n"
+    opening = ("[CYCLE_START] mode=endless_15f team=3 preset=full_3 opening_cost=0 "
+               f"gift_systems=charge+tremor observe_gift=False modules_before={summary['modules_before']} ")
+    return log.count("[CYCLE_START]") == 1 and log.count(restored + opening) == 1
+
+
 def _confirmed_stop(run: Path, summary: dict, session_start: float, *, paid: bool) -> bool:
     from scripts.ops.mirror_review import _valid_battle_budget
 
@@ -667,7 +696,6 @@ def _confirmed_stop(run: Path, summary: dict, session_start: float, *, paid: boo
                 or beat["modules_before"] != summary["modules_before"]
                 or not session_start <= beat["started_at"] < beat["last_progress_at"] <= at < stats < home <= saved
                 or not (at - beat["last_progress_at"] < 2 and saved - at < 120 and home - stats < 30)
-                or not abs(saved - beat["started_at"] - summary["elapsed_sec"]) <= 3
                 or max(abs(end - saved), abs(end - logged)) > 3):
             return False
         text, separator, raw = log.read_text(encoding="utf-8").rpartition("[CYCLE_SUMMARY] ")
@@ -675,6 +703,11 @@ def _confirmed_stop(run: Path, summary: dict, session_start: float, *, paid: boo
         stop = "[HopelessSettle] 常规战斗失利且开启止损直接结算，跳过重开并进入结算"
         if not separator or json.loads(raw) != summary or text.count("[HopelessSettle]") != 1:
             return False
+        if not abs(saved - beat["started_at"] - summary["elapsed_sec"]) <= 3:
+            started = saved - summary["elapsed_sec"]
+            if (not paid or not explicit_defeat(last, floor)
+                    or not _verified_shop_start(run, summary, session_start, started, beat["started_at"], text)):
+                return False
         if paid:
             steps = (f"[ExtremeBattle F{floor}] 已申请重试，等待原时限内的新战局",
                      f"第 {floor} 层极难战斗检测到 DEFEAT（不放弃镜牢，交由外层重试判定）",

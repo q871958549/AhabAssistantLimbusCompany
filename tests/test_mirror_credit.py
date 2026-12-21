@@ -1,6 +1,7 @@
 """Cross-run reward checks never control the game or change its original report."""
 
 import os
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -1209,7 +1210,62 @@ def test_offer_observer_uses_the_same_frame_and_no_extra_input(monkeypatch, tmp_
                        for arg in ({"take_screenshot": True}, {"threshold": .75})]
 
 
+def _shop_reload(run: Path, summary: dict, end: int, fault: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The controller times the shop OCR too. Heartbeats only start after the reload."""
+    import json
+    import time
+
+    from scripts.ops import mirror_recovery as rec
+
+    def stamp(path: Path, offset: float) -> None:
+        os.utime(path, (end + offset, end + offset))
+
+    prior = run.with_name(time.strftime("run_%Y%m%d_%H%M%S", time.localtime(end - 2700)))
+    prior.mkdir()
+    summary.update(team=3, formation_number=3, gift_systems=["charge", "tremor"])
+    write_json(prior / "cycle_summary.json", summary)
+    write_json(prior / "last_progress.json", dict(started_at=end-2699, last_progress_at=end-2500, modules_before=108))
+    prior.with_suffix(".log").write_text("[CYCLE_START] mode=endless_15f team=3 preset=full_3 opening_cost=930 "
+                                        "gift_systems=charge+tremor observe_gift=False modules_before=108 max_minutes=210.0")
+    for name, offset in (("lobby_before.png", -2700), ("starlight_entry.png", -2697), ("cycle_summary.json", -2490)):
+        (prior / name).touch()
+        stamp(prior / name, offset)
+    old = prior / "unverified_after.png"
+    new = run / "resume_before.png"
+    Image.new("RGB", (2560, 1440)).save(old)
+    stamp(old, -2491)
+    new.write_bytes(old.read_bytes() if fault != "frame" else b"changed")
+    stamp(new, -2396 if fault == "early_frame" else -2395)
+    expected = dict(source=prior.name, floor=2, fusion_stop=True, poise_bonus=fault != "other",
+                    entry_starlight=1221, modules_before=108, pause_at=end-2491)
+    monkeypatch.setattr(rec, "checkpoint", lambda *_: expected)
+    receipt = dict(expected, confirmed_at=end-2395.5, resumed_scene="shop")
+    write_json(run / "recovery.json", receipt)
+    stamp(run / "recovery.json", -2393 if fault == "stale" else -2395.5)
+    summary.update(recovery=receipt, advisor_source=prior.name, start_floor=2, opening_cost=0,
+                   elapsed_sec=2410 if fault == "elapsed" else 2399)
+    report = run / "cycle_summary.json"
+    write_json(report, summary)
+    stamp(report, 0)
+    beat = run / "last_progress.json"
+    write_json(beat, dict(read_json(beat), started_at=end-(2385 if fault == "late" else 2393.6)))
+    stamp(beat, -89)
+    log = run.with_suffix(".log")
+    tail = log.read_text().split("\n", 1)[1].split("[CYCLE_SUMMARY]")[0]
+    source = "other" if fault == "source" else prior.name
+    log.write_text(f"[RECOVERY] restored advisor history from {source}\n"
+                   "[CYCLE_START] mode=endless_15f team=3 preset=full_3 opening_cost=0 "
+                   "gift_systems=charge+tremor observe_gift=False modules_before=108 max_minutes=210.0\n"
+                   f"{tail}[CYCLE_SUMMARY] {json.dumps(summary)}\n")
+    stamp(log, 0)
+    if fault == "link":
+        new.unlink()
+        new.symlink_to(old)
+
+
 @pytest.mark.parametrize("fault", [
+    "reload_ok", "reload_other", "reload_frame", "reload_link", "reload_elapsed", "reload_early_frame",
+    "reload_late", "reload_stale", "reload_source", "fresh_slow",
     "ok", "unbound", "no_retry", "invalid_clock", "clear", "other_party", "timeout", "no_loss",
     "no_debit", "low", "amount_known", "no_offer_read", "altered_summary", "other_session",
     "no_return", "replayed", "receipt", "modal", "no_mvp", "no_retry_log", "other_floor",
@@ -1223,9 +1279,10 @@ def test_paid_defeat_only_grants_empty_menu_check(tmp_path, monkeypatch, fault, 
     from scripts.ops import mirror_recovery as rec
     from scripts.ops import mirror_review as review
 
-    run = tmp_path / "mirror_loop" / "run_20261216_054733"
-    run.mkdir(parents=True)
     end = int(time.time())
+    stamp = time.strftime("run_%Y%m%d_%H%M%S", time.localtime(end-2400))
+    run = tmp_path / "mirror_loop" / (stamp if fault.startswith("reload_") else "run_20261216_054733")
+    run.mkdir(parents=True)
     event = dict(floor=14, stalled=True, exit_scene=None, fallback_recovered=False,
                  battle_restarts=0 if fault == "no_retry" else 1, last_restart_from=[1, 1, 4],
                  attempt_advances=4, verified_advances=7, last_wave_turn=[1, 1, 5],
@@ -1278,6 +1335,14 @@ def test_paid_defeat_only_grants_empty_menu_check(tmp_path, monkeypatch, fault, 
     if fault == "replayed":
         os.utime(run/"unverified_receipt.png", (end-100, end-100))
 
+    if fault.startswith("reload_"):
+        for name in ("lobby_before.png", "starlight_entry.png"):
+            (run / name).unlink()
+        _shop_reload(run, summary, end, fault.removeprefix("reload_"), monkeypatch)
+    if fault == "fresh_slow":
+        write_json(run / "last_progress.json", dict(beat, started_at=end-2394))
+        os.utime(run / "last_progress.json", (end-89, end-89))
+
     def ocr(f):
         if f.name == "starlight_entry.png":
             return _start(1111 if fault == "wrong_opening" else 1221)
@@ -1296,7 +1361,7 @@ def test_paid_defeat_only_grants_empty_menu_check(tmp_path, monkeypatch, fault, 
         monkeypatch.setattr(rec, "current_game_start", lambda: end)
     if fault == "edited":
         checked["entry_starlight"] = 1500
-    if fault != "ok":
+    if fault != "ok" and not (fault == "reload_ok" and explicit):
         assert not rec.loss_candidate(checked)
         return
     assert review.recovery_action(summary, None) == "HANDOFF"
