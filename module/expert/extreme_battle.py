@@ -4767,6 +4767,9 @@ def run_extreme_battle(
                     log.info(f"[ExtremeBattle F{summary.floor} T{turn}] 残血(HP={s['hp']})切守备保命 cx={portrait_x}")
 
         state_by_idx = {int(s["slot_idx"]): s for s in slot_states}
+        # The initial full red bar is stale once a slot improves, is reserved
+        # or cannot be checked after an action. A failed wheel is not a clash.
+        all_bad_intact = not (toggled_slots or defense_fallbacks or ego_equipped or inactive)
         ego_failed_streak = 0
         aborted_hopeless_midturn = False
         for bad_col in bad_cols:
@@ -4794,6 +4797,7 @@ def run_extreme_battle(
             if c_idx not in tried_rows and _try_verified_toggle(bad_col, 1 - active_row, scale):
                 summary.resonance_toggles += 1
                 toggled_slots.append(col_x)
+                all_bad_intact = False
                 log.info(f"[ExtremeBattle F{summary.floor} T{turn}] 列 cx={col_x} 换招后两帧确认，保留 E.G.O")
                 continue
 
@@ -4815,7 +4819,8 @@ def run_extreme_battle(
             sk_clash = _slot_key(portrait_x)
             clash_diag: dict[str, Any] = {}
             depleted = sp is not None and sp <= 0
-            if depleted or sk_clash in no_clash_ego_slot_keys or unopenable_slot_fails.get(sk_clash, 0) >= 2:
+            skip_probe = depleted or sk_clash in no_clash_ego_slot_keys or unopenable_slot_fails.get(sk_clash, 0) >= 2
+            if skip_probe:
                 log.debug(
                     f"[ExtremeBattle F{summary.floor} T{turn}] 槽位 cx={portrait_x:.1f} 理智不足或无可用拼点 E.G.O，跳过掀盘"
                 )
@@ -4859,6 +4864,7 @@ def run_extreme_battle(
                 observation.setdefault("clash_cards", []).append(action)
             if not equipped and clash_diag.get("target_x") is not None:
                 inactive.add(portrait_x)
+                all_bad_intact = False
                 ego_failed_streak = 0
                 continue
             if equipped:
@@ -4903,6 +4909,7 @@ def run_extreme_battle(
                                   alternative_loaded=retry_diag.get("confirmed") is True)
                 if not alt_equipped and retry_diag.get("target_x") is not None:
                     inactive.add(portrait_x)
+                    all_bad_intact = False
                     ego_failed_streak = 0
                     continue
                 if alt_equipped:
@@ -4942,6 +4949,8 @@ def run_extreme_battle(
                     auto.mouse_click(int(round(portrait_x * scale)), int(round(_SLOT_PORTRAIT_Y_1440 * scale)))
                     time.sleep(0.25)
                     defense_fallbacks.append(portrait_x)
+                # The pre-defense label is no longer evidence for ending a run.
+                after_verdict = None
                 chk_def = _safe_color_screenshot(retries=1)
                 if chk_def is not None:
                     if (equipped and portrait_x in ego_equipped
@@ -4954,14 +4963,12 @@ def run_extreme_battle(
                         ribbon_cx_1440=float(bad_col["ribbon_x"]),
                         col_x_1440=col_x,
                         scale=scale,
+                        strict=True,
                     )
             still_bad = after_verdict in {"绝对劣势", "劣势"}
-            if after_verdict in (None, "unknown") or depleted:
-                ego_failed_streak = 0
-            elif (not equipped) or still_bad:
-                ego_failed_streak += 1
-            else:
-                ego_failed_streak = 0
+            if not still_bad:
+                all_bad_intact = False
+            ego_failed_streak = ego_failed_streak + 1 if still_bad and not skip_probe else 0
             if still_bad:
                 unmitigated_bad_clashes.append(col_x)
                 log.warning(
@@ -4979,9 +4986,9 @@ def run_extreme_battle(
                     forensic_frame,
                     anom_dir / f"unmitigated_clash_f{summary.floor}_t{turn}_{int(time.time())}.jpg",
                 )
-            if allow_prediction and len(bad_cols) == len(cols) and len(bad_cols) >= 4 and ego_failed_streak >= 2:
+            if allow_prediction and all_bad_intact and len(bad_cols) == len(cols) >= 4 and ego_failed_streak >= 2:
                 log.warning(
-                    f"[ExtremeBattle F{summary.floor} T{turn}] 全槽劣势且连续{ego_failed_streak}次E.G.O无法逆转，"
+                    f"[ExtremeBattle F{summary.floor} T{turn}] 全槽初判劣势且连续{ego_failed_streak}槽复核仍劣势，"
                     "中止垂死挣扎，直接放弃并结算"
                 )
                 summary.outcome = "hopeless_abort"
@@ -5040,8 +5047,10 @@ def run_extreme_battle(
             f"dt={turn_elapsed:.1f}s tier={tier} (wave={wave_str or '?'} game_turn={game_turn_str or '?'})"
         )
 
+        if not all_bad_intact:
+            consec_hopeless_turns = 0
         prev_turn_all_unmitigated = bool(
-            not adjusted_bar and cols and len(unmitigated_bad_clashes) >= max(3, len(cols) - 1)
+            all_bad_intact and not adjusted_bar and cols and len(unmitigated_bad_clashes) >= max(3, len(cols) - 1)
         )
         preserve_chain = bool(ego_equipped or defense_fallbacks or toggled_slots or inactive)
         check_deadline()

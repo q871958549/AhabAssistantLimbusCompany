@@ -67,3 +67,70 @@ def test_bright_upper_skill_needs_color_and_edge_contrast_on_standard_bar(monkey
     frame = cv2.resize(f, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
     x = 1218.5 if case == "shifted" else 1206.5
     assert bool(eb.classify_column_sins_bgr(frame, x, scale)[2]) is (case == "raised")
+
+
+@pytest.mark.parametrize("case", [
+    "no_target", "no_target_only", "after_guard", "guard_unreadable", "guard_no_frame", "verified_switch", "late_reversal",
+    "unknown", "unconfirmed", "two_unmitigated", "floor_15",
+])
+def test_all_bad_opening_requires_failed_clashes_after_the_last_action(monkeypatch, tmp_path, case):
+    """Replay the seven-column retry without allowing game input."""
+    frame = np.full((1440, 2560, 3), 40, np.uint8)
+    xs = [720.1, 882.2, 1044.4, 1206.5, 1368.6, 1530.8, 1692.9]
+    attempts, defense, stops, submitted = [], [], [], []
+    phases = iter(["select", "victory"])
+    monkeypatch.setattr(eb, "_scale", lambda: 1.)
+    monkeypatch.setattr(eb, "auto", SimpleNamespace(
+        mouse_click=lambda x, y: defense.append(x), find_element=lambda *_a, **_kw: False,
+        input_handler=SimpleNamespace(key_press=lambda *_a: None)))
+    monkeypatch.setattr(eb, "_detect_screen_phase", lambda *a, **kw: next(phases))
+    monkeypatch.setattr(eb, "_read_wave_turn", lambda *_a: ("1/1", "1"))
+    monkeypatch.setattr(eb, "detect_battle_columns_bgr", lambda *_a, **_kw: [
+        dict(COL, col_idx=i, cx=x, owner_portrait_cx=x, ribbon_x=x+40, hp_cx=x-40, sp_cx=x+40)
+        for i, x in enumerate(xs)])
+    monkeypatch.setattr(eb, "read_column_vitals_bgr", lambda *a, **kw: (300, 45))
+    monkeypatch.setattr(eb, "classify_column_sins_bgr", lambda *a, **kw: ("lust", "pride", False))
+    monkeypatch.setattr(eb, "slot_has_s3_glow", lambda *a, **kw: False)
+    monkeypatch.setattr(eb, "_try_verified_toggle", lambda col, *_a: case == "verified_switch" and col["cx"] == xs[0])
+    monkeypatch.setattr(eb, "_try_activate_morositas", lambda *_a: False)
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **kw: None if defense and case == "guard_no_frame" else frame)
+    monkeypatch.setattr(eb, "_save_debug_jpeg", lambda *a: None)
+    monkeypatch.setattr(eb, "_give_up_hopeless_battle", lambda _: stops.append(len(attempts)))
+    monkeypatch.setattr(eb, "_submit_battle_turn", lambda *_a, **kw: submitted.append(True) or True)
+    monkeypatch.setattr(eb.time, "sleep", lambda _: None)
+    monkeypatch.chdir(tmp_path)
+
+    def try_ego(x, *a, diag_out, **kw):
+        attempts.append(x)
+        selected = x == xs[0] and case in {"no_target", "unconfirmed"}
+        diag_out.update(wheel_open=True, wheel_txts=["液囊"] if not selected else ["第四根火柴之焰"],
+                        target_x=1257 if selected else None, confirmed=False)
+        return False
+
+    def forecast(frame, *, col_x_1440, strict=False, **kw):
+        if not attempts:
+            return "绝对劣势"
+        if case in ("no_target", "no_target_only"):
+            return "favorable"
+        if case == "late_reversal" and col_x_1440 == xs[1]:
+            return "favorable"
+        if round(col_x_1440) in defense:
+            if case == "after_guard":
+                return "favorable"
+            if case == "guard_unreadable":
+                return "unknown" if strict else "绝对劣势"
+        return "unknown" if case == "unknown" else "绝对劣势"
+
+    monkeypatch.setattr(eb, "_classify_ribbon_at_cx_bgr", forecast)
+    monkeypatch.setattr(eb, "_equip_ego_on_slot", try_ego)
+    monkeypatch.setattr(eb, "_ORIG_EQUIP_EGO_ON_SLOT", try_ego)
+    config = eb.ExtremeBattleConfig(max_turns=2, turn_poll_interval_sec=0., enable_post_p_tactics=False,
+                                    enable_focused_redirect=False, morositas_min_floor=99)
+    result = eb.run_extreme_battle(15 if case == "floor_15" else 12, advisor=None, config=config)
+    if case == "two_unmitigated":
+        assert stops == [2] and not submitted and result.outcome == "hopeless_abort"
+    else:
+        assert not stops and submitted == [True] and result.outcome == "victory"
+    assert len(attempts) >= 2 and result.ego_overrides == 0
+    if case in ("no_target", "no_target_only", "after_guard", "guard_unreadable", "guard_no_frame", "unknown"):
+        assert not result.turn_logs[0]["unmitigated_bad_clashes"]
