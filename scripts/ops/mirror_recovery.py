@@ -3790,7 +3790,12 @@ def verify_surviving_battle(info, initial, out_dir, display):
     elif initial.get("wave_hint") not in (None, next_wave) and not (pending and initial.get("wave_hint") == "WAVE 1/1"):
         return False
     previous = seen_turn = None
-    for i in range(1, 7):
+    confirm_last = False
+    for i in range(1, 8):
+        # A full ENEMY animation can take five captures. One more read may
+        # confirm an exact final-wave pair, never supply the first WAVE.
+        if i == 7 and not confirm_last:
+            return False
         path = out_dir / f"recover_battle_{i}.png"
         screen, rc = inspect_screen(display=display, save_path=path, quiet=False)
         if rc or screen.get("saved_path") != str(path):
@@ -3831,6 +3836,7 @@ def verify_surviving_battle(info, initial, out_dir, display):
         if previous:
             break
         previous = hud
+        confirm_last = partial is not None and i == 6
     else:
         return False
     if current_game_start() != start:

@@ -33,7 +33,7 @@ def test_wave_crop_requires_agreement_with_live_header(monkeypatch, issue):
     "ok", "enemy_first", "no_log", "wrong_log", "ambiguous", "stale", "not_final", "not_departed",
     "restart", "other_stage", "wrong_wave", "different_turn", "further", "enemy_only", "weak", "extra",
     "moved", "conflict", "process", "initial_conflict", "initial_label", "later", "slide", "slide_only",
-    "slide_changed", "initial_turn", "wrong_time", "initial_wave", "missing_turn",
+    "slide_changed", "initial_turn", "wrong_time", "initial_wave", "missing_turn", "sixth", "sixth_changed",
 ])
 def test_last_wave_recovery_requires_a_submitted_middle_turn_and_two_complete_headers(tmp_path, monkeypatch, issue):
     import time
@@ -73,9 +73,14 @@ def test_last_wave_recovery_requires_a_submitted_middle_turn_and_two_complete_he
 
     def capture(save_path, **kw):
         seen.append(save_path)
+        sixth = issue.startswith("sixth")
         fraction = "2/3" if issue in ("wrong_wave", "conflict") else "3/3"
         turn = 20 if issue == "further" or (issue == "different_turn" and len(seen) == 2) else 19
+        if issue == "sixth_changed" and len(seen) == 7:
+            turn = 20
         label = "ENEMY" if issue == "enemy_only" or (issue == "enemy_first" and len(seen) == 1) else "WAVE"
+        if sixth and 2 <= len(seen) <= 4:
+            label = "ENEMY"
         tokens = [dict(text=text, cx=x, cy=y, score=.99) for text, x, y in (
             (label, 59, 74), ("2/12" if label == "ENEMY" else fraction, 143, 73), ("TURN", 57, 147), (str(turn), 143, 147))]
         if issue == "weak":
@@ -85,7 +90,8 @@ def test_last_wave_recovery_requires_a_submitted_middle_turn_and_two_complete_he
         if issue == "extra":
             tokens.append(dict(tokens[1], text="2/3"))
         hud = ("ENEMY" if label == "ENEMY" else "WAVE " + ("3/3" if issue == "conflict" else fraction), turn)
-        if issue.startswith("slide") and (len(seen) == 1 or issue == "slide_only"):
+        if ((issue.startswith("slide") and (len(seen) == 1 or issue == "slide_only"))
+                or (sixth and len(seen) in (1, 5))):
             tokens = tokens[2:]
             if issue == "slide_changed":
                 tokens[-1]["text"] = "20"
@@ -102,11 +108,15 @@ def test_last_wave_recovery_requires_a_submitted_middle_turn_and_two_complete_he
                                 dict(text="20" if issue == "initial_turn" else "19", cx=141, cy=147, score=.99)]
     if issue == "initial_wave":
         initial["ocr_items"][:0] = [dict(text="WAVE", cx=59, cy=73), dict(text="2/3", cx=143, cy=74)]
-    ok = issue in {"ok", "enemy_first", "initial_label", "slide"}
+    ok = issue in {"ok", "enemy_first", "initial_label", "slide", "sixth"}
     assert r.verify_surviving_battle(info, initial, tmp_path, ":2") is ok
     assert info["last_wave_turn"] == marker
     assert info.get("verified_hud") == (["WAVE 3/3", 19] if ok else None)
-    if ok:
+    if issue.startswith("sixth"):
+        assert len(set(seen)) == 7
+    elif issue in {"enemy_only", "slide_only"}:
+        assert len(set(seen)) == 6
+    elif ok:
         assert len(set(seen)) == (3 if issue in {"enemy_first", "slide"} else 2)
 
 
