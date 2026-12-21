@@ -666,13 +666,19 @@ def _moved_upgrade_digits(quote: Image.Image, posted: Image.Image, before: int, 
 
     def glyph(image: Image.Image, box: tuple) -> np.ndarray:
         x, y, w, h = box
-        return cv2.resize(np.asarray(image)[y:y+h, x:x+w], (24, 52))
+        return np.asarray(image)[y:y+h, x:x+w]
 
     # The three paired 1440p strips (72, 115, 1771) scored .948 or better.
     for old, new in zip(prior[1], actual[0], strict=True):
         a, b = glyph(quote, old), glyph(posted, new)
-        if (abs(old[2]-new[2]) > 2 or min(a.std(), b.std()) < 14
-                or cv2.matchTemplate(a, b, cv2.TM_CCOEFF_NORMED)[0, 0] < .94):
+        if abs(old[2]-new[2]) > 2 or abs(old[3]-new[3]) > 2 or min(a.std(), b.std()) < 14:
+            return None
+        # A single dim edge pixel can stretch the 2 in 121. Native
+        # registration scored .994 on that pair, vs .932 after resize.
+        if a.shape == (b.shape[0]+1, b.shape[1]+1) and cv2.matchTemplate(
+                a, b, cv2.TM_CCOEFF_NORMED).max() >= .98:
+            continue
+        if cv2.matchTemplate(cv2.resize(a, (24, 52)), cv2.resize(b, (24, 52)), cv2.TM_CCOEFF_NORMED)[0, 0] < .94:
             return None
     return actual[0][0][0], actual[0][-1][0] + actual[0][-1][2]
 
@@ -808,10 +814,17 @@ def _delayed_upgrade_receipt(samples: list[tuple[str, Image.Image | None]], befo
         # A leading minus touching the OCR box was read as a digit. Require
         # the physical sign separately, then read only the magnitude twice.
         fields = _shortfall_fields(strip, len(str(balance)), len(str(shortfall)), ring=ring)
-        if not fields or not _positive_upgrade_fields(quote, (len(str(before)), len(str(balance)))):
+        prior = _positive_upgrade_fields(quote, (len(str(before)), len(str(balance))))
+        if not fields or not prior:
             return None
         left, arrow, start, end = fields
-        if not exact(quote.crop((182, 35, 270, 118)), before) or not exact(quote.crop((302, 30, 395, 120)), balance):
+        old_amount = quote.crop((182, 35, 270, 118))
+        # 140 -> 90: only four pixels between the last digit and the
+        # crop edge. Choose padding before OCR, keeping the .98 gate.
+        last = prior[0][-1]
+        if 0 <= 270 - (last[0]+last[2]) <= 4:
+            old_amount = ImageOps.expand(old_amount, border=8, fill=0)
+        if not exact(old_amount, before) or not exact(quote.crop((302, 30, 395, 120)), balance):
             return None
         # More padding can turn a tiled 1 into a weak read. Keep two
         # distinct crops with the same confidence requirement.

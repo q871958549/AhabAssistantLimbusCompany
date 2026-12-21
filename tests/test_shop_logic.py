@@ -5137,7 +5137,7 @@ def test_poise_reward_requires_the_full_status_effect(monkeypatch, fault):
     assert not clicks and not actions
 
 
-@pytest.mark.parametrize("before,cost", [(109, 42), (117, 42), (108, 50), (160, 60), (126, 75)])
+@pytest.mark.parametrize("before,cost", [(109, 42), (117, 42), (108, 50), (160, 60), (126, 75), (140, 50)])
 @pytest.mark.parametrize("fault", ["ok", "weak", "missing_sign", "arrow", "shifted", "no_price", "moving",
                                     "extra", "magnitude", "new_balance", "bright", "stale", "modal",
                                     "detached_sign", "old", "next_price", "clipped_arrow", "shifted_icon"])
@@ -5147,6 +5147,7 @@ def test_centered_upgrade_reconciles_the_deduction_not_the_next_price(monkeypatc
     mod, _, _, clicks, actions, _ = _load_in_shop(monkeypatch)
     # F8: the balance moves right to make room for a narrow 1 in the preview.
     coin, current, arrow, minus, remaining = {
+        140: (106, [(196, 24), (226, 25)], 266, 304, [(324, 14), (346, 23)]),
         109: (111, [(200, 25), (229, 25)], 266, 304, [(324, 14), (344, 23)]),
         117: (119, [(206, 25), (234, 25)], 274, 312, [(334, 23)]),
         108: (102, [(191, 24), (221, 25)], 261, 299, [(321, 23), (352, 22)]),
@@ -5188,8 +5189,11 @@ def test_centered_upgrade_reconciles_the_deduction_not_the_next_price(monkeypatc
     expected = iter([before + (fault == "old"), balance + (fault == "next_price"),
                      balance, magnitude, balance + (fault == "new_balance"),
                      magnitude + (fault == "magnitude")])
-    monkeypatch.setattr(mod.ocr, "run", lambda _: SimpleNamespace(txts=(str(next(expected)),),
-                                                               scores=(.92 if fault == "weak" else .999,)))
+    def read(roi):
+        value = next(expected)
+        weak = fault == "weak" or (value == 140 and roi.width < 104)
+        return SimpleNamespace(txts=(str(value),), scores=(.92 if weak else .999,))
+    monkeypatch.setattr(mod.ocr, "run", read)
     assert mod._delayed_upgrade_receipt(samples, before, cost) == (balance if fault == "ok" else None)
     assert not clicks and not actions
 
@@ -5333,3 +5337,30 @@ def test_noir_rerun_part_rechecks_selected_panel(monkeypatch, tmp_path, case):
     assert clicks.count(button) == int(case in ("exact", "missing_debit"))
     assert received == (["银色的表壳"] if case == "exact" else [])
     assert len(book.floors[9]["shops"][0]["debits"]) == int(case == "exact")
+
+
+@pytest.mark.parametrize("fault", ["same", "one_pixel", "wrong_glyph", "too_wide", "clipped"])
+def test_upgrade_glyphs_do_not_stretch_a_single_edge_pixel(monkeypatch, fault):
+    mod, _, _, clicks, actions, _ = _load_in_shop(monkeypatch)
+    # The captured 163 -> 121 -> 37 has a 24x54 preview "2", then a
+    # 23x53 posted "2". Align the native interiors before resampling.
+    rng = np.random.default_rng(121)
+    glyph = rng.integers(15, 192, (54, 24), np.uint8)
+    pixels = np.zeros((150, 460), np.uint8)
+    pixels[49:103, 335:359] = glyph
+    old = (335, 49, 24, 54)
+    new = (220, 49, 23, 53)
+    if fault == "same":
+        new = (220, 49, 24, 54)
+    if fault == "too_wide":
+        new = (220, 49, 21, 53)
+    if fault == "clipped":
+        new = (220, 49, 23, 50)
+    w, h = new[2:]
+    actual = np.zeros_like(pixels)
+    actual[49:49+h, 220:220+w] = glyph[:h, :w] if fault != "wrong_glyph" else np.flip(glyph[:h, :w])
+    frames = iter([([], [old]), ([new], [])])
+    monkeypatch.setattr(mod, "_positive_upgrade_fields", lambda *a: next(frames))
+    result = mod._moved_upgrade_digits(Image.fromarray(pixels), Image.fromarray(actual), 163, 121, 37)
+    assert bool(result) == (fault in ("same", "one_pixel"))
+    assert not clicks and not actions
