@@ -824,3 +824,48 @@ def test_courier_requires_known_icon_location_and_two_matching_titles(monkeypatc
         assert Events.question_advanced(one, two) == (issue == "ok")
     else:
         assert two is None
+
+
+@pytest.mark.parametrize("issue", [
+    "ok", "no_rec", "no_timer", "stuck", "reverse", "modal", "price", "weak", "wrong_pair",
+    "second_title", "second_pair", "missing_line", "third", "shifted", "portrait", "faded", "nan",
+])
+def test_request_event_requires_matching_title_pair_and_idle_card(monkeypatch, issue):
+    from module.ocr import ocr
+
+    pair, title = "色欲/忧郁有利", "要拜托哪位罪人呢？"
+    pixels = np.zeros((1440, 2560), np.uint8)
+    pixels[338:378, 1532:2242] = 90 if issue == "faded" else 170
+    if issue == "portrait":
+        pixels[550:920, 1550:2210] = 140
+    boxes = np.array([[[352, 68], [645, 68], [645, 114], [352, 114]],
+                      [[260, 163], [585, 163], [585, 201], [260, 201]]], dtype=float)
+    if issue == "shifted":
+        boxes[1] += 75
+    if issue == "nan":
+        boxes[1, 1] = np.nan
+
+    def read(patch):
+        w = patch.shape[1]
+        if w == 860:
+            terms = [pair, title]
+            if issue in ("modal", "price", "wrong_pair"):
+                terms[0] = {"modal": "确认", "price": "消耗狂气", "wrong_pair": "色欲/傲慢有利"}[issue]
+            if issue == "missing_line":
+                terms.pop()
+            if issue == "third":
+                terms.insert(0, "其他")
+            return SimpleNamespace(txts=terms, scores=[.93 if issue == "weak" else .99]*len(terms), boxes=boxes)
+        return _read({110: "RE" if issue == "no_rec" else "REC",
+                      520: "要拜托谁呢？" if issue == "second_title" else title,
+                      335: "色欲/暴食有利" if issue == "second_pair" else pair}.get(w, ""))
+
+    monkeypatch.setattr(ocr, "run", read)
+    clocks = iter([4747, {"stuck": 4747, "reverse": 4745, "no_timer": None}.get(issue, 4763)])
+    monkeypatch.setattr(Events, "intro_clock", staticmethod(lambda _: next(clocks)))
+    old, new = Events.check_question(pixels), Events.check_question(pixels.copy())
+    if issue in ("ok", "stuck", "reverse"):
+        assert old == (title, pair, 4747)
+        assert Events.question_advanced(old, new) == (issue == "ok")
+    else:
+        assert new is None

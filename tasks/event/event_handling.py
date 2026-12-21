@@ -366,7 +366,17 @@ class EventHandling:
                         return None
                 elif len(words) != 2 or not all(.95 <= float(score) <= 1 for score in scores):
                     return None
-                if (not re.fullmatch(r"(?:应该让谁|让谁|让哪位罪人)[一-鿿]{2,10}？", question)
+                if question == "要拜托哪位罪人呢？":
+                    # This title is outside the usual 让谁 prefix. Require its full
+                    # two-line layout as well as the independent title, pair and REC.
+                    boxes = np.asarray(getattr(result, "boxes", None), dtype=float)
+                    if (scale != 1 or affinity != "色欲/忧郁有利" or boxes.shape != (2, 4, 2)
+                            or not np.isfinite(boxes).all()):
+                        return None
+                    bounds = np.column_stack((boxes.min(axis=1), boxes.max(axis=1)))
+                    if np.max(np.abs(bounds - [[352, 68, 645, 114], [260, 163, 585, 201]])) > 10:
+                        return None
+                elif (not re.fullmatch(r"(?:应该让谁|让谁|让哪位罪人)[一-鿿]{2,10}？", question)
                         or any(k in question for k in ("消耗", "花费", "放弃", "扣除", "终止", "狂气", "支付", "领取"))):
                     return None
                 pair = cls._sinner_intro_pair(frame, scale, question, affinity)
