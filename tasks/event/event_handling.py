@@ -56,7 +56,7 @@ class EventHandling:
         "..#...#...#####....####..",
         ".........................",
     ))
-    PAIRED_ICON_QUESTIONS = ("让哪位罪人追击？", "让谁来拥抱呢？", "应该让谁来安慰它？", "应该让谁阅读？")
+    PAIRED_ICON_QUESTIONS = ("让哪位罪人追击？", "让谁来拥抱呢？", "应该让谁来安慰它？", "应该让谁阅读？", "让哪位罪人传话？")
     # The localized Sloth glyph reads as 怠情 on both independent strips.
     TRIPLE_QUESTION = ("应该让谁完成？", "怠情/色欲/傲慢有利")
     FAIRY_CHOICE = ("该如何抉择？", "暴食/忧郁有利")
@@ -729,6 +729,14 @@ class EventHandling:
         boxes = np.asarray(result.boxes, dtype=float)
         if boxes.shape != (len(words), 4, 2) or not np.isfinite(boxes).all():
             return False
+        if question == "让哪位罪人传话？":
+            # The Pride badge can produce a single 业. Only its tight icon box
+            # is exempt. REC, the printed pair and title are still read separately.
+            bounds = np.column_stack((boxes.min(axis=1), boxes.max(axis=1)))
+            expected = [[286, 71, 333, 110], [349, 69, 645, 115], [279, 161, 566, 202]]
+            return (scale == 1 and len(words) == 3 and words[0] == "业" and .85 <= float(scores[0]) < .95
+                    and words[1] == "忧郁/傲慢有利" and .95 <= float(scores[1]) <= 1
+                    and np.max(np.abs(bounds - expected)) <= 10)
         # Coordinates relative to the heading crop. At 720p OCR joins the
         # icons and the affinity names. Both layouts still need a separate
         # reading of the names, the question and the REC indicator.

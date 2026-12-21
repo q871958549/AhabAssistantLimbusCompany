@@ -775,3 +775,52 @@ def test_needle_result_story_requires_full_new_page(monkeypatch, case):
         scores[3] = .5
     monkeypatch.setattr(ocr, "run", lambda _: SimpleNamespace(txts=lines, scores=scores))
     assert Events.new_roll_story(Image.fromarray(old), Image.fromarray(new), "14") == (case == "ok")
+
+
+@pytest.mark.parametrize("issue", [
+    "ok", "still", "reversed", "shifted_icon", "shifted_pair", "shifted_title", "wrong_icon",
+    "strong", "bad_box", "weak_text", "other_pair", "different_title", "bad_pair", "no_rec",
+    "choice", "extra", "spend", "wrong_resolution", "missing_clock",
+])
+def test_courier_requires_known_icon_location_and_two_matching_titles(monkeypatch, issue):
+    from module.ocr import ocr
+
+    frame = np.zeros((1440, 2560), np.uint8)
+    frame[338:378, 1532:2242] = 170
+    if issue == "choice":
+        frame[550:920, 1550:2210] = 140
+    if issue == "wrong_resolution":
+        frame = np.asarray(Image.fromarray(frame).resize((1920, 1080)))
+    heading, title = "忧郁/傲慢有利", "让哪位罪人传话？"
+
+    def recognize(patch):
+        width = patch.shape[1]
+        if width in (860, 645):
+            tokens = ["业", heading, title]
+            if issue == "extra":
+                tokens.insert(0, "另一个选项")
+            if issue in ("wrong_icon", "spend"):
+                tokens[0] = "X" if issue == "wrong_icon" else "购买"
+            if issue == "other_pair":
+                tokens[1] = "暴食/傲慢有利"
+            scores = [.98 if issue == "strong" else .90, .93 if issue == "weak_text" else .96, .98]
+            bounds = [(286, 71, 333, 110), (349, 69, 645, 115), (279, 161, 566, 202)]
+            boxes = np.array([[(a,b),(c,b),(c,d),(a,d)] for a,b,c,d in bounds], dtype=float)
+            if issue.startswith("shifted_"):
+                boxes[["shifted_icon", "shifted_pair", "shifted_title"].index(issue), :, 0] += 44
+            if issue == "bad_box":
+                boxes[0, 0, 1] = np.nan
+            return SimpleNamespace(txts=tokens, scores=scores, boxes=boxes)
+        return _read({88: "RE" if issue == "no_rec" else "REC",
+                      520: "让哪位罪人靠近？" if issue == "different_title" else title,
+                      328: "暴食/傲慢有利" if issue == "bad_pair" else heading}.get(width, ""))
+
+    monkeypatch.setattr(ocr, "run", recognize)
+    clocks = iter([1434, {"still": 1434, "reversed": 1433, "missing_clock": None}.get(issue, 1446)])
+    monkeypatch.setattr(Events, "intro_clock", staticmethod(lambda _: next(clocks)))
+    one, two = Events.check_question(frame), Events.check_question(frame.copy())
+    if issue in ("ok", "still", "reversed"):
+        assert one == (title, heading, 1434)
+        assert Events.question_advanced(one, two) == (issue == "ok")
+    else:
+        assert two is None
