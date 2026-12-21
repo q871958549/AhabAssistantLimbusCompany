@@ -245,6 +245,35 @@ def test_noir_deep_priorities_and_veto_reasons(tmp_path, monkeypatch):
     assert a.choose_theme_pack(15, True, names, [-5]*5, 5) == (0, False)
 
 
+def test_noir_customer_ties_keep_verbatim_titles_and_do_not_override_a_score_lead(tmp_path, monkeypatch):
+    from module.expert.noir_route import costly_final_pack
+    from scripts.ops.mirror_decisions import compact_decisions
+
+    a = _noir_map(tmp_path, monkeypatch, 14)
+    names = ["寸蛮的顾客", "3号线", "RO号线", "3号线！终点站", "精灵童话"]
+    penalties = {"习蛮的顾客": 12, "精灵童话": 15}
+    a.watchdog.memory["pack_danger_overrides"] = penalties
+    assert a.choose_theme_pack(15, True, names, [-5]*5, 0) == (0, False)
+    penalties["寸蛮的顾客"] = 15
+    for spelling in ("寸蛮的顾客", "习蛮的顾客", "刁蛮的顾客"):
+        names[0] = spelling
+        assert a.choose_theme_pack(15, True, names, [-5]*5, 0) == (4, False)
+        page = compact_decisions(tmp_path)[-1]["last_pack"]
+        scores = page["noir_scores"]
+        assert page["alternatives"][0] == spelling
+        assert scores[0]["history"] == scores[4]["history"] == 15
+        assert scores[0]["total"] == scores[4]["total"] == scores[0]["base"] - 15
+        assert scores[0]["costly"] and not scores[4]["costly"]
+        assert a.choose_theme_pack(15, True, names[::-1], [-5]*5, 0) == (0, False)
+        assert a.choose_theme_pack(15, True, names, [10, -5, -5, -5, -5], 0) == (0, False)
+        assert not costly_final_pack(13, spelling)
+    assert not costly_final_pack(15, "蛮的顾客")
+    assert not costly_final_pack(15, "其他的顾客")
+    assert penalties == {"习蛮的顾客": 12, "精灵童话": 15, "寸蛮的顾客": 15}
+    first = a.decision_ledger.floors[15]["packs"][0]["noir_scores"]
+    assert first[0]["history"] == 12 and first[4]["history"] == 15
+
+
 def test_noir_trial_pressure_is_bounded():
     from module.expert.mirror_advisor import noir_trial_penalty
     effects = [dict(kind="max_hp_pct", value=40), dict(kind="damage_dealt_pct", value=15)]

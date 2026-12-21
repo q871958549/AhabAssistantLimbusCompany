@@ -60,7 +60,9 @@ def goal_for(
 
 
 def costly_final_pack(floor: int, name: str) -> bool:
-    return floor >= 14 and (name in {"刁蛮的顾客", "5号线"} or name.startswith("6号线"))
+    # Two observed readings of the first glyph on the F14/F15 cards.
+    # Use them only for the cost tie-break, never as a save or win/loss identity.
+    return floor >= 14 and (name in {"刁蛮的顾客", "寸蛮的顾客", "习蛮的顾客", "5号线"} or name.startswith("6号线"))
 
 
 # Both Type E materials list at 180. Ring-fence another 240 for a roll

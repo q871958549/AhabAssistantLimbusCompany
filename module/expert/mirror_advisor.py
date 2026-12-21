@@ -492,6 +492,8 @@ class MirrorExpertAdvisor:
         rust_scores = {int(item["index"]): float(item["score"]) for item in ranked}
         rust_reasons = {int(item["index"]): str(item.get("reason") or "") for item in ranked}
         combined: list[tuple[float, int]] = []
+        noir = hard_mode and self.archetype == "charge" and self.secondary_archetype == "tremor"
+        noir_scores = []
         # The -5 fallback is neutral while deciding whether to refresh. On
         # a forced all-negative page that would penalize -3 more than -5.
         # Compare risk first, then use the actual weights to break ties.
@@ -534,6 +536,11 @@ class MirrorExpertAdvisor:
                         early_bonus = 4.0
             total = legacy_delta + rust_scores.get(idx, 0.0) + early_bonus - learned_danger - unknown_penalty
             combined.append((total, idx))
+            if noir and resolved_floor >= 14 and idx < 5:
+                # Preserve the displayed order and the pre-review risk. Subsequent
+                # postmortems can change the learned cost for the very same page.
+                noir_scores.append(dict(base=rust_scores.get(idx), history=learned_danger, total=total,
+                                        costly=costly_final_pack(resolved_floor, pack_names[idx])))
         # An emblem is not a named gift or evidence of a recipe ingredient.
         # Keep it outside the Rust name lookup. It can only resolve a tie,
         # never cancel a refresh or offset a risk or user preference penalty.
@@ -547,7 +554,6 @@ class MirrorExpertAdvisor:
         # Break score ties only. A defeat on another floor or another
         # archetype, or a controller timeout, says nothing about this offer.
         recent: dict[str, str] = {}
-        noir = hard_mode and self.archetype == "charge" and self.secondary_archetype == "tremor"
         if hard_mode and (resolved_floor >= 11 or noir):
             for result in (getattr(self.watchdog, "memory", {}).get("extreme_battles") or []):
                 if (isinstance(result, dict) and result.get("floor") == resolved_floor
@@ -717,6 +723,8 @@ class MirrorExpertAdvisor:
                 break
         if checks:
             target.update(noir_checks=checks, pack_funds=funds)
+        if noir_scores:
+            target["noir_scores"] = noir_scores
         duration_note = {"duration_tiebreak": pack_names[timed_choice]} if timed_choice != best_idx and "noir_goal" not in target else {}
         if self.decision_ledger is not None:
             self.decision_ledger.record(
