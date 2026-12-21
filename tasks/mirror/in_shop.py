@@ -1055,7 +1055,34 @@ def _four_digit_skill_balance(shot: Image.Image, before: int, price: int, *, cli
     return True
 
 
-def _three_digit_skill_balance(shot: Image.Image, before: int, price: int) -> bool:
+def _coin_skill_quote(shot, before, price) -> bool:
+    """301 → 181. A weak V on the coin is outside both numbers, never part of a price."""
+    if (getattr(shot, "size", None) != (2560, 1440) or type(before) is not int or type(price) is not int
+            or not 100 <= before-price < before <= 999):
+        return False
+    import cv2
+
+    try:
+        token = ocr.run(shot.crop((1935, 225, 2057, 325)))
+        boxes = np.asarray(token.boxes, dtype=float)
+        if (tuple(token.txts or ()) != (str(before), "V") or len(token.scores or ()) != 2
+                or not (.98 <= token.scores[0] <= 1 and 0 < token.scores[1] < .65)
+                or boxes.shape != (2, 4, 2) or not np.isfinite(boxes).all()
+                or not (34 <= boxes[0, :, 0].min() <= 50 and boxes[0, :, 0].max() >= 115)
+                or not (0 <= boxes[1, :, 0].min() and boxes[1, :, 0].max() <= 29
+                        and 44 <= boxes[1, :, 1].mean() <= 68)):
+            return False
+        panel = np.asarray(shot.crop((1870, 230, 1969, 325)).convert("L"))
+        parts = cv2.connectedComponentsWithStats((panel > 90).astype(np.uint8))[2][1:]
+        rings = [p for p in parts if 75 <= p[2] <= 81 and 75 <= p[3] <= 81 and 1350 <= p[4] <= 2200]
+        if len(rings) != 1 or abs(rings[0][0]-21) > 3 or abs(rings[0][1]-9) > 3:
+            return False
+        return _three_digit_skill_balance(shot, before, price, narrow=True)
+    except (AttributeError, ValueError, TypeError, RuntimeError, cv2.error):
+        return False
+
+
+def _three_digit_skill_balance(shot: Image.Image, before: int, price: int, *, narrow=False) -> bool:
     """Only rescue a missing old amount on an intact 3→3 skill quote."""
     if (type(before) is not int or type(price) is not int or not 100 <= before-price < before <= 999
             or getattr(shot, "height", None) not in (720, 1080, 1440) or shot.width != shot.height * 16 // 9):
@@ -1069,16 +1096,22 @@ def _three_digit_skill_balance(shot: Image.Image, before: int, price: int) -> bo
     # glyphs and a right-facing arrow before excluding the coin and widening it.
     strip = np.asarray(crop((1965, 230, 2205, 325)).resize((240, 95)))
     binary = (strip > 90).astype(np.uint8)
+    centers = (23, 51, 80, 116, 154, 184, 213)
+    if narrow:
+        # The separately verified coin rim extends into the first four columns.
+        binary[:, :4] = 0
+        centers = (34, 64, 88, 123, 155, 182, 206)
     parts = sorted((x + w/2, y + h/2, w, h) for x, y, w, h, area in
                    cv2.connectedComponentsWithStats(binary)[2][1:] if area > 7)
     if len(parts) != 7:
         return False
     for i, (x, y, w, h) in enumerate(parts):
-        if abs(x - (23, 51, 80, 116, 154, 184, 213)[i]) > 4 or abs(y - 49) > 3:
+        if abs(x - centers[i]) > 4 or abs(y - 49) > 3:
             return False
         if i == 3:
-            if (not 17 <= w <= 23 or not 17 <= h <= 23 or binary[40:59, 107:111].sum() < 58
-                    or binary[40:59, 121:126].sum() > 32):
+            cx = centers[3]
+            if (not 17 <= w <= 23 or not 17 <= h <= 23 or binary[40:59, cx-9:cx-5].sum() < 58
+                    or binary[40:59, cx+5:cx+10].sum() > 32):
                 return False
         elif not (10 <= w <= 27 and 46 <= h <= 57):
             return False
@@ -4115,6 +4148,8 @@ class Shop:
             if len(matches) != 1 or matches[0] not in allowed:
                 return "技能替换对象不符"
         old = self._shop_field((1935, 225, 2057, 325), empty=None)
+        if old == "" and self._managed_farm() and _coin_skill_quote(auto.screenshot, before, price):
+            return None
         if old is None and _three_digit_skill_balance(auto.screenshot, before, price):
             return None
         if not old or not re.fullmatch(r"[0-9]{1,5}", old):

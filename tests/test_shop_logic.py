@@ -4885,3 +4885,47 @@ def test_late_farm_preserves_upgrade_budget_and_exact_team_targets(monkeypatch, 
     assert buys == int(case in ("valid", "early_cheap", "priority"))
     if case in ("fourth", "fifth"):
         assert not clicks
+
+
+@pytest.mark.parametrize("case", [
+    "ok", "no_coin", "missing", "other_token", "price", "other_number", "strong", "uncertain", "misplaced",
+    "extra", "arrow", "low", "wrong_balance", "wrong_amount", "blank", "other_layout",
+])
+def test_farm_skill_recognizes_only_the_coin_ornament(monkeypatch, case):
+    import cv2
+
+    mod, _, _, clicks, actions, _ = _load_in_shop(monkeypatch)
+    data = np.zeros((1440, 2560), dtype=np.uint8)
+    if case != "no_coin":
+        cv2.circle(data, (1929, 278), 36, 178, 6)
+    for x, width in [(1988, 22), (2018, 22), (2047, 13), (2113, 14), (2135, 23), (2163, 15)]:
+        if case == "missing" and x == 2047:
+            continue
+        data[254:305, x:x+width] = 161
+    if case != "arrow":
+        for y in range(20):
+            data[269+y, 2078:2078+2*min(y+1,20-y)] = 182
+    if case == "extra":
+        data[254:305, 2183:2196] = 156
+    texts = [{"other_number": "311"}.get(case, "301"), {"price": "1", "other_token": "X"}.get(case, "V")]
+    boxes = np.array([[[39, 16], [121, 16], [121, 93], [39, 92]], [[2, 38], [21, 37], [23, 80], [5, 81]]])
+    if case == "misplaced":
+        boxes[1, :, 0] += 56
+    reads = []
+
+    def read(_):
+        reads.append(1)
+        if len(reads) == 1:
+            return SimpleNamespace(txts=() if case == "blank" else texts, boxes=boxes,
+                                   scores=[.90 if case == "uncertain" else .99, .94 if case == "strong" else .59])
+        word = "301" if len(reads) <= 3 else "181"
+        if (len(reads), case) in [(3, "wrong_balance"), (5, "wrong_amount")]:
+            word = "182"
+        return SimpleNamespace(txts=(word,), scores=(.86 if case == "low" else .99,))
+
+    monkeypatch.setattr(mod.ocr, "run", read)
+    frame = Image.fromarray(data)
+    if case == "other_layout":
+        frame = frame.resize((1280, 720))
+    assert mod._coin_skill_quote(frame, 301, 120) is (case == "ok")
+    assert not clicks and not actions

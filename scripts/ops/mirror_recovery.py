@@ -2443,6 +2443,83 @@ def resume_paid_fusion(auto, source, out_dir, info, initial, display):
     record_resume(info, out_dir, "shop")
 
 
+def _sold_farm_gift(source, info, screen):
+    """Reconcile one lower-row sold label after a pre-submit skill refusal. No input."""
+    if (info.get("mode") != "farm_hard" or info.get("preset") != "value"
+            or info.get("last_scene") != "shop" or info.get("farm_quote_hashes")
+            or info.get("source") != source.name or source.is_symlink()
+            or not re.fullmatch(r"farm_[0-9]{8}_[0-9]{6}", source.name)
+            or info.get("skip_skill_floor") != info.get("floor") or info.get("floor") not in range(1, 6)
+            or screen.get("scene") != "shop" or tuple(screen.get("image_size", ())) != (2560, 1440)):
+        return None
+    try:
+        ledger = read_json(source / "floor_decisions.json")
+        row = ledger["floors"][-1]
+        route = row["routes"][-1]
+        visit, = row["shops"]
+        refusal = visit["skill_refusal"]
+        actor, price = refusal["offer"]
+        if (ledger["run"] != source.name or row["floor"] != info["floor"] or route["path"] != ["shop"]
+                or route["enter_clicked"] is not True or visit["returned"] is not False or visit["exit"] is not None
+                or visit.get("fusion_prompts") or visit.get("unconfirmed_actions") or visit["unconfirmed"] != 1
+                or refusal["slot"] != 0 or not refusal["reason"] or not re.fullmatch("替换.+的技能", actor)
+                or type(price) is not int or price < 1):
+            return None
+        heal, purchase = visit["debits"]
+        if heal["kind"] != "party_heal" or purchase["kind"] != "purchase":
+            return None
+        balance = visit["entry"]
+        for debit in (heal, purchase):
+            if (not all(type(n) is int for n in (balance, debit["before"], debit["after"], debit["cost"]))
+                    or not 0 < debit["cost"] <= balance or balance != debit["before"]
+                    or balance - debit["cost"] != debit["after"]):
+                return None
+            balance = debit["after"]
+        name = purchase["gift"]
+        if not name or balance != refusal["before"] or type(refusal["before"]) is not int:
+            return None
+
+        items = screen["ocr_items"]
+        sold, = [i for i in items if i["text"] == "已购买"]
+        column, = [x for x in (1248, 1558, 1866, 2174) if abs(x - sold["cx"]) <= 15]
+        amounts = [i["text"] for i in items if 1080 <= i["cx"] <= 1300 and 212 <= i["cy"] <= 325]
+        if amounts != [str(balance)]:
+            return None
+        # Only exempt the actual badge above the same named, paid card.
+        # Preserve the ordinary guard for every other word, including 购买.
+        for text, x, y in (("商店", 514, 248), (str(balance), 1186, 272), (actor, 1250, 683),
+                           ("已购买", column, 764), (name, column, 993), ("离开", 2268, 1297)):
+            hit, = [i for i in items if i["text"] == text]
+            if (not .93 <= hit["score"] <= 1 or abs(hit["cx"]-x) > 22 or abs(hit["cy"]-y) > 18):
+                return None
+        filtered = dict(screen, ocr_items=[i for i in items if i is not sold])
+        if (any(t in "".join(_words(screen)).upper() for t in ("取消", "CONNECTING", "服务器", "重试"))
+                or not _check_shelf(info, filtered, balance)):
+            return None
+        return balance, name, column
+    except (KeyError, IndexError, TypeError, ValueError, AttributeError, OSError, RecoveryDenied):
+        return None
+
+
+def _confirm_sold_farm_gift(info, out_dir, display, first):
+    if (info.get("mode") != "farm_hard" or first.get("scene") != "shop"
+            or "已购买" not in _words(first) or not re.fullmatch(r"farm_[0-9]{8}_[0-9]{6}", info.get("source", ""))):
+        return False
+    source = out_dir.parent / info["source"]
+    match = _sold_farm_gift(source, info, first)
+    if match is None:
+        return False
+    game = current_game_start(candidates=first["processes"]["limbus"])
+    second, rc = inspect_screen(display=display, save_path=out_dir / "recover_shelf.png", quiet=False)
+    if (not game or rc or second is first or _sold_farm_gift(source, info, second) != match
+            or current_game_start(candidates=second["processes"]["limbus"]) != game
+            or first["display"] != display or second["display"] != display
+            or any(info.get(k) != v for k, v in checkpoint(source, "farm_hard", info["team"], "value").items())):
+        raise RecoveryDenied("原店扣费、货架或控制权已变，停止续局")
+    info["paid_shop_balance"] = match[0]
+    return True
+
+
 def _check_shelf(info, screen, balance):
     if (screen.get("scene") != "shop" or screen.get("floor_hint") not in (None, info["floor"])
             or not {"离开", "治疗罪人", "合成饰品", "刷新"} <= set(_words(screen))):
@@ -2941,6 +3018,9 @@ def enter_save(auto, info, out_dir, display, *, after_loss=False, after_clear=Fa
     for _ in range(8):
         d, rc = inspect_screen(display=display, save_path=out_dir / "recover_after.png", quiet=False)
         if not rc:
+            if _confirm_sold_farm_gift(info, out_dir, display, d):
+                record_resume(info, out_dir, "shop")
+                return
             shelf = _returned_to_shelf(info, d)
             if shelf is None:
                 # Already checked the scene and modal guard. Wait without clicking again.

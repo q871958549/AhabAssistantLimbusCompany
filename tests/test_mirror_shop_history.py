@@ -281,3 +281,78 @@ def test_unverified_intervals_never_join_two_cycles(tmp_path, fault):
         (run / "recovery.json").unlink()
     result = review_cycle(run, summary)
     assert result["battle_samples"] == 1 and "linked_evidence" not in result
+
+
+@pytest.mark.parametrize("issue", [
+    "ok", "dialog", "quantity", "second", "owner", "wrong_floor", "wrong_label", "wrong_location", "weak",
+    "not_paid", "changed", "other_game", "danger", "no_header", "missing", "same_name", "click", "moved",
+])
+def test_farm_reentry_matches_only_the_exact_sold_gift(tmp_path, issue, monkeypatch):
+    from scripts.ops import mirror_recovery as rec
+
+    source = tmp_path / "farm_20261220_214554"
+    source.mkdir()
+    info = dict(source=source.name, mode="farm_hard", floor=2, team=1, skip_skill_floor=2, last_scene="shop",
+                entry_starlight=926, preset="value", modules_before=88)
+    receipt = dict(kind="purchase", before=456, after=301, cost=155, gift="简历")
+    refusal = dict(slot=0, before=301, offer=["替换鸿璐的技能", 120], reason="当前余额未读清")
+    shop = dict(entry=556, exit=None, returned=False, unconfirmed=1, skill_refusal=refusal, debits=[
+        dict(kind="party_heal", before=556, after=456, cost=100), receipt])
+    if issue == "not_paid":
+        receipt["cost"] = 145
+    if issue == "wrong_label":
+        receipt["gift"] = "护腕"
+    if issue == "changed":
+        refusal["before"] += 1
+    if issue == "other_game":
+        info["mode"] = "endless_15f"
+    if issue == "wrong_floor":
+        info["floor"] = 3
+    write_json(source / "floor_decisions.json", dict(run=source.name, floors=[dict(floor=2, shops=[shop], routes=[dict(path=["shop"], enter_clicked=True)])]))
+    words = [("商店", 514, 248), ("301", 1186, 272), ("替换鸿璐的技能", 1250, 683), ("已购买", 1557, 764),
+             ("简历", 1556, 993), ("离开", 2268, 1297), ("治疗罪人", 432, 948), ("合成饰品", 570, 783),
+             ("刷新", 2031, 245)]
+    items = [dict(text=w, cx=x, cy=y, score=.99) for w, x, y in words]
+    if issue in ("dialog", "quantity", "second", "same_name", "click"):
+        items.append(dict(text={"dialog": "确认", "quantity": "300", "second": "已购买",
+                               "same_name": "简历", "click": "购买"}[issue], cx=1186, cy=272, score=.99))
+    if issue == "wrong_location":
+        items[3]["cy"] += 70
+    if issue == "moved":
+        items[4]["cx"] += 305
+    if issue == "weak":
+        items[3]["score"] = .72
+    if issue in ("no_header", "missing"):
+        items.pop(0 if issue == "no_header" else 4)
+    screen = dict(ocr_items=items, image_size=[2560, 1440], scene="shop", display=":2", display_alive=True,
+                  source="live_display", processes=dict(limbus=[1], ops_runners=[1] if issue == "owner" else []),
+                  danger_flags=["unknown"] if issue == "danger" else [])
+    with pytest.raises(rec.RecoveryDenied):
+        rec.check_screen(screen)
+    assert rec._sold_farm_gift(source, info, screen) == ((301, "简历", 1558) if issue == "ok" else None)
+    if issue != "ok":
+        return
+    from copy import deepcopy
+
+    run = tmp_path / "farm_20261221_091000"
+    run.mkdir()
+    for fault in ("stale", "change", "modal", "other_window", "wrong_game", "source_changed", "clean"):
+        probe = dict(info)
+        second = screen if fault == "stale" else deepcopy(screen)
+        if fault == "change":
+            second["ocr_items"][1]["text"] = "302"
+        if fault == "modal":
+            second["ocr_items"].append(dict(text="确定", cx=1200, cy=688, score=.99))
+        if fault == "other_window":
+            second["display"] = ":3"
+        starts = iter([31, 32 if fault == "wrong_game" else 31])
+        monkeypatch.setattr(rec, "current_game_start", lambda **kw: next(starts))
+        monkeypatch.setattr(rec, "inspect_screen", lambda **kw: (second, 0))
+        monkeypatch.setattr(rec, "checkpoint", lambda *args: {"floor": 3 if fault == "source_changed" else 2})
+        if fault != "clean":
+            with pytest.raises(rec.RecoveryDenied):
+                rec._confirm_sold_farm_gift(probe, run, ":2", screen)
+            assert "paid_shop_balance" not in probe
+        else:
+            assert rec._confirm_sold_farm_gift(probe, run, ":2", screen)
+            assert probe["paid_shop_balance"] == 301
