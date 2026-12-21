@@ -1,5 +1,6 @@
 import re
 import time
+from typing import NamedTuple
 
 import cv2
 import numpy as np
@@ -11,7 +12,17 @@ from module.logger import log
 from utils.image_utils import ImageUtils
 
 
+class _PrintedRoll(NamedTuple):
+    threshold: str
+    score: str
+    clock: int
+    marker: bool
+
+
 class EventHandling:
+    BONE_ENDING = (
+        "在骨头碎片之间找到了仿佛在与我沟通的骨头。我无法确定这是否就是我所寻觅之物。"
+        "或许我只是随意为那之间的某具白骨赋予了意义。")
     # 高概率的成功系
     SUCCESS_LEVEL_ASSETS = (
         "event/very_high.png",
@@ -636,9 +647,7 @@ class EventHandling:
             return (len(lines.txts) == 3 and lines.txts[0] == "渐渐涌上心头的悲伤席卷了罪人良秀。"
                     and lines.txts[1] in ("骑士的手所触之处，都萦绕着彻骨的寒意。", "骑士的手所触之处，都蒙绕着彻骨的寒意。")
                     and lines.txts[2] == "这余留下来的究竟是自尊还是绝望，尚且无从得知。")
-        return len(lines.txts) in (2, 3) and "".join(lines.txts) == (
-            "在骨头碎片之间找到了仿佛在与我沟通的骨头。我无法确定这是否就是我所寻觅之物。"
-            "或许我只是随意为那之间的某具白骨赋予了意义。")
+        return len(lines.txts) in (2, 3) and "".join(lines.txts) == EventHandling.BONE_ENDING
 
     @classmethod
     def _sloth_envy_question(cls, result, frame, scale):
@@ -1178,6 +1187,79 @@ class EventHandling:
         return None
 
     @classmethod
+    def _printed_roll(cls, image: Image.Image, panel: object) -> _PrintedRoll | None:
+        """Two final narration pages can already be visible without the flashing triangle."""
+        from module.ocr import ocr
+
+        words = tuple(panel.txts) if panel.txts is not None else ()
+        failed = words == ("判定值", "结果", "判定失败")
+        if not failed and words != ("判定值", "结果", "11", "16", "判定成功"):
+            return None
+        frame = np.asarray(image.convert("L"))
+        if (not cls._lit_question_card(frame, 1) or frame[1230:1345, 2090:2430].max() > 60
+                or panel.scores is None or len(panel.scores) != len(words)
+                or not all(.95 <= float(panel.scores[i]) <= 1 for i in (1, -1))
+                or not .80 <= float(panel.scores[0]) <= 1
+                or not failed and not (.70 <= float(panel.scores[2]) <= 1 and .95 <= float(panel.scores[3]) <= 1)):
+            return None
+        # 2560x1440 only. Check both labels and the outcome below the two columns.
+        boxes = np.asarray(getattr(panel, "boxes", None), dtype=float)
+        expected = [(134, 44), (619, 44), (365, 270)]
+        if not failed:
+            expected[2:2] = [(126, 118), (622, 117)]
+        if (boxes.shape != (len(words), 4, 2) or not np.isfinite(boxes).all()
+                or np.max(np.abs(boxes.mean(axis=1) - expected)) > 12):
+            return None
+
+        def read(patch: np.ndarray, count: int, minimum: float = .95) -> str:
+            value = ocr.run(patch)
+            if (value.txts is None or value.scores is None or len(value.txts) != count or len(value.scores) != count
+                    or not all(minimum <= float(score) <= 1 for score in value.scores)):
+                return ""
+            return "".join(value.txts)
+
+        def shapes(mask: np.ndarray) -> list[tuple[int, ...]]:
+            stats = cv2.connectedComponentsWithStats(mask.astype(np.uint8))[2]
+            return [tuple(row[:4]) for row in stats[1:] if row[4] > 25]
+
+        # The dark result is only a few grey levels below the background (50–52).
+        # Require its two enclosed holes as well as a separate OCR reading.
+        right = frame[786:890, 2045:2220]
+        ink = (right < 46) | (right > 65)
+        digits = shapes(ink)
+        layout = [(71, 14, 36, 80)] if failed else [(51, 11, 24, 80), (82, 11, 37, 80)]
+        if len(digits) != len(layout) or np.max(np.abs(np.subtract(digits, layout))) > 3:
+            return None
+        if failed:
+            holes = shapes(~ink)[1:]
+            if len(holes) != 2 or np.max(np.abs(np.subtract(holes, [(86, 30, 7, 16), (86, 62, 7, 17)]))) > 2:
+                return None
+            # At its native width the narrow 8 reads as B. Keep the entire glyph.
+            glyph = np.pad(right[9:99, 65:112] >= 45, ((10, 10), (25, 25)), constant_values=True)
+            score = read(cv2.resize(glyph.astype(np.uint8) * 255, None, fx=1.8, fy=1), 1)
+        else:
+            score = read(frame[783:912, 2030:2206], 1)
+        left = cv2.threshold(frame[785:913, 1500:1647], 61, 255, cv2.THRESH_BINARY)[1]
+        # Two narrow strokes, excluding the card outline at the left and bottom.
+        strokes = shapes(left[:100, 26:] > 0)
+        if len(strokes) != 2 or np.max(np.abs(np.subtract(strokes, [(65, 14, 22, 77), (89, 14, 21, 77)]))) > 3:
+            return None
+        threshold = read(left, 1)
+        if threshold != "11" or score != ("8" if failed else "16"):
+            return None
+        story = read(frame[645:1035, 129:1313], 1 if failed else 2)
+        if failed:
+            if story.removesuffix("。") != "似乎有些不太确定。那只本以为是兔子的鸭子逃走了":
+                return None
+        elif story != cls.BONE_ENDING:
+            return None
+        # Require the full REC time, including both changing digits.
+        stamp = re.fullmatch(r"00:00:([0-5][0-9]):([0-9]{2})", read(frame[242:322, 153:424], 1, .90))
+        if not stamp:
+            return None
+        return _PrintedRoll(threshold, score, int(stamp[1]) * 100 + int(stamp[2]), False)
+
+    @classmethod
     def completed_roll(cls, image, *, teaching=False):
         """Read a completed check with the actual roll, never a projected range."""
         from module.ocr import ocr
@@ -1196,6 +1278,10 @@ class EventHandling:
         try:
             panel = ocr.run(crop(1510, 720, 2232, 1076))
             words, scores = panel.txts, panel.scores
+            if not teaching and marker is False and image.size == (2560, 1440):
+                printed = cls._printed_roll(image, panel)
+                if printed is not None:
+                    return printed
             prayer = None
             if (not teaching and words is not None and len(words) == 5 and words[-1] == "判定成功"
                     and words[2] in ("10 ", "10个")):
@@ -1276,6 +1362,10 @@ class EventHandling:
     def roll_advanced(cls, previous, current, *, teaching=False):
         if previous[:2] != current[:2]:
             return False
+        if isinstance(previous, _PrintedRoll) or isinstance(current, _PrintedRoll):
+            # Two full matching final pages and advancing REC, never a mixed pair.
+            return (not teaching and isinstance(previous, _PrintedRoll) and isinstance(current, _PrintedRoll)
+                    and 0 < current.clock - previous.clock <= 100)
         if teaching:
             return cls._recording_changed(previous[2], current[2])
         if not (current[3] or previous[3]):

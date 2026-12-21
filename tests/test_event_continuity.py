@@ -895,3 +895,93 @@ def test_request_event_requires_matching_title_pair_and_idle_card(monkeypatch, i
         assert Events.question_advanced(old, new) == (issue == "ok")
     else:
         assert new is None
+
+
+@pytest.mark.parametrize("failed", [False, True])
+@pytest.mark.parametrize("fault", [
+    "ok", "still", "reversed", "jump", "wrong_score", "other_column", "weak", "no_title", "partial",
+    "price", "other_story", "conflict", "pause", "skip", "unlit", "missing_clock", "old_result", "teaching",
+    "wrong_threshold", "weak_threshold", "wrong_location", "moved_result", "no_digit", "weak_clock",
+    "one_stroke", "extra_ink", "missing_boxes", "wrong_holes", "weak_story",
+])
+def test_printed_result_needs_two_matching_complete_stories(monkeypatch, failed, fault):
+    from module.ocr import ocr
+
+    a = np.zeros((1440, 2560), dtype=np.uint8)
+    a[207:504, 1450:2310] = 90 if fault == "unlit" else 178
+    a[741:782, 1990:2110] = 220
+    a[799:875, 1592:1612] = a[799:875, 1616:1636] = 99
+    a[786:890, 2045:2220] = 51
+    if failed:
+        a[800:880, 2116:2152] = 44
+        a[816:832, 2131:2138] = a[848:865, 2131:2138] = 51
+    if fault == "pause":
+        a[309:318, 26:50] = 70
+    if fault == "skip":
+        a[1270:1290, 2201:2225] = 195
+    if fault == "no_digit":
+        a[788:887, 2046:2210] = 51
+    if fault == "other_column":
+        a[800:875, 2070:2092] = 80
+    if fault == "one_stroke":
+        a[799:875, 1592:1612] = 0
+    if fault == "extra_ink":
+        a[799:875, 1546:1558] = 99
+    if fault == "wrong_holes":
+        a[816:832, 2131:2138] = 44
+        if not failed:
+            a[834:852, 2064:2083] = 90
+    if fault == "wrong_location":
+        a[786:890, 2045:2220] = np.roll(a[786:890, 2045:2220], 23, axis=1)
+    if not failed and fault not in ("no_digit", "wrong_location"):
+        a[797:876, 2096:2120] = a[797:876, 2127:2162] = 199
+
+    panel = ["判定值", "结果", "判定失败"] if failed else ["判定值", "结果", "11", "16", "判定成功"]
+    centers = [(134, 44), (619, 44), (366, 270)]
+    if not failed:
+        centers[2:2] = [(126, 118), (622, 117)]
+    if fault == "moved_result":
+        centers[-1] = (130, 268)
+    if fault == "conflict":
+        panel[-1] = "判定成功" if failed else "判定失败"
+    if fault == "no_title":
+        panel[0] = "购买"
+    scores = [.99] * len(panel)
+    if not failed:
+        scores[2] = .747
+    boxes = np.repeat(np.asarray(centers)[:, None, :], 4, axis=1)
+    duck = ["似乎有些不太确定。那只本以为是兔子的鸭子逃走了。"]
+    bones = ["在骨头碎片之间找到了仿佛在与我沟通的骨头。我无法确定这是否就",
+             "是我所寻觅之物。或许我只是随意为那之间的某具白骨赋予了意义。"]
+    lines = duck if failed != (fault == "other_story") else bones
+    if fault == "partial":
+        lines[-1] = lines[-1][:-3]
+    if fault == "price":
+        lines.append("确认消费")
+    clock = 1636
+
+    def read(crop):
+        if crop.shape[:2] == (356, 722):
+            return SimpleNamespace(txts=panel, scores=scores, boxes=None if fault == "missing_boxes" else boxes)
+        if crop.shape[:2] == (390, 1184):
+            return SimpleNamespace(txts=lines, scores=[.82 if fault == "weak_story" else .99] * len(lines))
+        if crop.shape[:2] == (80, 271):
+            label = f"00:00:{clock//100:02}:{clock%100:02}"
+            return SimpleNamespace(txts=["" if fault == "missing_clock" else label],
+                                   scores=[.60 if fault == "weak_clock" else .99])
+        if crop.shape[:2] == (128, 147):
+            return SimpleNamespace(txts=["13" if fault == "wrong_threshold" else "11"],
+                                   scores=[.90 if fault == "weak_threshold" else .99])
+        assert crop.shape[:2] == ((110, 175) if failed else (129, 176))
+        return SimpleNamespace(txts=["9" if fault == "wrong_score" else "8" if failed else "16"],
+                               scores=[.90 if fault == "weak" else .99])
+
+    monkeypatch.setattr(ocr, "run", read)
+    first = Events.completed_roll(Image.fromarray(a), teaching=fault == "teaching")
+    clock += {"still": 0, "reversed": -10, "jump": 401}.get(fault, 13)
+    second = Events.completed_roll(Image.fromarray(a), teaching=fault == "teaching")
+    if fault == "old_result" and first:
+        first = (*first[:3], True)
+    if fault == "ok":
+        assert first and second and first[:4] == ("11", "8" if failed else "16", 1636, False)
+    assert bool(first and second and Events.roll_advanced(first, second)) == (fault == "ok")
