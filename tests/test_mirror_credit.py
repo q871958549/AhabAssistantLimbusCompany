@@ -1008,6 +1008,54 @@ def test_level_up_can_corroborate_only_a_matching_completed_farm(pair, case, mon
     assert not state.exists() and summary.get("starlight_after") is None
 
 
+@pytest.mark.parametrize("case", [
+    "ok", "no_sign", "minus", "extra_stroke", "moved", "dim", "wrong_total", "weak", "conflict",
+    "bad_comma", "no_crop", "extra_crop", "wrong_crop", "different_offer", "other_size", "below", "changed",
+])
+def test_level_up_omitted_equals_needs_both_bars_and_an_independent_total(pair, monkeypatch, case):
+    run, _, images, _, state = pair
+    start = 973 if case == "below" else 1021
+    summary = _threshold_receipts(run, run, images, start=start, delta=126)
+    images[run / "reward_pending_total.png"][0].pop()
+    if case == "different_offer":
+        images[run / "reward_offer.png"][0][1]["text"] = "128"
+    late = run / "reward_after_receipt.png"
+    total = f"{start + 126:,}"
+    screen = Image.new("L", (2560, 1440), 11)
+    for y in (953, 976):
+        if case == "no_sign" or (case == "minus" and y == 976):
+            continue
+        x = 1900 if case == "moved" else 1888
+        screen.paste(21 if case == "dim" else 62, (x, y, x+65, y+15))
+    if case == "extra_stroke":
+        screen.paste(62, (1917, 945, 1925, 1000))
+    if case == "other_size":
+        screen = screen.resize((1280, 720))
+    screen.save(late)
+    os.utime(late, (615, 615))
+    raw = {"wrong_total": "1,148", "bad_comma": "11,47"}.get(case, total)
+    images[late] = _screen([
+        ("探索完成", 473, 257), ("通行证等级提升", 1279, 503), ("通行证经验", 1171, 654),
+        ("确认", 1311, 944), ("5层[HARD]", 472, 843), ("总进度", 474, 974), ("100%", 470, 1075),
+        ("星芒奖励", 2175, 357), ("总拥有量", 2140, 886), ("126", 2176, 659), (raw, 2059, 971),
+    ])
+    images[late][0][-1]["score"] = .88 if case == "weak" else .924
+    if case == "conflict":
+        images[late][0].append(dict(text="1,143", cx=2230, cy=971, score=.99))
+
+    def region(path, box, *, strict=False):
+        assert path == late and box == (2056, 900, 2284, 1040) and strict
+        if case == "changed":
+            late.write_bytes(b"replaced")
+        return {"no_crop": [], "extra_crop": [total, "7"], "wrong_crop": ["1,148"]}.get(case, [total])
+
+    monkeypatch.setattr(credit, "_offer_region", region)
+    monkeypatch.setattr(farm.recovery, "current_game_start", lambda: 50)
+    assert farm.next_launch(summary, run_dir=run) == (("endless_15f", 3) if case == "ok" else ("farm_hard", 1))
+    assert not state.exists() and summary == read_json(run / "cycle_summary.json")
+    assert summary.get("starlight_after") is None
+
+
 @pytest.mark.parametrize("start,raw_text,match_crop", [
     (959, "6SG", True),
     (959, "6SG", False),

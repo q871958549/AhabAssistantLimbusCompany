@@ -913,7 +913,32 @@ def confirmed_push_clear(run, summary, session_start):
         return False
 
 
-def _delayed_delta(frame, start):
+def _detached_total(path, frame, expected):
+    """On the dim pass overlay the star icon can separate '=' from the total."""
+    items, size = frame
+    if size != (2560, 1440) or not 1100 <= expected <= 9999 or path.is_symlink():
+        return False
+    row = [i for i in items if 1860 <= i["cx"] <= 2310 and 900 <= i["cy"] <= 1040]
+    number = f"{expected:,}"
+    if (len(row) != 1 or row[0]["text"] != number or not .90 <= (row[0].get("score") or 0) <= 1
+            or abs(row[0]["cx"] - 2059) > 12 or abs(row[0]["cy"] - 971) > 8):
+        return False
+    # Require two separate, aligned bars with a dark gap and border. Never
+    # infer a missing sign just because the arithmetic would work.
+    with Image.open(path) as image:
+        if image.size != size:
+            return False
+        sign = image.crop((1876, 936, 1966, 1008)).convert("L")
+        for y in (17, 40):
+            if sign.crop((14, y+1, 75, y+13)).getextrema()[0] < 45:
+                return False
+            sign.paste(0, (11, y-1, 79, y+16))
+        if sign.getextrema()[1] > 30:
+            return False
+    return _offer_region(path, (2056, 900, 2284, 1040), strict=True) == [number]
+
+
+def _delayed_delta(frame, start, path):
     """This pass overlay can corroborate a receipt, never authorize a payment."""
     if any(token in item["text"] for item in frame[0] for token in ("取消", "放弃", "是否", "狂气", "购买")):
         return None
@@ -929,7 +954,8 @@ def _delayed_delta(frame, start):
     if not re.fullmatch(r"[+]?[1-9][0-9]{0,2}", amount):
         return None
     expected = start + int(amount)
-    if total not in (f"={expected}", f"={expected:,}"):
+    if (total not in (f"={expected}", f"={expected:,}")
+            and (total != f"{expected:,}" or not _detached_total(path, frame, expected))):
         return None
     return amount
 
@@ -981,7 +1007,7 @@ def check_full_boost_candidate(run, summary, session_start):
                 return False
             paths = (*paths, late)
             stamps.append(_digest(late))
-            delta = _delayed_delta(_ocr(late), start) or ""
+            delta = _delayed_delta(_ocr(late), start, late) or ""
         if (not re.fullmatch(r"\+?[1-9][0-9]{0,2}", delta)
                 or not 1100 <= start + int(delta) <= start + 250):
             return False
