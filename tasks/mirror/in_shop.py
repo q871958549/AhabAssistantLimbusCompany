@@ -4005,6 +4005,7 @@ class Shop:
         system_level_IV = False
         second_system_level_IV = False
         piece_enhanced = False
+        unpriced_detail = False
         stale_count = 0
         scrolled_down = False
         enhance_deadline = time.monotonic() + (120.0 if bool(getattr(self, "endless_rich_shop", False)) else 90.0)
@@ -4062,17 +4063,33 @@ class Shop:
                     continue
                 piece_enhanced = True
 
-            if self.first_gift_enhance is False and system_level_IV is False:
+            if not self.first_gift_enhance and not system_level_IV and not unpriced_detail:
                 if f_gift := auto.find_element(f"mirror/shop/enhance_gifts/big_{self.system}.png"):
-                    if check_enhanced(f_gift) is False and not _card_has_max_badge(
-                        auto.screenshot, f_gift, my_scale
-                    ):
-                        auto.mouse_click(f_gift[0], f_gift[1])
-                        if enhance_selected(self.system, special="opening") is False:
+                    # At 1440p the large emblem at (545, 582) belongs to the
+                    # detail pane. It can show the last fusion, with no quote.
+                    if (self._managed_farm() and abs(f_gift[0] - 545 * my_scale) <= 30 * my_scale
+                            and abs(f_gift[1] - 582 * my_scale) <= 30 * my_scale):
+                        if (not auto.find_element("mirror/shop/sort_button_assets.png")
+                                or auto.find_element("mirror/shop/power_up_confirm_assets.png")):
                             break
-                        self.enhance_gifts_list.append(f_gift)
-                    self.first_gift_enhance = True
-                    continue
+                        balance, price = _upgrade_header(auto.screenshot)
+                        if balance < MIN_ENHANCE_COST:
+                            break
+                        if price is None:
+                            # Skip only this shortcut for this visit. Each actual
+                            # card must still provide its own affordable quote.
+                            unpriced_detail = True
+                            log.info("详情栏无强化报价，改查库存卡片")
+                    if not unpriced_detail:
+                        if check_enhanced(f_gift) is False and not _card_has_max_badge(
+                            auto.screenshot, f_gift, my_scale
+                        ):
+                            auto.mouse_click(f_gift[0], f_gift[1])
+                            if enhance_selected(self.system, special="opening") is False:
+                                break
+                            self.enhance_gifts_list.append(f_gift)
+                        self.first_gift_enhance = True
+                        continue
 
             enhance_targets = [self.system]
             if (

@@ -5256,3 +5256,50 @@ def test_narrow_upgrade_receipt_requires_both_independent_readings(monkeypatch, 
     if accepted:
         assert reads == dimensions
     assert not clicks and not buttons
+
+
+@pytest.mark.parametrize("case", [
+    "noir", "red", "no_cards", "quoted", "low", "missing_balance", "missing_panel", "other_position",
+    "real_selection_unpriced", "confirm_open", "long_run",
+])
+def test_farm_unpriced_detail_emblem_does_not_hide_the_inventory(monkeypatch, case):
+    mod, shop, auto, clicks, buttons, _ = _load_in_shop(monkeypatch)
+    _managed_farm(shop, 4, ["摩擦残片"])
+    if case != "red":
+        shop.system, shop.second_system_select = "charge", "tremor"
+    if case == "long_run":
+        shop.endless_rich_shop, shop.farm_hard = True, False
+    auto.screenshot = Image.new("L", (2560, 1440), 190)
+    sort = "mirror/shop/sort_button_assets.png"
+    auto.find_map[sort] = [(2220, 311), None] if case == "missing_panel" else [(2220, 311)]
+    if case == "confirm_open":
+        auto.find_map["mirror/shop/power_up_confirm_assets.png"] = [(650, 410)]
+    emblem = (1770, 582) if case == "other_position" else (545, 582)
+    auto.find_map[f"mirror/shop/enhance_gifts/big_{shop.system}.png"] = [emblem]
+    if case != "no_cards":
+        auto.find_map[f"mirror/shop/enhance_gifts/{shop.system}.png"] = [[(1790, 753), (2157, 753)]]
+    header = {"quoted": (359, 60), "low": (50, None), "missing_balance": (-1, None)}.get(case, (359, None))
+    monkeypatch.setattr(shop, "_get_cost", lambda *a, **kw: 359)
+    monkeypatch.setattr(mod, "_upgrade_header", lambda shot: header)
+    monkeypatch.setattr(auto, "mouse_scroll", lambda *a: False)
+    attempts = []
+
+    def attempt():
+        attempts.append((clicks[-1], shop._upgrade_context.get("special")))
+        return False  # a real card without a fresh quote must still stop the visit
+
+    if case == "real_selection_unpriced":
+        auto.find_map["mirror/shop/power_up_assets.png"] = [(1609, 1171)]
+    else:
+        monkeypatch.setattr(shop, "ego_gift_to_power_up", attempt)
+    shop.enhance_gifts()
+    if case in ("noir", "red", "no_cards", "real_selection_unpriced"):
+        assert emblem not in clicks and not shop.first_gift_enhance
+        assert clicks[2:] == ([] if case == "no_cards" else [(1732, 695)])
+        if case in ("noir", "red"):
+            assert attempts == [((1732, 695), None)]
+    elif case in ("missing_panel", "low", "missing_balance", "confirm_open"):
+        assert not clicks[2:] and not attempts
+    else:
+        assert attempts == [(emblem, "opening")]
+    assert not buttons and (1609, 1171) not in clicks
