@@ -6024,3 +6024,112 @@ def test_two_digit_upgrade_offers_require_fresh_selection_and_continuous_funds(m
     if accepted:
         assert len(readings) == 4
         assert fresh[0]["after"] == 48
+
+
+def _noir_upgrade_visit(tmp_path, floor=6, cash=651):
+    from module.expert.mirror_advisor import MirrorExpertAdvisor
+    from scripts.ops.mirror_decisions import DecisionLedger
+    advisor = MirrorExpertAdvisor("charge", True, memory_path=tmp_path / "skills")
+    advisor.noir_push = True
+    advisor.secondary_archetype = "tremor"
+    advisor.confirmed_pack = (floor, "电闪雷鸣")
+    advisor.owned_gifts = ["第一类永动机", "暴雨"]
+    advisor.decision_ledger = book = DecisionLedger(tmp_path)
+    book.record(floor, "pack_exit", title="电闪雷鸣", left_screen=True)
+    book.record(floor, "route", direction="M", path=["shop"], map_alive=12, enter_clicked=True)
+    book.record(floor, "shop_open", amount=cash)
+    return advisor
+
+
+@pytest.mark.parametrize("case", ["ok", "first", "last", "before", "after", "unverified", "same_pack", "needs_revive",
+                                  "incomplete", "pair", "watch", "retry", "long", "costly", "defeat", "history", "red",
+                                  "mismatch", "unsafe", "farm", "off", "closed", "unknown", "wrong_path", "depleted"])
+def test_noir_route_reserve_at_upgrade_is_a_funded_next_floor_opportunity(tmp_path, case):
+    floor = {"first": 5, "last": 9, "before": 4, "after": 10}.get(case, 6)
+    a = _noir_upgrade_visit(tmp_path, floor)
+    target = "时间杀人时间复刻"
+    row = a.decision_ledger.floors[floor]
+    key = (floor+1, target)
+    if case == "unverified":
+        a.confirmed_pack = None
+    if case == "same_pack":
+        a.confirmed_pack = (floor, target)
+        row["pack_exit"]["title"] = target
+    if case == "needs_revive":
+        a.watchdog.memory["needs_shop_revive"] = True
+    if case == "incomplete":
+        a.owned_gifts.pop()
+    if case == "pair":
+        a.owned_gifts += ["锈蚀的指针", "银色的表壳"]
+    if case == "watch":
+        a.owned_gifts += ["怀表：Type E"]
+    if case == "retry":
+        a.pack_retries[key] = 1
+    if case == "long":
+        a.long_pack_floors.add(key)
+    if case == "costly":
+        a.mass_revives[key] = 300
+    if case == "defeat":
+        a.watchdog.memory["extreme_battles"] = [dict(floor=floor+1, archetype="charge", pack_name=target, outcome="defeat")]
+    if case == "history":
+        a.watchdog.memory["pack_danger_overrides"] = {target: 28}
+    if case == "red":
+        a.archetype, a.secondary_archetype = "bleed", "charge"
+    if case == "mismatch":
+        row["pack_exit"]["title"] = "其他"
+    if case == "unsafe":
+        a._kb_pack_rules = [dict(keyword=target, base_danger=18., min_safe_floor=1, max_safe_floor=6,
+                                 lethal_unbreakable=False)]
+    if case == "farm":
+        a.dual_farm = True
+    if case == "off":
+        a.noir_push = False
+    if case == "closed":
+        row["shops"][-1]["returned"] = True
+    if case == "unknown":
+        row["routes"][-1]["map_alive"] = None
+    if case == "wrong_path":
+        row["routes"][-1]["path"] = ["battle"]
+    if case == "depleted":
+        row["routes"][-1]["map_alive"] = 10
+    assert a.upgrade_route_reserve(floor) == (600 if case in ("ok", "first", "last") else 0)
+
+
+@pytest.mark.parametrize("case", ["second", "first", "exact", "special", "high", "unknown_tier", "custom",
+                                  "not_noir", "no_quote", "no_panel", "rich", "underfunded"])
+def test_preserve_rerun_budget_on_low_tier_upgrades_only(monkeypatch, tmp_path, case):
+    from scripts.ops.mirror_decisions import compact_decisions
+    from scripts.ops.mirror_report import analyze
+    start = {"first": 634, "exact": 726, "rich": 885, "underfunded": 450}.get(case, 651)
+    advisor = _noir_upgrade_visit(tmp_path, cash=start)
+    mod, shop, auto, clicks, *_ = _load_in_shop(monkeypatch)
+    shop.expert_advisor = advisor
+    shop._decision_floor = 6
+    shop.endless_rich_shop = True
+    shop.shopping_strategy = case == "custom"
+    shop.second_system = case != "not_noir"
+    shop.system, shop.second_system_select = "charge", "tremor"
+    shop.second_system_setting = 1
+    tier = {"high": 4, "unknown_tier": None}.get(case, 2)
+    shop._upgrade_context = dict(system="tremor", tier=tier, special="opening" if case=="special" else None)
+    auto.screenshot = _make_shelf_img(draw_arrow=False, fill=210)
+    auto.find_map["mirror/shop/sort_button_assets.png"] = [None if case == "no_panel" else (610, 115)]
+    auto.find_map["mirror/shop/power_up_assets.png"] = [(300, 350)]
+    auto.find_map["mirror/shop/power_up_confirm_assets.png"] = [(650, 410), None] * 2
+    headers = iter([(start, None if case == "no_quote" else 42), (start-42, 84), (start-42, 84), (start-126, None)])
+    monkeypatch.setattr(mod, "_upgrade_header", lambda shot: next(headers))
+    monkeypatch.setattr(shop, "_read_cost_quiet", lambda **kw: start)
+    count = {"first": 0, "second": 1, "no_quote": 0, "no_panel": 0}.get(case, 2)
+    assert shop.ego_gift_to_power_up() is (count == 2)
+    assert clicks == [(300, 350), (650, 410)] * count
+    total = [0, 42, 126][count]
+    advisor.decision_ledger.record(6, "shop_close", amount=start-total)
+    row, = compact_decisions(tmp_path)
+    visit, = row["shops"]
+    assert visit["enhance"] == {"count": count, "spent": total}
+    assert not visit.get("unconfirmed") and not visit.get("unattributed_delta")
+    assert ("upgrade_reserve" in visit) == (case in ("first", "second"))
+    if case == "second":
+        assert visit["upgrade_reserve"] == dict(before=609, quote=84, reserve=600)
+        report = analyze({"outcome":"running", "mode":"endless_15f", "team":3, "max_floor":6}, [row])
+        assert any("预留" in msg and "609" in msg and "84" in msg for msg in report["review"])

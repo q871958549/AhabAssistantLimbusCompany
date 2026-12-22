@@ -1719,6 +1719,15 @@ class Shop:
         auto.model = "clam"
         scale = cfg.set_win_size / 1440
         verified_balance = None
+        # Fusion may have finished both cores since the purchases. Re-evaluate
+        # before this card, and compare each step against its own current quote.
+        reserve = 0
+        selection = getattr(self, "_upgrade_context", None) or {}
+        advisor = getattr(self, "expert_advisor", None)
+        if (self.endless_rich_shop and not self.farm_hard and not self.shopping_strategy and self._noir()
+                and not selection.get("special") and selection.get("tier") in (1, 2)
+                and getattr(advisor, "noir_push", False) is True):
+            reserve = advisor.upgrade_route_reserve(self._decision_floor)
         for pass_index in range(2):
             first = auto.take_screenshot()
             if first is None:
@@ -1765,6 +1774,13 @@ class Shop:
                               samples=[("initial", first), ("button", auto.screenshot)])
             if cur_cost < 0 and (managed or upgrade_panel):
                 log.warning("强化页余额不明，停止本轮强化")
+                return False
+            if reserve and (not upgrade_panel or type(expected) is not int or not 0 < expected <= cur_cost):
+                log.info("复刻材料预留期间未核实强化报价，未提交强化")
+                return False
+            if reserve and cur_cost >= reserve > cur_cost - expected:
+                ledger.record(self._decision_floor, "upgrade_reserve", before=cur_cost, quote=expected, reserve=reserve)
+                log.info(f"为复刻材料预留 {reserve}，停止低阶强化，余额 {cur_cost}，本次报价 {expected}")
                 return False
             if self._managed_farm() and (not upgrade_panel or type(expected) is not int or not 0 < expected <= cur_cost):
                 log.warning("本次强化扣费未核实，未提交操作")

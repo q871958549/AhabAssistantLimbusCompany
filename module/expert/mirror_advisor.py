@@ -478,6 +478,45 @@ class MirrorExpertAdvisor:
                 self.trial_ledger["unbreakable_count"] += 1
         self.watchdog.audit_ledger_progression(floor, has_trial, before, self.trial_ledger)
 
+    def _recent_pack_results(self, resolved_floor: int) -> dict[str, str]:
+        recent = {}
+        for result in (getattr(self.watchdog, "memory", {}).get("extreme_battles") or []):
+            if (isinstance(result, dict) and result.get("floor") == resolved_floor
+                    and result.get("archetype") == self.archetype and isinstance(result.get("pack_name"), str)
+                    and result.get("outcome") in ("defeat", "victory")):
+                recent[_battle_pack_title(result["pack_name"])] = result["outcome"]
+        return recent
+
+    def upgrade_route_reserve(self, floor: int) -> int:
+        """Keep the watch budget only while a healthy next-floor route is still possible."""
+        from module.expert.noir_route import route_reserve
+
+        if (not self.noir_push or not self.hard_mode or self.dual_farm or self.hollow_farm
+                or (self.archetype, self.secondary_archetype) != ("charge", "tremor")
+                or self.watchdog.memory.get("needs_shop_revive")):
+            return 0
+        pack = self.confirmed_pack
+        reserve = route_reserve(floor, pack, self.owned_gifts)
+        if not reserve or not pack:
+            return 0
+        row = getattr(self.decision_ledger, "floors", {}).get(floor, {})
+        routes, shops = row.get("routes"), row.get("shops")
+        exit_info = row.get("pack_exit") or {}
+        if (exit_info.get("left_screen") is not True or exit_info.get("title") != pack[1]
+                or not routes or routes[-1].get("path") != ["shop"] or routes[-1].get("enter_clicked") is not True
+                or routes[-1].get("map_alive") != 12 or routes[-1].get("confirmed_alive") not in (None, 12)
+                or not shops or shops[-1].get("returned") is not False):
+            return 0
+        # This reserve covers Type E. It cannot qualify a WARP offer on its own.
+        name = "时间杀人时间复刻"
+        key = floor + 1, name
+        if (self.mass_revives.get(key) or self.pack_retries.get(key) or key in self.long_pack_floors
+                or self._recent_pack_results(floor + 1).get(name) == "defeat"):
+            return 0
+        goal, _ = assess_offer(floor + 1, name, self.owned_gifts, reserve, self._lookup_pack_rule(name),
+                               self.watchdog.extra_pack_danger(name), proven=False)
+        return reserve if goal else 0
+
     def choose_theme_pack(
         self,
         floor: int,
@@ -607,11 +646,7 @@ class MirrorExpertAdvisor:
         # archetype, or a controller timeout, says nothing about this offer.
         recent: dict[str, str] = {}
         if hard_mode and (resolved_floor >= 11 or noir):
-            for result in (getattr(self.watchdog, "memory", {}).get("extreme_battles") or []):
-                if (isinstance(result, dict) and result.get("floor") == resolved_floor
-                        and result.get("archetype") == self.archetype and isinstance(result.get("pack_name"), str)
-                        and result.get("outcome") in ("defeat", "victory")):
-                    recent[_battle_pack_title(result["pack_name"])] = result["outcome"]
+            recent = self._recent_pack_results(resolved_floor)
 
         def safety_key(pair):
             score, idx = pair

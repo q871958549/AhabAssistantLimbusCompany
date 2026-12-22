@@ -1,5 +1,7 @@
 from types import SimpleNamespace
 
+import pytest
+
 
 def push():
     return dict(mode="endless_15f", team=3, starlight_preset="full_3",
@@ -424,3 +426,19 @@ def test_rerun_check_never_claims_that_a_vetoed_pack_was_skipped_or_a_gift_was_w
     assert len(notes) == 1 and "专属加分" in notes[0] and "预算不足" in notes[0]
     assert "跳过" not in notes[0] and "获得" not in notes[0]
     assert report["core_gifts"]["怀表：Type E"]["receipts"] == 0
+
+
+@pytest.mark.parametrize("funds,allowed", [(168, False), (599, False), (600, True), (609, True)])
+def test_seventh_floor_watch_still_needs_the_actual_post_shop_balance(tmp_path, monkeypatch, funds, allowed):
+    # F6 Electric Thunder ended at 168 after twelve charges. The sixth debit alone
+    # crossed the budget (609 -> 525). The next F7 page had the watch rerun in lane 2.
+    a = _noir_map(tmp_path, monkeypatch, 6, funds=funds)
+    a.owned_gifts = ["第一类永动机", "暴雨"]
+    cards = ["2号线", "时间杀人时间复刻", "肉斩骨断复刻", "无尽的游行", "梦之终焉"]
+    a.watchdog.memory["pack_danger_overrides"] = {cards[1]: 24}
+    choice = a.choose_theme_pack(7, True, cards, [-5, -5, -5, -2, -5], 5)
+    page = a.decision_ledger.floors[7]["packs"][-1]
+    assert page["noir_checks"][cards[1]] == ("keep" if allowed else "funds_low")
+    if allowed:
+        assert choice == (1, False) and page["noir_goal"] == "怀表：Type E"
+    assert "怀表：Type E" not in a.owned_gifts

@@ -163,6 +163,10 @@ class DecisionLedger:
                         refusal[key] = path.name
                     except (OSError, ValueError, TypeError, AttributeError) as exc:
                         logging.warning("技能报价画面未保存 %s", exc)
+            elif action == "upgrade_reserve" and "upgrade_reserve" not in visit:
+                before, quote, reserve = (_balance(fields.get(k)) for k in ("before", "quote", "reserve"))
+                if (before and quote and reserve and 0 <= before - quote < reserve <= before):
+                    visit["upgrade_reserve"] = dict(before=before, quote=quote, reserve=reserve)
             elif (action == "upgrade_skip" and "upgrade_skip" not in visit
                   and fields.get("reason") in ("balance", "quote")):
                 visit["upgrade_skip"] = dict(reason=fields["reason"], selection=fields.get("selection"),
@@ -438,8 +442,9 @@ def _compact(floors: list[dict], *, all_floors: bool = False) -> list[dict]:
                     visit["skill_refusal"] = shop["skill_refusal"]
                 if shop.get("missing_panel"):
                     visit["missing_panel"] = shop["missing_panel"]
-                if shop.get("upgrade_skip"):
-                    visit["upgrade_skip"] = shop["upgrade_skip"]
+                for key in ("upgrade_skip", "upgrade_reserve"):
+                    if shop.get(key):
+                        visit[key] = shop[key]
                 tracked = 0
                 for action in DEBIT_KINDS:
                     charges = [d["cost"] for d in shop["debits"] if d["kind"] == action]
