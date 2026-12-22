@@ -140,3 +140,52 @@ def test_group_lantern_precedes_other_wheels_only_if_owner_is_known(owner):
     ordered = eb._support_wheel_order({}, live, eb._HEAL_EGO_KEYWORDS, [882., 1530.], lantern=hint)
     assert (ordered[0] == 1530.) == (owner == "group")
     assert eb._support_wheel_order({}, live, eb._SP_EGO_KEYWORDS, [882., 1530.], lantern=hint)[0] == 882.
+
+
+@pytest.mark.parametrize("issue", ["ok", "same_foe", "bad_wave", "bad_source", "unsafe", "stale", "defense", "no_offer"])
+def test_cover_requires_native_preview_for_same_attack_and_an_unopposed_ally(issue):
+    from module.expert.cover import cover_candidate, try_cover
+
+    cols = [dict(is_portrait=True, col_idx=i, cx=x, owner_portrait_cx=x,
+                 verdict="绝对劣势" if i==0 else "favorable") for i,x in enumerate([720.,882.,1044.])]
+    states = [dict(hp=n, sp=35, active_row=1) for n in (51, 298, 40)]
+    if issue == "bad_source":
+        states[1]["hp"] = 119
+    offer = cover_candidate(cols, states, {882.} if issue == "defense" else set())
+    if issue in ("bad_source", "defense"):
+        assert not offer
+        return
+    before = object()
+    targets = [(1600, 400),(1790,400)]
+    moves, calls = [], []
+    def scan():
+        return before if issue=="stale" else object()
+
+    def probe(frame, point):
+        if point == offer.source:
+            return "均势" if issue == "no_offer" else "单方面攻击"
+        if point == targets[1] and issue != "same_foe":
+            return "other"
+        return "patient-and-foe"
+
+    def drag(start, target, check, verify):
+        if not check() or not verify():
+            return False
+        calls.append(target)
+        return True
+    result = try_cover(offer, before, targets, capture=scan, same_board=lambda x: issue != "bad_wave",
+                       move=moves.append, identify=probe, drag=drag,
+                       dominant=lambda frame, foe: issue!="unsafe" and foe=="patient-and-foe")
+    assert (result == "released") == (issue == "ok")
+    assert calls == ([targets[0]] if issue=="ok" else [])
+
+
+@pytest.mark.parametrize("bug", ["ok", "wrong", "partial", "modal", "short"])
+def test_native_cover_panel_rejects_unreadable_prediction_or_enemy(bug):
+    from module.expert.cover import preview_id
+
+    lines = iter(["均势" if bug=="wrong" else "绝对劣势",
+                  "技能效果 绝对劣势" + ("" if bug=="partial" else " 技能效果") + (" 确认" if bug=="modal" else ""),
+                  "技能效果" + ("" if bug=="short" else " 远方袭来的斩击")])
+    out = preview_id(np.zeros((1440, 2560, 3)), lambda _: next(lines), required="绝对劣势")
+    assert bool(out) == (bug=="ok")

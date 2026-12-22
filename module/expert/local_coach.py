@@ -293,6 +293,41 @@ def _enemy_modifiers(summary: dict[str, Any]) -> dict[str, int | float]:
     return result
 
 
+def _wave_facts(review: dict) -> dict:
+    """Accept compact numeric evidence, not inferred wins or arbitrary text from an old segment."""
+    waves = review.get("final_waves")
+    if (review.get("mode") != "endless_15f" or review.get("max_floor") != 15
+            or not isinstance(waves, dict) or not 1 <= len(waves) <= 9):
+        return {}
+    result = {}
+    for name, row in waves.items():
+        if not re.fullmatch(r"[1-9]/[1-9]", name) or name[0] > name[2] or not isinstance(row, dict):
+            return {}
+        fields = ("boards", "slots", "hopeless", "loaded", "favorable", "still_bad", "unknown")
+        if any(type(row.get(k)) is not int or not 0 <= row[k] <= 9999 for k in fields):
+            return {}
+        if (not 0 < row["boards"] <= row["slots"] <= row["boards"] * 12 or row["hopeless"] > row["slots"]
+                or row["loaded"] != row["favorable"] + row["still_bad"] + row["unknown"]
+                or row["loaded"] > row["slots"]):
+            return {}
+        result[name] = {k: row[k] for k in fields}
+        for stat in ("min_hp", "lowest_fielded", "heal_target", "heal_miss"):
+            if type(row.get(stat)) is int and 0 <= row[stat] < 10000:
+                result[name][stat] = row[stat]
+        if isinstance(row.get("cover"), dict):
+            for kind in ("released", "improved"):
+                count = row["cover"].get(kind, 0)
+                if type(count) is int and 0 <= count <= row["boards"]:
+                    result[name]["cover_" + kind] = count
+    return result
+
+
+def _settlement_only(summary: dict) -> bool:
+    receipt = summary.get("recovery")
+    return (summary.get("mode") == "endless_15f" and isinstance(receipt, dict)
+            and receipt.get("settlement_only") is True and not summary.get("battle_events"))
+
+
 def _review_decisions(run: Path, summary: dict[str, Any]) -> list[dict[str, Any]]:
     """The summary has only the last three floors. Use a matching full review for context."""
     path = run / "cycle_review.json"
@@ -307,6 +342,8 @@ def _review_decisions(run: Path, summary: dict[str, Any]) -> list[dict[str, Any]
         rows = review["decisions"]
         if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
             return []
+        if waves := _wave_facts(review):
+            summary["final_waves"] = waves
         return rows
     except (OSError, ValueError, KeyError, TypeError):
         return []
@@ -593,6 +630,13 @@ class LocalCoach:
         kb_snippets: list[dict[str, Any]],
     ) -> list[dict[str, str]]:
         trimmed_summary = _trim_summary(summary)
+        if summary.get("final_waves"):
+            trimmed_summary["final_waves"] = summary["final_waves"]
+        if _settlement_only(summary):
+            trimmed_summary["settlement_only"] = True
+            for key in ("battle_events_count", "battle_deadlines_reached", "telemetry", "battle_total_time",
+                        "battle_events_tail", "health_gate"):
+                trimmed_summary.pop(key, None)
         trimmed_summary.pop("trial_ledger", None)
         trimmed_summary.pop("trial_ledger_count", None)
         if "health_gate" in trimmed_summary:
@@ -639,6 +683,8 @@ class LocalCoach:
             "- battle_deadlines_reached 只统计触发战斗时限的场次。为 0 时明确写战斗慢、无战斗超时。\n"
             "- proactive_heals 仅见于极难战斗，普通战斗的治疗与EGO使用次数未知。商店治疗见 confirmed_shop_debits.party_heal。"
             "未读到的战损保持未知。只用本局生效的敌方苦难名称调整苦难惩罚。\n"
+            "- final_waves 是同局十五层按波汇总。hopeless 是初始绝对劣势槽数，不能推断输拼点次数。"
+            "settlement_only 仅记录结算，不能据此推断开局即止损、未战斗、无超时或整局耗时。\n"
             "- Leave override maps empty {} if no weight adjustment is clearly justified."
         )
 
@@ -725,6 +771,7 @@ class LocalCoach:
             self.last_status = "no_summary"
             return None
 
+        summary.pop("final_waves", None)
         summary.pop("confirmed_shop_debits", None)
         rows = _review_decisions(run_path, summary)
         if rows:
@@ -801,13 +848,20 @@ class LocalCoach:
         self.last_status = "ok"
 
         verified = []
+        for name, row in summary.get("final_waves", {}).items():
+            verified.append(f"- 十五层 {name} 波，绝对劣势 {row['hopeless']}/{row['slots']} 槽，"
+                            f"E.G.O 装填 {row['loaded']}，预测转好 {row['favorable']}，未知 {row['unknown']}。")
+        if _settlement_only(summary):
+            validated["trial_keyword_overrides"] = {}
+            validated["pack_danger_overrides"] = {}
+            verified.append("- 当前段仅领取奖励，既往战斗单独统计，本段不重复调权。")
         if coverage := _casualty_coverage(summary):
             verified.append(f"- 战损观测覆盖 {coverage} 场，无法确认全局阵亡人数。")
         if _unverified_claim(summary, validated):
             validated["trial_keyword_overrides"] = {}
             validated["pack_danger_overrides"] = {}
             verified.append("- 模型判断包含记录不支持的结论，已拦截本轮调权。")
-        if (deadlines := _battle_deadlines(summary)) is not None:
+        if not _settlement_only(summary) and (deadlines := _battle_deadlines(summary)) is not None:
             verified.append(f"- 共 {len(summary['battle_events'])} 场战斗，触发战斗时限 {deadlines} 次。")
         if effects:
             percent = {"体力上限", "造成伤害", "受到伤害", "首领体力上限"}

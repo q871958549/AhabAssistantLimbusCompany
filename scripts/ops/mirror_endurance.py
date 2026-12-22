@@ -124,7 +124,12 @@ def wave_review(events: list[dict]) -> dict:
             seen.add(key)
             part = result.setdefault(f"{mark[0]}/{mark[1]}", dict(
                 boards=0, slots=0, hopeless=0, switched=0, targeted=0, loaded=0, favorable=0,
-                still_bad=0, unknown=0, heal_target=0, heal_miss=0, lowest_fielded=None, min_hp=None))
+                still_bad=0, unknown=0, heal_target=0, heal_miss=0, lowest_fielded=None, min_hp=None, cover={}))
+            if r.get("cover") in ("no_candidate", "ambiguous_targets", "unverified_portraits", "unverified_board",
+                                  "no_spare", "no_patient", "unreadable_target", "ambiguous", "changed",
+                                  "no_advantage", "released", "improved"):
+                tag = r["cover"]
+                part["cover"][tag] = part["cover"].get(tag, 0) + 1
             part["boards"] += 1
             for field in ("slots", "hopeless", "switched", "heal_target", "heal_miss"):
                 part[field] += r.get(field, 0)

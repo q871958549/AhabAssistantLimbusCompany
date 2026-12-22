@@ -329,3 +329,42 @@ def test_settled_card_click_is_a_single_short_press_on_the_same_display(monkeypa
         assert .12 <= calls[0][1] <= .25 and .08 <= calls[1][1]-calls[0][1] < .18
     else:
         assert not calls
+
+
+@pytest.mark.parametrize("mode", ["ready", "weak", "stop", "exception", "window", "desktop", "shift"])
+def test_drag_only_releases_over_enemy_after_verified_preview(monkeypatch, mode):
+    import threading
+
+    from module.automation.input_handlers import AbstractInput, isolated_x11
+
+    h = object.__new__(linux_input.LinuxInput)
+    AbstractInput.__init__(h)
+    stop = threading.Event()
+    h.bind_stop_event(stop)
+    display = [None if mode == "desktop" else ":2"]
+    pos = [(0, 0)]
+    releases = []
+    backend = SimpleNamespace(moveTo=lambda x, y: pos.append((x,y)), position=lambda: pos[-1],
+                              mouseDown=lambda: None, mouseUp=lambda: releases.append(pos[-1]))
+    monkeypatch.setattr(linux_input, "get_isolated_x11_display", lambda: display[0])
+    monkeypatch.setattr(isolated_x11, "get_isolated_x11_backend", lambda _: backend)
+    monkeypatch.setattr(h, "_window_is_ready", lambda: mode != "window")
+    monkeypatch.setattr(h, "pos_offset", lambda x,y: (x,y))
+    monkeypatch.setattr(h, "_clamp_to_active_monitor", lambda x,y: (x,y))
+
+    def preview():
+        if mode == "exception":
+            raise RuntimeError("interrupted")
+        if mode == "stop":
+            stop.set()
+        if mode == "shift":
+            display[0] = ":3"
+        return mode != "weak"
+
+    if mode == "exception":
+        with pytest.raises(RuntimeError):
+            h.mouse_drag_verified((882,1145), (1740,443), lambda: True, preview)
+    else:
+        assert h.mouse_drag_verified((882,1145), (1740,443), lambda: True, preview) == (mode == "ready")
+    assert releases == ([] if mode in ("desktop", "window") else
+                        [(1740,443)] if mode == "ready" else [(882,1145)])

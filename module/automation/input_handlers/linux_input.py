@@ -216,6 +216,43 @@ class LinuxInput(AbstractInput, metaclass=SingletonMeta):
         self.wait_pause()
         return True
 
+    def mouse_drag_verified(self, start: tuple[int, int], target: tuple[int, int], check, preview) -> bool:
+        """Only the isolated server can hold a reversible targeting preview under the input lock."""
+        from .isolated_x11 import get_isolated_x11_backend
+
+        display = get_isolated_x11_display()
+        if not display or self.is_pause or not self._window_is_ready():
+            return False
+        backend = get_isolated_x11_backend(display)
+        origin, end = self.pos_offset(*start), self.pos_offset(*target)
+
+        def safe() -> bool:
+            return (display == get_isolated_x11_display() and self._window_is_ready() and not self.is_pause
+                    and not (self._stop_event and self._stop_event.is_set())
+                    and origin == self.pos_offset(*start) == self._clamp_to_active_monitor(*origin)
+                    and end == self.pos_offset(*target) == self._clamp_to_active_monitor(*end))
+
+        if not safe() or check() is not True or not safe():
+            return False
+        backend.moveTo(*origin)
+        if backend.position() != origin or not safe():
+            return False
+        commit = False
+        try:
+            backend.mouseDown()
+            if not safe():
+                return False
+            backend.moveTo(*end)
+            commit = (backend.position() == end and safe() and preview() is True
+                      and backend.position() == end and safe())
+        finally:
+            try:
+                if not commit:
+                    backend.moveTo(*origin)
+            finally:
+                backend.mouseUp()
+        return commit
+
     def _drag_path(self, plan, settle_duration=0, move_back=True) -> None:
         """移到起点后再按下；途中失败也释放已按下的按钮。"""
         if not self._window_is_ready() or not plan:

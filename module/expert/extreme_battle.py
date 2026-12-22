@@ -528,6 +528,7 @@ def _classify_ribbon_at_cx_bgr(
     *,
     strict: bool = False,
     expected_row: int | None = None,
+    unopposed_only: bool = False,
 ) -> str:
     """精确去斜裁剪并识别单个技能列（含上下排）的拼点标签，修复『绝』字误判与上排偏心漏检。"""
     if (
@@ -624,6 +625,10 @@ def _classify_ribbon_at_cx_bgr(
             strip, crimson = ext[:2]
             channel = cv2.cvtColor(strip[:, :, 2], cv2.COLOR_GRAY2BGR)
             text = _default_ocr_text(_pad_for_ocr(channel), ocr_fn=ocr_fn).replace(" ", "")
+            if unopposed_only:
+                if text.strip() == "单方面攻击":
+                    return "单方面攻击"
+                continue
             if "劣" in text:
                 return "绝对劣势" if "绝" in text else "劣势"
             if any(word in text for word in ("优势", "均势", "单方面攻击")):
@@ -3426,6 +3431,89 @@ def _dominant_clash_preview(frame: np.ndarray) -> bool:
     return "绝对优势" in panels and panels.count("技能效果") == 2 and "劣势" not in panels
 
 
+def _probe_cover(frame: np.ndarray, cols: list[dict], states: list[dict], blocked: set[float],
+                 marker: tuple[str, str], check_deadline: Callable) -> tuple[str, float | None, np.ndarray | None]:
+    """F15 only. Compare real clash previews before and during one reversible isolated drag."""
+    from module.expert.cover import cover_candidate, preview_id, try_cover
+    from module.expert.screen_state import detect_battle_detail_drawer_bgr, trial_status_layout
+    from module.platform_compat import get_isolated_x11_display
+
+    offer = cover_candidate(cols, states, blocked)
+    display = get_isolated_x11_display()
+    drag = getattr(auto, "mouse_drag_verified", None)
+    if (not offer or not display or not callable(drag) or frame.shape != (1440, 2560, 3)
+            or not all(marker) or _fielded_bar(frame) != (len(cols), len(cols))):
+        return "no_candidate", None, frame
+    targets = _detect_focused_enemy_slots_bgr(frame, 1.)
+    if not 1 <= len(targets) <= 3:
+        return "ambiguous_targets", None, frame
+    mapping = {round(c["cx"]): c for c in cols}
+    donor = mapping[offer.source[0]]
+    patient = mapping[offer.patient[0]]
+    subjects = _portrait_samples(frame, [patient, donor])
+    if len(subjects) != 2:
+        return "unverified_portraits", None, frame
+
+    def same_board(image: np.ndarray) -> bool:
+        if (image is None or display != get_isolated_x11_display() or image.shape != frame.shape
+                or trial_status_layout(image) or detect_battle_detail_drawer_bgr(image)[0]
+                or _read_wave_turn(image, 1.) != marker or not _selection_buttons(image, 1.)
+                or _fielded_bar(image) != (len(cols), len(cols)) or _is_ego_wheel_open(image)[0]):
+            return False
+        moved = _portrait_moves(subjects, _portrait_samples(image, cols))
+        return all(moved.get(x) == x and not receipts.ego_badge(image, x, 1.) for x in subjects)
+
+    def move(point: tuple[int, int]) -> None:
+        check_deadline()
+        if get_isolated_x11_display() == display:
+            auto.mouse_to_blank(point)
+
+    def capture() -> np.ndarray | None:
+        check_deadline()
+        time.sleep(.18)
+        return _safe_color_screenshot(retries=1)
+
+    def identify(image: np.ndarray, point: tuple[int, int]) -> str | None:
+        # A donor must be attacking unopposed already. Never remove a duel from another ally.
+        if point == offer.source:
+            verdict = _classify_ribbon_at_cx_bgr(image, donor["ribbon_x"], donor["cx"], strict=True,
+                                                  expected_row=int(point[1] == 1025), unopposed_only=True)
+            return verdict if verdict == "单方面攻击" else None
+        if point == offer.patient:
+            if _classify_ribbon_at_cx_bgr(image, patient["ribbon_x"], patient["cx"], strict=True,
+                                          expected_row=int(point[1] == 1025)) != "绝对劣势":
+                return None
+        return preview_id(image, _default_ocr_text, required="绝对劣势")
+
+    def dominant(image: np.ndarray, key: str) -> bool:
+        return preview_id(image, _default_ocr_text, required="绝对优势") == key
+
+    def stable_drag(start: tuple, target: tuple, check: Callable, verify: Callable) -> bool:
+        def offered() -> bool:
+            if not check():
+                return False
+            board = capture()
+            return bool(same_board(board) and _detect_focused_enemy_slots_bgr(board, 1.) == targets
+                        and identify(board, start) == "单方面攻击")
+
+        return drag(start, target, offered, verify)
+
+    try:
+        status = try_cover(offer, frame, targets, capture=capture, same_board=same_board,
+                           move=move, identify=identify, drag=stable_drag, dominant=dominant)
+    finally:
+        if get_isolated_x11_display() == display:
+            auto.mouse_to_blank((340, 110))
+    after = capture()
+    if not same_board(after):
+        return "changed", None, None
+    reserved = donor["cx"] if status == "released" else None
+    if reserved is not None and all(_classify_ribbon_at_cx_bgr(
+            after, c["ribbon_x"], c["cx"], strict=True) == "favorable" for c in (donor, patient)):
+        status = "improved"
+    return status, reserved, after
+
+
 def _lowered_controls(frame, scale):
     gear = _detect_orange_gear_center(frame, scale)
     return bool(gear and 1790 <= gear[0] / scale <= 1950 and 1190 <= gear[1] / scale <= 1310)
@@ -3822,6 +3910,8 @@ def run_extreme_battle(
     same_game_turn_streak = 0
     submit_failed_streak = 0
     pending_recorded = False
+    cover_samples: set[tuple] = set()
+    cover_checks: set[tuple] = set()
     ended_cleanly = False
     retry_sent = False
     retry_confirmed = False
@@ -4580,6 +4670,49 @@ def run_extreme_battle(
             if summary.floor == 15:
                 observation.update(min_hp=turn_min_hp, heal_threshold=eff_heal_hp,
                                    fielded=sum(bool(c.get("is_portrait")) for c in cols))
+
+        if (summary.floor == 15 and observation and observation.get("marker") and not adjusted_bar
+                and scale == 1. and turn_budget is not None and not rebuilding_rejected
+                and isinstance(frame, np.ndarray) and wave_str == "2/2"):
+            key = (observed_turns.restarts, wave_str, game_turn_str)
+            if key not in cover_checks and bad_cols and not rose_gimmick_active:
+                cover_checks.add(key)
+                if (len(cover_samples) < 2 and getattr(cfg, "experimental_record_keyframes", False)
+                        and callable(getattr(advisor, "record_stage", None))):
+                    from PIL import Image
+
+                    cover_samples.add(key)
+                    try:
+                        advisor.record_stage("final_wave_assignment", dict(wave=wave_str, turn=game_turn_str,
+                                             fielded=active_portraits, bad=len(bad_cols)),
+                                             screenshot=Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)))
+                    except OSError as exc:
+                        log.warning(f"末波预览未能保存，继续当前战斗 {exc}")
+                if (len(bad_cols) >= 2 and turn_min_hp is not None and 0 < turn_min_hp <= 145
+                        and callable(getattr(controller, "check", None))):
+                    def guard_preview() -> None:
+                        check_deadline()
+                        controller.check()
+
+                    guard_preview()
+                    status, donor, fresh = _probe_cover(frame, cols, slot_states, inactive,
+                                                        (wave_str, game_turn_str), guard_preview)
+                    observation["cover"] = status
+                    if fresh is None:
+                        continue
+                    if fresh is not frame:
+                        frame = fresh
+                        cols, bad_cols, slot_states, turn_min_hp, hopeless_count = _active_columns_info(
+                            frame, scan_vitals=True)
+                        if ([(c["col_idx"], c["cx"], c["owner_portrait_cx"]) for c in cols]
+                                != [(i, c["cx"], c["owner_portrait_cx"]) for i, c in col_lookup.items()]):
+                            continue
+                        col_lookup = {c["col_idx"]: c for c in cols}
+                        if donor is not None:
+                            inactive.add(donor)
+                        for c, s in zip(cols, slot_states):
+                            if c["owner_portrait_cx"] in inactive:
+                                s.update(has_heal_ego=False, has_sp_ego=False, can_defense=False)
 
         def _try_proactive_ego(start_portrait_x: float, keywords: tuple[str, ...], counter_attr: str) -> None:
             nonlocal last_proactive_turn, last_heal_portrait_x, proactive_used

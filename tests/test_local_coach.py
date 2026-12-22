@@ -541,3 +541,36 @@ def test_unverified_free_refresh_does_not_invent_a_charge_or_hide_verified_charg
     totals = _confirmed_debits([dict(floor=1, shops=[shop])])
     assert "normal_refresh" not in totals and shop["unconfirmed"] >= 1
     assert sum(d["spent"] for d in totals.values()) == (1400 if fault == "ok" else 0)
+
+
+@pytest.mark.parametrize("fault", ["none", "wrong_run", "unknown", "bad_sum", "other", "negative"])
+def test_settlement_only_uses_validated_wave_facts_and_cannot_adjust_weights(tmp_path, fault):
+    run = tmp_path / "run_20261222_091254"
+    run.mkdir()
+    common = dict(team=3, mode="endless_15f", outcome="hopeless_settled", max_floor=15, elapsed_sec=24.59)
+    summary = dict(common, recovery=dict(settlement_only=True), battle_events=[],
+                   telemetry=dict(battles_count=0), trial_ledger=dict(offense_level=87))
+    (run / "cycle_summary.json").write_text(json.dumps(summary))
+    sample = dict(boards=4, slots=23, hopeless=11, loaded=2, favorable=0, still_bad=0, unknown=2)
+    report = dict(common, run=run.name, decisions=[], final_waves={"2/2": sample}, final_restarts=3)
+    if fault == "wrong_run":
+        report["run"] = "other"
+    if fault == "unknown":
+        sample["slots"] = True
+    if fault == "bad_sum":
+        sample["favorable"] = 2
+    if fault == "other":
+        report["team"] = 2
+    if fault == "negative":
+        sample["hopeless"] = -1
+    (run / "cycle_review.json").write_text(json.dumps(report))
+    client = _FakeClient(json.dumps(dict(diagnosis="猜测", pack_danger_overrides={"其他": 6},
+                                        trial_keyword_overrides={"攻击等级": 6})))
+    coach = LocalCoach(client=client, memory_dir=tmp_path / "memory", kb=False)
+    result = coach.postmortem(run, dry_run=True)
+    prompt = client.calls[0]["messages"][1]["content"]
+    evidence = json.loads(prompt.split("Run summary:\n")[1].split("\n\n")[0])
+    assert evidence["settlement_only"] is True and "battle_events_count" not in evidence
+    assert ("final_waves" in evidence) == (fault == "none")
+    assert result["trial_keyword_overrides"] == result["pack_danger_overrides"] == {}
+    assert ("11/23" in str(result["verified_notes"])) == (fault == "none")

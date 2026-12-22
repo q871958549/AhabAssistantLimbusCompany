@@ -84,6 +84,10 @@ class AbstractInput:
         """
         raise InterruptedError(f"未实现的输入方法 {self.__class__.__name__}.mouse_click")
 
+    def mouse_drag_verified(self, start: tuple[int, int], target: tuple[int, int], check, preview) -> bool:
+        """Optional reversible preview. Unsupported backends never start a drag."""
+        return False
+
     def mouse_click_settled(self, x: int, y: int) -> bool:
         """移至目标，等待悬停生效后短按一次。默认沿用已有点击方式。"""
         return self.mouse_click(x, y)
