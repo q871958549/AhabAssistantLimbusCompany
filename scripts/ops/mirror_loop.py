@@ -962,8 +962,8 @@ def _handle_analyzing(state: dict, now: float) -> str:
     return "ANALYZING"
 
 
-def _retry_refused_shop(state: dict, summary: dict, games: list[int]) -> bool:
-    """A lobby is not proof of an empty dungeon. Bind the child to the exact rejected purchase."""
+def _retry_reviewed_stop(state: dict, summary: dict, games: list[int], *, pack: bool) -> bool:
+    """Bind a formerly rejected checkpoint to the reviewed shop or unfinished pack page."""
     from scripts.ops import autoheal
     from scripts.ops import mirror_recovery as recovery
     from scripts.ops.inspect_screen import _managed_probe_display
@@ -971,7 +971,7 @@ def _retry_refused_shop(state: dict, summary: dict, games: list[int]) -> bool:
     source = Path(state.get("run_dir") or "")
     mist = (summary.get("outcome") == recovery.FUSION_STOP
             and summary.get("max_floor") == 4 and summary.get("team") == 3)
-    if ((not mist and summary.get("outcome") != recovery.SKILL_REFUSAL) or source.parent != LOOP_DIR or source.is_symlink()
+    if ((not pack and not mist and summary.get("outcome") != recovery.SKILL_REFUSAL) or source.parent != LOOP_DIR or source.is_symlink()
             or not re.fullmatch(r"run_[0-9]{8}_[0-9]{6}", source.name) or state.get("recover_from")
             or len(games) != 1 or not game_in_loop_scope(games)):
         return False
@@ -999,11 +999,25 @@ def _retry_refused_shop(state: dict, summary: dict, games: list[int]) -> bool:
             return False
         info = recovery.checkpoint(source, "endless_15f", review.read_json(source / "cycle_summary.json").get("team"), "full_3")
         if (info.get("source") != source.name or info.get("floor") != summary["max_floor"]
-                or info.get("last_scene") != "shop" or info.get("skip_skill_floor") != info["floor"]
+                or (not pack and (info.get("last_scene") != "shop" or info.get("skip_skill_floor") != info["floor"]))
                 or info.get("attempt") != 1 or info.get("paused_quote")
                 or wd.scan_procs() != ([], games) or _managed_probe_display() != display):
             return False
-        if mist:
+        if pack:
+            from tempfile import TemporaryDirectory
+
+            from scripts.ops import daily_schedule, mirror_pack_cutoff
+
+            review_data = review.read_json(source / "cycle_review.json")
+            if ("pack_left" not in info or (daily_schedule.enabled() and daily_schedule.DailyPlan().status() == "pending")
+                    or review_data.get("run") != source.name or not isinstance(review_data.get("review"), list)
+                    or any(review_data.get(k) != summary[k] for k in ("mode", "outcome", "team", "max_floor"))):
+                return False
+            with TemporaryDirectory(prefix="aalc-pack-check-") as folder:
+                screen, rc = recovery.inspect_screen(display=display, save_path=Path(folder) / "pack.png")
+                if rc or not mirror_pack_cutoff.verify(source, info, screen, display):
+                    return False
+        elif mist:
             if (info.get("mist_receipt") is not True or info.get("fusion_stop") is not True
                     or not 0 <= time.time() - info["pause_at"] <= 1800
                     or not recovery.pending_mist_ready(source, info, display)):
@@ -1071,8 +1085,10 @@ def _autoheal_stall(state: dict, now: float) -> bool:
     shops = (recovery.SKILL_REFUSAL, recovery.FUSION_STOP)
     shop = (summary.get("outcome") in shops
             or str(state.get("previous_issue") or "").startswith(tuple(k + ":F" for k in shops)))
-    original = load_state() if shop else None
-    if shop and (state != original or state.get("phase") != "STALLED"):
+    pack = (state.get("previous_issue") == "timeout:F15" and summary.get("outcome") == "timeout"
+            and state.get("wait_reason") == "中断记录、楼层或队伍不匹配")
+    original = load_state() if shop or pack else None
+    if (shop or pack) and (state != original or state.get("phase") != "STALLED"):
         return False
     runners, games = wd.scan_procs()
     from scripts.ops import mirror_victory
@@ -1097,16 +1113,16 @@ def _autoheal_stall(state: dict, now: float) -> bool:
     rec = autoheal.stall_record(state, now)
     in_scope = bool(games) and game_in_loop_scope(games)
     reason = str(state.get("wait_reason") or "")
-    if shop:
+    if shop or pack:
         # Respect the normal limits before doing any OCR. An unresolved fusion
         # needs its own panel, and must never fall through to a fresh lobby run.
         action = autoheal.stall_action(rec, now=now, runners=runners, games=games, in_scope=in_scope,
                                        scene=None, danger=[], wait_reason=reason)
         if action != "wait":
             if (action != "farm" and rec.get("attempts", 0) < autoheal.STALL_DAILY_LIMIT
-                    and _retry_refused_shop(state, summary, games)):
-                # The receipt has its own checked surface. It cannot start a fresh dungeon.
-                action = ("proceed" if summary.get("outcome") == recovery.FUSION_STOP else
+                    and _retry_reviewed_stop(state, summary, games, pack=pack)):
+                # Each route has its own checked surface. It cannot start a fresh dungeon.
+                action = ("proceed" if pack or summary.get("outcome") == recovery.FUSION_STOP else
                           autoheal.stall_action(rec, now=now, runners=runners, games=games, in_scope=in_scope,
                                                 scene="lobby", danger=[], wait_reason=reason))
                 if action == "proceed":
@@ -1115,7 +1131,7 @@ def _autoheal_stall(state: dict, now: float) -> bool:
                 action = "escalate"
         if load_state() != original:
             return False
-        scene = "商店续局证据不足"
+        scene = "选包续局证据不足" if pack else "商店续局证据不足"
     else:
         scene, danger = autoheal.probe(":2" if in_scope else ":0") if games and not runners else (None, [])
         action = autoheal.stall_action(rec, now=now, runners=runners, games=games,

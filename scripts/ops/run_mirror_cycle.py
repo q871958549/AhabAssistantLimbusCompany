@@ -1205,14 +1205,24 @@ def _run_cycle(args: argparse.Namespace) -> int:
     elif args.recover_from:
         resume = recovery.checkpoint(args.recover_from, args.mode, args.team, args.starlight_preset)
         args.start_floor = resume["floor"]
-        map_check = resume.get("timeout_shop_slots") or resume.get("farm_quote_hashes")
+        pack_stop = "pack_left" in resume
+        map_check = resume.get("timeout_shop_slots") or resume.get("farm_quote_hashes") or pack_stop
         initial, rc = recovery.inspect_screen(display=args.display, no_save=not map_check, quiet=False,
                                               save_path=out_dir / "recover_initial.png" if map_check else None)
         if rc:
             raise recovery.RecoveryDenied("续局前无法读取画面")
         from scripts.ops import mirror_victory
 
-        if mirror_victory.matches(args.recover_from, resume, initial, args.display, time.time()):
+        if pack_stop:
+            from scripts.ops import mirror_pack_cutoff
+
+            if (recovery._previous_run(out_dir) != args.recover_from
+                    or resume["modules_before"] < args.min_modules
+                    or not mirror_pack_cutoff.verify(args.recover_from, resume, initial, args.display)):
+                raise recovery.RecoveryDenied("十五层选包与中断时不一致，保留现场")
+            args.resume_in_place = True
+            modules_before = resume["modules_before"]
+        elif mirror_victory.matches(args.recover_from, resume, initial, args.display, time.time()):
             args.resume_in_place = True
             modules_before = resume["modules_before"]
             resume["final_victory"] = True
@@ -1337,6 +1347,13 @@ def _run_cycle(args: argparse.Namespace) -> int:
         # 不走 _ensure_in_lobby()，避免把副本进度踢回大厅。
         if stop_only:
             _emit("[HopelessSettle] 仅核验原局止损条件，不启用常规续局")
+        elif resume and "pack_left" in resume:
+            if (not mirror_pack_cutoff.same_panel(args.recover_from / "unverified_after.png", shot_resume)
+                    or game != recovery.current_game_start()
+                    or recovery.checkpoint(args.recover_from, args.mode, args.team, args.starlight_preset) != resume):
+                raise recovery.RecoveryDenied("接回前主题卡包、游戏或存档已变化")
+            recovery.record_resume(resume, out_dir, "theme_pack")
+            _emit(f"[RECOVERY] 核实十五层原选包页面，剩余刷新 {resume['pack_left']}/5")
         elif resume and resume.get("final_victory"):
             _emit("[RECOVERY] 末波超时后出现战斗胜利，跳过暂停菜单，需再次核验")
         elif resume and resume.get("defeat_retry"):
@@ -1563,7 +1580,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
             advisor_source = resume["source"]
             _emit(f"[RECOVERY] restored advisor history from {advisor_source}")
         elif (resume.get("fusion_stop") or resume.get("hollow_restart") or resume.get("defeat_retry")
-              or resume.get("final_victory")):
+              or resume.get("final_victory") or "pack_left" in resume):
             raise recovery.RecoveryDenied("中断后无法恢复原局账本，停止操作")
         if resume.get("hollow_controls"):
             if not advisor_source:

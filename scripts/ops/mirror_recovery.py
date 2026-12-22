@@ -737,6 +737,13 @@ def _last_unlabelled_turn(source, saved, heartbeat, event, marker):
 
 def _checkpoint_from(source, mode, team, preset, s, h):
     floor = h.get("floor")
+    pack_left = None
+    if floor == 14 and s.get("max_floor") == 15 and s.get("outcome") == "timeout":
+        from scripts.ops.mirror_pack_cutoff import pending
+
+        pack_left = pending(source, s, h)
+        if pack_left is not None:
+            floor = 15
     origin = {}
     watchdog = s.get("outcome") == "stuck_stale_heartbeat"
     shop_stop = watchdog and h.get("scene") == "shop"
@@ -862,6 +869,7 @@ def _checkpoint_from(source, mode, team, preset, s, h):
                   and 0 <= s["interrupted_at"] - h["last_progress_at"] <= 180)
     return dict(
         source=source.name,
+        **({"pack_left": pack_left} if pack_left is not None else {}),
         **({"submitted_turn_only": partial} if partial else {}),
         **({"cycle_playback": True} if transition else {}),
         **({"pending_retry": True} if pending_retry else {}),
@@ -922,7 +930,7 @@ def restore_advisor(advisor, source: Path, out_dir: Path, info: dict) -> bool:
     """Carry the advisor's observations only after an independently verified save landing."""
     times = [info.get(k) for k in ("started_at", "last_progress_at", "confirmed_at")]
     if (source == out_dir or source.parent != out_dir.parent or source.name != info.get("source")
-            or info.get("resumed_scene") not in {"shop", "battle", "mirror_map", "event"}
+            or info.get("resumed_scene") not in {"shop", "battle", "mirror_map", "event", "theme_pack"}
             or type(info.get("entry_starlight")) is not int or info["entry_starlight"] < 0
             or not all(type(t) in (int, float) and math.isfinite(t) and t > 0 for t in times)
             or not times[0] <= times[1] <= times[2]
@@ -936,7 +944,9 @@ def restore_advisor(advisor, source: Path, out_dir: Path, info: dict) -> bool:
         expected = _checkpoint_from(source, info["mode"], info["team"], info["preset"], saved, heartbeat)
     except (RecoveryDenied, KeyError, TypeError, AttributeError):
         return False
-    if any(info.get(key) != value for key, value in expected.items()):
+    if (("pack_left" in expected) != (info.get("resumed_scene") == "theme_pack")
+            or ("pack_left" in info) != ("pack_left" in expected)
+            or any(info.get(key) != value for key, value in expected.items())):
         return False
     if not _restore_history(advisor, saved):
         return False
