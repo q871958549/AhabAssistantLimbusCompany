@@ -6723,7 +6723,8 @@ def test_last_shop_verified_52_only_releases_the_next_card(monkeypatch, tmp_path
 @pytest.mark.parametrize("case", [
     "paid", "short", "unchanged", "missing", "unpriced", "free", "faded", "hover", "delayed",
     "static", "hidden", "modal", "lost", "wrong_size", "missing_after", "free_not_free", "reverted",
-    "press_refused", "deadline", "popup", "panel", "over_budget",
+    "press_refused", "deadline", "popup", "panel", "over_budget", "paid_reverted",
+    "info_first", "info_final", "info_free", "hidden_late", "info_before", "new_connection",
 ])
 def test_managed_normal_refresh_requires_a_verified_shelf_before_next_action(monkeypatch, tmp_path, noir, case):
     """F11 kept 1342 after both a 42 and a 52 quote. An animation alone cannot authorize the next roll."""
@@ -6746,10 +6747,14 @@ def test_managed_normal_refresh_requires_a_verified_shelf_before_next_action(mon
     later.paste((95, 65, 40), (470, 172, 580, 284))
     if case != "hover":
         later.paste((88, 90, 50), (690, 180, 850, 270))
+    if case == "info_before":
+        first.paste(100, (150, 256, 250, 348))
     auto.screenshot = first
     button = (1912, 243)
     auto.find_map["mirror/shop/refresh_assets.png"] = [button]
-    price = {"over_budget": 501, "paid": 42, "unchanged": 42, "short": 42, "unpriced": None, "missing": 42}.get(case, 0)
+    price = {"over_budget": 501, "paid": 42, "paid_reverted": 42, "unchanged": 42, "short": 42, "unpriced": None, "missing": 42}.get(case, 0)
+    if case in ("info_first", "info_final", "new_connection"):
+        price = 42
     amounts = [start]
     clicks, replacements, samples = [], [], []
     monkeypatch.setattr(shop, "_get_cost", lambda **kw: amounts[-1])
@@ -6776,10 +6781,16 @@ def test_managed_normal_refresh_requires_a_verified_shelf_before_next_action(mon
             amounts.append(amounts[-1] - 52)
             auto.screenshot = first.copy()
             return True
-        amounts.append(start - {"short": 41, "paid": 42, "free_not_free": 42}.get(case, 0))
+        amounts.append(start - {"short": 41, "paid": 42, "paid_reverted": 42, "free_not_free": 42}.get(case, 0))
+        if case in ("info_first", "info_final", "new_connection"):
+            amounts[-1] = start - 42
+        if case in ("info_first", "info_free"):
+            later.paste(100, (150, 256, 250, 348))
+        if case == "new_connection":
+            auto.find_map["base/connecting_assets.png"] = [(0, 0)]
         if case in ("hidden", "missing", "modal"):
             auto.find_map["mirror/shop/shop_coins_assets.png"] = []
-        if case in ("delayed", "static", "modal"):
+        if case in ("delayed", "static", "modal", "hidden_late"):
             auto.screenshot = first.copy()
         elif case == "faded":
             auto.screenshot = first.point(lambda channel: channel // 2)
@@ -6795,12 +6806,17 @@ def test_managed_normal_refresh_requires_a_verified_shelf_before_next_action(mon
             if case == "missing_after" or case == "lost" and len(samples) > 1:
                 auto.screenshot = None
                 return None
-            if case == "delayed" and len(samples) == 2:
+            if case in ("delayed", "hidden_late") and len(samples) == 2:
+                if case == "hidden_late":
+                    later.paste(100, (150, 256, 250, 348))
                 auto.screenshot = later
         return auto.screenshot
 
     def retry():
-        if len(clicks) == 1 and case == "reverted":
+        if len(clicks) == 1 and case == "info_final":
+            auto.screenshot = later.copy()
+            auto.screenshot.paste(100, (150, 256, 250, 348))
+        if len(clicks) == 1 and case in ("reverted", "paid_reverted"):
             auto.screenshot = first.copy()
         if len(clicks) == 1 and case == "lost":
             auto.screenshot = None
@@ -6812,7 +6828,7 @@ def test_managed_normal_refresh_requires_a_verified_shelf_before_next_action(mon
     shop.buy_gifts()
     visit = book.floors[floor]["shops"][0]
     ok = case in ("free", "delayed", "paid")
-    skipped = case in ("deadline", "over_budget", "unpriced")
+    skipped = case in ("deadline", "over_budget", "unpriced", "info_before")
     assert len(clicks) == (2 if ok else 0 if skipped else 1)
     assert replacements == ([1, 2] if ok else [])
     assert visit.get("free_refreshes", 0) == int(case in ("free", "delayed"))
@@ -6946,3 +6962,151 @@ def test_upgrade_followup_requires_the_last_same_visit_payment(tmp_path, case):
     else:
         assert "upgrade_followup" not in visit
     assert visit["unconfirmed"] == 0
+
+
+@pytest.mark.parametrize("floor, start, price", [(3, 309, 45), (13, 1140, 84)])
+@pytest.mark.parametrize("case", [
+    "late", "early_debit", "stationary", "faded", "hover", "first_conflict", "reverted", "hidden",
+    "wrong_size", "button_moved", "missing", "same_capture", "stale", "pending", "misread",
+    "wrong_quote", "timeout", "after_timeout", "connecting", "previous", "gap", "one_sided",
+    "unchanged", "panel", "late_panel", "retired", "mid_change", "anchor_lost", "dark_overlay", "invalid_size", "reopened",
+])
+def test_delayed_paid_roll_keeps_one_request_and_rechecks_both_frames(monkeypatch, tmp_path, floor, start, price, case):
+    from scripts.ops.mirror_decisions import compact_decisions
+    from scripts.ops.mirror_report import analyze
+
+    mod, shop, auto, *_ = _load_in_shop(monkeypatch)
+    book = _track_shop(shop, auto, tmp_path, start + 100)
+    book.record(1, "shop_close", amount=start + 100)
+    book.record(floor, "shop_open", amount=start + 100 + int(case == "gap"))
+    book.record(floor, "party_heal", before=start+100, after=start, quote=100)
+    if case == "previous":
+        book.record(floor, "purchase", before=start, after=None)
+    shop._decision_floor = floor
+    shop.system, shop.second_system_select = "charge", "tremor"
+    shop.second_system_setting = 1
+    shop.expert_advisor.owned_gifts = []
+    shop.expert_advisor.dual_farm = shop.farm_hard = floor == 3
+    shop.endless_rich_shop = floor == 13
+    shop.max_keyword_refresh, shop.max_normal_refresh = 0, 1
+    shop.skill_replacement = True
+    button = (1912, 243)
+    auto.find_map["mirror/shop/refresh_assets.png"] = [button]
+    auto.screenshot = base = Image.new("L", (2560, 1440), 200)
+    stock = base.copy()
+    stock.paste(75, (1192, 500, 1470, 812))
+    if case != "hover":
+        stock.paste(90, (1814, 495, 2188, 804))
+    if case == "faded":
+        stock = base.point(lambda v: v // 2)
+    tick = [0.]
+    amount = [start]
+    clicks, samples, skills = [], [], []
+
+    def click(x, y):
+        clicks.append((x, y))
+        assert len(clicks) == 1 and clicks[0] == button
+        if case == "timeout":
+            tick[0] = 149.9 if floor == 13 else 89.9
+        return True
+
+    def capture(**kw):
+        if not clicks or skills:
+            return auto.screenshot
+        n = len(samples)
+        image = base.copy() if n == 0 or case == "stationary" else stock.copy()
+        if n == 0:
+            if case == "early_debit":
+                amount[0] = start - price
+            elif case == "first_conflict":
+                amount[0] = start - price + 1
+            if case == "pending":
+                auto.find_map["mirror/shop/purchase_assets.png"] = [(610, 360)]
+            if case == "anchor_lost":
+                auto.find_map["mirror/shop/shop_coins_assets.png"] = []
+        if n > 0 and case == "dark_overlay":
+            image.paste(50, (1780, 172, 2060, 277))
+        if n == 1:
+            if case == "wrong_size":
+                image = image.resize((500, 250))
+            if case == "stale":
+                image = samples[0]
+            if case == "button_moved":
+                auto.find_map["mirror/shop/refresh_assets.png"] = [(2212, 243)]
+            if case == "hidden":
+                auto.find_map["mirror/shop/shop_coins_assets.png"] = []
+            if case == "connecting":
+                auto.find_map["base/connecting_assets.png"] = [(500, 250)]
+            if case == "panel":
+                auto.find_map["mirror/shop/refresh_keyword_confirm_assets.png"] = [(700, 200)]
+            amount[0] = start if case == "unchanged" else start - price + int(case == "wrong_quote")
+        if n == 2:
+            if case == "late_panel":
+                auto.find_map["mirror/shop/purchase_assets.png"] = [(610, 360)]
+            if case == "same_capture":
+                image = samples[1]
+            if case == "reverted":
+                image = base.copy()
+            if case == "mid_change":
+                image.paste(230, (1170, 470, 2220, 834))
+            if case == "one_sided":
+                image.paste(230, (1200, 500, 1460, 790))
+            if case == "missing":
+                image = None
+            if case == "misread":
+                amount[0] -= 1
+            if case in ("retired", "reopened"):
+                book.record(floor, "shop_close", amount=amount[0])
+                if case == "reopened":
+                    book.record(floor, "shop_open", amount=start)
+            if case == "invalid_size":
+                image = image.resize((2559, 1440))
+            if case == "after_timeout":
+                tick[0] = 160.
+        samples.append(image)
+        auto.screenshot = image
+        return image
+
+    def retry():
+        assert not clicks or skills, "the delayed check must never dismiss an overlay or send input"
+        return True
+
+    monkeypatch.setattr(shop, "_get_cost", lambda **kw: amount[0])
+    monkeypatch.setattr(shop, "replacement_skill", lambda: skills.append(len(samples)))
+    monkeypatch.setattr(mod, "_refresh_quote", lambda *args: price)
+    monkeypatch.setattr(mod, "retry", retry)
+    monkeypatch.setattr(mod, "time", SimpleNamespace(monotonic=lambda: tick[0]))
+    monkeypatch.setattr(auto, "mouse_click", click)
+    monkeypatch.setattr(auto, "take_screenshot", capture)
+    shop.buy_gifts()
+    ok = case in ("late", "early_debit")
+    assert clicks == [button]
+    assert skills == ([3] if ok else [])
+    assert 1 <= len(samples) <= 3
+    if case in ("first_conflict", "timeout", "anchor_lost", "gap", "previous", "pending"):
+        assert len(samples) == 1
+    visit = book.floors[floor]["shops"][0]
+    assert sum(d["cost"] for d in visit["debits"]) == 100 + int(ok)*price
+    if case in ("retired", "reopened"):
+        assert visit["returned"]
+        if case == "reopened":
+            new = book.floors[floor]["shops"][-1]
+            assert not new["unconfirmed"] and not new["debits"]
+        return
+    assert visit["unconfirmed"] == int(not ok) + int(case == "previous")
+    book.record(floor, "shop_close", amount=start-price)
+    entries = compact_decisions(tmp_path)
+    compact = entries[-1]["shops"][0]
+    report = analyze(dict(mode="farm_hard" if floor == 3 else "endless_15f", battle_events=[]), entries)
+    if ok:
+        assert compact["normal_refresh"] == dict(count=1, spent=price, delayed=1)
+        assert compact["unattributed_delta"] == 0
+        assert visit["debits"][-1]["selection"]["balances"][-2:] == [start-price] * 2
+        assert any("补读确认" in item for item in report["review"])
+    else:
+        assert "normal_refresh" not in compact
+        assert compact["unattributed_delta"] == -price - int(case == "gap")
+        assert not any("补读确认" in item for item in report["review"])
+        if case != "pending":
+            evidence = compact["unconfirmed_actions"][-1]["refresh_check"]
+            assert evidence["state"] != "confirmed" and len(evidence["balances"]) <= 3

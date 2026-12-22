@@ -226,6 +226,8 @@ class DecisionLedger:
                     key = "free_keyword_refreshes" if action == "keyword_refresh" else "free_refreshes"
                     visit[key] = visit.get(key, 0) + 1
                 elif (before is not None and after is not None and before > after
+                      # A rejected shelf observation cannot be rescued by a matching number.
+                      and not (action == "normal_refresh" and fields.get("shelf_changed") is False)
                       and ((quote is None and action not in RECOVERY_KINDS) or _balance(quote) == before - after)):
                     visit["debits"].append({"kind": action, "before": before, "after": after,
                                             "cost": before - after, "gift": str(fields.get("gift") or "")[:40],
@@ -244,6 +246,8 @@ class DecisionLedger:
                         attempt["quote"] = _balance(quote)
                     if action == "normal_refresh" or (action == "keyword_refresh" and quote == 0):
                         attempt["shelf_changed"] = fields.get("shelf_changed") is True
+                    if action == "normal_refresh" and isinstance(choice, dict) and "balances" in choice:
+                        attempt["refresh_check"] = choice
                     if action == "purchase" and fields.get("gift"):
                         attempt["gift"] = str(fields["gift"])[:40]
                     attempts = visit.setdefault("unconfirmed_actions", [])
@@ -493,6 +497,11 @@ def _compact(floors: list[dict], *, all_floors: bool = False) -> list[dict]:
                     charges = [d["cost"] for d in shop["debits"] if d["kind"] == action]
                     if charges or action in ("purchase", "enhance"):
                         visit[action] = {"count": len(charges), "spent": sum(charges)}
+                        if action == "normal_refresh":
+                            late = sum(d["kind"] == action and isinstance(d.get("selection"), dict)
+                                       and d["selection"].get("state") == "confirmed" for d in shop["debits"])
+                            if late:
+                                visit[action]["delayed"] = late
                         tracked += sum(charges)
                 if visit["returned"] and _balance(visit["entry"]) is not None and _balance(visit["exit"]) is not None:
                     # Positive residuals can include sales. Negative ones do not prove a purchase.

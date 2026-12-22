@@ -263,6 +263,20 @@ def _refresh_panel_visible() -> bool:
                 or auto.find_element("mirror/shop/refresh_keyword_confirm_assets.png", model="clam"))
 
 
+def _visible_roll_shelf(shot: Image.Image | None, scale: float) -> bool:
+    """The refresh icon still matches behind an E.G.O info panel. The currency emblem dims."""
+    if (shot is None or shot is not auto.screenshot or _refresh_panel_visible()
+            or auto.find_element("base/connecting_assets.png", threshold=.74)):
+        return False
+    coin = auto.find_element("mirror/shop/shop_coins_assets.png", model="clam")
+    if not coin or scale <= 0:
+        return False
+    # P95 in the 1440p 68 x 52 coin inset: 201 on the shelf, 100 behind the panel.
+    w, h = 34*scale, 26*scale
+    return (w <= coin[0] <= shot.width-w and h <= coin[1] <= shot.height-h
+            and _is_region_enabled_bright(shot, coin, w, h, p95_threshold=145.))
+
+
 def _normal_shelf_changed(before: Image.Image | None, after: Image.Image | None, *, dual: bool) -> bool:
     """Ignore a hover or fade on a managed shelf. Keep the legacy RGB test for other profiles."""
     if before is None or after is None or before.size != after.size:
@@ -1812,6 +1826,87 @@ class Shop:
 
         return shop_plan(self._decision_floor, self.expert_advisor.owned_gifts, noir=self._noir())
 
+    @staticmethod
+    def _posted_shop_balance(visit: dict) -> int | None:
+        amount = visit.get("entry")
+        for debit in visit.get("debits", []):
+            if type(amount) is not int or debit.get("before") != amount or type(debit.get("after")) is not int:
+                return None
+            if not 0 <= debit["after"] < amount or debit.get("cost") != amount - debit["after"]:
+                return None
+            amount = debit["after"]
+        return amount if type(amount) is int and amount >= 0 else None
+
+    def _late_paid_roll(self, original: Image.Image, first: Image.Image, button: tuple[int, int],
+                        before: int, quote: int, deadline: float) -> dict:
+        """No more input. Confirm the new shelf and its exact charge on two fresh frames."""
+        check = {"state": "ledger", "balances": []}
+        ledger = getattr(getattr(self, "expert_advisor", None), "decision_ledger", None)
+        floor = self._decision_floor
+
+        def current_visit() -> dict | None:
+            visits = getattr(ledger, "floors", {}).get(floor, {}).get("shops", [])
+            if self._decision_floor == floor and visits and visits[-1].get("returned") is False:
+                return visits[-1]
+            return None
+
+        visit = current_visit()
+        if (not visit or visit.get("unconfirmed") != 0 or self._posted_shop_balance(visit) != before
+                or type(quote) is not int or not 0 < quote <= before):
+            return check
+        expected = before - quote
+        samples = []
+        previous = None
+        for step, delay in enumerate((0., .4, .12)):
+            check["state"] = "deadline"
+            if time.monotonic() + delay >= deadline:
+                return check
+            if delay:
+                auto.sleep(delay)
+            shot = auto.take_screenshot() if delay else first
+            if current_visit() is not visit:
+                check["state"] = "retired"
+                return check
+            check["state"] = "frame"
+            if (shot is None or shot is not auto.screenshot or shot.size != original.size
+                    or any(shot is old for old in samples)):
+                return check
+            samples.append(shot)
+            check["state"] = "panel"
+            scale = cfg.set_win_size / 1440
+            if (shot.size != (round(2560*scale), round(1440*scale))
+                    or (step and not _visible_roll_shelf(shot, scale))
+                    or not _is_region_enabled_bright(shot, button, 90*scale, 28*scale, p95_threshold=145.)
+                    or auto.find_element("mirror/shop/refresh_assets.png") != button):
+                return check
+            check["state"] = "balance"
+            # The initial shot passed _visible_roll_shelf at the call site.
+            amount = self._observed_shop_balance()
+            check["balances"].append(amount if type(amount) is int and amount >= 0 else None)
+            if type(amount) is not int or (amount != expected and (step or amount != before)):
+                return check
+            if not step:
+                continue
+            check["state"] = "stock"
+            if not _normal_shelf_changed(original, shot, dual=True):
+                return check
+            # Two different transitions from the old page are not the same new shelf.
+            w, h = shot.size
+            shelf = np.asarray(shot.crop((round(.42*w), round(.30*h), round(.92*w), round(.72*h)))
+                               .convert("L"), dtype=np.int16)
+            if previous is not None:
+                check["state"] = "moving"
+                if any(part.mean() > 2 for part in np.array_split(np.abs(shelf - previous), 2, axis=1)):
+                    return check
+            previous = shelf
+        if current_visit() is not visit:
+            check["state"] = "retired"
+        elif self._posted_shop_balance(visit) != before or visit.get("unconfirmed") != 0:
+            check["state"] = "ledger"
+        else:
+            check["state"] = "confirmed" if time.monotonic() < deadline else "deadline"
+        return check
+
     def _initial_upgrade_balance(self) -> int | None:
         """Only use a fully reconciled open visit as corroboration, never as the price."""
         if not getattr(self, "_upgrade_context", None) or self._upgrade_context.get("special") is not None:
@@ -1820,13 +1915,7 @@ class Shop:
         visits = getattr(ledger, "floors", {}).get(self._decision_floor, {}).get("shops", [])
         if not visits or visits[-1].get("returned") is not False:
             return None
-        amount = visits[-1].get("entry")
-        for debit in visits[-1].get("debits", []):
-            if type(amount) is not int or debit.get("before") != amount or type(debit.get("after")) is not int:
-                return None
-            if not 0 <= debit["after"] < amount or debit.get("cost") != amount - debit["after"]:
-                return None
-            amount = debit["after"]
+        amount = self._posted_shop_balance(visits[-1])
         if type(amount) is int and 1000 <= amount <= 9999:
             # A zero-cost keyword attempt on an unchanged shelf is not a
             # successful refresh. Only allow the exact same balance on both
@@ -2825,7 +2914,7 @@ class Shop:
                 before = auto.screenshot
                 # Leave room for the existing 1.2 s animation and at least one more buying pass.
                 if verify and (before is None or norm_price is None or outer_passes >= max_outer_passes
-                               or time.monotonic() + 1.2 >= shop_deadline or _refresh_panel_visible()):
+                               or time.monotonic() + 1.2 >= shop_deadline or not _visible_roll_shelf(before, scale)):
                     break
                 snapshot = before.copy() if before is not None else None
                 pressed = auto.mouse_click(norm_btn[0], norm_btn[1])
@@ -2834,18 +2923,37 @@ class Shop:
                     break
                 auto.sleep(1.2)
                 after_img = auto.take_screenshot()
-                if verify and (after_img is None or _refresh_panel_visible()):
-                    self._record_debit("normal_refresh", my_remaining_money, None, quote=norm_price)
+                if verify and not _visible_roll_shelf(after_img, scale):
+                    check = {"state": "frame" if after_img is None else "panel", "balances": []}
+                    self._record_debit("normal_refresh", my_remaining_money, None, quote=norm_price,
+                                       selection=check if norm_price else None)
                     break
                 changed = _normal_shelf_changed(snapshot, after_img, dual=verify)
                 # A free roll may still show the original stock. Use one read-only
                 # recheck on a visible shop, never a second click or another charge.
                 if (verify and norm_price == 0 and not changed and after_img is not None
-                        and after_img.size == snapshot.size and time.monotonic() < shop_deadline
-                        and auto.find_element("mirror/shop/shop_coins_assets.png", model="clam")):
+                        and after_img.size == snapshot.size and time.monotonic() + .4 < shop_deadline):
                     auto.sleep(.4)
                     after_img = auto.take_screenshot()
-                    changed = _normal_shelf_changed(snapshot, after_img, dual=True) and not _refresh_panel_visible()
+                    changed = _visible_roll_shelf(after_img, scale) and _normal_shelf_changed(snapshot, after_img, dual=True)
+                if (verify and not changed and norm_price and pressed is True
+                        and after_img is not before and after_img.size == snapshot.size):
+                    # F3: 309 before the roll, 264 at the next upgrade. A later
+                    # amount alone cannot identify the missing 45 or permit another roll.
+                    receipt = self._late_paid_roll(snapshot, after_img, norm_btn, my_remaining_money,
+                                                   norm_price, shop_deadline)
+                    if receipt["state"] == "retired":
+                        break
+                    verified = receipt["state"] == "confirmed"
+                    self._record_debit("normal_refresh", my_remaining_money,
+                                       receipt["balances"][-1] if verified else None, quote=norm_price,
+                                       shelf_changed=verified, selection=receipt)
+                    if not verified:
+                        break
+                    normal_refresh_count += 1
+                    if self.skill_replacement and self.replacement < 3:
+                        self.replacement_skill()
+                    continue
                 if not changed:
                     self._record_debit("normal_refresh", my_remaining_money, None, quote=norm_price)
                     break
@@ -2854,7 +2962,7 @@ class Shop:
                     raise self.RestartGame()
                 if self._decision_floor is not None:
                     # Check the shelf on the same frame as the balance, before any other spend.
-                    visible = auto.screenshot is not None and not (verify and _refresh_panel_visible())
+                    visible = auto.screenshot is not None and (not verify or _visible_roll_shelf(auto.screenshot, scale))
                     if verify:
                         changed = visible and _normal_shelf_changed(snapshot, auto.screenshot, dual=True)
                     after = self._visible_shelf_balance() if visible else None

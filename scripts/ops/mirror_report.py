@@ -310,6 +310,10 @@ def analyze(summary: dict, decisions: list[dict], *, settlement: dict | None = N
         notes.append(f"技能替换未提交，{refusal['reason']}。")
     for row in decisions:
         for index, shop in enumerate(row["shops"], 1):
+            if delayed := (shop.get("normal_refresh") or {}).get("delayed"):
+                notes.append(f"第 {row['floor']} 层第 {index} 次入店，补读确认 {delayed} 次普通刷新，未重复点击。")
+            if any(a.get("refresh_check") for a in shop.get("unconfirmed_actions", [])):
+                notes.append(f"第 {row['floor']} 层第 {index} 次入店，普通刷新未核实新货架和对应扣款，停止刷新。")
             if shop.get("missing_panel"):
                 notes.append(f"第 {row['floor']} 层第 {index} 次入店，两帧未核实购买页，未对该候选提交购买。")
             if hold := shop.get("upgrade_reserve"):
