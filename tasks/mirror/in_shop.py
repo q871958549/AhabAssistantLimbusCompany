@@ -668,11 +668,19 @@ def _compact_first_quote(first: Image.Image, last: Image.Image, balance: int, am
                          left: int, right: int, *, masked=None) -> tuple[int, int | None]:
     """Two stable pre-input headers. This path is never used to read a debit or a second upgrade."""
     reject = (-1, None)
-    if (type(balance) is not int or not 100 <= balance <= 999 or first is last
+    if (type(balance) is not int or not MIN_ENHANCE_COST <= balance <= 999 or first is last
             or any(getattr(f, "size", None) != (2560, 1440) for f in (first, last))
             or len(amounts) not in (3, 4) or amounts[0] != "?"):
         return reject
-    if masked is not None:
+    if balance < 100:
+        # Discounted tier II (90 -> 48). A fourth token is permitted only
+        # when its location proves it is the arrow. No dash or missing field.
+        preview = amounts[2]
+        if (masked is not None or not re.fullmatch(r"[1-9][0-9]", preview)
+                or amounts != ["?", str(balance), preview, "1"] or balance - int(preview) != 42
+                or not _token_over_upgrade_arrow(last, amounts, left, right)):
+            return reject
+    elif masked is not None:
         preview = amounts[1]
         scores = getattr(masked, "scores", None)
         if (amounts != ["?", preview, "7"] or not re.fullmatch(r"[1-9][0-9]{2}", preview)
@@ -693,7 +701,7 @@ def _compact_first_quote(first: Image.Image, last: Image.Image, balance: int, am
     first, last = [f.crop((1800, 130, 2260, 280)).convert("L") for f in (first, last)]
     if first.tobytes() != last.tobytes():
         return reject
-    parts = _positive_upgrade_fields(last, (3, len(preview)))
+    parts = _positive_upgrade_fields(last, (len(str(balance)), len(preview)))
     if not parts:
         return reject
     current, result = parts
@@ -703,7 +711,14 @@ def _compact_first_quote(first: Image.Image, last: Image.Image, balance: int, am
         return reject
     # Read both sides independently on both frames. A missing balance
     # requires three wide current digits and the narrower preview.
-    if masked is not None:
+    if balance < 100:
+        span = result[-1][0] + result[-1][2] - result[0][0]
+        # The two fields in the 1440p receipt span 53 and 55 px.
+        if not (51 <= end - start <= 57 and 51 <= span <= 57
+                and abs(start + result[-1][0] + result[-1][2] - 567) <= 4):
+            return reject
+        layout = ((5, 31, 13), (12, 26, 10))
+    elif masked is not None:
         span = result[-1][0] + result[-1][2] - result[0][0]
         if not (80 <= end - start <= 84 and 63 <= span <= 68):
             return reject
@@ -884,6 +899,10 @@ def _delayed_upgrade_receipt(samples: list[tuple[str, Image.Image | None]], befo
             crops = ((5, 31, 13), (12, 26, 10))
         for shot, (side, margin, pad) in zip((first, second), crops, strict=True):
             current = shot.crop((left-side, margin, right+side, 150-margin))
+            # For the 65 px 113 and 121 strips, stretch contrast before
+            # adding a dark border. Do not retry a conflicting or weak OCR.
+            if 100 <= balance <= 999 and 63 <= right-left <= 65 and 10 <= -shortfall <= 99:
+                current = ImageOps.autocontrast(current)
             if not exact(ImageOps.expand(current, border=pad, fill=0), balance):
                 return None
         return balance
@@ -1687,6 +1706,12 @@ class Shop:
             if not 0 <= debit["after"] < amount or debit.get("cost") != amount - debit["after"]:
                 return None
             amount = debit["after"]
+        if type(amount) is int and MIN_ENHANCE_COST <= amount < 100:
+            # Limited to a newly selected tier-II inventory card after
+            # confirmed spending. Never repeat a prior or pending action.
+            if (self._upgrade_context.get("system") == "charge" and self._upgrade_context.get("tier") == 2
+                    and self._charge_pair() and self.second_system_setting == 1 and visits[-1].get("debits")):
+                return amount
         return amount if type(amount) is int and 100 <= amount <= 999 else None
 
     def ego_gift_to_power_up(self):

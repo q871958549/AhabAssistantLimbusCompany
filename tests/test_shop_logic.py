@@ -5210,6 +5210,7 @@ def test_centered_upgrade_reconciles_the_deduction_not_the_next_price(monkeypatc
 
 @pytest.mark.parametrize("balance,cost,dimensions", [
     (111, 35, [(109, 114), (99, 118)]),
+    (113, 42, [(105, 114), (103, 104)]),
     (114, 50, [(106, 114), (104, 104)]),
     (122, 60, [(126, 138), (138, 162)]),
     (127, 60, [(123, 138), (135, 162)]),
@@ -5241,6 +5242,7 @@ def test_narrow_upgrade_receipt_requires_both_independent_readings(monkeypatch, 
 
     coin, left, arrow, right = {
         111: (119, [(206, 15), (226, 15), (246, 15)], 278, [(314, 25), (343, 16)]),
+        113: (109, [(196, 15), (217, 14), (239, 22)], 278, [(314, 25), (345, 24)]),
         114: (114, [(201, 15), (221, 15), (244, 23)], 283, [(318, 15), (340, 24)]),
         122: (119, [(206, 15), (228, 24), (259, 23)], 298, [(335, 24)]),
         127: (123, [(211, 14), (233, 23), (261, 23)], 298, [(333, 24)]),
@@ -5266,6 +5268,10 @@ def test_narrow_upgrade_receipt_requires_both_independent_readings(monkeypatch, 
 
     def read(crop):
         reads.append(crop.size)
+        # The narrow 113 needs contrast before padding. The wider 114 is
+        # already reliable on the original crop and must not be normalized.
+        if balance in (113, 114):
+            assert crop.getextrema()[1] == (255 if balance == 113 else 113)
         text = str(balance+1 if issue == "conflict" and len(reads) == 2 else balance)
         return SimpleNamespace(txts=(text,), scores=(.979 if issue == "weak" else .995,))
 
@@ -5923,3 +5929,98 @@ def test_upgrade_omitted_current_needs_the_arrow_ledger_and_both_prices(monkeypa
     if case == "ok":
         assert reads == [(118, 114), (100, 114), (126, 118), (108, 118)]
     assert not clicks and not actions
+
+
+@pytest.mark.parametrize("case", [
+    "ok", "farm", "wrong_token", "shift", "spoof", "untracked", "stale", "broken", "open", "closed", "missing",
+    "low", "preview", "weak", "price", "wrong_tier", "special", "not_charge", "duplicate", "wrong_balance",
+    "after_debit", "no_confirm", "not_paid", "cannot_pay", "dirty", "no_arrow", "moved",
+])
+def test_two_digit_upgrade_offers_require_fresh_selection_and_continuous_funds(monkeypatch, tmp_path, case):
+    mod, shop, auto, clicks, actions, _ = _load_in_shop(monkeypatch)
+    _managed_farm(shop, 1, [])
+    book = _track_shop(shop, auto, tmp_path, 174)
+    shop.expert_advisor.dual_farm = case == "farm"
+    if case != "farm":
+        shop.endless_rich_shop, shop.farm_hard = True, False
+        shop.system, shop.second_system_select = "charge", "tremor"
+    balance = 74 if case == "low" else 90
+    selection = dict(system="charge", tier=2, special=None)
+    if case != "untracked":
+        book.record(1, "enhance", before=173 if case == "broken" else 174, after=balance,
+                    quote=(173 if case == "broken" else 174)-balance, selection=selection)
+    if case == "dirty":
+        book.record(1, "purchase", before=balance, after=None, gift="护腕")
+    if case == "closed":
+        book.record(1, "shop_close", amount=balance)
+    shop._upgrade_context = dict(selection)
+    if case == "wrong_tier":
+        shop._upgrade_context["tier"] = 3
+    if case == "special":
+        shop._upgrade_context["special"] = "opening"
+    if case == "not_charge":
+        shop._upgrade_context["system"] = "tremor"
+
+    frame = np.full((1440, 2560), 15, np.uint8)
+    band = frame[130:280, 1800:2260]
+    band[39:111, 114:186] = 188
+    band[45:105, 120:180] = 20
+    if case != "no_arrow":
+        for i in range(21):
+            band[65+i, 273:294-2*abs(i-10)] = 188
+    for x, width, value in [(203, 23, 110), (233, 23, 110), (309, 24, 185), (340, 24, 185)]:
+        band[49:102, x:x+width] = value
+    if case == "shift":
+        band[:] = np.roll(band, 12, axis=1)
+    first = Image.fromarray(frame)
+    last = first if case == "stale" else first.copy()
+    if case == "moved":
+        last.putpixel((2004, 192), 51)
+    auto.screenshot = first
+    auto.screenshots_queue = [first, last, last.copy(), last.copy(), last.copy()]
+    auto.find_map["mirror/shop/sort_button_assets.png"] = [None if case == "missing" else (610, 115)]
+    auto.find_map["mirror/shop/power_up_assets.png"] = [(1609, 1171)]
+    confirm = (900, 840)
+    auto.find_map["mirror/shop/power_up_confirm_assets.png"] = (
+        [confirm] if case == "open" else [None, None if case == "no_confirm" else confirm, None])
+    auto.ocr_texts = ["?", str(balance if case != "wrong_balance" else 91),
+                      str(balance - (41 if case == "price" else 42)), "2" if case == "wrong_token" else "1"]
+    if case == "duplicate":
+        auto.ocr_texts.append("1")
+    boxes = np.zeros((4, 4, 2))
+    boxes[-1] = [[237, 34], [267, 34], [267, 66], [238, 67]]
+    if case == "spoof":
+        boxes[-1, :, 0] += 45
+    readings = []
+
+    def read(image):
+        if image.size == (418, 106):
+            return SimpleNamespace(txts=auto.ocr_texts, boxes=boxes)
+        readings.append(image.size)
+        word = "90" if len(readings) % 2 else "48"
+        if case == "preview" and len(readings) == 4:
+            word = "49"
+        return SimpleNamespace(txts=[word], scores=[.979 if case == "weak" else .999])
+
+    monkeypatch.setattr(mod.ocr, "run", read)
+    monkeypatch.setattr(mod, "_is_selected_gift_maxed", lambda: False)
+    monkeypatch.setattr(mod, "_is_region_enabled_bright", lambda *a, **kw: True)
+    monkeypatch.setattr(mod, "_is_button_unaffordable", lambda *a, **kw: case == "cannot_pay")
+    monkeypatch.setattr(mod, "retry", lambda: True)
+    monkeypatch.setattr(shop, "_read_cost_quiet", lambda **kw: -1)
+    monkeypatch.setattr(shop, "_upgrade_balance_after", lambda: (90 if case == "not_paid" else 48, "read"))
+    if case == "after_debit":
+        assert mod._upgrade_header(last) == (-1, None)
+        return
+    shop.ego_gift_to_power_up()
+    accepted = case in ("ok", "farm")
+    expected = [(1609, 1171), confirm] if accepted or case == "not_paid" else []
+    if case == "no_confirm":
+        expected = [(1609, 1171)]
+    assert clicks == expected and not actions
+    debits = book.floors[1]["shops"][0]["debits"]
+    fresh = [v for v in debits if v["before"] == 90]
+    assert [v["cost"] for v in fresh] == ([42] if accepted else [])
+    if accepted:
+        assert len(readings) == 4
+        assert fresh[0]["after"] == 48
