@@ -344,9 +344,14 @@ def start_for_starlight(state, summary):
     return True
 
 
-def _return_to_push(summary, stamp, *, verified_by_child=False, clear_balance=None, debit_balance=None):
+def _return_to_push(summary, stamp, *, verified_by_child=False, clear_balance=None, debit_balance=None,
+                    settled_balance=None):
     """A separate, locked check for an already empty entrance. Never resume a save here."""
     after_clear = clear_balance is not None
+    if settled_balance is not None and (
+            not verified_by_child or not isinstance(summary, recovery._SettledLoss)
+            or after_clear or debit_balance is not None or type(settled_balance) is not int or settled_balance < 1100):
+        return 0
     if after_clear and (not verified_by_child or type(clear_balance) is not int or clear_balance < 1100
                         or not push_clear_candidate(summary)):
         return 0
@@ -372,7 +377,7 @@ def _return_to_push(summary, stamp, *, verified_by_child=False, clear_balance=No
                                                     debit_balance=debit_balance)
         except recovery.RecoveryDenied:
             return 0
-        if balance != (debit_balance or clear_balance or summary["entry_starlight"]):
+        if balance != (settled_balance or debit_balance or clear_balance or summary["entry_starlight"]):
             return 0
     if (not still_authorized(stamp) or loop.wd.scan_procs() != ([], games)
             or (daily_schedule.enabled() and daily_schedule.DailyPlan().status() == "pending")):
@@ -528,7 +533,8 @@ def follow(run_dir, stamp):
         s = finished_child(run_dir, runner)
         if (after_push or debit_balance is not None) and not s:
             ready = read_json(run_dir / "push_ready.json")
-            expected = ready.get("balance") if after_clear else (debit_balance or summary["entry_starlight"])
+            settled = isinstance(summary, recovery._SettledLoss)
+            expected = ready.get("balance") if after_clear or settled else (debit_balance or summary["entry_starlight"])
             if (runner.returncode != 0 or type(expected) is not int or expected < 1100
                     or ready != {"source": source.name, "balance": expected}
                     or (run_dir / "last_progress.json").exists()):
@@ -538,6 +544,8 @@ def follow(run_dir, stamp):
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 if after_clear:
                     return _return_to_push(summary, stamp, verified_by_child=True, clear_balance=expected)
+                if settled:
+                    return _return_to_push(summary, stamp, verified_by_child=True, settled_balance=expected)
                 if debit_balance is not None:
                     return _return_to_push(summary, stamp, verified_by_child=True, debit_balance=expected)
                 return _return_to_push(summary, stamp, verified_by_child=True)

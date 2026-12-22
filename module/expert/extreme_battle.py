@@ -2959,6 +2959,16 @@ def _evaluate_hopeless_battle_state(
     return None
 
 
+def hopeless_settle(floor, controller, *, marker=None):
+    """Approve a single monitored settlement, never an extra combat dispatch."""
+    from module.expert.last_stand import HopelessSettle
+
+    if 11 <= floor <= 15 and controller is not None:
+        verified = controller.verify(floor, marker)
+        if verified:
+            raise HopelessSettle(floor, verified)
+
+
 def _give_up_hopeless_battle(scale: float) -> bool:
     """毫无胜率时通过 ESC -> 放弃/确认快速退出战斗，交由外层直接结算。"""
     try:
@@ -4073,6 +4083,18 @@ def run_extreme_battle(
             break
 
         summary.turns = turn
+        controller = getattr(advisor, "loss_controller", None)
+        if controller is not None and turn_budget is not None and summary.floor >= 11:
+            from module.expert.last_stand import deaths
+
+            if deaths(frame) and count_fielded_portraits(frame) == 1:
+                check_deadline()
+                hopeless_settle(summary.floor, controller)
+                # A failed verification must not submit from a stale selection.
+                check_deadline()
+                frame = _safe_color_screenshot(retries=1)
+                if frame is None or _detect_screen_phase(frame, scale) != "select":
+                    continue
         eff_pre_streak = max(same_game_turn_streak, submit_failed_streak)
         preserved = getattr(advisor, "resume_assigned_turn", None)
         if preserved and summary.floor == 15:

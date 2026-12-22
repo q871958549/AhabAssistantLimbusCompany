@@ -1838,6 +1838,10 @@ class _DebitedLoss(_VerifiedLoss):
     """In-memory evidence for a stopped, debited run, not a reward receipt."""
 
 
+class _SettledLoss(_DebitedLoss):
+    """Paid loss with an independently verified reward and a matching lobby debit."""
+
+
 class _TrialLoss(_VerifiedLoss):
     """A verified early formation 9 defeat, no debit and an observed lobby."""
 
@@ -1913,6 +1917,14 @@ def recheck_exit_balance(run_dir, summary):
         confirmed_second_floor_loss,
         paid_defeat_candidate,
     )
+
+    if summary.get("outcome") == "hopeless_settled" and summary.get("early_settlement"):
+        from scripts.ops.mirror_stop import confirmed_stop
+
+        game = current_game_start()
+        if game and confirmed_stop(run_dir, summary, game) and current_game_start() == game:
+            return _SettledLoss(summary, game)
+        return summary
 
     if (summary.get("mode") == "endless_15f" and summary.get("outcome") == "hopeless_forfeit_failed"
             and summary.get("modules_before") is None and summary.get("entry_starlight") is None
@@ -2120,6 +2132,10 @@ def check_empty_entrance(summary, screen, *, after_clear=False, debit_balance=No
         if (amount < max(30, summary["entry_starlight"] - 930)
                 or summary.get("starlight_after") not in (None, amount)):
             raise RecoveryDenied("十五层通关后入口余额与回执不符，停止换队")
+    elif isinstance(summary, _SettledLoss):
+        if (amount < max(30, summary["entry_starlight"] - 930)
+                or summary.get("starlight_after") not in (None, amount)):
+            raise RecoveryDenied("止损回执与当前入口星芒不符")
     elif summary["mode"] == "endless_15f":
         # A defeat can leave the original opening balance intact. A low
         # balance allows farming, an unchanged one requires a new 15F preflight.

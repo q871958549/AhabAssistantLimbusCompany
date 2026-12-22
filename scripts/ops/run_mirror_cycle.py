@@ -22,6 +22,7 @@ if str(ROOT) not in sys.path:
 
 from module.expert.battle_telemetry import iter_battles  # noqa: E402
 from module.expert.hollow_farm import FORMATION_NUMBER, HOLLOW, is_trial, order_for  # noqa: E402
+from module.expert.last_stand import HopelessSettle  # noqa: E402
 from module.expert.progress_watchdog import (  # noqa: E402
     BATTLE_HARD_LIMIT_SEC,
     BattleDeadlineReached,
@@ -173,6 +174,11 @@ def watch_battles(mirror: Any, events: list[dict[str, Any]], *, on_record=None, 
         interrupted = False
         try:
             result = fight()
+        except HopelessSettle as exc:
+            # Keep all prior turns in the local review. A requested exit is
+            # neither a defeat nor a successful claim.
+            mirror.battle_total_time += max(0., time.time() - dispatch_start)
+            dispatch_error = exc
         except (_CycleTimeout, TrialStopped) as exc:
             # Mirror credits elapsed time before its post-fight map check. Only
             # an unfinished dispatch needs to be added to the running total.
@@ -199,7 +205,8 @@ def watch_battles(mirror: Any, events: list[dict[str, Any]], *, on_record=None, 
             mirror._last_battle_stalled = False
             if hasattr(mirror, "_consecutive_battle_stalls"):
                 mirror._consecutive_battle_stalls = 0
-        stalled = budget.expired or (not interrupted and not confirmed and (flagged or (elapsed >= 1200 and updates == 0)))
+        stopping = isinstance(dispatch_error, HopelessSettle)
+        stalled = not stopping and (budget.expired or (not interrupted and not confirmed and (flagged or (elapsed >= 1200 and updates == 0))))
         # A double-checked defeat is terminal, not a failed progress probe.
         # Preserve the controller's decision without arming settlement ourselves.
         defeat = (budget.defeat_confirmed and not settlement_pending and not budget.expired
@@ -225,6 +232,7 @@ def watch_battles(mirror: Any, events: list[dict[str, Any]], *, on_record=None, 
             "exit_scene": budget.exit_scene,
             "fallback_recovered": recovered,
             **({"outcome": "defeat"} if defeat else {}),
+            **({"loss_requested": True} if stopping else {}),
             "stalled": stalled,
             **({"interrupted_by": interruption} if interrupted else {}),
         })
@@ -993,6 +1001,7 @@ def main() -> int:
     parser.add_argument("--start-floor", type=int, default=0)
     parser.add_argument("--resume-in-place", action="store_true")
     parser.add_argument("--recover-from", type=Path, help="Require the same saved dungeon after an interruption")
+    parser.add_argument("--settle-only", action="store_true", help="Verify an exhausted chain, never replay it")
     probe = parser.add_mutually_exclusive_group()
     probe.add_argument("--check-after-loss", type=Path, help="Require an empty farm entrance after a failed boss")
     probe.add_argument("--check-after-clear", type=Path, help="Recheck the 15F receipt and an empty entrance")
@@ -1032,6 +1041,8 @@ def main() -> int:
         or args.mode != "farm_hard" or args.starlight_preset != "value"
     ):
         parser.error("An entrance check requires a fresh five-floor farm with the value preset")
+    if args.settle_only and (not args.recover_from or args.mode != "endless_15f" or args.starlight_preset != "full_3"):
+        parser.error("Settlement-only requires the original full push")
     if args.recover_from and (args.resume_in_place or args.start_floor):
         parser.error("Recovery resolves its own floor and requires a verified save")
     if args.team == 3 and (args.mode != "endless_15f" or args.starlight_preset != "full_3"):
@@ -1102,7 +1113,22 @@ def _run_cycle(args: argparse.Namespace) -> int:
         if rc or initial["scene"] != "lobby":
             raise recovery.RecoveryDenied("未确认上一局已回到大厅")
         recovery.check_screen(initial)
-    if args.recover_from:
+    stop_only = getattr(args, "settle_only", False)
+    game = recovery.current_game_start() if getattr(args, "mode", None) == "endless_15f" else None
+    if stop_only:
+        from scripts.ops.mirror_stop import capped
+
+        source = args.recover_from
+        resume = capped(source, read_json(source / "cycle_summary.json"), game, time.time())
+        if (not resume or source.parent != out_dir.parent or recovery._previous_run(out_dir) != source
+                or (args.mode, args.team, args.starlight_preset) != (resume["mode"], resume["team"], resume["preset"])
+                or resume["modules_before"] < args.min_modules):
+            raise recovery.RecoveryDenied("未确认同局止损凭据")
+        args.start_floor = resume["floor"]
+        args.resume_in_place = True
+        modules_before = resume["modules_before"]
+        recovery.record_resume(resume, out_dir, "settlement_check")
+    elif args.recover_from:
         resume = recovery.checkpoint(args.recover_from, args.mode, args.team, args.starlight_preset)
         args.start_floor = resume["floor"]
         map_check = resume.get("timeout_shop_slots") or resume.get("farm_quote_hashes")
@@ -1196,6 +1222,8 @@ def _run_cycle(args: argparse.Namespace) -> int:
         else:
             recovery.check_screen(initial)
             if initial["scene"] != "lobby":
+                from scripts.ops.mirror_stop import after_playback
+                initial = after_playback(resume, initial, args.display, args.recover_from)
                 if not recovery.verify_surviving_battle(resume, initial, out_dir, args.display):
                     raise recovery.RecoveryDenied("未确认同一局战斗或空闲大厅")
                 args.resume_in_place = True
@@ -1226,7 +1254,9 @@ def _run_cycle(args: argparse.Namespace) -> int:
         shot_resume.save(out_dir / "resume_before.png")
         # 主题卡包页（选择N层主题卡包）：游戏停在选包界面，直接交由 Mirror.run() 主循环接管，
         # 不走 _ensure_in_lobby()，避免把副本进度踢回大厅。
-        if resume and resume.get("defeat_retry"):
+        if stop_only:
+            _emit("[HopelessSettle] 仅核验原局止损条件，不启用常规续局")
+        elif resume and resume.get("defeat_retry"):
             # Never feed a defeat dialog to the generic pause/menu handler.
             _emit("[RECOVERY] 两帧全灭页吻合，仅由极难战斗核对重试")
         elif auto.find_element("mirror/theme_pack/feature_theme_pack_assets.png"):
@@ -1434,7 +1464,11 @@ def _run_cycle(args: argparse.Namespace) -> int:
                       else "[RECOVERY] 已确认原店和扣款，合成结果未知，直接离店")
             if resume.get("heal_unconfirmed"):
                 _emit("[RECOVERY] 治疗无回执，经费和技能栏已核对，不重复交易")
-        if recovery.restore_advisor(m.expert_advisor, args.recover_from, out_dir, resume):
+        if stop_only:
+            if not recovery._restore_history(m.expert_advisor, saved):
+                raise recovery.RecoveryDenied("止损前无法核实原局账本")
+            advisor_source = resume["source"]
+        elif recovery.restore_advisor(m.expert_advisor, args.recover_from, out_dir, resume):
             advisor_source = resume["source"]
             _emit(f"[RECOVERY] restored advisor history from {advisor_source}")
         elif resume.get("fusion_stop") or resume.get("hollow_restart") or resume.get("defeat_retry"):
@@ -1604,12 +1638,23 @@ def _run_cycle(args: argparse.Namespace) -> int:
 
     outcome = "completed"
     error_detail = ""
+    settlement = None
+    controller = None
+    if (game and args.mode == "endless_15f" and args.starlight_preset == "full_3"
+            and args.team in (2, 3) and out_dir.parent == ROOT / "logs/ops/mirror_loop"):
+        from scripts.ops.mirror_stop import Settlement
+        controller = Settlement(auto, out_dir, args.display, game, m.progress_heartbeat)
+        m.expert_advisor.loss_controller = controller
     _emit(
         f"[CYCLE_START] mode={args.mode} team={team_num} preset={args.starlight_preset} "
         f"opening_cost={opening_cost} gift_systems={'+'.join(gift_systems)} observe_gift={bool(args.observe_gift)} "
         f"modules_before={modules_before} max_minutes={args.max_minutes}"
     )
     try:
+        if stop_only:
+            from module.expert.extreme_battle import hopeless_settle
+            hopeless_settle(args.start_floor, controller, marker=resume["last_wave_turn"])
+            raise recovery.RecoveryDenied("止损证据不足，不发战斗或结算输入")
         if pending_charge:
             preview, dialog, shape, game = pending_charge
             if shape == "bonus":
@@ -1656,6 +1701,16 @@ def _run_cycle(args: argparse.Namespace) -> int:
             outcome = "hopeless_settled" if res_ok else "hopeless_forfeit_failed"
         elif not res_ok:
             outcome = "forfeited"
+    except HopelessSettle as exc:
+        try:
+            if not controller or exc.floor != m.floor or not m.settle_on_hopeless:
+                raise recovery.RecoveryDenied("止损控制器或战斗楼层不一致")
+            _emit(f"[HopelessSettle] {exc}")
+            settlement = controller.finish(exc, m.entry_starlight)
+            m.confirmed_starlight = controller.total
+            outcome = "hopeless_settled"
+        except Exception as failure:
+            raise recovery.RecoveryDenied(f"自动止损已停止，禁止重复领取：{failure}") from failure
     except RepeatedBattleStall as exc:
         outcome = "stuck_repeated_battle"
         error_detail = str(exc)
@@ -1689,7 +1744,13 @@ def _run_cycle(args: argparse.Namespace) -> int:
     interrupted_at = time.time() if outcome in recovery.INTERRUPTED else None
     max_floor_seen = max(max_floor_seen, int(getattr(m, "floor", 0) or 0))
     blocked_road = outcome.startswith("stuck_oscillation:") and getattr(m, "_last_scene_name", None) == "search_road"
-    if (outcome == recovery.FUSION_STOP or blocked_road) and socket_path.exists():
+    if settlement:
+        modules_after, stam_after_cur, stam_after_max, shot = read_lobby_resources()
+        if shot is not None:
+            shot.save(out_dir / "lobby_after.png")
+        if modules_after != modules_before - settlement["cost"]:
+            raise recovery.RecoveryDenied("已有止损回执，大厅余额待核实，禁止重复扣款")
+    elif (outcome == recovery.FUSION_STOP or blocked_road) and socket_path.exists():
         # An unresolved map or fusion may still have a modal. Do not let the
         # return-to-lobby routine press Escape or dismiss it.
         shot = auto.take_screenshot(gray=False)
@@ -1716,6 +1777,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
 
     summary = {
         **profile,
+        **({"early_settlement": settlement} if settlement else {}),
         "gift_systems": gift_systems,
         "recovery": resume,
         "advisor_source": advisor_source,

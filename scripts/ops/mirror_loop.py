@@ -746,7 +746,9 @@ def _runner_slot_available() -> bool:
     return False
 
 
-def _launch_runner(state: dict, *, resume_floor: int | None = None) -> bool:
+def _launch_runner(state: dict, *, resume_floor: int | None = None, settle_only: bool = False) -> bool:
+    if settle_only and (resume_floor is not None or not state.get("recover_from")):
+        return False
     if not _runner_slot_available():
         log("STARTING：runner 单元未释放或状态未知，保留现有进程")
         return False
@@ -765,6 +767,8 @@ def _launch_runner(state: dict, *, resume_floor: int | None = None) -> bool:
         args.extend(["--start-floor", str(resume_floor), "--resume-in-place"])
     elif state.get("recover_from"):
         args.extend(["--recover-from", state["recover_from"]])
+        if settle_only:
+            args.append("--settle-only")
     command = shlex.join([str(wd.PY), str(wd.RUNNER_SCRIPT), *args, "--out-dir", str(out_dir)])
     inner = f"exec {command} >> {shlex.quote(str(log_path))} 2>&1"
     cmd = [
@@ -1007,6 +1011,30 @@ def _retry_refused_shop(state: dict, summary: dict, games: list[int]) -> bool:
         return False
 
 
+def _close_exhausted_battle(state, now, summary, games):
+    """A stopped battle may get one verified settlement, never another normal retry."""
+    from scripts.ops import mirror_stop
+    from scripts.ops.inspect_screen import _managed_probe_display
+
+    source = Path(state.get("run_dir") or "")
+    if (state.get("phase") != "STALLED" or state.get("wait_reason") != "同一层续局次数已达上限"
+            or summary.get("outcome") != "stuck_battle_timeout" or state.get("recover_from")
+            or state.get("previous_issue") != review.issue_key(summary)
+            or source.parent != LOOP_DIR or len(games) != 1 or not game_in_loop_scope(games)
+            or _farm_unit_active() or not _runner_slot_available() or load_state() != state):
+        return False
+    display = _managed_probe_display()
+    if (not display or not mirror_stop.ready(source, summary, display, now)
+            or load_state() != state or latest_summary(state) != summary or wd.scan_procs() != ([], games)
+            or not game_in_loop_scope(games) or _managed_probe_display() != display or _farm_unit_active()):
+        return False
+    state["recover_from"] = str(source)
+    if _launch_runner(state, settle_only=True):
+        return True
+    state.pop("recover_from", None)
+    return False
+
+
 def _autoheal_stall(state: dict, now: float) -> bool:
     """Retry a STALLED loop with backoff when the game is idle; escalate the rest once."""
     from scripts.ops import autoheal
@@ -1019,8 +1047,10 @@ def _autoheal_stall(state: dict, now: float) -> bool:
     original = load_state() if shop else None
     if shop and (state != original or state.get("phase") != "STALLED"):
         return False
-    rec = autoheal.stall_record(state, now)
     runners, games = wd.scan_procs()
+    if not runners and _close_exhausted_battle(state, now, summary, games):
+        return False  # the owner was already launched under this loop lock
+    rec = autoheal.stall_record(state, now)
     in_scope = bool(games) and game_in_loop_scope(games)
     reason = str(state.get("wait_reason") or "")
     if shop:
