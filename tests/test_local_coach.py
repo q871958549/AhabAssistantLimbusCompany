@@ -574,3 +574,17 @@ def test_settlement_only_uses_validated_wave_facts_and_cannot_adjust_weights(tmp
     assert ("final_waves" in evidence) == (fault == "none")
     assert result["trial_keyword_overrides"] == result["pack_danger_overrides"] == {}
     assert ("11/23" in str(result["verified_notes"])) == (fault == "none")
+
+
+def test_pending_combat_resume_is_reviewed_without_carrying_fragment_overrides(tmp_path):
+    run = tmp_path / "mirror_loop" / "run_20261222_061041"
+    run.mkdir(parents=True)
+    summary = dict(mode="endless_15f", outcome="stuck_battle_timeout", team=3, max_floor=15,
+                   trial_ledger={"offense_level": 87}, battle_events=[dict(floor=15, deadline_reached=True)])
+    (run / "cycle_summary.json").write_text(json.dumps(summary))
+    client = _FakeClient(json.dumps(dict(diagnosis="中断", pack_danger_overrides={"顾客": 5},
+                                        trial_keyword_overrides={"攻击等级": 5})))
+    result = LocalCoach(client=client, memory_dir=tmp_path / "kpi", kb=False).postmortem(run, dry_run=True)
+    assert result["pack_danger_overrides"] == result["trial_keyword_overrides"] == {}
+    assert result["diagnosis"] == "中断"
+    assert "中断" in str(result["verified_notes"])

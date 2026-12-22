@@ -349,6 +349,25 @@ def _extract_run_metrics(
     return parsed, run_id, run_dir_str
 
 
+def _comparable_rows(rows: list[dict]) -> list[dict]:
+    """Legacy managed entries counted interruptions and settlement segments as separate runs."""
+    seen = set()
+    result = []
+    for row in rows:
+        if row.get("event") != "run":
+            continue
+        if row.get("mode") == "endless_15f":
+            opening = row.get("opening_run")
+            if opening:
+                if not isinstance(opening, str) or opening in seen:
+                    continue
+                seen.add(opening)
+            elif Path(str(row.get("run_dir") or "")).parent.name == "mirror_loop":
+                continue
+        result.append(row)
+    return result
+
+
 class PolicyGate:
     """管理 learned_memory 版本化快照、离线门禁应用、KPI 账本与性能退化自动回滚。"""
 
@@ -798,6 +817,11 @@ class PolicyGate:
                 "elapsed_sec": round(float(summary.get("elapsed_sec") or 0.0), 2),
                 "net_starlight": net_starlight,
             }
+            if row["mode"] == "endless_15f" and summary.get("opening_run"):
+                opening = summary["opening_run"]
+                if any(old.get("opening_run") == opening for old in self._read_ledger() if old.get("event") == "run"):
+                    return {"skipped": True, "reason": "already_recorded", "opening_run": opening}
+                row.update(opening_run=opening, segments=summary["segments"], team=summary["team"])
             row["score"] = compute_run_score(row)
             self._append_ledger(row)
             return row
@@ -836,7 +860,7 @@ class PolicyGate:
             prev_ver = accepted[idx - 1]
 
             rows = self._read_ledger()
-            run_rows = [r for r in rows if r.get("event") == "run"]
+            run_rows = _comparable_rows(rows)
 
             target_mode = mode
             if not target_mode:
@@ -862,6 +886,11 @@ class PolicyGate:
                 if int(r.get("version") or 0) == prev_ver and str(r.get("mode") or "unknown") == target_mode
             ]
 
+            if target_mode == "endless_15f" and cur_runs:
+                # Compare the most recent push only with the same formation.
+                team = cur_runs[-1].get("team")
+                cur_runs = [r for r in cur_runs if r.get("team") == team]
+                prev_runs = [r for r in prev_runs if r.get("team") == team]
             if len(cur_runs) < eff_min_runs or len(prev_runs) < eff_min_runs:
                 return {
                     "action": "keep",
@@ -1011,6 +1040,7 @@ class PolicyGate:
             "snapshots": snapshots,
             "pending_proposals": pending,
             "runs_recorded": run_count,
+            "comparable_runs": len(_comparable_rows(rows)),
             "runs_by_version": runs_by_version,
             "overrides_count": {
                 "pack_danger_overrides": len(mem.get("pack_danger_overrides") or {}),

@@ -428,3 +428,122 @@ def test_apply_empty_or_zero_delta_proposal_is_noop_without_version_bump(
     assert "gate=noop:v1" in capsys.readouterr().out
     assert gate.status()["current_version"] == 1
 
+
+
+def _push_evidence(tmp_path, *, outcome="hopeless_settled", terminal_version=1):
+    from scripts.ops.mirror_state import write_json
+
+    a, b = (tmp_path / "mirror_loop" / f"run_20261222_{x}" for x in ("061041", "065951"))
+    team = dict(mode="endless_15f", team=3, formation_number=3, gift_systems=["charge", "tremor"],
+                entry_starlight=1277, modules_before=81, max_floor=15, starlight_preset="full_3")
+    beat = dict(started_at=100., last_progress_at=184., floor=15)
+    rec = dict(beat, source=a.name, confirmed_at=210., team=3, entry_starlight=1277, preset="full_3",
+               resumed_scene="battle", mode="endless_15f", modules_before=81, interrupted_at=200.)
+    first = dict(team, start_floor=0, outcome="stuck_battle_timeout", opening_cost=930, policy_version=1,
+                 elapsed_sec=100., interrupted_at=200., battle_events=[dict(
+                     floor=15, deadline_reached=True, stalled=True, battle_restarts=1)])
+    last = dict(team, start_floor=15, opening_cost=0, outcome=outcome, recovery=rec, elapsed_sec=65.,
+                advisor_source=a.name, policy_version=terminal_version, modules_after=76,
+                starlight_after=810, telemetry={"casualties": 3}, battle_events=[dict(
+                    floor=15, deadline_reached=False, stalled=False, battle_restarts=0)])
+    write_json(a / "cycle_summary.json", first)
+    write_json(a / "last_progress.json", beat)
+    write_json(b / "cycle_summary.json", last)
+    write_json(b / "recovery.json", rec)
+    return a, b
+
+
+def test_managed_retry_and_receipt_are_one_kpi_not_two_rollbacks(tmp_path):
+    from scripts.ops.mirror_metrics import record_cycle
+
+    gate = PolicyGate(memory_dir=tmp_path / "isolated")
+    a, b = _push_evidence(tmp_path)
+    assert record_cycle(gate, a)["skipped"]
+    assert not gate.ledger_path.exists()
+    sample = record_cycle(gate, b)
+    assert sample["event"] == "run" and sample["opening_run"] == a.name
+    assert sample["segments"] == 2 and sample["elapsed_sec"] == 165.
+    assert sample["battle_timeouts"] == 1 and sample["battle_stalls"] == 1
+    assert sample["defeats"] == 1 and sample["casualties"] == 3
+    assert sample["net_starlight"] == -467 and sample["team"] == 3
+    assert record_cycle(gate, b)["reason"] == "already_recorded"
+    assert record_cycle(gate, b / "cycle_summary.json")["skipped"]
+    assert gate.status()["runs_recorded"] == 1
+
+
+@pytest.mark.parametrize("fault", ["mixed", "orphan", "running", "manual", "faux_win", "no_policy", "unverified"])
+def test_bad_or_mixed_evidence_is_not_attributed_to_one_version(tmp_path, fault):
+    from scripts.ops.mirror_metrics import record_cycle
+    from scripts.ops.mirror_state import read_json, write_json
+
+    gate = PolicyGate(memory_dir=tmp_path / "isolated")
+    a, b = _push_evidence(tmp_path, terminal_version=2 if fault == "mixed" else 1)
+    s = read_json(b/"cycle_summary.json")
+    if fault == "orphan":
+        (b/"recovery.json").unlink()
+    if fault == "running":
+        s["outcome"] = "running"
+    if fault == "manual":
+        s["manual_settlement"] = {"source": b.name}
+    if fault == "faux_win":
+        s["outcome"] = "completed"
+    if fault == "no_policy":
+        s.pop("policy_version")
+    if fault == "unverified":
+        s["modules_after"] = None
+    write_json(b/"cycle_summary.json", s)
+    assert record_cycle(gate, b)["skipped"]
+    assert not gate.ledger_path.exists()
+
+
+def test_policy_comparison_never_counts_a_legacy_partial_or_other_team(tmp_path):
+    gate = PolicyGate(memory_dir=tmp_path / "recordings", replay_runner=lambda: True)
+    gate.record_run(dict(mode="farm_hard", max_floor=5, outcome="completed"))
+    gate.apply(dict(pack_danger_overrides={"测试": 6.}))
+    for ver in (1, 2):
+        for i in range(2):
+            gate._append_ledger(dict(event="run", version=ver, mode="endless_15f", score=160 if ver==1 else 15,
+                                     run_id=f"run_20261222_02000{i}", run_dir=str(tmp_path/"mirror_loop"/f"run_20261222_02000{i}"),
+                                     outcome="stuck_battle_timeout"))
+            gate._append_ledger(dict(event="run", version=ver, mode="endless_15f", score=160 if ver==1 else 15,
+                                     run_id=f"new_{ver}_{i}", opening_run=f"new_{ver}_{i}", team=ver+1))
+    result = gate.evaluate(mode="endless_15f")
+    assert result["reason"] == "insufficient_runs" and not result["rolled_back"]
+    assert result["current_runs"] == 2 and result["previous_runs"] == 0
+
+
+def test_verified_completion_needs_a_receipt_and_linked_fights(tmp_path, monkeypatch):
+    from scripts.ops import mirror_metrics
+
+    a, b = _push_evidence(tmp_path, outcome="completed")
+    gate = PolicyGate(memory_dir=tmp_path / "memory")
+    checked = []
+    monkeypatch.setattr(mirror_metrics, "_has_receipt",
+                        lambda folder, data: not checked.append(folder) and data["max_floor"] == 15)
+    sample = mirror_metrics.record_cycle(gate, b)
+    assert sample["outcome"] == "completed" and checked == [b]
+    assert sample["opening_run"] == a.name and gate.status()["comparable_runs"] == 1
+
+
+def test_legacy_segments_cannot_vote_but_verified_same_team_can_still_roll_back(tmp_path):
+    gate = PolicyGate(memory_dir=tmp_path / "history", replay_runner=lambda: True)
+    gate.record_run(dict(mode="farm_hard", outcome="completed", max_floor=5))
+    gate.apply(dict(pack_danger_overrides={"样例": 8.}))
+    for v in (1, 2):
+        for i in range(2):
+            gate._append_ledger(dict(event="run", version=v, mode="endless_15f", team=3, score=160 if v==1 else 30,
+                                     run_id=f"sample_{v}_{i}", opening_run=f"sample_{v}_{i}"))
+        gate._append_ledger(dict(event="run", version=v, mode="endless_15f", team=3, score=199,
+                                 run_id=f"copy_{v}", opening_run=f"sample_{v}_0"))
+    assert gate.status()["runs_recorded"] == 7 and gate.status()["comparable_runs"] == 5
+    result = gate.evaluate(mode="endless_15f")
+    assert result["rolled_back"] is True and result["current_runs"] == result["previous_runs"] == 2
+
+
+@pytest.mark.parametrize("outcome", ["exception:cannotOperateGameError", "hopeless_forfeit_failed"])
+def test_ambiguous_payment_and_missing_defeat_never_train_gate(tmp_path, outcome):
+    from scripts.ops.mirror_metrics import record_cycle
+
+    gate = PolicyGate(memory_dir=tmp_path / "memory")
+    _, b = _push_evidence(tmp_path, outcome=outcome)
+    assert record_cycle(gate, b)["skipped"] and not gate.ledger_path.exists()

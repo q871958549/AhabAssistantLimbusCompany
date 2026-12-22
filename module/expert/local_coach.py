@@ -851,6 +851,12 @@ class LocalCoach:
         for name, row in summary.get("final_waves", {}).items():
             verified.append(f"- 十五层 {name} 波，绝对劣势 {row['hopeless']}/{row['slots']} 槽，"
                             f"E.G.O 装填 {row['loaded']}，预测转好 {row['favorable']}，未知 {row['unknown']}。")
+        if (run_path.parent.name == "mirror_loop" and summary.get("mode") == "endless_15f"
+                and summary.get("outcome") in {"timeout", "stuck_battle_timeout", "stuck_stale_heartbeat",
+                                               "running", "recovery_denied", "display_lost", "game_lost"}):
+            validated["trial_keyword_overrides"] = {}
+            validated["pack_danger_overrides"] = {}
+            verified.append("- 当前为中断片段，保留诊断，等待本局结算后统一评估。")
         if _settlement_only(summary):
             validated["trial_keyword_overrides"] = {}
             validated["pack_danger_overrides"] = {}

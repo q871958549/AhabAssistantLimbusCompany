@@ -305,8 +305,12 @@ def _finalize_policy_and_postmortem(out_dir: Path, args: argparse.Namespace, m: 
         from module.expert.policy_gate import PolicyGate
 
         gate = PolicyGate(memory_path=getattr(getattr(m, "expert_advisor", None), "memory_path", None))
-        gate.record_run(out_dir)
-        eval_res = gate.evaluate()
+        from scripts.ops.mirror_metrics import record_cycle
+
+        sample = record_cycle(gate, out_dir)
+        if sample and sample.get("skipped"):
+            _emit(f"[POLICY_GATE] 不计作独立样本 {sample['reason']}")
+        eval_res = gate.evaluate(mode=sample["mode"]) if sample and not sample.get("skipped") else {}
         if eval_res.get("rolled_back"):
             _emit(
                 f"[POLICY_GATE] auto_rollback from=v{eval_res.get('from_version')} "
@@ -1420,6 +1424,13 @@ def _run_cycle(args: argparse.Namespace) -> int:
         team_setting.max_normal_refresh = team_setting.max_keyword_refresh = 0
         profile = dict(farm_profile="hollow", formation_number=FORMATION_NUMBER, lineup_actions=[])
     m = Mirror(team_setting, team_num=team_setting.team_number)
+    if args.mode == "endless_15f":
+        from module.expert.policy_gate import PolicyGate
+
+        gate = PolicyGate(memory_path=getattr(getattr(m, "expert_advisor", None), "memory_path", None))
+        version = read_json(gate.state_path).get("current_version")
+        if type(version) is int and version > 0:
+            profile["policy_version"] = version
     if hollow:
         _attach_hollow_farm(m, out_dir, profile["lineup_actions"])
     m.hard_mode = args.mode != "farm_normal"

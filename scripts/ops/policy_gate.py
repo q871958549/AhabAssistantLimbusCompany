@@ -99,7 +99,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "record":
-        res = gate.record_run(args.run_dir, version=args.version)
+        from scripts.ops.mirror_metrics import record_cycle
+
+        res = record_cycle(gate, args.run_dir, version=args.version)
         if res is None:
             _emit(f"[POLICY_GATE] command=record status=no_summary path={args.run_dir}")
             return 1
