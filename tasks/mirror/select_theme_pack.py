@@ -139,6 +139,28 @@ def _refresh_count(lines) -> int | None:
     return None
 
 
+def _early_refresh_count(screenshot, pos) -> int | None:
+    """Read only the counter beside the matched refresh icon on this offer page."""
+    if screenshot is None or not pos:
+        return None
+    try:
+        from module.ocr import ocr
+
+        width, height = screenshot.size
+        scale = height / 1440
+        if (scale <= 0 or abs(width - 2560 * scale) > 2
+                or abs(pos[0] - 2048 * scale) > 32 * scale or abs(pos[1] - 94 * scale) > 24 * scale):
+            return None
+        box = tuple(round(i * scale) for i in (2090, 43, 2334, 143))
+        result = ocr.run(screenshot.crop(box))
+        if (len(result.txts) == len(result.scores) == 2 and all(.98 <= s <= 1 for s in result.scores)
+                and result.txts[0] == "刷新" and re.fullmatch(r"[0-5]/[35]", result.txts[1])):
+            return _refresh_count(result.txts)
+    except Exception as exc:
+        log.debug(f"前五层卡包刷新次数不可读: {exc}")
+    return None
+
+
 def _is_refresh_button_active(screenshot, pos, scale: float) -> bool:
     """检查卡包刷新按钮区域是否为亮白可点状态（灰显不可点返回 False）。"""
     if screenshot is None or pos is None:
@@ -193,6 +215,8 @@ def select_theme_pack(
     use_custom_theme_pack_weight=False,
     expert_advisor=None,
     secondary_reward_system=None,
+    *,
+    managed_endless=False,
 ):
     loop_count = 30
     auto.model = "clam"
@@ -219,6 +243,18 @@ def select_theme_pack(
     refresh_times = 3
     infinity = bool(hard_mode and (floor or 0) >= 6)
     refresh_checked = False
+    early = (
+        managed_endless and hard_mode and 1 <= (floor or 0) <= 5
+        and path_manager.current_language == "zh_cn"
+        and getattr(expert_advisor, "is_enabled", False)
+        and not getattr(expert_advisor, "dual_farm", False)
+        and not getattr(expert_advisor, "hollow_farm", False)
+        and (getattr(expert_advisor, "archetype", None), secondary_reward_system)
+        in (("bleed", "charge"), ("charge", "tremor"))
+        and getattr(expert_advisor, "secondary_archetype", None) == secondary_reward_system
+        and not (floor == 5 and (cfg.select_event_pack or cfg.skip_event_pack))
+    )
+    rechecked = False
     if auto.find_element("mirror/road_in_mir/legend_assets.png", take_screenshot=True):
         return
     def _commit_pack_pick(pack_pos, chosen_name: str, note: str) -> None:
@@ -273,6 +309,13 @@ def select_theme_pack(
                     find_type="image_with_multiple_targets",
                     take_screenshot=True,
                 )
+            if early and len(all_theme_pack or []) != 5:
+                # Avoid spending a refresh on an empty or partially revealed row.
+                loop_count -= 1
+                if loop_count < 0:
+                    log.warning("前五层卡包未显示完整，交回场景识别")
+                    return
+                continue
             if infinity and not all_theme_pack:
                 # The cards can still be sliding into place. Never spend a
                 # refresh before we have seen the offers on this page.
@@ -326,6 +369,20 @@ def select_theme_pack(
 
                 skip_legacy_pick = False
                 refresh_pos = auto.find_element("mirror/theme_pack/refresh_assets.png")
+                if early and refresh_times > 0:
+                    visible = _early_refresh_count(auto.screenshot, refresh_pos)
+                    # Only the opening page can establish the budget. A missing
+                    # or stale receipt gets one fresh frame, never a second click.
+                    if visible is None or (refresh_checked and visible > refresh_times):
+                        if not rechecked:
+                            rechecked = True
+                            continue
+                        log.info("卡包刷新余量未确认，停止刷新并按当前页面选包")
+                        refresh_times = 0
+                    else:
+                        refresh_times = visible
+                        refresh_checked = True
+                        rechecked = False
                 if infinity and refresh_pos and not refresh_checked:
                     refresh_checked = True
                     box = tuple(round(i * cfg.set_win_size / 1440) for i in (1992, 43, 2334, 143))

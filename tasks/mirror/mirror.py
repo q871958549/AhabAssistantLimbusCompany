@@ -1061,6 +1061,8 @@ class Mirror:
                     self.use_custom_theme_pack_weight,
                     expert_advisor=self.expert_advisor,
                     secondary_reward_system=self._secondary_reward_system(),
+                    managed_endless=(getattr(self, "managed_formation", False) is True
+                                     and getattr(self, "endless_mode", False) is True),
                 )
                 tp_dt = time.time() - t0
                 if self._record_scene_dispatch("theme_pack", tp_dt, detail=f"floor {self.floor}"):
