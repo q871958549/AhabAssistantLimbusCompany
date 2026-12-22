@@ -205,3 +205,73 @@ def test_only_an_early_exit_proven_before_pid_registration_can_be_bridged(tmp_pa
     monkeypatch.setattr(review,"replay_case",lambda *a:True)
     monkeypatch.setattr(mv,"matches",lambda *a:True)
     assert mv.denied_source(tmp_path,state,104.,":2")== (old if issue=="ok" else None)
+
+
+@pytest.mark.parametrize("fault", [
+    "ok", "completed", "legacy_cache", "different_turn", "another_wave", "wrong_clock", "other_receipt",
+    "missing", "flag_only", "map_retry", "fight", "duration", "counter", "no_events", "boolean",
+])
+def test_victory_review_separates_confirm_only_from_missing_combat(tmp_path, fault):
+    from scripts.ops import mirror_report as report
+
+    old, run = [tmp_path / "mirror_loop" / ("run_20261222_" + n) for n in ("172407", "181803")]
+    marker = [2 if fault == "another_wave" else 3, 3, 32]
+    fight = dict(floor=15, elapsed_sec=1801.15, last_wave_turn=marker, verified_advances=22,
+                 battle_restarts=0, last_restart_from=None, attempt_advances=22, last_advance_age_sec=44,
+                 hard_limit_remaining_sec=10 if fault == "wrong_clock" else 0, deadline_kind="hard_limit",
+                 deadline_reached=True, stalled=True, exit_scene=None)
+    shared = dict(mode="endless_15f", team=3, formation_number=3, gift_systems=["charge", "tremor"],
+                  max_floor=15, starlight_preset="full_3", entry_starlight=1159, modules_before=67)
+    prior = dict(shared, outcome="stuck_battle_timeout", interrupted_at=350., battle_events=[fight])
+    beat = dict(floor=15, started_at=100., last_progress_at=306., scene="extreme_battle")
+    receipt = dict(mode=shared["mode"], source=old.name, team=3, preset="full_3", entry_starlight=1159,
+                   modules_before=67, last_wave_turn=marker, interrupted_at=350., last_scene="extreme_battle",
+                   resumed_scene="battle", confirmed_at=421., final_victory=True,
+                   **{k: beat[k] for k in ("floor", "started_at", "last_progress_at")})
+    if fault == "different_turn":
+        receipt["last_wave_turn"] = [3, 3, 31]
+    if fault == "flag_only":
+        receipt.pop("last_wave_turn")
+    if fault == "map_retry":
+        receipt["cycle_playback"] = True
+    if fault == "boolean":
+        receipt["final_victory"] = 1
+    summary = dict(shared, start_floor=15, advisor_source=old.name, recovery=receipt,
+                   opening_cost=0, elapsed_sec=30.12, battle_events=[], battle_total_time=0.,
+                   telemetry={"battles_count": int(fault == "counter"), "extreme_battles_count": 0},
+                   outcome="completed" if fault == "completed" else "exception:cannotOperateGameError")
+    if fault == "duration":
+        summary["battle_total_time"] = 2.
+    if fault == "no_events":
+        summary.pop("battle_events")
+    if fault == "fight":
+        summary["battle_events"] = [dict(floor=15, elapsed_sec=2.)]
+    if fault != "missing":
+        write_json(old / "cycle_summary.json", prior)
+        write_json(old / "last_progress.json", beat)
+    write_json(run / "cycle_summary.json", summary)
+    write_json(run / "recovery.json", dict(receipt, team=2) if fault == "other_receipt" else receipt)
+    if fault == "legacy_cache":
+        stale = report.review_cycle(run, summary)
+        stale.pop("settlement_only", None)
+        stale["linked_evidence"].pop("battle_sample_sec", None)
+        stale.pop("review_key")
+        sources = report._all_review_sources(run, [old])
+        stale["review_key"] = report._review_key(summary, sources, stale)
+        write_json(run / "cycle_review.json", stale)
+    result = report.review_cycle(run, summary, reuse=True)
+    assert result["outcome"] == summary["outcome"]
+    linked = result.get("linked_evidence", {})
+    if fault in ("ok", "completed", "legacy_cache"):
+        assert result["settlement_only"] and result["battle_percent"] is None
+        assert result["before_recovery"][-1]["battle_deadlines_reached"] == 1
+        assert linked["battle_sample_sec"] == 1801.15 and linked["battle_samples"] == 1
+        assert linked["without_battle_samples"] == [] and linked["stalls"] == 1
+        assert not any("缺少逐战" in note for note in result["review"])
+        assert report.review_cycle(run, summary, reuse=True) == result
+    else:
+        assert not result.get("settlement_only")
+        if fault == "fight":
+            assert linked["battle_sample_sec"] == 1803.15
+        else:
+            assert "battle_sample_sec" not in linked

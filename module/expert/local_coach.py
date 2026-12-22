@@ -339,7 +339,11 @@ def _wave_facts(review: dict) -> dict:
         result[name] = {k: row[k] for k in fields}
         if name[0] == name[2] != "1" and (samples := _frontline_samples(row.get("frontline"), row["boards"])):
             result[name]["frontline"] = samples
-        for stat in ("min_hp", "lowest_fielded", "heal_target", "heal_miss"):
+        # target_x is set by the wheel scan, before load, submission and next-turn HP checks.
+        if (all(type(row.get(k)) is int and 0 <= row[k] < 10000 for k in ("heal_target", "heal_miss"))
+                and row["heal_target"] + row["heal_miss"] > 0):
+            result[name]["heal_card_search"] = {"located": row["heal_target"], "not_located": row["heal_miss"]}
+        for stat in ("min_hp", "lowest_fielded"):
             if type(row.get(stat)) is int and 0 <= row[stat] < 10000:
                 result[name][stat] = row[stat]
         if isinstance(row.get("cover"), dict):
@@ -352,8 +356,44 @@ def _wave_facts(review: dict) -> dict:
 
 def _settlement_only(summary: dict) -> bool:
     receipt = summary.get("recovery")
-    return (summary.get("mode") == "endless_15f" and isinstance(receipt, dict)
-            and receipt.get("settlement_only") is True and not summary.get("battle_events"))
+    if summary.get("mode") != "endless_15f" or not isinstance(receipt, dict) or summary.get("battle_events"):
+        return False
+    if receipt.get("settlement_only") is True:
+        return True
+    counters = summary.get("telemetry") or {}
+    return (receipt.get("final_victory") is True and summary.get("max_floor") == 15
+            and isinstance(counters, dict) and not summary.get("battle_total_time")
+            and not counters.get("battles_count") and not counters.get("extreme_battles_count"))
+
+
+def _prior_combat(summary: dict, review: dict) -> dict:
+    """Use only a matched review whose segment totals independently agree. No win inference."""
+    if not _settlement_only(summary) or review.get("settlement_only") is not True:
+        return {}
+    parts = review.get("before_recovery")
+    linked = review.get("linked_evidence")
+    if (not isinstance(linked, dict) or linked.get("without_battle_samples") != []
+            or not isinstance(parts, list) or not parts or review.get("before_reload")
+            or not all(isinstance(part, dict) for part in parts)
+            or not parts[-1].get("run") or parts[-1]["run"] != summary["recovery"].get("source")):
+        return {}
+    names = [part.get("run") for part in parts]
+    if (not all(isinstance(n, str) and re.fullmatch(r"run_\d{8}_\d{6}", n) for n in names)
+            or names != sorted(set(names)) or names[-1] >= review["run"]):
+        return {}
+    for data in [*parts, linked]:
+        count, seconds = data.get("battle_samples"), data.get("battle_sample_sec")
+        if (type(count) is not int or count <= 0 or type(seconds) not in (int, float)
+                or not 0 < seconds < math.inf):
+            return {}
+    if (sum(p["battle_samples"] for p in parts) != linked["battle_samples"]
+            or round(sum(p["battle_sample_sec"] for p in parts), 2) != linked["battle_sample_sec"]):
+        return {}
+    timing = {"samples": linked["battle_samples"], "seconds": linked["battle_sample_sec"]}
+    if all(type(p.get("battle_deadlines_reached")) is int
+           and 0 <= p["battle_deadlines_reached"] <= p["battle_samples"] for p in parts):
+        timing["battle_deadlines_reached"] = sum(p["battle_deadlines_reached"] for p in parts)
+    return timing
 
 
 def _review_decisions(run: Path, summary: dict[str, Any]) -> list[dict[str, Any]]:
@@ -370,6 +410,8 @@ def _review_decisions(run: Path, summary: dict[str, Any]) -> list[dict[str, Any]
         rows = review["decisions"]
         if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
             return []
+        if timing := _prior_combat(summary, review):
+            summary["prior_combat"] = timing
         if waves := _wave_facts(review):
             summary["final_waves"] = waves
         return rows
@@ -662,8 +704,12 @@ class LocalCoach:
             trimmed_summary["final_waves"] = summary["final_waves"]
         if _settlement_only(summary):
             trimmed_summary["settlement_only"] = True
+            if "elapsed_sec" in trimmed_summary:
+                trimmed_summary["settlement_segment_sec"] = trimmed_summary.pop("elapsed_sec")
+            if summary.get("prior_combat"):
+                trimmed_summary["prior_combat"] = summary["prior_combat"]
             for key in ("battle_events_count", "battle_deadlines_reached", "telemetry", "battle_total_time",
-                        "battle_events_tail", "health_gate"):
+                        "battle_events_tail", "health_gate", "shop_total_time", "event_total_time", "start_floor"):
                 trimmed_summary.pop(key, None)
         trimmed_summary.pop("trial_ledger", None)
         trimmed_summary.pop("trial_ledger_count", None)
@@ -708,13 +754,18 @@ class LocalCoach:
             "- Max 8 keys in pack_danger_overrides and max 8 keys in trial_keyword_overrides.\n"
             "- enemy_trial_modifiers 只描述敌方苦难。体力上限、造成伤害、受到伤害为敌方百分比修正。"
             "队员剩余血量与输出占比未知。只按 run_warnings.violations 原文说明告警。\n"
-            "- battle_deadlines_reached 只统计触发战斗时限的场次。为 0 时明确写战斗慢、无战斗超时。\n"
+            "- battle_deadlines_reached 是单场时限触发次数。字段缺失时未知，不能填零。"
+            "结算段只看 prior_combat 内此数值，和整局时限分开。\n"
             "- proactive_heals 仅见于极难战斗，普通战斗的治疗与EGO使用次数未知。商店治疗见 confirmed_shop_debits.party_heal。"
             "未读到的战损保持未知。只用本局生效的敌方苦难名称调整苦难惩罚。\n"
-            "- final_waves 是同局十五层按波汇总。hopeless 是初始绝对劣势槽数，不能推断输拼点次数。"
+            "- final_waves 汇总十五层同一首领的各波记录。2/3 指第二波，共三波。各波汇总多个回合，不能当成开局或楼层。"
+            "hopeless 是初始绝对劣势槽数，不能推断输拼点次数。"
+            "heal_card_search 仅为治疗轮盘找卡，located 定位到卡片，not_located 未找到卡片。"
+            "两者均不能推断装填、施放、命中、空放或实际回复量。"
             "frontline 只含各次挑战首次核实的末波在场血量和两回合后的独立读数，空值未知。"
             "栏位会调整，不能按位置推定同一人、阵亡数或治疗量。"
-            "settlement_only 仅记录结算，不能据此推断开局即止损、未战斗、无超时或整局耗时。\n"
+            "settlement_only 仅记录结算处理，不能据此推断领取成功、未战斗、无超时或整局耗时。"
+            "settlement_segment_sec 只计收尾。prior_combat 为此前战斗计时段数和秒数，不能推断独立场次。\n"
             "- Leave override maps empty {} if no weight adjustment is clearly justified."
         )
 
@@ -801,6 +852,7 @@ class LocalCoach:
             self.last_status = "no_summary"
             return None
 
+        summary.pop("prior_combat", None)
         summary.pop("final_waves", None)
         summary.pop("confirmed_shop_debits", None)
         rows = _review_decisions(run_path, summary)
@@ -881,6 +933,9 @@ class LocalCoach:
         for name, row in summary.get("final_waves", {}).items():
             verified.append(f"- 十五层 {name} 波，绝对劣势 {row['hopeless']}/{row['slots']} 槽，"
                             f"E.G.O 装填 {row['loaded']}，预测转好 {row['favorable']}，未知 {row['unknown']}。")
+            if search := row.get("heal_card_search"):
+                verified.append(f"- {name} 波查找治疗卡，定位 {search['located']} 次，未定位 {search['not_located']} 次。"
+                                "施放和回复情况需另核。")
             for snap in row.get("frontline", []):
                 def show(values):
                     return "、".join(str(n) if n is not None else "?" for n in values) or "未读到"
@@ -897,7 +952,12 @@ class LocalCoach:
         if _settlement_only(summary):
             validated["trial_keyword_overrides"] = {}
             validated["pack_danger_overrides"] = {}
-            verified.append("- 当前段仅领取奖励，既往战斗单独统计，本段不重复调权。")
+            verified.append("- 当前段只处理结算，不能证明已领奖，本段不重复调权。")
+            if timing := summary.get("prior_combat"):
+                note = f"- 此前有 {timing['samples']} 段战斗计时，合计 {timing['seconds']} 秒。"
+                if "battle_deadlines_reached" in timing:
+                    note += f"触发单场时限 {timing['battle_deadlines_reached']} 次。"
+                verified.append(note)
         if coverage := _casualty_coverage(summary):
             verified.append(f"- 战损观测覆盖 {coverage} 场，无法确认全局阵亡人数。")
         if _unverified_claim(summary, validated):

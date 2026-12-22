@@ -261,7 +261,8 @@ def _farm_trial(summary: dict) -> dict:
             "bar_unconfirmed": sum(r.get("action") == "bar_unconfirmed" for r in rows)}
 
 
-def analyze(summary: dict, decisions: list[dict], *, settlement: dict | None = None) -> dict:
+def analyze(summary: dict, decisions: list[dict], *, settlement: dict | None = None,
+            settlement_only: bool = False) -> dict:
     elapsed = summary.get("elapsed_sec") or 0
     stale = summary.get("outcome") == "stuck_stale_heartbeat"
     stale_scene = summary.get("stalled_scene")
@@ -334,7 +335,9 @@ def analyze(summary: dict, decisions: list[dict], *, settlement: dict | None = N
             largest = max(other, key=lambda k: summary.get(other[k]) or 0)
             if summary.get(other[largest]):
                 notes.append(f"已计时的非战斗环节中{largest}最慢，先排查重复识别和等待。")
-    if not events and not incomplete_timing:
+    if settlement_only:
+        notes.append("本段仅处理结算，战斗计时和重试见前段。结算是否成功另核。")
+    elif not events and not incomplete_timing:
         notes.append("缺少逐战记录，不能据此判定未发生重试。")
     if telemetry.get("defeats"):
         notes.append(f"战斗控制器记录了 {telemetry['defeats']} 次战败，战后人数读取不改变这一结果。")
@@ -467,7 +470,7 @@ def analyze(summary: dict, decisions: list[dict], *, settlement: dict | None = N
         "elapsed_sec": elapsed,
         "battle_percent": (
             round(100 * fighting / elapsed, 1)
-            if not incomplete_timing and elapsed and 0 <= fighting <= elapsed
+            if not settlement_only and not incomplete_timing and elapsed and 0 <= fighting <= elapsed
             else None
         ),
         "timings": {k: summary.get(k + "_total_time") for k in ("battle", "find_road", "shop", "event")},
@@ -851,6 +854,9 @@ def _reload_segment(run: Path) -> dict:
         segment.update({k: data[k] for k in ("battle_samples", "slowest_battle", "stalls", "restarts")})
         if "battle_sample_sec" in data:
             segment["battle_sample_sec"] = data["battle_sample_sec"]
+        # A cycle deadline or stale screen is not necessarily a single-fight timeout.
+        if all(type(e.get("deadline_reached")) is bool for e in saved["battle_events"]):
+            segment["battle_deadlines_reached"] = sum(e["deadline_reached"] for e in saved["battle_events"])
     else:
         # Legacy heartbeats retain only a suffix. Neither the first visible
         # fight nor the longest visible one is necessarily the first/longest overall.
@@ -995,6 +1001,36 @@ def _linked_evidence(parts: list[dict]) -> dict:
     return result
 
 
+def _victory_tail(summary: dict, prior: Path) -> bool:
+    """An already linked hard-stop fight may end on its last animation. No credit or input."""
+    from scripts.ops.mirror_review import _valid_battle_budget
+
+    receipt = summary.get("recovery")
+    if (not isinstance(receipt, dict) or receipt.get("final_victory") is not True
+            or receipt.get("source") != prior.name or receipt.get("resumed_scene") != "battle"
+            or receipt.get("last_scene") != "extreme_battle" or receipt.get("floor") != 15
+            or any(receipt.get(k) for k in ("pending_retry", "defeat_retry", "cycle_playback"))
+            or summary.get("max_floor") != 15 or summary.get("battle_events") != []):
+        return False
+    telemetry = summary.get("telemetry")
+    if not isinstance(telemetry, dict):
+        return False
+    counts = (summary.get("battle_total_time"), telemetry.get("battles_count"), telemetry.get("extreme_battles_count"))
+    if any(type(n) not in (float, int) or n != 0 for n in counts):
+        return False
+    marker = receipt.get("last_wave_turn")
+    saved = read_json(prior / "cycle_summary.json")
+    fights = saved.get("battle_events")
+    if (saved.get("outcome") != "stuck_battle_timeout" or saved.get("modules_after") is not None
+            or not isinstance(fights, list) or not fights
+            or not isinstance(fights[-1], dict) or not valid_marker(marker) or marker[0] != marker[1]):
+        return False
+    last = fights[-1]
+    return (last.get("floor") == 15 and last.get("last_wave_turn") == marker and not last.get("exit_scene")
+            and last.get("deadline_kind") == "hard_limit" and _valid_battle_budget(last)
+            and last.get("attempt_advances", 0) >= 2)
+
+
 def review_cycle(run_dir: Path, summary: dict, *, reuse: bool = False) -> dict:
     """A supervisor may predate its child. Keep the child's review when the evidence still matches."""
     if summary.get("outcome") in (None, "running", "stopped_low_modules", "lobby_ocr_failed"):
@@ -1006,20 +1042,26 @@ def review_cycle(run_dir: Path, summary: dict, *, reuse: bool = False) -> dict:
         evidence.extend(p.parent / t["denied_run"] for p, t in earlier if t and "denied_run" in t)
         evidence.extend(p.parent / name for p, t in earlier if t for name in t.get("entrance_checks", []))
         sources = _all_review_sources(run_dir, evidence)
+        receipt = summary.get("recovery") or {}
+        settlement_only = bool(receipt.get("settlement_only") is True and not summary.get("battle_events"))
+        if receipt.get("final_victory"):
+            settlement_only = bool(sources is not None and earlier and not chain and summary.get("mode") == "endless_15f"
+                                   and _victory_tail(summary, earlier[-1][0]))
         previous = read_json(dest)
         if reuse and sources is not None and previous.get("run") == run_dir.name:
             key = previous.get("review_key")
             body = {k: v for k, v in previous.items() if k != "review_key"}
-            if (key and (not evidence or "linked_evidence" in body)
+            if (key and body.get("settlement_only", False) is settlement_only
+                    and (not evidence or "linked_evidence" in body)
                     and (not evidence or not body.get("core_gifts")
                          or "core_receipts" in body["linked_evidence"])
                     and isinstance(body.get("review"), list) and body.get("outcome") == summary["outcome"]
                     and key == _review_key(summary, sources, body)):
                 return previous
         data = analyze(summary, compact_decisions(run_dir, all_floors=True),
-                       settlement=settlement_timing(run_dir, summary))
+                       settlement=settlement_timing(run_dir, summary), settlement_only=settlement_only)
         report = {"run": run_dir.name, **data}
-        if (summary.get("recovery") or {}).get("settlement_only") and not summary.get("battle_events"):
+        if settlement_only:
             report["settlement_only"] = True
         if earlier:
             try:

@@ -612,3 +612,100 @@ def test_coach_sees_only_numeric_final_wave_snapshots(bad):
     assert result["hopeless"] == 6
     assert result.get("frontline") == ([dict(attempt=2, first_turn=16, entry_hp=[92, 114, None, 40],
                                              after_two_hp=[83, 30])] if bad == "none" else None)
+
+
+@pytest.mark.parametrize("fault", ["ok", "missing", "wrong_team", "negative", "bad_count", "gap", "detached", "mismatch",
+                                   "duplicate", "partial", "infinite"])
+def test_victory_resume_never_learns_from_zero_battles_or_guesses_credit(tmp_path, fault):
+    run = tmp_path / "mirror_loop" / "run_20261222_181803"
+    run.mkdir(parents=True)
+    common = dict(team=3, mode="endless_15f", outcome="exception:cannotOperateGameError",
+                  max_floor=15, elapsed_sec=30.12)
+    source = "run_20261222_172407"
+    summary = dict(common, recovery=dict(final_victory=True, source=source), start_floor=15, battle_events=[],
+                   battle_total_time=0., shop_total_time=0., telemetry=dict(battles_count=0),
+                   trial_ledger=dict(offense_level=74), prior_combat={"seconds": 1})
+    (run / "cycle_summary.json").write_text(json.dumps(summary))
+    linked = dict(battle_samples=43, battle_sample_sec=12616.23, without_battle_samples=[])
+    prev = [dict(run=source, battle_samples=43, battle_sample_sec=12616.23, battle_deadlines_reached=1)]
+    report = dict(common, run=run.name, decisions=[], linked_evidence=linked, before_recovery=prev,
+                  settlement_only=True)
+    if fault == "wrong_team":
+        report["team"] = 2
+    if fault == "duplicate":
+        prev.insert(0, dict(prev[0]))
+        linked.update(battle_samples=86, battle_sample_sec=25232.46)
+    if fault == "partial":
+        prev[0]["battle_samples"] = None
+    if fault == "infinite":
+        linked["battle_sample_sec"] = float("inf")
+    if fault == "negative":
+        linked["battle_sample_sec"] = -1
+    if fault == "bad_count":
+        linked["battle_samples"] = True
+    if fault == "gap":
+        linked["without_battle_samples"] = ["previous"]
+    if fault == "detached":
+        prev[0]["run"] = "other"
+    if fault == "mismatch":
+        prev[0]["battle_sample_sec"] = 9000
+    if fault != "missing":
+        (run / "cycle_review.json").write_text(json.dumps(report))
+    client = _FakeClient(json.dumps(dict(diagnosis="本段收尾", pack_danger_overrides={"绿林": 5},
+                                        trial_keyword_overrides={"攻击等级": 5})))
+    result = LocalCoach(client=client, memory_dir=tmp_path / "kpi", kb=False).postmortem(run, dry_run=True)
+    prompt = client.calls[0]["messages"][1]["content"]
+    data = json.loads(prompt.split("Run summary:\n")[1].split("\n\n")[0])
+    assert data["settlement_only"] and data["settlement_segment_sec"] == 30.12
+    assert not {"battle_events_count", "elapsed_sec", "battle_deadlines_reached", "telemetry",
+                "battle_total_time", "shop_total_time"} & data.keys()
+    assert result["pack_danger_overrides"] == result["trial_keyword_overrides"] == {}
+    assert ("12616.23" in str(result["verified_notes"])) == (fault == "ok")
+    if fault == "ok":
+        assert data["prior_combat"] == {"samples": 43, "seconds": 12616.23, "battle_deadlines_reached": 1}
+        assert "触发单场时限 1 次" in str(result["verified_notes"])
+    else:
+        assert "prior_combat" not in data
+
+
+@pytest.mark.parametrize("bad", [None, True, -1, 10000, "32", 32])
+def test_wave_heal_search_does_not_report_casts_or_healing(tmp_path, bad):
+    run = tmp_path / "mirror_loop" / "run_20261222_181803"
+    run.mkdir(parents=True)
+    common = dict(team=3, mode="endless_15f", outcome="completed", max_floor=15, elapsed_sec=30.12)
+    summary = dict(common, recovery=dict(final_victory=True), start_floor=15, battle_events=[])
+    sample = dict(boards=22, slots=154, hopeless=11, loaded=7, favorable=0, still_bad=1, unknown=6,
+                  heal_target=4, heal_miss=bad)
+    review = dict(common, run=run.name, decisions=[], final_waves={"2/3": sample})
+    (run / "cycle_summary.json").write_text(json.dumps(summary))
+    (run / "cycle_review.json").write_text(json.dumps(review))
+    client = _FakeClient(json.dumps(dict(diagnosis="检查治疗轮盘")))
+    result = LocalCoach(client=client, memory_dir=tmp_path / "kpi", kb=False).postmortem(run, dry_run=True)
+    system, request = client.calls[0]["messages"]
+    data = json.loads(request["content"].split("Run summary:\n")[1].split("\n\n")[0])
+    row = data["final_waves"]["2/3"]
+    assert not {"heal_target", "heal_miss"} & row.keys()
+    assert "十五层同一首领" in system["content"]
+    if bad == 32:
+        assert row["heal_card_search"] == {"located": 4, "not_located": 32}
+        assert "未定位 32 次" in str(result["verified_notes"])
+    else:
+        assert "heal_card_search" not in row
+
+
+@pytest.mark.parametrize("bad", [True, -1, None, 2, "0", 0])
+def test_only_explicit_deadlines_from_every_combat_segment_count(bad):
+    from module.expert.local_coach import _prior_combat
+
+    source = "run_20261222_172407"
+    summary = dict(mode="endless_15f", max_floor=15, recovery=dict(final_victory=True, source=source))
+    first = dict(run="run_20261222_135050", battle_samples=1, battle_sample_sec=2., battle_deadlines_reached=bad)
+    last = dict(run=source, battle_samples=1, battle_sample_sec=3., battle_deadlines_reached=1)
+    report = dict(run="run_20261222_181803", settlement_only=True, before_recovery=[first, last],
+                  linked_evidence=dict(battle_samples=2, battle_sample_sec=5., without_battle_samples=[]))
+    result = _prior_combat(summary, report)
+    assert result["seconds"] == 5.
+    if type(bad) is int and bad == 0:
+        assert result["battle_deadlines_reached"] == 1
+    else:
+        assert "battle_deadlines_reached" not in result
