@@ -506,3 +506,86 @@ def test_early_insulator_reward_needs_original_full_opening_and_balanced_debits(
     else:
         with pytest.raises(rec.RecoveryDenied):
             rec.checkpoint(run, "endless_15f", 3, "full_3")
+
+
+@pytest.mark.parametrize("fault", ["ok", "mixed", "missing", "different", "unpaid", "fresh", "other", "clock",
+                                   "heal", "wrong_cost", "star", "receipt", "pack", "newer", "changed_team"])
+def test_unreadable_charge_then_mist_preconditions(tmp_path, monkeypatch, fault):
+    from scripts.ops import mirror_credit as credit
+    from scripts.ops import mirror_recovery as rec
+
+    parent = tmp_path / "mirror_loop"
+    first, run = [parent / f"run_20261222_{s}" for s in ("125406", "132059")]
+    base = dict(mode="endless_15f", team=3, formation_number=3, gift_systems=["charge", "tremor"],
+                starlight_preset="full_3", entry_starlight=1159, modules_before=65, modules_after=None)
+    write_json(first / "cycle_summary.json", dict(base, outcome="running", start_floor=0,
+                                                  team=2 if fault == "changed_team" else 3))
+    write_json(first / "last_progress.json", dict(floor=3, scene="theme_pack", progress_seq=40, modules_before=65,
+                                                  started_at=100, last_touch_at=386, last_progress_at=386))
+    stamp(first / "starlight_entry.png", 103)
+    if fault != "missing":
+        stamp(first / "verified_opening.png", 105)
+    monkeypatch.setattr(credit, "_ocr", lambda path: path.name)
+    monkeypatch.setattr(credit, "_opening", lambda page, value: value == 1159 and fault != "different")
+    if fault == "newer":
+        (parent / "run_20261222_130001").mkdir()
+    write_json(run / "last_progress.json", dict(scene="shop", floor=4, progress_seq=47, started_at=400,
+                                               last_progress_at=620, last_touch_at=671, detail="in_shop step",
+                                               modules_before=65))
+    stamp(run / "resume_before.png", 396)
+    stamp(run / "unverified_after.png", 680)
+    book = DecisionLedger(run)
+    book.record(4, "pack", refresh=False, candidate="电闪雷鸣")
+    book.record(4, "pack_exit", left_screen=True, title="其他" if fault == "pack" else "电闪雷鸣")
+    book.record(4, "route", path=["shop"], direction="D", enter_clicked=True, map_alive=12)
+    book.record(4, "shop_open", amount=971)
+    book.record(4, "skill_replacement", before=971, after=731, selection=dict(sinner="堂吉诃德", source="search"))
+    book.record(4, "party_heal", before=730 if fault == "heal" else 731, after=None)
+    book.record(4, "purchase", before=731, after=476, gift="安息之地")
+    book.record(4, "purchase", before=475 if fault == "wrong_cost" else 476, after=278, gift="1B型八角螺栓")
+    book.record(4, "purchase", before=278, after=19, gift="撕裂的血囊")
+    book.record(4, "fusion_prompt", method="system", recipe="charge_hard_1.png" if fault != "other" else "charge_1.png",
+                gift="第一类永动机" if fault == "receipt" else None)
+    gifts = ["安息之地", "1B型八角螺栓", "撕裂的血囊", "充能式手套", "物理屏蔽力场"]
+    if fault == "mixed":
+        gifts.append("烟霾与铁丝网")
+    if fault == "unpaid":
+        gifts.pop(2)
+    saved = dict(base, start_floor=3, opening_cost=0, advisor_source=None if fault == "fresh" else first.name,
+                 last_map_starlight=None if fault == "star" else 298, max_floor=4, outcome=rec.FUSION_STOP,
+                 interrupted_at=590 if fault == "clock" else 679, owned_gifts=gifts, floor_decisions=compact_decisions(run),
+                 error_detail="未核实残影奖励或返回合成页，保留画面，停止后续合成")
+    write_json(run / "cycle_summary.json", saved)
+    if fault == "ok":
+        info = rec.checkpoint(run, "endless_15f", 3, "full_3")
+        assert info["mist_receipt"] and info["fusion_stop"] and info["skip_skill_floor"] == 4
+        assert info["paid_shop_balance"] == 19 and info["bonus_stars"] == 298
+        assert not info.get("pending_charge") and not info.get("charge_bonus")
+    else:
+        with pytest.raises(rec.RecoveryDenied):
+            rec.checkpoint(run, "endless_15f", 3, "full_3")
+
+
+@pytest.mark.parametrize("fault", ["ok", "missing", "extra", "wrong", "weak", "battle", "dialog", "coins"])
+def test_mist_panel_is_a_single_identified_receipt(fault):
+    from scripts.ops.mirror_fusion_receipt import mist_panel
+
+    texts = [("合成E.G.O饰品", 1282, 212), ("合成指南", 1921, 323), ("按等级排序", 2148, 324),
+             ("获得E.G.O饰品！", 1265, 366), ("友方单位通过技能效果使敌方单位增加的流血", 1473, 527),
+             ("强度变为2倍。", 1192, 579), ("回合结束时，使带有流血或特殊流血的敌方单", 1474, 677),
+             ("位在下回合速度值-2。", 1257, 727), ("烟霾与铁丝网", 821, 894), ("预期结果", 492, 934),
+             ("确认", 1293, 1068), ("CUSTOM LANGUAGE", 2468, 1421)]
+    if fault == "missing":
+        texts.pop(6)
+    if fault == "extra":
+        texts.append(("消耗", 1000, 1150))
+    if fault == "wrong":
+        texts[8] = ("血雾", 821, 894)
+    if fault == "coins":
+        texts.append(("299", 2068, 210))
+    screen = dict(image_size=[2560, 1440], scene="battle", danger_flags=[],
+                  wave_hint="WAVE 1/1" if fault == "battle" else None,
+                  ocr_items=[dict(text=t, cx=x, cy=y, score=.82 if fault == "weak" else .99) for t, x, y in texts])
+    if fault == "dialog":
+        screen["danger_flags"].append("has_abandon_button")
+    assert mist_panel(screen, 298) == (fault == "ok")

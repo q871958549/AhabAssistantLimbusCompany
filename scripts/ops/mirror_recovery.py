@@ -781,12 +781,12 @@ def _checkpoint_from(source, mode, team, preset, s, h):
     pack = _selected_pack(source, floor) if floor > 5 or (event_stop and floor == 2 and mode == "endless_15f") else None
     shop = {}
     if s.get("outcome") == FUSION_STOP:
-        if not push_matches(s) or preset != "full_3" or (floor <= 5 and floor != 2):
+        if not push_matches(s) or preset != "full_3" or (floor <= 5 and floor not in (2, 4)):
             raise RecoveryDenied("无法核实充能合成中断的原局")
-        if floor == 2:
+        if floor in (2, 4):
             pack = _selected_pack(source, floor)
-            if count or not pack or prior:
-                raise RecoveryDenied("未确认二层绝缘子原局或卡包")
+            if count or not pack or prior or (floor == 4 and pack != "电闪雷鸣"):
+                raise RecoveryDenied("未确认低层合成原局或卡包")
             shop = _fusion_stop(source, s, h)
         elif count == 1 and not pack and prior.get("pending_charge") == "orbit":
             pack, shop = _charge_bonus_stop(source, s, h, prior)
@@ -2522,6 +2522,12 @@ def _fusion_stop(source, saved, beat):
             balance -= cost
             if debit["kind"] == "purchase" and debit.get("gift") in saved["owned_gifts"]:
                 purchases.append([debit["gift"], cost])
+        if beat["floor"] == 4:
+            from scripts.ops.mirror_fusion_receipt import mist_stop
+
+            if not bonus:
+                raise RecoveryDenied("四层仅允许复核烟霾与铁丝网获得页")
+            return mist_stop(source, saved, shop, last, balance, stamp)
         if beat["floor"] == 2:
             if not bonus:
                 raise RecoveryDenied("二层仅允许核实绝缘子后的额外赠品")
@@ -2736,16 +2742,25 @@ def _bonus_dialog(source: Path, info: dict, initial: dict):
     from scripts.ops.inspect_screen import _run_ocr_on_image
 
     path = source / "unverified_after.png"
+    from scripts.ops.mirror_fusion_receipt import mist_panel
+
     poise = info.get("poise_bonus") is True
-    if (path.is_symlink() or not path.is_file() or not _bonus_panel(initial, info["bonus_stars"], poise=poise)
-            or poise == bool(info.get("discount_bonus"))):
+    mist = info.get("mist_receipt") is True
+
+    def matches(screen):
+        if mist:
+            return mist_panel(screen, info["bonus_stars"])
+        return _bonus_panel(screen, info["bonus_stars"], poise=poise)
+
+    if (path.is_symlink() or not path.is_file() or not matches(initial)
+            or sum((poise, mist, bool(info.get("discount_bonus")))) != 1):
         raise RecoveryDenied("未核实原店赠品")
     old, rc = inspect_screen(image_path=path, no_save=True, quiet=False)
-    if rc or old.get("source") != "offline_image" or not _bonus_panel(old, info["bonus_stars"], poise=poise):
+    if rc or old.get("source") != "offline_image" or not matches(old):
         raise RecoveryDenied("原店赠品画面不一致")
     with Image.open(path) as shot:
         regions = [(2024, 152, 2168, 265)]
-        if poise:
+        if poise or mist:
             regions.append((2031, 148, 2171, 262))
         for box in regions:
             digits = _run_ocr_on_image(shot.convert("RGB").crop(box), quiet=False)
@@ -2753,6 +2768,23 @@ def _bonus_dialog(source: Path, info: dict, initial: dict):
                     or not .98 <= digits[0]["score"] <= 1):
                 raise RecoveryDenied("未核实原店星芒余额")
         return shot.convert("L")
+
+
+def pending_mist_ready(source: Path, info: dict, display: str) -> bool:
+    """Inspect the interrupted shop without input before the original controller retries."""
+    if (info.get("mist_receipt") is not True or info.get("source") != source.name
+            or not 0 <= time.time() - info["pause_at"] <= 1800
+            or read_json(source / "last_progress.json") != read_json(source.parent.parent / "latest_progress.json")):
+        return False
+    screen, rc = inspect_screen(display=display, no_save=True, quiet=True)
+    if (rc or screen.get("source") != "live_display" or screen.get("display") != display
+            or not screen.get("display_alive") or screen["processes"]["ops_runners"]):
+        return False
+    game = current_game_start(candidates=screen["processes"]["limbus"])
+    if not game or game > info["first_started_at"]:
+        return False
+    _bonus_dialog(source, info, screen)
+    return current_game_start() == game and 0 <= time.time() - info["pause_at"] <= 1800
 
 
 def verify_charge_owner(game):
@@ -2793,7 +2825,7 @@ def resume_paid_fusion(auto, source, out_dir, info, initial, display):
                 or refused["error_detail"] != "没有确认回到大厅，保留当前画面"):
             raise RecoveryDenied("原店之后出现其他运行记录")
         evidence.append(prior / "unverified_before.png")
-    extra = info.get("discount_bonus") or info.get("poise_bonus")
+    extra = info.get("discount_bonus") or info.get("poise_bonus") or info.get("mist_receipt")
     if extra or info.get("charge_bonus") or _pending_charge_panel(initial):
         if (len(evidence) != 1 or initial.get("source") != "live_display" or initial.get("display") != display
                 or not initial.get("display_alive") or initial["processes"]["ops_runners"]
@@ -2805,10 +2837,12 @@ def resume_paid_fusion(auto, source, out_dir, info, initial, display):
             if (_previous_run(out_dir) != source or info.get("charge_bonus") or info.get("pending_charge")
                     or source.is_symlink()):
                 raise RecoveryDenied("赠品前出现其他运行或合成请求")
+            if info.get("mist_receipt") and game > info["first_started_at"]:
+                raise RecoveryDenied("原局游戏进程已变化")
             dialog = _bonus_dialog(source, info, initial)
             verify_charge_owner(game)
             record_resume(info, out_dir, "shop")
-            return None, dialog, "bonus", game
+            return None, dialog, "mist" if info.get("mist_receipt") else "bonus", game
         bonus = info.get("charge_bonus")
         if bonus:
             words = _words(initial)

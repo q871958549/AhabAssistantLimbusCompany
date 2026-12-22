@@ -89,6 +89,7 @@ def test_daily_overdue_alert_respects_reset_window(monkeypatch):
     "wait_reason", "skipped", "fusion", "newer", "wrong_run", "different_report", "stale_source",
     "replaced_case", "no_case", "retired", "exhausted", "cooldown", "farm", "missing_summary",
     "late_farm", "late_unit", "menu", "danger", "late_pause", "late_runner", "late_summary", "unknown_panel",
+    "mist", "mist_changed", "mist_expired", "mist_race", "mist_unrelated",
 ])
 def test_stalled_shop_can_only_return_to_its_original_save(tmp_path, monkeypatch, case):
     from scripts.ops import inspect_screen
@@ -98,13 +99,15 @@ def test_stalled_shop_can_only_return_to_its_original_save(tmp_path, monkeypatch
 
     now = 1_800_000_000.
     run = tmp_path / "run_20261220_072556"
-    outcome = recovery.FUSION_STOP if case == "fusion" else recovery.SKILL_REFUSAL
-    issue = f"{outcome}:F3"
-    summary = dict(outcome=outcome, mode="endless_15f", team=2, starlight_preset="full_3",
-                   max_floor=3, battle_events=[], error_detail="quote")
+    mist = case.startswith("mist")
+    floor, team = (4, 3) if mist else (3, 2)
+    outcome = recovery.FUSION_STOP if case == "fusion" or mist else recovery.SKILL_REFUSAL
+    issue = f"{outcome}:F{floor}"
+    summary = dict(outcome=outcome, mode="endless_15f", team=team, starlight_preset="full_3",
+                   max_floor=floor, battle_events=[], error_detail="quote")
     prior = 2 if case == "exhausted" else 0
     record = dict(issue=issue, run=run.name, outcome=outcome, prior_strikes=prior, detail="quote",
-                  expected="STALLED", battles=[], max_floor=3, resume_checked=False, commit="a"*40)
+                  expected="STALLED", battles=[], max_floor=floor, resume_checked=False, commit="a"*40)
     state = dict(phase="STALLED", previous_issue=issue, run_dir=str(run), infra_strikes=prior+1,
                  commit_at_launch="a"*40, wait_reason="no verified balance")
     if case == "wait_reason":
@@ -151,8 +154,12 @@ def test_stalled_shop_can_only_return_to_its_original_save(tmp_path, monkeypatch
     monkeypatch.setattr(autoheal, "probe", probe)
 
     def check(source, mode, team, preset):
-        assert (source, mode, team, preset) == (run, "endless_15f", 2, "full_3")
+        assert (source, mode, team, preset) == (run, "endless_15f", 3 if mist else 2, "full_3")
         checks.append(source)
+        if mist:
+            return dict(source=source.name, floor=floor, attempt=1, last_scene="shop", skip_skill_floor=floor,
+                        fusion_stop=True, mist_receipt=case != "mist_unrelated", paid_shop_balance=19,
+                        pause_at=now-1600 if case == "mist_expired" else now)
         if case == "spent":
             raise recovery.RecoveryDenied("balance decreased")
         if case == "paused":
@@ -167,15 +174,24 @@ def test_stalled_shop_can_only_return_to_its_original_save(tmp_path, monkeypatch
                     attempt=2 if case == "duplicate" else 1, skip_skill_floor=None if case == "skipped" else 3,
                     skill_balance=1287, modules_before=91, entry_starlight=1311, paused_quote=case == "unknown_panel")
 
+    if mist:
+        def ready(source, info, display):
+            probes.append(display)
+            if case == "mist_race":
+                runners.append(80)
+            return case != "mist_changed"
+
+        monkeypatch.setattr(recovery, "pending_mist_ready", ready)
     monkeypatch.setattr(recovery, "checkpoint", check)
     monkeypatch.setattr(loop, "ensure_game_and_start", lambda s: launches.append(s.get("recover_from")) or True)
     monkeypatch.setattr(loop.time, "time", lambda: now + (60 if case == "waiting" else 301))
     assert loop.tick() == 0
     after = loop.load_state()
-    assert launches == ([str(run)] if case == "safe" else [])
-    assert after["phase"] == ("RUNNING" if case == "safe" else "PAUSED" if case in {"paused", "late_pause"} else "STALLED")
-    assert after["autoheal"]["attempts"] == (1 if case == "safe" else 3 if case == "cooldown" else 0)
+    ready_case = case in ("safe", "mist")
+    assert launches == ([str(run)] if ready_case else [])
+    assert after["phase"] == ("RUNNING" if ready_case else "PAUSED" if case in {"paused", "late_pause"} else "STALLED")
+    assert after["autoheal"]["attempts"] == (1 if ready_case else 3 if case == "cooldown" else 0)
     if case in ("waiting", "cooldown", "busy", "multiple", "no_game", "foreign", "unknown_display"):
         assert not probes and not checks
-    if case == "safe":
+    if ready_case:
         assert probes == [":3"] and checks == [run] and after["wait_reason"] is None

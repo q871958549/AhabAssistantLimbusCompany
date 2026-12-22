@@ -1477,7 +1477,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
             m.shop.paid_shop_floor = resume["floor"]
             if resume.get("fusion_stop"):
                 m.shop.exit_only_floor = resume["floor"]
-                _emit("[RECOVERY] 原店只核实免费赠品及余额" if resume.get("discount_bonus") or resume.get("poise_bonus")
+                _emit("[RECOVERY] 原店只核实免费赠品及余额" if resume.get("discount_bonus") or resume.get("poise_bonus") or resume.get("mist_receipt")
                       else "[RECOVERY] 原店等待核对材料确认" if pending_charge
                       else "[RECOVERY] 已确认原店和扣款，合成结果未知，直接离店")
             if resume.get("heal_unconfirmed"):
@@ -1677,15 +1677,19 @@ def _run_cycle(args: argparse.Namespace) -> int:
             raise recovery.RecoveryDenied("止损证据不足，不发战斗或结算输入")
         if pending_charge:
             preview, dialog, shape, game = pending_charge
-            if shape == "bonus":
+            if shape in ("bonus", "mist"):
                 def verify_bonus():
                     recovery.verify_charge_owner(game)
                     if not 0 <= time.time() - resume["pause_at"] <= 1800:
                         raise recovery.RecoveryDenied("原店赠品已超过续局时限")
 
-                name = "天使所私" if resume.get("poise_bonus") else "翻新的商品"
-                m.shop.finish_pending_reward(m.floor, dialog, resume["paid_shop_balance"], bonus=name,
-                                             check_owner=verify_bonus)
+                if shape == "mist":
+                    m.shop.finish_pending_mist(m.floor, dialog, resume["paid_shop_balance"], resume["bonus_stars"],
+                                               check_owner=verify_bonus)
+                else:
+                    name = "天使所私" if resume.get("poise_bonus") else "翻新的商品"
+                    m.shop.finish_pending_reward(m.floor, dialog, resume["paid_shop_balance"], bonus=name,
+                                                 check_owner=verify_bonus)
             else:
                 m.shop.finish_pending_charge(m.floor, preview, dialog, shape, bonus_only=bool(resume.get("charge_bonus")),
                                              check_owner=lambda: recovery.verify_charge_owner(game))

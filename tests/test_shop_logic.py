@@ -5391,3 +5391,122 @@ def test_fifteenth_shelf_prioritizes_live_benefits():
     assert final_purchase("中指规矩", "tier", None, noir=True)
     assert final_purchase("震荡手环", "keyword", "tremor", noir=True)
     assert not final_purchase("赤红纠缠", "keyword", "bleed", noir=False)
+
+
+@pytest.mark.parametrize("fault", ["ok", "changed", "stale", "stars", "wrong", "position", "owner", "same",
+                                    "payment", "shelf", "second", "passive", "unreadable", "foreign"])
+def test_mist_receipt_never_replays_the_unreadable_charge(monkeypatch, fault):
+    mod, shop, auto, clicks, other, _ = _load_in_shop(monkeypatch)
+    shop.endless_rich_shop = True
+    shop.system, shop.second_system = "charge", True
+    shop.second_system_select, shop.second_system_setting = "tremor", 1
+    shop.shop_fuse_use_starlight = fault == "payment"
+    shop.exit_only_floor = shop.paid_shop_floor = 4
+    gifts = ["烟霾与铁丝网"] if fault == "same" else []
+    acquired = []
+    shop.expert_advisor = SimpleNamespace(owned_gifts=gifts,
+        record_acquired_gift=lambda name, source: acquired.append((name, source)))
+    original = Image.new("L", (2560, 1440), 12)
+    first = original.copy()
+    second = first if fault == "stale" else first.copy()
+    if fault == "changed":
+        second.putpixel((1110, 530), 88)
+    if fault == "stars":
+        second.putpixel((2047, 181), 15)
+    if fault == "foreign":
+        original.putpixel((900, 800), 10)
+    plain = Image.new("L", (2560, 1440), 2)
+    auto.screenshots_queue = [first, second, first.copy() if fault == "second" else plain,
+                              plain.copy(), plain.copy(), plain.copy()]
+
+    def find(key, **kwargs):
+        if "ego_gift_get_confirm" in key and auto.screenshot.getpixel((0, 0)) == 12:
+            return (900, 1050) if fault == "position" else (1204, 1063)
+        if "gifts_list_block" in key:
+            return (2248, 484)
+
+    def owner():
+        if fault == "owner":
+            raise mod.FusionDialogBlocked("changed owner")
+
+    monkeypatch.setattr(auto, "find_element", find)
+    monkeypatch.setattr(mod, "_verified_mist_card", lambda shot, stars: stars == 298 and fault != "unreadable")
+    monkeypatch.setattr(mod, "_fusion_field", lambda b: {915: "合成EGO饰品", 923: "关闭"}.get(b[0], ""))
+    monkeypatch.setattr(shop, "_visible_shelf_balance", lambda: 29 if fault == "shelf" else 19)
+    if fault == "ok":
+        shop.finish_pending_mist(4, original, 19, 298, check_owner=owner)
+    else:
+        with pytest.raises(mod.FusionDialogBlocked):
+            shop.finish_pending_mist(5 if fault == "wrong" else 4, original, 19, 298,
+                                     check_owner=None if fault == "passive" else owner)
+    sent = fault in ("ok", "second", "shelf")
+    assert acquired == ([("烟霾与铁丝网", "fusion_reward")] if fault in ("ok", "shelf") else [])
+    assert clicks == ([(1204, 1063)] if sent else []) + ([(1000, 1170)] if fault in ("ok", "shelf") else [])
+    assert not other
+
+
+@pytest.mark.parametrize("issue", ["ok", "dim", "different", "button", "effect", "stars", "header", "price"])
+def test_mist_receipt_demands_exact_effect_and_counters(monkeypatch, issue):
+    mod, _, _, clicks, other, _ = _load_in_shop(monkeypatch)
+    data = {
+        (290, 870): ("友方单位通过技能效果使敌方单位增加的流血", "强度变为2倍。",
+                     "回合结束时，使带有流血或特殊流血的敌方单", "位在下回合速度值-2。"),
+        (157, 560): ("获得E.G.O饰品！",), (108, 372): ("烟霾与铁丝网",), (97, 350): ("烟霾与铁丝网",),
+        (130, 440): ("确认",), (113, 144): ("298",), (114, 140): ("298",),
+    }
+    if issue == "different":
+        data[97, 350] = ("血雾",)
+    if issue == "button":
+        data[130, 440] = ("取消",)
+    if issue == "effect":
+        data[290, 870] = data[290, 870][::-1]
+    if issue == "header":
+        data[157, 560] = ("是否合成E.G.O饰品？",)
+    if issue == "price":
+        data[290, 870] += ("购买",)
+    if issue == "stars":
+        data[114, 140] = ("299",)
+
+    def read(crop):
+        lines = data[crop.shape]
+        return SimpleNamespace(txts=lines, scores=[.91 if issue == "dim" else .99]*len(lines))
+
+    monkeypatch.setattr(mod.ocr, "run", read)
+    frame = Image.new("L", (2560, 1440), 3)
+    assert mod._verified_mist_card(frame, 298) == (issue == "ok")
+    assert not clicks and not other
+
+
+@pytest.mark.parametrize("fault", ["ok", "fade", "blank", "contradict", "no_button", "wrong", "stale", "no_title"])
+def test_direct_charge_waits_for_two_identical_rewards(monkeypatch, fault):
+    mod, shop, auto, clicks, other, _ = _load_in_shop(monkeypatch)
+    shop._decision_floor = 4
+    first = Image.new("L", (2560, 1440), 10)
+    second = first.copy()
+    auto.screenshot = first
+    auto.screenshots_queue = [first if fault == "stale" else second, second.copy(), second.copy()]
+    rows = []
+    stage = []
+    shop.expert_advisor = SimpleNamespace(record_acquired_gift=lambda name, source: rows.append((name, source)),
+                                         record_stage=lambda label, meta, screenshot: stage.append((label, meta)))
+    monkeypatch.setattr(auto, "find_element", lambda *a, **kw: None if fault == "no_button" else (1204, 1063))
+    monkeypatch.setattr(mod, "_fusion_field", lambda box: "" if fault == "no_title" else
+                        "合成EGO饰品" if box[0] == 915 else "确认")
+
+    def name(shot):
+        if fault == "blank" or (fault == "fade" and shot is first):
+            return None
+        if fault == "wrong" or (fault == "contradict" and shot is second):
+            return "烟霾与铁丝网"
+        return "第一类永动机"
+
+    monkeypatch.setattr(mod, "_fusion_receipt_name", name)
+    if fault in ("ok", "fade"):
+        assert shop._direct_charge_receipt() == "第一类永动机"
+        assert clicks == [(1204, 1063)] and rows == [("第一类永动机", "fusion")]
+        assert len(stage) == 1 and stage[0][1]["name"] == "第一类永动机"
+    else:
+        with pytest.raises(mod.FusionDialogBlocked):
+            shop._direct_charge_receipt()
+        assert not clicks and not rows
+    assert not other

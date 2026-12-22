@@ -969,7 +969,9 @@ def _retry_refused_shop(state: dict, summary: dict, games: list[int]) -> bool:
     from scripts.ops.inspect_screen import _managed_probe_display
 
     source = Path(state.get("run_dir") or "")
-    if (summary.get("outcome") != recovery.SKILL_REFUSAL or source.parent != LOOP_DIR or source.is_symlink()
+    mist = (summary.get("outcome") == recovery.FUSION_STOP
+            and summary.get("max_floor") == 4 and summary.get("team") == 3)
+    if ((not mist and summary.get("outcome") != recovery.SKILL_REFUSAL) or source.parent != LOOP_DIR or source.is_symlink()
             or not re.fullmatch(r"run_[0-9]{8}_[0-9]{6}", source.name) or state.get("recover_from")
             or len(games) != 1 or not game_in_loop_scope(games)):
         return False
@@ -999,11 +1001,20 @@ def _retry_refused_shop(state: dict, summary: dict, games: list[int]) -> bool:
         if (info.get("source") != source.name or info.get("floor") != summary["max_floor"]
                 or info.get("last_scene") != "shop" or info.get("skip_skill_floor") != info["floor"]
                 or info.get("attempt") != 1 or info.get("paused_quote")
-                or type(info.get("skill_balance")) is not int or info["skill_balance"] < 0
                 or wd.scan_procs() != ([], games) or _managed_probe_display() != display):
             return False
-        scene, danger = autoheal.probe(display)
-        return (scene == "lobby" and not danger and not _farm_unit_active() and _runner_slot_available()
+        if mist:
+            if (info.get("mist_receipt") is not True or info.get("fusion_stop") is not True
+                    or not 0 <= time.time() - info["pause_at"] <= 1800
+                    or not recovery.pending_mist_ready(source, info, display)):
+                return False
+        else:
+            if type(info.get("skill_balance")) is not int or info["skill_balance"] < 0:
+                return False
+            scene, danger = autoheal.probe(display)
+            if scene != "lobby" or danger:
+                return False
+        return (not _farm_unit_active() and _runner_slot_available()
                 and latest() and latest_summary(state) == summary and review.read_json(report) == case
                 and wd.scan_procs() == ([], games) and game_in_loop_scope(games)
                 and _managed_probe_display() == display)
@@ -1077,8 +1088,10 @@ def _autoheal_stall(state: dict, now: float) -> bool:
         if action != "wait":
             if (action != "farm" and rec.get("attempts", 0) < autoheal.STALL_DAILY_LIMIT
                     and _retry_refused_shop(state, summary, games)):
-                action = autoheal.stall_action(rec, now=now, runners=runners, games=games, in_scope=in_scope,
-                                               scene="lobby", danger=[], wait_reason=reason)
+                # The receipt has its own checked surface. It cannot start a fresh dungeon.
+                action = ("proceed" if summary.get("outcome") == recovery.FUSION_STOP else
+                          autoheal.stall_action(rec, now=now, runners=runners, games=games, in_scope=in_scope,
+                                                scene="lobby", danger=[], wait_reason=reason))
                 if action == "proceed":
                     state["recover_from"] = state["run_dir"]
             else:

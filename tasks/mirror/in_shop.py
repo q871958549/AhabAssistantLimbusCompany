@@ -1333,6 +1333,24 @@ def _verified_bonus_card(shot: Image.Image, name: str) -> bool:
             and _charge_fusion_text(pixels[1005:1135, 1060:1500], {"确认"}))
 
 
+def _verified_mist_card(shot, stars):
+    """A named free receipt is evidence only for the item on this page."""
+    if (getattr(shot, "mode", None) != "L" or shot.size != (2560, 1440)
+            or type(stars) is not int or stars < 0):
+        return False
+    pixels = np.asarray(shot)
+    lines = ("友方单位通过技能效果使敌方单位增加的流血", "强度变为2倍。",
+             "回合结束时，使带有流血或特殊流血的敌方单", "位在下回合速度值-2。")
+    effect = ocr.run(pixels[480:770, 1040:1910])
+    return (_charge_tokens(effect, set(lines)) and tuple(effect.txts) == lines
+            and _charge_fusion_text(pixels[251:408, 990:1550], {"获得E.G.O饰品！"})
+            and _charge_fusion_text(pixels[848:956, 636:1008], {"烟霾与铁丝网"})
+            and _charge_fusion_text(pixels[843:940, 640:990], {"烟霾与铁丝网"})
+            and _charge_fusion_text(pixels[1005:1135, 1060:1500], {"确认"})
+            and _charge_fusion_text(pixels[152:265, 2024:2168], {str(stars)})
+            and _charge_fusion_text(pixels[148:262, 2031:2171], {str(stars)}))
+
+
 def _judgment_reward(shot, *, header=None, title=None):
     """A specific free follow-up with the third/fourth-position Slash effect."""
     if getattr(shot, "mode", None) != "L" or shot.size != (2560, 1440):
@@ -3100,6 +3118,50 @@ class Shop:
         finally:
             self._decision_floor = None
 
+    def finish_pending_mist(self, floor, dialog, balance, stars, *, check_owner):
+        """The earlier Charge receipt was lost. Do not replay it or infer a T-1."""
+        name = "烟霾与铁丝网"
+        if not (self.endless_rich_shop and self._noir() and not self.shop_fuse_use_starlight
+                and self.paid_shop_floor == self.exit_only_floor == floor == 4
+                and type(balance) is int and balance >= 0 and callable(check_owner)
+                and name not in self.expert_advisor.owned_gifts and _verified_mist_card(dialog, stars)):
+            raise FusionDialogBlocked("无法核实四层原店或饰品获得页")
+        self._decision_floor = floor
+        try:
+            button = "mirror/road_in_mir/ego_gift_get_confirm_assets.png"
+            prior, anchor = dialog, None
+            for _ in range(2):
+                check_owner()
+                shot = auto.take_screenshot()
+                if (shot is None or shot is prior or shot is dialog or shot is not auto.screenshot
+                        or not _verified_mist_card(shot, stars)
+                        or _fusion_field((915, 149, 1614, 280)) != "合成EGO饰品"
+                        or any(not np.array_equal(np.asarray(dialog)[y:b, x:r], np.asarray(shot)[y:b, x:r])
+                               for x, y, r, b in ((600, 309, 1966, 947), (2024, 152, 2168, 265)))):
+                    raise FusionDialogBlocked("四层饰品、效果或星芒未核实，未确认")
+                pos = auto.find_element(button, model="clam", threshold=.90)
+                if (not pos or not (1180 <= pos[0] <= 1228 and 1040 <= pos[1] <= 1086)
+                        or (anchor and anchor != pos)):
+                    raise FusionDialogBlocked("四层饰品确认按钮位置未核实")
+                prior, anchor = shot, pos
+            check_owner()
+            auto.mouse_click(int(anchor[0]), int(anchor[1]))
+            self._close_reward_list(name, check_owner)
+            self.expert_advisor.record_acquired_gift(name, source="fusion_reward")
+            self._verify_reward_balance(balance, check_owner)
+            log.info(f"已确认{name}，原合成产物仍未知，核实离店前余额 {balance}，不再交易")
+        finally:
+            self._decision_floor = None
+
+    def _verify_reward_balance(self, balance, check_owner):
+        old = None
+        for _ in range(2):
+            check_owner()
+            fresh = auto.take_screenshot()
+            if fresh is None or fresh is old or self._visible_shelf_balance() != balance:
+                raise FusionDialogBlocked("额外奖励后未核实原店余额，保留现场")
+            old = fresh
+
     def finish_pending_reward(self, floor, dialog, balance, *, bonus, check_owner):
         """Acknowledge the identified free reward only. Never use this to start a fusion."""
         previous = "绝缘子" if floor == 2 else "震颤耦合"
@@ -3117,13 +3179,7 @@ class Shop:
                     previous, check_owner=check_owner, pending_bonus=dialog)):
                 raise FusionDialogBlocked("未核实额外赠品按钮")
             self._close_reward_list(previous, check_owner)
-            old = None
-            for _ in range(2):
-                check_owner()
-                fresh = auto.take_screenshot()
-                if fresh is None or fresh is old or self._visible_shelf_balance() != balance:
-                    raise FusionDialogBlocked("额外奖励后未核实原店余额，保留现场")
-                old = fresh
+            self._verify_reward_balance(balance, check_owner)
             log.info(f"已核实赠品{bonus}及离店前余额 {balance}，不再交易")
         finally:
             self._decision_floor = None
@@ -3136,7 +3192,7 @@ class Shop:
             if shot is None:
                 continue
             if auto.find_element(button, model="clam", threshold=.9):
-                if name in _RECEIPT_BONUSES:
+                if name in _RECEIPT_BONUSES or name == "烟霾与铁丝网":
                     raise FusionDialogBlocked("已确认额外赠品，出现新的确认页，保留现场")
                 check_owner()
                 self._clear_fusion_bonus(name, check_owner=check_owner)
@@ -3158,6 +3214,43 @@ class Shop:
             auto.sleep(.6)
             return
         raise FusionDialogBlocked("成品已核实，未确认返回配方列表，停止操作")
+
+    def _direct_charge_receipt(self):
+        """Read the visible T-1 before dismissing it. The next page can already be a different gift."""
+        button = "mirror/road_in_mir/ego_gift_get_confirm_assets.png"
+        record = getattr(self.expert_advisor, "record_stage", None)
+        prior = anchor = last = None
+        for attempt in range(4):
+            if attempt:
+                auto.sleep(.2)
+                if auto.take_screenshot() is None:
+                    break
+            shot = auto.screenshot
+            if (shot is None or shot is last or getattr(shot, "mode", None) != "L" or shot.size != (2560, 1440)):
+                break
+            last = shot
+            pos = auto.find_element(button, model="clam", threshold=.90)
+            if not pos or not (1180 <= pos[0] <= 1228 and 1040 <= pos[1] <= 1086):
+                break
+            name = _fusion_receipt_name(shot)
+            if not name:
+                prior = None
+                continue
+            if (name != "第一类永动机" or _fusion_field((1060, 1005, 1500, 1135)) != "确认"
+                    or _fusion_field((915, 149, 1614, 280)) != "合成EGO饰品"):
+                break
+            if (prior is not None and pos == anchor and np.array_equal(
+                    np.asarray(prior)[309:947, 600:1966], np.asarray(shot)[309:947, 600:1966])):
+                if callable(record):
+                    try:
+                        record(f"mirror_charge_reward_f{self._decision_floor}",
+                               dict(floor=self._decision_floor, shape="hourglass", name=name), screenshot=shot)
+                    except (OSError, ValueError, RuntimeError) as exc:
+                        log.warning(f"未能保存永动机获得页 {exc}")
+                auto.mouse_click(int(pos[0]), int(pos[1]))
+                return self._remember_fusion(name, "system", "charge_hard_1.png")
+            prior, anchor = shot, pos
+        raise FusionDialogBlocked("未能连续核实第一类永动机获得页，不重复合成")
 
     def fuse_system_gifts(self):
         """合成主/副双体系公式饰品（如镇魂、盗来的火焰、血雾等）"""
@@ -3271,7 +3364,12 @@ class Shop:
                     raise self.RestartGame()
                 auto.mouse_to_blank()
                 shot = getattr(auto, "screenshot", None)
-                if auto.click_element("mirror/road_in_mir/ego_gift_get_confirm_assets.png"):
+                if (recipe == "charge_hard_1.png" and self.endless_rich_shop and self._noir()
+                        and self._decision_floor is not None and getattr(shot, "size", None) == (2560, 1440)):
+                    if auto.find_element("mirror/road_in_mir/ego_gift_get_confirm_assets.png"):
+                        previous = self._direct_charge_receipt()
+                        break
+                elif auto.click_element("mirror/road_in_mir/ego_gift_get_confirm_assets.png"):
                     previous = self._record_fusion_prompt(shot, "system", recipe=recipe)
                     break
 
