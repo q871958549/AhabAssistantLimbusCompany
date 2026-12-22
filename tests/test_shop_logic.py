@@ -7110,3 +7110,167 @@ def test_delayed_paid_roll_keeps_one_request_and_rechecks_both_frames(monkeypatc
         if case != "pending":
             evidence = compact["unconfirmed_actions"][-1]["refresh_check"]
             assert evidence["state"] != "confirmed" and len(evidence["balances"]) <= 3
+
+
+@pytest.mark.parametrize("push", [True, False])
+@pytest.mark.parametrize("state", ["button_refused", "confirm_missing", "confirm_refused", "still_open", "interrupted",
+                                   "late_ok", "ordinary"])
+def test_upgrade_attempt_always_stops_after_lost_confirmation(monkeypatch, tmp_path, state, push):
+    from scripts.ops.mirror_decisions import compact_decisions
+    from scripts.ops.mirror_report import analyze
+
+    mod, shop, auto, clicks, *_ = _load_in_shop(monkeypatch)
+    _managed_farm(shop, 1, [])
+    book = _track_shop(shop, auto, tmp_path, 359)
+    book.record(1, "purchase", before=359, after=204, gift="简历")
+    shop.expert_advisor.dual_farm = shop.farm_hard = not push
+    shop.endless_rich_shop = push
+    shop._upgrade_context = dict(system="charge", tier=1, special=None)
+    auto.screenshot = Image.new("L", (2560,1440), 210)
+    auto.screenshots_queue = [auto.screenshot, auto.screenshot.copy()]
+    btn, confirm = (1609,1171), (1410,923)
+    auto.find_map["mirror/shop/sort_button_assets.png"] = [(610,115)]
+    auto.find_map["mirror/shop/power_up_assets.png"] = [btn]
+    modal = [None, confirm, None] if state == "late_ok" else [confirm, None]
+    if state == "still_open":
+        modal = [confirm]
+    if state == "confirm_missing":
+        modal = [None]
+    auto.find_map["mirror/shop/power_up_confirm_assets.png"] = [None] + modal
+    headers = iter([(204,60), (144,120)])
+    done = iter([False, True])
+    monkeypatch.setattr(mod, "_is_selected_gift_maxed", lambda: next(done))
+    monkeypatch.setattr(mod, "_upgrade_header", lambda *a, **kw: next(headers))
+    monkeypatch.setattr(mod, "_is_button_unaffordable", lambda *a, **kw: False)
+    monkeypatch.setattr(mod, "retry", lambda: state != "interrupted")
+    def press(*xy):
+        clicks.append(xy)
+        return xy != {"button_refused":btn, "confirm_refused":confirm}.get(state)
+    monkeypatch.setattr(auto,"mouse_click",press)
+    if state == "interrupted":
+        with pytest.raises(shop.RestartGame):
+            shop.ego_gift_to_power_up()
+    else:
+        assert shop.ego_gift_to_power_up() is (state in ("ordinary","late_ok"))
+    assert clicks == ([btn] if state in ("button_refused","confirm_missing") else [btn,confirm])
+    book.record(1, "shop_close", amount=144)
+    rows = compact_decisions(tmp_path)
+    visit, = rows[0]["shops"]
+    summary = analyze(dict(mode="farm_hard",outcome="completed"),rows)
+    if state in ("ordinary","late_ok"):
+        assert visit["enhance"] == {"count":1, "spent":60}
+        assert visit["unconfirmed"] == 0 and visit["unattributed_delta"] == 0
+        assert not list(tmp_path.glob("*.png"))
+    else:
+        assert visit["enhance"] == {"count":0, "spent":0}
+        assert visit["unattributed_delta"] == -60
+        if state in ("still_open", "interrupted"):
+            assert visit["unconfirmed"] == 1
+            a, = visit["unconfirmed_actions"]
+            assert a["before"] == 204 and a["after"] is None and a["quote"] == 60
+            assert [v["state"] for v in a["upgrade_readings"]] == ["quote", state]
+            assert any("未核实强化扣款" in n for n in summary["review"])
+        else:
+            assert visit["unconfirmed"] == 0 and visit["upgrade_blocked"]["reason"] == state
+            assert visit["upgrade_blocked"]["quote"] == 60
+            assert any("强化确认未提交" in n for n in summary["review"])
+    book.record(1,"shop_open",amount=144)
+    assert "upgrade_blocked" not in compact_decisions(tmp_path)[0]["shops"][-1]
+
+
+@pytest.mark.parametrize("case", ["after", "before", "mixed", "balanced", "sale", "stale", "missing",
+                                  "unconfirmed", "broken", "old_file", "new_visit", "invalid"])
+def test_unexplained_shelf_drop_keeps_amount_crops_but_never_infers_a_purchase(tmp_path, case):
+    from scripts.ops.mirror_decisions import DecisionLedger, compact_decisions
+    from scripts.ops.mirror_report import analyze
+    book = DecisionLedger(tmp_path)
+    floor = 2
+    book.record(floor,"shop_open",amount=549)
+    book.record(floor,"party_heal",before=549, after=449, quote=100)
+    book.record(floor,"keyword_refresh",before=449,after=359,quote=90,shelf_changed=True)
+    book.record(floor,"purchase",before=358 if case=="broken" else 359,after=204,gift="简历")
+    visit = book.floors[floor]["shops"][-1]
+    if case == "unconfirmed":
+        book.record(floor,"normal_refresh",before=204,after=None,quote=60)
+    opening = 144 if case=="before" else 177 if case=="mixed" else 204
+    final = {"balanced":204, "sale":209}.get(case,144)
+    first = Image.new("L",(2560,1440),153)
+    after = first if case=="stale" else Image.new("L",(2560,1440),190)
+    if case=="old_file":
+        old=tmp_path/"balance_f2_visit1_exit.png"
+        old.write_bytes(b"earlier")
+    if case=="new_visit":
+        book.record(2,"shop_close",amount=204)
+        book.record(2,"shop_open",amount=204)
+    if case=="invalid":
+        opening = True
+    note = None if case=="missing" else (visit, opening, first)
+    book.record(2,"shop_close",amount=final,upgrade_entry=note,exit_frame=after)
+    rows=compact_decisions(tmp_path)
+    v=rows[0]["shops"][-1]
+    assert v["enhance"] == {"count":0,"spent":0}
+    assert v["exit"]==final
+    if case not in ("after","before","mixed","old_file"):
+        assert "balance_gap" not in v and not list(tmp_path.glob("balance*.png"))
+        return
+    assert v["unattributed_delta"]==-60 and v["unconfirmed"]==0
+    gap=v["balance_gap"]
+    assert gap["posted"]==204 and gap["upgrade_entry"]==opening
+    assert gap["exit"]==144
+    assert gap["stage"]==("after" if case=="old_file" else case)
+    if case=="old_file":
+        assert old.read_bytes()==b"earlier" and "exit" not in gap["images"]
+    else:
+        assert set(gap["images"])=={"entry","exit"}
+        for key,level in (("entry",153),("exit",190)):
+            with Image.open(tmp_path/gap["images"][key]) as image:
+                assert image.size == (173,94) and image.getextrema()==(level,level)
+    summary=analyze(dict(mode="farm_hard",outcome="completed"),rows)
+    assert any("强化前" in n and "204" in n and "144" in n for n in summary["review"])
+
+
+@pytest.mark.parametrize("floor", [2, 15])
+@pytest.mark.parametrize("case", ["short", "entry_dim", "exit_dim", "balanced", "ocr_changed"])
+def test_in_shop_carries_only_matching_visible_upgrade_shelves_to_close(monkeypatch, tmp_path, floor, case):
+    from scripts.ops.mirror_decisions import DecisionLedger, compact_decisions
+
+    _, shop, auto, clicks, elem_clicks, *_ = _load_in_shop(monkeypatch)
+    _managed_farm(shop, floor, [])
+    book = DecisionLedger(tmp_path)
+    shop.expert_advisor = SimpleNamespace(decision_ledger=book, hard_mode=True, dual_farm=floor == 2)
+    shop.endless_rich_shop, shop.farm_hard = floor == 15, floor == 2
+    shop.do_not_heal = shop.do_not_sell = shop.do_not_fuse = True
+    shop.fuse_aggressive_switch = shop.skill_replacement = shop.do_not_buy = shop.do_not_enhance = False
+    shop.ignore_shop = [False] * 5
+    monkeypatch.setattr(shop, "heal_sinner", lambda **kwargs: None)
+    monkeypatch.setattr(shop, "buy_gifts", lambda: shop._record_debit("purchase", 219, 64, gift="简历"))
+    amounts = iter([219, 64 if case == "balanced" else 4])
+    monkeypatch.setattr(shop, "_observed_shop_balance", lambda: next(amounts))
+
+    def read_shelf():
+        if case == "ocr_changed":
+            auto.screenshot = auto.screenshot.copy()
+        return 64
+
+    monkeypatch.setattr(shop, "_get_cost", read_shelf)
+    auto.find_map["mirror/shop/shop_coins_assets.png"] = [(200, 300)]
+    auto.find_map["mirror/shop/leave_assets.png"] = [(45, 80)]
+    auto.find_map["mirror/road_in_mir/legend_assets.png"] = [None, (300, 150)]
+    auto.click_map["mirror/shop/leave_assets.png"] = [True]
+    levels = [202, 95 if case == "entry_dim" else 182, 200, 95 if case == "exit_dim" else 193, 209]
+    if floor == 15:
+        levels.insert(0, 215)  # Mandatory revive check before purchase.
+    auto.screenshots_queue = [Image.new("L", (1280, 720), v) for v in levels]
+    shop.in_shop(floor)
+    assert not auto.screenshots_queue and not clicks and elem_clicks.count("mirror/shop/leave_assets.png") == 1
+    assert shop._decision_floor is None and shop._upgrade_entry is None
+    visit, = compact_decisions(tmp_path)[0]["shops"]
+    assert visit["enhance"]["count"] == 0 and visit["unconfirmed"] == 0
+    if case != "short":
+        assert "balance_gap" not in visit and not list(tmp_path.glob("balance*.png"))
+        return
+    gap = visit["balance_gap"]
+    assert (gap["posted"], gap["upgrade_entry"], gap["exit"]) == (64, 64, 4)
+    for label, value in (("entry", 182), ("exit", 193)):
+        with Image.open(tmp_path / gap["images"][label]) as crop:
+            assert crop.getextrema() == (value, value)

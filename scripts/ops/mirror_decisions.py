@@ -45,6 +45,41 @@ def _upgrade_readings(folder: Path, floor: int, visit: int, samples: list, *, sk
     return result
 
 
+def _shelf_gap(folder: Path, floor: int, index: int, visit: dict, sample: tuple | None, last) -> dict | None:
+    """Preserve a clean chain's unexplained drop, without labeling it an upgrade."""
+    if (not isinstance(sample, tuple) or len(sample) != 3 or sample[0] is not visit or visit.get("unconfirmed") != 0
+            or _balance(sample[1]) is None or sample[2] is None or last is None or last is sample[2]):
+        return None
+    amount = _balance(visit.get("entry"))
+    end = _balance(visit.get("exit"))
+    for item in visit.get("debits", ()):
+        before, after = _balance(item.get("before")), _balance(item.get("after"))
+        if (before is None or after is None or before != amount or after >= before
+                or before - after != item.get("cost") or item.get("kind") == "enhance"):
+            return None
+        amount = after
+    if amount is None or end is None or end >= amount:
+        return None
+    first = sample[1]
+    stage = "before" if first == end else "after" if first == amount else "mixed"
+    images = {}
+    for label, frame in (("entry", sample[2]), ("exit", last)):
+        try:
+            if not 720 <= frame.height <= 1440 or abs(frame.width/frame.height - 16/9) > .02:
+                continue
+            # Shelf my_money_bbox at 1440p. No inventory, profile or cursor history.
+            box = tuple(round(x * frame.height / 1440) for x in (1142, 227, 1315, 321))
+            data = io.BytesIO()
+            frame.crop(box).convert("L").save(data, format="PNG")
+            path = folder / f"balance_f{floor}_visit{index}_{label}.png"
+            with path.open("xb") as out:
+                out.write(data.getvalue())
+            images[label] = path.name
+        except (OSError, TypeError, ValueError, AttributeError) as exc:
+            logging.warning("无法留存货架余额局部图 %s", exc)
+    return dict(posted=amount, upgrade_entry=first, exit=end, stage=stage, images=images)
+
+
 def _unnamed_purchase(folder: Path, floor: int, visit: int, index: int, frames: tuple) -> dict:
     """Two small existing nameplates at most, no new screenshot or inferred name."""
     images = {}
@@ -228,6 +263,10 @@ class DecisionLedger:
                     visit["empty_s1"] = sorted(set(visit.get("empty_s1", [])) | {index})
             elif action == "shop_close":
                 visit.update(exit=_balance(fields["amount"]), returned=True)
+                gap = _shelf_gap(self.path.parent, floor, len(row["shops"]), visit,
+                                 fields.get("upgrade_entry"), fields.get("exit_frame"))
+                if gap:
+                    visit["balance_gap"] = gap
                 if visit.get("keyword_requests") and visit["exit"] is not None:
                     self.last_keyword_target = visit["keyword_requests"][-1]
             elif action == "inventory_core":
@@ -259,6 +298,10 @@ class DecisionLedger:
                 before, quote, reserve = (_balance(fields.get(k)) for k in ("before", "quote", "reserve"))
                 if (before and quote and reserve and 0 <= before - quote < reserve <= before):
                     visit["upgrade_reserve"] = dict(before=before, quote=quote, reserve=reserve)
+            elif (action == "upgrade_blocked" and "upgrade_blocked" not in visit
+                  and fields.get("reason") in ("button_refused", "confirm_missing", "confirm_refused")):
+                visit["upgrade_blocked"] = dict(reason=fields["reason"], before=_balance(fields.get("before")),
+                                                 quote=_balance(fields.get("quote")))
             elif (action == "upgrade_skip" and "upgrade_skip" not in visit
                   and fields.get("reason") in ("balance", "quote")):
                 visit["upgrade_skip"] = dict(reason=fields["reason"], selection=fields.get("selection"),
@@ -557,7 +600,8 @@ def _compact(floors: list[dict], *, all_floors: bool = False) -> list[dict]:
                     visit["skill_refusal"] = shop["skill_refusal"]
                 if shop.get("missing_panel"):
                     visit["missing_panel"] = shop["missing_panel"]
-                for key in ("upgrade_skip", "upgrade_followup", "upgrade_reserve", "unnamed_purchases"):
+                for key in ("upgrade_skip", "upgrade_followup", "upgrade_reserve", "unnamed_purchases",
+                            "upgrade_blocked", "balance_gap"):
                     if shop.get(key):
                         visit[key] = shop[key]
                 tracked = 0

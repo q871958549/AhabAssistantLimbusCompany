@@ -2090,7 +2090,17 @@ class Shop:
 
             # References only. The ledger crops them only for an unreconciled charge.
             samples = [("quote", auto.screenshot)] if expected is not None else []
-            auto.mouse_click(btn_pos[0], btn_pos[1])
+
+            def blocked(reason: str) -> bool:
+                if self._decision_floor is not None and callable(getattr(ledger, "record", None)):
+                    ledger.record(self._decision_floor, "upgrade_blocked", reason=reason,
+                                  before=cur_cost, quote=expected)
+                log.warning(f"强化确认未提交，停止本次强化：{reason}")
+                return False
+
+            pressed = auto.mouse_click(btn_pos[0], btn_pos[1])
+            if managed and pressed is False:
+                return blocked("button_refused")
             auto.mouse_to_blank()
             auto.sleep(0.35)
 
@@ -2101,9 +2111,19 @@ class Shop:
                     break
                 auto.sleep(0.25)
             if not confirm_pos:
-                return True
+                # The first input might still open a delayed dialog over the next card.
+                return blocked("confirm_missing") if managed else True
 
-            auto.mouse_click(confirm_pos[0], confirm_pos[1])
+            pressed = auto.mouse_click(confirm_pos[0], confirm_pos[1])
+            if managed and pressed is False:
+                return blocked("confirm_refused")
+
+            def unresolved(reason: str) -> None:
+                if managed:
+                    self._record_debit("enhance", cur_cost, None, quote=expected,
+                                       upgrade_samples=[*samples, (reason, auto.screenshot)])
+                    log.warning(f"强化确认后缺少扣款回执，余额 {cur_cost}，报价 {expected}，状态 {reason}")
+
             still_open = True
             for _wait in range(5):
                 auto.sleep(0.3)
@@ -2111,6 +2131,7 @@ class Shop:
                     still_open = False
                     break
             if still_open:
+                unresolved("still_open")
                 auto.mouse_click_blank()
                 if hasattr(auto, "key_press"):
                     try:
@@ -2124,6 +2145,7 @@ class Shop:
 
             auto.sleep(0.4)
             if retry() is False:
+                unresolved("interrupted")
                 raise self.RestartGame()
             if expected is None:
                 after_cost = self._read_cost_quiet(report_health=False)
@@ -4722,7 +4744,19 @@ class Shop:
 
         log.debug("开始执行饰品升级模块")
         self.enhance_gifts_list = []
+        initial_frame = auto.screenshot
         initial_cost = self._get_cost()
+        # Reuse the shelf reading already taken for affordability. Diagnostics
+        # may explain a gap later, never change the quoted price or a debit.
+        if (self._decision_floor is not None and (self.endless_rich_shop or self._managed_farm())
+                and initial_frame is not None and initial_frame is auto.screenshot
+                and type(initial_cost) is int and initial_cost >= 0):
+            book = getattr(getattr(self, "expert_advisor", None), "decision_ledger", None)
+            shops = getattr(book, "floors", {}).get(self._decision_floor, {}).get("shops", [])
+            if (shops and shops[-1].get("returned") is False and not shops[-1].get("unconfirmed")
+                    and auto.find_element("mirror/shop/leave_assets.png", model="clam")
+                    and _visible_roll_shelf(initial_frame, cfg.set_win_size / 1440)):
+                self._upgrade_entry = (shops[-1], initial_cost, initial_frame)
         if 0 <= initial_cost < MIN_ENHANCE_COST:
             log.info(f"剩余经费不足 ({initial_cost})，跳过饰品强化")
             return True
@@ -5403,6 +5437,7 @@ class Shop:
         ledger = getattr(getattr(self, "expert_advisor", None), "decision_ledger", None)
         self._decision_floor = None
         exit_amount = None
+        exit_frame = self._upgrade_entry = None
         heal = False
         sell = False
         buy = False
@@ -5540,14 +5575,20 @@ class Shop:
                     raise self.RestartGame()
                 if auto.find_element("mirror/road_in_mir/legend_assets.png"):
                     if ledger is not None and self._decision_floor is not None:
-                        ledger.record(layer, "shop_close", amount=exit_amount)
+                        ledger.record(layer, "shop_close", amount=exit_amount,
+                                      upgrade_entry=self._upgrade_entry, exit_frame=exit_frame)
                     break
                 if auto.click_element("mirror/shop/leave_shop_confirm_assets.png"):
                     continue
                 if (ledger is not None and self._decision_floor is not None
                         and auto.find_element("mirror/shop/shop_coins_assets.png")
                         and auto.find_element("mirror/shop/leave_assets.png")):
+                    shelf = auto.screenshot
                     exit_amount = self._observed_shop_balance()
+                    exit_frame = None
+                    if (self._upgrade_entry and shelf is auto.screenshot
+                            and _visible_roll_shelf(shelf, cfg.set_win_size / 1440)):
+                        exit_frame = shelf
                 if auto.click_element("mirror/shop/leave_assets.png"):
                     auto.sleep(1)
                     continue
@@ -5568,6 +5609,7 @@ class Shop:
             return
         finally:
             self.skill_replacement = original_skill
+            self._upgrade_entry = None
             self._decision_floor = None
 
     def _read_cost_quiet(self, *, in_heal: bool = False, report_health: bool = False) -> int:

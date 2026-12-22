@@ -311,6 +311,17 @@ def analyze(summary: dict, decisions: list[dict], *, settlement: dict | None = N
         notes.append(f"技能替换未提交，{refusal['reason']}。")
     for row in decisions:
         for index, shop in enumerate(row["shops"], 1):
+            if gap := shop.get("balance_gap"):
+                notes.append(f"第 {row['floor']} 层第 {index} 次入店，最后核实余额 {gap['posted']}，"
+                             f"强化前读到 {gap['upgrade_entry']}，离店前读到 {gap['exit']}，差额未算作强化。")
+            if blocked := shop.get("upgrade_blocked"):
+                cause = {"button_refused": "按钮输入被拒", "confirm_missing": "未见确认框",
+                         "confirm_refused": "确认输入被拒"}.get(blocked.get("reason"), "缺少输入凭据")
+                notes.append(f"第 {row['floor']} 层第 {index} 次入店，{cause}，强化确认未提交。")
+            if any(item.get("state") in ("still_open", "interrupted")
+                   for a in shop.get("unconfirmed_actions", []) if a.get("kind") == "enhance"
+                   for item in a.get("upgrade_readings", [])):
+                notes.append(f"第 {row['floor']} 层第 {index} 次入店，确认后未核实强化扣款，未重复提交。")
             if delayed := (shop.get("normal_refresh") or {}).get("delayed"):
                 notes.append(f"第 {row['floor']} 层第 {index} 次入店，补读确认 {delayed} 次普通刷新，未重复点击。")
             if any(a.get("refresh_check") for a in shop.get("unconfirmed_actions", [])):
