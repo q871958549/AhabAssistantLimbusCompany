@@ -847,7 +847,8 @@ def test_second_upgrade_requires_continuous_balance_and_new_quote(monkeypatch, t
     auto.screenshot = _make_shelf_img(draw_arrow=False, fill=210)
     auto.find_map["mirror/shop/sort_button_assets.png"] = [(610, 115)]
     auto.find_map["mirror/shop/power_up_assets.png"] = [(300, 350)]
-    auto.find_map["mirror/shop/power_up_confirm_assets.png"] = [(650, 410), None] * 2
+    # The second button frame must also be clear before starting a new upgrade.
+    auto.find_map["mirror/shop/power_up_confirm_assets.png"] = [(650, 410), None, None, (650, 410), None]
     headers = iter([(852, 35), (817, 70), next_quote, (747, None)])
     monkeypatch.setattr(mod, "_upgrade_header", lambda shot: next(headers))
     both = next_quote == (817, 70)
@@ -6115,7 +6116,7 @@ def test_preserve_rerun_budget_on_low_tier_upgrades_only(monkeypatch, tmp_path, 
     auto.screenshot = _make_shelf_img(draw_arrow=False, fill=210)
     auto.find_map["mirror/shop/sort_button_assets.png"] = [None if case == "no_panel" else (610, 115)]
     auto.find_map["mirror/shop/power_up_assets.png"] = [(300, 350)]
-    auto.find_map["mirror/shop/power_up_confirm_assets.png"] = [(650, 410), None] * 2
+    auto.find_map["mirror/shop/power_up_confirm_assets.png"] = [(650, 410), None, None, (650, 410), None]
     headers = iter([(start, None if case == "no_quote" else 42), (start-42, 84), (start-42, 84), (start-126, None)])
     monkeypatch.setattr(mod, "_upgrade_header", lambda shot: next(headers))
     monkeypatch.setattr(shop, "_read_cost_quiet", lambda **kw: start)
@@ -6699,6 +6700,12 @@ def test_last_shop_verified_52_only_releases_the_next_card(monkeypatch, tmp_path
         # The next card has no independent price. Do not submit the old preview or repeat the first card.
         assert clicks[2:] == [first_card, (1609, 1171), confirm, second_card]
         assert book.floors[floor]["shops"][-1]["debits"][-1]["after"] == 3774
+        followup = book.floors[floor]["shops"][-1]["upgrade_followup"]
+        assert followup["stage"] == "next_gift" and followup["confirmed_balance"] == 3774
+        assert followup["read_balance"] == (next_offer[0] if next_offer[0] >= 0 else None)
+        assert followup["quote"] == next_offer[1]
+        assert followup["reason"] == {"new_card": "balance", "no_price": "quote",
+                                      "wrong_balance": "conflict"}[case]
         return
     released = shop.ego_gift_to_power_up()
     assert clicks == [(1609, 1171), confirm]
@@ -6819,3 +6826,123 @@ def test_managed_normal_refresh_requires_a_verified_shelf_before_next_action(mon
         assert not samples
     elif case in ("modal", "missing_after", "wrong_size", "unchanged"):
         assert len(samples) == 1
+
+
+@pytest.mark.parametrize("case", [
+    "farm_price", "noir_price", "farm_balance", "noir_balance", "conflict", "conflict_no_price",
+    "paid", "wrong_panel", "lingering", "missed_debit", "reused", "after_skip", "different_capture",
+])
+def test_second_quote_retains_evidence_but_never_creates_a_second_debit(monkeypatch, tmp_path, case):
+    from scripts.ops.mirror_decisions import compact_decisions
+    from scripts.ops.mirror_report import analyze
+
+    mod, shop, auto, clicks, *_ = _load_in_shop(monkeypatch)
+    floor = 5
+    noir = case.startswith("noir")
+    start, cost = (659, 84) if noir else (308, 100)
+    balance = start - cost
+    book = _track_shop(shop, auto, tmp_path, start)
+    book.record(1, "shop_close", amount=start)
+    book.record(floor, "shop_open", amount=start)
+    shop._decision_floor = floor
+    shop.system, shop.second_system_select = ("charge", "tremor") if noir else ("bleed", "charge")
+    shop.second_system_setting = 1
+    shop.expert_advisor.dual_farm = shop.farm_hard = not noir
+    shop.endless_rich_shop = noir
+    shop._upgrade_context = dict(system="charge", tier=2 if noir else 1, special=None)
+    if case == "after_skip":
+        book.record(floor, "upgrade_skip", reason="balance", selection=None, samples=[])
+    ref = Image.new("L", (2560, 1440), 210)
+    first, current = ref.copy(), ref.copy()
+    if case == "reused":
+        current = first
+    if case == "different_capture":
+        current.paste(9, (1800,130,1810,150))
+    auto.screenshot = ref
+    auto.screenshots_queue = [ref.copy(), ref.copy(), ref.copy(), ref.copy(), first, current]
+    power, approve = (1609, 1171), (700, 840)
+    auto.find_map["mirror/shop/power_up_assets.png"] = [power]
+    auto.find_map["mirror/shop/sort_button_assets.png"] = [(640, 512), None if case == "wrong_panel" else (640, 512)]
+    normal_find = auto.find_element
+
+    def find(name, **kwargs):
+        if name == "mirror/shop/power_up_confirm_assets.png":
+            if kwargs.get("take_screenshot"):
+                auto.take_screenshot()
+            if len(clicks) == 2 and case == "lingering" and auto.screenshot is current:
+                return approve
+            return approve if len(clicks) % 2 else None
+        return normal_find(name, **kwargs)
+
+    def header(frame, **kwargs):
+        if not clicks:
+            return start, cost
+        if case.endswith("balance"):
+            return -1, None
+        if case.startswith("conflict"):
+            return balance + 10, 70 if case == "conflict" else None
+        return balance, 70 if case in ("paid", "lingering") else None
+
+    monkeypatch.setattr(auto, "find_element", find)
+    monkeypatch.setattr(mod, "_upgrade_header", header)
+    monkeypatch.setattr(shop, "_upgrade_balance_after", lambda: (
+        start if case == "missed_debit" else balance if len(clicks) == 2 else balance - 70, "read"))
+    assert shop.ego_gift_to_power_up() is (case == "paid")
+    assert clicks == [power, approve] * (2 if case == "paid" else 1)
+    end = start if case == "missed_debit" else balance - (70 if case == "paid" else 0)
+    book.record(floor, "shop_close", amount=end)
+    entries = compact_decisions(tmp_path)
+    visit = entries[-1]["shops"][0]
+    assert visit["unconfirmed"] == int(case == "missed_debit")
+    assert visit["enhance"]["spent"] == start-end
+    if case in ("paid", "wrong_panel", "missed_debit", "lingering"):
+        assert not visit.get("upgrade_followup")
+        return
+    skip = visit["upgrade_followup"]
+    assert skip["stage"] == "same_gift" and skip["selection"] == shop._upgrade_context
+    assert skip["confirmed_balance"] == balance
+    reason = "balance" if case.endswith("balance") else "conflict" if case.startswith("conflict") else "quote"
+    assert skip["reason"] == reason
+    assert skip["read_balance"] == (None if reason == "balance" else balance+10 if reason == "conflict" else balance)
+    assert skip["quote"] == (70 if case == "conflict" else None)
+    assert len(skip["headers"]) == (1 if case == "reused" else 2)
+    for row in skip["headers"]:
+        assert (tmp_path / row["header"]).name.startswith("upgrade_followup_f5_visit1_")
+        with Image.open(tmp_path / row["header"]) as image:
+            assert image.size == (460, 150)
+            assert image.getpixel((0, 0)) == (9 if case == "different_capture" and row["state"] == "button" else 210)
+    if case == "after_skip":
+        assert visit["upgrade_skip"]["reason"] == "balance"
+    report = analyze(dict(mode="endless_15f" if noir else "farm_hard", battle_events=[]), entries)
+    assert report["unconfirmed_debits"] == 0 and not report["shop_discrepancies"]
+    assert any("第二次强化未提交" in n and str(balance) in n for n in report["review"])
+
+
+@pytest.mark.parametrize("case", [
+    "missing", "purchase", "mismatch", "another", "closed", "no_amount", "no_stage",
+    "valid_offer", "previous_shop", "duplicate",
+])
+def test_upgrade_followup_requires_the_last_same_visit_payment(tmp_path, case):
+    from scripts.ops.mirror_decisions import DecisionLedger
+
+    book = DecisionLedger(tmp_path)
+    book.record(5, "shop_open", amount=308)
+    selection = dict(tier=1, system="charge")
+    if case != "missing":
+        book.record(5, "purchase" if case == "purchase" else "enhance",
+                    before=308, after=208, selection=selection)
+    if case in ("closed", "previous_shop"):
+        book.record(5, "shop_close", amount=208)
+    if case == "previous_shop":
+        book.record(5, "shop_open", amount=208)
+    fields = dict(verified=209 if case == "mismatch" else None if case == "no_amount" else 208,
+                  read=208, quote=70 if case == "valid_offer" else None, same_gift=None if case == "no_stage" else True,
+                  selection={} if case == "another" else selection)
+    book.record(5, "upgrade_followup", **fields)
+    visit = book.floors[5]["shops"][-1]
+    if case == "duplicate":
+        book.record(5, "upgrade_followup", **dict(fields, read=108))
+        assert visit["upgrade_followup"]["reason"] == "quote"
+    else:
+        assert "upgrade_followup" not in visit
+    assert visit["unconfirmed"] == 0

@@ -1891,6 +1891,7 @@ class Shop:
         auto.model = "clam"
         scale = cfg.set_win_size / 1440
         verified_balance = None
+        paid_here = False
         # Fusion may have finished both cores since the purchases. Re-evaluate
         # before this card, and compare each step against its own current quote.
         reserve = 0
@@ -1930,7 +1931,10 @@ class Shop:
                 return True
 
             upgrade_panel = auto.find_element("mirror/shop/sort_button_assets.png")
-            if verified_balance is not None and not upgrade_panel:
+            if verified_balance is not None and (not upgrade_panel or auto.find_element(
+                    "mirror/shop/power_up_confirm_assets.png", model="clam")):
+                # The previous dialog can reappear on the existing button frame.
+                # No new request is safe until a different selection starts.
                 return False
             managed = self.endless_rich_shop or self._managed_farm()
             ledger = getattr(getattr(self, "expert_advisor", None), "decision_ledger", None)
@@ -1938,13 +1942,14 @@ class Shop:
                 initial = None
                 if (managed and pass_index == 0 and self._decision_floor is not None
                         and getattr(first, "size", None) == (2560, 1440) and scale == 1. and first is not auto.screenshot):
-                    if auto.find_element("mirror/shop/power_up_confirm_assets.png"):
+                    if verified_balance is None and auto.find_element("mirror/shop/power_up_confirm_assets.png"):
                         return False
                     known = self._initial_upgrade_balance()
                     if known is not None:
                         initial = (first, known)
                 cur_cost, expected = (_upgrade_header(auto.screenshot, initial=initial) if initial
                                       else _upgrade_header(auto.screenshot))
+                observed_balance, observed_quote = cur_cost, expected
                 if initial and initial[1] >= 1000 and (cur_cost != initial[1] or expected is None):
                     # A missing separator can leave a plausible-looking preview
                     # alone. Never promote it to an affordable current balance.
@@ -1952,7 +1957,17 @@ class Shop:
             else:
                 cur_cost, expected = self._read_cost_quiet(report_health=False), None
             if verified_balance is not None and (cur_cost != verified_balance or expected is None):
-                log.warning("第二次强化的起始余额或报价未核实，停止重复操作")
+                # A skipped quote is not a debit attempt. Never authorize this upgrade
+                # using the previous preview, and never count a reused frame twice.
+                if managed and callable(getattr(ledger, "record", None)) and self._decision_floor is not None:
+                    pair = [("initial", first)] if first is not auto.screenshot else []
+                    pair.append(("button", auto.screenshot))
+                    ledger.record(self._decision_floor, "upgrade_followup", verified=verified_balance,
+                                  read=observed_balance, quote=observed_quote, same_gift=paid_here,
+                                  selection=getattr(self, "_upgrade_context", None), samples=pair)
+                log.warning(f"{'第二次' if paid_here else '下一件饰品的'}强化未提交，上次扣款后剩余 {verified_balance}，"
+                            f"当前读数 {observed_balance if observed_balance >= 0 else '未知'}，"
+                            f"本次报价 {observed_quote or '未知'}")
                 return False
             if (managed and upgrade_panel and callable(getattr(ledger, "record", None)) and self._decision_floor is not None
                     and (cur_cost < 0 or (self._managed_farm() and expected is None))):
@@ -2051,6 +2066,7 @@ class Shop:
                     return False
                 if expected is not None:
                     verified_balance = after_cost
+                    paid_here = True
                 log.info(f"饰品强化已扣款 {cur_cost - after_cost}，剩余 {after_cost}")
             if 0 <= after_cost < MIN_ENHANCE_COST:
                 return False

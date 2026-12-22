@@ -320,6 +320,12 @@ def analyze(summary: dict, decisions: list[dict], *, settlement: dict | None = N
             if hold := shop.get("upgrade_reserve"):
                 notes.append(f"第 {row['floor']} 层第 {index} 次入店，为怀表复刻路线预留 {hold['reserve']}。"
                              f"当时剩余 {hold['before']}，未提交报价 {hold['quote']} 的低阶强化。")
+            if follow := shop.get("upgrade_followup"):
+                step = "第二次" if follow["stage"] == "same_gift" else "下一件饰品的"
+                reason = {"balance": "当前余额未读清", "quote": "本次报价未读清",
+                          "conflict": f"当前余额读数 {follow['read_balance']} 与上次不符"}[follow["reason"]]
+                notes.append(f"第 {row['floor']} 层第 {index} 次入店，{step}强化未提交。"
+                             f"上次扣款后剩余 {follow['confirmed_balance']}，{reason}。")
             if shop.get("upgrade_skip"):
                 reason = "余额" if shop["upgrade_skip"]["reason"] == "balance" else "报价"
                 notes.append(f"第 {row['floor']} 层第 {index} 次入店，{reason}未读清，该次未提交强化。")

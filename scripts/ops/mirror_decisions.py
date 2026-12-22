@@ -19,7 +19,8 @@ def _balance(value):
     return value if type(value) is int and 0 <= value <= 99999 else None
 
 
-def _upgrade_readings(folder: Path, floor: int, visit: int, samples: list, *, skipped: bool = False) -> list[dict]:
+def _upgrade_readings(folder: Path, floor: int, visit: int, samples: list, *, skipped: bool = False,
+                      followup: bool = False) -> list[dict]:
     """Retain only the amount strip of existing frames, never a new screenshot or a debit."""
     result = []
     for index, (state, image) in enumerate(samples[:3]):
@@ -33,7 +34,7 @@ def _upgrade_readings(folder: Path, floor: int, visit: int, samples: list, *, sk
             roi = tuple(round(x * image.height / 1440) for x in (1800, 130, 2260, 280))
             data = io.BytesIO()
             image.crop(roi).convert("L").save(data, format="PNG")
-            prefix = "upgrade_skip" if skipped else "upgrade"
+            prefix = "upgrade_followup" if followup else "upgrade_skip" if skipped else "upgrade"
             path = folder / f"{prefix}_f{floor}_visit{visit}_{index}.png"
             with path.open("xb") as out:
                 out.write(data.getvalue())
@@ -192,6 +193,22 @@ class DecisionLedger:
                   and fields.get("reason") in ("balance", "quote")):
                 visit["upgrade_skip"] = dict(reason=fields["reason"], selection=fields.get("selection"),
                     headers=_upgrade_readings(self.path.parent, floor, len(row["shops"]), fields["samples"], skipped=True))
+            elif action == "upgrade_followup" and "upgrade_followup" not in visit:
+                # Only attach a later quote to a confirmed enhancement in this open shop.
+                last = visit["debits"][-1] if visit["debits"] else {}
+                verified = _balance(fields.get("verified"))
+                current, quote = _balance(fields.get("read")), _balance(fields.get("quote"))
+                same = fields.get("same_gift")
+                if (verified is None or last.get("kind") != "enhance" or last.get("after") != verified
+                        or type(same) is not bool or (same and last.get("selection") != fields.get("selection"))
+                        or (current == verified and quote is not None)):
+                    return
+                reason = "balance" if current is None else "conflict" if current != verified else "quote"
+                visit["upgrade_followup"] = dict(
+                    stage="same_gift" if same else "next_gift", reason=reason, confirmed_balance=verified,
+                    read_balance=current, quote=quote, selection=fields.get("selection"),
+                    headers=_upgrade_readings(self.path.parent, floor, len(row["shops"]),
+                                              fields.get("samples") or [], followup=True))
             elif action in DEBIT_KINDS:
                 before, after = _balance(fields.get("before")), _balance(fields.get("after"))
                 quote = fields.get("quote") if action in ("normal_refresh", "keyword_refresh", "enhance", *RECOVERY_KINDS) else None
@@ -468,7 +485,7 @@ def _compact(floors: list[dict], *, all_floors: bool = False) -> list[dict]:
                     visit["skill_refusal"] = shop["skill_refusal"]
                 if shop.get("missing_panel"):
                     visit["missing_panel"] = shop["missing_panel"]
-                for key in ("upgrade_skip", "upgrade_reserve", "unnamed_purchases"):
+                for key in ("upgrade_skip", "upgrade_followup", "upgrade_reserve", "unnamed_purchases"):
                     if shop.get(key):
                         visit[key] = shop[key]
                 tracked = 0
