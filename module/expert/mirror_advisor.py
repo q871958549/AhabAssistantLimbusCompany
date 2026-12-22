@@ -306,6 +306,16 @@ class MirrorExpertAdvisor:
                 # gift_name. Keep them identical without rewriting any trial.
                 corrected.append(dict(index=choice["index"], raw=raw))
                 choice.update(gift_name=verified, trial_text=raw.replace(name, verified, 1))
+        header_reads = []
+        if (self.hard_mode and self._dual_route() and not self.dual_farm and not self.hollow_farm
+                and pick_count == 2 and 1 <= floor <= 6):
+            from module.expert.trial_text import clipped_header_index
+
+            clipped = clipped_header_index(choices)
+            if clipped is not None:
+                raw = choices[clipped]["trial_text"]
+                header_reads.append(dict(index=clipped, raw=raw))
+                choices[clipped]["trial_text"] = raw.replace("追加的苦", "追加的苦难", 1)
         matches = [self._high_trial(floor, c["trial_text"]) for c in choices]
         evidence = []
         if all(matches) and len({m.boss_hp_pct for m in matches if m}) == 1:
@@ -408,6 +418,7 @@ class MirrorExpertAdvisor:
             f"mirror_trial_f{request['floor']}",
             {"request": request, "result": result, "pick_count": pick_count,
              **({"gift_title_reads": corrected} if corrected else {}),
+             **({"trial_header_reads": header_reads} if header_reads else {}),
              **({"catalog_matches": evidence} if evidence else {})},
             screenshot=screenshot,
         )

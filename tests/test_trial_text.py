@@ -147,3 +147,128 @@ def test_pair_scoring_prices_second_coin_against_first_without_booking(tmp_path,
     # Even a legacy weight beyond the current cap cannot hide the cost of a second coin.
     assert adv.choose_trial_gift_order(8, cards, 2) == [0, 2]
     assert adv.watchdog.memory["trial_keyword_overrides"]["体力上限"] == 100
+
+
+@pytest.mark.parametrize("floor,code,title,raw,prefix,tail", [
+    (10, "MD6107", "基础威力增强VII", "基础威力增强V川I",
+     "拼点威力+1，基础威力+2，攻击等级+2，防御等级+2，体力上限", "+32.5%，造成的伤害+10%"),
+    (11, "MD6116", "最终威力增强VIII", "最终威力增强VI",
+     "加算硬币威力+1，减算硬币威力-1，最终威力+2，攻击等级+2，防御等级", "+2，体力上限+40%，造成的伤害+12.5%"),
+])
+@pytest.mark.parametrize("issue", ["ok", "wrong_floor", "short", "different", "conflict", "other", "partial"])
+def test_trial_exact_clipped_ranks_need_the_observed_effects(
+        tmp_path, monkeypatch, floor, code, title, raw, prefix, tail, issue):
+    from module.expert.trial_text import complete_trial
+
+    _advisor(tmp_path, monkeypatch)
+    for table in ("BattleKeywords", "Bufs"):
+        desc = prefix + tail + "，头目遭遇战体力上限+30%"
+        if issue == "conflict" and table == "Bufs":
+            desc = desc.replace("30%", "40%")
+        row = dict(id=code, name=title, desc=desc)
+        if issue == "other":
+            row["name"] = "其他VIII"
+        (tmp_path / f"{table}_Mirror6.json").write_text(json.dumps(dict(dataList=[row])), encoding="utf8")
+    body = prefix.replace("，防御等级", "，防御\n等级")
+    if issue == "short":
+        body = prefix.split("，防御")[0]
+    elif issue == "different":
+        body = body.replace("攻击等级+2", "攻击等级+3")
+    elif issue == "partial":
+        body = prefix + tail
+    text = HEADER + raw + "\n" + body + "\n00000000"
+    m = complete_trial(floor + (issue=="wrong_floor"), text)
+    if issue == "ok":
+        assert m and m.code == code and m.text.endswith(tail) and m.boss_hp_pct == 30
+    else:
+        assert m is None
+
+
+def test_trial_pair_cost_preserves_differences_after_bulk_saturates():
+    from itertools import permutations
+
+    from module.expert.trial_text import pair_exposure
+
+    # Green Forest, F12. All six costs were 12 even though the last card adds 90% HP.
+    ledger = dict(max_hp_pct=477.5, boss_hp_pct=120, damage_dealt_pct=115)
+    effects = [[dict(kind="max_hp_pct",value=hp),dict(kind="damage_dealt_pct",value=damage)]
+               for hp, damage in ((35,15),(40,15),(45,15),(90,10))]
+    before = ledger.copy()
+    pairs = pair_exposure(effects, ledger, 12)
+    costs = {(i,j):v for i,j,v in pairs}
+    assert len(set(costs.values())) == 6 and min(costs.values()) >= 0 and max(costs.values()) <= 12
+    assert costs[0,1] < costs[0,2] < costs[1,2] < costs[0,3] < costs[1,3] < costs[2,3]
+    for order in permutations(range(4)):
+        reordered = pair_exposure([effects[i] for i in order], ledger, 12)
+        for i, j, value in reordered:
+            assert value == pytest.approx(costs[tuple(sorted((order[i],order[j])))])
+    assert ledger == before
+
+
+@pytest.mark.parametrize("bulk", [0, 200, 900])
+def test_trial_pair_cost_never_inflates_small_gaps_or_erases_ties(bulk):
+    from module.expert.trial_text import pair_exposure
+
+    def effect(hp):
+        return [dict(kind="max_hp_pct",value=hp), dict(kind="damage_dealt_pct",value=10)]
+
+    ledger = dict(max_hp_pct=bulk, damage_dealt_pct=bulk)
+    pairs = pair_exposure([effect(20),effect(20),effect(30),effect(200)],ledger,10)
+    values = {(i,j):value for i,j,value in pairs}
+    assert 0 <= min(values.values()) <= max(values.values()) <= 12
+    assert values[0,1] < values[0,2] == values[1,2] < values[0,3] == values[1,3]
+    assert values[0,2] - values[0,1] <= .1 * (bulk/100+.2) * 23 + 1e-8
+    assert pair_exposure([], ledger, 10)==[]
+    assert pair_exposure([effect(20)], ledger, 10)==[]
+    assert pair_exposure([effect(20),effect(20)], {}, 10)[0][2] == pytest.approx(1.84)
+
+
+@pytest.mark.parametrize("bad", ["ok", "missing", "wrong", "stack", "sibling", "count", "farm", "sparse", "other"])
+def test_trial_single_clipped_header_preserves_complete_level_board(tmp_path, monkeypatch, bad):
+    adv = _advisor(tmp_path, monkeypatch)
+    adv.archetype, adv.secondary_archetype = "charge", "tremor"
+    adv.dual_farm = bad=="farm"
+    cards = [dict(gift_name="归途",trial_text=HEADER.replace("+2","+1")+"强韧V\n防御等级+4，体力上限+5%")
+             for _ in range(3)]
+    partly = "获得E.G.O饰品\n次元知觉变体\n追加的苦\n敌方等级增加\n+2\n锐利川I\n攻击等级+3，体力上限\n+5%"
+    if bad=="missing":
+        partly=partly.replace("追加的苦","")
+    if bad=="wrong":
+        partly=partly.replace("+2","+3")
+    if bad=="stack":
+        partly+=HEADER
+    if bad=="sibling":
+        cards[1]["trial_text"]=partly
+    if bad=="sparse":
+        partly=partly.split("攻击等级")[0]
+    if bad=="other":
+        partly=partly.replace("追加的苦","追加的苦X")
+    cards.append(dict(gift_name="次元知觉变体",trial_text=partly))
+    log=[]
+    adv.record_stage=lambda k,v,**kw:log.append(v)
+    adv.choose_trial_gift_order(3,cards,1 if bad=="count" else 2)
+    meta,=log
+    assert cards[-1]["trial_text"]==partly
+    if bad=="ok":
+        assert len(meta["result"]["exposure_costs"])==6
+        assert next(d for d in meta["result"]["ranked"] if d["index"]==3)["level_cost"]==3
+        assert meta["trial_header_reads"]==[dict(index=3,raw=partly)]
+    else:
+        assert "trial_header_reads" not in meta
+
+
+def test_trial_pair_relative_risk_breaks_close_offers_without_overriding_power():
+    from module.expert.mirror_advisor import _best_trial_pair
+    from module.expert.trial_text import pair_exposure
+
+    ledger = dict(max_hp_pct=477.5, boss_hp_pct=120, damage_dealt_pct=115)
+    effects = [[dict(kind="max_hp_pct", value=hp), dict(kind="damage_dealt_pct", value=damage)]
+               for hp, damage in ((35,15), (40,15), (45,15), (90,10))]
+    exposure = pair_exposure(effects, ledger, 12)
+    # Hold the first pick fixed. A one-point gift lead should not choose a
+    # longer fight, but the bounded adjustment cannot reverse a 14-point lead.
+    for lead, expected in ((1,1), (14,3)):
+        board = dict(ranked=[dict(index=i, net_score=score) for i, score in enumerate((100,0,-1,lead))],
+                     exposure_costs=exposure)
+        _best_trial_pair(board)
+        assert [row["index"] for row in board["ranked"][:2]] == [0, expected]

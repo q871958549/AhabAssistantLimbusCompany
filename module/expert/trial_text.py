@@ -14,6 +14,34 @@ _FOOTER = re.compile(r"(?:\n(?:拒绝饰品|选择|[0oO]{5,}))+\Z")
 _ROMAN = {"XIII": {"XI川", "XI川I", "X川I"}, "VIII": {"V川", "V川l"}, "XI": {"×I"}}
 
 
+# Two photographed exceptions. VI is itself a valid rank, so do not map it
+# across names, floors, or cards with different visible effect lines.
+_CLIPPED_TITLES = {
+    ("MD6107", "基础威力增强VII", "基础威力增强V川I"): "拼点威力+1，基础威力+2，攻击等级+2，防御等级+2，体力上限",
+    ("MD6116", "最终威力增强VIII", "最终威力增强VI"): "加算硬币威力+1，减算硬币威力-1，最终威力+2，攻击等级+2，防御等级",
+}
+
+
+def clipped_header_index(choices: list[dict]) -> int | None:
+    """Only restore the single missing 难 beside three complete trial headers."""
+    if len(choices) != 4:
+        return None
+    missing = None
+    for index, choice in enumerate(choices):
+        text = choice.get("trial_text") or ""
+        if text.count("追加的苦") != 1:
+            return None
+        if _HEADER.search(text):
+            continue
+        if missing is not None or not re.search(
+            r"(?m)^追加的苦\n敌方等级增加\n\+[12]\n(?:锐利|强韧|最终威力增强)[IVX川]*\n"
+            r"(?:攻击等级|防御等级|最终威力)\+[1-9]，体力上限\n?\+\d+(?:\.5)?%", text,
+        ):
+            return None
+        missing = index
+    return missing
+
+
 class TrialMatch(NamedTuple):
     code: str
     text: str
@@ -65,7 +93,9 @@ def complete_trial(floor: int, text: str) -> TrialMatch | None:
     candidates = []
     for code, (title, desc) in left.items():
         if (not code.startswith(f"MD6{floor}") or right.get(code) != (title, desc)
-                or not _matches_title(header[1], title) or not desc.startswith(visible)
+                or not (_matches_title(header[1], title)
+                        or _CLIPPED_TITLES.get((code, title, header[1])) == visible)
+                or not desc.startswith(visible)
                 or (not clipped and desc != visible)):
             continue
         ordinary, sep, bonus = desc.partition("，头目遭遇战体力上限+")
@@ -100,5 +130,13 @@ def pair_exposure(effects: list[list[dict]], ledger: dict, floor: int) -> list[l
                 after[key] = after.get(key, 0) + (effect.get("value") or 0)
         # F2: opposite 7.5% modifiers together must outweigh a 1.7 point trinket lead.
         # Limit the swing to less than a base-power penalty. Score both picks as a pair.
-        costs.append([i, j, min(12., max(0., exposure(after) - prior) * (18 + max(0, 15-floor)))])
-    return costs
+        costs.append([i, j, max(0., exposure(after) - prior) * (18 + max(0, 15-floor))])
+
+    # F9–14 Green Forest: clipping each pair erased every distinction. Remove
+    # only common pressure first. Compress the spread only if it exceeds 12.
+    high = max((row[2] for row in costs), default=0.)
+    if high <= 12.:
+        return costs
+    shift = min(min(row[2] for row in costs), high - 12.)
+    factor = min(1., 12. / (high - shift))
+    return [[i, j, min(12., (value - shift) * factor)] for i, j, value in costs]
