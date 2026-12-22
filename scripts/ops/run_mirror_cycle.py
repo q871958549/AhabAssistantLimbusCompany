@@ -553,6 +553,23 @@ def _detect_in_dungeon_resume_scene() -> str | None:
     return None
 
 
+def _release_farm_gate(args: argparse.Namespace | None) -> bool:
+    """Close only a verified copy of the coordinator gate after acquiring the runner lock."""
+    fd = getattr(args, "farm_gate_fd", None)
+    if fd is None:
+        return True
+    if type(fd) is not int or not 3 <= fd <= 2**31 - 1 or args.mode != "farm_hard":
+        return False
+    gate = ROOT / "logs" / "ops" / "mirror_loop" / "loop.lock"
+    try:
+        if not os.path.samestat(os.fstat(fd), gate.stat()):
+            return False
+        os.close(fd)
+    except OSError:
+        return False
+    return True
+
+
 def _run_exclusively(args: argparse.Namespace) -> int:
     """Leave the current controller in charge, including during a rolling upgrade."""
     from scripts.ops.inspect_screen import collect_processes
@@ -564,6 +581,9 @@ def _run_exclusively(args: argparse.Namespace) -> int:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             _emit("[RUNNER_BUSY] Mirror runner already holds the lock")
+            return os.EX_TEMPFAIL
+        if not _release_farm_gate(args):
+            _emit("[RUNNER_BUSY] Invalid farm coordinator lock")
             return os.EX_TEMPFAIL
         # Older runners and daily tasks do not yet take this lock.
         others = [p["pid"] for p in collect_processes()["ops_runners"]]
@@ -1056,6 +1076,7 @@ def _attach_hollow_farm(mirror: Any, out_dir: Path, notes: list[dict]) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run one Mirror Dungeon cycle with module gate & telemetry.")
+    parser.add_argument("--farm-gate-fd", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--mode", choices=["farm_normal", "farm_hard", "endless_15f"], default="farm_hard")
     parser.add_argument("--team", type=int, choices=[1, 2, 3], default=1)
     parser.add_argument(

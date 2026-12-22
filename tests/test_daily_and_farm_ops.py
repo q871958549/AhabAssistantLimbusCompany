@@ -316,3 +316,85 @@ def test_handoff_waits_for_old_supervisor(tmp_path, monkeypatch):
         monkeypatch.setattr(sys, "argv", ["farm_chain", "--after", str(run), "--wait-pid", str(old.pid)])
         monkeypatch.setattr(farm, "follow", lambda path, stamp: (path, old.poll()))
         assert farm.main() == (run, 0)
+
+
+def test_farm_holds_daily_gate_until_the_child_owns_the_runner(tmp_path, monkeypatch):
+    """The free conversion timer previously won both locks between Popen and child startup."""
+    import fcntl
+    import os
+
+    from scripts.ops import inspect_screen
+    from scripts.ops import run_mirror_cycle as cycle
+
+    ops = tmp_path / "logs" / "ops"
+    folder = ops / "mirror_loop"
+    folder.mkdir(parents=True)
+    source = ops / "farm_prior"
+    source.mkdir()
+    write_json(source / "cycle_summary.json", CLEAR)
+    monkeypatch.setattr(farm, "OPS", ops)
+    monkeypatch.setattr(farm.loop, "LOOP_DIR", folder)
+    monkeypatch.setattr(cycle, "ROOT", tmp_path)
+    monkeypatch.setattr(farm, "free_lobby", lambda stamp: True)
+    monkeypatch.setattr(farm, "still_authorized", lambda stamp: True)
+    monkeypatch.setattr(farm, "complete_daily_refills", lambda: None)
+    monkeypatch.setattr(farm.daily_schedule, "enabled", lambda: False)
+    monkeypatch.setattr(inspect_screen, "collect_processes", lambda: {"ops_runners": []})
+    calls = []
+
+    def start(cmd, **kw):
+        # A duplicate has the same lock lifetime as a passed descriptor after exec.
+        if "--farm-gate-fd" not in cmd:
+            return None
+        fd = int(cmd[cmd.index("--farm-gate-fd") + 1])
+        assert kw["pass_fds"] == (fd,) and cmd[cmd.index("--team") + 1] == "2"
+        return os.dup(fd)
+
+    def available(path):
+        with path.open("a") as attempt:
+            try:
+                fcntl.flock(attempt, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False
+            return True
+
+    def pending(args, lock):
+        calls.append("daily")
+        assert available(folder / "loop.lock") and not available(ops / "mirror-runner.lock")
+        return False
+
+    def exited(dest, fd):
+        assert not available(folder / "loop.lock")
+        args = SimpleNamespace(mode="farm_hard", team=2, farm_gate_fd=fd, out_dir=None)
+        assert cycle._run_exclusively(args) == os.EX_TEMPFAIL
+        assert available(folder / "loop.lock") and available(ops / "mirror-runner.lock")
+        stop = dict(mode="farm_hard", team=2, outcome="stopped_low_modules", modules_before=9)
+        write_json(dest / "cycle_summary.json", stop)
+        return {}
+
+    monkeypatch.setattr(farm.subprocess, "Popen", start)
+    monkeypatch.setattr(farm, "finished_child", exited)
+    monkeypatch.setattr(farm.daily_schedule, "before_mirror", pending)
+    monkeypatch.setattr(cycle, "_run_cycle", lambda args: pytest.fail("daily must go first"))
+    assert farm.follow(source, 1) == 0 and calls == ["daily"]
+
+
+@pytest.mark.parametrize("case", ["closed", "other", "wrong_mode", "stdio"])
+def test_farm_gate_rejects_unrelated_descriptors_without_input(tmp_path, monkeypatch, case):
+    import os
+
+    from scripts.ops import inspect_screen
+    from scripts.ops import run_mirror_cycle as cycle
+
+    folder = tmp_path / "logs" / "ops" / "mirror_loop"
+    folder.mkdir(parents=True)
+    gate = folder / "loop.lock"
+    gate.touch()
+    monkeypatch.setattr(cycle, "ROOT", tmp_path)
+    monkeypatch.setattr(inspect_screen, "collect_processes", lambda: {"ops_runners": []})
+    monkeypatch.setattr(farm.daily_schedule, "before_mirror", lambda *a: pytest.fail("foreign gate"))
+    mode = "endless_15f" if case == "wrong_mode" else "farm_hard"
+    with (folder / "other" if case == "other" else gate).open("a") as other:
+        fd = -1 if case == "closed" else 2 if case == "stdio" else other.fileno()
+        assert cycle._run_exclusively(SimpleNamespace(mode=mode, farm_gate_fd=fd)) == os.EX_TEMPFAIL
+        assert os.fstat(other.fileno())

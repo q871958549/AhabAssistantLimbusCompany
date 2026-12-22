@@ -511,6 +511,8 @@ def follow(run_dir, stamp):
                         sys.executable,
                         "-u",
                         "scripts/ops/run_mirror_cycle.py",
+                        "--farm-gate-fd",
+                        str(lock.fileno()),
                         "--mode",
                         mode,
                         "--team",
@@ -526,6 +528,9 @@ def follow(run_dir, stamp):
                         "--out-dir",
                         str(run_dir),
                     ],
+                    # Keep the daily timer outside the startup gap. The child
+                    # drops this copy once it owns the normal runner lock.
+                    pass_fds=(lock.fileno(),),
                     cwd=loop.ROOT,
                     stdout=log,
                     stderr=subprocess.STDOUT,
