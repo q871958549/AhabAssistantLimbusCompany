@@ -257,6 +257,24 @@ def _list_changed(before, after, roi) -> bool:
     return True
 
 
+def _refresh_panel_visible() -> bool:
+    """A purchase or keyword panel can cover both halves of unchanged stock."""
+    return bool(auto.find_element("mirror/shop/purchase_assets.png", model="clam")
+                or auto.find_element("mirror/shop/refresh_keyword_confirm_assets.png", model="clam"))
+
+
+def _normal_shelf_changed(before: Image.Image | None, after: Image.Image | None, *, dual: bool) -> bool:
+    """Ignore a hover or fade on a managed shelf. Keep the legacy RGB test for other profiles."""
+    if before is None or after is None or before.size != after.size:
+        return False
+    w, h = before.size
+    roi = (round(.42*w), round(.30*h), round(.92*w), round(.72*h))
+    if dual:
+        return _list_changed(before, after, roi)
+    a, b = (np.asarray(frame.crop(roi).convert("RGB"), dtype=np.int16) for frame in (before, after))
+    return bool(a.size and np.abs(a-b).mean() > 2.0)
+
+
 def _scroll_shop_shelf_down(scale: float) -> bool:
     """Scroll the shop shelf down one page and return True only if shelf pixels changed."""
     before_img = auto.screenshot or auto.take_screenshot(gray=False)
@@ -2785,42 +2803,50 @@ class Shop:
                 ):
                     normal_refresh_exhausted = True
                     break
-                before_arr = None
-                if auto.screenshot is not None:
-                    bw, bh = auto.screenshot.size
-                    if bw and bh:
-                        shelf_roi = (
-                            int(round(0.42 * bw)),
-                            int(round(0.30 * bh)),
-                            int(round(0.92 * bw)),
-                            int(round(0.72 * bh)),
-                        )
-                        before_arr = np.asarray(auto.screenshot.crop(shelf_roi).convert("RGB"), dtype=np.int16)
-                auto.mouse_click(norm_btn[0], norm_btn[1])
+                # The F11 shop showed two successive quotes (42, 52) with the same
+                # 1,342 balance. Never buy, replace a skill or reroll again on that evidence.
+                verify = roll_order is not None and self._decision_floor is not None
+                before = auto.screenshot
+                # Leave room for the existing 1.2 s animation and at least one more buying pass.
+                if verify and (before is None or norm_price is None or outer_passes >= max_outer_passes
+                               or time.monotonic() + 1.2 >= shop_deadline or _refresh_panel_visible()):
+                    break
+                snapshot = before.copy() if before is not None else None
+                pressed = auto.mouse_click(norm_btn[0], norm_btn[1])
+                if verify and pressed is False:
+                    self._record_debit("normal_refresh", my_remaining_money, None, quote=norm_price)
+                    break
                 auto.sleep(1.2)
                 after_img = auto.take_screenshot()
-                shelf_changed = False
-                if before_arr is not None and after_img is not None:
-                    aw, ah = after_img.size
-                    if aw and ah:
-                        shelf_roi = (
-                            int(round(0.42 * aw)),
-                            int(round(0.30 * ah)),
-                            int(round(0.92 * aw)),
-                            int(round(0.72 * ah)),
-                        )
-                        after_arr = np.asarray(after_img.crop(shelf_roi).convert("RGB"), dtype=np.int16)
-                        shelf_changed = (after_arr.shape == before_arr.shape
-                                         and float(np.mean(np.abs(after_arr - before_arr))) > 2.0)
-                if not shelf_changed:
+                if verify and (after_img is None or _refresh_panel_visible()):
+                    self._record_debit("normal_refresh", my_remaining_money, None, quote=norm_price)
+                    break
+                changed = _normal_shelf_changed(snapshot, after_img, dual=verify)
+                # A free roll may still show the original stock. Use one read-only
+                # recheck on a visible shop, never a second click or another charge.
+                if (verify and norm_price == 0 and not changed and after_img is not None
+                        and after_img.size == snapshot.size and time.monotonic() < shop_deadline
+                        and auto.find_element("mirror/shop/shop_coins_assets.png", model="clam")):
+                    auto.sleep(.4)
+                    after_img = auto.take_screenshot()
+                    changed = _normal_shelf_changed(snapshot, after_img, dual=True) and not _refresh_panel_visible()
+                if not changed:
                     self._record_debit("normal_refresh", my_remaining_money, None, quote=norm_price)
                     break
                 normal_refresh_count += 1
                 if retry() is False:
                     raise self.RestartGame()
                 if self._decision_floor is not None:
-                    self._record_debit("normal_refresh", my_remaining_money, self._visible_shelf_balance(),
-                                       quote=norm_price, shelf_changed=True)
+                    # Check the shelf on the same frame as the balance, before any other spend.
+                    visible = auto.screenshot is not None and not (verify and _refresh_panel_visible())
+                    if verify:
+                        changed = visible and _normal_shelf_changed(snapshot, auto.screenshot, dual=True)
+                    after = self._visible_shelf_balance() if visible else None
+                    self._record_debit("normal_refresh", my_remaining_money, after,
+                                       quote=norm_price, shelf_changed=changed)
+                    if verify and (not changed or not confirmed_keyword_roll(
+                            my_remaining_money, after, norm_price, changed)):
+                        break
                 if self.skill_replacement and self.replacement < 3:
                     self.replacement_skill()
                 continue

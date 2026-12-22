@@ -6710,3 +6710,112 @@ def test_last_shop_verified_52_only_releases_the_next_card(monkeypatch, tmp_path
     elif case in {"weak", "weak_next", "next", "wrong", "changed", "no_arrow", "conflict", "missing", "drawn", "stale"}:
         assert visit["unconfirmed"] == 1
         assert not any(d["kind"] == "enhance" for d in visit["debits"])
+
+
+@pytest.mark.parametrize("noir", [True, False])
+@pytest.mark.parametrize("case", [
+    "paid", "short", "unchanged", "missing", "unpriced", "free", "faded", "hover", "delayed",
+    "static", "hidden", "modal", "lost", "wrong_size", "missing_after", "free_not_free", "reverted",
+    "press_refused", "deadline", "popup", "panel", "over_budget",
+])
+def test_managed_normal_refresh_requires_a_verified_shelf_before_next_action(monkeypatch, tmp_path, noir, case):
+    """F11 kept 1342 after both a 42 and a 52 quote. An animation alone cannot authorize the next roll."""
+    mod, shop, auto, *_ = _load_in_shop(monkeypatch)
+    start = 1342
+    floor = 11 if noir else 3
+    book = _track_shop(shop, auto, tmp_path, start)
+    book.record(1, "shop_close", amount=start)
+    book.record(floor, "shop_open", amount=start)
+    shop._decision_floor = floor
+    shop.system, shop.second_system_select = ("charge", "tremor") if noir else ("bleed", "charge")
+    shop.second_system_setting = 1
+    shop.expert_advisor.owned_gifts = []
+    shop.expert_advisor.dual_farm = shop.farm_hard = not noir
+    shop.endless_rich_shop = noir
+    shop.max_keyword_refresh, shop.max_normal_refresh = 0, 2
+    shop.skill_replacement = True
+    first = _make_shelf_img(draw_arrow=False, fill=200)
+    later = first.copy()
+    later.paste((95, 65, 40), (470, 172, 580, 284))
+    if case != "hover":
+        later.paste((88, 90, 50), (690, 180, 850, 270))
+    auto.screenshot = first
+    button = (1912, 243)
+    auto.find_map["mirror/shop/refresh_assets.png"] = [button]
+    price = {"over_budget": 501, "paid": 42, "unchanged": 42, "short": 42, "unpriced": None, "missing": 42}.get(case, 0)
+    amounts = [start]
+    clicks, replacements, samples = [], [], []
+    monkeypatch.setattr(shop, "_get_cost", lambda **kw: amounts[-1])
+    monkeypatch.setattr(shop, "replacement_skill", lambda: replacements.append(len(clicks)))
+    now = [0.]
+    monkeypatch.setattr(mod, "time", SimpleNamespace(monotonic=lambda: now[0]))
+
+    def quote(*args):
+        if case == "deadline":
+            now[0] = 149. if noir else 89.
+        return price if not clicks else 52
+
+    monkeypatch.setattr(mod, "_refresh_quote", quote)
+
+    def click(x, y):
+        assert (x, y) == button
+        clicks.append((x, y))
+        if case == "press_refused":
+            return False
+        if case in ("popup", "panel"):
+            name = "refresh_keyword_confirm" if case == "popup" else "purchase"
+            auto.find_map[f"mirror/shop/{name}_assets.png"] = [(600, 200)]
+        if len(clicks) > 1:
+            amounts.append(amounts[-1] - 52)
+            auto.screenshot = first.copy()
+            return True
+        amounts.append(start - {"short": 41, "paid": 42, "free_not_free": 42}.get(case, 0))
+        if case in ("hidden", "missing", "modal"):
+            auto.find_map["mirror/shop/shop_coins_assets.png"] = []
+        if case in ("delayed", "static", "modal"):
+            auto.screenshot = first.copy()
+        elif case == "faded":
+            auto.screenshot = first.point(lambda channel: channel // 2)
+        elif case == "wrong_size":
+            auto.screenshot = later.resize((500, 250))
+        else:
+            auto.screenshot = later
+        return True
+
+    def take(**kwargs):
+        if len(clicks) == 1:
+            samples.append(1)
+            if case == "missing_after" or case == "lost" and len(samples) > 1:
+                auto.screenshot = None
+                return None
+            if case == "delayed" and len(samples) == 2:
+                auto.screenshot = later
+        return auto.screenshot
+
+    def retry():
+        if len(clicks) == 1 and case == "reverted":
+            auto.screenshot = first.copy()
+        if len(clicks) == 1 and case == "lost":
+            auto.screenshot = None
+        return True
+
+    monkeypatch.setattr(auto, "mouse_click", click)
+    monkeypatch.setattr(auto, "take_screenshot", take)
+    monkeypatch.setattr(mod, "retry", retry)
+    shop.buy_gifts()
+    visit = book.floors[floor]["shops"][0]
+    ok = case in ("free", "delayed", "paid")
+    skipped = case in ("deadline", "over_budget", "unpriced")
+    assert len(clicks) == (2 if ok else 0 if skipped else 1)
+    assert replacements == ([1, 2] if ok else [])
+    assert visit.get("free_refreshes", 0) == int(case in ("free", "delayed"))
+    assert [d["cost"] for d in visit["debits"]] == ([42, 52] if case == "paid" else [52] if ok else [])
+    assert visit["unconfirmed"] == int(not ok and not skipped)
+    if case == "static":
+        assert len(samples) == 2
+    elif case == "delayed":
+        assert len(samples) >= 2
+    elif case == "press_refused":
+        assert not samples
+    elif case in ("modal", "missing_after", "wrong_size", "unchanged"):
+        assert len(samples) == 1
