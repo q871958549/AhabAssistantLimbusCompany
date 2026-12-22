@@ -5213,6 +5213,7 @@ def test_centered_upgrade_reconciles_the_deduction_not_the_next_price(monkeypatc
     (114, 50, [(106, 114), (104, 104)]),
     (122, 60, [(126, 138), (138, 162)]),
     (127, 60, [(123, 138), (135, 162)]),
+    (137, 60, [(110, 114), (118, 118)]),
     (146, 60, [(112, 114), (120, 118)]),
 ])
 @pytest.mark.parametrize("issue", ["ok", "weak", "changed", "conflict", "identical", "shift", "extra", "ambiguous"])
@@ -5243,12 +5244,13 @@ def test_narrow_upgrade_receipt_requires_both_independent_readings(monkeypatch, 
         114: (114, [(201, 15), (221, 15), (244, 23)], 283, [(318, 15), (340, 24)]),
         122: (119, [(206, 15), (228, 24), (259, 23)], 298, [(335, 24)]),
         127: (123, [(211, 14), (233, 23), (261, 23)], 298, [(333, 24)]),
+        137: (113, [(200, 15), (222, 23), (251, 23)], 288, [(323, 15), (343, 24)]),
         146: (103, [(191, 15), (213, 23), (242, 25)], 283, [(319, 24), (350, 24)]),
     }[balance]
     if balance == 146:
         quote = header(91, [(178, 23), (208, 23), (238, 23)], 278, [(313, 15), (335, 23), (364, 25)])
-    elif balance == 127:
-        # The actual arrow stayed at x=298 while both outside edges moved.
+    elif balance in (127, 137):
+        # Same quote geometry. The arrow shifts when the preview gains a digit.
         quote = header(98, [(185, 15), (207, 23), (236, 23)], 273, [(308, 15), (330, 24), (358, 24)])
     else:
         quote = header(99, [(186, 15), (208, 23), (238, 23)], 278, [(x-left[0][0]+314, w) for x, w in left])
@@ -5353,7 +5355,9 @@ def test_noir_rerun_part_rechecks_selected_panel(monkeypatch, tmp_path, case):
     assert len(book.floors[9]["shops"][0]["debits"]) == int(case == "exact")
 
 
-@pytest.mark.parametrize("fault", ["same", "one_pixel", "wrong_glyph", "too_wide", "clipped"])
+@pytest.mark.parametrize("fault", [
+    "same", "one_pixel", "wrong_glyph", "too_wide", "clipped", "left_edge", "right_edge", "wide_wrong", "two_edges",
+])
 def test_upgrade_glyphs_do_not_stretch_a_single_edge_pixel(monkeypatch, fault):
     mod, _, _, clicks, actions, _ = _load_in_shop(monkeypatch)
     # The captured 163 -> 121 -> 37 has a 24x54 preview "2", then a
@@ -5366,17 +5370,24 @@ def test_upgrade_glyphs_do_not_stretch_a_single_edge_pixel(monkeypatch, fault):
     new = (220, 49, 23, 53)
     if fault == "same":
         new = (220, 49, 24, 54)
+    # 197 -> 137 -> 17 has a one-column edge on the 3, with equal heights.
+    if fault in ("left_edge", "right_edge", "wide_wrong"):
+        new = (220, 49, 23, 54)
+    if fault == "two_edges":
+        new = (220, 49, 22, 54)
     if fault == "too_wide":
         new = (220, 49, 21, 53)
     if fault == "clipped":
         new = (220, 49, 23, 50)
     w, h = new[2:]
     actual = np.zeros_like(pixels)
-    actual[49:49+h, 220:220+w] = glyph[:h, :w] if fault != "wrong_glyph" else np.flip(glyph[:h, :w])
+    offset = int(fault == "left_edge")
+    sample = glyph[:h, offset:offset+w]
+    actual[49:49+h, 220:220+w] = np.flip(sample) if fault in ("wrong_glyph", "wide_wrong") else sample
     frames = iter([([], [old]), ([new], [])])
     monkeypatch.setattr(mod, "_positive_upgrade_fields", lambda *a: next(frames))
     result = mod._moved_upgrade_digits(Image.fromarray(pixels), Image.fromarray(actual), 163, 121, 37)
-    assert bool(result) == (fault in ("same", "one_pixel"))
+    assert bool(result) == (fault in ("same", "one_pixel", "left_edge", "right_edge"))
     assert not clicks and not actions
 
 

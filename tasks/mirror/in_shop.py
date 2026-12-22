@@ -726,9 +726,9 @@ def _moved_upgrade_digits(quote: Image.Image, posted: Image.Image, before: int, 
         a, b = glyph(quote, old), glyph(posted, new)
         if abs(old[2]-new[2]) > 2 or abs(old[3]-new[3]) > 2 or min(a.std(), b.std()) < 14:
             return None
-        # A single dim edge pixel can stretch the 2 in 121. Native
-        # registration scored .994 on that pair, vs .932 after resize.
-        if a.shape == (b.shape[0]+1, b.shape[1]+1) and cv2.matchTemplate(
+        # A bright preview can add one edge column and sometimes a row.
+        # Native alignment scored .989 on the 3 in 137 vs .923 after resize.
+        if a.shape[1] == b.shape[1]+1 and a.shape[0]-b.shape[0] in (0, 1) and cv2.matchTemplate(
                 a, b, cv2.TM_CCOEFF_NORMED).max() >= .98:
             continue
         if cv2.matchTemplate(cv2.resize(a, (24, 52)), cv2.resize(b, (24, 52)), cv2.TM_CCOEFF_NORMED)[0, 0] < .94:
