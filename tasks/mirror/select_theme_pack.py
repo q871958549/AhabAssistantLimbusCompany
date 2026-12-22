@@ -65,6 +65,10 @@ def _pack_title(lines) -> str:
     if chinese:
         # The dark title on the flat card often turns 刀 into 办 or 历.
         title = re.sub(r"^[办历刃]与作品", "刀与作品", chinese[-1][:48])
+        # A stripe on the angled F12 card reads as a leading dot. Keep
+        # punctuation in every other title, including actual separators.
+        if title == "·插翅虎":
+            return "插翅虎"
         return "血腥味" if title.lstrip("·") == "血腥味" else title
     latin = " ".join(t for t in tokens if len(t) > 1 and t.upper() not in ("WARNING", "OWNED"))
     if "BATTLE" in latin.upper() or "CHAIN" in latin.upper():

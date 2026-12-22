@@ -344,6 +344,10 @@ def test_infinity_waits_for_offers_before_refreshing(monkeypatch, counts, expect
 
 @pytest.mark.parametrize("raw,again,expected", [
     ("血味", "·血腥味", "血腥味"), ("·血腥味", None, "血腥味"),
+    ("·插翅虎", None, "插翅虎"), ("插翅虎", None, "插翅虎"),
+    ("·插翅虎复刻", None, "·插翅虎复刻"), ("·插翅", None, "·插翅"),
+    ("··插翅虎", None, "··插翅虎"), ("·即刻处刑时间", None, "·即刻处刑时间"),
+    ("去·海·边·激·蟹", None, "去·海·边·激·蟹"),
     ("血味", "血腥味复刻", "血味"), ("血味", "", "血味"),
     ("仲春夜之梦", "仲春夜之梦2", "仲春夜之梦2"),
     ("仲春夜之梦", "仲春夜之梦", "仲春夜之梦"),
