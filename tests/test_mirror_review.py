@@ -4134,3 +4134,64 @@ def test_verified_reload_before_timeout_retains_opening_and_waves(tmp_path, faul
         assert current["linked_evidence"]["segments"] == 4
         assert current["linked_evidence"]["restarts"] == 3
         assert current["final_waves"]["2/2"]["hopeless"] == 3
+
+
+@pytest.mark.parametrize("floor,verified,recovered", [
+    (13, True, "绝对劣势"), (14, False, "绝对劣势"), (14, True, None),
+    (14, True, "绝对劣势"), (14, True, "favorable"), (15, True, None), (15, True, "favorable"),
+])
+def test_late_clash_readback_does_not_resubmit_a_wheel(monkeypatch, tracked_extreme, floor, verified, recovered):
+    eb = tracked_extreme.eb
+    phases = iter(["select", "victory"])
+    slot = dict(col_idx=0, cx=1044.4, owner_portrait_cx=1044.4, is_portrait=True, ribbon_x=1100.4)
+    wheels, checks, defenses = [], [], []
+    budget = eb.BattleTimeBudget(eb.time.time())
+
+    def equip(x, *args, diag_out, **kwargs):
+        wheels.append(x)
+        diag_out.update(confirmed=verified, target_x=1250, selected_title="障眼把戏", clash_alternative=False)
+        return verified
+
+    def recheck(frame, scale, marker, x, ribbon):
+        checks.append((marker, x, ribbon))
+        return recovered
+
+    monkeypatch.setattr(eb, "_detect_screen_phase", lambda *a, **kw: next(phases))
+    monkeypatch.setattr(eb, "_read_wave_turn", lambda *a: ("2/3", "14"))
+    monkeypatch.setattr(eb, "detect_battle_columns_bgr", lambda *_: [slot])
+    monkeypatch.setattr(eb, "_classify_ribbon_at_cx_bgr", lambda *a, **kw: "unknown" if wheels else "绝对劣势")
+    monkeypatch.setattr(eb, "read_column_vitals_bgr", lambda *_: (205, 45))
+    monkeypatch.setattr(eb, "_try_verified_toggle", lambda *a: False)
+    monkeypatch.setattr(eb, "_equip_ego_on_slot", equip)
+    monkeypatch.setattr(eb, "_ORIG_EQUIP_EGO_ON_SLOT", equip)
+    monkeypatch.setattr(eb, "_ensure_ego_slot_chained", lambda *a, **kw: True)
+    monkeypatch.setattr(eb, "_recover_unreadable_clash", recheck)
+    monkeypatch.setattr(eb.auto, "mouse_click", lambda *p: defenses.append(p), raising=False)
+    eb.run_extreme_battle(floor, config=eb.ExtremeBattleConfig(enable_post_p_tactics=False), turn_budget=budget)
+    eligible = verified and floor in (14, 15)
+    assert wheels == [1044.4]
+    assert checks == ([(("2/3", "14"), 1044.4, 1100.4)] if eligible else [])
+    assert len(defenses) == int(eligible and recovered == "绝对劣势")
+    card, = budget.clash_observations[0]["clash_cards"]
+    assert card.get("initially_unreadable", False) is eligible
+    if eligible:
+        assert card.get("recheck") == card.get("recovered_forecast") == recovered
+        assert card["loaded"] is True
+
+
+def test_readback_in_review_counts_first_confirmed_skill_only():
+    action = dict(initially_unreadable=True, loaded=True, recovered_forecast="绝对劣势",
+                  alternative_loaded=True, recheck="favorable")
+    row = dict(marker=[2, 3, 14], attempt=0, slots=7, bad=2, hopeless=1,
+               clash_cards=[action, dict(action, loaded=False), dict(action, recovered_forecast=None)])
+    event = dict(floor=14, clash_observations=[row, row, dict(row, marker=None)])
+    now = report.analyze(dict(mode="endless_15f", battle_events=[event]), [])
+    counters = now["high_floor_clashes"]
+    assert counters["initially_unreadable"] == 2 and counters["restored_labels"] == 1
+    assert counters["restored_favorable"] == 0
+    assert any("读清 1/2" in note for note in now["review"])
+    prior = report.analyze(dict(mode="endless_15f", battle_events=[dict(event, floor=13)]), [])
+    assert "initially_unreadable" not in prior["high_floor_clashes"]
+    for a,b in ((now, prior), (prior, now)):
+        joined = report._linked_evidence([dict(a,run="first"), dict(b,run="last")])["high_floor_clashes"]
+        assert joined["restored_labels"] == 1 and joined["initially_unreadable"] == 2 and joined["boards"] == 2

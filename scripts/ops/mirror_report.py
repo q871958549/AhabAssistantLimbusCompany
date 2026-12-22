@@ -438,6 +438,10 @@ def analyze(summary: dict, decisions: list[dict], *, settlement: dict | None = N
     if clashes:
         notes.append(f"高层 {clashes['boards']} 个已核回合，初判劣势 {clashes['bad']}/{clashes['slots']} 槽，"
                      f"含绝对劣势 {clashes['hopeless']} 槽。换招后两帧转好 {clashes['switched']} 槽。")
+        if clashes.get("initially_unreadable"):
+            notes.append(f"末两层已装填但首读不明的 E.G.O，原技能复核读清 "
+                         f"{clashes['restored_labels']}/{clashes['initially_unreadable']} 次，"
+                         f"其中转好 {clashes['restored_favorable']} 次。")
         if clashes["support_targeted"]:
             notes.append(f"支援 E.G.O 已装填 {clashes['support_loaded']} 次，提交前保留并离开选牌 "
                          f"{clashes['support_departed']} 次。次回合同一头像血量上升 "
@@ -886,7 +890,8 @@ def _linked_evidence(parts: list[dict]) -> dict:
         result["boss_rewards"] = unique
     observed = [part["high_floor_clashes"] for part in parts if part.get("high_floor_clashes")]
     if observed:
-        result["high_floor_clashes"] = {key: sum(row[key] for row in observed) for key in observed[0]}
+        fields = dict.fromkeys(key for row in observed for key in row)
+        result["high_floor_clashes"] = {key: sum(row.get(key, 0) for row in observed) for key in fields}
         result["segments_with_clashes"] = len(observed)
     if fighting and not missing and all("battle_sample_sec" in p for p in fighting):
         result["battle_sample_sec"] = round(sum(p["battle_sample_sec"] for p in fighting), 2)

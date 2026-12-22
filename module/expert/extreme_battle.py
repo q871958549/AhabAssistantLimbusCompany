@@ -5076,7 +5076,7 @@ def run_extreme_battle(
             if portrait_x in ego_equipped or portrait_x in defense_fallbacks:
                 continue
             sk_clash = _slot_key(portrait_x)
-            avoid = clash_memory.avoid(portrait_x) if summary.floor == 15 else ()
+            avoid = clash_memory.avoid(portrait_x) if summary.floor in (14, 15) else ()
             clash_diag: dict[str, Any] = {"avoid_titles": avoid} if avoid else {}
             depleted = sp is not None and sp <= 0
             skip_probe = depleted or sk_clash in no_clash_ego_slot_keys or unopenable_slot_fails.get(sk_clash, 0) >= 2
@@ -5148,11 +5148,14 @@ def run_extreme_battle(
                 after_verdict = _loaded_clash_recheck(
                     chk_after, scale, (wave_str, game_turn_str), col_x, float(bad_col["ribbon_x"]),
                 )
-            elif (equipped and summary.floor == 15 and after_verdict == "unknown"
-                  and chk_after is not None and clash_diag.get("confirmed")):
+            elif (equipped and summary.floor in (14, 15) and after_verdict == "unknown"
+                  and chk_after is not None and clash_diag.get("confirmed") is True):
                 after_verdict = _recover_unreadable_clash(
                     chk_after, scale, (wave_str, game_turn_str), col_x, float(bad_col["ribbon_x"]),
                 )
+                # An alternative may overwrite the final verdict. Keep the original card separate.
+                if action is not None and not adjusted_bar:
+                    action.update(initially_unreadable=True, recovered_forecast=after_verdict)
             first_target_x = clash_diag.get("target_x") if (equipped and sk_clash not in no_clash_ego_slot_keys) else None
             if (
                 equipped
@@ -5225,7 +5228,7 @@ def run_extreme_battle(
                         ego_equipped.remove(portrait_x)
                         if action is not None:
                             action["badge_gone"] = True
-                            if summary.floor == 15 and observation.get("marker"):
+                            if summary.floor in (14, 15) and observation.get("marker"):
                                 clash_memory.observe(portrait_x, game_turn_str, action)
                     after_verdict = _classify_ribbon_at_cx_bgr(
                         chk_def,

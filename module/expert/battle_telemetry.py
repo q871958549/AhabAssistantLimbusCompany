@@ -135,6 +135,16 @@ def summarize_clashes(events):
                 for forecast in row.get("ego_rechecks", []):
                     counts["ego_rechecks"] += forecast in ("劣势", "绝对劣势", "favorable")
                     counts["ego_favorable"] += forecast == "favorable"
+                if event["floor"] in (14, 15):
+                    for card in row.get("clash_cards") or []:
+                        if (not isinstance(card, dict) or card.get("loaded") is not True
+                                or card.get("initially_unreadable") is not True):
+                            continue
+                        label = card.get("recovered_forecast")
+                        counts["initially_unreadable"] = counts.get("initially_unreadable", 0) + 1
+                        readable = label in ("劣势", "绝对劣势", "favorable")
+                        counts["restored_labels"] = counts.get("restored_labels", 0) + readable
+                        counts["restored_favorable"] = counts.get("restored_favorable", 0) + (label == "favorable")
             # Receipts count distinct card selections, not deduplicated boards.
             if support := row.get("support"):
                 counts["support_targeted"] += 1
