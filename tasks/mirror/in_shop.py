@@ -847,11 +847,13 @@ def _delayed_upgrade_receipt(samples: list[tuple[str, Image.Image | None]], befo
                 # horizontal context after the sign was verified separately.
                 preview = Image.fromarray(np.tile(np.asarray(preview), 3))
                 expected = shortfall * 111
-            # Full-width pairs such as 94 next to a two-digit shortfall
-            # lose confidence with 18px padding. Select the crop before OCR.
-            if (shot is second and ring and len(str(balance)) == len(str(shortfall)) == 2
-                    and 68 <= arrow - left <= 72):
-                posted = ImageOps.expand(shot.crop((left-5, 30, arrow-4, 120)), border=10, fill=0)
+            # Full-width 64 and 94 beside a two-digit shortfall lost confidence
+            # with the wider crops. Use two distinct margins before running OCR.
+            if ring and len(str(balance)) == len(str(shortfall)) == 2 and 68 <= arrow - left <= 72:
+                if shot is first:
+                    posted = ImageOps.expand(shot.crop((left-6, 28, arrow-6, 122)), border=9, fill=0)
+                else:
+                    posted = ImageOps.expand(shot.crop((left-5, 30, arrow-4, 120)), border=10, fill=0)
             else:
                 posted = ImageOps.expand(current, border=pad, fill=0)
             if (not exact(posted, balance)
