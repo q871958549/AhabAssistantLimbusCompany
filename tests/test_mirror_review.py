@@ -4195,3 +4195,53 @@ def test_readback_in_review_counts_first_confirmed_skill_only():
     for a,b in ((now, prior), (prior, now)):
         joined = report._linked_evidence([dict(a,run="first"), dict(b,run="last")])["high_floor_clashes"]
         assert joined["restored_labels"] == 1 and joined["initially_unreadable"] == 2 and joined["boards"] == 2
+
+
+@pytest.mark.parametrize("case", ["unreadable", "closed", "off_floor", "pending", "readable", "empty_other", "ready"])
+def test_injured_faust_keeps_direct_heal_on_last_existing_probe(tracked_extreme, monkeypatch, case):
+    t = tracked_extreme
+    eb = t.eb
+    phases = iter(["select", "victory"])
+    t.mirror.floor = 13 if case == "off_floor" else 15
+    t.mirror.expert_advisor.archetype, t.mirror.expert_advisor.secondary_archetype = "charge", "tremor"
+    slots = [dict(col_idx=i, cx=x, owner_portrait_cx=x, is_portrait=True, ribbon_x=x+56)
+             for i, x in enumerate((720., 882., 1692.9))]
+    monkeypatch.setattr(eb, "_detect_screen_phase", lambda *a, **kw: next(phases, "victory"))
+    monkeypatch.setattr(eb, "_read_wave_turn", lambda *a: ("2/3", "7"))
+    monkeypatch.setattr(eb, "count_fielded_portraits", lambda _: 3)
+    monkeypatch.setattr(eb, "detect_battle_columns_bgr", lambda *_: slots)
+    hp = iter([302, 206, 39])
+    monkeypatch.setattr(eb, "read_column_vitals_bgr", lambda *_: (next(hp), 45))
+    monkeypatch.setattr(eb, "_classify_ribbon_at_cx_bgr", lambda *a, **kw: "favorable")
+    monkeypatch.setattr(eb, "_try_verified_toggle", lambda *_: False)
+    monkeypatch.setattr(eb, "plan_post_p_board", lambda *a, **kw: {"actions":[dict(slot_idx=2, action="use_heal_ego")]})
+    monkeypatch.setattr(eb.auto, "find_element", lambda *_a, **_kw: None, raising=False)
+    monkeypatch.setattr(eb.auto, "mouse_click", lambda *_a, **_kw: None, raising=False)
+    probes = []
+
+    def equip(x, *args, diag_out, preferred_keywords, **kw):
+        probes.append((x, preferred_keywords))
+        diag_out.update(wheel_open=case != "closed", wheel_txts=[])
+        if len(probes) == 1 and case in ("pending", "ready"):
+            diag_out.update(target_x=1200, confirmed=case=="ready", selected_title="液囊")
+            return case == "ready"
+        if len(probes) == 1 and case in ("readable", "empty_other"):
+            diag_out.update(wheel_txts=["障眼把戏", "提灯"])
+        if case == "readable" and x != 1692.9:
+            diag_out.update(wheel_txts=["乌瞰刀"])
+        if x==1692.9 and len(probes)>1 and "液囊" in preferred_keywords:
+            assert "我出剪刀" not in preferred_keywords
+            diag_out.update(wheel_open=True, wheel_txts=["表象放射器", "液囊"], target_x=1200,
+                            selected_title="液囊", confirmed=True)
+            return True
+        return False
+
+    monkeypatch.setattr(eb, "_equip_ego_on_slot", equip)
+    monkeypatch.setattr(eb, "_ORIG_EQUIP_EGO_ON_SLOT", equip)
+    monkeypatch.setattr(eb, "_ensure_ego_slot_chained", lambda *a, **kw: True)
+    t.mirror._fight()
+    row = t.events[0]["clash_observations"][0]
+    assert [x for x, _ in probes] == ([1692.9] if case in ("ready","pending") else [1692.9,720.,882.,1692.9])
+    if case not in ("pending", "ready"):
+        assert probes[-1][1] == (eb._DIRECT_HEAL if case in ("unreadable","closed") else eb._SELF_HEAL_EGO_KEYWORDS)
+    assert bool(row.get("support",{}).get("loaded")) == (case in ("unreadable","closed","ready"))

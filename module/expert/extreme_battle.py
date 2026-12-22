@@ -4784,7 +4784,13 @@ def run_extreme_battle(
                 probe_passes = ((keywords, candidates),)
 
             found_ego = False
+            unreadable_team_wheels = set()
             for pass_kw, pass_cands in probe_passes:
+                # An injured Faust's first wheel had no titles. Her existing personal
+                # fallback then showed Liquid Sac but searched only for Lantern.
+                if (pass_kw == _SELF_HEAL_EGO_KEYWORDS and len(pass_cands) == 1
+                        and pass_cands[0] in unreadable_team_wheels):
+                    pass_kw = _DIRECT_HEAL
                 if healing and summary.floor >= 11 and (urgent or bad_cols or staggered_count):
                     if pass_kw == _TEAM_HEAL_EGO_KEYWORDS:
                         pass_kw = _DIRECT_TEAM
@@ -4814,6 +4820,10 @@ def run_extreme_battle(
                             preferred_keywords=pass_kw,
                             require_preferred_match=True,
                         )
+                    if (healing and summary.floor in (14, 15) and not ok_eq
+                            and pass_kw in (_DIRECT_TEAM, _TEAM_HEAL_EGO_KEYWORDS)
+                            and diag.get("target_x") is None and not diag.get("wheel_txts")):
+                        unreadable_team_wheels.add(px_try)
                     if observer is not None:
                         observer.support(px_try, diag, healing)
                         if observation is not None and healing:
