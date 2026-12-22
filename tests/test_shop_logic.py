@@ -5137,7 +5137,9 @@ def test_poise_reward_requires_the_full_status_effect(monkeypatch, fault):
     assert not clicks and not actions
 
 
-@pytest.mark.parametrize("before,cost", [(102, 35), (109, 42), (117, 42), (108, 50), (160, 60), (126, 75), (140, 50)])
+@pytest.mark.parametrize("before,cost", [
+    (102, 35), (109, 42), (117, 42), (108, 50), (160, 60), (126, 75), (140, 50), (154, 60), (117, 75),
+])
 @pytest.mark.parametrize("fault", ["ok", "weak", "missing_sign", "arrow", "shifted", "no_price", "moving",
                                     "extra", "magnitude", "new_balance", "bright", "stale", "modal",
                                     "detached_sign", "old", "next_price", "clipped_arrow", "shifted_icon"])
@@ -5147,6 +5149,8 @@ def test_centered_upgrade_reconciles_the_deduction_not_the_next_price(monkeypatc
     mod, _, _, clicks, actions, _ = _load_in_shop(monkeypatch)
     # F8: the balance moves right to make room for a narrow 1 in the preview.
     coin, current, arrow, minus, remaining = {
+        (117, 75): (91, [(181, 25), (212, 24)], 252, 289, [(310, 13), (331, 22), (362, 22)]),
+        154: (102, [(191, 24), (221, 25)], 261, 299, [(321, 23), (351, 23)]),
         102: (119, [(208, 25), (237, 25)], 274, 312, [(334, 23)]),
         140: (106, [(196, 24), (226, 25)], 266, 304, [(324, 14), (346, 23)]),
         109: (111, [(200, 25), (229, 25)], 266, 304, [(324, 14), (344, 23)]),
@@ -5154,7 +5158,7 @@ def test_centered_upgrade_reconciles_the_deduction_not_the_next_price(monkeypatc
         108: (102, [(191, 24), (221, 25)], 261, 299, [(321, 23), (352, 22)]),
         160: (91, [(179, 16), (201, 25), (232, 24)], 271, 310, [(331, 23), (362, 22)]),
         126: (106, [(196, 25), (225, 16)], 256, 294, [(316, 22), (346, 23)]),
-    }[before]
+    }[(before, cost) if (before, cost) == (117, 75) else before]
     image = np.zeros((1440, 2560), np.uint8)
     strip = image[130:280, 1800:2260]
     cv2.circle(strip, (coin+37-(6 if fault == "shifted_icon" else 0), 75), 34, 200, 5)
@@ -5190,9 +5194,12 @@ def test_centered_upgrade_reconciles_the_deduction_not_the_next_price(monkeypatc
     expected = iter([before + (fault == "old"), balance + (fault == "next_price"),
                      balance, magnitude, balance + (fault == "new_balance"),
                      magnitude + (fault == "magnitude")])
+    crops = []
     def read(roi):
         value = next(expected)
-        weak = fault == "weak" or (value == 140 and roi.width < 104)
+        crops.append(roi.size)
+        weak = (fault == "weak" or (value == 140 and roi.width < 104)
+                or before == 154 and len(crops) == 5 and roi.size != (91, 110))
         return SimpleNamespace(txts=(str(value),), scores=(.92 if weak else .999,))
     monkeypatch.setattr(mod.ocr, "run", read)
     assert mod._delayed_upgrade_receipt(samples, before, cost) == (balance if fault == "ok" else None)
@@ -5204,6 +5211,7 @@ def test_centered_upgrade_reconciles_the_deduction_not_the_next_price(monkeypatc
     (114, 50, [(106, 114), (104, 104)]),
     (122, 60, [(126, 138), (138, 162)]),
     (127, 60, [(123, 138), (135, 162)]),
+    (146, 60, [(112, 114), (120, 118)]),
 ])
 @pytest.mark.parametrize("issue", ["ok", "weak", "changed", "conflict", "identical", "shift", "extra", "ambiguous"])
 def test_narrow_upgrade_receipt_requires_both_independent_readings(monkeypatch, balance, cost, dimensions, issue):
@@ -5233,8 +5241,11 @@ def test_narrow_upgrade_receipt_requires_both_independent_readings(monkeypatch, 
         114: (114, [(201, 15), (221, 15), (244, 23)], 283, [(318, 15), (340, 24)]),
         122: (119, [(206, 15), (228, 24), (259, 23)], 298, [(335, 24)]),
         127: (123, [(211, 14), (233, 23), (261, 23)], 298, [(333, 24)]),
+        146: (103, [(191, 15), (213, 23), (242, 25)], 283, [(319, 24), (350, 24)]),
     }[balance]
-    if balance == 127:
+    if balance == 146:
+        quote = header(91, [(178, 23), (208, 23), (238, 23)], 278, [(313, 15), (335, 23), (364, 25)])
+    elif balance == 127:
         # The actual arrow stayed at x=298 while both outside edges moved.
         quote = header(98, [(185, 15), (207, 23), (236, 23)], 273, [(308, 15), (330, 24), (358, 24)])
     else:

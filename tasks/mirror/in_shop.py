@@ -700,7 +700,8 @@ def _shortfall_fields(strip: np.ndarray, digits: int, magnitude_digits: int = 2,
 
     # The arrow and the sign both move right when the new balance has three digits.
     wide = digits == 3
-    if digits not in (2, 3):
+    if (digits not in (2, 3) or magnitude_digits not in (1, 2, 3)
+            or (magnitude_digits == 3 and (wide or ring is None))):
         return None
     start = 181
     if ring is not None:
@@ -740,8 +741,11 @@ def _shortfall_fields(strip: np.ndarray, digits: int, magnitude_digits: int = 2,
         if not 17 <= arrow.shape[0] <= 22:
             return None
         end = parts[-1][0] + parts[-1][2]
+        # The three-digit negative preview moves the arrow left. Keep
+        # the original range for the one- and two-digit layouts.
+        anchor = 250 <= ax <= 254 if magnitude_digits == 3 else 255 <= ax <= 283
         if (not 474 <= ring[0] + end <= 480 or not 12 <= current[0][0] - start <= 17
-                or not 255 <= ax <= 283 or not 15 <= mx - (ax + aw) <= 19):
+                or not anchor or not 15 <= mx - (ax + aw) <= 19):
             return None
     elif abs(ax-(281 if wide else 260)) > 2 or abs(mx-(320 if wide else 297)) > 2:
         return None
@@ -803,6 +807,8 @@ def _delayed_upgrade_receipt(samples: list[tuple[str, Image.Image | None]], befo
             crops = ((12, 33, 15), (12, 26, 10))
         elif 100 <= balance <= 999 and 63 <= right - left <= 68:
             crops = ((8, 30, 12), (5, 37, 14))
+        elif 100 <= balance <= 999 and 73 <= right - left <= 78 and 10 <= -shortfall <= 99:
+            crops = ((5, 31, 13), (12, 26, 10))
         for shot, (side, margin, pad) in zip((first, second), crops, strict=True):
             current = shot.crop((left-side, margin, right+side, 150-margin))
             if not exact(ImageOps.expand(current, border=pad, fill=0), balance):
@@ -810,7 +816,8 @@ def _delayed_upgrade_receipt(samples: list[tuple[str, Image.Image | None]], befo
         return balance
 
     ring = _upgrade_currency_span(strip)
-    if 1 <= shortfall <= 99 and (cost == 60 or (ring is not None and cost in (35, 42, 50, 75))):
+    extended = ring is not None and cost == 75 and 100 <= shortfall <= 125 and 10 <= balance <= 99
+    if extended or (1 <= shortfall <= 99 and (cost == 60 or (ring is not None and cost in (35, 42, 50, 75)))):
         # A leading minus touching the OCR box was read as a digit. Require
         # the physical sign separately, then read only the magnitude twice.
         fields = _shortfall_fields(strip, len(str(balance)), len(str(shortfall)), ring=ring)
@@ -840,7 +847,14 @@ def _delayed_upgrade_receipt(samples: list[tuple[str, Image.Image | None]], befo
                 # horizontal context after the sign was verified separately.
                 preview = Image.fromarray(np.tile(np.asarray(preview), 3))
                 expected = shortfall * 111
-            if (not exact(ImageOps.expand(current, border=pad, fill=0), balance)
+            # Full-width pairs such as 94 next to a two-digit shortfall
+            # lose confidence with 18px padding. Select the crop before OCR.
+            if (shot is second and ring and len(str(balance)) == len(str(shortfall)) == 2
+                    and 68 <= arrow - left <= 72):
+                posted = ImageOps.expand(shot.crop((left-5, 30, arrow-4, 120)), border=10, fill=0)
+            else:
+                posted = ImageOps.expand(current, border=pad, fill=0)
+            if (not exact(posted, balance)
                     or not exact(ImageOps.expand(preview, border=pad, fill=0), expected)):
                 return None
         return balance
