@@ -16,7 +16,7 @@ from module.expert import DEFAULT_KB_PATH, ExpertEngine
 from module.expert.battle_telemetry import merge_battle
 from module.expert.gemini_coach import GeminiCoach
 from module.expert.health_gate import FloorHealthGate
-from module.expert.noir_route import costly_final_pack, goal_for, offer_priority, preboss_funds, track_offer
+from module.expert.noir_route import assess_offer, costly_final_pack, offer_priority, preboss_funds, track_offer
 from module.expert.recorder import GameplayRecorder
 from module.expert.self_audit import (
     DEFAULT_LEARNED_MEMORY_PATH,
@@ -736,10 +736,10 @@ class MirrorExpertAdvisor:
                     continue
                 learned = self.watchdog.extra_pack_danger(name)
                 proven = past == "victory" or (past is None and key in self.proven_reruns)
-                goal = goal_for(resolved_floor, name, self.owned_gifts, funds,
-                                self._lookup_pack_rule(name), learned, proven=proven)
+                goal, reason = assess_offer(resolved_floor, name, self.owned_gifts, funds,
+                                            self._lookup_pack_rule(name), learned, proven=proven)
                 if not goal:
-                    checks[name] = "budget_or_recipe" if resolved_floor <= 10 else "floor_or_inventory_or_risk"
+                    checks[name] = reason
                     continue
                 if self.watchdog.memory.get("needs_shop_revive") and name not in ("仲春夜之梦2", "精灵童话"):
                     checks[name] = "revive"

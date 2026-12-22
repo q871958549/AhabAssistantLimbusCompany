@@ -29,34 +29,49 @@ def preboss_funds(ledger, floor: int) -> int | None:
     return None
 
 
+def assess_offer(
+    floor: int, title: str, inventory: list[str], funds: int | None, rule: dict | None, learned: float, *, proven: bool
+) -> tuple[str | None, str]:
+    """Report the first gate on the special-route bonus, not a verdict on the underlying pack."""
+    if rule and not (rule.get("min_safe_floor", 99) <= floor <= rule.get("max_safe_floor", 0)):
+        return None, "unsafe_floor"
+    if title == "精灵童话" and floor != 15:
+        return None, "final_only"
+    if 11 <= floor <= 15 and title in _DEEP:
+        if learned:
+            return None, "history_risk"
+        if rule and rule.get("lethal_unbreakable") is not False:
+            return None, "unsafe_battle"
+        if floor == 15 and title != "精灵童话" and not proven:
+            return None, "no_clear"
+        if _DEEP[title] in inventory:
+            return None, "core_seen"
+        return _DEEP[title], "eligible"
+    if not 6 <= floor <= 10 or title not in RERUN_TARGETS:
+        return None, "outside_route"
+    if not rule:
+        return None, "rule_unknown"
+    if funds is None:
+        return None, "funds_unknown"
+    if funds < (_PAIR_BUDGET if title == "时间杀人时间复刻" and _mature(inventory) else _MIN_ROUTE_COST):
+        return None, "funds_low"
+    if learned > 24:
+        return None, "history_risk"
+    target = RERUN_TARGETS[title][1]
+    if not special_keyword(title, inventory):
+        return None, "core_seen" if target in inventory else "pair_seen"
+    if rule.get("lethal_unbreakable") is not False:
+        if not proven:
+            return None, "no_clear"
+        if "第一类永动机" not in inventory:
+            return None, "no_shield"
+    return target, "eligible"
+
+
 def goal_for(
     floor: int, title: str, inventory: list[str], funds: int | None, rule: dict | None, learned: float, *, proven: bool
 ) -> str | None:
-    """Exact names only. Never cancel a retry/defeat veto or infer a receipt from a title."""
-    if rule and not (rule.get("min_safe_floor", 99) <= floor <= rule.get("max_safe_floor", 0)):
-        return None
-    if title == "精灵童话" and floor != 15:
-        return None
-    if 11 <= floor <= 15 and title in _DEEP and not learned:
-        if rule and rule.get("lethal_unbreakable") is not False:
-            return None
-        if floor == 15 and title != "精灵童话" and not proven:
-            return None
-        return _DEEP[title] if _DEEP[title] not in inventory else None
-    if (
-        not 6 <= floor <= 10
-        or not rule
-        or funds is None
-        or funds < (_PAIR_BUDGET if title == "时间杀人时间复刻" and _mature(inventory) else _MIN_ROUTE_COST)
-        or learned > 24
-        or not special_keyword(title, inventory)
-    ):
-        return None
-    # In-range WARP still contains lethal unbreakable attacks. Do not promote it
-    # without prior same-floor success or the opening shield.
-    if rule.get("lethal_unbreakable") is not False and (not proven or "第一类永动机" not in inventory):
-        return None
-    return RERUN_TARGETS[title][1]
+    return assess_offer(floor, title, inventory, funds, rule, learned, proven=proven)[0]
 
 
 def costly_final_pack(floor: int, name: str) -> bool:

@@ -387,6 +387,8 @@ def analyze(summary: dict, decisions: list[dict], *, settlement: dict | None = N
             if type(n) is int and n > 0:
                 checks[status] = checks.get(status, 0) + n
         offers.extend(dict(offer, floor=row["floor"]) for offer in row.get("noir_offers", []))
+    if offers and push_matches(summary, exact=True) and summary["team"] == 3:
+        notes.extend(_offer_notes(offers))
     if checks:
         notes.append(f"隐藏战确认脱离 {checks.get('avoided', 0)} 次，"
                      f"其余入口拦截 {sum(checks.values()) - checks.get('avoided', 0)} 次，按检查次数统计。")
@@ -1188,3 +1190,29 @@ def capture_delayed_total(mirror, run_dir, shot):
         shot.save(run_dir / "reward_after_receipt.png")
     except (AttributeError, OSError, ValueError) as exc:
         logging.warning("无法保留奖励后的星芒画面 %s", exc)
+
+
+def _offer_notes(offers):
+    """Summarize observed vetoes once per floor. Never infer a veto from the eventual purchase."""
+    from collections import Counter
+
+    from module.expert.noir_route import track_offer
+
+    causes = {
+        "unsafe_floor": "不在安全楼层", "final_only": "仅末层优先", "outside_route": "超出目标楼层",
+        "rule_unknown": "缺少对应规则", "unsafe_battle": "高危不可摧毁硬币",
+        "no_clear": "缺少本层胜例", "no_shield": "未核实第一类永动机",
+        "funds_unknown": "首领前预算未知", "funds_low": "首领前预算不足",
+        "core_seen": "已见成品", "pair_seen": "已见配方两件材料", "history_risk": "历史风险拦截",
+        "revive": "优先复活", "lower_score": "加分后仍未胜出",
+    }
+    counts = Counter()
+    for offer in offers:
+        floor, checks = offer.get("floor"), offer.get("noir_checks")
+        if type(floor) is not int or not 6 <= floor <= 15 or not isinstance(checks, dict):
+            continue
+        for name, reason in checks.items():
+            if isinstance(reason, str) and reason in causes and track_offer(name):
+                counts[floor, name, reason] += 1
+    return [f"第 {floor} 层「{name}」未采用专属加分 {n} 次，{causes[reason]}。"
+            for (floor, name, reason), n in counts.items()]

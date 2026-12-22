@@ -346,3 +346,60 @@ def test_funded_rerun_with_two_charge_gifts_but_no_servo_proof(tmp_path, monkeyp
     assert page["noir_goal"] == "怀表：Type E"
     a.decision_ledger.floors[5]["routes"][-1]["pack_funds"] = 300
     assert a.choose_theme_pack(6, True, offers, [-5]*5, 2) != (1, False)
+
+
+def test_rerun_separates_unsafe_floor_budget_and_history(tmp_path, monkeypatch):
+    from module.expert.noir_route import assess_offer
+    from scripts.ops.mirror_decisions import compact_decisions
+    from scripts.ops.mirror_report import analyze
+
+    a = _noir_map(tmp_path, monkeypatch, 9, funds=71)
+    warp, time = "WARP快车谋杀案复刻", "时间杀人时间复刻"
+    names = ["时间杀人时间", warp, "经验记忆", "盛火时节", "号线"]
+    a.choose_theme_pack(10, True, names, [-5]*5, 5)
+    a.choose_theme_pack(10, True, names, [-5]*5, 4)
+    report = analyze(push(), compact_decisions(tmp_path, all_floors=True))
+    assert all(offer["noir_checks"][warp] == "unsafe_floor" for offer in report["noir_offers"])
+    assert len([note for note in report["review"] if warp in note and "安全楼层" in note and "2 次" in note]) == 1
+    assert not any("预算不足" in note for note in report["review"])
+    a.decision_ledger.floors[9]["routes"][-1]["pack_funds"] = 3000
+    a.proven_reruns.add((10, warp))
+    a.choose_theme_pack(10, True, names, [-5]*5, 3)
+    assert a.decision_ledger.floors[10]["packs"][-1]["noir_checks"][warp] == "unsafe_floor"
+
+    for title, floor, owned, funds, risk, won, expected in (
+        (warp, 9, [], 1200, 0, False, "no_clear"),
+        (warp, 9, [], 1200, 0, True, "no_shield"),
+        (warp, 9, ["第一类永动机"], 1200, 0, True, "eligible"),
+        (time, 7, [], None, 0, False, "funds_unknown"),
+        (time, 7, [], 48, 0, False, "funds_low"),
+        (time, 7, ["第一类永动机","暴雨"], 600, 0, False, "eligible"),
+        (time, 7, ["第一类永动机","暴雨"], 599, 0, False, "funds_low"),
+        (time, 7, ["银色的表壳","锈蚀的指针"], 1234, 0, False, "pair_seen"),
+        (time, 7, ["怀表：Type E"], 1234, 0, False, "core_seen"),
+        (time, 7, [], 1234, 25, False, "history_risk"),
+        ("仲春夜之梦2", 11, [], None, 3, False, "history_risk"),
+        ("精灵童话", 11, [], None, 0, True, "final_only"),
+        ("精灵童话", 15, [], None, 0, False, "eligible"),
+        ("即刻处刑时间", 15, [], None, 0, False, "no_clear"),
+        ("即刻处刑时间", 15, ["中指规矩"], None, 0, True, "core_seen"),
+    ):
+        goal, reason = assess_offer(floor, title, owned, funds, a._lookup_pack_rule(title), risk, proven=won)
+        assert reason == expected and bool(goal) == (expected == "eligible")
+
+
+def test_rerun_check_never_claims_that_a_vetoed_pack_was_skipped_or_a_gift_was_won(tmp_path):
+    from scripts.ops.mirror_decisions import DecisionLedger, compact_decisions
+    from scripts.ops.mirror_report import analyze
+
+    name = "时间杀人时间复刻"
+    book = DecisionLedger(tmp_path)
+    book.record(7, "pack", candidate=name, refresh=False, noir_checks={name: "funds_low"}, pack_funds=48)
+    book.record(7, "pack_exit", title=name, left_screen=True)
+    book.record(7, "shop_open", amount=1653)
+    book.record(7, "shop_close", amount=94)
+    report = analyze(push(), compact_decisions(tmp_path))
+    notes = [s for s in report["review"] if name in s]
+    assert len(notes) == 1 and "专属加分" in notes[0] and "预算不足" in notes[0]
+    assert "跳过" not in notes[0] and "获得" not in notes[0]
+    assert report["core_gifts"]["怀表：Type E"]["receipts"] == 0
