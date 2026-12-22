@@ -743,3 +743,169 @@ def test_deep_blade_reread_preserves_ambiguous_title_and_language(monkeypatch, s
     monkeypatch.setattr(packs.path_manager, "current_language", "en")
     assert packs._read_infinity_title(["力与作品"], (550, 451)) == "力与作品"
     assert len(seen) == 1
+
+@pytest.mark.parametrize(("raw", "pos", "box", "canonical"), [
+    ("IARP快车谋杀案复刻", (544, 450), (236, 882, 650, 978), "WARP快车谋杀案复刻"),
+    ("VARP快车谋杀案复刻", (544, 449), (236, 882, 650, 978), "WARP快车谋杀案复刻"),
+    ("VARP快车谋杀案", (544, 450), (236, 882, 650, 978), "WARP快车谋杀案"),
+    ("NARP快车谋杀案", (545, 448), (236, 882, 650, 978), "WARP快车谋杀案"),
+    ("NARP快车谋杀案", (2171, 460), (1823, 882, 2237, 978), "WARP快车谋杀案"),
+])
+@pytest.mark.parametrize("fault", ["none", "other", "extra", "blank", "failure", "title_changed", "wrong_frame"])
+def test_warp_exact_card_band_must_confirm_the_same_edition(monkeypatch, raw, pos, box, canonical, fault):
+    monkeypatch.setattr(packs.path_manager, "current_language", "zh_cn")
+    monkeypatch.setattr(packs.cfg, "set_win_size", 1440)
+    screen = Image.new("L", (2560, 1440))
+    monkeypatch.setattr(packs.auto, "screenshot", screen)
+    calls = []
+
+    def detect(_, my_crop, only_text):
+        calls.append(my_crop)
+        if len(calls) == 1:
+            return ["EXPRESS", raw]
+        assert only_text
+        if fault == "failure":
+            raise RuntimeError("no text")
+        if fault == "wrong_frame":
+            packs.auto.screenshot = screen.copy()
+        other = canonical.removesuffix("复刻") if canonical.endswith("复刻") else canonical + "复刻"
+        return {"other": [other], "extra": [canonical, "时间杀人时间复刻"], "blank": [],
+                "title_changed": ["WARP快车谋杀案夏刻"]}.get(fault, [canonical])
+
+    monkeypatch.setattr(packs.auto, "find_text_element", detect)
+    got = packs._read_infinity_pack(pos, {"谋杀": -9}, {}, -5)
+    assert calls == [packs._pack_title_box(pos, 1440), box]
+    assert got == (canonical if fault == "none" else raw, -9)
+
+
+@pytest.mark.parametrize("case", ["explicit", "normal", "moved", "misaligned", "resized", "other",
+                                  "ambiguous", "disabled", "english", "truncated", "marked", "caption"])
+def test_warp_recheck_never_rewrites_unrelated_pack_titles(monkeypatch, case):
+    monkeypatch.setattr(packs.path_manager, "current_language", "en" if case=="english" else "zh_cn")
+    monkeypatch.setattr(packs.cfg, "set_win_size", 1080 if case=="resized" else 1440)
+    monkeypatch.setattr(packs.auto, "screenshot", Image.new("L", (1280, 720) if case=="disabled" else (2560, 1440)))
+    raw = {"normal": "WARP快车谋杀案复刻", "other": "ZARP快车谋杀案", "truncated": "ARP快车谋杀案",
+           "marked": "IARP快车谋杀案复刻?", "caption": "IARP快车谋杀案夏刻"}.get(case, "IARP快车谋杀案复刻")
+    reads = []
+    lines = (["别的卡包"] if case == "ambiguous" else []) + [raw]
+    pos = (638, 450) if case == "moved" else (544, 397) if case == "misaligned" else (544, 450)
+    monkeypatch.setattr(packs.auto, "find_text_element", lambda _, my_crop, **kw: reads.append(my_crop) or lines)
+    weights = {raw: 11, "谋杀": -5} if case == "explicit" else {"谋杀": -5}
+    assert packs._read_infinity_pack(pos, weights, {}, -5) == (raw, 11 if case == "explicit" else -5)
+    assert len(reads) == 1
+
+
+@pytest.mark.parametrize("case", ["standard", "rerun", "no_logo", "conflict", "custom", "ambiguous",
+                                  "disabled", "broken", "english_only", "vague_logo"])
+def test_farm_warp_edition_preserves_weights_without_another_read(monkeypatch, case):
+    raw = "WARP快车谋杀案"
+    again = raw + "复刻"
+    lines = ["MURDER", "ONTHE", "IYARPEXPRESS", raw]
+    if case in ("rerun", "custom", "disabled"):
+        lines = ["BokGak", "IURDERT", "ONTHE", "IVARPEXPRESS", again]
+    if case == "no_logo":
+        lines[-1] = again
+    if case == "conflict":
+        lines.insert(0, "BokGak")
+    if case == "ambiguous":
+        lines.append("时间杀人时间")
+    if case == "broken":
+        lines[-1] = "IARP快车谋杀案"
+    if case == "english_only":
+        lines[-1] = "谋杀"
+    if case == "vague_logo":
+        lines = ["MURDER", raw]
+    calls = []
+    monkeypatch.setattr(packs.auto, "find_text_element", lambda *a, **kw: calls.append(kw["my_crop"]) or lines)
+    weights = {again: -7, "谋杀": -5} if case == "custom" else {"谋杀": -5}
+    result = packs._read_zh_farm_pack((959,451), (679,371,1039,971), weights, -5, case != "disabled")
+    assert result == ({"standard": raw, "rerun": again, "custom": again}.get(case, "谋杀"),
+                      -7 if case == "custom" else -5)
+    assert calls == [(679,371,1039,971)]
+
+@pytest.mark.parametrize("mode", ["red", "noir", "push", "lower", "hollow", "partial"])
+def test_farm_warp_duplicate_keywords_do_not_change_other_teams_or_authorize_a_purchase(monkeypatch, tmp_path, mode):
+    from scripts.ops.mirror_decisions import DecisionLedger
+
+    actor = _advisor(monkeypatch, tmp_path)
+    actor.dual_farm = mode != "push"
+    actor.hollow_farm = mode == "hollow"
+    actor.archetype, actor.secondary_archetype = ("charge", "tremor") if mode == "noir" else ("bleed", "charge")
+    actor.decision_ledger = DecisionLedger(tmp_path)
+    row = [(538+421*i,451) for i in range(5)]
+    floor = 4 if mode == "lower" else 5
+    clicks, reads = [], []
+    weights = {"琢春": -4, "谋杀": -5, "保存的": -3, "束缚的": -5}
+    plain = "WARP快车谋杀案"
+    rerun = plain+"复刻"
+    lines = [["琢春"], ["IYARPEXPRESS", plain], ["保存的信念"],
+             ["BokGak","IVARPEXPRESS", rerun if mode!="partial" else "谋杀"], ["束缚的色欲"]]
+
+    def read(_, *, my_crop, only_text):
+        reads.append(my_crop)
+        return lines[len(reads)-1]
+
+    def detect(name, **kw):
+        if name.endswith("/theme_pack_features.png"):
+            return list(row)
+        if name.endswith("/refresh_assets.png"):
+            return (2048, 94)  # A visible dim button, zero remaining refreshes.
+        return False
+
+    monkeypatch.setattr(packs.path_manager, "current_language", "zh_cn")
+    monkeypatch.setattr(packs.cfg, "set_win_size", 1440)
+    monkeypatch.setattr(packs.cfg, "skip_event_pack", False)
+    monkeypatch.setattr(packs.cfg, "select_event_pack", False)
+    monkeypatch.setattr(packs.theme_list, "get_effective_theme_pack_list", lambda *a: weights)
+    monkeypatch.setattr(packs, "read_pack_rewards", lambda *a: [[] for _ in row])
+    monkeypatch.setattr(packs, "auto", SimpleNamespace(
+        check_stop=lambda:None, take_screenshot=lambda:True, screenshot=Image.new("L", (2560,1440)),
+        sleep=lambda t:None, find_text_element=read, find_element=detect,
+        mouse_drag_down=lambda *a: clicks.append(a), click_element=lambda *a: pytest.fail("unexpected refresh")))
+    actor.watchdog.memory["pack_danger_overrides"] = {"束缚的色欲": 45, "WARP快车谋杀案复系刻": 8,
+                                                       "切琢春复刻":15, "保存的信念":8}
+    packs.select_theme_pack(True, floor, 2, expert_advisor=actor, secondary_reward_system=actor.secondary_archetype)
+    page, = actor.decision_ledger.floors[floor]["packs"]
+    a,b = ("谋杀","谋杀") if mode in ("push","lower","hollow") else (plain,"谋杀" if mode=="partial" else rerun)
+    assert page["alternatives"] == ["琢春",a,"保存的",b,"束缚的"]
+    assert "noir_goal" not in page and not actor.owned_gifts
+    assert len(reads) == 5 and len(clicks) == 1 and clicks[0] in row
+    assert actor.confirmed_pack == (floor, page["candidate"])
+
+
+@pytest.mark.parametrize("fault,gate", [
+    ("eligible","keep"), ("poor","funds_low"), ("roster","funds_unknown"), ("shield","no_shield"),
+    ("no_win","no_clear"), ("late","unsafe_floor"), ("danger","history_risk"), ("original",None),
+    ("revive","safety_or_preference"), ("paid","core_seen"),
+])
+def test_warp_verified_spelling_still_requires_the_existing_noir_route(monkeypatch,tmp_path,fault,gate):
+    from scripts.ops.mirror_decisions import DecisionLedger
+
+    actor = _advisor(monkeypatch, tmp_path)
+    actor.noir_push = True
+    actor.archetype,actor.secondary_archetype = "charge","tremor"
+    actor.owned_gifts = [] if fault=="shield" else ["第一类永动机"]
+    if fault=="paid":
+        actor.owned_gifts.append("永动伺服电机")
+    floor = 10 if fault=="late" else 7
+    actor.decision_ledger = DecisionLedger(tmp_path)
+    actor.decision_ledger.record(floor-1, "route", path=["boss"], pack_funds=500 if fault=="poor" else 1800,
+                                 map_alive=11 if fault=="roster" else 12, enter_clicked=True)
+    warp = "WARP快车谋杀案复刻"
+    if fault!="no_win":
+        actor.proven_reruns.add((floor,warp))
+    actor.watchdog.memory["pack_danger_overrides"] = {warp:25 if fault=="danger" else 8}
+    actor.watchdog.memory["needs_shop_revive"] = fault=="revive"
+    expected = warp.removesuffix("复刻") if fault=="original" else warp
+    monkeypatch.setattr(packs.path_manager,"current_language","zh_cn")
+    monkeypatch.setattr(packs.cfg, "set_win_size", 1440)
+    monkeypatch.setattr(packs.auto,"screenshot",Image.new("L",(2560,1440)))
+    scans=iter([["EXPRESS", "I"+expected[1:]], [expected]])
+    monkeypatch.setattr(packs.auto,"find_text_element",lambda *a,**kw:next(scans))
+    title,weight = packs._read_infinity_pack((544,450),{"谋杀":-5},{},-5)
+    assert title==expected
+    actor.choose_theme_pack(floor,True,[title,"经验记忆","盛火时节","号线","不思观望"],[weight]*5,3)
+    page, = actor.decision_ledger.floors[floor]["packs"]
+    assert page.get("noir_checks",{}).get(warp)==gate
+    assert page.get("noir_goal")==("永动伺服电机" if gate=="keep" else None)
+    assert actor.confirmed_pack is None

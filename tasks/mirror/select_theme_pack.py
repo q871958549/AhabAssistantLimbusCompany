@@ -48,10 +48,25 @@ def _blade_card(lines) -> bool:
     return len(titles) == 1 and re.fullmatch(r"[刀办历刃力方]与作品", titles[0]) is not None
 
 
-def _read_zh_farm_pack(pack, crop, weights, unknown_weight):
+def _farm_warp_title(lines: list[str]) -> str | None:
+    """The same F5 page can show both WARP editions with the same configuration key."""
+    titles = [line.strip() for line in lines if re.search(r"[一-鿿]", line)]
+    if len(titles) != 1 or not re.fullmatch(r"WARP快车谋杀案(复刻)?", titles[0]):
+        return None
+    if not any(line.replace(" ", "").upper().endswith("EXPRESS") for line in lines):
+        return None
+    # Require the printed rerun label and the independent badge to agree.
+    if titles[0].endswith("复刻") != any(line.strip() == "BokGak" for line in lines):
+        return None
+    return titles[0]
+
+
+def _read_zh_farm_pack(pack, crop, weights, unknown_weight, keep_edition: bool = False):
     """Retry an unmatched card on its title band, keeping logo clues if both reads miss."""
     lines = auto.find_text_element("", my_crop=crop, only_text=True) or []
     if match := _pack_keyword(lines, weights) or _spring_pack(lines, weights):
+        if keep_edition and match[0] == "谋杀" and (title := _farm_warp_title(lines)):
+            return title, match[1]
         return match
     try:
         # Two WARNING logos can push the last glyph past the raw 24-character fallback.
@@ -137,10 +152,32 @@ def _read_infinity_title(lines, pack):
     return title
 
 
+def _verify_warp_title(title: str, lines: list[str], pack: tuple, frame: object) -> str:
+    """The first letter can clip on the outer cards. Never infer a rerun from a fragment."""
+    if (not re.fullmatch(r"[IVN]ARP快车谋杀案(复刻)?", title)
+            or [line.strip() for line in lines if re.search(r"[一-鿿]", line)] != [title]
+            or cfg.set_win_size != 1440 or frame is not auto.screenshot or getattr(frame, "size", None) != (2560, 1440)):
+        return title
+    # Observed magnifier centres at 1440p. The angled right card leans
+    # left, so its title is displaced by 141px instead of 101px.
+    x, y = pack
+    if abs(x-544) <= 2 and abs(y-450) <= 3:
+        center = 443
+    elif abs(x-2171) <= 2 and abs(y-460) <= 3:
+        center = 2030
+    else:
+        return title
+    band = (center-207, 882, center+207, 978)
+    full = auto.find_text_element("", my_crop=band, only_text=True)
+    expected = "W" + title[1:]
+    return expected if frame is auto.screenshot and full == [expected] else title
+
+
 def _read_infinity_pack(pack, zh, en, unknown_weight):
     """The configured weight and the full title must describe the same card."""
     crop = _pack_title_box(pack, cfg.set_win_size)
     language = path_manager.current_language
+    frame = getattr(auto, "screenshot", None)
     if language in ("zh_cn", "en"):
         lines = auto.find_text_element("", my_crop=crop, only_text=True) or []
         match = _pack_keyword(lines, zh if language == "zh_cn" else en)
@@ -156,6 +193,11 @@ def _read_infinity_pack(pack, zh, en, unknown_weight):
     name, weight = match or ("unknown", unknown_weight)
     try:
         title = _read_infinity_title(lines, pack)
+        if language == "zh_cn" and name in ("谋杀", "unknown"):
+            try:
+                title = _verify_warp_title(title, lines, pack, frame)
+            except (OSError, RuntimeError, ValueError, TypeError, AttributeError) as exc:
+                log.debug(f"WARP 标题补读失败，保留原读数 {exc}")
         if title and name == "unknown":
             weight = next((value for key, value in zh.items() if key and key in title), weight)
         if title and (name == "unknown" or name in title.lower()):
@@ -382,7 +424,9 @@ def select_theme_pack(
                     )
                     crop = (top_left[0], top_left[1], bottom_right[0], bottom_right[1])
                     if hard_mode and 1 <= (floor or 0) <= 5 and path_manager.current_language == "zh_cn":
-                        name, weight = _read_zh_farm_pack(pack, crop, theme_pack_list_zh, unknown_weight)
+                        keep_edition = (floor == 5 and getattr(expert_advisor, "dual_farm", False) is True
+                                        and not getattr(expert_advisor, "hollow_farm", False))
+                        name, weight = _read_zh_farm_pack(pack, crop, theme_pack_list_zh, unknown_weight, keep_edition)
                         pack_name.append(name)
                         weight_list.append(weight)
                         continue
