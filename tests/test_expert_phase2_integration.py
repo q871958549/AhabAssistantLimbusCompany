@@ -399,3 +399,21 @@ def test_setting_interface_exposes_rust_expert_and_recorder_switches(monkeypatch
     assert page.record_keyframes_card.config_name == "experimental_record_keyframes"
     page.retranslateUi()
     page.close()
+
+
+def test_half_incoming_damage_and_long_fight_trial_pair(monkeypatch, tmp_path):
+    monkeypatch.setattr("module.expert.mirror_advisor.cfg.experimental_rust_expert", True, raising=False)
+    recorder = GameplayRecorder(root_dir=tmp_path, session_name="long_fight", enabled=False)
+    advisor = MirrorExpertAdvisor(archetype="charge", hard_mode=True, recorder=recorder)
+    advisor.secondary_archetype = "tremor"
+    cards = [dict(gift_name=name, gift_tier=2, trial_text=f"追加的苦难\n敌方等级增加\n+{lvl}\n{effect}")
+             for name, lvl, effect in [
+                 ("古木陷阱", 1, "攻击等级强化\n攻击等级+2"),
+                 ("新品小册", 2, "顽强\n受到的伤害-7.5%，造成\n的伤害+7.5%"),
+                 ("解除限制的除颤仪", 1, "肉体强化\n攻击等级+1，防御等级+1，体力上限+2.5%"),
+                 ("郁火", 2, "强韧\n防御等级+2，体力上限+5%"),
+             ]]
+    advisor.record_picked_trial("新品小册", cards[1]["trial_text"], floor=2, has_trial=True)
+    assert advisor.trial_ledger["damage_taken_pct"] == -7.5
+    assert advisor.trial_ledger["damage_dealt_pct"] == 7.5
+    assert 1 not in advisor.choose_trial_gift_order(floor=2, cards=cards, pick_count=2)

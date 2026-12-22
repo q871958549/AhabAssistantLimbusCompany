@@ -133,6 +133,8 @@ def _best_trial_pair(result: dict[str, Any]) -> None:
     """Preserve learned penalties and audit overrides when comparing two-card offers."""
     ranked = result["ranked"]
     costs = {(i, j): cost for i, j, cost in result.get("pair_costs", [])}
+    for i, j, burden in result.get("exposure_costs", []):
+        costs[i, j] = costs.get((i, j), 0.) + burden
     if not costs or len(ranked) < 3:
         return
 
@@ -165,6 +167,8 @@ class MirrorExpertAdvisor:
         self._engine = engine
         self._engine_failed = False
         self.dual_farm = False
+        self.exhausted_s1: set[int] = set()
+        self.proven_reruns: set[tuple[int, str]] = set()
         self._recorder = recorder
         self.decision_ledger = None
         self.mass_revives: dict[tuple[int, str], int] = {}
@@ -352,6 +356,15 @@ class MirrorExpertAdvisor:
             result["recommended_index"] = int(ranked_items[0]["index"])
 
         if pick_count == 2:
+            if calibrated and not self.dual_farm and all("追加的苦难" in c["trial_text"] for c in choices):
+                from module.expert.trial_text import pair_exposure
+                try:
+                    effects = [engine.parse_trial_effects(c["trial_text"]) for c in choices]
+                    if all(effects):
+                        result["exposure_costs"] = pair_exposure(effects, self.trial_ledger, floor)
+                except (AttributeError, TypeError, ValueError, RuntimeError):
+                    # Incomplete native perception retains the original pair ranking.
+                    pass
             _best_trial_pair(result)
         if self.dual_farm and self._dual_route() and 1 <= floor <= 4 and ranked_items:
             from module.expert.hard_farm import prefer_material, prefer_pair
@@ -415,7 +428,7 @@ class MirrorExpertAdvisor:
         for eff in effects:
             kind = eff.get("kind")
             value = eff.get("value") or 0
-            val = float(value) if kind in ("damage_dealt_pct", "max_hp_pct") else int(value)
+            val = float(value) if kind in ("damage_dealt_pct", "damage_taken_pct", "max_hp_pct") else int(value)
             if kind in (
                 "coin_power",
                 "clash_power",
@@ -493,6 +506,8 @@ class MirrorExpertAdvisor:
         rust_reasons = {int(item["index"]): str(item.get("reason") or "") for item in ranked}
         combined: list[tuple[float, int]] = []
         noir = hard_mode and self.archetype == "charge" and self.secondary_archetype == "tremor"
+        from module.expert.noir_route import final_cost, recipe_credit
+
         noir_scores = []
         # The -5 fallback is neutral while deciding whether to refresh. On
         # a forced all-negative page that would penalize -3 more than -5.
@@ -535,11 +550,17 @@ class MirrorExpertAdvisor:
                     if any(tok in raw_name for tok in early_synergy_tokens):
                         early_bonus = 4.0
             total = legacy_delta + rust_scores.get(idx, 0.0) + early_bonus - learned_danger - unknown_penalty
+            late_cost = 0.
+            if noir and resolved_floor == 15 and legacy_w == -5 and max(legacy_weights) <= 0:
+                late_cost = final_cost(pack_names[idx], self.pack_retries, self.long_pack_floors,
+                                       learned_danger, rust_scores.get(idx, -999))
+                total -= late_cost
             combined.append((total, idx))
             if noir and resolved_floor >= 14 and idx < 5:
                 # Preserve the displayed order and the pre-review risk. Subsequent
                 # postmortems can change the learned cost for the very same page.
                 noir_scores.append(dict(base=rust_scores.get(idx), history=learned_danger, total=total,
+                                        timeout_cost=late_cost,
                                         costly=costly_final_pack(resolved_floor, pack_names[idx])))
         # An emblem is not a named gift or evidence of a recipe ingredient.
         # Keep it outside the Rust name lookup. It can only resolve a tie,
@@ -703,8 +724,9 @@ class MirrorExpertAdvisor:
                     checks[name] = "history_or_weight"
                     continue
                 learned = self.watchdog.extra_pack_danger(name)
+                proven = past == "victory" or (past is None and key in self.proven_reruns)
                 goal = goal_for(resolved_floor, name, self.owned_gifts, funds,
-                                self._lookup_pack_rule(name), learned, proven=past == "victory")
+                                self._lookup_pack_rule(name), learned, proven=proven)
                 if not goal:
                     checks[name] = "budget_or_recipe" if resolved_floor <= 10 else "floor_or_inventory_or_risk"
                     continue
@@ -714,12 +736,15 @@ class MirrorExpertAdvisor:
                 # Prior penalties are shared by all teams. Apply a bounded part only
                 # to a funded recipe opportunity, without changing stored history.
                 adjusted = score + learned - min(6, learned / 10)
+                credit = recipe_credit(name, self.owned_gifts, proven)
+                if credit and legacy_weights[best_idx] == -5:
+                    adjusted += credit
                 if adjusted < best_score or (not should_refresh and adjusted == best_score and idx != best_idx):
                     checks[name] = "lower_score"
                     continue
                 checks[name] = "keep"
                 best_idx, best_score, should_refresh = idx, adjusted, False
-                target = dict(noir_goal=goal, pack_funds=funds, history_cost=learned)
+                target = dict(noir_goal=goal, pack_funds=funds, history_cost=learned, recipe_credit=credit)
                 break
         if checks:
             target.update(noir_checks=checks, pack_funds=funds)

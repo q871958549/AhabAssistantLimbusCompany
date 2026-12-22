@@ -29,7 +29,7 @@ def _gift_names() -> frozenset[str]:
     from module.expert import DEFAULT_KB_PATH
 
     catalog = json.loads(DEFAULT_KB_PATH.read_text(encoding="utf-8"))
-    return frozenset(g["name"] for g in catalog["gifts"] if g.get("name"))
+    return frozenset(g["name"] for g in catalog["gifts"] if g.get("name")) | {"中指规矩"}
 
 
 def _purchase_title(shot, button, *, minimum_score: float = 0) -> str:
@@ -1729,6 +1729,8 @@ class Shop:
         min_buy_cost = int(tac.get("min_shop_buy_cost", MIN_GIFT_PURCHASE_COST) or MIN_GIFT_PURCHASE_COST)
         min_refresh_reserve = int(tac.get("min_shop_refresh_reserve", MIN_BUY_AFTER_REFRESH) or MIN_BUY_AFTER_REFRESH)
 
+        final_shop = (self._decision_floor == 15 and self.endless_rich_shop and self._charge_pair()
+                      and not self.shopping_strategy and not farm and advisor is not None)
         saved_for_route = 0
         rerun_parts = {}
         if self.endless_rich_shop and self._noir() and not self.shopping_strategy and advisor:
@@ -1836,6 +1838,16 @@ class Shop:
             # required ingredient was independently verified on the shelf above.
             optional = farm and not exact_name and (source == "tier" or (
                 self._decision_floor >= 4 and source == "keyword"))
+            if final_shop and not exact_name:
+                from module.expert.noir_route import final_purchase
+
+                exact_name = _purchase_title(auto.screenshot, purchase_pos, minimum_score=.97)
+                if not final_purchase(exact_name, source, system, noir=self._noir()):
+                    auto.mouse_click_blank(times=1)
+                    auto.sleep(.3)
+                    return False
+                if not self.do_not_enhance and source != "priority":
+                    reserve = max(reserve, MIN_BUY_AFTER_REFRESH)
             if optional:
                 from module.expert.hard_farm import optional_purchase
 
@@ -2061,7 +2073,7 @@ class Shop:
             if not (endless_rich or hollow or farm):
                 _buy_team_gifts()
 
-            if farm:
+            if farm or final_shop:
                 return
 
             if (
@@ -2234,6 +2246,14 @@ class Shop:
                 or (normal_refresh_count < eff_norm_max and my_remaining_money >= 1000)
             )
 
+            if final_shop:
+                # One pass through both team keywords unless a real ingredient is missing.
+                from module.expert.gift_routes import material_targets
+
+                missing = material_targets(advisor.owned_gifts, noir=self._noir(), farm=False, finishing_only=True)
+                if not any(missing.values()):
+                    can_kw_refresh = can_kw_refresh and keyword_refresh_count < 2
+                    can_norm_refresh = False
             if farm:
                 # Recompute after actual purchases. Extra funds never reopen a completed goal.
                 farm = self._farm_plan()
@@ -4382,6 +4402,14 @@ class Shop:
             # The next fixed slot is located on the current frame. Portrait
             # search and the outer shop loop already refresh their own frames.
             auto.take_screenshot()
+        advisor = getattr(self, "expert_advisor", None)
+        if self.endless_rich_shop and self._charge_pair() and hasattr(advisor, "exhausted_s1"):
+            matches = [i for i, name in enumerate(all_sinners_name_zh) if name in title[2:-3]]
+            if len(matches) == 1 and matches[0] in self._skill_sinner_indices():
+                advisor.exhausted_s1.add(matches[0])
+                ledger = getattr(advisor, "decision_ledger", None)
+                if ledger:
+                    ledger.record(self._decision_floor, "empty_s1", sinner=matches[0])
         log.info("当前人格一技能数量为零，取消本次替换选择")
         return True
 
@@ -4532,6 +4560,9 @@ class Shop:
             limit = 7
         ranks = self.sinner_team[:12]
         eligible = [ranks.index(rank) for rank in range(1, limit + 1) if ranks.count(rank) == 1]
+        if self.endless_rich_shop and self.skill_replacement_mode == 0 and self._charge_pair():
+            empty = getattr(getattr(self, "expert_advisor", None), "exhausted_s1", set())
+            eligible = [index for index in eligible if index not in empty]
         if self._noir():
             # Follow the verified deployment order, keeping support and reserve skills.
             return [idx for idx in eligible if idx in (3, 2, 0, 5) and ranks[idx] <= 7]

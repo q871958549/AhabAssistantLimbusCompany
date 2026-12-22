@@ -1,0 +1,142 @@
+"""Join verified 15F battle segments for strategy and review. Never authorize input or rewards."""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+from scripts.ops.mirror_state import read_json
+from scripts.ops.mirror_teams import push_matches
+
+
+def previous_segment(run: Path, summary: dict) -> Path | None:
+    from scripts.ops.mirror_recovery import _previous_run
+
+    source = summary.get("advisor_source")
+    if (not isinstance(source, str) or not re.fullmatch(r"run_\d{8}_\d{6}", source)
+            or run.parent.name != "mirror_loop" or run.is_symlink() or source >= run.name
+            or not push_matches(summary, exact=True) or summary.get("starlight_preset") != "full_3"
+            or summary.get("opening_cost") != 0):
+        return None
+    prior = run.parent / source
+    if prior.is_symlink() or any((p / f).is_symlink() for p in (run, prior)
+                                for f in ("cycle_summary.json", "recovery.json", "last_progress.json")):
+        return None
+    try:
+        saved = read_json(prior / "cycle_summary.json")
+        beat = read_json(prior / "last_progress.json")
+        floor = summary["start_floor"]
+        receipt = summary.get("recovery")
+        playback = (receipt and receipt.get("cycle_playback") is True and receipt.get("infinity_menu") is True
+                    and receipt.get("resumed_scene") == "mirror_map" and saved.get("outcome") == "timeout"
+                    and saved.get("modules_before") == saved.get("modules_after")
+                    and all((run / p).is_file() and not (run / p).is_symlink()
+                            for p in ("recover_menu.png", "recover_dialog.png", "recover_after.png")))
+        if (not push_matches(saved, exact=True) or type(floor) is not int or not 1 <= floor <= 15
+                or not floor == beat["floor"] == saved["max_floor"]
+                or (saved.get("modules_after") is not None and not playback)
+                or any(saved.get(k) is not None for k in ("modules_consumed", "starlight_after"))
+                or saved["outcome"] not in ("timeout", "stuck_battle_timeout", "stuck_stale_heartbeat")
+                or any(summary[k] != saved[k] for k in ("entry_starlight", "team", "starlight_preset"))
+                or type(saved["entry_starlight"]) is not int or saved["entry_starlight"] < 1100):
+            return None
+        cursor = _previous_run(run)
+        if not receipt:
+            # A verified in-place watchdog reload can have only an advisor source.
+            # No combat retry or shop decisions may be restored from this legacy edge.
+            if (cursor == prior and saved["outcome"] == "stuck_stale_heartbeat"
+                    and (run / "resume_before.png").is_file() and not (run / "recovery.json").exists()
+                    and 0 < saved["interrupted_at"] <= (run / "resume_before.png").stat().st_mtime
+                    <= saved["interrupted_at"] + 7200):
+                return prior
+            return None
+        if (receipt != read_json(run / "recovery.json") or receipt["source"] != source
+                or receipt["floor"] != floor or receipt["preset"] != "full_3"
+                or (not playback and receipt["resumed_scene"] not in ("battle", "settlement_check"))
+                or any(receipt[k] != saved[k] for k in ("team", "mode", "entry_starlight", "interrupted_at", "modules_before"))
+                or receipt.get("landing_modules", receipt["modules_before"]) != summary["modules_before"]
+                or any(receipt[k] != beat[k] for k in ("started_at", "last_progress_at"))
+                or not 0 < beat["started_at"] <= beat["last_progress_at"] <= saved["interrupted_at"]
+                <= receipt["confirmed_at"] <= saved["interrupted_at"] + 7200):
+            return None
+        # Denied preflights contain no fight, debit or transfer of ownership.
+        for _ in range(4):
+            if cursor == prior:
+                return prior
+            if not cursor or cursor.is_symlink() or cursor.name < source:
+                break
+            check = read_json(cursor / "cycle_summary.json")
+            if (check.get("outcome") != "recovery_denied" or check.get("team") != summary["team"]
+                    or check.get("mode") != summary["mode"] or check.get("battle_events")
+                    or check.get("modules_after") is not None or check.get("entry_starlight") is not None):
+                break
+            cursor = _previous_run(cursor)
+    except (TypeError, KeyError, OSError, ValueError, AttributeError):
+        return None
+    return None
+
+
+def restore_decisions(advisor, prior: Path, floor: int) -> None:
+    """Called after restore_advisor verifies the latest landing. No previous screen position is retained."""
+    from scripts.ops.mirror_decisions import _picked_title, compact_decisions
+    from scripts.ops.mirror_review import _valid_battle_budget
+
+    history = []
+    for _ in range(16):
+        summary = read_json(prior / "cycle_summary.json")
+        if not push_matches(summary, exact=True) or prior.is_symlink():
+            break
+        if compact_decisions(prior) != summary.get("floor_decisions"):
+            break
+        for row in compact_decisions(prior, all_floors=True):
+            for shop in row["shops"]:
+                advisor.exhausted_s1.update(n for n in shop.get("empty_s1", []) if type(n) is int and 0 <= n < 12)
+            if row["floor"] == floor and not advisor.current_pack_name and (name := _picked_title(row)):
+                advisor.current_pack_name = name
+                advisor.confirmed_pack = (floor, name)
+        if floor == 15 and summary.get("outcome") == "stuck_battle_timeout":
+            for fight in reversed(summary.get("battle_events") or []):
+                if (fight.get("floor") == floor and fight.get("battle_restarts") == 1
+                        and fight.get("deadline_kind") == "hard_limit" and _valid_battle_budget(fight)):
+                    history.insert(0, fight["last_restart_from"])
+        if not summary.get("recovery") or not (prior := previous_segment(prior, summary)):
+            break
+    advisor.last_floor_retries = history
+
+
+def wave_review(events: list[dict]) -> dict:
+    """One forecast per attempt and labelled turn, even if the process changed during selection."""
+    result = {}
+    seen = set()
+    base = 0
+    for event in events:
+        if event.get("floor") != 15:
+            continue
+        for r in event.get("clash_observations") or []:
+            mark = r.get("marker")
+            if (not isinstance(mark, (tuple, list)) or len(mark) != 3
+                    or not all(type(n) is int and n > 0 for n in mark) or mark[0] > mark[1]
+                    or type(r.get("attempt")) is not int or type(r.get("slots")) is not int):
+                continue
+            key = (base + r["attempt"], *mark)
+            if key in seen:
+                continue
+            seen.add(key)
+            part = result.setdefault(f"{mark[0]}/{mark[1]}", dict(
+                boards=0, slots=0, hopeless=0, switched=0, targeted=0, loaded=0, favorable=0,
+                still_bad=0, unknown=0, heal_target=0, heal_miss=0, lowest_fielded=None, min_hp=None))
+            part["boards"] += 1
+            for field in ("slots", "hopeless", "switched", "heal_target", "heal_miss"):
+                part[field] += r.get(field, 0)
+            for value, field in ((r.get("fielded"), "lowest_fielded"), (r.get("min_hp"), "min_hp")):
+                if type(value) is int and value > 0:
+                    part[field] = min(value, part[field] or value)
+            for card in r.get("clash_cards") or []:
+                part["targeted"] += 1
+                if card.get("loaded") is True:
+                    part["loaded"] += 1
+                    label = card.get("recheck")
+                    part["favorable" if label == "favorable" else
+                         "still_bad" if label in ("绝对劣势", "劣势") else "unknown"] += 1
+        base += event.get("battle_restarts") or 0
+    return result

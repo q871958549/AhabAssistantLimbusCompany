@@ -5365,3 +5365,29 @@ def test_upgrade_glyphs_do_not_stretch_a_single_edge_pixel(monkeypatch, fault):
     result = mod._moved_upgrade_digits(Image.fromarray(pixels), Image.fromarray(actual), 163, 121, 37)
     assert bool(result) == (fault in ("same", "one_pixel"))
     assert not clicks and not actions
+
+
+def test_confirmed_empty_s1_is_scoped_to_this_shop_advisor_and_skill_mode(monkeypatch):
+    from scripts.ops.run_mirror_cycle import DEDICATED_CHARGE_TREMOR_ORDER
+
+    _, shop, *_ = _load_in_shop(monkeypatch)
+    _early_dual_shop(shop)
+    shop.sinner_team = DEDICATED_CHARGE_TREMOR_ORDER
+    shop.system, shop.second_system_select = "charge", "tremor"
+    shop.endless_rich_shop = shop.second_system = True
+    shop.skill_replacement_mode = 0
+    shop.expert_advisor.exhausted_s1 = {2, 0}
+    assert shop._skill_sinner_indices() == [3, 5]
+    shop.skill_replacement_mode = 1
+    assert shop._skill_sinner_indices() == [2, 0, 3, 5]
+
+
+def test_fifteenth_shelf_prioritizes_live_benefits():
+    from module.expert.noir_route import final_purchase
+
+    for name in ("试用计划指南", "尘归尘", "赤色指令", "寻死者", "剧毒外皮", "白棉花", ""):
+        assert not final_purchase(name, "tier", None, noir=True)
+    assert final_purchase("保密协议", "tier", None, noir=True)
+    assert final_purchase("中指规矩", "tier", None, noir=True)
+    assert final_purchase("震荡手环", "keyword", "tremor", noir=True)
+    assert not final_purchase("赤红纠缠", "keyword", "bleed", noir=False)

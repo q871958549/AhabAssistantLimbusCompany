@@ -321,3 +321,28 @@ def test_high_floor_resume_is_flagged_if_history_lost():
     assert analyze(row, [])["history_incomplete"] is True
     assert "history_incomplete" not in analyze(dict(row, advisor_source="run_20261221_135635"), [])
     assert "history_incomplete" not in analyze(dict(row, start_floor=1), [])
+
+
+def test_f15_same_team_repeat_cost_beats_cross_floor_memory(tmp_path, monkeypatch):
+    a = _noir_map(tmp_path, monkeypatch, 14)
+    names = ["精灵童话", "3号线", "RO号线", "3号线！终点站", "寸蛮的顾客"]
+    a.watchdog.memory["pack_danger_overrides"] = {"习蛮的顾客": 12, "精灵童话": 15}
+    a.pack_retries[(15, "刁蛮的顾客")] = 1
+    a.long_pack_floors.add((15, "刁蛮的顾客"))
+    assert a.choose_theme_pack(15, True, names, [-5]*5, 0) == (0, False)
+    assert a.choose_theme_pack(15, True, names, [-99, -5, -5, -5, -5], 0) == (4, False)
+    a.pack_retries.clear()
+    a.long_pack_floors.clear()
+    a.pack_retries[(14, "刁蛮的顾客")] = 3
+    assert a.choose_theme_pack(15, True, names, [-5]*5, 0) == (4, False)
+
+
+def test_funded_rerun_with_two_charge_gifts_but_no_servo_proof(tmp_path, monkeypatch):
+    a = _noir_map(tmp_path, monkeypatch, 5, funds=1024)
+    a.owned_gifts = ["第一类永动机", "第五类永动机"]
+    offers = ["异常地震带", "时间杀人时间复刻", "保存的信念", "WARP快车谋杀案复刻", "四大家族与欲念"]
+    assert a.choose_theme_pack(6, True, offers, [-5]*5, 2) == (1, False)
+    page = a.decision_ledger.floors[6]["packs"][-1]
+    assert page["noir_goal"] == "怀表：Type E"
+    a.decision_ledger.floors[5]["routes"][-1]["pack_funds"] = 300
+    assert a.choose_theme_pack(6, True, offers, [-5]*5, 2) != (1, False)

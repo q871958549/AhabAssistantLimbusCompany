@@ -911,7 +911,7 @@ def test_legacy_fusion_history_uses_only_exact_closed_receipts(tmp_path, case):
 def test_restore_scoring_history_only_after_verified_landing(tmp_path, mode, scene, hp):
     current, prior = tmp_path / "current", tmp_path / "prior"
     advisor = _advisor(tmp_path)
-    ledger = dict(advisor.trial_ledger, offense_level=2, max_hp_pct=hp, damage_taken_pct=-12, damage_dealt_pct=7.5)
+    ledger = dict(advisor.trial_ledger, offense_level=2, max_hp_pct=hp, damage_taken_pct=-7.5, damage_dealt_pct=7.5)
     fields = dict(trial_ledger=ledger, owned_gifts=["烟霾与铁丝网", "染血铁钉", "烟霾与铁丝网", "回合开始时，使敌方"],
                   opening_cost=930, health_gate={"status": "warning"})
     if scene == "shop":
@@ -934,7 +934,8 @@ def test_restore_scoring_history_only_after_verified_landing(tmp_path, mode, sce
 @pytest.mark.parametrize(("field", "value"), [
     ("damage_dealt_pct", float("inf")), ("damage_dealt_pct", float("nan")),
     ("damage_dealt_pct", 32767.5), ("damage_dealt_pct", True),
-    ("damage_dealt_pct", "7.5"), ("coin_power", 1.5), ("damage_taken_pct", -7.5),
+    ("damage_dealt_pct", "7.5"), ("coin_power", 1.5), ("damage_taken_pct", float("nan")),
+    ("damage_taken_pct", False), ("damage_taken_pct", -32768.5),
     ("max_hp_pct", float("inf")), ("max_hp_pct", float("nan")), ("max_hp_pct", 32767.5),
     ("max_hp_pct", "72.5"), ("max_hp_pct", True),
 ])

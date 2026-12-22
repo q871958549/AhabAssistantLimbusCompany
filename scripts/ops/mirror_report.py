@@ -693,6 +693,8 @@ def _review_history(run, summary):
 
     if summary.get("mode") == "farm_hard":
         return farm_history(run, summary), []
+    from scripts.ops.mirror_endurance import previous_segment
+
     reloads = _reload_chain(run, summary)
     earlier = []
     try:
@@ -700,7 +702,14 @@ def _review_history(run, summary):
             run = reloads[0]
             summary = read_json(run / "cycle_summary.json")
         while (run.parent.name == "mirror_loop" and re.fullmatch(r"run_\d{8}_\d{6}", run.name)
-               and summary.get("recovery") and summary.get("starlight_preset") == "full_3"):
+               and summary.get("starlight_preset") == "full_3"):
+            if matched := previous_segment(run, summary):
+                earlier.append((matched, None))
+                run = matched
+                summary = read_json(run / "cycle_summary.json")
+                continue
+            if not summary.get("recovery"):
+                break
             prior = _previous_run(run)
             if not prior or prior.is_symlink():
                 break
@@ -816,7 +825,8 @@ def _linked_evidence(parts: list[dict]) -> dict:
     rows = [row for part in parts for row in part["decisions"]]
     shops = [shop for row in rows for shop in row["shops"]]
     charges = [shop[k] for shop in shops for k in DEBIT_KINDS if k in shop]
-    fighting = [p for p in parts if not (p.get("shop_stop") or {}).get("charge_bonus")]
+    fighting = [p for p in parts if not (p.get("shop_stop") or {}).get("charge_bonus")
+                and not (p.get("settlement_only") and not p.get("battle_samples"))]
     missing = [p["run"] for p in fighting if not p.get("battle_samples")]
     result = {
         "segments": len(parts),
@@ -910,6 +920,8 @@ def review_cycle(run_dir: Path, summary: dict, *, reuse: bool = False) -> dict:
         data = analyze(summary, compact_decisions(run_dir, all_floors=True),
                        settlement=settlement_timing(run_dir, summary))
         report = {"run": run_dir.name, **data}
+        if (summary.get("recovery") or {}).get("settlement_only") and not summary.get("battle_events"):
+            report["settlement_only"] = True
         if earlier:
             try:
                 parts = []
@@ -961,6 +973,24 @@ def review_cycle(run_dir: Path, summary: dict, *, reuse: bool = False) -> dict:
             except (TypeError, ValueError, OSError, AttributeError, KeyError) as exc:
                 logging.warning("无法核实换版前战报，仅保留当前段 %s", exc)
                 sources = None
+        if summary.get("mode") == "endless_15f" and summary.get("max_floor") == 15:
+            from scripts.ops.mirror_endurance import wave_review
+
+            segments = []
+            if sources is not None:
+                segments = [read_json(p / "cycle_summary.json") for p, _ in earlier]
+                segments.extend(read_json(p / "cycle_summary.json") for p in chain)
+            fights = [e for segment in [*segments, summary] for e in segment.get("battle_events") or []
+                      if isinstance(e, dict) and e.get("floor") == 15]
+            waves = wave_review(fights)
+            if waves:
+                report["final_waves"] = waves
+                report["final_restarts"] = sum(e.get("battle_restarts") or 0 for e in fights)
+                for wave, sample in waves.items():
+                    report["review"].append(
+                        f"十五层 {wave} 波，{sample['boards']} 个可读回合，绝对劣势 "
+                        f"{sample['hopeless']}/{sample['slots']} 槽，拼点 E.G.O 确认装填 {sample['loaded']}，"
+                        f"转好 {sample['favorable']}，仍劣势 {sample['still_bad']}，未知 {sample['unknown']}。")
         turns = turn_evidence(run_dir.with_suffix(".log"))
         if turns:
             report["turn_evidence"] = {str(f): b for f, b in turns.items()}

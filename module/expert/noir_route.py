@@ -100,3 +100,45 @@ def offer_priority(title: str) -> int:
     # Change order only for qualifying equal-score choices. Keep higher scores first.
     return {"即刻处刑时间": 0, "WARP快车谋杀案复刻": 0,
             "仲春夜之梦2": 1, "精灵童话": 1}.get(title, 2)
+
+
+def pack_key(name: str) -> str:
+    """Only alias the three observed customer readings, never store the alias as a save title."""
+    return "刁蛮的顾客" if name in {"寸蛮的顾客", "习蛮的顾客"} else name
+
+
+def final_cost(name: str, retries: dict, stalls: set, history: float, tier_risk: float) -> float:
+    """Separate a same-team F15 retry at the time limit from cross-floor advice."""
+    key = pack_key(name)
+    attempts = max((n for (f, title), n in retries.items() if f == 15 and pack_key(title) == key), default=0)
+    if attempts <= 0 or not any(f == 15 and pack_key(title) == key for f, title in stalls):
+        return 0.
+    # A retry plus a full timeout costs more than the observed three-point history gap.
+    # Do not bridge the danger gap to a known lethal encounter.
+    return min(24., 8. + 4. * attempts + min(4., max(0., history) / 4)) if tier_risk >= -100 else 0.
+
+
+def recipe_credit(name: str, inventory: list[str], proven: bool) -> float:
+    """Opportunity value after goal_for checked route, reserves, survival and acquisition."""
+    if name not in RERUN_TARGETS or "第一类永动机" not in inventory:
+        return 0.
+    if name == "WARP快车谋杀案复刻":
+        return 22. if proven else 0.
+    return 15. if "暴雨" in inventory or "第五类永动机" in inventory else 0.
+
+
+def final_purchase(name: str, source: str, system: str | None, *, noir: bool) -> bool:
+    """The last shelf follows skill search. Require an immediate combat use or a named recipe."""
+    from module.expert.hard_farm import _catalogue
+
+    if not name or name in {"试用计划指南", "新品小册", "预约优惠券", "翻新的商品", "贵宾卡",
+                            "盛情款待", "赤红纠缠", "白棉花", "剧毒外皮"}:
+        return False
+    if name in {"保密协议", "中指规矩", "便携式急救包", "采血包", "紧握的雕像", "口袋助记卡",
+                "绝缘子", "物理屏蔽力场", "解除限制的除颤仪", "锈蚀的纪念币", "充能循环"}:
+        return True
+    if source == "priority":
+        return True
+    archetype = _catalogue().get(name)
+    team = ("charge", "tremor") if noir else ("bleed", "charge")
+    return archetype in team and (source == "tier" or (source == "keyword" and system == archetype))

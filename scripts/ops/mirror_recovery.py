@@ -926,6 +926,11 @@ def restore_advisor(advisor, source: Path, out_dir: Path, info: dict) -> bool:
         return False
     _restore_fusion_history(advisor, source, info["floor"])
     _restore_selected_pack(advisor, source, info["floor"])
+    if (info["mode"] == "endless_15f" and info["team"] in (2, 3)
+            and hasattr(advisor, "exhausted_s1") and source.parent.name == "mirror_loop"):
+        from scripts.ops.mirror_endurance import restore_decisions
+
+        restore_decisions(advisor, source, info["floor"])
     if (expected.get("pending_retry") or info.get("aim_stop") or info.get("paused_quote") or info.get("charge_bonus") or info.get("hollow_restart") or (
             info.get("event_stop") and info.get("confirmed_pack"))) and not advisor.current_pack_name:
         advisor.current_pack_name = info["confirmed_pack"]
@@ -960,8 +965,8 @@ def valid_trial_ledger(template, ledger):
     def valid_stat(key, value):
         if key == "boss_hp_pct":
             return type(value) is int and 0 < value <= 32767 and value % 10 == 0
-        # Damage dealt and HP modifiers include half percentages. Older saves use integers.
-        if key in ("damage_dealt_pct", "max_hp_pct") and type(value) is float:
+        # Damage and HP modifiers include half percentages. Older saves use integers.
+        if key in ("damage_dealt_pct", "damage_taken_pct", "max_hp_pct") and type(value) is float:
             return math.isfinite(value) and abs(value) <= 32767
         return type(value) is int and abs(value) <= 32767
 

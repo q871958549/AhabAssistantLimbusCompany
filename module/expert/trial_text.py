@@ -77,3 +77,28 @@ def complete_trial(floor: int, text: str) -> TrialMatch | None:
         if completed.replace("\n", "") == ordinary:
             candidates.append(TrialMatch(code, text[:header.end()] + completed, int(bonus[:-1])))
     return candidates[0] if len(candidates) == 1 else None
+
+
+def pair_exposure(effects: list[list[dict]], ledger: dict, floor: int) -> list[list]:
+    """Bound the extra risk of mutually amplifying bulk and damage, not a damage forecast."""
+    from itertools import combinations
+
+    def exposure(stats: dict) -> float:
+        hp = max(0, stats.get("max_hp_pct", 0) + stats.get("boss_hp_pct", 0)) / 100
+        damage = max(0, stats.get("damage_dealt_pct", 0)) / 100
+        # Enemy mitigation is more expensive when long fights already cost several extra turns.
+        reduction = min(.8, max(0, -stats.get("damage_taken_pct", 0) / 100))
+        return hp * damage + (1 + hp) * (1 + damage) * reduction / (1 - reduction)
+
+    prior = exposure(ledger)
+    costs = []
+    for i, j in combinations(range(len(effects)), 2):
+        after = dict(ledger)
+        for effect in effects[i] + effects[j]:
+            key = effect.get("kind")
+            if key in ("max_hp_pct", "damage_dealt_pct", "damage_taken_pct"):
+                after[key] = after.get(key, 0) + (effect.get("value") or 0)
+        # F2: opposite 7.5% modifiers together must outweigh a 1.7 point trinket lead.
+        # Limit the swing to less than a base-power penalty. Score both picks as a pair.
+        costs.append([i, j, min(12., max(0., exposure(after) - prior) * (18 + max(0, 15-floor)))])
+    return costs

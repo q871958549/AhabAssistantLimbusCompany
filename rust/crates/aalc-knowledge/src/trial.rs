@@ -11,7 +11,7 @@ pub enum TrialEffect {
     DefenseLevel(i32),
     MaxHpPct(f64),
     DamageDealtPct(f64),
-    DamageTakenPct(i32),
+    DamageTakenPct(f64),
     Revive,
     UnbreakableCoins,
 }
@@ -35,7 +35,7 @@ pub struct TrialLedger {
     #[serde(default)]
     pub damage_dealt_pct: f64,
     #[serde(default)]
-    pub damage_taken_pct: i32,
+    pub damage_taken_pct: f64,
     #[serde(default)]
     pub revive_count: u32,
     #[serde(default)]
@@ -277,7 +277,7 @@ pub fn parse_trial_effects(text: &str) -> Vec<TrialEffect> {
                 effects.push(TrialEffect::DamageDealtPct(value));
             } else if line.contains("受到伤害") || line.contains("受到的伤害") || lower.contains("damage taken")
             {
-                effects.push(TrialEffect::DamageTakenPct(n));
+                effects.push(TrialEffect::DamageTakenPct(value));
             }
         }
     }
@@ -385,7 +385,7 @@ pub fn evaluate_trial_threat(floor: u8, ledger: &TrialLedger, effects: &[TrialEf
             }
             TrialEffect::DamageTakenPct(v) => {
                 // Negative = enemies take less damage (+threat); positive = enemies take more damage (beneficial)
-                score += -0.18 * f64::from(*v);
+                score += -0.18 * v;
             }
             TrialEffect::Revive => {
                 score += 22.0;
@@ -504,7 +504,11 @@ mod ocr_tests {
             [OffenseLevel(2), DefenseLevel(3), MaxHpPct(10.0)]
         );
         let damage = "追加的苦难\n顽强II\n受到的伤害-25%，造成\n的伤害+25%";
-        assert_eq!(parse_trial_effects(damage), [DamageTakenPct(-25), DamageDealtPct(25.0)]);
+        assert_eq!(parse_trial_effects(damage), [DamageTakenPct(-25.0), DamageDealtPct(25.0)]);
+        let effects = parse_trial_effects("受到的伤害-7.5%，造成的伤害+7.5%");
+        assert_eq!(effects, [DamageTakenPct(-7.5), DamageDealtPct(7.5)]);
+        let old: TrialLedger = serde_json::from_str(r#"{"damage_taken_pct":-7}"#).unwrap();
+        assert_eq!(old.apply(&effects).damage_taken_pct, -14.5);
         assert_eq!(
             parse_trial_effects("体力上限\n+7.5%"),
             parse_trial_effects("体力上限+7.5%")

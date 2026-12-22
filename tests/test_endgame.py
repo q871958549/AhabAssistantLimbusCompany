@@ -1,0 +1,142 @@
+"""F15 two-wave customer pack. Never infer a death, a heal or a target from a click."""
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+
+def test_last_wave_has_earlier_care_and_limited_preemption():
+    from module.expert.endgame import wave_care
+
+    # F15 T14 was down to 114 HP without a red clash, T15 already down to 53.
+    assert wave_care(15, "1/2", "14", [303, 114, 208, 291], 70, 0) == (145, False)
+    assert wave_care(15, "2/2", "16", [51, 53, 290, 311], 190, 3) == (190, True)
+    for wave, turn in (("1/2", "4"), ("", "14"), ("2/2", ""), ("0/2", "14")):
+        assert wave_care(15, wave, turn, [114, 300], 70, 1) == (70, False)
+    assert wave_care(14, "2/2", "16", [36, 170], 70, 2) == (70, False)
+    assert wave_care(15, "2/2", "16", [None, 0], 70, 2) == (70, False)
+
+
+def test_only_same_owner_and_two_distinct_confirmed_red_turns_suppress():
+    from module.expert.endgame import ClashMemory
+
+    mem = ClashMemory()
+    card = dict(loaded=True, title="障眼把戏", recheck="绝对劣势", badge_gone=True)
+    mem.move("1/2", {})
+    for t in ("1", "1", "2"):
+        mem.observe(10., t, card if t != "2" else dict(card, recheck="unknown"))
+    assert not mem.avoid(10.)
+    mem.move("1/2", {10.: 20.})
+    mem.observe(20., "3", card)
+    assert mem.avoid(20.) == ("障眼把戏",)
+    assert not mem.avoid(10.)
+    mem.move("2/2", {20.: 30.})
+    assert not mem.avoid(30.)
+    for t in ("4", "5"):
+        mem.observe(30., t, dict(card, alternative_loaded=True))
+    assert not mem.avoid(30.)
+
+
+def test_verified_losing_card_is_not_probed_as_an_alternative(monkeypatch):
+    from module.expert import extreme_battle as eb
+
+    wheel = np.zeros((1440, 2560, 3), np.uint8)
+    raw = SimpleNamespace(txts=["障眼把戏", "迫近之日"], scores=[.99, .99],
+                          boxes=[[(x-42, 130), (x+42, 130), (x+42, 160), (x-42, 160)] for x in (1017, 1567)])
+    monkeypatch.setattr(eb, "ocr", SimpleNamespace(run=lambda c: raw))
+    monkeypatch.setattr(eb, "_is_ego_wheel_open", lambda *a, **kw: (True, "更多信息"))
+    monkeypatch.setattr(eb.receipts, "lit_title", lambda *a: True)
+    monkeypatch.setattr(eb, "_default_ocr_text", lambda *a, **kw: "侵蚀概率 0%")
+    diag = {"avoid_titles": ("障眼把戏",)}
+    result = eb._inspect_ego_wheel_once(wheel, preferred_keywords=eb._CLASH_BREAK_EGO_KEYWORDS,
+                                        require_preferred_match=True, diag_out=diag)
+    assert result[0] == (1807, 420) and not diag["clash_alternative"]
+
+
+@pytest.mark.parametrize("case", ["good", "moved", "changed", "bad", "stale"])
+def test_read_unknown_once_more_without_authorizing_from_an_unstable_label(monkeypatch, case):
+    from module.expert import extreme_battle as eb
+
+    initial = np.zeros((720, 1280, 3), np.uint8)
+    frames = iter([initial if case == "stale" else initial.copy(), initial.copy()])
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **kw: next(frames))
+    monkeypatch.setattr(eb, "_read_wave_turn", lambda f, s: ("2/2", "16" if f is initial or case!="moved" else "17"))
+    monkeypatch.setattr(eb, "_selection_buttons", lambda *a: True)
+    monkeypatch.setattr(eb.receipts, "ego_badge", lambda *a: True)
+    monkeypatch.setattr(eb.receipts, "different_skill", lambda *a: case=="changed")
+    monkeypatch.setattr(eb.time, "sleep", lambda *_: None)
+    labels = iter(["绝对劣势", "绝对劣势" if case != "bad" else "unknown"])
+    monkeypatch.setattr(eb, "_classify_ribbon_at_cx_bgr", lambda *a, **kw: next(labels))
+    result = eb._recover_unreadable_clash(initial, .5, ("2/2", "16"), 1044.4, 1080.)
+    assert result == ("绝对劣势" if case == "good" else None)
+
+
+def test_same_fight_retry_needs_a_new_wave_or_verified_progress():
+    from module.expert.endgame import retry_progress
+
+    assert retry_progress([], None)
+    assert not retry_progress([[1, 2, 12]], (1, 2, 10))
+    assert not retry_progress([[1, 2, 12]], (1, 2, 12))
+    assert not retry_progress([[1, 2, 12]], (2, 3, 16))
+    assert not retry_progress([[1, 2, 12]], None)
+    assert retry_progress([[1, 2, 12]], (1, 2, 15))
+    assert not retry_progress([[1, 2, 12], [1, 2, 15]], (1, 2, 16))
+    assert retry_progress([[1, 2, 12], [1, 2, 15]], (2, 2, 14))
+    assert not retry_progress([[1, 2, 12], [1, 2, 15], [2, 2, 14]], (2, 2, 18))
+
+
+@pytest.mark.parametrize("fault", ["ok", "different", "old", "credited", "missing", "altered", "new-run"])
+def test_same_battle_joins_only_observed_progress(tmp_path, fault):
+    from scripts.ops.mirror_endurance import previous_segment
+    from scripts.ops.mirror_state import write_json
+
+    one, two = [tmp_path / "mirror_loop" / ("run_20261222_" + stamp) for stamp in ("061041", "065951")]
+    common = dict(entry_starlight=1277, mode="endless_15f", team=3, formation_number=3,
+                  starlight_preset="full_3", gift_systems=["charge", "tremor"], modules_before=81)
+    saved = dict(common, outcome="stuck_battle_timeout", max_floor=15, interrupted_at=200.,
+                 modules_after=76 if fault=="credited" else None)
+    write_json(one/"cycle_summary.json", saved)
+    write_json(one/"last_progress.json", dict(started_at=100., last_progress_at=185., floor=15))
+    receipt = dict(source=one.name, mode="endless_15f", team=3, preset="full_3", entry_starlight=1277,
+                   started_at=100., last_progress_at=185., floor=15, modules_before=81, resumed_scene="battle",
+                   interrupted_at=199. if fault=="old" else 200., confirmed_at=210.)
+    summary = dict(common, start_floor=15, recovery=receipt, advisor_source=one.name, opening_cost=0)
+    if fault == "different":
+        summary.update(entry_starlight=1278)
+    if fault == "new-run":
+        write_json(two.parent/"run_20261222_065739"/"cycle_summary.json", dict(common, outcome="completed"))
+    if fault != "missing":
+        write_json(two/"recovery.json", dict(receipt, confirmed_at=211. if fault=="altered" else 210.))
+    assert previous_segment(two, summary) == (one if fault == "ok" else None)
+
+
+def test_wave_stats_distinguish_retries_and_ignore_unlabelled_or_repeated_rows():
+    from scripts.ops.mirror_endurance import wave_review
+
+    first = dict(marker=[1,2,13], attempt=0, slots=7, hopeless=1, switched=0, fielded=6)
+    next_turn = dict(first, marker=[2,2,14], slots=6, hopeless=3, min_hp=53,
+                     clash_cards=[dict(loaded=True, recheck="unknown")])
+    events = [dict(floor=14, clash_observations=[first]),
+              dict(floor=15, battle_restarts=1, clash_observations=[first, dict(first, marker=None), first,
+                                                                   dict(first, attempt=1)]),
+              dict(floor=15, battle_restarts=0, clash_observations=[first, next_turn])]
+    waves = wave_review(events)
+    assert waves["1/2"]["slots"] == 14
+    assert waves["2/2"]["unknown"] == 1
+    assert waves["2/2"]["hopeless"] == 3
+    assert waves["2/2"]["min_hp"] == 53
+
+
+@pytest.mark.parametrize("owner", ["group", "self", "unknown", "moved"])
+def test_group_lantern_precedes_other_wheels_only_if_owner_is_known(owner):
+    from module.expert import extreme_battle as eb
+
+    face = np.random.default_rng(1).integers(0, 255, (69, 68), dtype=np.uint8)
+    ref = {720.: face}
+    live = {1530.: face.copy() if owner != "moved" else 255-face}
+    titles = {"group": ["迫近之日", "提灯"], "self": ["障眼把戏", "提灯"], "unknown": ["提灯"]}
+    hint = {}
+    eb._remember_group_lantern(hint, ref, 720., titles.get(owner, titles["group"]))
+    ordered = eb._support_wheel_order({}, live, eb._HEAL_EGO_KEYWORDS, [882., 1530.], lantern=hint)
+    assert (ordered[0] == 1530.) == (owner == "group")
+    assert eb._support_wheel_order({}, live, eb._SP_EGO_KEYWORDS, [882., 1530.], lantern=hint)[0] == 882.

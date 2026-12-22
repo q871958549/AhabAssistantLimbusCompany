@@ -742,6 +742,25 @@ def _loaded_clash_recheck(initial, scale, marker, x, ribbon):
     return None if value == "unknown" else value
 
 
+def _recover_unreadable_clash(frame: np.ndarray, scale: float, marker: tuple[str, str],
+                             x: float, ribbon: float) -> str | None:
+    """After a badge appeared, require two new, agreeing readings before changing the card."""
+    from module.expert.screen_state import trial_status_layout
+
+    if (not all(marker) or trial_status_layout(frame) or not receipts.ego_badge(frame, x, scale)
+            or not _selection_buttons(frame, scale) or _read_wave_turn(frame, scale) != marker):
+        return None
+    time.sleep(.15)
+    fresh = _safe_color_screenshot(retries=1)
+    if (fresh is None or np.shares_memory(frame, fresh) or fresh.shape != frame.shape
+            or receipts.different_skill(receipts.skill_icon(frame, x, scale), receipts.skill_icon(fresh, x, scale))):
+        return None
+    result = _classify_ribbon_at_cx_bgr(fresh, ribbon_cx_1440=ribbon, col_x_1440=x, scale=scale, strict=True)
+    if result not in ("favorable", "绝对劣势", "劣势"):
+        return None
+    return result if _loaded_clash_recheck(fresh, scale, marker, x, ribbon) == result else None
+
+
 def _try_verified_toggle(col: dict, target_row: int, scale: float) -> bool:
     """Accept only a stable, readable forecast for the requested row."""
     x = float(col["cx"])
@@ -1752,6 +1771,8 @@ def _inspect_ego_wheel_once(
         best_choice: tuple[tuple[bool, float], tuple[int, int]] | None = None
         eligible: list[int] = []
         for title, abs_cx, cy in titles:
+            if use_clash_tier_rank and title in (diag_out or {}).get("avoid_titles", ()):
+                continue
             if _is_excluded(abs_cx) or (support and not receipts.support_card(title, names)):
                 continue
             matched_pair = next(((idx, kw) for idx, kw in enumerate(choices)
@@ -2186,15 +2207,25 @@ def _remember_liquid_sac(cache: dict[float, np.ndarray], faces: dict[float, np.n
     return False
 
 
+def _remember_group_lantern(cache: dict, faces: dict, x: float, names: list[str]) -> None:
+    """Sinclair and Gregor share a title but only one wheel can heal another ally."""
+    if x in faces and "提灯" in names and receipts.group_lantern(set(names)):
+        cache.clear()
+        cache[x] = faces[x].copy()
+
+
 def _support_wheel_order(cache: dict[float, np.ndarray], faces: dict[float, np.ndarray],
                          keywords: tuple[str, ...], candidates: list[float],
-                         deferred: dict[float, np.ndarray] | None = None) -> list[float]:
+                         deferred: dict[float, np.ndarray] | None = None, *,
+                         lantern: dict[float, np.ndarray] | None = None) -> list[float]:
     """Hints affect probe order only. Always verify the live wheel before targeting any card."""
     if keywords not in (_SP_EGO_KEYWORDS, _TEAM_HEAL_EGO_KEYWORDS, _HEAL_EGO_KEYWORDS):
         return candidates
     owner = next(iter(_portrait_moves(cache, faces).values()), None)
     failed = next(iter(_portrait_moves(deferred, faces).values()), None) if deferred else None
-    return sorted(candidates, key=lambda x: (x == failed, x != owner))
+    backup = (next(iter(_portrait_moves(lantern, faces).values()), None)
+              if lantern and keywords != _SP_EGO_KEYWORDS else None)
+    return sorted(candidates, key=lambda x: (x == failed, x != owner, x != backup))
 
 
 def deployment_portraits(shot: Any) -> dict[int, np.ndarray]:
@@ -3831,8 +3862,12 @@ def run_extreme_battle(
     )
     last_proactive_turn = -99
     last_heal_portrait_x: float | None = None
+    from module.expert.endgame import ClashMemory, retry_progress, wave_care
+
+    clash_memory = ClashMemory()
     previous_faces: dict[float, np.ndarray] = {}
     liquid_sac_face: dict[float, np.ndarray] = {}
+    lantern_face: dict[float, np.ndarray] = {}
     deferred_healer: dict[float, np.ndarray] = {}
 
     def _slot_key(px_val: float) -> int:
@@ -3936,7 +3971,9 @@ def run_extreme_battle(
                 if fresh is None or _detect_screen_phase(fresh, scale) != "defeat" or awaiting_retry_board:
                     continue
                 last_frame = fresh
-                if turn_budget is not None and summary.floor >= 11 and not retry_sent:
+                previous_losses = getattr(advisor, "last_floor_retries", []) if summary.floor == 15 else []
+                retry_allowed = not previous_losses or retry_progress(previous_losses, observed_turns.last_marker)
+                if turn_budget is not None and summary.floor >= 11 and not retry_sent and retry_allowed:
                     from tasks.base.back_init_menu import defeat_retry_controls
 
                     buttons = defeat_retry_controls(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
@@ -3990,11 +4027,12 @@ def run_extreme_battle(
                 # The roster can be reordered on a retry. Old coordinates
                 # must not suppress a different sinner's skills or healing.
                 awaiting_retry_board = False
+                clash_memory.move("", {})
                 last_game_turn_sig = last_heal_portrait_x = None
                 same_game_turn_streak = submit_failed_streak = consec_hopeless_turns = 0
                 prev_turn_all_unmitigated = False
                 last_proactive_turn = -99
-                for cache in (previous_faces, liquid_sac_face, deferred_healer, no_heal_slot_keys, no_sp_slot_keys,
+                for cache in (previous_faces, liquid_sac_face, lantern_face, deferred_healer, no_heal_slot_keys, no_sp_slot_keys,
                               no_clash_ego_slot_keys, unopenable_slot_fails,
                               last_valid_col_hp, low_hp_confirm_streak, last_streak_turn, aoe_portrait_cxs):
                     cache.clear()
@@ -4265,6 +4303,7 @@ def run_extreme_battle(
                 prior, turn, wave_str, game_turn_str, moved,
                 rejected=rebuilding_rejected and miss_count == 0 and not guide_clicked,
             ))
+            clash_memory.move(wave_str, moved)
             previous_faces = faces
             keys = {_slot_key(old): _slot_key(new) for old, new in moved.items()}
             last_heal_portrait_x = moved.get(last_heal_portrait_x)
@@ -4516,8 +4555,13 @@ def run_extreme_battle(
                 [s.get("hp") for c, s in zip(cols, slot_states) if c.get("is_portrait")], len(bad_cols),
                 noir=noir, staggered=staggered_count,
             )
-            if (noir and eff_heal_hp > normal_heal_hp and turn_min_hp is not None
-                    and 0 < turn_min_hp <= 40 and turn > last_proactive_turn):
+            eff_heal_hp, critical = wave_care(
+                summary.floor, wave_str, game_turn_str,
+                [s.get("hp") for c, s in zip(cols, slot_states) if c.get("is_portrait")],
+                eff_heal_hp, len(bad_cols),
+            )
+            if turn > last_proactive_turn and (critical or (
+                    noir and eff_heal_hp > normal_heal_hp and turn_min_hp is not None and 0 < turn_min_hp <= 40)):
                 # On the next turn only, let an emergency heal preempt the normal cooldown.
                 eff_proactive_cooldown = 1
                 for c, s in zip(cols, slot_states):
@@ -4533,6 +4577,9 @@ def run_extreme_battle(
             if marker and (wave_str, game_turn_str) != (f"{marker[0]}/{marker[1]}", str(marker[2])):
                 marker = None
             observation = observer.start(marker, observed_turns.restarts, cols, slot_states, previous_faces)
+            if summary.floor == 15:
+                observation.update(min_hp=turn_min_hp, heal_threshold=eff_heal_hp,
+                                   fielded=sum(bool(c.get("is_portrait")) for c in cols))
 
         def _try_proactive_ego(start_portrait_x: float, keywords: tuple[str, ...], counter_attr: str) -> None:
             nonlocal last_proactive_turn, last_heal_portrait_x, proactive_used
@@ -4572,7 +4619,7 @@ def run_extreme_battle(
             # despite an earlier clash wheel showing Faust and Liquid Sac.
             if cached not in cand_portraits or (healing and (deferred_healer or eff_heal_hp > normal_heal_hp)):
                 cand_portraits = _support_wheel_order(liquid_sac_face, previous_faces, keywords, cand_portraits,
-                                                     deferred_healer if healing else None)
+                                                     deferred_healer if healing else None, lantern=lantern_face)
             if healing:
                 deferred_healer.clear()
             # An unavailable cached healer must not exclude every other
@@ -4630,8 +4677,14 @@ def run_extreme_battle(
                         )
                     if observer is not None:
                         observer.support(px_try, diag, healing)
+                        if observation is not None and healing:
+                            tag = "heal_target" if diag.get("target_x") is not None else "heal_miss"
+                            observation[tag] = observation.get(tag, 0) + 1
                     if diag.get("wheel_open"):
-                        _remember_liquid_sac(liquid_sac_face, previous_faces, px_try, diag.get("wheel_txts") or [])
+                        titles = diag.get("wheel_txts") or []
+                        _remember_liquid_sac(liquid_sac_face, previous_faces, px_try, titles)
+                        if summary.floor == 15:
+                            _remember_group_lantern(lantern_face, previous_faces, px_try, titles)
                     if ok_eq:
                         matching_row = None
                         for s in slot_states:
@@ -4884,7 +4937,8 @@ def run_extreme_battle(
             if portrait_x in ego_equipped or portrait_x in defense_fallbacks:
                 continue
             sk_clash = _slot_key(portrait_x)
-            clash_diag: dict[str, Any] = {}
+            avoid = clash_memory.avoid(portrait_x) if summary.floor == 15 else ()
+            clash_diag: dict[str, Any] = {"avoid_titles": avoid} if avoid else {}
             depleted = sp is not None and sp <= 0
             skip_probe = depleted or sk_clash in no_clash_ego_slot_keys or unopenable_slot_fails.get(sk_clash, 0) >= 2
             if skip_probe:
@@ -4910,6 +4964,8 @@ def run_extreme_battle(
                         preferred_keywords=_CLASH_BREAK_EGO_KEYWORDS,
                         require_preferred_match=True,
                     )
+                if summary.floor == 15 and clash_diag.get("wheel_open"):
+                    _remember_group_lantern(lantern_face, previous_faces, portrait_x, clash_diag.get("wheel_txts") or [])
                 if clash_diag.get("wheel_open") and _remember_liquid_sac(
                         liquid_sac_face, previous_faces, portrait_x, clash_diag.get("wheel_txts") or []):
                     no_heal_slot_keys.discard(sk_clash)
@@ -4953,6 +5009,11 @@ def run_extreme_battle(
                 after_verdict = _loaded_clash_recheck(
                     chk_after, scale, (wave_str, game_turn_str), col_x, float(bad_col["ribbon_x"]),
                 )
+            elif (equipped and summary.floor == 15 and after_verdict == "unknown"
+                  and chk_after is not None and clash_diag.get("confirmed")):
+                after_verdict = _recover_unreadable_clash(
+                    chk_after, scale, (wave_str, game_turn_str), col_x, float(bad_col["ribbon_x"]),
+                )
             first_target_x = clash_diag.get("target_x") if (equipped and sk_clash not in no_clash_ego_slot_keys) else None
             if (
                 equipped
@@ -4961,7 +5022,7 @@ def run_extreme_battle(
                 and isinstance(first_target_x, int)
                 and _equip_ego_on_slot is _ORIG_EQUIP_EGO_ON_SLOT
             ):
-                retry_diag: dict[str, Any] = {}
+                retry_diag: dict[str, Any] = {"avoid_titles": avoid} if avoid else {}
                 alt_equipped = _equip_ego_on_slot(
                     portrait_x,
                     scale,
@@ -5025,6 +5086,8 @@ def run_extreme_battle(
                         ego_equipped.remove(portrait_x)
                         if action is not None:
                             action["badge_gone"] = True
+                            if summary.floor == 15 and observation.get("marker"):
+                                clash_memory.observe(portrait_x, game_turn_str, action)
                     after_verdict = _classify_ribbon_at_cx_bgr(
                         chk_def,
                         ribbon_cx_1440=float(bad_col["ribbon_x"]),

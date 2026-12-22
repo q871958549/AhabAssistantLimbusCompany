@@ -119,7 +119,11 @@ class DecisionLedger:
             return
         else:
             visit = row["shops"][-1]
-            if action == "shop_close":
+            if action == "empty_s1":
+                index = fields.get("sinner")
+                if type(index) is int and 0 <= index < 12:
+                    visit["empty_s1"] = sorted(set(visit.get("empty_s1", [])) | {index})
+            elif action == "shop_close":
                 visit.update(exit=_balance(fields["amount"]), returned=True)
                 if visit.get("keyword_requests") and visit["exit"] is not None:
                     self.last_keyword_target = visit["keyword_requests"][-1]
@@ -294,6 +298,7 @@ def _record_pack_retries(history, run, summary, rows, *, long_pack_floors=None):
 
 def recent_pack_history(
     run_dir: Path, team: int, *, long_pack_floors: set[tuple[int, str]] | None = None,
+    proven_reruns: set[tuple[int, str]] | None = None,
 ) -> tuple[dict[tuple[int, str], int], dict[tuple[int, str], int]]:
     """Collect verified shop costs and battle retries in the same pass over recent runs."""
     if run_dir.parent.name != "mirror_loop" or type(team) is not int or team not in (1, 2, 3):
@@ -317,6 +322,23 @@ def recent_pack_history(
                              long_pack_floors=long_pack_floors)
         if prior not in recent:
             continue
+        if proven_reruns is not None and team == 3:
+            from scripts.ops.mirror_review import _valid_battle_budget
+
+            for row in rows:
+                floor, title = row["floor"], _picked_title(row)
+                if not (6 <= floor <= 9 and title == "WARP快车谋杀案复刻"):
+                    continue
+                key = floor, title
+                proven_reruns.discard(key)
+                last = row.get("last_route") or {}
+                events = [e for e in summary.get("battle_events") or [] if e.get("floor") == floor]
+                if (last.get("path") == ["boss"] and last.get("enter_clicked") is True and events
+                        and any(r["floor"] == floor + 1 and _picked_title(r) for r in rows)
+                        and all(e.get("battle_restarts") == 0 and e.get("stalled") is False
+                                and not e.get("interrupted_by") and e.get("outcome") != "defeat"
+                                and _valid_battle_budget(e) for e in events)):
+                    proven_reruns.add(key)
         for row in rows:
             choice, exited = row.get("last_pack"), row.get("pack_exit")
             if (row["floor"] < 11 or not isinstance(choice, dict) or not isinstance(exited, dict)
@@ -376,7 +398,7 @@ def _compact(floors: list[dict], *, all_floors: bool = False) -> list[dict]:
                 visit = {k: shop[k] for k in ("entry", "exit", "returned", "unconfirmed")}
                 if shop.get("unconfirmed_actions"):
                     visit["unconfirmed_actions"] = shop["unconfirmed_actions"]
-                for key in ("free_refreshes", "free_keyword_refreshes", "keyword_requests"):
+                for key in ("free_refreshes", "free_keyword_refreshes", "keyword_requests", "empty_s1"):
                     if shop.get(key):
                         visit[key] = shop[key]
                 if shop.get("fusion_prompts"):
