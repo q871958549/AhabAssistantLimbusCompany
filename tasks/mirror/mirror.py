@@ -2914,6 +2914,7 @@ class Mirror:
         # compute a new recommendation and then credit it to that earlier input.
         already_full = 0 < cur_selected == req_count <= len(acquire_card)
         req_count = min(req_count, len(cards))
+        first_page = auto.screenshot
         ordered = [] if already_full else advisor.choose_trial_gift_order(
             floor=self.floor or 1,
             cards=cards,
@@ -2956,6 +2957,7 @@ class Mirror:
                 uncounted_single = idx
             last_count = new_ratio
 
+        selected_page = auto.screenshot
         clicked_confirm = auto.click_element("mirror/road_in_mir/acquire_ego_gift_select_assets.png", model="normal")
         if not clicked_confirm and select_bbox:
             clicked_confirm = bool(auto.click_element(["选择", "Select"], find_type="text", my_crop=select_bbox))
@@ -2987,6 +2989,19 @@ class Mirror:
                     floor=self.floor or 1,
                     has_trial=bool(card.get("has_trial", False)),
                 )
+
+            # Other cards can show belongings missed in events. Check their
+            # labels on the old selection frame only after a complete exit.
+            if (ratio_init == (0, req_count) and len(picked_indices) == req_count
+                    and len(cards) == len(acquire_card) and getattr(advisor, "hard_mode", None) is True
+                    and getattr(advisor, "hollow_farm", None) is False
+                    and (advisor.archetype, advisor.secondary_archetype) in (("charge", "tremor"), ("bleed", "charge"))):
+                from tasks.mirror.gift_badges import observed_badges
+
+                for name in observed_badges(
+                        cards, picked_indices, advisor.owned_gifts, first_page, selected_page, ocr.run):
+                    advisor.record_acquired_gift(name, source="owned_badge")
+                    log.info(f"离开选卡页后核实原有饰品：{name}")
 
         return True, page_exited
 
