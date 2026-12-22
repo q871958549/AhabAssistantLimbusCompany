@@ -1147,7 +1147,14 @@ def _run_cycle(args: argparse.Namespace) -> int:
                                               save_path=out_dir / "recover_initial.png" if map_check else None)
         if rc:
             raise recovery.RecoveryDenied("续局前无法读取画面")
-        if resume.get("hollow_restart"):
+        from scripts.ops import mirror_victory
+
+        if mirror_victory.matches(args.recover_from, resume, initial, args.display, time.time()):
+            args.resume_in_place = True
+            modules_before = resume["modules_before"]
+            resume["final_victory"] = True
+            recovery.record_resume(resume, out_dir, "battle")
+        elif resume.get("hollow_restart"):
             recovery.verify_hollow_restart(args.recover_from, resume, initial, out_dir, args.display)
             if resume.get("hollow_menu"):
                 modules_before = resume["landing_modules"]
@@ -1267,6 +1274,8 @@ def _run_cycle(args: argparse.Namespace) -> int:
         # 不走 _ensure_in_lobby()，避免把副本进度踢回大厅。
         if stop_only:
             _emit("[HopelessSettle] 仅核验原局止损条件，不启用常规续局")
+        elif resume and resume.get("final_victory"):
+            _emit("[RECOVERY] 末波超时后出现战斗胜利，跳过暂停菜单，需再次核验")
         elif resume and resume.get("defeat_retry"):
             # Never feed a defeat dialog to the generic pause/menu handler.
             _emit("[RECOVERY] 两帧全灭页吻合，仅由极难战斗核对重试")
@@ -1489,7 +1498,8 @@ def _run_cycle(args: argparse.Namespace) -> int:
         elif recovery.restore_advisor(m.expert_advisor, args.recover_from, out_dir, resume):
             advisor_source = resume["source"]
             _emit(f"[RECOVERY] restored advisor history from {advisor_source}")
-        elif resume.get("fusion_stop") or resume.get("hollow_restart") or resume.get("defeat_retry"):
+        elif (resume.get("fusion_stop") or resume.get("hollow_restart") or resume.get("defeat_retry")
+              or resume.get("final_victory")):
             raise recovery.RecoveryDenied("中断后无法恢复原局账本，停止操作")
         if resume.get("hollow_controls"):
             if not advisor_source:
@@ -1674,6 +1684,8 @@ def _run_cycle(args: argparse.Namespace) -> int:
         f"modules_before={modules_before} max_minutes={args.max_minutes}"
     )
     try:
+        if resume and resume.get("final_victory"):
+            mirror_victory.acknowledge(controller, m, auto)
         if stop_only:
             from module.expert.extreme_battle import hopeless_settle
             hopeless_settle(args.start_floor, controller, marker=resume["last_wave_turn"])
