@@ -644,3 +644,102 @@ def test_railway_number_is_not_inferred_from_an_english_logo(monkeypatch, second
     monkeypatch.setattr(packs.path_manager, "current_language", "en")
     assert packs._read_infinity_title(["RO号ND"], (550, 452)) == "RO号ND"
     assert len(boxes) == 1
+
+
+@pytest.mark.parametrize("whole, band", [
+    ("历与作品", "办与作品"), ("办与作品", "力与作品"), ("办与作品", "办与作品"), ("历与作品", "方与作品"),
+])
+def test_last_black_farm_page_keeps_blade_risk_despite_warning_prefix(monkeypatch, tmp_path, whole, band):
+    actor = _advisor(monkeypatch, tmp_path)
+    monkeypatch.setattr(packs.cfg, "set_win_size", 1440)
+    monkeypatch.setattr(packs.path_manager, "current_language", "zh_cn")
+    seen = []
+    raw = ["O", "VARNING!", "IWARNING!", whole]
+    monkeypatch.setattr(packs.auto, "find_text_element", lambda _, my_crop, only_text: seen.append(my_crop) or raw)
+
+    def retry(zh, en, box, *, lines_out=None):
+        seen.append(box)
+        if lines_out is not None:
+            lines_out.extend([band])
+        return False
+
+    monkeypatch.setattr(packs.auto, "find_language_text", retry)
+    pos, crop = (1807, 444), (1527, 364, 1887, 964)
+    name, weight = packs._read_zh_farm_pack(pos, crop, {"刀与作": -9, "刀与作品": -5}, -2)
+    assert seen == [crop, (1520, 865, 1919, 1028)]
+    assert (name, weight) == ("刀与作品", -9)
+    assert actor._lookup_pack_base_danger(name) == 26.0
+
+
+@pytest.mark.parametrize("first, second", [
+    (["历与作品"], []), (["历与作"], ["办与作品"]), (["方与作品展"], ["力与作品"]),
+    (["历与作品"], ["历与作家"]), (["历与作品"], ["时间杀人时间"]),
+    (["历与作品", "别的标题"], ["办与作品"]), (["历与作品"], ["力与作品", "其他"]),
+    (["WARNING!"], ["方与作品"]), (["历与作品"], ["力马作品"]),
+])
+def test_blade_reread_rejects_ambiguous_incomplete_or_unrelated_titles(monkeypatch, first, second):
+    monkeypatch.setattr(packs.cfg, "set_win_size", 1440)
+    monkeypatch.setattr(packs.auto, "find_text_element", lambda *a, **kw: first)
+
+    def retry(zh, en, box, *, lines_out=None):
+        if lines_out is not None:
+            lines_out.extend(second)
+        return False
+
+    monkeypatch.setattr(packs.auto, "find_language_text", retry)
+    assert packs._read_zh_farm_pack((543, 451), (1, 2, 3, 4), {"刀与作": -7}, -3) == (" ".join(first), -3)
+
+
+def test_blade_explicit_weights_and_title_matches_win(monkeypatch):
+    monkeypatch.setattr(packs.cfg, "set_win_size", 1440)
+    monkeypatch.setattr(packs.auto, "find_text_element", lambda *a, **kw: ["历与作品"])
+    monkeypatch.setattr(packs.auto, "find_language_text", lambda *a, **kw: pytest.fail("unnecessary retry"))
+    pos, crop = (543, 451), (263, 371, 623, 971)
+    assert packs._read_zh_farm_pack(pos, crop, {"历与作": 3, "刀与作品": -8}, -5) == ("历与作", 3)
+
+    def retry(zh, en, box, *, lines_out=None):
+        if lines_out is not None:
+            lines_out.append("力与作品")
+        return False
+
+    monkeypatch.setattr(packs.auto, "find_language_text", retry)
+    assert packs._read_zh_farm_pack(pos, crop, {"琢春": 0}, -3) == ("历与作品", -3)
+    assert packs._read_zh_farm_pack(pos, crop, {"刀与作品": 0}, -3) == ("刀与作品", 0)
+
+    def configured_band(zh, en, box, *, lines_out):
+        lines_out.append("力与作品")
+        return packs.TextMatchResult(value=-1, text="力与作", position=[0, 0])
+
+    monkeypatch.setattr(packs.auto, "find_language_text", configured_band)
+    assert packs._read_zh_farm_pack(pos, crop, {"刀与作品": -5, "力与作": -1}, -3) == ("力与作", -1)
+
+
+@pytest.mark.parametrize("lane", range(5))
+@pytest.mark.parametrize("raw, again", [("力与作品", "方与作品"), ("方与作品", "历与作品"), ("力与作品", "力与作品")])
+def test_deep_blade_candidate_requires_a_second_read_on_its_own_card(monkeypatch, raw, again, lane):
+    monkeypatch.setattr(packs.path_manager, "current_language", "zh_cn")
+    monkeypatch.setattr(packs.cfg, "set_win_size", 1440)
+    seen = []
+    target = (543 + 421 * lane, 451)
+
+    def read(_, my_crop, only_text):
+        seen.append(my_crop)
+        return [raw] if len(seen) == 1 else [again]
+
+    monkeypatch.setattr(packs.auto, "find_text_element", read)
+    assert packs._read_infinity_pack(target, {"刀与作": -12}, {}, -5) == ("刀与作品", -12)
+    assert seen == [packs._pack_title_box(target, 1440), (274+421*lane, 886, 612+421*lane, 1031)]
+
+
+@pytest.mark.parametrize("second", [[], ["方与作"], ["力与作品集"], ["力与作品", "不同卡包"], ["力马作品"]])
+def test_deep_blade_reread_preserves_ambiguous_title_and_language(monkeypatch, second):
+    monkeypatch.setattr(packs.cfg, "set_win_size", 1440)
+    monkeypatch.setattr(packs.path_manager, "current_language", "zh_cn")
+    seen = []
+    monkeypatch.setattr(packs.auto, "find_text_element", lambda *a, **kw: seen.append(kw["my_crop"]) or second)
+    assert packs._read_infinity_title(["力与作品"], (550, 451)) == "力与作品"
+    assert packs._read_infinity_title(["方与作品"], (683, 452)) == "方与作品"
+    assert packs._read_infinity_title(["其他", "力与作品"], (550, 451)) == "力与作品"
+    monkeypatch.setattr(packs.path_manager, "current_language", "en")
+    assert packs._read_infinity_title(["力与作品"], (550, 451)) == "力与作品"
+    assert len(seen) == 1

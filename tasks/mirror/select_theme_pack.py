@@ -40,15 +40,35 @@ def _spring_pack(lines, weights):
     return None
 
 
+def _blade_card(lines) -> bool:
+    """Accept only one complete Chinese title, ignoring Latin WARNING logos."""
+    if not isinstance(lines, (list, tuple)):
+        return False
+    titles = [str(line).strip() for line in lines if re.search(r"[一-鿿]", str(line))]
+    return len(titles) == 1 and re.fullmatch(r"[刀办历刃力方]与作品", titles[0]) is not None
+
+
 def _read_zh_farm_pack(pack, crop, weights, unknown_weight):
     """Retry an unmatched card on its title band, keeping logo clues if both reads miss."""
     lines = auto.find_text_element("", my_crop=crop, only_text=True) or []
     if match := _pack_keyword(lines, weights) or _spring_pack(lines, weights):
         return match
     try:
-        result = auto.find_language_text(weights, {}, _pack_title_box(pack, cfg.set_win_size))
+        # Two WARNING logos can push the last glyph past the raw 24-character fallback.
+        # Reuse the existing title read before truncation. A direct match takes priority.
+        band = []
+        blade = _blade_card(lines)
+        box = _pack_title_box(pack, cfg.set_win_size)
+        if blade:
+            result = auto.find_language_text(weights, {}, box, lines_out=band)
+        else:
+            result = auto.find_language_text(weights, {}, box)
         if isinstance(result, TextMatchResult):
             return result.text, result.value
+        if blade and _blade_card(band):
+            for key, weight in weights.items():
+                if key in ("刀与作", "刀与作品"):
+                    return "刀与作品", weight
     except Exception as exc:
         log.debug(f"卡包标题补读失败: {exc}")
     return " ".join(lines)[:24] or "unknown", unknown_weight
@@ -85,7 +105,10 @@ def _read_infinity_title(lines, pack):
     title = _pack_title(lines)
     clipped = {"血味": "血腥味", "仲春夜之梦": "仲春夜之梦2"}.get(title)
     rail_fragment = title in {"RO号ND", "ROUN线", "R号线", "RO号线", "RS号线", "R7号线"}
-    if (not clipped and not rail_fragment and re.search(r"[一-鿿]|line", title, re.I)) or path_manager.current_language != "zh_cn":
+    blade = title in {"力与作品", "方与作品"} and _blade_card(lines)
+    if path_manager.current_language != "zh_cn":
+        return title
+    if not (clipped or rail_fragment or blade) and re.search(r"[一-鿿]|line", title, re.I):
         return title
     # On flat cards the name is higher. A logo and the LV marker can
     # otherwise hide the railway number and be scored as an unknown pack.
@@ -100,11 +123,13 @@ def _read_infinity_title(lines, pack):
         box = tuple(round(v * scale) for v in (cx-188, 890, cx+183, 1004))
         names = auto.find_text_element("", my_crop=box, only_text=True) or []
         return "5号线" if len(names) == 1 and str(names[0]).strip() == "5号线" else title
-    if clipped:
+    if clipped or blade:
         # A narrow, taller crop recovered the middle glyph on the F12 flat card.
         box = tuple(round(v * scale) for v in (cx - 169, 886, cx + 169, 1031))
-        alt = _pack_title(auto.find_text_element("", my_crop=box, only_text=True))
-        return clipped if alt == clipped else title
+        names = auto.find_text_element("", my_crop=box, only_text=True)
+        if blade:
+            return "刀与作品" if _blade_card(names) else title
+        return clipped if _pack_title(names) == clipped else title
     box = tuple(round(v * scale) for v in (cx - 185, 890, cx + 187, 1004))
     alt = _pack_title(auto.find_text_element("", my_crop=box, only_text=True))
     if re.search(r"[一-鿿]|line", alt, re.I):
