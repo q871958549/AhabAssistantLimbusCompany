@@ -332,27 +332,32 @@ class MirrorExpertAdvisor:
             log.debug(f"Rust 苦难评估失败（回退旧逻辑）: {exc}")
             return None
 
+        calibrated = self.hard_mode and self._dual_route()
         level_costs = {}
         noir_costs = {}
-        if self.hard_mode and self.archetype == "charge" and self.secondary_archetype == "tremor":
+        effects = []
+        if calibrated and (self.archetype == "charge" or any("追加的苦" in c["trial_text"] for c in choices)):
             try:
-                noir_costs = {c["index"]: noir_trial_penalty(engine.parse_trial_effects(c["trial_text"]), self.trial_ledger)
-                              for c in choices}
-                level_costs = _relative_level_costs(request["choices"])
+                # Preserve card order. Memory, Noir pressure and pair costs
+                # must all refer to the same parsed enemy modifiers.
+                effects = [engine.parse_trial_effects(c["trial_text"]) for c in choices]
+                if self.archetype == "charge":
+                    noir_costs = {i: noir_trial_penalty(rows, self.trial_ledger) for i, rows in enumerate(effects)}
+                    level_costs = _relative_level_costs(choices)
             except (AttributeError, TypeError, ValueError, RuntimeError):
-                # All cards retain the baseline score if a single parse failed.
+                effects = []
                 noir_costs = {}
         # A learned cost must never mask a native zero on a lethal trial.
         self.watchdog.hard_mode = bool(self.hard_mode)
         result, _ = self.watchdog.audit_trial_decision(request["floor"], cards, result)
-        calibrated = self.hard_mode and self._dual_route()
         ranked_items = list(result.get("ranked") or [])
         for item in ranked_items:
             idx = int(item.get("index", -1))
             if 0 <= idx < len(cards):
                 if calibrated:
                     raw, extra = self.watchdog.calibrated_trial_penalty(
-                        choices[idx]["trial_text"], float(item.get("threat_penalty") or 0))
+                        choices[idx]["trial_text"], float(item.get("threat_penalty") or 0),
+                        effects=effects[idx] if effects else None)
                     item.update(memory_raw=raw, memory_applied=round(extra, 3))
                 else:
                     extra = self.watchdog.extra_trial_penalty(str(cards[idx].get("trial_text") or ""))
@@ -373,12 +378,11 @@ class MirrorExpertAdvisor:
             result["recommended_index"] = int(ranked_items[0]["index"])
 
         if pick_count == 2:
-            if calibrated and not self.dual_farm and all("追加的苦难" in c["trial_text"] for c in choices):
+            if (effects and all(effects) and not self.dual_farm
+                    and all("追加的苦难" in c["trial_text"] for c in choices)):
                 from module.expert.trial_text import pair_exposure
                 try:
-                    effects = [engine.parse_trial_effects(c["trial_text"]) for c in choices]
-                    if all(effects):
-                        result["exposure_costs"] = pair_exposure(effects, self.trial_ledger, floor)
+                    result["exposure_costs"] = pair_exposure(effects, self.trial_ledger, floor)
                 except (AttributeError, TypeError, ValueError, RuntimeError):
                     # Incomplete native perception retains the original pair ranking.
                     pass

@@ -186,6 +186,26 @@ def _extract_trial_section(text: str) -> str:
     return text
 
 
+_DAMAGE_KEYS = {"造成伤害": "damage_dealt_pct", "受到伤害": "damage_taken_pct"}
+
+
+def _confirmed_damage_keys(section: str, effects: list[dict]) -> set[str]:
+    """Match coach labels to signed enemy effects. Never infer a missing amount from a title."""
+    confirmed = set()
+    # The 4F two-card offer wraps 造成 / 的伤害. Collapse whitespace only
+    # for this comparison, after isolating the trial from the gift.
+    for prefix, amount in re.findall(r"(造成|受到)的?伤害([+-][0-9]{1,3}(?:\.[0-9]{1,2})?)[%％]",
+                                     "".join(section.split())):
+        value = float(amount)
+        if (prefix == "造成" and value <= 0) or (prefix == "受到" and value >= 0):
+            continue
+        label = prefix + "伤害"
+        if any(isinstance(effect, dict) and effect.get("kind") == _DAMAGE_KEYS[label]
+               and type(effect.get("value")) in (float, int) and effect["value"] == value for effect in effects):
+            confirmed.add(label)
+    return confirmed
+
+
 def _contains_lethal_title(section: str) -> list[str]:
     return [kw for kw, _ in _LETHAL_TRIAL_PENALTIES if kw in section]
 
@@ -240,7 +260,7 @@ class SelfAuditWatchdog:
             file_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         return payload
 
-    def _trial_weights(self, trial_text: str) -> list[float]:
+    def _trial_weights(self, trial_text: str, *, effects: list[dict] | None = None) -> list[float]:
         """结合持久化学习覆盖词条计算额外苦难惩罚。"""
         overrides = self.memory.get("trial_keyword_overrides") or {}
         if not overrides or not trial_text:
@@ -255,9 +275,12 @@ class SelfAuditWatchdog:
             return []
         else:
             section = trial_text
+        damage = _confirmed_damage_keys(section, effects) if effects is not None else None
         weights = []
         for kw, penalty in overrides.items():
-            if kw and kw in section:
+            if not isinstance(kw, str) or not kw:
+                continue
+            if kw in (damage if damage is not None and kw in _DAMAGE_KEYS else section):
                 try:
                     weight = float(penalty)
                     if math.isfinite(weight) and weight > 0:
@@ -269,9 +292,10 @@ class SelfAuditWatchdog:
     def extra_trial_penalty(self, trial_text: str) -> float:
         return sum(self._trial_weights(trial_text))
 
-    def calibrated_trial_penalty(self, trial_text: str, threat: float) -> tuple[float, float]:
+    def calibrated_trial_penalty(self, trial_text: str, threat: float, *,
+                                 effects: list[dict] | None = None) -> tuple[float, float]:
         """Price the strongest prior once. The native planner has already priced every effect."""
-        weights = self._trial_weights(trial_text)
+        weights = self._trial_weights(trial_text, effects=effects)
         raw = sum(weights)
         # One memory hint stays below one tier of gift value. Cheap HP and defense
         # cards cannot inherit the same cost as stacked coin or power modifiers.
