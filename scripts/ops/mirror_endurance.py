@@ -10,12 +10,18 @@ from scripts.ops.mirror_teams import push_matches
 
 
 def final_cutoff_budget(events):
+    """Unchanged F15 gate, independent of earlier floors."""
+    return _active_limit(events, 15)
+
+
+def _active_limit(events: list, floor: int) -> float | None:
     """Only an unfinished, advancing boss fight may retain the balance of its battle clock."""
     from scripts.ops.mirror_review import _valid_battle_budget
 
-    last = events[-1] if events else None
-    if (not isinstance(last, dict) or last.get("floor") != 15 or last.get("interrupted_by") != "cycle_timeout"
-            or last.get("exit_scene") or last.get("stalled") is not False or last.get("deadline_reached") is not False
+    last = events[-1] if isinstance(events, (list, tuple)) and events else None
+    if (not isinstance(last, dict) or type(last.get("floor")) is not int or last["floor"] != floor
+            or last.get("interrupted_by") != "cycle_timeout" or last.get("exit_scene")
+            or last.get("stalled") is not False or last.get("deadline_reached") is not False
             or type(last.get("attempt_advances")) is not int or last["attempt_advances"] < 2
             or not _valid_battle_budget(last) or last["last_advance_age_sec"] > 180):
         return None
@@ -23,18 +29,64 @@ def final_cutoff_budget(events):
     return remaining if remaining > 0 else None
 
 
+def boss_cutoff_budget(summary: dict) -> float | None:
+    """Preserve only a verified first F14 boss or an eligible F15 encounter."""
+    from module.expert.progress_watchdog import BATTLE_HARD_LIMIT_SEC
+    from scripts.ops.mirror_decisions import _picked_title
+
+    floor = summary.get("max_floor")
+    events = summary.get("battle_events")
+    if type(floor) is not int:
+        return None
+    if floor == 15:
+        return final_cutoff_budget(events)
+    prior = summary.get("recovery")
+    rows = summary.get("floor_decisions")
+    if (floor != 14 or not push_matches(summary, exact=True) or summary["team"] != 3
+            or summary.get("starlight_preset") != "full_3" or summary.get("outcome") != "timeout"
+            or summary.get("modules_after") is not None or summary.get("starlight_after") is not None
+            or type(summary.get("modules_before")) is not int or summary["modules_before"] < 10
+            or type(summary.get("entry_starlight")) is not int or summary["entry_starlight"] < 1100
+            or type(summary.get("start_floor")) is not int or not 0 <= summary["start_floor"] < floor
+            or (prior is not None and (not isinstance(prior, dict) or prior.get("floor") == floor))
+            or not isinstance(rows, list) or not rows or not isinstance(rows[-1], dict)
+            or rows[-1].get("floor") != floor or not _picked_title(rows[-1])):
+        return None
+    route = rows[-1].get("last_route")
+    if (not isinstance(route, dict) or route.get("path") != ["boss"] or route.get("enter_clicked") is not True
+            or not isinstance(events, list) or not events or any(not isinstance(e, dict) for e in events)
+            or any(e.get("floor") == floor for e in events[:-1])):
+        return None
+    last = events[-1]
+    remaining = _active_limit(events, floor)
+    elapsed = last.get("elapsed_sec")
+    # First dispatch, no prior retry. Both counters were rounded to hundredths.
+    if (remaining is not None and last.get("battle_restarts") == 0 and last.get("fallback_recovered") is False
+            and type(elapsed) in (int, float) and elapsed > 0
+            and abs(elapsed + remaining - BATTLE_HARD_LIMIT_SEC) <= .1):
+        return remaining
+    return None
+
+
 def carried_budget(resume, saved):
     """Only after the normal same-game, same-fight verification. A map landing is a new fight."""
     if (not resume or not saved or resume.get("resumed_scene") != "battle"
             or resume.get("last_scene") != "extreme_battle" or resume.get("cycle_playback") is not True
-            or not resume.get("floor") == saved.get("max_floor") == 15
+            or not resume.get("floor") == saved.get("max_floor") in (14, 15)
             or not resume.get("mode") == saved.get("mode") == "endless_15f"
             or not resume.get("preset") == saved.get("starlight_preset") == "full_3"
             or not resume.get("team") == saved.get("team") in (2, 3)
             or saved.get("modules_after") is not None or saved.get("outcome") != "timeout"):
         return None
     events = saved.get("battle_events")
-    remaining = final_cutoff_budget(events)
+    remaining = boss_cutoff_budget(saved)
+    if remaining and saved["max_floor"] == 14:
+        from scripts.ops.mirror_decisions import _picked_title
+
+        if (resume.get("attempt") != 1 or resume.get("modules_before") != saved["modules_before"]
+                or resume.get("entry_starlight") != saved["entry_starlight"]
+                or resume.get("confirmed_pack") != _picked_title(saved["floor_decisions"][-1])):
+            return None
     if remaining and events[-1]["last_wave_turn"] == resume.get("last_wave_turn"):
         return remaining
     return None

@@ -600,6 +600,33 @@ def _ensure_in_lobby() -> bool:
     return False
 
 
+def _same_fight_budget(resume: dict | None, saved: dict | None) -> float | None:
+    """Do not silently reset the clock if the retained F14 fight no longer reconciles."""
+    from scripts.ops.mirror_endurance import carried_budget
+
+    remaining = carried_budget(resume, saved)
+    if (remaining is None and resume and saved and resume.get("resumed_scene") == "battle"
+            and resume.get("floor") == 14 and resume.get("mode") == "endless_15f"
+            and resume.get("team") == 3 and saved.get("outcome") == "timeout"
+            and saved.get("modules_after") is None):
+        raise recovery.RecoveryDenied("十四层原战斗计时或身份不匹配，禁止重置计时")
+    return remaining
+
+
+def _hold_boss_at_cutoff(profile: dict, events: list, run: Path, floor: int,
+                         entry: int | None, outcome: str) -> bool:
+    """A segment can expire before the live boss runs out of battle time."""
+    from scripts.ops.mirror_endurance import boss_cutoff_budget
+
+    if (outcome != "timeout" or profile.get("mode") != "endless_15f" or floor not in (14, 15)
+            or profile.get("team") not in (2, 3) or profile.get("starlight_preset") != "full_3"):
+        return False
+    snapshot = dict(profile, outcome=outcome, max_floor=floor, entry_starlight=entry, battle_events=events)
+    if floor == 14:
+        snapshot["floor_decisions"] = compact_decisions(run)
+    return boss_cutoff_budget(snapshot) is not None
+
+
 def _lobby_snapshot(out_dir: Path, stage: str):
     """A failed return must never turn numbers on a dungeon screen into a module balance."""
     if not _ensure_in_lobby():
@@ -1593,11 +1620,9 @@ def _run_cycle(args: argparse.Namespace) -> int:
         provisional_summary.update(battle_events=battle_events, battle_total_time=round(m.battle_total_time, 2))
         write_json(out_dir / "cycle_summary.json", provisional_summary)
 
-    from scripts.ops.mirror_endurance import carried_budget, final_cutoff_budget
-
     retry_remaining = resume["retry_remaining"] if resume and resume.get("defeat_retry") else None
     watch_battles(m, battle_events, on_record=persist_fights if args.mode == "endless_15f" or hollow else None,
-                  retry_remaining=retry_remaining if retry_remaining is not None else carried_budget(resume, saved))
+                  retry_remaining=retry_remaining if retry_remaining is not None else _same_fight_budget(resume, saved))
     def check_opening(value):
         if debit_balance is not None and value != debit_balance:
             raise recovery.RecoveryDenied("加护页与五层入口星芒不一致，停止选择加成")
@@ -1796,12 +1821,12 @@ def _run_cycle(args: argparse.Namespace) -> int:
             shot.save(out_dir / "lobby_after.png")
         if modules_after != modules_before - settlement["cost"]:
             raise recovery.RecoveryDenied("已有止损回执，大厅余额待核实，禁止重复扣款")
-    elif (outcome == "timeout" and args.mode == "endless_15f" and args.starlight_preset == "full_3"
-          and team_num in (2, 3) and max_floor_seen == 15 and final_cutoff_budget(battle_events) is not None):
+    elif _hold_boss_at_cutoff(provisional_summary, battle_events, out_dir, max_floor_seen,
+                              getattr(m, "entry_starlight", None), outcome):
         # The lobby routine exits a live boss and resets all its waves. Stop this runner in place.
         # Only the regular checkpoint and HUD verification can resume it.
         modules_after, stam_after_cur, stam_after_max = None, None, None
-        _emit("[TIMEOUT] 十五层战斗仍推进，本段到时原地停止，等待核验同一战斗")
+        _emit(f"[TIMEOUT] 第{max_floor_seen}层战斗仍推进，本段到时原地停止，等待核验同一战斗")
     elif (outcome == recovery.FUSION_STOP or blocked_road) and socket_path.exists():
         # An unresolved map or fusion may still have a modal. Do not let the
         # return-to-lobby routine press Escape or dismiss it.
