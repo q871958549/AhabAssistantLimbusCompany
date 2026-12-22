@@ -168,3 +168,29 @@ def matches_confirmation(preview, dialog, shape: str) -> bool:
         if not _same_art(before[y-90:y+90, x-90:x+90], sheet, target, 620, 198):
             return False
     return _same_art(before[585:819, 616:850], sheet, 1989, 657, 342)
+
+
+def held_hourglass(before, after, template):
+    """Match one IV hourglass in the held inventory. Caller must still verify the section title."""
+    if (before is after or not isinstance(template, np.ndarray) or template.shape != (149, 149)
+            or template.dtype != np.uint8):
+        return None
+    a, b = _free_panel(before), _free_panel(after)
+    if a is None or b is None or not np.array_equal(a[411:980, 1240:2210], b[411:980, 1240:2210]):
+        return None
+
+    def similar(actual, ref, threshold, bits):
+        return (actual.std() > 12 and cv2.matchTemplate(actual, ref, cv2.TM_CCOEFF_NORMED)[0, 0] >= threshold
+                and (_art_hash(actual) ^ _art_hash(ref)).bit_count() <= bits)
+
+    # The third row ends just below the hourglass. Do not let the common
+    # inventory frame or IV emblem identify an item without its inner art.
+    matches = []
+    for y in (512, 695, 879):
+        for x in range(1283, 2052, 192):
+            part = b[y:y+100, x:x+149]
+            if (similar(part, template[:100], .94, 9)
+                    and similar(part[19:96, 19:-19], template[19:96, 19:-19], .92, 8)
+                    and similar(part[:52, :38], template[:52, :38], .96, 12)):
+                matches.append((x, y))
+    return matches[0] if len(matches) == 1 else None

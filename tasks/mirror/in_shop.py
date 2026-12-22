@@ -2911,13 +2911,37 @@ class Shop:
             prior = (name, pos, auto.screenshot)
         raise FusionDialogBlocked("未核实残影奖励或返回合成页，保留画面，停止后续合成")
 
+    def _observe_held_charge(self, before, after, labels):
+        """Reuse the pair already captured for the recipe search. No new input or receipt."""
+        from tasks.mirror.fusion_preview import held_hourglass
+
+        advisor = self.expert_advisor
+        remember = getattr(advisor, "record_acquired_gift", None)
+        if (not self.endless_rich_shop or not callable(remember) or not before or not after or before is after
+                or len(labels) != 1 or abs(labels[0][0] - 1269) > 5 or abs(labels[0][1] - 462) > 5):
+            return
+        try:
+            template = ImageUtils.load_image("mirror/shop/fusion_result/charge_hard_1.png", resize=False)
+            if (not held_hourglass(before, after, template) or after is not auto.screenshot
+                    or _fusion_field((915, 149, 1614, 280)) != "合成EGO饰品"
+                    or not _charge_fusion_text(np.asarray(after)[411:516, 1241:1632], {"所持E.G.O饰品"})):
+                return
+        except (AttributeError, TypeError, ValueError, RuntimeError, OSError) as exc:
+            log.debug(f"库存观察不可用，保留原记录 {exc}")
+            return
+        remember("第一类永动机", source="inventory")
+        ledger = getattr(advisor, "decision_ledger", None)
+        if ledger is not None:
+            ledger.record(self._decision_floor, "inventory_core", gift="第一类永动机")
+        log.info("两帧所持饰品列表核实第一类永动机，仅更新持有记录，不补记合成")
+
     def _record_recipe_gap(self, list_view, labels, below):
         """Compare the existing views around the drag. Acquisition history is not inventory."""
         advisor = getattr(self, "expert_advisor", None)
         record = getattr(advisor, "record_stage", None)
         floor = self._decision_floor
         if not ((self.endless_rich_shop or self._managed_farm()) and type(floor) is int and 1 <= floor <= 15
-                and callable(record) and self._charge_pair() and self.second_system_setting == 1
+                and advisor is not None and self._charge_pair() and self.second_system_setting == 1
                 and not self.shop_fuse_use_starlight):
             return
         from module.expert.gift_routes import core_progress, special_pairs
@@ -2935,6 +2959,10 @@ class Shop:
         label_view = getattr(auto, "screenshot", None) if labels else None
         if label_view is list_view:
             list_view = None
+        if "第一类永动机" in targets:
+            self._observe_held_charge(list_view, label_view, labels)
+        if not callable(record):
+            return
         for view, shot in (("list", list_view), ("labels", label_view)):
             if not hasattr(shot, "save"):
                 continue

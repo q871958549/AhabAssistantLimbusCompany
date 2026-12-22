@@ -419,6 +419,11 @@ def analyze(summary: dict, decisions: list[dict], *, settlement: dict | None = N
         for name, info in cores.items():
             info["receipts"] = sum(1 for shop in shops for item in (shop.get("fusion_prompts") or [])
                                    if isinstance(item, dict) and item.get("gift") == name)
+            checks_seen = sum(shop.get("returned") is True and shop.get("inventory_cores") == [name]
+                              for shop in shops)
+            if checks_seen:
+                info["inventory_checks"] = checks_seen
+                notes.append(f"所持饰品列表中核实{name} {checks_seen} 次，不增加合成计数。")
         notes.append("本段合成回执按实际产物计数，素材记录和配方选择均不能证明合成或战斗触发。")
     clashes = summarize_clashes(events)
     if clashes:

@@ -5510,3 +5510,103 @@ def test_direct_charge_waits_for_two_identical_rewards(monkeypatch, fault):
             shop._direct_charge_receipt()
         assert not clicks and not rows
     assert not other
+
+
+@pytest.mark.parametrize("fault", ["ok", "twin", "preview", "tier", "contrast", "stale", "other", "unstable",
+                                   "popup", "one", "size", "first", "second", "missing", "icon_edge"])
+def test_owned_hourglass_requires_stable_iv_art_outside_the_recipe_preview(fault):
+    from pathlib import Path
+
+    from tasks.mirror.fusion_preview import held_hourglass
+
+    path = Path(__file__).resolve().parents[1] / "assets/images/default/share/mirror/shop/fusion_result"
+    template = np.asarray(Image.open(path / "charge_hard_1.png").convert("L"))
+    board = np.full((1440, 2560), 19, np.uint8)
+    board[983:1038, 521:576] = 154
+    board[990:1031, 528:569] = 20
+    y = {"first": 512, "second": 695}.get(fault, 879)
+    x = 1475
+    board[y:y+100, x:x+149] = template[:100]
+    if fault == "twin":
+        board[y:y+100, 1283:1432] = template[:100]
+    if fault == "tier":
+        board[y:y+52, x:x+38] = 10
+    if fault == "other":
+        board[y+20:y+97, x+20:x+130] = 20
+    if fault == "preview":
+        board[y:y+100, x:x+149] = 0
+        board[525:625, 460:609] = template[:100]
+    if fault == "contrast":
+        board[y:y+100, x:x+149] //= 5
+    if fault == "popup":
+        board[983:1038, 521:576] = 20
+    if fault == "icon_edge":
+        board[y:y+100, x:x+149] = 0
+        board[y:y+100, 1508:1657] = template[:100]
+    first = Image.fromarray(board)
+    second = first.copy()
+    if fault == "stale":
+        second = first
+    if fault == "unstable":
+        second.putpixel((1555, y + 58), 42)
+        first.putpixel((1555, y + 58), 44)
+    if fault == "size":
+        first = first.resize((1280, 720))
+    ok = fault in {"ok", "first", "second"}
+    assert held_hourglass(first, None if fault == "one" else second,
+                          template if fault != "missing" else None) == ((x, y) if ok else None)
+
+
+@pytest.mark.parametrize("fault", ["ok", "already_seen", "label", "no_receipt", "duplicates", "farm", "mismatch",
+                                   "wrong_header", "unknown_title", "silent", "other_recipe", "uncertain"])
+def test_inventory_observation_does_not_credit_a_fusion_or_send_input(monkeypatch, tmp_path, fault):
+    from scripts.ops.mirror_decisions import DecisionLedger, compact_decisions
+    from scripts.ops.mirror_report import analyze
+    from tasks.mirror import fusion_preview
+
+    mod, shop, auto, clicks, other, _ = _load_in_shop(monkeypatch)
+    shop.system, shop.second_system, shop.second_system_select, shop.second_system_setting = "charge", True, "tremor", 1
+    shop.endless_rich_shop, shop.farm_hard = fault != "farm", fault == "farm"
+    shop._decision_floor = 6
+    gifts = ["1B型八角螺栓", "物理屏蔽力场", "护腕"]
+    if fault == "already_seen":
+        gifts.append("第一类永动机+")
+    if fault == "other_recipe":
+        gifts = ["震荡手环", "黏性淤浆"]
+    ledger = DecisionLedger(tmp_path)
+    ledger.record(6, "shop_open", amount=234)
+    got = []
+
+    def remember(name, source):
+        got.append((name, source))
+        gifts.append(name)
+
+    shop.expert_advisor = SimpleNamespace(owned_gifts=gifts, record_acquired_gift=remember, decision_ledger=ledger,
+                                         record_stage=(None if fault=="silent" else lambda *a, **kw: None))
+    before = Image.new("L", (2560, 1440), 10)
+    auto.screenshot = before.copy()
+    monkeypatch.setattr(fusion_preview, "held_hourglass", lambda *a: None if fault == "uncertain" else (1475, 879))
+    monkeypatch.setattr(mod.ImageUtils, "load_image", lambda *a, **kw: None, raising=False)
+    monkeypatch.setattr(mod, "_fusion_field", lambda box: "" if fault == "unknown_title" else "合成EGO饰品")
+    monkeypatch.setattr(mod, "_charge_fusion_text", lambda *a: fault != "wrong_header")
+    labels = [(1269, 462)]
+    if fault == "label":
+        labels = [(1269, 731)]
+    if fault == "duplicates":
+        labels += [(1269, 731)]
+    if fault == "mismatch":
+        before = auto.screenshot
+    shop._record_recipe_gap(before, labels, [])
+    if fault == "no_receipt":
+        shop._record_recipe_gap(before, labels, [])
+    ledger.record(6, "shop_close", amount=234)
+    rows = compact_decisions(tmp_path)
+    ok = fault in ("ok", "no_receipt", "silent")
+    assert got == ([("第一类永动机", "inventory")] if ok else [])
+    visit = rows[0]["shops"][0]
+    assert bool(visit.get("inventory_cores")) == ok
+    assert not visit.get("fusion_prompts") and visit["purchase"]["count"] == 0
+    result = analyze(dict(mode="endless_15f", team=3, formation_number=3, gift_systems=["charge", "tremor"],
+                          owned_gifts=gifts), rows)["core_gifts"]["第一类永动机"]
+    assert result["receipts"] == 0 and result.get("inventory_checks", 0) == int(ok)
+    assert not clicks and not other and not auto.screenshots_queue

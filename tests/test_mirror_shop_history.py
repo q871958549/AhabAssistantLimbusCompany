@@ -621,3 +621,99 @@ def test_review_can_cross_a_verified_reload_after_a_fusion_stop(tmp_path, fault)
     assert reloads == [retired]
     assert [d for d, _ in earlier] == ([first] if fault == "ok" else [])
     assert read_json(retired / "cycle_summary.json") == summary
+
+
+@pytest.mark.parametrize("fault", ["ok", "split", "one", "wrong", "same", "stale", "open", "other",
+                                   "image", "receipt", "sequence", "timestamp", "source", "no_team",
+                                   "other_session", "conflicting", "late", "identical", "symlink", "further"])
+def test_held_core_in_two_recorded_visits_is_only_scoring_history(tmp_path, monkeypatch, fault):
+    import time
+
+    from scripts.ops import mirror_inventory as inventory
+
+    root = tmp_path / "recordings"
+    run = tmp_path / "mirror_loop" / "run_20261222_135050"
+    first = int(time.mktime(time.strptime("20261222_135050", "%Y%m%d_%H%M%S")))
+    base = ["护腕", "物理屏蔽力场", "1B型八角螺栓", "简历", "避雷针", "烟霾与铁丝网", "星象盘碎片", "卡蜜拉"]
+    observed = base + ["剧毒外皮", "暴雨"]
+    if fault == "receipt":
+        observed.append("第一类永动机")
+    saved = dict(mode="endless_15f", team=3, formation_number=2 if fault == "no_team" else 3,
+                 gift_systems=["charge", "tremor"], starlight_preset="full_3", owned_gifts=observed,
+                 modules_before=65, entry_starlight=1159, outcome="running")
+    write_json(run / "cycle_summary.json", saved)
+    write_json(run / "last_progress.json", dict(floor=7, started_at=first, last_progress_at=first+550,
+                                               modules_before=65 if fault != "source" else 51))
+    book = DecisionLedger(run)
+    for i, floor in enumerate((5, 6)):
+        book.record(floor, "shop_open", amount=400)
+        if fault != "open" or i == 0:
+            book.record(floor, "shop_close", amount=400)
+        if i and fault == "one":
+            break
+        session = "20261222_135327" if not i or fault != "split" else "20261222_135515"
+        if fault == "other_session":
+            session = "20261222_121315"
+        folder = root / f"session_{session}"
+        for j, view in enumerate(("list", "labels", "trial")):
+            num = 10 + 10 * i + j
+            at = first + 260 + 100 * i + (8 if j == 2 else 0)
+            stage = f"mirror_{'trial' if j == 2 else 'recipe_gap'}_f{floor}"
+            path = folder / f"{num:05}_{stage}.json"
+            if j < 2:
+                meta = dict(view=view, floor=floor, labels=1, targets=["第一类永动机"], below=[])
+                if i and fault == "conflicting":
+                    meta["labels"] = 2
+            else:
+                names = observed[:9 + i]
+                if i and fault == "wrong":
+                    names[0] = "其他"
+                if i and fault == "identical":
+                    names = base + ["剧毒外皮"]
+                meta = dict(request=dict(floor=floor, archetype="charge",
+                                         secondary_archetype="bleed" if i and fault=="other" else "tremor",
+                                         owned_gifts=names, hollow_farm=False))
+            when = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(at + (9 if i and fault=="timestamp" else 0)))
+            write_json(path, dict(frame_index=num+int(i and fault=="sequence"), image_file=path.with_suffix(".png").name,
+                                  stage=stage, metadata=meta, timestamp=when))
+            os.utime(path, (at, at))
+            stamp(path.with_suffix(".png"), at - (5 if i and fault=="stale" else 0))
+            if i and j == 0 and fault == "symlink":
+                image = path.with_suffix(".png")
+                other = image.rename(image.with_suffix(".old"))
+                image.symlink_to(other)
+    if fault == "further":
+        book.record(7, "shop_open", amount=350)
+        book.record(7, "shop_close", amount=350)
+        write_json(folder / "00030_mirror_recipe_gap_f7.json", dict(
+            frame_index=30, metadata=dict(floor=7, view="list", targets=["第一类永动机"])))
+
+    def recognize(a, b):
+        if fault == "image" and "gap_f6" in a.name:
+            return None
+        return (1475 if "gap_f5" in a.name or fault == "same" else 1283, 879)
+
+    monkeypatch.setattr(inventory, "_inventory_pair", recognize)
+    assert inventory.previous_hourglass(run, 5 if fault == "late" else 7, root) == (fault in {"ok", "further"})
+    assert read_json(run / "cycle_summary.json") == saved
+
+
+@pytest.mark.parametrize("fault", ["ok", "already", "closed", "other", "wrong_visit", "unsafe"])
+def test_inventory_and_fusion_restore_have_separate_sources(tmp_path, monkeypatch, fault):
+    from types import SimpleNamespace
+
+    from scripts.ops import mirror_inventory as inventory
+    from scripts.ops import mirror_recovery as rec
+
+    book = DecisionLedger(tmp_path)
+    book.record(5, "shop_open", amount=132)
+    if fault != "ok":
+        book.record(5, "inventory_core", gift="其他" if fault == "other" else "第一类永动机")
+    if fault != "unsafe":
+        book.record(5, "shop_close", amount=132)
+    gained = []
+    advisor = SimpleNamespace(owned_gifts=["第一类永动机"] if fault == "already" else [],
+                              record_acquired_gift=lambda name, source: gained.append((name, source)))
+    monkeypatch.setattr(inventory, "previous_hourglass", lambda *args: fault == "ok")
+    rec._restore_fusion_history(advisor, tmp_path, 4 if fault == "wrong_visit" else 6)
+    assert gained == ([("第一类永动机", "inventory_resume")] if fault in ("ok", "closed") else [])

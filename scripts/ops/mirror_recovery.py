@@ -1001,12 +1001,14 @@ def _restore_fusion_history(advisor, source, floor):
         # These are scoring observations, never proof that a recipe is
         # ready to click. Skip pending visits and never infer a recipe result.
         observed = []
+        inventory = False
         for row in compact_decisions(source, all_floors=True):
             if row["floor"] > floor:
                 continue
             for visit in row["shops"]:
                 if visit.get("returned") is not True:
                     continue
+                inventory |= visit.get("inventory_cores") == ["第一类永动机"]
                 for receipt in visit.get("fusion_prompts", []):
                     if not isinstance(receipt, dict) or receipt.get("method") not in ("normal", "aggressive", "system"):
                         continue
@@ -1020,6 +1022,12 @@ def _restore_fusion_history(advisor, source, floor):
             for name in dict.fromkeys(observed):
                 if name in catalogue:
                     advisor.record_acquired_gift(name, source="fusion_resume")
+        if "第一类永动机" not in advisor.owned_gifts and floor >= 3:
+            from scripts.ops.mirror_inventory import previous_hourglass
+
+            if inventory or previous_hourglass(source, floor, Path(__file__).resolve().parents[2] / "recordings"):
+                advisor.record_acquired_gift("第一类永动机", source="inventory_resume")
+                logging.info("同局所持列表已核实第一类永动机，仅恢复观察，不补记合成")
     except (AttributeError, ImportError, KeyError, OSError, TypeError, ValueError) as exc:
         logging.warning("无法补全合成回执，保留已核实的饰品记录 %s", exc)
 

@@ -127,6 +127,9 @@ class DecisionLedger:
                 visit.update(exit=_balance(fields["amount"]), returned=True)
                 if visit.get("keyword_requests") and visit["exit"] is not None:
                     self.last_keyword_target = visit["keyword_requests"][-1]
+            elif action == "inventory_core":
+                if fields.get("gift") == "第一类永动机":
+                    visit["inventory_cores"] = ["第一类永动机"]
             elif action == "fusion_prompt":
                 # A prompt is not a debit or proof that the chosen recipe was produced.
                 prompt = {key: fields.get(key) for key in ("method", "recipe", "gift")}
@@ -398,7 +401,7 @@ def _compact(floors: list[dict], *, all_floors: bool = False) -> list[dict]:
                 visit = {k: shop[k] for k in ("entry", "exit", "returned", "unconfirmed")}
                 if shop.get("unconfirmed_actions"):
                     visit["unconfirmed_actions"] = shop["unconfirmed_actions"]
-                for key in ("free_refreshes", "free_keyword_refreshes", "keyword_requests", "empty_s1"):
+                for key in ("free_refreshes", "free_keyword_refreshes", "keyword_requests", "empty_s1", "inventory_cores"):
                     if shop.get(key):
                         visit[key] = shop[key]
                 if shop.get("fusion_prompts"):
