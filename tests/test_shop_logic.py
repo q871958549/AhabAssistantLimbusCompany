@@ -7,7 +7,7 @@ from types import ModuleType, SimpleNamespace
 
 import numpy as np
 import pytest
-from PIL import Image
+from PIL import Image, ImageDraw
 
 
 def _make_shelf_img(*, draw_arrow: bool, fill: int = 20) -> Image.Image:
@@ -7435,3 +7435,194 @@ def test_returned_recovery_uses_a_bounded_visible_shelf(monkeypatch, issue):
     monkeypatch.setattr(auto, "find_element", find)
     assert shop._recovery_shelf(offer, result) is (issue in ("normal", "delayed"))
     assert len(checks) == (1 if issue == "normal" else 2)
+
+
+@pytest.mark.parametrize("mode", ["noir15", "red5"])
+@pytest.mark.parametrize("source", ["primary", "secondary", "special", "first", "inventory"])
+def test_refused_gift_selection_never_upgrades_previous_card(monkeypatch, mode, source):
+    _, shop, auto, clicks, *_ = _load_in_shop(monkeypatch)
+    _managed_farm(shop, 15 if mode == "noir15" else 5, [])
+    if mode == "noir15":
+        shop.system, shop.second_system_select = "charge", "tremor"
+        shop.endless_rich_shop, shop.farm_hard = True, False
+    shop.first_gift_enhance = source != "first"
+    shop.shop_sell_list = []
+    auto.screenshot = Image.new("L", (2560, 1440), 195)
+    auto.find_map["mirror/shop/sort_button_assets.png"] = [(2220, 311)]
+    paths = {
+        "primary": f"level_IV_gifts/{shop.system}_level_IV.png",
+        "secondary": f"level_IV_gifts/{shop.second_system_select}_level_IV.png",
+        "first": f"enhance_gifts/big_{shop.system}.png",
+        "special": "must_purchase/piece_of_relationship.png",
+        "inventory": f"enhance_gifts/{shop.system}.png",
+    }
+    target = (1732, 695)
+    auto.find_map["mirror/shop/"+paths[source]] = [[(1790, 753)]] if source == "inventory" else [target]
+    calls = []
+    send = auto.mouse_click
+    monkeypatch.setattr(auto, "mouse_click", lambda x, y: send(x, y) and (x, y) != target)
+    monkeypatch.setattr(shop, "_get_cost", lambda *a, **kw: 570)
+    monkeypatch.setattr(shop, "ego_gift_to_power_up", lambda: calls.append(1) or False)
+    shop.enhance_gifts()
+    assert clicks[2:] == [target] and not calls
+    assert shop.enhance_gifts_list == []
+
+
+@pytest.mark.parametrize("case", [
+    "red", "noir", "other_floor", "unpaid", "same_capture", "same_post", "different_strip", "two_fields",
+    "uncertain", "gap", "prior_skip", "unknown_tier", "wrong_cost", "old_badge", "old_conflict", "stale_modal",
+    "no_card", "moved", "new_card", "dimmed", "overlap", "retired", "refused", "old_panel", "conflict",
+    "wrong_position", "bad_sort", "missing_price", "changed_quote", "wrong_balance", "same_preview",
+    "modal", "expired", "expired_after_click", "expired_after_price", "unconfirmed_next", "debit_shift",
+    "new_badge_gone", "maxed", "art_change", "double_badge", "prior_followup", "secondary_off", "old_price",
+    "changed_header", "overpriced", "weak_capture",
+])
+def test_single_balance_rechecks_only_one_distinct_visible_system_card(monkeypatch, tmp_path, case):
+    mod, shop, auto, clicks, _, scrolls = _load_in_shop(monkeypatch)
+    floor = 4 if case == "other_floor" else 5
+    book = _track_shop(shop, auto, tmp_path, 850)
+    book.record(1, "shop_close", amount=850)
+    _managed_farm(shop, floor, [])
+    shop.expert_advisor.decision_ledger = book
+    shop.first_gift_enhance = True
+    if case == "noir":
+        shop.system, shop.second_system_select = "charge", "tremor"
+    start = 580 if case == "wrong_cost" else 570
+    book.record(floor, "shop_open", amount=850)
+    book.record(floor, "party_heal", before=850, after=750, quote=100)
+    book.record(floor, "enhance", before=750, after=start, quote=750-start)
+    visit = book.floors[floor]["shops"][-1]
+    if case == "prior_followup":
+        visit["upgrade_followup"] = {"stage": "same_gift"}
+    if case == "secondary_off":
+        shop.second_system_action[3] = False
+    if case == "gap":
+        visit["entry"] += 1
+    if case == "prior_skip":
+        visit["upgrade_skip"] = {"reason": "quote"}
+    if case == "uncertain":
+        book.record(floor, "keyword_refresh", before=start, after=None, quote=50)
+
+    first, other, third = (1549, 695), (1732, 695), (1915, 695)
+
+    def tag(xy):
+        return xy[0]+58, xy[1]+58
+
+    power, confirm = (1609, 1171), (700, 840)
+    shelf, old, posted, still, button, new, offer = [Image.new("L", (2560, 1440), 190) for _ in range(7)]
+    for im in (posted, still, button):
+        # 1440p, 570 -> 520. A centred currency ring and a single three-digit field.
+        im.paste(18, (1800, 130, 2260, 280))
+        ImageDraw.Draw(im).ellipse((1954, 170, 2022, 238), outline=208, width=4)
+        for x in (2042, 2072, 2102):
+            im.paste(211, (x, 180, x+22, 232))
+        if case == "two_fields":
+            im.paste(203, (2163, 181, 2176, 231))
+    if case == "art_change":
+        button.paste(15, (1698, 666, 1760, 720))
+    if case == "weak_capture":
+        button = button.resize((1920, 1080))
+    if case == "changed_header":
+        for img in (still, button):
+            img.paste(15, (1950, 163, 2026, 246))
+    if case == "different_strip":
+        still.putpixel((2048, 216), 8)
+    if case == "same_post":
+        still = posted
+    if case == "same_capture":
+        button = still
+    if case == "same_preview":
+        offer = new
+    if case == "dimmed":
+        button.paste(4, (1656, 619, 1808, 771))
+    auto.screenshot = shelf
+    auto.screenshots_queue = [shelf.copy(), shelf, old.copy(), old, old.copy(), posted,
+                              still, button, new, offer, new.copy(), offer.copy()]
+    auto.find_map["mirror/shop/sort_button_assets.png"] = [(2200, 313)]
+    auto.find_map["mirror/shop/power_up_assets.png"] = [power]
+    prim, sec = shop.system, shop.second_system_select
+    auto.find_map[f"mirror/shop/enhance_gifts/{prim}.png"] = [[tag(first)]]
+    if case == "double_badge":
+        auto.find_map[f"mirror/shop/enhance_gifts/{prim}.png"] = [[tag(first), tag(other), tag(third)]]
+    visible = [tag(other), tag(third)]
+    if case in ("no_card", "moved", "new_card", "dimmed", "overlap"):
+        visible = [] if case == "no_card" else [tag((first[0]+18, 695) if case == "overlap" else other)]
+    auto.find_map[f"mirror/shop/enhance_gifts/{sec}.png"] = [
+        [] if case == "new_card" else visible, [tag(third)] if case == "moved" else visible]
+    now = [1.]
+    original_find, send = auto.find_element, auto.mouse_click
+
+    def find(name, **kwargs):
+        if name == "mirror/shop/power_up_confirm_assets.png":
+            if kwargs.get("take_screenshot"):
+                auto.take_screenshot()
+            if (case == "stale_modal" and auto.screenshot is button) or (case == "modal" and auto.screenshot is new):
+                return confirm
+            return confirm if clicks.count(power) > clicks.count(confirm) else None
+        if other in clicks and case == "bad_sort" and name.endswith("sort_button_assets.png"):
+            return None
+        if "/big_" in name:
+            selected = other in clicks
+            active = sec if selected and case != "old_panel" else prim
+            if (selected and case == "conflict") or (not selected and case == "old_conflict"):
+                return 545, 582
+            if not selected and case == "old_badge" or case == "new_badge_gone" and auto.screenshot is offer:
+                return None
+            if name.endswith("big_"+active+".png"):
+                return (1765, 738) if selected and case == "wrong_position" else (545, 582)
+            return None
+        return original_find(name, **kwargs)
+
+    def press(x, y):
+        send(x, y)
+        if (x, y) == other:
+            if case == "expired_after_click":
+                now[0] += 100.
+            if case == "retired":
+                book.record(floor, "shop_close", amount=520)
+                book.record(floor, "shop_open", amount=520)
+            if case == "debit_shift":
+                book.record(floor, "purchase", before=520, after=420)
+            return case != "refused"
+        return True
+
+    def header(im, **kw):
+        if other in clicks:
+            if case == "expired_after_price" and im is offer:
+                now[0] += 100.
+            if case == "overpriced":
+                return 520, 530
+            if case == "old_price":
+                return 570, 50
+            if case == "missing_price":
+                return 520, None
+            return (519 if case == "wrong_balance" else 520, 60 if case == "changed_quote" and im is new else 50)
+        if confirm in clicks:
+            if case == "expired":
+                now[0] += 100.
+            return 520, None
+        return start, start-520
+
+    monkeypatch.setattr(mod, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(auto, "find_element", find)
+    monkeypatch.setattr(auto, "mouse_click", press)
+    monkeypatch.setattr(shop, "_get_cost", lambda *a, **kw: 520 if confirm in clicks else start)
+    monkeypatch.setattr(mod, "_upgrade_header", header)
+    monkeypatch.setattr(mod, "_is_selected_gift_maxed", lambda: case == "maxed" and other in clicks)
+    monkeypatch.setattr(mod, "_upgrade_tier", lambda *a: None if case == "unknown_tier" else 1)
+    monkeypatch.setattr(mod, "_is_button_unaffordable", lambda *a, **kw: False)
+    monkeypatch.setattr(shop, "_upgrade_balance_after", lambda: (
+        (520 if case == "unconfirmed_next" else 470) if other in clicks else start if case == "unpaid" else 520, "read"))
+    shop.enhance_gifts()
+    inspect = case in ("red", "noir", "retired", "refused", "old_panel", "conflict", "wrong_position", "bad_sort",
+                       "missing_price", "changed_quote", "wrong_balance", "same_preview", "modal", "unconfirmed_next",
+                       "debit_shift", "new_badge_gone", "maxed", "expired_after_click", "expired_after_price",
+                       "overpriced", "old_price")
+    assert clicks[2:] == [first, power, confirm] + ([other] if inspect else []) + (
+        [power, confirm] if case in ("red", "noir", "unconfirmed_next") else [])
+    assert not scrolls and shop._upgrade_context is None
+    assert visit["unconfirmed"] == int(case in ("unpaid", "uncertain", "unconfirmed_next"))
+    if case in ("red", "noir"):
+        assert [d["after"] for d in visit["debits"]] == [750, 570, 520, 470]
+        assert visit["debits"][-1]["selection"] == dict(system=sec, tier=1, special=None)
+        assert visit["upgrade_followup"]["stage"] == "same_gift"

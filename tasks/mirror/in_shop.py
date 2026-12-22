@@ -5,6 +5,7 @@ import sqlite3
 import time
 from collections.abc import Iterator
 from functools import cache, cached_property
+from typing import NamedTuple
 
 import numpy as np
 from PIL import Image, ImageOps
@@ -1120,6 +1121,45 @@ def _delayed_upgrade_receipt(samples: list[tuple[str, Image.Image | None]], befo
     return balance
 
 
+class _FarmCardCheck(NamedTuple):
+    """One local check of a different system. No price or permission to pay is carried."""
+    visit: dict
+    debit: dict
+    frame: Image.Image
+
+
+def _single_upgrade_strip(first: Image.Image, button: Image.Image) -> bool:
+    """1440p, confirmed 570 -> 520. Require one centered field, not a clipped price pair."""
+    import cv2
+
+    if first is button or first.size != (2560, 1440) or button.size != first.size:
+        return False
+    box = (1800, 130, 2260, 280)
+    header = button.crop(box).convert("L")
+    if first.crop(box).convert("L") != header:
+        return False
+    ink = (np.asarray(header) >= 135).astype(np.uint8)
+    parts = sorted((int(x), int(y), int(w), int(h)) for x, y, w, h, area in
+                   cv2.connectedComponentsWithStats(ink)[2][1:] if area > 12)
+    # Ring at x=154, outer edges centered on x=239. Ignore its internal star only.
+    if not parts:
+        return False
+    x, y, w, h = parts[0]
+    if not (151 <= x <= 172 and 38 <= y <= 42 and 67 <= w <= 72 and 67 <= h <= 72):
+        return False
+    digits = [p for p in parts[1:] if p[0]+p[2] > x+w]
+    return (len(digits) == 3 and 15 <= digits[0][0]-x-w <= 22
+            and abs(x+digits[-1][0]+digits[-1][2]-478) <= 4
+            and all(abs(dy-50) <= 2 and 12 <= dw <= 25 and 49 <= dh <= 55 for _, dy, dw, dh in digits))
+
+
+def _detail_emblem(system: str, other: str) -> bool:
+    """The large icon belongs to the detail pane at (545, 582), never an inventory target."""
+    pos = auto.find_element(f"mirror/shop/enhance_gifts/big_{system}.png", model="clam")
+    return bool(pos and abs(pos[0]-545) <= 30 and abs(pos[1]-582) <= 30
+                and not auto.find_element(f"mirror/shop/enhance_gifts/big_{other}.png", model="clam"))
+
+
 def _upgrade_center(tag, scale):
     return tuple(round(p - 58 * scale) for p in tag)
 
@@ -1975,7 +2015,55 @@ class Shop:
         return (balance == paid and debits[-1].get("kind") == "enhance"
                 and debits[-1]["before"] == before and debits[-1].get("selection") == selection)
 
-    def ego_gift_to_power_up(self):
+    def _check_farm_debit(self, check: _FarmCardCheck) -> bool:
+        if self._decision_floor != 5 or not self._managed_farm() or self.shopping_strategy:
+            return False
+        ledger = getattr(self.expert_advisor, "decision_ledger", None)
+        visits = getattr(ledger, "floors", {}).get(5, {}).get("shops", [])
+        visit, debit, _ = check
+        return bool(visits and visits[-1] is visit and visit.get("returned") is False
+                    and visit.get("unconfirmed") == 0 and not visit.get("unconfirmed_actions")
+                    and not visit.get("upgrade_skip") and not visit.get("upgrade_blocked")
+                    and visit.get("debits") and visit["debits"][-1] is debit
+                    and debit.get("kind") == "enhance" and debit.get("cost") == 50
+                    and debit.get("selection") == dict(system=self.system, tier=1, special=None)
+                    and self._posted_shop_balance(visit) == debit.get("after")
+                    and type(debit.get("after")) is int and 100 <= debit["after"] <= 999)
+
+    def _other_farm_card(self, check: _FarmCardCheck, original: list, current: list,
+                         before: Image.Image) -> tuple[int, int] | None:
+        """Allow one already-visible alternative. Do not scroll past the verified inventory."""
+        frame = check.frame
+        if (frame is not auto.screenshot or before is frame or before.size != frame.size
+                or not self._check_farm_debit(check)
+                or not _detail_emblem(self.system, self.second_system_select)):
+            return None
+        for system, tags in current:
+            if system != self.second_system_select or (system, tags) not in original:
+                continue
+            tag = tags[0]
+            target = _upgrade_target(frame, tag, 1.)
+            if not target or any(abs(target[0]-x) < 152 and abs(target[1]-y) < 152
+                                 for x, y in self.enhance_gifts_list):
+                continue
+            x, y = target
+            # Same 152px tile, same tier and artwork. Do not infer identity after a reorder.
+            tile = (x-76, y-76, x+76, y+76)
+            if before.crop(tile) != frame.crop(tile):
+                return None
+            if _upgrade_tier(frame, tag, 1.) == 1:
+                return target
+        return None
+
+    def _new_farm_panel(self, check: _FarmCardCheck, frame: Image.Image) -> bool:
+        return (frame is not check.frame and frame is auto.screenshot and frame.size == (2560, 1440)
+                and self._check_farm_debit(check)
+                and bool(auto.find_element("mirror/shop/sort_button_assets.png", model="clam"))
+                and not auto.find_element("mirror/shop/power_up_confirm_assets.png", model="clam")
+                and _detail_emblem(self.second_system_select, self.system))
+
+    def ego_gift_to_power_up(self, *, check: _FarmCardCheck | None = None,
+                             deadline: float = 0.) -> bool | _FarmCardCheck:
         """Upgrade the currently selected gift at most twice (0 -> + -> ++), stopping cleanly on ++/dimmed/low Cost."""
         auto.model = "clam"
         scale = cfg.set_win_size / 1440
@@ -2001,12 +2089,25 @@ class Shop:
                 and not selection.get("special") and selection.get("tier") in (1, 2)
                 and getattr(advisor, "noir_push", False) is True):
             reserve = advisor.upgrade_route_reserve(self._decision_floor)
-        for pass_index in range(2):
+        if check is not None:
+            if time.monotonic() >= deadline or not self._check_farm_debit(check):
+                return False
+            verified_balance = check.debit["after"]
+        paid_frame = None
+        paid_visit = None
+        for pass_index in range(1 if check else 2):
             first = auto.take_screenshot()
             if first is None:
                 continue
             if _is_selected_gift_maxed():
                 return True
+
+            if check is not None:
+                if not self._new_farm_panel(check, first):
+                    return False
+                fresh_balance, fresh_price = _upgrade_header(first)
+                if fresh_balance != verified_balance or type(fresh_price) is not int or not 0 < fresh_price <= fresh_balance:
+                    return False
 
             btn_pos = None
             for _attempt in range(2):
@@ -2019,6 +2120,8 @@ class Shop:
             if not _is_region_enabled_bright(auto.screenshot, btn_pos, 90 * scale, 28 * scale, p95_threshold=145.0):
                 return True
 
+            if check is not None and (auto.screenshot is first or not self._new_farm_panel(check, auto.screenshot)):
+                return False
             upgrade_panel = auto.find_element("mirror/shop/sort_button_assets.png")
             if verified_balance is not None and (not upgrade_panel or auto.find_element(
                     "mirror/shop/power_up_confirm_assets.png", model="clam")):
@@ -2045,6 +2148,8 @@ class Shop:
                     cur_cost, expected = -1, None
             else:
                 cur_cost, expected = self._read_cost_quiet(report_health=False), None
+            if check is not None and (cur_cost, expected) != (fresh_balance, fresh_price):
+                return False
             if verified_balance is not None and (cur_cost != verified_balance or expected is None):
                 # A skipped quote is not a debit attempt. Never authorize this upgrade
                 # using the previous preview, and never count a reused frame twice.
@@ -2057,6 +2162,14 @@ class Shop:
                 log.warning(f"{'第二次' if paid_here else '下一件饰品的'}强化未提交，上次扣款后剩余 {verified_balance}，"
                             f"当前读数 {observed_balance if observed_balance >= 0 else '未知'}，"
                             f"本次报价 {observed_quote or '未知'}")
+                if (paid_here and paid_visit and paid_visit.get("debits") and cur_cost == verified_balance
+                        and expected is None and paid_frame is not None
+                        and paid_frame is not first and paid_frame is not auto.screenshot
+                        and selection == dict(system=self.system, tier=1, special=None)
+                        and _single_upgrade_strip(first, auto.screenshot)):
+                    option = _FarmCardCheck(paid_visit, paid_visit["debits"][-1], auto.screenshot)
+                    if self._check_farm_debit(option):
+                        return option
                 return False
             if (managed and upgrade_panel and callable(getattr(ledger, "record", None)) and self._decision_floor is not None
                     and (cur_cost < 0 or (self._managed_farm() and expected is None))):
@@ -2098,6 +2211,12 @@ class Shop:
                 log.warning(f"强化确认未提交，停止本次强化：{reason}")
                 return False
 
+            if check is not None and (time.monotonic() >= deadline or not self._check_farm_debit(check)):
+                return False
+            if check is None and self._managed_farm() and self._decision_floor == 5:
+                shops = getattr(ledger, "floors", {}).get(5, {}).get("shops", [])
+                if shops and not shops[-1].get("upgrade_followup"):
+                    paid_visit = shops[-1]
             pressed = auto.mouse_click(btn_pos[0], btn_pos[1])
             if managed and pressed is False:
                 return blocked("button_refused")
@@ -2178,6 +2297,7 @@ class Shop:
                 if expected is not None:
                     verified_balance = after_cost
                     paid_here = True
+                    paid_frame = auto.screenshot
                 log.info(f"饰品强化已扣款 {cur_cost - after_cost}，剩余 {after_cost}")
             if 0 <= after_cost < MIN_ENHANCE_COST:
                 return False
@@ -4800,11 +4920,13 @@ class Shop:
             self._finish_party_heal(pending_heal, offer_frame)
 
     def enhance_gifts(self):
-        def enhance_selected(system, tier=None, *, special=None):
+        def enhance_selected(system, tier=None, *, special=None, check=None):
             if self._decision_floor is None:
                 return self.ego_gift_to_power_up()
             self._upgrade_context = {"system": system, "tier": tier, "special": special}
             try:
+                if check is not None:
+                    return self.ego_gift_to_power_up(check=check, deadline=enhance_deadline)
                 return self.ego_gift_to_power_up()
             finally:
                 self._upgrade_context = None
@@ -4905,7 +5027,8 @@ class Shop:
                     if check_enhanced(level_IV) is False and not _card_has_max_badge(
                         auto.screenshot, level_IV, my_scale
                     ):
-                        auto.mouse_click(level_IV[0], level_IV[1])
+                        if auto.mouse_click(level_IV[0], level_IV[1]) is False:
+                            break
                         if enhance_selected(self.system, 4) is False:
                             break
                         self.enhance_gifts_list.append(level_IV)
@@ -4921,7 +5044,8 @@ class Shop:
                         if check_enhanced(level_IV_2) is False and not _card_has_max_badge(
                             auto.screenshot, level_IV_2, my_scale
                         ):
-                            auto.mouse_click(level_IV_2[0], level_IV_2[1])
+                            if auto.mouse_click(level_IV_2[0], level_IV_2[1]) is False:
+                                break
                             if enhance_selected(self.second_system_select, 4) is False:
                                 break
                             self.enhance_gifts_list.append(level_IV_2)
@@ -4934,7 +5058,8 @@ class Shop:
                     if check_enhanced(piece_pos) is False and not _is_enhance_card_unupgradable(
                         auto.screenshot, piece_pos, my_scale
                     ):
-                        auto.mouse_click(piece_pos[0], piece_pos[1])
+                        if auto.mouse_click(piece_pos[0], piece_pos[1]) is False:
+                            break
                         if enhance_selected(None, special="piece_of_relationship") is False:
                             break
                         self.enhance_gifts_list.append(piece_pos)
@@ -4963,7 +5088,8 @@ class Shop:
                         if check_enhanced(f_gift) is False and not _card_has_max_badge(
                             auto.screenshot, f_gift, my_scale
                         ):
-                            auto.mouse_click(f_gift[0], f_gift[1])
+                            if auto.mouse_click(f_gift[0], f_gift[1]) is False:
+                                break
                             if enhance_selected(self.system, special="opening") is False:
                                 break
                             self.enhance_gifts_list.append(f_gift)
@@ -5012,8 +5138,22 @@ class Shop:
                             next_gift = False
                             break
                         tier = _upgrade_tier(auto.screenshot, tag, my_scale) if self._decision_floor is not None else None
-                        auto.mouse_click(gift[0], gift[1])
-                        if enhance_selected(target_sys, tier) is False:
+                        before = auto.screenshot
+                        selected = auto.mouse_click(gift[0], gift[1])
+                        result = False if selected is False else enhance_selected(target_sys, tier)
+                        if isinstance(result, _FarmCardCheck):
+                            self.enhance_gifts_list.append(gift)
+                            if selected is True and not scrolled_down and time.monotonic() < enhance_deadline:
+                                visible = _farm_upgrade_choices(auto.screenshot, visible_groups(), my_scale)
+                                other = self._other_farm_card(result, groups, visible, before)
+                                if (other and time.monotonic() < enhance_deadline
+                                        and auto.mouse_click(*other) is True):
+                                    enhance_selected(self.second_system_select, 1, check=result)
+                            # The new panel gets at most one fresh quote. Never retry either position.
+                            cost_exhausted = True
+                            next_gift = False
+                            break
+                        if result is False:
                             cost_exhausted = True
                             next_gift = False
                             break
