@@ -68,6 +68,14 @@ def keyword_order(observed: list[str], *, noir: bool = False) -> tuple[str, str]
 def refresh_order(observed: list[str], floor: int | None, previous: str | None, *, noir: bool = False) -> tuple[str, str]:
     """Rotate the first roll across short visits, without reordering visible purchases."""
     view = core_progress(observed, include_alternative=True, noir=noir)
+    # In the Green Forest run the shop finished T-5 at F10,
+    # but the next five single rolls stayed on Charge.
+    # An empty T-1 shopping list is not a receipt.
+    # Rotate only a verified previous target, leaving the shelf order intact.
+    if (noir and type(floor) is int and 11 <= floor <= 15 and previous in ("charge", "tremor")
+            and view["暴雨"]["seen"] and view[CHARGE_ALTERNATIVE]["seen"]
+            and not view["第一类永动机"]["unseen"]):
+        return ("tremor", "charge") if previous == "charge" else ("charge", "tremor")
     if (type(floor) is not int or not 1 <= floor <= 15
             or any(len(view[name]["unseen"]) < 2 for name in (NOIR_CORES if noir else CORE_NAMES))
             or (CHARGE_ALTERNATIVE in _recipes() and len(view[CHARGE_ALTERNATIVE]["unseen"]) == 1)):

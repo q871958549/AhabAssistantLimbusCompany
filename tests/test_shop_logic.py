@@ -5623,3 +5623,81 @@ def test_inventory_observation_does_not_credit_a_fusion_or_send_input(monkeypatc
                           owned_gifts=gifts), rows)["core_gifts"]["第一类永动机"]
     assert result["receipts"] == 0 and result.get("inventory_checks", 0) == int(ok)
     assert not clicks and not other and not auto.screenshots_queue
+
+
+@pytest.mark.parametrize("floor,previous,extra,expected", [
+    (10, "charge", ["第五类永动机"], "charge"),
+    (11, "charge", ["第五类永动机"], "tremor"),
+    (14, "charge", ["第五类永动机+", "第一类永动机"], "tremor"),
+    (15, "charge", ["第五类永动机", "震颤耦合"], "tremor"),
+    (15, "tremor", ["第五类永动机"], "charge"),
+    (15, None, ["第五类永动机"], "charge"),
+    (15, "bleed", ["第五类永动机"], "charge"),
+    (15, "charge", ["避雷针", "简历"], "charge"),
+    (15, "charge", ["简历", "绝缘子", "避雷针"], "charge"),
+    (16, "charge", ["第五类永动机"], "charge"),
+    (None, "charge", ["第五类永动机"], "charge"),
+])
+def test_noir_deep_roll_keeps_purchase_and_receipt_priority(floor, previous, extra, expected):
+    from module.expert.gift_routes import core_progress, keyword_order, refresh_order
+
+    seen = ["暴雨", "护腕", "1B型八角螺栓", "物理屏蔽力场", *extra]
+    before = seen.copy()
+    assert refresh_order(seen, floor, previous, noir=True) == (expected, "charge" if expected == "tremor" else "tremor")
+    assert keyword_order(seen, noir=True) == ("charge", "tremor")
+    assert seen == before
+    assert core_progress(seen, noir=True)["第一类永动机"]["seen"] == ("第一类永动机" in extra)
+    # Missing force field or Downpour must retain the existing recipe route.
+    for exclude in ("物理屏蔽力场", "暴雨"):
+        pending = [g for g in seen if g not in (exclude, "第一类永动机")]
+        assert refresh_order(pending, floor, previous, noir=True) == keyword_order(pending, noir=True)
+
+
+@pytest.mark.parametrize("condition,expected", [
+    ("verified", "tremor"), ("uncertain", "charge"), ("open", "charge"), ("unknown_balance", "charge"),
+    ("special", "charge"), ("other_floor", "tremor"), ("stale", None), ("unpaid", None),
+])
+def test_noir_final_shop_uses_one_existing_roll_and_only_closed_receipts(monkeypatch, tmp_path, condition, expected):
+    mod, shop, auto, clicks, actions, _ = _load_in_shop(monkeypatch)
+    book = _track_shop(shop, auto, tmp_path, 1426)
+    book.record(1, "shop_close", amount=1426)
+    book.record(14, "shop_open", amount=1426)
+    book.record(14, "keyword_refresh", before=1426, after=1426, quote=0, shelf_changed=condition != "uncertain",
+                selection={"requested_system": "charge"})
+    if condition != "open":
+        book.record(14, "shop_close", amount=None if condition == "unknown_balance" else 219)
+    book.record(15, "shop_open", amount=1225)
+    shop._decision_floor = 15
+    shop.system, shop.second_system_select, shop.second_system_setting = "charge", "tremor", 1
+    shop.endless_rich_shop = True
+    shop.expert_advisor.owned_gifts = ["第一类永动机", "暴雨", "第五类永动机", "震颤耦合"]
+    if condition in ("special", "other_floor"):
+        shop.expert_advisor.confirmed_pack = (15 if condition == "special" else 14, "WARP快车谋杀案复刻")
+    shop.max_keyword_refresh, shop.max_normal_refresh = 1, 2
+    shop.skill_replacement = False
+    auto.screenshot = _make_shelf_img(draw_arrow=False, fill=210)
+    auto.find_map["mirror/shop/refresh_keyword_assets.png"] = [(800, 100)]
+    for target in ("charge", "tremor"):
+        asset = f"mirror/shop/keyword/keyword_{target}.png"
+        auto.find_map[asset] = [(500, 250)]
+        auto.click_map[asset] = [True]
+    confirm = "mirror/shop/refresh_keyword_confirm_assets.png"
+    auto.click_map[confirm] = [True]
+    monkeypatch.setattr(mod, "_refresh_quote", lambda *a: 120 if condition == "unpaid" else 0)
+    monkeypatch.setattr(shop, "_get_cost", lambda **kw: 1125)
+    monkeypatch.setattr(shop, "_visible_shelf_balance", lambda: 1125)
+
+    def refresh():
+        if confirm in actions and condition != "stale":
+            auto.screenshot = auto.screenshot.copy()
+            auto.screenshot.paste((70, 40, 20), (480, 180, 860, 280))
+        return True
+
+    monkeypatch.setattr(mod, "retry", refresh)
+    shop.buy_gifts()
+    visit = book.floors[15]["shops"][0]
+    assert len(clicks) == actions.count(confirm) == 1
+    assert visit.get("keyword_requests", []) == ([expected] if expected else [])
+    assert visit.get("free_keyword_refreshes", 0) == int(expected is not None)
+    assert not visit["debits"]
+    assert visit["unconfirmed"] == int(expected is None)
