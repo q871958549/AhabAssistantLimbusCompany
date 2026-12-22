@@ -173,6 +173,21 @@ class BattleObservations:
         self.rows.append(row)
         return row
 
+    def reassigned(self, attempt: int, turn_log: dict, departed: bool) -> None:
+        """A rebuilt chain never proves the original skill was used."""
+        if not self.rows or turn_log.get("retry_assignment") is not True:
+            return
+        row = self.rows[-1]
+        marker = row.get("marker")
+        if (not marker or row.get("attempt") != attempt or row.get("departed") is not False
+                or turn_log.get("wave") != f"{marker[0]}/{marker[1]}" or turn_log.get("game_turn") != str(marker[2])
+                or type(turn_log.get("submit_key_attempted")) is not bool):
+            return
+        tries = row.setdefault("reassignments", [])
+        if len(tries) < 3 and not any(item["departed"] for item in tries):
+            key = turn_log["submit_key_attempted"]
+            tries.append(dict(key=key, departed=key and departed is True))
+
     def support(self, x, diag, healing):
         if self.last and diag.get("target_x") is not None:
             self.last[0]["support"] = dict(x=x, healing=healing, title=diag.get("selected_title"),
@@ -214,6 +229,15 @@ def summarize_clashes(events):
             if marker and (key := (row["attempt"], *marker)) not in seen:
                 seen.add(key)
                 counts["boards"] += 1
+                retries = row.get("reassignments")
+                if (row.get("departed") is False and isinstance(retries, list) and 1 <= len(retries) <= 3
+                        and all(isinstance(item, dict) and type(item.get("key")) is bool
+                                and type(item.get("departed")) is bool and (not item["departed"] or item["key"])
+                                for item in retries) and not any(item["departed"] for item in retries[:-1])):
+                    counts["reassigned"] = counts.get("reassigned", 0) + len(retries)
+                    for field in ("key", "departed"):
+                        k = "reassigned_keys" if field == "key" else "reassigned_departed"
+                        counts[k] = counts.get(k, 0) + sum(item[field] for item in retries)
                 count_followup(counts, row, rows[idx+1] if idx+1 < len(rows) else None)
                 for field in ("slots", "bad", "hopeless", "switched"):
                     counts[field] += row.get(field, 0)

@@ -443,10 +443,18 @@ def analyze(summary: dict, decisions: list[dict], *, settlement: dict | None = N
                 info["inventory_checks"] = checks_seen
                 notes.append(f"所持饰品列表中核实{name} {checks_seen} 次，不增加合成计数。")
         notes.append("本段合成回执按实际产物计数，素材记录和配方选择均不能证明合成或战斗触发。")
+    from scripts.ops.mirror_endurance import continues_after_event
+
+    continuations = sum(continues_after_event(a, b) for a, b in zip(events, events[1:]))
+    if continuations:
+        notes.append(f"高层首领遇到战中事件后接续 {continuations} 次，沿用原战斗剩余时限。分段计时不代表新增战斗。")
     clashes = summarize_clashes(events)
     if clashes:
         notes.append(f"高层 {clashes['boards']} 个已核回合，初判劣势 {clashes['bad']}/{clashes['slots']} 槽，"
                      f"含绝对劣势 {clashes['hopeless']} 槽。换招后两帧转好 {clashes['switched']} 槽。")
+        if clashes.get("reassigned"):
+            notes.append(f"同回合重新指派 {clashes['reassigned']} 次，尝试按键 {clashes['reassigned_keys']} 次，"
+                         f"核实离开选牌 {clashes['reassigned_departed']} 次。未追加回合或原技能施放次数。")
         if clashes.get("risk_pairs"):
             kinds = "、".join(f"{name} {clashes['risk_'+key+'_lower']}/{clashes['risk_'+key]}"
                              for key, name in (("switch", "换招"), ("guard", "请求守备"),
@@ -500,6 +508,7 @@ def analyze(summary: dict, decisions: list[dict], *, settlement: dict | None = N
         **({"settlement_timing": settlement} if settlement else {}),
         "slowest_battle": slowest,
         "battle_samples": len(events),
+        **({"event_continuations": continuations} if continuations else {}),
         **({"battle_sample_sec": round(sum(durations), 2)} if timed else {}),
         "battle_observations": {
             k: telemetry.get(k) for k in ("defeats", "roster_reads", "roster_samples", "casualty_samples")

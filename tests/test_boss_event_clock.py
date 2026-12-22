@@ -1,0 +1,289 @@
+"""Join an unfinished boss across an event only with two adjacent HUD turns."""
+
+from types import SimpleNamespace
+
+import pytest
+
+from scripts.ops import run_mirror_cycle as cycle
+
+
+def _fight(monkeypatch, tmp_path, case="ok", *, floor=13):
+    clock = [1000.0]
+    monkeypatch.setattr(cycle, "time", SimpleNamespace(time=lambda: clock[0]))
+    beat = cycle.ProgressHeartbeat(tmp_path / "progress.json", now=clock[0])
+    route = dict(path=["boss"], enter_clicked=True)
+    profile = dict(
+        pack_exit=dict(title="永劫的锁", left_screen=True),
+        packs=[dict(candidate="永劫的锁", refresh=False)],
+        routes=[route],
+    )
+    ledger = SimpleNamespace(floors={floor: profile})
+    advisor = SimpleNamespace(decision_ledger=ledger)
+    mir = SimpleNamespace(
+        floor=floor,
+        hard_mode=True,
+        endless_mode=case != "farm",
+        expert_advisor=advisor,
+        progress_heartbeat=beat,
+        battle_total_time=0,
+        _save_forensic_screenshot=lambda: None,
+    )
+    entries = []
+    events = []
+
+    def fight():
+        task = mir._battle_budget
+        entries.append(task)
+        if len(entries) == 1:
+            task.observe("1/3", "4", 1010, visible=7)
+            task.observe("1/3", "5", 1260, visible=7)
+            if case == "jump":
+                task.observe("1/3", "25", 1262)
+            if case == "defeat":
+                task.defeat_confirmed = True
+            if case == "exit":
+                task.exit_scene = "mirror_map"
+            if case == "retry":
+                task.expect_retry()
+            if case == "stalled":
+                mir._last_battle_stalled = True
+            beat.record_turn_progress(
+                "extreme_battle", floor=floor, turn=5, now=1263, action="observed wave=1/3 game_turn=5"
+            )
+            clock[0] += 333
+            mir.battle_total_time += 329
+            return
+        mir._last_battle_stalled = False
+        if len(entries) == 2:
+            if case == "blind":
+                task.observe("", "6", clock[0] + 1)
+            wave = {"total": "1/4", "other_wave": "3/3", "next": "2/3"}.get(case, "1/3")
+            number = {"unchanged": "5", "gap": "7", "reset": "1"}.get(case, "6")
+            task.observe(wave, number, clock[0] + 2, visible=7)
+            if case == "unchanged":
+                task.observe(wave, "6", clock[0] + 3, visible=7)
+            beat.record_turn_progress("extreme_battle", floor=mir.floor, turn=1, now=clock[0] + 3)
+            clock[0] += 66
+            mir.battle_total_time += 62
+        else:
+            task.observe("1/3", "7", clock[0] + 1, visible=7)
+            clock[0] += 75
+            mir.battle_total_time += 75
+
+    def between():
+        beat.mark_progress("extreme_battle", floor=mir.floor, now=clock[0], duration_sec=330)
+        clock[0] += 4
+        if case == "extra":
+            beat.mark_progress("search_road", floor=floor, now=clock[0])
+        if case == "changed":
+            profile["routes"].append(dict(route))
+        if case == "pack":
+            profile["pack_exit"]["title"] = "其他"
+        if case == "shop":
+            route["path"] = ["shop"]
+        if case == "unclicked":
+            route["enter_clicked"] = False
+        if case == "late":
+            clock[0] += 205
+        if case != "direct":
+            beat.mark_progress("shop" if case == "different" else "event", floor=mir.floor, now=clock[0])
+        if case == "floor":
+            mir.floor = floor + 1
+        if case == "event_floor":
+            beat.transitions[-1]["floor"] = floor + 1
+        beat.touch("extreme_battle", floor=mir.floor, now=clock[0])
+
+    mir._fight = fight
+    cycle.watch_battles(mir, events)
+    mir._fight()
+    between()
+    mir._fight()
+    return mir, events, entries, between
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "ok",
+        "next",
+        "different",
+        "direct",
+        "extra",
+        "exit",
+        "defeat",
+        "stalled",
+        "retry",
+        "jump",
+        "total",
+        "gap",
+        "other_wave",
+        "unchanged",
+        "reset",
+        "floor",
+        "event_floor",
+        "pack",
+        "changed",
+        "shop",
+        "unclicked",
+        "farm",
+        "late",
+        "blind",
+    ],
+)
+def test_event_only_spends_prior_clock_for_immediately_continuing_boss(monkeypatch, tmp_path, case):
+    mir, events, entries, _ = _fight(monkeypatch, tmp_path, case)
+    ok = case in ("ok", "next")
+    before, after = events
+    assert before["hard_limit_remaining_sec"] == 1467
+    assert after["hard_limit_remaining_sec"] == (1401 if ok else 1734)
+    assert after["battle_restarts"] == 0 and after["verified_advances"] == int(case == "unchanged")
+    assert after.get("after_battle_event") == ([1, 3, 5] if ok else None)
+    assert mir.battle_total_time == 391
+    assert entries[0] is not entries[1]
+    if ok:
+        assert [r["first_turn"] for r in after["wave_rosters"]] == [6]
+        assert entries[-1].started == 1004
+        with pytest.raises(cycle.BattleDeadlineReached):
+            entries[-1].check(1337, 1800, 2804)
+
+
+def test_two_events_cannot_reset_the_budget_or_share_casualties(monkeypatch, tmp_path):
+    mir, events, entries, between = _fight(monkeypatch, tmp_path)
+    between()
+    mir._fight()
+    assert events[2]["after_battle_event"] == [1, 3, 6]
+    assert [e["hard_limit_remaining_sec"] for e in events] == [1467, 1401, 1326]
+    assert mir.battle_total_time == 466 and len(entries) == 3
+    assert events[2]["verified_advances"] == 0 and not events[2].get("last_restart_from")
+    assert [r["first_turn"] for r in events[2]["wave_rosters"]] == [7]
+
+
+@pytest.mark.parametrize(
+    "response", ["left", "blocked", "unclear", "old", "mask", "next", "different_attempt", "stale", "twice"]
+)
+def test_reassignment_is_not_another_turn_or_a_second_heal(response):
+    from module.expert.battle_telemetry import BattleObservations, summarize_clashes
+    from scripts.ops.mirror_report import analyze
+
+    rows = []
+    obs = BattleObservations(rows, None)
+    row = obs.start((1, 3, 5), 0, [dict(cx=1100.0, verdict="绝对劣势")], [{}], {})
+    obs.support(1100.0, dict(target_x=555, confirmed=True, selected_title="液囊"), True)
+    obs.finish(row, dict(submit_key_attempted=True, support_badge=True), response == "old", [])
+    log = dict(retry_assignment=True, wave="1/3", game_turn="5", submit_key_attempted=response != "blocked")
+    if response == "mask":
+        log["wave"] = ""
+    if response == "next":
+        log["game_turn"] = "6"
+    if response == "stale":
+        log["retry_assignment"] = False
+    if response == "twice":
+        obs.reassigned(0, log, False)
+    obs.reassigned(int(response == "different_attempt"), log, response in ("left", "twice"))
+    data = dict(floor=13, clash_observations=rows)
+    tally = summarize_clashes([data])
+    assert tally["boards"] == tally["slots"] == tally["hopeless"] == tally["support_loaded"] == 1
+    assert tally["support_departed"] == int(response == "old")
+    assert (row["key"], row["departed"]) == (True, response == "old")
+    if response in ("old", "mask", "next", "different_attempt", "stale"):
+        assert "reassignments" not in row and not tally.get("reassigned")
+        return
+    assert tally["reassigned"] == 1 + int(response == "twice")
+    assert tally["reassigned_keys"] == tally["reassigned"] - int(response == "blocked")
+    assert tally["reassigned_departed"] == int(response in ("left", "twice"))
+    report = analyze(dict(mode="endless_15f", team=3, battle_events=[data]), [])
+    assert any("重新指派" in note for note in report["review"])
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "ok",
+        "changed_origin",
+        "next_hud",
+        "duplicate_scene",
+        "prior_unverified",
+        "other_floor",
+        "no_event",
+        "first_marker",
+        "reset",
+        "exit",
+        "stale",
+        "wrong_order",
+        "corrupt",
+        "count",
+    ],
+)
+def test_event_clock_late_cutoff_is_only_for_one_verified_fight(monkeypatch, tmp_path, fault):
+    from scripts.ops.mirror_endurance import boss_cutoff_budget
+    from scripts.ops.mirror_report import analyze
+
+    mir, events, entries, between = _fight(monkeypatch, tmp_path, floor=14)
+    before, after = events
+    after.update(
+        elapsed_sec=130.0,
+        hard_limit_remaining_sec=1337.0,
+        last_wave_turn=[2, 3, 8],
+        verified_advances=2,
+        last_advance_age_sec=10,
+        attempt_advances=2,
+        interrupted_by="cycle_timeout",
+        recent_wave_turns=[[1, 3, 6], [1, 3, 7], [2, 3, 8]],
+    )
+    row = dict(
+        floor=14,
+        last_pack=dict(candidate="永劫的锁", refresh=False),
+        pack_exit=dict(title="永劫的锁", left_screen=True),
+        last_route=dict(enter_clicked=True, path=["boss"]),
+        fallbacks=0,
+        shops=[],
+    )
+    summary = dict(
+        team=3,
+        formation_number=3,
+        entry_starlight=1116,
+        modules_before=50,
+        modules_after=None,
+        mode="endless_15f",
+        gift_systems=["charge", "tremor"],
+        max_floor=14,
+        start_floor=0,
+        starlight_preset="full_3",
+        battle_events=events,
+        floor_decisions=[row],
+        outcome="timeout",
+    )
+    if fault == "next_hud":
+        after["recent_wave_turns"][0] = [2, 3, 6]
+    if fault == "duplicate_scene":
+        after["recent_wave_turns"] = []
+    if fault == "prior_unverified":
+        before["recent_wave_turns"].append([1, 3, 9])
+    if fault == "changed_origin":
+        after["after_battle_event"] = [1, 3, 4]
+    if fault == "other_floor":
+        before["floor"] = 13
+    if fault == "no_event":
+        after.pop("after_battle_event")
+    if fault == "first_marker":
+        after["event_first_turn"] = [1, 3, 7]
+    if fault == "reset":
+        after["hard_limit_remaining_sec"] = 1670.0
+    if fault == "exit":
+        before["exit_scene"] = "mirror_map"
+    if fault == "stale":
+        before["deadline_reached"] = True
+    if fault == "wrong_order":
+        before["last_wave_turn"] = [2, 3, 5]
+    if fault == "corrupt":
+        before["elapsed_sec"] = 1800
+    if fault == "count":
+        before["battle_restarts"] = 1
+    assert boss_cutoff_budget(summary) == (1337 if fault == "ok" else None)
+    report = analyze(summary, [row])
+    assert report["battle_samples"] == 2
+    if fault == "ok":
+        assert report["event_continuations"] == 1
+        assert any("战中事件" in msg for msg in report["review"])
+    else:
+        assert not report.get("event_continuations")

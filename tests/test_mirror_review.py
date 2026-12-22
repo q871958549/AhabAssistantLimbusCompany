@@ -4496,3 +4496,33 @@ def test_noir_clash_link_review_requires_original_and_departure():
     counts = result["high_floor_clashes"]
     assert counts["link_checks"]==7 and counts["links_kept"]==6 and counts["kept_departed"]==1
     assert any("保留原连线 6/7" in text and "选牌 1 次" in text for text in result["review"])
+
+
+@pytest.mark.parametrize("key,leave", [(True, True), (True, False), (False, False)])
+def test_high_floor_rebuild_preserves_first_submission_result(tracked_extreme, monkeypatch, key, leave):
+    eb = tracked_extreme.eb
+    phases = iter(["select", "select", "victory"])
+    slot = dict(col_idx=0, cx=1368.6, owner_portrait_cx=1368.6, is_portrait=True, ribbon_x=1424.6)
+    monkeypatch.setattr(eb, "_detect_screen_phase", lambda *a, **kw: next(phases))
+    monkeypatch.setattr(eb, "_read_wave_turn", lambda *_: ("1/3", "5"))
+    monkeypatch.setattr(eb, "detect_battle_columns_bgr", lambda *_: [slot])
+    monkeypatch.setattr(eb, "_classify_ribbon_at_cx_bgr", lambda *a, **kw: "favorable")
+    monkeypatch.setattr(eb, "read_column_vitals_bgr", lambda *_: (314, 45))
+    monkeypatch.setattr(eb, "_click_winrate_and_start", lambda *a, **kw: True)
+    monkeypatch.setattr(eb, "_manual_chain_ready", lambda *a: key)
+    calls = []
+
+    def submit(*args, turn_log, **kw):
+        calls.append(kw["same_turn_streak"])
+        turn_log["submit_key_attempted"] = True
+        return len(calls) == 2 and leave
+
+    monkeypatch.setattr(eb, "_submit_battle_turn", submit)
+    budget = cycle.BattleTimeBudget(tracked_extreme.clock.time())
+    result = eb.run_extreme_battle(13, config=eb.ExtremeBattleConfig(enable_post_p_tactics=False), turn_budget=budget)
+    assert len(calls) == 1 + int(key)
+    assert result.turn_logs[-1]["retry_assignment"] and result.turn_logs[-1]["submit_departed"] is leave
+    assert budget.advances == 0 and budget.restarts == 0
+    [row] = budget.clash_observations
+    assert row["key"] and not row["departed"]
+    assert row["reassignments"] == [dict(key=key, departed=leave)]

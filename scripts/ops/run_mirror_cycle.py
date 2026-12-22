@@ -135,15 +135,42 @@ def repeated_stall(events: list[dict[str, Any]]) -> bool:
     )
 
 
+def _active_boss_node(mirror: Any) -> tuple | None:
+    """Use the actual entered boss node, never the selected pack alone."""
+    from scripts.ops.mirror_decisions import _boss_pack
+
+    floor = getattr(mirror, "floor", None)
+    if (type(floor) is not int or not 11 <= floor <= 15 or not getattr(mirror, "endless_mode", False)
+            or not getattr(mirror, "hard_mode", False)):
+        return None
+    ledger = getattr(getattr(mirror, "expert_advisor", None), "decision_ledger", None)
+    row = getattr(ledger, "floors", {}).get(floor)
+    if not isinstance(row, dict) or not (title := _boss_pack(row)):
+        return None
+    return floor, title, row["routes"][-1]
+
+
+def _same_event_return(heartbeat: Any, last_seq: int, old: tuple, node: tuple | None) -> bool:
+    """The controller went directly from this boss to one event and back."""
+    if not node or node[:2] != old[:2] or node[2] is not old[2] or heartbeat.progress_seq != last_seq + 2:
+        return False
+    last = list(getattr(heartbeat, "transitions", ()))[-2:]
+    return len(last) == 2 and all(
+        item.get("scene") == scene and item.get("seq") == last_seq + i and item.get("floor") == node[0]
+        for i, (item, scene) in enumerate(zip(last, ("extreme_battle", "event")), 1)
+    )
+
+
 def watch_battles(mirror: Any, events: list[dict[str, Any]], *, on_record=None, retry_remaining=None) -> None:
     """Count one dispatch including any fallback as a single battle."""
     from tasks.mirror.hollow_farm import TrialStopped
 
     fight = mirror._fight
     interrupted_fight = None
+    unfinished_boss = None
 
     def watched_fight():
-        nonlocal interrupted_fight
+        nonlocal interrupted_fight, unfinished_boss
         settlement_pending = getattr(mirror, "_request_forfeit_settle", False)
         before = mirror.battle_total_time
         before_seq = mirror.progress_heartbeat.progress_seq
@@ -159,6 +186,12 @@ def watch_battles(mirror: Any, events: list[dict[str, Any]], *, on_record=None, 
             mirror._consecutive_battle_stalls = 0
         mirror._battle_budget = budget
         heartbeat = mirror.progress_heartbeat
+        node = _active_boss_node(mirror)
+        if unfinished_boss:
+            prior, ended, seq, old = unfinished_boss
+            unfinished_boss = None
+            if _same_event_return(heartbeat, seq, old, node):
+                budget.expect_event_return(prior, ended)
         if interrupted_fight:
             floor, seq, previous = interrupted_fight
             interrupted_fight = None
@@ -219,13 +252,16 @@ def watch_battles(mirror: Any, events: list[dict[str, Any]], *, on_record=None, 
         trial = getattr(mirror, "farm_strategy", None)
         opening = trial.opening_for(budget) if trial else None
         interruption = "hollow_unverified" if isinstance(dispatch_error, TrialStopped) else "cycle_timeout"
+        ended = time.time()
+        if node and not (stalled or confirmed or defeat or dispatch_error or settlement_pending):
+            unfinished_boss = budget, ended, heartbeat.progress_seq, node
         events.append({
             "floor": int(mirror.floor or 0),
             "elapsed_sec": round(elapsed, 2),
             **({"farm_opening": opening} if opening else {}),
             **({"clash_observations": budget.clash_observations} if budget.clash_observations else {}),
             "progress_updates": updates,
-            **budget.evidence(time.time()),
+            **budget.evidence(ended),
             "recent_wave_turns": budget.recent_markers,
             "wave_resyncs": budget.resyncs,
             "deadline_reached": budget.expired,

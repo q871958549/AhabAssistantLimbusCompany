@@ -4458,6 +4458,8 @@ def run_extreme_battle(
             before = observed_turns.advances
             visible = count_fielded_portraits(frame) if turn_budget is not None else None
             observed_turns.observe(wave_str, game_turn_str, evidence_clock(), visible=visible)
+            if getattr(observed_turns, "after_battle_event", None):
+                check_deadline()
             if observed_turns.advances > before:
                 submit_failed_streak = 0
                 # The previous turn already advanced, even if the next input
@@ -4727,6 +4729,11 @@ def run_extreme_battle(
                     scale, same_turn_streak=eff_streak, rescue_turn=(wave_str, game_turn_str),
                     turn_log=summary.turn_logs[-1],
                 )
+            if retry_assignment:
+                rebuilt = summary.turn_logs[-1]
+                rebuilt["submit_departed"] = rebuilt.get("submit_key_attempted") is True and submitted_fast is True
+                if observer is not None:
+                    observer.reassigned(observed_turns.restarts, rebuilt, submitted_fast)
             if submitted_fast is False:
                 submit_failed_streak += 1
                 _log_unfinished_chain(summary, turn, submit_failed_streak, game_turn_str)

@@ -29,6 +29,35 @@ def _active_limit(events: list, floor: int) -> float | None:
     return remaining if remaining > 0 else None
 
 
+def continues_after_event(before: dict, after: dict) -> bool:
+    """Validate an explicit live link. Old rows without a link remain separate."""
+    from module.expert.progress_watchdog import BATTLE_HARD_LIMIT_SEC
+    from scripts.ops.mirror_report import valid_marker
+    from scripts.ops.mirror_review import _valid_battle_budget
+
+    previous, start = after.get("after_battle_event"), after.get("event_first_turn")
+    floor = before.get("floor")
+    history, recent = before.get("recent_wave_turns"), after.get("recent_wave_turns")
+    if (not isinstance(history, list) or not history or not valid_marker(history[-1])
+            or not isinstance(recent, list) or not 1 <= len(recent) <= 12 or not valid_marker(recent[0])):
+        return False
+    if (not valid_marker(previous) or not valid_marker(start) or type(floor) is not int
+            or not 11 <= floor <= 15 or after.get("floor") != floor
+            or not valid_marker(before.get("last_wave_turn")) or tuple(previous) != tuple(before["last_wave_turn"])
+            or tuple(history[-1]) != tuple(previous) or (len(recent) < 12 and tuple(recent[0]) != tuple(start))
+            or previous[0] >= previous[1] or start[0] not in (previous[0], previous[0] + 1)
+            or start[1] != previous[1] or start[2] != previous[2] + 1
+            or before.get("stalled") is not False or before.get("battle_restarts") != 0
+            or before.get("exit_scene") or before.get("interrupted_by") or before.get("loss_requested")
+            or before.get("outcome") or not _valid_battle_budget(before) or not _valid_battle_budget(after)):
+        return False
+    left, end = before.get("hard_limit_remaining_sec"), after.get("hard_limit_remaining_sec")
+    prior, duration = before.get("elapsed_sec"), after.get("elapsed_sec")
+    return (all(type(n) in (int, float) and 0 < n <= BATTLE_HARD_LIMIT_SEC for n in (left, prior, duration))
+            and type(end) in (int, float) and 0 <= end < left
+            and prior + left <= BATTLE_HARD_LIMIT_SEC + .1 and duration + end <= left + .1)
+
+
 def boss_cutoff_budget(summary: dict) -> float | None:
     """Preserve only a verified first F14 boss or an eligible F15 encounter."""
     from module.expert.progress_watchdog import BATTLE_HARD_LIMIT_SEC
@@ -54,16 +83,22 @@ def boss_cutoff_budget(summary: dict) -> float | None:
         return None
     route = rows[-1].get("last_route")
     if (not isinstance(route, dict) or route.get("path") != ["boss"] or route.get("enter_clicked") is not True
-            or not isinstance(events, list) or not events or any(not isinstance(e, dict) for e in events)
-            or any(e.get("floor") == floor for e in events[:-1])):
+            or not isinstance(events, list) or not events or any(not isinstance(e, dict) for e in events)):
+        return None
+    # A second dispatch is not a new fight only with an unbroken,
+    # explicit event chain. Never give the last segment a fresh allowance.
+    first = next((i for i, event in enumerate(events) if event.get("floor") == floor), len(events) - 1)
+    if (events[first].get("after_battle_event") is not None
+            or any(not continues_after_event(a, b) for a, b in zip(events[first:], events[first + 1:]))):
         return None
     last = events[-1]
     remaining = _active_limit(events, floor)
     elapsed = last.get("elapsed_sec")
-    # First dispatch, no prior retry. Both counters were rounded to hundredths.
+    allowance = events[-2]["hard_limit_remaining_sec"] if first < len(events) - 1 else BATTLE_HARD_LIMIT_SEC
+    # No prior retry. Both counters were rounded to hundredths.
     if (remaining is not None and last.get("battle_restarts") == 0 and last.get("fallback_recovered") is False
             and type(elapsed) in (int, float) and elapsed > 0
-            and abs(elapsed + remaining - BATTLE_HARD_LIMIT_SEC) <= .1):
+            and abs(elapsed + remaining - allowance) <= .1):
         return remaining
     return None
 

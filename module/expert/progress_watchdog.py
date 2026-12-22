@@ -191,6 +191,20 @@ class BattleTimeBudget:
     defeat_confirmed: bool = False
     clash_observations: list[dict[str, Any]] = field(default_factory=list)
 
+    _event_clock: tuple[tuple[int, int, int], float] | None = None
+    after_battle_event: tuple[int, int, int] | None = None
+    event_first_turn: tuple[int, int, int] | None = None
+
+    def expect_event_return(self, previous: BattleTimeBudget, finished: float) -> None:
+        """Keep an untrusted clock hint until this dispatch reads its first HUD."""
+        marker = previous.last_marker
+        if (marker and marker[0] < marker[1] and previous.recent_markers[-1:] == [marker]
+                and not (previous.exit_scene or previous.expired or previous.defeat_confirmed
+                         or previous.restarts or previous._retry_armed or previous._handover_retry)
+                and previous.started < finished <= self.started <= finished + 180
+                and not self.last_marker and not self.recent_markers):
+            self._event_clock = marker, finished - previous.started
+
     def inherit_retry(self, previous: BattleTimeBudget) -> None:
         """Carry an unanswered retry confirmation, never its clock or old HUD readings."""
         if (previous._retry_armed and not previous.expired and not previous.exit_scene
@@ -239,6 +253,8 @@ class BattleTimeBudget:
         raw = self.recent_markers[-1] if self.recent_markers else None
         return {
             "last_wave_turn": self.last_marker,
+            **({"after_battle_event": list(self.after_battle_event), "event_first_turn": list(self.event_first_turn)}
+               if self.after_battle_event and self.event_first_turn else {}),
             **({"unconfirmed_wave_turn": raw} if raw and raw != self.last_marker else {}),
             "verified_advances": self.advances,
             "battle_restarts": self.restarts,
@@ -262,6 +278,7 @@ class BattleTimeBudget:
         return index == prior + 1 and (number <= 3 or previous <= number <= previous + 3)
 
     def observe(self, wave: str, turn: str, now: float, *, visible: int | None = None) -> None:
+        prior, self._event_clock = self._event_clock, None
         try:
             index, total = map(int, wave.split("/"))
             number = int(turn)
@@ -274,6 +291,14 @@ class BattleTimeBudget:
             self.recent_markers.append(marker)
             del self.recent_markers[:-12]
         if self.last_marker is None:
+            if prior and not self._retry_armed and self.started <= now:
+                (old_wave, old_total, old_turn), spent = prior
+                if total == old_total and index in (old_wave, old_wave + 1) and number == old_turn + 1:
+                    # Carry only time already spent in battle. No prior advances,
+                    # portrait evidence or retry counters belong to the fresh HUD.
+                    self.started -= spent
+                    self.after_battle_event = prior[0]
+                    self.event_first_turn = marker
             self.last_marker = marker
             self._record_roster(visible)
             return
