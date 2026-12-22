@@ -21,6 +21,9 @@ class _PrintedRoll(NamedTuple):
 
 class EventHandling:
     RABBIT_ENDINGS = ("这是只兔子。它那长长的耳朵证实了这点。", "这是只免子。它那长长的耳朵证实了这点。")
+    BIRD_ENDING = (
+        "在罪人默尔索整理栖木的时候，小鸟安静地在收容单元内游荡。"
+        "看来它很喜欢罪人默尔索？小鸟将挂在栖木上的项链戴在了罪人身上")
     BONE_ENDING = (
         "在骨头碎片之间找到了仿佛在与我沟通的骨头。我无法确定这是否就是我所寻觅之物。"
         "或许我只是随意为那之间的某具白骨赋予了意义。")
@@ -1276,12 +1279,16 @@ class EventHandling:
 
     @classmethod
     def _printed_roll(cls, image: Image.Image, panel: object) -> _PrintedRoll | None:
-        """Two final narration pages can already be visible without the flashing triangle."""
+        """Recognize complete narration even when the flashing triangle is absent."""
         from module.ocr import ocr
 
         words = tuple(panel.txts) if panel.txts is not None else ()
         failed = words == ("判定值", "结果", "判定失败")
-        if not failed and words != ("判定值", "结果", "11", "16", "判定成功"):
+        # Amber F4: the arrow merged with the dark 4. Never convert 1H to 14;
+        # the binarized crop and both glyph shapes must establish the number.
+        bird = words in (("判定值", "结果", "1H", "23", "判定成功"),
+                         ("判定值", "结果", "14", "23", "判定成功"))
+        if not failed and not bird and words != ("判定值", "结果", "11", "16", "判定成功"):
             return None
         frame = np.asarray(image.convert("L"))
         if (not cls._lit_question_card(frame, 1) or frame[1230:1345, 2090:2430].max() > 60
@@ -1316,6 +1323,8 @@ class EventHandling:
         ink = (right < 46) | (right > 65)
         digits = shapes(ink)
         layout = [(71, 14, 36, 80)] if failed else [(51, 11, 24, 80), (82, 11, 37, 80)]
+        if bird:
+            layout = [(46, 11, 37, 80), (89, 11, 38, 80)]
         if len(digits) != len(layout) or np.max(np.abs(np.subtract(digits, layout))) > 3:
             return None
         if failed:
@@ -1328,18 +1337,20 @@ class EventHandling:
         else:
             score = read(frame[783:912, 2030:2206], 1)
         left = cv2.threshold(frame[785:913, 1500:1647], 61, 255, cv2.THRESH_BINARY)[1]
-        # Two narrow strokes, excluding the card outline at the left and bottom.
+        # Exclude the card outline at the left and bottom.
         strokes = shapes(left[:100, 26:] > 0)
-        if len(strokes) != 2 or np.max(np.abs(np.subtract(strokes, [(65, 14, 22, 77), (89, 14, 21, 77)]))) > 3:
+        pair = [(51, 15, 20, 76), (77, 15, 33, 76)] if bird else [(65, 14, 22, 77), (89, 14, 21, 77)]
+        if len(strokes) != 2 or np.max(np.abs(np.subtract(strokes, pair))) > 3:
             return None
         threshold = read(left, 1)
-        if threshold != "11" or score != ("8" if failed else "16"):
+        expected_pair = ("14", "23") if bird else ("11", "8" if failed else "16")
+        if (threshold, score) != expected_pair:
             return None
-        story = read(frame[645:1035, 129:1313], 1 if failed else 2)
+        story = read(frame[645:1035, 129:1313], 1 if failed else 3 if bird else 2)
         if failed:
             if story.removesuffix("。") != "似乎有些不太确定。那只本以为是兔子的鸭子逃走了":
                 return None
-        elif story != cls.BONE_ENDING:
+        elif story != (cls.BIRD_ENDING if bird else cls.BONE_ENDING):
             return None
         # Require the full REC time, including both changing digits.
         stamp = re.fullmatch(r"00:00:([0-5][0-9]):([0-9]{2})", read(frame[242:322, 153:424], 1, .90))
