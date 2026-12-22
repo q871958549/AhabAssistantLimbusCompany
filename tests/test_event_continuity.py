@@ -1342,3 +1342,73 @@ def test_needle_award_reentry_requires_a_recent_story_and_consumes_it_once(monke
     run.event_handling()
     run.event_handling()
     assert inputs == ([(25, {"coordinate": (35,315), "times": 1})] if fault=="ok" else [])
+
+
+@pytest.mark.parametrize("fault", [
+    "ok", "still", "earlier", "no_clock", "other", "weak_pair", "weak_title", "dialog", "q_wide",
+    "other_icon", "letter", "no_icon", "bad_box", "no_boxes", "moved", "wrong_pair", "weak_crop",
+    "wrong_title", "weak_ink", "active", "covered", "occupied", "price", "extra", "margin",
+])
+def test_gloom_choice_verifies_the_split_icon_without_dropping_text(monkeypatch, fault):
+    import cv2
+
+    from module.ocr import ocr
+
+    name, pair = "该如何抉择？", "忧郁/怠情有利"
+    frame = np.zeros((1440, 2560), np.uint8)
+    frame[207:504, 1450:2310] = 90 if fault == "covered" else 172
+    frame[365:400, 1820:1880] = 35
+    for center in (1698, 1758):
+        if fault != "no_icon" or center != 1698:
+            cv2.circle(frame, (center, 299), 24, 32, 3)
+    if fault == "active":
+        frame[1260:1320, 2140:2330] = 140
+    if fault == "occupied":
+        frame[620:790, 1550:2140] = 130
+    if fault == "margin":
+        frame[310:334, 30:62] = 121
+    words = [dict(other_icon="O", price="购买").get(fault, "Q"), pair, name]
+    if fault == "other":
+        words[1] = "忧郁/暴食有利"
+    if fault == "extra":
+        words.append("其他")
+    boxes = np.array([[[229,71],[293,71],[293,111],[229,111]],
+                      [[350,70],[645,70],[645,116],[350,116]],
+                      [[317,161],[530,161],[530,204],[317,204]]], dtype=float)
+    if fault == "q_wide":
+        boxes[0,1:3,0] += 61
+    if fault == "bad_box":
+        boxes[0,0,0] = np.nan
+    if fault == "moved":
+        boxes[2,:,1] += 22
+    scores = [.99 if fault == "letter" else .72, .89 if fault == "weak_pair" else .928,
+              .84 if fault == "weak_title" else .864]
+    if fault == "extra":
+        scores.append(.97)
+
+    def read(crop):
+        shape = crop.shape[:2]
+        if shape == (297, 860):
+            return SimpleNamespace(txts=words, scores=scores, boxes=None if fault=="no_boxes" else boxes)
+        if shape == (108, 322):
+            texts = ["忧郁/暴食有利" if fault=="wrong_pair" else pair]
+            if fault == "dialog":
+                texts.append("确认")
+            return SimpleNamespace(txts=texts, scores=[.89 if fault=="weak_crop" else .925]*len(texts))
+        assert shape == (109, 650) and set(np.unique(crop)) == {0, 255}
+        return SimpleNamespace(txts=["该如何快择？" if fault=="wrong_title" else name],
+                               scores=[.94 if fault=="weak_ink" else .954])
+
+    stamps = iter((1407, {"still":1407, "earlier":1391, "no_clock":None}.get(fault,1420)))
+    monkeypatch.setattr(ocr, "run", read)
+    monkeypatch.setattr(Events, "intro_clock", staticmethod(lambda _: next(stamps)))
+    a,b = (Events.check_question(Image.fromarray(frame.copy())) for _ in range(2))
+    if fault in ("ok", "still", "earlier", "no_clock"):
+        assert a == (name,pair,1407)
+        if fault == "no_clock":
+            assert b is None
+        else:
+            assert b and Events.question_advanced(a,b) == (fault == "ok")
+            assert not Events.question_advanced(a,a)
+    else:
+        assert a is None and b is None

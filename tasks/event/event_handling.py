@@ -241,6 +241,13 @@ class EventHandling:
                 # Preserve the observed pair as the key for the next frame.
                 # An OCR variant must never choose a sinner or a skill.
                 choice = question.startswith("该如何")
+                # On the Gloom/Sloth card the first icon became a separate Q.
+                # Only remove that fragment after checking its position and both icons.
+                split_icon = (scale == 1 and tuple(words) == ("Q", "忧郁/怠情有利", "该如何抉择？"))
+                if split_icon:
+                    if not cls._gloom_icons(result, frame):
+                        return None
+                    words, scores = words[1:], scores[1:]
                 names = (("忧郁/怠惰有利", "忧郁/怠情有利", "嫉妒/暴食/怠惰有利", "嫉妒/暴食/怠情有利")
                          if choice else ("色欲/怠情有利", "色欲/怠惰有利"))
                 if (len(words) != 2 or not (.85 if choice else .95) <= float(scores[-1]) <= 1
@@ -254,7 +261,7 @@ class EventHandling:
                                 or not .90 <= float(pair.scores[0]) <= 1
                                 or pair.txts[0] not in ("忧郁/怠惰有利", "嫉妒/暴食/怠惰有利")):
                             return None
-                    if question == "该如何抉择？":
+                    if question == "该如何抉择？" and not split_icon:
                         title_min = .90
                     # Isolate dark title ink from the bars behind 抉.
                     crop = frame[round(337*scale):round(446*scale), round(1550*scale):round(2200*scale)]
@@ -515,6 +522,30 @@ class EventHandling:
                 or not matches(clock, "00:00", .90) or not matches(rec, "REC", .95)):
             return None
         return title, affinity, (clock, rec)
+
+    @classmethod
+    def _gloom_icons(cls, reading: object, frame: np.ndarray) -> bool:
+        """Verify the extra icon on the 1440p question with an independent affinity read."""
+        from module.ocr import ocr
+
+        boxes = np.asarray(getattr(reading, "boxes", None), dtype=float)
+        if (boxes.shape != (3, 4, 2) or not np.isfinite(boxes).all()
+                or not 0 < float(reading.scores[0]) <= .75 or not .90 <= float(reading.scores[1]) <= 1
+                or not cls._lit_question_card(frame, 1) or frame[1230:1345, 2090:2430].max() > 60):
+            return False
+        bounds = np.column_stack((boxes.min(axis=1), boxes.max(axis=1)))
+        if np.max(np.abs(bounds - [[229, 71, 293, 111], [350, 70, 645, 116], [317, 161, 530, 204]])) > 9:
+            return False
+        icons = frame[246:346, 1655:1799]
+        if icons.ndim == 3:
+            icons = cv2.cvtColor(icons, cv2.COLOR_RGB2GRAY)
+        parts = cv2.connectedComponentsWithStats((icons < 50).astype(np.uint8))[2][1:]
+        rings = sorted(tuple(row[:4]) for row in parts if row[4] > 100)
+        if len(rings) != 2 or np.max(np.abs(np.asarray(rings) - [[17, 27, 52, 52], [78, 27, 50, 52]])) > 4:
+            return False
+        pair = ocr.run(frame[248:356, 1788:2110])
+        return (tuple(pair.txts or ()) == (reading.txts[1],) and len(pair.scores or ()) == 1
+                and .90 <= float(pair.scores[0]) <= 1)
 
     @classmethod
     def _fairy_choice(cls, reading, frame, scale):
