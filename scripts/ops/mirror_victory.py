@@ -63,6 +63,61 @@ def acknowledge(controller, mirror, auto):
     controller.check()
 
 
+UNKNOWN_PANEL = "界面不明或已有控制程序"
+OWNER_CHANGED = "止损时控制权、独立窗口或原游戏已变化"
+
+
+def wait_for_registration(controller):
+    """The runner can reach its first screen before systemd and the loop publish the new run."""
+    from scripts.ops import mirror_loop as loop
+
+    if controller is None:
+        raise rc.RecoveryDenied("胜利页未绑定控制器")
+    for _ in range(25):
+        controller.auto.check_stop()
+        state = loop.load_state()
+        if controller.display != _managed_probe_display():
+            break
+        if state.get("phase") == "RUNNING":
+            if state.get("run_dir") == str(controller.folder):
+                return
+            break
+        if state.get("phase") not in ("STARTING", "STALLED"):
+            break
+        controller.auto.sleep(.2)
+    raise rc.RecoveryDenied("胜利页控制器尚未登记，未执行确认")
+
+
+def _early_refusal(path, state, failed, case):
+    """The failed runner's report must predate publication, when no confirmation was possible."""
+    from scripts.ops.mirror_review import replay_case
+
+    allowed = {"review-case.json","cycle_summary.json","cycle_review.json","last_progress.json",
+               "recovery.json","resume_before.png","floor_decisions.json"}
+    log = path.with_suffix(".log")
+    if (log.is_symlink() or any(p.is_symlink() or p.name not in allowed for p in path.iterdir())
+            or case["previous_issue"] != "recovery_denied:F0" or case["expected"] != "STALLED"
+            or case["run"] != path.name or case["commit"] != state["commit_at_launch"] or not replay_case(case)
+            or failed["mode"] != "endless_15f" or failed["outcome"] != "recovery_denied"
+            or failed["error_detail"] != OWNER_CHANGED or failed.get("battle_events")
+            or failed.get("modules_after") is not None or read_json(path/"floor_decisions.json").get("floors") != []):
+        return None
+    receipt = read_json(path/"recovery.json")
+    beat = read_json(path/"last_progress.json")
+    stopped = (path/"cycle_summary.json").stat().st_mtime
+    recorded = state["run_started_at"]
+    text = log.read_text(encoding="utf-8")
+    if (beat["progress_seq"] != 1 or beat["scene"] != "start" or beat["floor"] != 15
+            or receipt.get("final_victory") is not True or receipt["resumed_scene"] != "battle"
+            or receipt["modules_before"] != beat["modules_before"] or receipt["team"] != failed["team"]
+            or not receipt["confirmed_at"] <= (path/"resume_before.png").stat().st_mtime
+            <= beat["started_at"] <= stopped < recorded <= receipt["confirmed_at"] + 10
+            or text.count("[CYCLE_START]") != 1 or "已提交单场确认" in text
+            or not text.rstrip().endswith("[RECOVERY_STOP] " + OWNER_CHANGED)):
+        return None
+    return receipt
+
+
 def denied_source(folder, state, now, display):
     """One legacy refusal directly after a final battle. Never retry a runner that submitted input."""
     from scripts.ops.mirror_review import replay_case
@@ -70,17 +125,24 @@ def denied_source(folder, state, now, display):
     try:
         path = Path(state["run_dir"])
         if (state.get("phase") != "STALLED" or state.get("recover_from")
-                or state.get("wait_reason") != "界面不明或已有控制程序"
+                or state.get("wait_reason") not in (UNKNOWN_PANEL, OWNER_CHANGED)
                 or state.get("previous_issue") != "recovery_denied:F0" or path.parent != folder
-                or path.is_symlink() or not display
-                or any(p.is_symlink() or p.name not in {"review-case.json","cycle_summary.json","cycle_review.json"}
-                       for p in path.iterdir())):
+                or path.is_symlink() or not display):
+            return None
+        early = None
+        if state["wait_reason"] == OWNER_CHANGED:
+            early = _early_refusal(path, state, read_json(path/"cycle_summary.json"), read_json(path/"review-case.json"))
+            path = rc._previous_run(path)
+            if not early or not path or path.is_symlink():
+                return None
+        if any(p.is_symlink() or p.name not in {"review-case.json","cycle_summary.json","cycle_review.json"}
+               for p in path.iterdir()):
             return None
         case = read_json(path/"review-case.json")
         failed = read_json(path/"cycle_summary.json")
         if (case["previous_issue"] != "stuck_battle_timeout:F15" or case["expected"] != "STALLED"
-                or case["run"] != path.name or case["commit"] != state["commit_at_launch"]
-                or failed["outcome"] != "recovery_denied" or failed["error_detail"] != state["wait_reason"]
+                or case["run"] != path.name or (not early and case["commit"] != state["commit_at_launch"])
+                or failed["outcome"] != "recovery_denied" or failed["error_detail"] != UNKNOWN_PANEL
                 or failed["mode"] != "endless_15f" or failed.get("battle_events")
                 or failed.get("modules_after") is not None or not replay_case(case)):
             return None
@@ -92,6 +154,8 @@ def denied_source(folder, state, now, display):
                 or origin.get("resume_checked") is not True or not replay_case(origin)):
             return None
         info = rc.checkpoint(source, "endless_15f", failed["team"], "full_3")
+        if early and any(early.get(k) != v for k, v in info.items()):
+            return None
         screen, code = rc.inspect_screen(display=display, no_save=True, quiet=True)
         if not code and matches(source, info, screen, display, now):
             return source

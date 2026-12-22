@@ -1075,10 +1075,12 @@ def _autoheal_stall(state: dict, now: float) -> bool:
     if shop and (state != original or state.get("phase") != "STALLED"):
         return False
     runners, games = wd.scan_procs()
+    from scripts.ops import mirror_victory
+
     if (not runners and len(games) == 1 and state.get("previous_issue") == "recovery_denied:F0"
-            and state.get("wait_reason") == "界面不明或已有控制程序" and game_in_loop_scope(games)
-            and not _farm_unit_active() and _runner_slot_available() and state == load_state()):
-        from scripts.ops import mirror_victory
+            and state.get("wait_reason") in (mirror_victory.UNKNOWN_PANEL, mirror_victory.OWNER_CHANGED)
+            and game_in_loop_scope(games) and not _farm_unit_active() and _runner_slot_available()
+            and state == load_state()):
         from scripts.ops.inspect_screen import _managed_probe_display
 
         display = _managed_probe_display()

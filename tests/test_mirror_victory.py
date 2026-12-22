@@ -142,3 +142,66 @@ def test_only_one_untouched_denied_check_can_recover(tmp_path,monkeypatch,fault)
     monkeypatch.setattr(rc,"inspect_screen",lambda **kw:({},1 if fault=="screen" else 0))
     monkeypatch.setattr(mv,"matches",lambda *a:True)
     assert mv.denied_source(tmp_path,state,1000,":2") == (source if fault=="ok" else None)
+
+
+@pytest.mark.parametrize("case", ["delayed", "immediate", "paused", "other", "late", "wrong_display"])
+def test_wait_for_owner_only_before_any_ack(monkeypatch,tmp_path,case):
+    from scripts.ops import mirror_loop as loop
+    from scripts.ops import mirror_victory as mv
+    folder = tmp_path/"attempt"
+    previous = dict(run_dir="older",phase="STALLED")
+    live = dict(run_dir=str(folder),phase="RUNNING")
+    history = dict(delayed=[previous,live], immediate=[live], paused=[dict(previous,phase="PAUSED"),live],
+                   other=[dict(previous,phase="RUNNING"),live], late=[previous]*31, wrong_display=[previous,live])
+    reads = iter(history[case])
+    waits=[]
+    ctl=SimpleNamespace(folder=folder,display=":2",
+                        auto=SimpleNamespace(check_stop=lambda:None,sleep=lambda delay:waits.append(delay)))
+    monkeypatch.setattr(loop,"load_state",lambda:next(reads))
+    monkeypatch.setattr(mv,"_managed_probe_display", lambda:":3" if case=="wrong_display" else ":2")
+    if case in ("delayed","immediate"):
+        mv.wait_for_registration(ctl)
+        assert len(waits)==int(case=="delayed")
+    else:
+        with pytest.raises(rc.RecoveryDenied):
+            mv.wait_for_registration(ctl)
+        assert len(waits)==(25 if case=="late" else 0)
+
+
+@pytest.mark.parametrize("issue", ["ok","active","late","ack","wrong","receipt","bad_source","progress","action","moved"])
+def test_only_an_early_exit_proven_before_pid_registration_can_be_bridged(tmp_path, monkeypatch, issue):
+    import os
+
+    from scripts.ops import mirror_review as review
+    from scripts.ops import mirror_victory as mv
+    old, denied, child = [tmp_path/("run_20261222_"+t) for t in ("172407","180544","181354")]
+    reason = "止损时控制权、独立窗口或原游戏已变化"
+    state = dict(phase="STALLED" if issue!="active" else "RUNNING", run_dir=str(child),wait_reason=reason,
+                 run_started_at=103.,commit_at_launch="abc",previous_issue="recovery_denied:F0")
+    saved = dict(mode="endless_15f", team=3, outcome="recovery_denied",error_detail=reason)
+    write_json(old/"review-case.json",dict(run=old.name,expected="STARTING",resume_checked=True))
+    write_json(denied/"review-case.json",dict(run=denied.name,expected="STALLED",previous_issue="stuck_battle_timeout:F15",
+                                               commit="prior"))
+    write_json(denied/"cycle_summary.json",dict(saved,error_detail="界面不明或已有控制程序"))
+    write_json(child/"review-case.json",dict(run=child.name,expected="STALLED",previous_issue="recovery_denied:F0",
+                                              commit="xyz" if issue=="wrong" else "abc"))
+    write_json(child/"cycle_summary.json",saved)
+    info=dict(floor=15,team=3,source=old.name,last_wave_turn=[3,3,32],modules_before=67)
+    write_json(child/"recovery.json",dict(info,source="other" if issue=="bad_source" else old.name,
+                                          confirmed_at=101.,resumed_scene="battle",final_victory=issue!="receipt"))
+    write_json(child/"last_progress.json",dict(progress_seq=2 if issue=="progress" else 1,started_at=101.4,
+               scene="start",floor=15,modules_before=67))
+    write_json(child/"floor_decisions.json",dict(floors=[1] if issue=="action" else []))
+    (child/"resume_before.png").touch()
+    log=child.with_suffix(".log")
+    log.write_text("[CYCLE_START] mode=endless_15f team=3 preset=full_3 opening_cost=0\n"
+                   +("已提交单场确认\n" if issue=="ack" else "")+"[RECOVERY_STOP] "+reason+"\n")
+    for p,t in [(child/"resume_before.png",101.3),(child/"cycle_summary.json",104. if issue=="late" else 102.)]:
+        os.utime(p,(t,t))
+    if issue=="moved":
+        (tmp_path/"run_20261222_181234").mkdir()
+    monkeypatch.setattr(rc,"checkpoint", lambda *a:info)
+    monkeypatch.setattr(rc,"inspect_screen",lambda **kw:({},0))
+    monkeypatch.setattr(review,"replay_case",lambda *a:True)
+    monkeypatch.setattr(mv,"matches",lambda *a:True)
+    assert mv.denied_source(tmp_path,state,104.,":2")== (old if issue=="ok" else None)

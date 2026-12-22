@@ -1685,6 +1685,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
     )
     try:
         if resume and resume.get("final_victory"):
+            mirror_victory.wait_for_registration(controller)
             mirror_victory.acknowledge(controller, m, auto)
         if stop_only:
             from module.expert.extreme_battle import hopeless_settle
