@@ -830,11 +830,39 @@ class MirrorExpertAdvisor:
                 best_idx, best_score, should_refresh = idx, adjusted, False
                 target = dict(noir_goal=goal, pack_funds=funds, history_cost=learned, recipe_credit=credit)
                 break
+        # F15: a tied Forest was discarded with two rolls left. Every card
+        # on the following page cost 220.7. A recorded victory alone is insufficient.
+        forest = "绽放的绿林"
+        if (should_refresh and noir and self.noir_push and not self.dual_farm and not self.hollow_farm
+                and resolved_floor == 15 and 1 <= request["refreshes_left"] <= 4
+                and preferred_threshold == 0 and not revive_cost and not retry_risk and not any(materials)
+                and secondary_reward_system == "tremor" and not self.watchdog.memory.get("needs_shop_revive")
+                and len(pack_names) == len(legacy_weights) == 5 and all(w == -5 for w in legacy_weights)
+                and pack_names.count(forest) == 1 and recent.get(forest) == "victory"
+                and (15, forest) not in self.mass_revives and not self.pack_retries.get((15, forest))
+                and (15, forest) not in self.long_pack_floors and not self.watchdog.extra_pack_danger(forest)):
+            from module.expert.noir_route import FOREST_CORES, comparable_final
+
+            idx = pack_names.index(forest)
+            prior = getattr(self.decision_ledger, "prior_noir_final", None)
+            if (callable(prior) and FOREST_CORES.issubset(self.owned_gifts)
+                    and self._lookup_pack_rule(forest) is None and self._lookup_pack_rule(pack_names[best_idx]) is None
+                    and rust_scores.get(idx) == best_score == rust_scores.get(best_idx)
+                    and sum(score == best_score for score, _ in combined) >= 2
+                    and all(pair == (0, 0) for pair in priority)
+                    and self._noir_page_advanced(pack_names, request["refreshes_left"])):
+                ref = prior(forest)
+                if ref and comparable_final(self.trial_ledger, ref[1]):
+                    target["final_reference"] = ref[0]
+                    best_idx, should_refresh = idx, False
+                    log.info("第 15 层绿林与首选风险同分，核实上次三波通关及本局苦难后保留当前页")
         if checks:
             target.update(noir_checks=checks, pack_funds=funds)
         if noir_scores:
             target["noir_scores"] = noir_scores
-        duration_note = {"duration_tiebreak": pack_names[timed_choice]} if timed_choice != best_idx and "noir_goal" not in target else {}
+        duration_note = {}
+        if timed_choice != best_idx and "noir_goal" not in target and "final_reference" not in target:
+            duration_note["duration_tiebreak"] = pack_names[timed_choice]
         if self.decision_ledger is not None:
             self.decision_ledger.record(
                 resolved_floor, "pack", refresh=should_refresh, left=request["refreshes_left"],
@@ -1017,6 +1045,22 @@ class MirrorExpertAdvisor:
             screenshot=screenshot,
         )
         return decision
+
+    def _noir_page_advanced(self, names: list[str], left: int) -> bool:
+        floors = getattr(self.decision_ledger, "floors", {})
+        routes = floors.get(14, {}).get("routes") or []
+        row = floors.get(15, {})
+        packs = row.get("packs", [])
+        if not packs or row.get("pack_exit") or not routes:
+            return False
+        last, prior = routes[-1], packs[-1]
+        shown = prior.get("alternatives")
+        return (last.get("path") == ["boss"] and last.get("enter_clicked") is True
+                and last.get("map_alive") == 12 and last.get("post_alive", 12) == 12
+                and last.get("confirmed_alive") in (None, 12)
+                and prior.get("refresh") is True and prior.get("left") == left + 1
+                and isinstance(shown, list) and len(shown) == 5 and shown != names
+                and prior.get("candidate") in shown and "绽放的绿林" not in shown)
 
     def _back_in_pack_range(self, floor: int, names: list[str], best: int, left: int) -> bool:
         """A recommendation alone does not prove the page was refreshed."""

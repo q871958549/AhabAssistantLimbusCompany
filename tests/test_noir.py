@@ -442,3 +442,149 @@ def test_seventh_floor_watch_still_needs_the_actual_post_shop_balance(tmp_path, 
     if allowed:
         assert choice == (1, False) and page["noir_goal"] == "怀表：Type E"
     assert "怀表：Type E" not in a.owned_gifts
+
+
+def _last_noir_win():
+    return dict(coin_power=2, clash_power=2, final_power=1, base_power=1, offense_level=90,
+                defense_level=94, max_hp_pct=887.5, damage_dealt_pct=197.5, damage_taken_pct=-25.,
+                revive_count=0, unbreakable_count=0, boss_hp_pct=360)
+
+
+@pytest.mark.parametrize("case", [
+    "ok", "stronger", "first", "missing_gift", "weak", "reduction", "missing_key", "empty", "unknown",
+    "not_paid", "other", "defeat", "no_victory", "mass", "retry", "timeout", "override", "revive", "bad_health",
+    "not_push", "farm", "preferred", "different", "lost_count", "same_page", "duplicate", "fragment", "leader",
+    "special", "not_tied", "item", "not_boss", "missing_route", "previous_revive", "better_power_worse_coin",
+])
+def test_noir_last_pack_preserves_a_comparable_paid_tie_only(tmp_path, monkeypatch, case):
+    from scripts.ops.mirror_decisions import compact_decisions
+    from scripts.ops.mirror_report import analyze
+
+    title = "绽放的绿林"
+    a = _noir_map(tmp_path, monkeypatch, 14, alive=10 if case == "bad_health" else 12)
+    a.noir_push = case != "not_push"
+    a.dual_farm = case == "farm"
+    a.trial_ledger = _last_noir_win()
+    a.owned_gifts += ["震颤耦合", "中指规矩"]
+    a.watchdog.memory["extreme_battles"] = [dict(floor=14 if case == "no_victory" else 15, pack_name=title,
+                                                  archetype="charge", outcome="defeat" if case=="defeat" else "victory")]
+    a.watchdog.memory["needs_shop_revive"] = case=="revive"
+    a.watchdog.memory["pack_danger_overrides"] = {"精灵童话": 15}
+    if case == "override":
+        a.watchdog.memory["pack_danger_overrides"][title] = 15
+    names = ["6号线！回想", "血腥味", "精灵童话", title, "3号线！终点站"]
+    weights = [-5]*5
+    if case == "stronger":
+        a.trial_ledger.update(base_power=0, damage_taken_pct=-10)
+    if case == "missing_gift":
+        a.owned_gifts.remove("中指规矩")
+    if case == "weak":
+        a.trial_ledger["base_power"] += 1
+    if case == "reduction":
+        a.trial_ledger["damage_taken_pct"] = -30
+    if case == "missing_key":
+        a.trial_ledger.pop("offense_level")
+    if case == "empty":
+        a.trial_ledger.update({k:0 for k in a.trial_ledger})
+    if case == "unknown":
+        a.trial_ledger["final_power"] = float('nan')
+    if case == "mass":
+        a.mass_revives[15,title] = 900
+    if case == "retry":
+        a.pack_retries[15,title] = 1
+    if case == "timeout":
+        a.long_pack_floors.add((15,title))
+    if case == "preferred":
+        weights[1] = 6
+    if case == "duplicate":
+        names[1] = title
+    if case == "fragment":
+        names[3] = "绽放的绿"
+    if case == "leader":
+        names[1] = "地狱鸡"
+    if case == "different":
+        a.secondary_archetype = "bleed"
+    if case == "special":
+        a.watchdog.memory["pack_danger_overrides"].clear()
+    if case == "not_tied":
+        a.watchdog.memory["pack_danger_overrides"]["血腥味"] = 15
+    if case == "not_boss":
+        a.decision_ledger.floors[14]["routes"][-1]["path"] = ["shop"]
+    if case == "missing_route":
+        a.decision_ledger.floors.clear()
+    if case == "previous_revive":
+        a.decision_ledger.floors[14]["routes"][-1]["post_alive"] = 8
+    if case == "better_power_worse_coin":
+        a.trial_ledger.update(base_power=0, coin_power=3)
+    left = 5 if case == "first" else 4
+    if case != "first":
+        a.decision_ledger.record(15, "pack", candidate="紫色编码", refresh=True, left=4 if case=="lost_count" else 5,
+                                 alternatives=names if case=="same_page" else ["紫色编码", "5号线", "1号线", "2号线", "3号线"])
+    source = "run_20261223_030049"
+    ref = None if case=="not_paid" else (source, _last_noir_win())
+    monkeypatch.setattr(a.decision_ledger, "prior_noir_final", lambda name: ref if case != "other" else None, raising=False)
+    rewards = [[], [dict(system="charge", owned=False)], [], [], []] if case == "item" else None
+    choice = a.choose_theme_pack(15, True, names, weights, left, pack_rewards=rewards, secondary_reward_system="tremor")
+    detail = a.decision_ledger.floors[15]["packs"][-1]
+    if case in ("ok", "stronger"):
+        assert choice == (3, False)
+        assert detail["final_reference"] == source and detail["noir_scores"][3]["total"] == -71.
+        assert "duration_tiebreak" not in detail and "noir_goal" not in detail
+        assert "绿林" in " ".join(analyze(push(), compact_decisions(tmp_path, all_floors=True))["review"])
+    else:
+        assert "final_reference" not in detail
+
+
+@pytest.mark.parametrize("case", [
+    "ok","stopped","failed","different","clock","debit","not_exit","retry","injured","earlier","incomplete",
+    "broken_link","stale","unknown","other_team","no_boss","no_proof","bad_title","map_replay","changed",
+])
+def test_prior_noir_final_never_uses_only_a_memory_victory(tmp_path, monkeypatch, case):
+    from scripts.ops import mirror_credit as credit
+    from scripts.ops import mirror_recovery as rc
+    from scripts.ops.mirror_decisions import DecisionLedger, compact_decisions
+    from scripts.ops.mirror_state import write_json
+
+    parent = tmp_path/"mirror_loop"
+    source, target = parent/"run_20261223_030049", parent/"run_20261223_071501"
+    ledger = DecisionLedger(source)
+    name = "绽放的绿林"
+    ledger.record(15, "pack", candidate=name, refresh=False, left=0, alternatives=[name])
+    ledger.record(15, "pack_exit", title=name if case!="bad_title" else "绿林", left_screen=case!="not_exit")
+    ledger.record(15, "route", path=["boss" if case!="no_boss" else "shop"], map_alive=12, enter_clicked=True, direction="M")
+    rosters = [dict(attempt=1,wave=i,first_turn=4*i-3,last_turn=4*i,first_visible=7,
+                    last_visible=3 if i==3 and case=="injured" else 7) for i in (1,2,3)]
+    fight = dict(floor=15,last_wave_turn=[3,3,12], verified_advances=11, attempt_advances=11,
+                 battle_restarts=int(case=="retry"),last_restart_from=None, deadline_reached=False,
+                 stalled=False,deadline_kind=None,last_advance_age_sec=12,elapsed_sec=900.,
+                 hard_limit_remaining_sec=-1 if case=="clock" else 900.,wave_rosters=rosters)
+    if case=="unknown":
+        fight.pop("wave_rosters")
+    if case=="stopped":
+        fight["interrupted_by"]="cycle_timeout"
+    if case=="map_replay":
+        fight["map_replay"] = True
+    summary = dict(push(),max_floor=15, outcome="completed",modules_before=50,modules_after=45,
+                   entry_starlight=1116,trial_ledger=_last_noir_win(),battle_events=[fight],
+                   owned_gifts=["第一类永动机","第五类永动机","暴雨","震颤耦合","中指规矩"],
+                   floor_decisions=compact_decisions(source, all_floors=True))
+    if case=="debit":
+        summary["modules_after"]=50
+    if case=="other_team":
+        summary["formation_number"]=2
+    if case=="different":
+        summary["gift_systems"]=["charge","bleed"]
+    if case=="failed":
+        summary["outcome"]="timeout"
+    if case=="broken_link":
+        summary["battle_events"]=[fight,fight]
+    if case=="incomplete":
+        summary["owned_gifts"].pop()
+    write_json(source/"cycle_summary.json",summary)
+    if case=="earlier":
+        write_json(parent/"run_20261223_050100"/"cycle_summary.json",dict(summary,outcome="hopeless_settled"))
+    starts = iter([10., 20. if case == "changed" else 10.])
+    monkeypatch.setattr(rc, "current_game_start",lambda: None if case=="stale" else next(starts))
+    monkeypatch.setattr(credit, "archived_push_clear", lambda *a: case!="no_proof")
+    result = DecisionLedger(target).prior_noir_final(name)
+    assert result == ((source.name, _last_noir_win()) if case=="ok" else None)

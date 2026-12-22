@@ -110,6 +110,64 @@ class DecisionLedger:
         except (OSError, ValueError, TypeError) as exc:
             logging.warning("镜牢决策记录未能保存: %s", exc)
 
+    def prior_noir_final(self, name: str) -> tuple[str, dict] | None:
+        """Same session, latest Noir final only. Historical evidence never resumes a game."""
+        import time
+
+        from module.expert.noir_route import FOREST_CORES
+        from scripts.ops.mirror_credit import archived_push_clear, push_clear_candidate
+        from scripts.ops.mirror_endurance import continues_after_event
+        from scripts.ops.mirror_recovery import current_game_start
+
+        folder = self.path.parent
+        if folder.parent.name != "mirror_loop" or not re.fullmatch(r"run_\d{8}_\d{6}", folder.name):
+            return None
+        try:
+            # A later loss, incomplete record or changed team must not revive an older success.
+            dirs = sorted(p for p in folder.parent.glob("run_*") if p.name < folder.name
+                          and re.fullmatch(r"run_\d{8}_\d{6}", p.name))
+            for prior in reversed(dirs[-48:]):
+                if prior.is_symlink() or (prior / "cycle_summary.json").is_symlink():
+                    return None
+                summary = read_json(prior / "cycle_summary.json")
+                if not summary:
+                    return None
+                if summary.get("max_floor") != 15:
+                    continue
+                if ((prior / FILE).is_symlink() or summary.get("team") != 3
+                        or not push_clear_candidate(summary) or not isinstance(summary.get("owned_gifts"), list)
+                        or not FOREST_CORES.issubset(summary["owned_gifts"])):
+                    return None
+                rows = compact_decisions(prior, all_floors=True)
+                if not rows or rows[-1]["floor"] != 15 or _picked_title(rows[-1]) != name:
+                    return None
+                row = rows[-1]
+                route = row.get("last_route") or {}
+                if (row != summary["floor_decisions"][-1] or route.get("path") != ["boss"]
+                        or route.get("enter_clicked") is not True or route.get("map_alive") != 12):
+                    return None
+                fights = [e for e in summary["battle_events"] if e["floor"] == 15]
+                if (not fights or fights[0].get("after_battle_event") or any(e.get("map_replay") for e in fights)
+                        or not all(valid_battle_budget(e) and e.get("verified_advances", 0) > 0
+                                   and e.get("battle_restarts") == 0 and e.get("stalled") is False
+                                   and not e.get("interrupted_by") and e.get("outcome") != "defeat"
+                                   for e in fights)
+                        or not all(continues_after_event(a, b) for a, b in zip(fights, fights[1:]))):
+                    return None
+                bars = [bar for e in fights for bar in e.get("wave_rosters", ())]
+                if (any(e["last_wave_turn"][1] != 3 for e in fights)
+                        or fights[-1]["last_wave_turn"][:2] != [3, 3] or {r["wave"] for r in bars} != {1, 2, 3}
+                        or any(r["first_visible"] != 7 or r["last_visible"] != 7 for r in bars)):
+                    return None
+                started = current_game_start()
+                if (started and archived_push_clear(prior, summary, dict(start=started, end=time.time()))
+                        and current_game_start() == started):
+                    return prior.name, summary["trial_ledger"]
+                return None
+        except (KeyError, TypeError, ValueError, AttributeError, IndexError, OSError, RuntimeError) as exc:
+            logging.warning("上次末层战报不完整，保留原选包判断 %s", exc)
+        return None
+
     def confirmed_boss_pack(self, floor):
         row = self.floors.get(floor) or {}
         return _boss_pack(row) if 11 <= floor <= 15 else None

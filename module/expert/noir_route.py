@@ -120,6 +120,26 @@ def pack_key(name: str) -> str:
     return "刁蛮的顾客" if name in {"寸蛮的顾客", "习蛮的顾客", "可蛮的顾客"} else name
 
 
+# The three-wave clear had four principal charge/tremor gifts and the F11 drop.
+FOREST_CORES = frozenset({"暴雨", "第一类永动机", "震颤耦合", "第五类永动机", "中指规矩"})
+
+
+def comparable_final(ledger: dict, previous: dict) -> bool:
+    """Do not exchange a worse clash modifier for lower enemy health or vice versa."""
+    import math
+
+    keys = {"base_power", "final_power", "coin_power", "clash_power", "offense_level", "defense_level",
+            "revive_count", "unbreakable_count", "damage_taken_pct", "damage_dealt_pct", "max_hp_pct", "boss_hp_pct"}
+    for row in (ledger, previous):
+        if (not isinstance(row, dict) or row.keys() != keys
+                or not all(type(v) in (int, float) and math.isfinite(v) for v in row.values())
+                or row["boss_hp_pct"] <= 0 or row["max_hp_pct"] <= 0
+                or any(row[k] < 0 for k in keys - {"damage_taken_pct"})
+                or row["revive_count"] or row["unbreakable_count"]):
+            return False
+    return all(ledger[k] >= previous[k] if k == "damage_taken_pct" else ledger[k] <= previous[k] for k in keys)
+
+
 def final_cost(name: str, retries: dict, stalls: set, history: float, tier_risk: float) -> float:
     """Separate a same-team F15 retry at the time limit from cross-floor advice."""
     key = pack_key(name)

@@ -404,6 +404,10 @@ def analyze(summary: dict, decisions: list[dict], *, settlement: dict | None = N
     drops = []
     if push_matches(summary, exact=True):
         for row in decisions:
+            last = row.get("last_pack") or {}
+            if (summary["team"] == 3 and row.get("floor") == 15 and last.get("candidate") == "绽放的绿林"
+                    and last.get("refresh") is False and re.fullmatch(r"run_\d{8}_\d{6}", str(last.get("final_reference")))):
+                notes.append("十五层参考三队上次三波通关记录，建议保留同分的绽放的绿林。实际入场另核。")
             if row.get("boss_reward"):
                 drop = row["boss_reward"]
                 drops.append(dict(floor=row["floor"], **drop))
