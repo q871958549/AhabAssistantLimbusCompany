@@ -19,7 +19,7 @@ def _balance(value):
     return value if type(value) is int and 0 <= value <= 99999 else None
 
 
-def _upgrade_readings(folder: Path, floor: int, visit: int, samples: list) -> list[dict]:
+def _upgrade_readings(folder: Path, floor: int, visit: int, samples: list, *, skipped: bool = False) -> list[dict]:
     """Retain only the amount strip of existing frames, never a new screenshot or a debit."""
     result = []
     for index, (state, image) in enumerate(samples[:3]):
@@ -33,7 +33,8 @@ def _upgrade_readings(folder: Path, floor: int, visit: int, samples: list) -> li
             roi = tuple(round(x * image.height / 1440) for x in (1800, 130, 2260, 280))
             data = io.BytesIO()
             image.crop(roi).convert("L").save(data, format="PNG")
-            path = folder / f"upgrade_f{floor}_visit{visit}_{index}.png"
+            prefix = "upgrade_skip" if skipped else "upgrade"
+            path = folder / f"{prefix}_f{floor}_visit{visit}_{index}.png"
             with path.open("xb") as out:
                 out.write(data.getvalue())
             item["header"] = path.name
@@ -162,6 +163,10 @@ class DecisionLedger:
                         refusal[key] = path.name
                     except (OSError, ValueError, TypeError, AttributeError) as exc:
                         logging.warning("技能报价画面未保存 %s", exc)
+            elif (action == "upgrade_skip" and "upgrade_skip" not in visit
+                  and fields.get("reason") in ("balance", "quote")):
+                visit["upgrade_skip"] = dict(reason=fields["reason"], selection=fields.get("selection"),
+                    headers=_upgrade_readings(self.path.parent, floor, len(row["shops"]), fields["samples"], skipped=True))
             elif action in DEBIT_KINDS:
                 before, after = _balance(fields.get("before")), _balance(fields.get("after"))
                 quote = fields.get("quote") if action in ("normal_refresh", "keyword_refresh", "enhance", *RECOVERY_KINDS) else None
@@ -433,6 +438,8 @@ def _compact(floors: list[dict], *, all_floors: bool = False) -> list[dict]:
                     visit["skill_refusal"] = shop["skill_refusal"]
                 if shop.get("missing_panel"):
                     visit["missing_panel"] = shop["missing_panel"]
+                if shop.get("upgrade_skip"):
+                    visit["upgrade_skip"] = shop["upgrade_skip"]
                 tracked = 0
                 for action in DEBIT_KINDS:
                     charges = [d["cost"] for d in shop["debits"] if d["kind"] == action]

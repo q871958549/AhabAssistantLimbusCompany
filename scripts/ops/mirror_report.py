@@ -317,6 +317,9 @@ def analyze(summary: dict, decisions: list[dict], *, settlement: dict | None = N
         for index, shop in enumerate(row["shops"], 1):
             if shop.get("missing_panel"):
                 notes.append(f"第 {row['floor']} 层第 {index} 次入店，两帧未核实购买页，未对该候选提交购买。")
+            if shop.get("upgrade_skip"):
+                reason = "余额" if shop["upgrade_skip"]["reason"] == "balance" else "报价"
+                notes.append(f"第 {row['floor']} 层第 {index} 次入店，{reason}未读清，该次未提交强化。")
     if unverified:
         notes.append(f"有 {unverified} 次商店操作未确认扣款，复核价格和离店余额。")
     if discrepancies:

@@ -484,7 +484,7 @@ def _token_over_upgrade_arrow(shot, amounts, left, right):
             and right <= points[:, 0].max() <= right + 16)
 
 
-def _upgrade_header(shot) -> tuple[int, int | None]:
+def _upgrade_header(shot, *, initial: tuple[Image.Image, int] | None = None) -> tuple[int, int | None]:
     """Read the current balance and, if selected, the expected debit before confirmation."""
     scale = shot.height / 1440
 
@@ -528,6 +528,10 @@ def _upgrade_header(shot) -> tuple[int, int | None]:
         return -1, None
     left, right = arrows[0]
     amounts = read(1830, 2248)
+    if (initial and amounts[:1] == ["?"] and len(amounts) in (3, 4)
+            and re.fullmatch(r"[1-9][0-9]", amounts[2])
+            and (amounts[1].endswith("-") or amounts[3:] == ["1"])):
+        return _compact_first_quote(initial[0], shot, initial[1], amounts, left, right)
     balance_start = left - 156
     # The triangle can appear last as 1 or ? even though it is between
     # the two amounts. Verify its position before masking and rereading.
@@ -652,6 +656,55 @@ def _positive_upgrade_fields(shot: Image.Image, counts: tuple[int, int]) -> tupl
                     or not low <= image[y:y+h, x:x+w].max() <= high):
                 return None
     return left, right
+
+
+def _compact_first_quote(first: Image.Image, last: Image.Image, balance: int, amounts: list[str],
+                         left: int, right: int) -> tuple[int, int | None]:
+    """Two stable pre-input headers. This path is never used to read a debit or a second upgrade."""
+    reject = (-1, None)
+    if (type(balance) is not int or not 100 <= balance <= 999 or first is last
+            or any(getattr(f, "size", None) != (2560, 1440) for f in (first, last))
+            or len(amounts) not in (3, 4) or amounts[0] != "?" or not re.fullmatch(r"[1-9][0-9]", amounts[2])):
+        return reject
+    # 114 → 14 and 115 → 31: a dash was attached to the current amount.
+    # 111 → 41 and 121 → 37: the extra 1 must be on the separator itself.
+    preview = amounts[2]
+    if amounts != ["?", f"{balance}-", preview] and not (
+            amounts == ["?", str(balance), preview, "1"] and _token_over_upgrade_arrow(last, amounts, left, right)):
+        return reject
+    cost = balance - int(preview)
+    if cost not in (70, 84, 100):
+        return reject
+    first, last = [f.crop((1800, 130, 2260, 280)).convert("L") for f in (first, last)]
+    if first.tobytes() != last.tobytes():
+        return reject
+    parts = _positive_upgrade_fields(last, (3, 2))
+    if not parts:
+        return reject
+    current, result = parts
+    start = current[0][0]
+    end = current[-1][0] + current[-1][2]
+    if not (12 <= left - 1800 - end <= 19 and 12 <= result[0][0] - right + 1800 <= 19):
+        return reject
+    # Preserve the existing width-specific crops for narrow 1s and
+    # independently read the bright, two-digit preview on both frames.
+    if 53 <= end - start <= 58:
+        layout = ((12, 33, 15), (12, 26, 10))
+    elif 63 <= end - start <= 68:
+        layout = ((8, 30, 12), (5, 37, 14))
+    else:
+        return reject
+    for image, current_crop, next_crop in zip((first, last), layout, ((5, 31, 13), (12, 26, 10)), strict=True):
+        readings = ((current, str(balance), current_crop), (result, preview, next_crop))
+        for digits, text, (side, margin, pad) in readings:
+            a = digits[0][0] - side
+            b = digits[-1][0] + digits[-1][2] + side
+            crop = ImageOps.expand(image.crop((a, margin, b, 150-margin)), border=pad, fill=0)
+            row = ocr.run(crop)
+            if (tuple(row.txts or ()) != (text,) or len(row.scores or ()) != 1
+                    or not .98 <= float(row.scores[0]) <= 1):
+                return reject
+    return balance, cost
 
 
 def _moved_upgrade_digits(quote: Image.Image, posted: Image.Image, before: int, balance: int,
@@ -1599,13 +1652,31 @@ class Shop:
 
         return shop_plan(self._decision_floor, self.expert_advisor.owned_gifts, noir=self._noir())
 
+    def _initial_upgrade_balance(self) -> int | None:
+        """Only use a fully reconciled open visit as corroboration, never as the price."""
+        if not getattr(self, "_upgrade_context", None) or self._upgrade_context.get("special") is not None:
+            return None
+        ledger = getattr(getattr(self, "expert_advisor", None), "decision_ledger", None)
+        visits = getattr(ledger, "floors", {}).get(self._decision_floor, {}).get("shops", [])
+        if not visits or visits[-1].get("returned") is not False or visits[-1].get("unconfirmed") != 0:
+            return None
+        amount = visits[-1].get("entry")
+        for debit in visits[-1].get("debits", []):
+            if type(amount) is not int or debit.get("before") != amount or type(debit.get("after")) is not int:
+                return None
+            if not 0 <= debit["after"] < amount or debit.get("cost") != amount - debit["after"]:
+                return None
+            amount = debit["after"]
+        return amount if type(amount) is int and 100 <= amount <= 999 else None
+
     def ego_gift_to_power_up(self):
         """Upgrade the currently selected gift at most twice (0 -> + -> ++), stopping cleanly on ++/dimmed/low Cost."""
         auto.model = "clam"
         scale = cfg.set_win_size / 1440
         verified_balance = None
-        for _ in range(2):
-            if auto.take_screenshot() is None:
+        for pass_index in range(2):
+            first = auto.take_screenshot()
+            if first is None:
                 continue
             if _is_selected_gift_maxed():
                 return True
@@ -1624,14 +1695,30 @@ class Shop:
             upgrade_panel = auto.find_element("mirror/shop/sort_button_assets.png")
             if verified_balance is not None and not upgrade_panel:
                 return False
+            managed = self.endless_rich_shop or self._managed_farm()
+            ledger = getattr(getattr(self, "expert_advisor", None), "decision_ledger", None)
             if upgrade_panel:
-                cur_cost, expected = _upgrade_header(auto.screenshot)
+                initial = None
+                if (managed and pass_index == 0 and self._decision_floor is not None
+                        and getattr(first, "size", None) == (2560, 1440) and scale == 1. and first is not auto.screenshot):
+                    if auto.find_element("mirror/shop/power_up_confirm_assets.png"):
+                        return False
+                    known = self._initial_upgrade_balance()
+                    if known is not None:
+                        initial = (first, known)
+                cur_cost, expected = (_upgrade_header(auto.screenshot, initial=initial) if initial
+                                      else _upgrade_header(auto.screenshot))
             else:
                 cur_cost, expected = self._read_cost_quiet(report_health=False), None
             if verified_balance is not None and (cur_cost != verified_balance or expected is None):
                 log.warning("第二次强化的起始余额或报价未核实，停止重复操作")
                 return False
-            if cur_cost < 0 and (self.endless_rich_shop or self._managed_farm() or upgrade_panel):
+            if (managed and upgrade_panel and callable(getattr(ledger, "record", None)) and self._decision_floor is not None
+                    and (cur_cost < 0 or (self._managed_farm() and expected is None))):
+                ledger.record(self._decision_floor, "upgrade_skip", reason="balance" if cur_cost < 0 else "quote",
+                              selection=getattr(self, "_upgrade_context", None),
+                              samples=[("initial", first), ("button", auto.screenshot)])
+            if cur_cost < 0 and (managed or upgrade_panel):
                 log.warning("强化页余额不明，停止本轮强化")
                 return False
             if self._managed_farm() and (not upgrade_panel or type(expected) is not int or not 0 < expected <= cur_cost):
@@ -4810,7 +4897,8 @@ class Shop:
         sinner_indices = self._skill_sinner_indices()
         before = self._visible_shelf_balance()
         if self._skip_extra_skill_search(before):
-            log.info(f"本店已有技能替换扣款，保留饰品预算，跳过额外技能搜索（余额={before}）")
+            reason = "保留补件与强化预算" if self._managed_farm() else "本店已有技能替换扣款，保留饰品预算"
+            log.info(f"{reason}，跳过额外技能搜索（余额={before}）")
             return
         if not sinner_indices or not auto.click_element(image_path, model="clam"):
             return

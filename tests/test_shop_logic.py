@@ -5701,3 +5701,147 @@ def test_noir_final_shop_uses_one_existing_roll_and_only_closed_receipts(monkeyp
     assert visit.get("free_keyword_refreshes", 0) == int(expected is not None)
     assert not visit["debits"]
     assert visit["unconfirmed"] == int(expected is None)
+
+
+@pytest.mark.parametrize("issue", [
+    "ok", "arrow", "bad_arrow", "weak", "left", "right", "moved", "minus", "missing", "price", "coin",
+    "same", "blank", "untracked", "malformed", "duplicate", "unsupported", "wrong_quote", "preexisting",
+])
+def test_only_stable_preselection_can_recover_compact_upgrade(monkeypatch, issue):
+    mod, shop, auto, clicks, actions, _ = _load_in_shop(monkeypatch)
+    first = Image.new("L", (2560,1440), 15)
+    last = first.copy() if issue!="same" else first
+    if issue=="moved":
+        last.putpixel((2041,196),99)
+    fields = ([(201,49,15,53),(221,49,15,53),(244,49,23,53)],[(318,49,15,53),(340,49,24,53)])
+    monkeypatch.setattr(mod, "_positive_upgrade_fields", lambda im, dim: None if issue in ("minus","coin") else fields)
+    monkeypatch.setattr(mod, "_token_over_upgrade_arrow", lambda *p: issue!="bad_arrow")
+    tokens = ["?", "114-", "14"]
+    if issue in ("arrow", "bad_arrow"):
+        tokens = ["?","114","14","1"]
+    if issue=="unsupported":
+        tokens = ["?","114","14","2"]
+    if issue=="wrong_quote":
+        tokens = ["?","114-","15"]
+    if issue=="duplicate":
+        tokens.append("4")
+    if issue=="malformed":
+        tokens = ["?","114-","-14"]
+    reads = iter(["144" if issue=="left" else "114","14","114","19" if issue=="right" else "14"])
+    def ocr_read(crop):
+        return SimpleNamespace(txts=[] if issue=="blank" else [next(reads)], scores=[.979 if issue=="weak" else .998])
+    monkeypatch.setattr(mod.ocr, "run", ocr_read)
+    balance = None if issue=="untracked" else 141 if issue=="price" else 114
+    if issue=="missing":
+        first=None
+    if issue=="preexisting":
+        balance=True
+    result = mod._compact_first_quote(first,last,balance,tokens,2084,2102)
+    assert result == ((114,100) if issue in ("ok","arrow") else (-1,None))
+    assert not clicks and not actions
+
+
+@pytest.mark.parametrize("case", ["ok","panel","unverified","closed","no_quote","modal","missing"])
+def test_unsubmitted_upgrade_diagnostic_is_not_a_debit(monkeypatch, tmp_path, case):
+    from scripts.ops.mirror_decisions import compact_decisions
+    from scripts.ops.mirror_report import analyze
+
+    mod, shop, auto, clicks, actions, _ = _load_in_shop(monkeypatch)
+    _managed_farm(shop,1,[])
+    book = _track_shop(shop, auto, tmp_path, 578)
+    shop.expert_advisor.dual_farm = True
+    shop._upgrade_context = dict(system="charge",tier=2,special=None)
+    book.record(1,"purchase",before=578,after=237 if case!="unverified" else None,gift="摇晃的酒桶")
+    if case=="closed":
+        book.record(1,"shop_close",amount=237)
+    frame = Image.new("L",(2560,1440),210)
+    auto.screenshot = frame
+    auto.screenshots_queue = [frame,frame.copy()]
+    auto.find_map["mirror/shop/sort_button_assets.png"] = [None if case=="panel" else (610,115)]
+    auto.find_map["mirror/shop/power_up_assets.png"] = [(1609,1171)]
+    auto.find_map["mirror/shop/power_up_confirm_assets.png"] = [(400,600)] if case=="modal" else [None]
+    monkeypatch.setattr(shop,"_read_cost_quiet",lambda **kw:-1)
+    seen=[]
+    def header(shot,**kw):
+        seen.append(kw.get("initial"))
+        return (237,None) if case=="no_quote" else (-1,None)
+    monkeypatch.setattr(mod,"_upgrade_header",header)
+    if case=="missing":
+        shop._upgrade_context=None
+    assert shop.ego_gift_to_power_up() is False
+    assert not clicks and not actions
+    if case=="ok":
+        assert seen[0][0] is frame and seen[0][1]==237
+    if case in ("unverified","closed","missing","modal"):
+        assert not any(seen)
+    visit=compact_decisions(tmp_path)[0]["shops"][0]
+    assert visit["enhance"]==dict(count=0,spent=0)
+    assert visit["unconfirmed"]==int(case=="unverified")
+    if case in ("closed","panel","modal"):
+        assert "upgrade_skip" not in visit
+        return
+    record=visit["upgrade_skip"]
+    assert record["reason"]==("quote" if case=="no_quote" else "balance")
+    assert record["selection"]==shop._upgrade_context
+    headers=record["headers"]
+    assert len(headers)==2
+    for sample in headers:
+        image=tmp_path/sample["header"]
+        assert image.name.startswith("upgrade_skip_f1_visit1_")
+        assert Image.open(image).size==(460,150)
+    book.record(1,"shop_close",amount=237)
+    review=analyze(dict(mode="farm_hard",team=1,battle_events=[]),compact_decisions(tmp_path))
+    assert any("未提交强化" in s for s in review["review"])
+    assert review["unconfirmed_debits"]==int(case=="unverified")
+
+
+@pytest.mark.parametrize("case", ["stable","changed","second","broken","stale","special","modal","insufficient"])
+def test_compact_upgrade_only_starts_on_reconciled_inventory_selection(monkeypatch,tmp_path,case):
+    mod, shop, auto, clicks, actions, _ = _load_in_shop(monkeypatch)
+    _managed_farm(shop,1,[])
+    book = _track_shop(shop,auto,tmp_path,200)
+    shop.expert_advisor.dual_farm = True
+    shop._upgrade_context = dict(system="charge",tier=2,special="opening" if case=="special" else None)
+    opening = 151 if case=="second" else 114
+    start = 201 if case=="broken" else 200
+    book.record(1,"purchase",before=start,after=opening,gift="护腕")
+    first=Image.new("L",(2560,1440),210)
+    auto.screenshot=first
+    auto.screenshots_queue=[first,first if case=="stale" else first.copy(),first.copy(),first.copy(),first.copy()]
+    auto.find_map["mirror/shop/sort_button_assets.png"]=[(610,115)]
+    auto.find_map["mirror/shop/power_up_assets.png"]=[(1609,1171)]
+    auto.find_map["mirror/shop/power_up_confirm_assets.png"]=[(900,840)] if case=="modal" else [None,(900,840),None]
+    seen=[]
+    def header(image,*,initial=None):
+        seen.append(initial)
+        if initial:
+            assert initial[0] is first and initial[1]==opening
+            if case=="changed":
+                return (-1,None)
+            return (151,70) if case=="second" else (114,100)
+        return (-1,None)
+    monkeypatch.setattr(mod,"_upgrade_header",header)
+    monkeypatch.setattr(mod,"_is_button_unaffordable",lambda *a,**kw:case=="insufficient")
+    monkeypatch.setattr(shop,"_upgrade_balance_after",lambda: (81 if case=="second" else 14,"read"))
+    monkeypatch.setattr(mod,"retry",lambda: True)
+    shop.ego_gift_to_power_up()
+    if case in ("stable","second"):
+        assert clicks==[(1609,1171),(900,840)]
+        assert book.floors[1]["shops"][0]["debits"][-1]["kind"]=="enhance"
+        if case=="second":
+            assert seen[1:]==[None]
+    else:
+        assert not clicks
+
+
+def test_noir_farm_skill_budget_does_not_report_a_purchase(monkeypatch):
+    mod, shop, auto, clicks, actions, _ = _load_in_shop(monkeypatch)
+    _managed_farm(shop,3,["震荡手环"])
+    shop.system,shop.second_system_select="charge","tremor"
+    messages=[]
+    monkeypatch.setattr(mod.log,"info",messages.append)
+    monkeypatch.setattr(shop,"_skill_purchased",lambda *_:False)
+    monkeypatch.setattr(shop,"_visible_shelf_balance",lambda:478)
+    shop.selected_id_skill_replacement("search")
+    assert not clicks and not actions
+    assert len(messages)==1 and "478" in messages[0] and "扣款" not in messages[0]
