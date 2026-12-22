@@ -150,6 +150,13 @@ def lit_title(frame: np.ndarray, cx: int, cy: int) -> bool:
     return bool((gray >= 130).mean() >= .01)
 
 
+def personal_lantern(titles: list[str]) -> bool:
+    """A second injured owner may use only Gregor's own Lantern after the party search."""
+    conflicts = {"迫近之日", "知识树之枝", "荆棘花园", "执行", "表象放射器", "液囊", "水袋",
+                 "桑丘之血", "致奥德修斯", "我出剪刀，你呢？", "我出剪刀，你呢?"}
+    return titles.count("障眼把戏") == titles.count("提灯") == 1 and conflicts.isdisjoint(titles)
+
+
 def group_lantern(names: set[str]) -> bool:
     """21004 heals two allies on hit. 21203 only heals Gregor."""
     return bool(names & {"迫近之日", "知识树之枝"}) and not names.intersection(

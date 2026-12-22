@@ -1796,6 +1796,9 @@ def _inspect_ego_wheel_once(
         support = preferred_keywords in (_TEAM_HEAL_EGO_KEYWORDS, _HEAL_EGO_KEYWORDS, _SP_EGO_KEYWORDS,
                                          _DIRECT_HEAL, _DIRECT_TEAM)
         choices = preferred_keywords
+        if (diag_out or {}).get("personal_lantern") and not receipts.personal_lantern(wheel_txts_cache):
+            # An incomplete or changed wheel can still show a verified party heal.
+            choices = _DIRECT_TEAM
         if preferred_keywords in (_TEAM_HEAL_EGO_KEYWORDS, _DIRECT_TEAM) and receipts.group_lantern(names):
             choices += _SELF_HEAL_EGO_KEYWORDS
 
@@ -2354,8 +2357,12 @@ def _rouge_positions(formation, faces):
     return {x for slot, x in _portrait_moves(references, faces).items() if slot in confirmed}
 
 
-def _heal_probes(candidates: list[float], injured: float | None):
-    """Keep the group search order. Reuse the last open wheel only for its injured owner."""
+def _heal_probes(candidates: list[float], injured: float | None, personal: float | None = None):
+    """Keep all other probes intact. Move a verified personal wheel instead of adding one."""
+    if personal is not None and personal != injured and personal in candidates:
+        prior = _heal_probes(candidates, injured)
+        remaining = tuple((keys, [x for x in slots if x != personal]) for keys, slots in prior)
+        return (*remaining, (_DIRECT_HEAL, [personal]))
     if injured is None:
         return ((_TEAM_HEAL_EGO_KEYWORDS, candidates),)
     if candidates and candidates[-1] == injured:
@@ -2363,14 +2370,14 @@ def _heal_probes(candidates: list[float], injured: float | None):
     return ((_TEAM_HEAL_EGO_KEYWORDS, candidates), (_SELF_HEAL_EGO_KEYWORDS, [injured]))
 
 
-def _confirm_card_preview(original, previous, current, target, scale, keywords, excluded):
+def _confirm_card_preview(original, previous, current, target, scale, keywords, excluded, personal=False):
     """A first tap can leave just the highlighted card. Only confirm the exact live selection."""
     if not receipts.same_card_preview(original, previous, current, target):
         return False
     marker = _read_wave_turn(original, scale)
     if not all(marker) or _read_wave_turn(current, scale) != marker:
         return False
-    diagnostics = {}
+    diagnostics = {"personal_lantern": True} if personal else {}
     checked, opened, header, _ = _inspect_ego_wheel_once(
         current, preferred_keywords=keywords, require_preferred_match=True, exclude_x_centers=excluded,
         diag_out=diagnostics, preview_target=target,
@@ -2555,7 +2562,8 @@ def _equip_ego_on_slot(
             stable = 0
             if (attempt == 2 and require_preferred_match and preferred_keywords
                     and _confirm_card_preview(frame, preview, board, target, scale,
-                                              preferred_keywords, exclude_x_centers)):
+                                              preferred_keywords, exclude_x_centers,
+                                              bool((diag_out or {}).get("personal_lantern")))):
                 limit = 5
                 if not replacing and scale == 1.:
                     confirmed_preview = board
@@ -4047,9 +4055,10 @@ def run_extreme_battle(
     )
     last_proactive_turn = -99
     last_heal_portrait_x: float | None = None
-    from module.expert.endgame import ClashMemory, front_health, retry_progress, wave_care
+    from module.expert.endgame import ClashMemory, HealWheels, front_health, retry_progress, wave_care
 
     clash_memory = ClashMemory()
+    heal_wheels = HealWheels() if noir and summary.floor == 15 and tier == "extreme" else None
     previous_faces: dict[float, np.ndarray] = {}
     liquid_sac_face: dict[float, np.ndarray] = {}
     lantern_face: dict[float, np.ndarray] = {}
@@ -4219,6 +4228,8 @@ def run_extreme_battle(
                 # must not suppress a different sinner's skills or healing.
                 awaiting_retry_board = False
                 clash_memory.move("", {})
+                if heal_wheels:
+                    heal_wheels.move("", {})
                 blocked_heal_turn = None
                 last_game_turn_sig = last_heal_portrait_x = None
                 same_game_turn_streak = submit_failed_streak = consec_hopeless_turns = 0
@@ -4495,6 +4506,8 @@ def run_extreme_battle(
                 rejected=rebuilding_rejected and miss_count == 0 and not guide_clicked,
             ))
             clash_memory.move(wave_str, moved)
+            if heal_wheels:
+                heal_wheels.move(wave_str, moved)
             previous_faces = faces
             keys = {_slot_key(old): _slot_key(new) for old, new in moved.items()}
             last_heal_portrait_x = moved.get(last_heal_portrait_x)
@@ -4872,6 +4885,15 @@ def run_extreme_battle(
                 eff_heal_hp > normal_heal_hp or (turn_min_hp is not None and 0 < turn_min_hp <= 25)
             )
             max_probes = 1 if cached in cand_portraits and not urgent else (7 if tier == "extreme" else 2)
+            direct = healing and summary.floor >= 11 and (urgent or bool(bad_cols) or staggered_count > 0)
+            matched_wheels = (heal_wheels if not rose_gimmick_active and not adjusted_bar and not rebuilding_rejected
+                              and observation and observation.get("marker") else None)
+            personal = None
+            if matched_wheels and direct:
+                skipped = matched_wheels.conditional.intersection(cand_portraits)
+                if skipped:
+                    observation["conditional_heal_skipped"] = len(skipped)
+                    cand_portraits = [x for x in cand_portraits if x not in skipped]
             candidates = cand_portraits[:max_probes]
             if healing and keywords == _HEAL_EGO_KEYWORDS:
                 # The planner nominates a caster, often a healthy non-S3 slot.
@@ -4884,7 +4906,10 @@ def run_extreme_battle(
                 if tier == "guard" and injured is not None:
                     # Keep the two-wheel budget even when the first slot is hurt.
                     candidates.sort(key=lambda px: px == injured)
-                probe_passes = _heal_probes(candidates, injured)
+                if matched_wheels and urgent:
+                    losing = {float(c["owner_portrait_cx"]) for c in bad_cols}
+                    personal = matched_wheels.fallback(candidates, hp_by_owner, eff_heal_hp, losing, injured)
+                probe_passes = _heal_probes(candidates, injured, personal)
             else:
                 probe_passes = ((keywords, candidates),)
 
@@ -4896,7 +4921,7 @@ def run_extreme_battle(
                 if (pass_kw == _SELF_HEAL_EGO_KEYWORDS and len(pass_cands) == 1
                         and pass_cands[0] in unreadable_team_wheels):
                     pass_kw = _DIRECT_HEAL
-                if healing and summary.floor >= 11 and (urgent or bad_cols or staggered_count):
+                if direct:
                     if pass_kw == _TEAM_HEAL_EGO_KEYWORDS:
                         pass_kw = _DIRECT_TEAM
                     elif pass_kw == _HEAL_EGO_KEYWORDS:
@@ -4908,6 +4933,9 @@ def run_extreme_battle(
                     if any(abs(px_try - ex) < 45.0 for ex in ego_equipped):
                         continue
                     diag: dict[str, Any] = {}
+                    if personal is not None and px_try == personal:
+                        diag["personal_lantern"] = True
+                        observation["personal_lantern_probe"] = True
                     if (healing and summary.floor == 15 and scale == 1. and turn_budget is not None
                             and observation and observation.get("marker") and not adjusted_bar
                             and not retry_assignment and not rebuilding_rejected):
@@ -4929,6 +4957,8 @@ def run_extreme_battle(
                             preferred_keywords=pass_kw,
                             require_preferred_match=True,
                         )
+                    if matched_wheels and px_try in previous_faces:
+                        matched_wheels.see(px_try, diag)
                     if (healing and summary.floor in (14, 15) and not ok_eq
                             and pass_kw in (_DIRECT_TEAM, _TEAM_HEAL_EGO_KEYWORDS)
                             and diag.get("target_x") is None and not diag.get("wheel_txts")):
@@ -5225,6 +5255,8 @@ def run_extreme_battle(
                         preferred_keywords=_CLASH_BREAK_EGO_KEYWORDS,
                         require_preferred_match=True,
                     )
+                if heal_wheels and portrait_x in previous_faces:
+                    heal_wheels.see(portrait_x, clash_diag)
                 if summary.floor == 15 and clash_diag.get("wheel_open"):
                     _remember_group_lantern(lantern_face, previous_faces, portrait_x, clash_diag.get("wheel_txts") or [])
                 if clash_diag.get("wheel_open") and _remember_liquid_sac(

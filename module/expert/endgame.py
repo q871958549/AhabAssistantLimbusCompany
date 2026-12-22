@@ -20,6 +20,54 @@ def wave_care(floor: int, wave: str, turn: str, hp: list[int | None], threshold:
     return max(threshold, limit), bad >= 2 and (min(valid) <= 70 or sum(h <= 115 for h in valid) >= 2)
 
 
+class HealWheels:
+    """Track two wheel types by matched portrait within one wave. Never cache a click."""
+
+    def __init__(self) -> None:
+        self.wave = ""
+        self.conditional: set[float] = set()
+        self.personal: set[float] = set()
+
+    def move(self, wave: str, moved: dict[float, float]) -> None:
+        if not wave or wave != self.wave or len(set(moved.values())) != len(moved):
+            moved = {}
+        self.conditional = {moved[x] for x in self.conditional if x in moved}
+        self.personal = {moved[x] for x in self.personal if x in moved}
+        self.wave = wave
+
+    def see(self, x: float, diag: dict) -> None:
+        from module.expert.battle_receipts import personal_lantern
+
+        self.conditional.discard(x)
+        self.personal.discard(x)
+        if not self.wave or diag.get("wheel_open") is not True or diag.get("target_x") is not None:
+            return
+        names = diag.get("wheel_txts")
+        if not isinstance(names, list) or not all(isinstance(title, str) for title in names):
+            return
+        titles = set(names)
+        # Both users of Scissors require a conditional trigger. A conflicting title
+        # must preserve the direct search, including both versions of Lantern.
+        if (titles & {"我出剪刀，你呢？", "我出剪刀，你呢?"}
+                and not titles.intersection({"液囊", "水袋", "执行", "荆棘花园", "提灯", "表象放射器", "障眼把戏"})):
+            self.conditional.add(x)
+        elif personal_lantern(names):
+            self.personal.add(x)
+
+    def fallback(self, candidates: list[float], hp: dict[float, int | None], threshold: int,
+                 losing: set[float], injured: float | None) -> float | None:
+        if len(self.personal) != 1 or injured is None:
+            return None
+        owner = next(iter(self.personal))
+        health = hp.get(owner)
+        # W3 T24: Gregor at 145, a different ally at 62. Preserve that ally's
+        # fallback and do not turn the 190 HP party threshold into a personal one.
+        if (owner in candidates and owner != injured and owner not in losing
+                and type(health) is int and 0 < health <= min(145, threshold)):
+            return owner
+        return None
+
+
 class ClashMemory:
     """Remember only verified failures on different turns of the same wave and owner."""
 

@@ -164,3 +164,112 @@ def test_blocked_liquid_sac_only_reorders_one_verified_next_turn(issue):
     assert sorted(revised)==sorted(ready)
     if issue=="blocked":
         assert revised[-1]==new
+
+
+@pytest.mark.parametrize("case", [
+    "same", "moved", "new_wave", "unmatched", "not_a_wheel", "ambiguous", "partial", "also_heal", "retry",
+    "conflict", "hit", "mixed", "low_confidence",
+])
+def test_direct_heal_only_ignores_exact_scissors_on_the_same_matched_portrait(case):
+    from module.expert.endgame import HealWheels
+
+    wheels = HealWheels()
+    wheels.move("2/3", {})
+    titles = ["我出剪刀，你呢？", "玫瑰猎人"]
+    if case == "partial":
+        titles[0] = "我出剪刀"
+    if case == "also_heal":
+        titles.append("执行")
+    if case == "mixed":
+        titles.extend(["障眼把戏", "提灯"])
+    diag = dict(wheel_open=case != "not_a_wheel", wheel_txts=titles)
+    if case == "hit":
+        diag["target_x"] = 720
+    if case == "low_confidence":
+        diag["wheel_txts"] = []
+    wheels.see(720., diag)
+    if case == "conflict":
+        wheels.see(720., dict(wheel_open=True, wheel_txts=["液囊", "表象放射器"]))
+    if case == "retry":
+        wheels.move("", {})
+    moves = {720.: 720. if case=="same" else 882.}
+    if case == "unmatched":
+        moves.clear()
+    if case == "ambiguous":
+        moves[1206.] = 882.
+    wheels.move("3/3" if case == "new_wave" else "2/3", moves)
+    assert wheels.conditional == (set(moves.values()) if case in ("same", "moved") else set())
+
+
+@pytest.mark.parametrize("case", ["hurt", "lowest", "healthy", "unclear", "bad", "no_match", "garden", "different",
+                                  "duplicate", "unverified", "dead", "not_current", "sinclair", "title_only"])
+def test_secondary_heal_only_follows_an_injured_personal_lantern_after_other_heals(case):
+    from module.expert import extreme_battle as eb
+    from module.expert.endgame import HealWheels
+
+    wheels = HealWheels()
+    wheels.move("3/3", {})
+    names = ["障眼把戏", "提灯", "茶花"]
+    if case == "garden":
+        names += ["荆棘花园"]
+    if case == "sinclair":
+        names[0] = "迫近之日"
+    if case == "different":
+        names += ["知识树之枝"]
+    if case == "title_only":
+        names = ["提灯"]
+    diag = dict(wheel_open=True, wheel_txts=names)
+    wheels.see(1369., diag)
+    if case == "duplicate":
+        wheels.see(1693., diag)
+    wheels.move("3/3", {} if case == "no_match" else {1369.: 720., 1693.: 1693.})
+    hp = {720.: {"healthy": 146, "unclear": None, "dead": 0, "unverified": True}.get(case,145),
+          1206.: 194, 1531.: 62, 1693.: 267}
+    slots = [720., 1531., 1206., 1693.]
+    if case == "not_current":
+        slots.remove(720.)
+    injured = 720. if case == "lowest" else 1531.
+    fallback = wheels.fallback(slots, hp, 145, {720.} if case == "bad" else set(), injured)
+    assert fallback == (720. if case == "hurt" else None)
+    before = [(x,k) for k, positions in eb._heal_probes(slots, injured) for x in positions]
+    after = [(x,k) for k, positions in eb._heal_probes(slots, injured, fallback) for x in positions]
+    if case == "hurt":
+        assert after == before[1:] + [(720., eb._DIRECT_HEAL)]
+    else:
+        assert after == before
+
+
+@pytest.mark.parametrize("case", ["ok", "only_title", "unsafe", "dark", "sinclair", "conflict", "unreadable",
+                                  "two", "foreign", "garden", "party"])
+def test_secondary_heal_requires_gregor_on_the_current_wheel(monkeypatch, case):
+    from module.expert import extreme_battle as eb
+
+    names = ["障眼把戏", "提灯"]
+    if case == "only_title":
+        names[0] = "茶花"
+    if case == "garden":
+        names = ["障眼把戏", "荆棘花园", "提灯"]
+    if case == "party":
+        names = ["表象放射器", "液囊"]
+    if case == "sinclair":
+        names[0] = "迫近之日"
+    if case in ("conflict", "two", "foreign"):
+        names.append({"conflict": "知识树之枝", "two": "提灯", "foreign": "桑丘之血"}[case])
+    frame = np.zeros((1440, 2560, 3), np.uint8)
+    boxes = []
+    for i in range(len(names)):
+        x = 704 + 552*i
+        if not (i == 1 and case == "dark"):
+            frame[688:701, x-20:x+20] = (95, 213, 255)
+        left = x-240
+        boxes.append([[left-12,139], [left+12,139], [left+12,151], [left-12,151]])
+    pct = "40%" if case == "unsafe" else "0%"
+    monkeypatch.setattr(eb, "_default_ocr_text", lambda *a, **kw: "更多信息 侵蚀概率 " + pct)
+    scores = [.5 if case == "unreadable" else .99, .99, .99]
+    monkeypatch.setattr(eb, "ocr", SimpleNamespace(run=lambda c: SimpleNamespace(txts=names, boxes=boxes, scores=scores)))
+    diag = {"personal_lantern": True}
+    pick, opened, *_ = eb._inspect_ego_wheel_once(frame, preferred_keywords=eb._DIRECT_HEAL,
+                                                  require_preferred_match=True, diag_out=diag)
+    assert opened and pick == ((1256, 420) if case in ("ok", "garden", "party") else None)
+    if pick:
+        assert diag["selected_title"] == {"ok": "提灯", "garden": "荆棘花园", "party": "液囊"}[case]

@@ -4315,3 +4315,102 @@ def test_delayed_f15_heal_is_verified_in_same_turn_before_reassignment(tracked_e
     assert row["support"]["retained"]==row["departed"]==(case=="stable")
     assert row["support"].get("recheck") == {"stable":"ready", "changed":"changed", "unready":"chain"}.get(case)
     assert json.dumps(t.events)
+
+
+@pytest.mark.parametrize("case", [
+    "rescue", "healthy", "new_face", "ambiguous", "new_wave", "red", "normal", "other_floor",
+    "group_loaded", "group_pending", "lost_marker", "late_failure", "no_submit",
+])
+def test_noir_wheel_order_w3_t24_keeps_group_first_and_follows_healthy_scissors(monkeypatch, tracked_extreme, case):
+    import numpy as np
+
+    eb = tracked_extreme.eb
+    phases = iter(["select", "select", "victory"])
+    advisor = SimpleNamespace(archetype="charge" if case != "red" else "bleed", secondary_archetype="tremor")
+    xs = (720., 882., 1369., 1531.)
+    slots = [dict(col_idx=i, cx=x, owner_portrait_cx=x, is_portrait=True, ribbon_x=x+56) for i, x in enumerate(xs)]
+    faces = np.random.default_rng(24).integers(0, 255, (5, 69, 68), dtype=np.uint8)
+    probes = []
+    turns = []
+
+    def marker(*args):
+        turns.append(1)
+        if len(turns) == 1:
+            return "2/3" if case=="new_wave" else "3/3", "23"
+        return "3/3", "" if case=="lost_marker" else "24"
+
+    def portraits(*args):
+        order = [0,1,2,3] if len(turns)==1 else [2,0,1,3]
+        if len(turns) == 2 and case in ("new_face", "ambiguous"):
+            order[1] = 4 if case == "new_face" else 1
+        return dict(zip(xs, faces[order]))
+
+    def scan(x, *args, preferred_keywords, diag_out, **kw):
+        n = len(turns)
+        probes.append((n, x, diag_out.get("personal_lantern")))
+        diag_out.update(wheel_open=True, wheel_txts=[])
+        if x == (720. if n==1 else 882.):
+            diag_out["wheel_txts"] = ["我出剪刀，你呢？", "玫瑰猎人"]
+        if x == (1369. if n==1 else 720.):
+            diag_out["wheel_txts"] = ["障眼把戏", "提灯"]
+            if diag_out.get("personal_lantern"):
+                assert preferred_keywords == eb._DIRECT_HEAL
+                if case != "late_failure":
+                    diag_out.update(target_x=1200, selected_title="提灯", confirmed=True)
+                    return True
+        if n == 2 and x == 1369. and case.startswith("group_"):
+            diag_out.update(target_x=1200, selected_title="液囊", confirmed=case=="group_loaded")
+            return case == "group_loaded"
+        return False
+
+    def vitals(frame, col, *args):
+        hp = [347, 290, 100, 46] if len(turns)==1 else [145, 347, 194, 62]
+        if case == "normal":
+            hp = [300, 300, 300, 300]
+        elif len(turns) == 2 and case == "healthy":
+            hp[0] = 233
+        return hp[col["col_idx"]], 45
+
+    monkeypatch.setattr(eb, "_detect_screen_phase", lambda *a, **kw: next(phases, "victory"))
+    monkeypatch.setattr(eb, "_read_wave_turn", marker)
+    monkeypatch.setattr(eb, "detect_battle_columns_bgr", lambda *_: slots)
+    monkeypatch.setattr(eb, "_portrait_samples", portraits)
+    monkeypatch.setattr(eb, "count_fielded_portraits", lambda _: 4)
+    monkeypatch.setattr(eb, "_classify_ribbon_at_cx_bgr", lambda *a, **kw: "favorable")
+    monkeypatch.setattr(eb, "read_column_vitals_bgr", vitals)
+    monkeypatch.setattr(eb, "plan_post_p_board", lambda *a, **kw: {"actions":[dict(slot_idx=0, action="use_heal_ego")]})
+    monkeypatch.setattr(eb, "_try_verified_toggle", lambda *_: False)
+    monkeypatch.setattr(eb, "_ensure_ego_slot_chained", lambda *a, **kw: True)
+    monkeypatch.setattr(eb, "_equip_ego_on_slot", scan)
+    monkeypatch.setattr(eb, "_ORIG_EQUIP_EGO_ON_SLOT", scan)
+    monkeypatch.setattr(eb.auto, "mouse_click", lambda *a: None, raising=False)
+    monkeypatch.setattr(eb.auto, "find_element", lambda *a, **k: None, raising=False)
+    def submit(scale, turn_log, **kw):
+        if case != "no_submit":
+            turn_log.update(submit_key_attempted=True, support_badge=True)
+        return True
+
+    monkeypatch.setattr(eb, "_submit_battle_turn", submit)
+    budget = eb.BattleTimeBudget(eb.time.time())
+    result = eb.run_extreme_battle(14 if case == "other_floor" else 15, advisor=advisor, turn_budget=budget)
+    actual = [x for n, x, _ in probes if n == 2]
+    row = budget.clash_observations[-1]
+    if case in ("rescue", "late_failure", "no_submit"):
+        assert actual == [1369., 1531., 720.]
+        assert probes[-1][-1] is True and row["personal_lantern_probe"]
+        assert result.proactive_heals == int(case == "rescue")
+        if case != "late_failure":
+            assert row["support"]["loaded"] and row["support"]["title"] == "提灯"
+            assert result.turn_logs[-1]["heal_submitted"] == (case == "rescue")
+    elif case.startswith("group_"):
+        assert actual == [1369.]
+        assert result.proactive_heals == int(case=="group_loaded")
+    elif case == "healthy":
+        assert actual == [720., 1369., 1531.]
+    elif case in ("new_face", "ambiguous"):
+        assert 882. in actual and (2,720.,True) in probes
+    else:
+        assert actual == list(xs)
+        assert not row.get("personal_lantern_probe")
+    assert bool(row.get("conditional_heal_skipped")) == (case in (
+        "rescue", "late_failure", "no_submit", "group_pending", "group_loaded", "healthy"))
