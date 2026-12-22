@@ -6602,3 +6602,111 @@ def test_noir_t5_existing_shelf_priority_with_fresh_offer(monkeypatch, tmp_path,
         assert visit["debits"][0]["cost"] == 205 and visit["debits"][0]["gift"] == wanted
         assert len(panel_reads) == 2 and clicks[:2] == [b, button]
         assert not visit.get("fusion_prompts")
+
+
+def _four_digit_debit_frames(case):
+    # F15 3826 → 3774. Both new headers say 3774 → 3669.
+    def make(old):
+        frame = np.full((1440, 2560), 15, np.uint8)
+        strip = frame[130:280, 1800:2260]
+        strip[39:111, 57:130] = 190
+        strip[45:105, 63:124] = 15
+        x = 277 if old else 269
+        if old or case != "no_arrow":
+            for i in range(21):
+                strip[65+i, x:x+21-2*abs(i-10)] = 190
+        for start in ((147, 177, 207, 237) if old else (147, 175, 201, 229)):
+            strip[49:102, start:start+23] = 110
+            strip[65:82, start+7:start+13] = 18
+        for start in ((313, 342, 368, 396) if old else (305, 336, 366, 396)):
+            strip[49:102, start:start+24] = 185
+            strip[65:82, start+7:start+13] = 18
+        if not old and case == "conflict":
+            strip[54:68, 151:163] = 15
+        if not old and case == "missing":
+            strip[49:102, 147:170] = 15
+        return Image.fromarray(frame)
+
+    quote, first, second = make(True), make(False), make(False)
+    if case == "changed":
+        second.putpixel((2010, 196), 0)
+    return quote, first, first if case == "stale" else second
+
+
+@pytest.mark.parametrize("case", [
+    "valid", "unknown", "missing", "stale", "changed", "weak", "weak_next", "wrong", "next", "no_arrow", "conflict",
+    "drawn", "prior", "red", "farm", "special", "no_visit", "other_price", "gap", "not_noir", "other_floor", "new_card", "no_price", "wrong_balance",
+])
+def test_last_shop_verified_52_only_releases_the_next_card(monkeypatch, tmp_path, case):
+    mod, shop, auto, clicks, *_ = _load_in_shop(monkeypatch)
+    book = _track_shop(shop, auto, tmp_path, 3926)
+    book.record(1, "shop_close", amount=3926)
+    floor = 14 if case == "other_floor" else 15
+    book.record(floor, "shop_open", amount=3926)
+    book.record(floor, "party_heal", before=3926, after=3827 if case == "gap" else 3826, quote=100)
+    if case == "prior":
+        book.record(floor, "purchase", before=3826, after=None)
+    if case == "no_visit":
+        book.record(floor, "shop_close", amount=3826)
+    shop.expert_advisor.noir_push = case != "not_noir"
+    shop.expert_advisor.owned_gifts = ["翻新的商品"]
+    shop._decision_floor = floor
+    shop.endless_rich_shop = True
+    shop.farm_hard = case == "farm"
+    shop.shopping_strategy = False
+    shop.system, shop.second_system_select = ("bleed", "charge") if case == "red" else ("charge", "tremor")
+    shop.second_system, shop.second_system_setting = True, 1
+    shop._upgrade_context = dict(system="charge", tier=3, special="opening" if case == "special" else None)
+    quote, first, second = _four_digit_debit_frames(case)
+    auto.screenshots_queue = [quote.copy(), quote, quote.copy(), first, second]
+    auto.find_map["mirror/shop/sort_button_assets.png"] = [(610, 115)]
+    auto.find_map["mirror/shop/power_up_assets.png"] = [(1609, 1171)]
+    confirm = (900, 840)
+    auto.find_map["mirror/shop/power_up_confirm_assets.png"] = [None, confirm, None, confirm if case == "drawn" else None]
+    monkeypatch.setattr(mod, "_is_selected_gift_maxed", lambda: False)
+    monkeypatch.setattr(mod, "_is_region_enabled_bright", lambda *a, **kw: True)
+    monkeypatch.setattr(mod, "_is_button_unaffordable", lambda *a, **kw: False)
+    monkeypatch.setattr(mod, "retry", lambda: True)
+    monkeypatch.setattr(mod, "_upgrade_header", lambda *a, **kw: (3826, 53 if case == "other_price" else 52))
+    monkeypatch.setattr(shop, "_upgrade_balance_after", lambda: (-1, "unreadable"))
+    sizes = []
+
+    def read(image):
+        sizes.append(image.size)
+        n = len(sizes)
+        word = ("3774" if n % 2 else "3669")
+        if (n == 3 and case == "wrong") or (n == 4 and case == "next"):
+            word = "3775"
+        weak = (case == "weak" and n == 1) or (case == "weak_next" and n == 4)
+        return SimpleNamespace(txts=[] if case == "unknown" else [word], scores=[.97 if weak else .995])
+
+    monkeypatch.setattr(mod.ocr, "run", read)
+    if case in ("new_card", "no_price", "wrong_balance"):
+        first_card, second_card = (1790, 753), (2157, 753)
+        auto.screenshots_queue[:0] = [quote.copy(), quote.copy()]
+        auto.find_map["mirror/shop/enhance_gifts/charge.png"] = [[first_card, second_card]]
+        shop.second_system_action = [True]*4
+        shop.first_gift_enhance = True
+        shop.shop_sell_list = []
+        monkeypatch.setattr(shop, "_get_cost", lambda *a, **kw: 3826)
+        monkeypatch.setattr(shop, "_read_cost_quiet", lambda **kw: 3774 if second_card in clicks else 3826)
+        monkeypatch.setattr(mod, "_rank_upgrade_tags", lambda frame, tags, scale: tags)
+        monkeypatch.setattr(mod, "_upgrade_tier", lambda *a: 3)
+        monkeypatch.setattr(mod, "_upgrade_target", lambda frame, tag, scale: tag)
+        next_offer = {"new_card": (-1, None), "no_price": (3774, None), "wrong_balance": (3775, 42)}[case]
+        monkeypatch.setattr(mod, "_upgrade_header", lambda *a, **kw: next_offer if second_card in clicks else (3826, 52))
+        shop.enhance_gifts()
+        # The next card has no independent price. Do not submit the old preview or repeat the first card.
+        assert clicks[2:] == [first_card, (1609, 1171), confirm, second_card]
+        assert book.floors[floor]["shops"][-1]["debits"][-1]["after"] == 3774
+        return
+    released = shop.ego_gift_to_power_up()
+    assert clicks == [(1609, 1171), confirm]
+    assert released is (case == "valid")
+    visit = book.floors[floor]["shops"][-1]
+    if case == "valid":
+        assert sizes == [(149, 118), (159, 118), (121, 84), (131, 84)]
+        assert visit["debits"][-1]["after"] == 3774 and visit["unconfirmed"] == 0
+    elif case in {"weak", "weak_next", "next", "wrong", "changed", "no_arrow", "conflict", "missing", "drawn", "stale"}:
+        assert visit["unconfirmed"] == 1
+        assert not any(d["kind"] == "enhance" for d in visit["debits"])

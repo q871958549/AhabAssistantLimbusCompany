@@ -935,6 +935,10 @@ def _shortfall_fields(strip: np.ndarray, digits: int, magnitude_digits: int = 2,
     return current[0][0], ax, magnitude[0][0], magnitude[-1][0] + magnitude[-1][2]
 
 
+def _discounted_four_digit_step(balance: int, cost: int) -> bool:
+    return cost == 52 and 1105 <= balance <= 9999-cost
+
+
 def _delayed_upgrade_receipt(samples: list[tuple[str, Image.Image | None]], before: int,
                              cost: int | None) -> int | None:
     """Read a completed debit only. The next preview never authorizes a second input."""
@@ -968,6 +972,25 @@ def _delayed_upgrade_receipt(samples: list[tuple[str, Image.Image | None]], befo
         if not moved:
             return None
         left, right = moved
+        if _discounted_four_digit_step(balance, cost):
+            # F15: 3826 → 3774, then 3774 → 3669. The discounted second
+            # step is 105, not 2 * 52. Check it only as a panel fingerprint.
+            fields = _positive_upgrade_fields(first, (4, 4))
+            if not fields:
+                return None
+            _, following = fields
+            start, end = following[0][0], following[-1][0] + following[-1][2]
+            if (abs(left-147) > 2 or abs(right-left-105) > 2
+                    or abs(start-305) > 2 or abs(end-start-115) > 2):
+                return None
+            # Preselect margins by geometry. The old tall crop read
+            # 3774 at .900, the two compact panels both scored above .998.
+            for shot, side, y, pad in ((first, 12, 26, 10), (second, 8, 33, 0)):
+                for x0, x1, value in ((left, right, balance), (start, end, balance-105)):
+                    band = shot.crop((x0-side, y, x1+side, 150-y))
+                    if not exact(ImageOps.expand(band, border=pad, fill=0), value):
+                        return None
+            return balance
         # Two or three narrow 1s occupy 66 or 55 px instead of ~76 px.
         # Choose both crops by geometry before OCR. Never retry a weak read.
         crops = ((7, 24, 18), (7, 18, 24))
@@ -1816,6 +1839,35 @@ class Shop:
                 return amount
         return amount if type(amount) is int and 100 <= amount <= 999 else None
 
+    def _advance_after_discount(self, before: int, paid: int, cost: int) -> bool:
+        """Finish this inventory card only. The caller marks its position and rescans the shelf."""
+        selection = getattr(self, "_upgrade_context", None) or {}
+        advisor = getattr(self, "expert_advisor", None)
+        if (not _discounted_four_digit_step(paid, cost) or self._decision_floor != 15
+                or not self.endless_rich_shop or self.farm_hard or self.shopping_strategy or not self._noir()
+                or getattr(advisor, "noir_push", False) is not True or "翻新的商品" not in advisor.owned_gifts
+                or selection.get("special") is not None or selection.get("tier") != 3
+                or selection.get("system") not in ("charge", "tremor", "poise")):
+            return False
+        ledger = getattr(advisor, "decision_ledger", None)
+        visits = getattr(ledger, "floors", {}).get(15, {}).get("shops", [])
+        if not visits:
+            return False
+        visit = visits[-1]
+        debits = visit.get("debits") or []
+        if (visit.get("returned") is not False or visit.get("unconfirmed") != 0
+                or visit.get("unconfirmed_actions") or visit.get("upgrade_skip") or len(debits) < 2):
+            return False
+        balance = visit.get("entry")
+        for step in debits:
+            after = step.get("after")
+            if (type(balance) is not int or type(after) is not int or not 0 < after < balance
+                    or step.get("before") != balance or step.get("cost") != balance-after):
+                return False
+            balance = after
+        return (balance == paid and debits[-1].get("kind") == "enhance"
+                and debits[-1]["before"] == before and debits[-1].get("selection") == selection)
+
     def ego_gift_to_power_up(self):
         """Upgrade the currently selected gift at most twice (0 -> + -> ++), stopping cleanly on ++/dimmed/low Cost."""
         auto.model = "clam"
@@ -1826,6 +1878,17 @@ class Shop:
         reserve = 0
         selection = getattr(self, "_upgrade_context", None) or {}
         advisor = getattr(self, "expert_advisor", None)
+        # After moving to another card, require the newly selected panel
+        # to quote against the last posted four-digit balance. Never carry its price.
+        if (self.endless_rich_shop and self._decision_floor == 15 and self._noir()
+                and getattr(advisor, "noir_push", False) is True):
+            book = getattr(advisor, "decision_ledger", None)
+            visits = getattr(book, "floors", {}).get(15, {}).get("shops", [])
+            if visits and visits[-1].get("returned") is False and visits[-1].get("debits"):
+                prior = visits[-1]["debits"][-1]
+                if (prior.get("kind") == "enhance" and type(prior.get("after")) is int
+                        and _discounted_four_digit_step(prior["after"], prior.get("cost"))):
+                    verified_balance = prior["after"]
         if (self.endless_rich_shop and not self.farm_hard and not self.shopping_strategy and self._noir()
                 and not selection.get("special") and selection.get("tier") in (1, 2)
                 and getattr(advisor, "noir_push", False) is True):
@@ -1963,7 +2026,7 @@ class Shop:
                 if after_cost < 0 and (paid := _delayed_upgrade_receipt(samples, cur_cost, expected)) is not None:
                     self._record_debit("enhance", cur_cost, paid, quote=expected)
                     log.info(f"强化扣款双帧核实，剩余 {paid}，不据此再次强化")
-                    return False
+                    return pass_index == 0 and self._advance_after_discount(cur_cost, paid, expected)
                 self._record_debit("enhance", cur_cost, after_cost, quote=expected, upgrade_samples=samples)
                 if after_cost < 0 or after_cost >= cur_cost or (expected is not None and cur_cost - after_cost != expected):
                     log.warning("强化后未确认扣款，停止重复操作")

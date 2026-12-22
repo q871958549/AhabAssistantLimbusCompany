@@ -84,7 +84,8 @@ def _pack_title(lines) -> str:
 def _read_infinity_title(lines, pack):
     title = _pack_title(lines)
     clipped = {"血味": "血腥味", "仲春夜之梦": "仲春夜之梦2"}.get(title)
-    if (not clipped and re.search(r"[一-鿿]|line", title, re.I)) or path_manager.current_language != "zh_cn":
+    rail_fragment = title in {"RO号ND", "ROUN线", "R号线", "RO号线", "RS号线", "R7号线"}
+    if (not clipped and not rail_fragment and re.search(r"[一-鿿]|line", title, re.I)) or path_manager.current_language != "zh_cn":
         return title
     # On flat cards the name is higher. A logo and the LV marker can
     # otherwise hide the railway number and be scored as an unknown pack.
@@ -93,6 +94,12 @@ def _read_infinity_title(lines, pack):
     if not 0 <= lane < 5 or abs(pack[0] / scale - (543 + 421 * lane)) > 20:
         return title
     cx = 443 + 421 * lane
+    if rail_fragment:
+        # The flat Line 5 card overlaps ROUND at y=890. A fragment only
+        # warrants a title-band read on this card, never a railway decision.
+        box = tuple(round(v * scale) for v in (cx-188, 890, cx+183, 1004))
+        names = auto.find_text_element("", my_crop=box, only_text=True) or []
+        return "5号线" if len(names) == 1 and str(names[0]).strip() == "5号线" else title
     if clipped:
         # A narrow, taller crop recovered the middle glyph on the F12 flat card.
         box = tuple(round(v * scale) for v in (cx - 169, 886, cx + 169, 1031))

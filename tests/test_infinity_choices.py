@@ -610,3 +610,37 @@ def test_hard_farm_f5_avoids_or_refreshes_experience_memory_pack(monkeypatch, tm
     offers = ["琢春", "号线", "割舍", "号线", "经验"]
     assert (advisor._lookup_pack_base_danger("经验") or 0.0) >= 30.0
     assert advisor.choose_theme_pack(5, True, offers, [-5] * 5, 3)[1] is True
+
+
+@pytest.mark.parametrize("raw", ["RO号ND", "ROUN线", "R号线", "RO号线", "RS号线", "R7号线"])
+@pytest.mark.parametrize("lane", range(5))
+def test_merry_go_round_fragment_promotes_only_a_reread_line_five(monkeypatch, raw, lane):
+    monkeypatch.setattr(packs.path_manager, "current_language", "zh_cn")
+    monkeypatch.setattr(packs.cfg, "set_win_size", 1440)
+    seen = []
+    target = (543 + 421*lane, 451)
+
+    def read(_, my_crop, only_text):
+        seen.append(my_crop)
+        return [raw] if len(seen) == 1 else ["5号线"]
+
+    monkeypatch.setattr(packs.auto, "find_text_element", read)
+    assert packs._read_infinity_pack(target, {"号线": -13}, {}, -5) == ("5号线", -13)
+    assert seen == [packs._pack_title_box(target, 1440), (255+421*lane, 890, 626+421*lane, 1004)]
+
+
+@pytest.mark.parametrize("second", [[], ["5号"], ["号线"], ["4号线"], ["5号线", "3号线"], ["5号线续篇"]])
+def test_railway_number_is_not_inferred_from_an_english_logo(monkeypatch, second):
+    monkeypatch.setattr(packs.path_manager, "current_language", "zh_cn")
+    monkeypatch.setattr(packs.cfg, "set_win_size", 1440)
+    boxes = []
+    monkeypatch.setattr(packs.auto, "find_text_element",
+                        lambda *a, my_crop, **kw: boxes.append(my_crop) or second)
+    assert packs._read_infinity_title(["RO号ND"], (550, 452)) == "RO号ND"
+    assert len(boxes) == 1
+    for name in ("5号线", "4号线", "3号线！终点站", "RO号ND复刻", "1号线", "RO号线A"):
+        assert packs._read_infinity_title([name], (550, 452)) == name
+    assert packs._read_infinity_title(["RO号ND"], (683, 452)) == "RO号ND"
+    monkeypatch.setattr(packs.path_manager, "current_language", "en")
+    assert packs._read_infinity_title(["RO号ND"], (550, 452)) == "RO号ND"
+    assert len(boxes) == 1
