@@ -76,6 +76,22 @@ def previous_segment(run: Path, summary: dict) -> Path | None:
     return None
 
 
+def restore_closed_stock(advisor, prior: Path, floor: int) -> None:
+    """Use only a finished shop from the verified same run. Never inherit a pending selection."""
+    from scripts.ops.mirror_decisions import compact_decisions
+
+    stock = getattr(advisor, "exhausted_s1", None)
+    if not isinstance(stock, set) or prior.is_symlink() or (prior / "floor_decisions.json").is_symlink():
+        return
+    for row in compact_decisions(prior, all_floors=True):
+        if row["floor"] > floor:
+            continue
+        for shop in row["shops"]:
+            ids = shop.get("empty_s1")
+            if shop["returned"] is True and isinstance(ids, list):
+                stock.update(n for n in ids if type(n) is int and 0 <= n < 12)
+
+
 def restore_decisions(advisor, prior: Path, floor: int) -> None:
     """Called after restore_advisor verifies the latest landing. No previous screen position is retained."""
     from scripts.ops.mirror_decisions import _picked_title, compact_decisions
@@ -88,9 +104,8 @@ def restore_decisions(advisor, prior: Path, floor: int) -> None:
             break
         if compact_decisions(prior) != summary.get("floor_decisions"):
             break
+        restore_closed_stock(advisor, prior, floor)
         for row in compact_decisions(prior, all_floors=True):
-            for shop in row["shops"]:
-                advisor.exhausted_s1.update(n for n in shop.get("empty_s1", []) if type(n) is int and 0 <= n < 12)
             if row["floor"] == floor and not advisor.current_pack_name and (name := _picked_title(row)):
                 advisor.current_pack_name = name
                 advisor.confirmed_pack = (floor, name)
@@ -99,7 +114,15 @@ def restore_decisions(advisor, prior: Path, floor: int) -> None:
                 if (fight.get("floor") == floor and fight.get("battle_restarts") == 1
                         and fight.get("deadline_kind") == "hard_limit" and _valid_battle_budget(fight)):
                     history.insert(0, fight["last_restart_from"])
-        if not summary.get("recovery") or not (prior := previous_segment(prior, summary)):
+        if not summary.get("recovery"):
+            from scripts.ops.mirror_report import _reload_chain
+
+            for retired in _reload_chain(prior, summary):
+                old = read_json(retired / "cycle_summary.json")
+                if push_matches(old, exact=True) and old.get("team") == summary["team"]:
+                    restore_closed_stock(advisor, retired, floor)
+            break
+        if not (prior := previous_segment(prior, summary)):
             break
     advisor.last_floor_retries = history
 

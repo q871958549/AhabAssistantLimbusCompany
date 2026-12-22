@@ -167,7 +167,6 @@ class MirrorExpertAdvisor:
         self._engine = engine
         self._engine_failed = False
         self.dual_farm = False
-        self.exhausted_s1: set[int] = set()
         self.proven_reruns: set[tuple[int, str]] = set()
         self._recorder = recorder
         self.decision_ledger = None
@@ -189,6 +188,8 @@ class MirrorExpertAdvisor:
         self.reset()
 
     def reset(self) -> None:
+        self.exhausted_s1: set[int] = set()
+        self.last_floor_retries: list[list[int]] = []
         self.trial_ledger = _empty_trial_ledger()
         self.owned_gifts: list[str] = []
         self.current_pack_name = ""

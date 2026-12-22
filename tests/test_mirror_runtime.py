@@ -6442,3 +6442,41 @@ def test_attempt_question_rechecks_the_full_affinity_text_and_recording(monkeypa
     monkeypatch.setattr(ocr, "run", read)
     monkeypatch.setattr(type(e), "intro_clock", staticmethod(lambda _: None if case == "missing_clock" else 1985))
     assert e.check_question(frame) == ((title, pair, 1985) if case == "matching" else None)
+
+
+@pytest.mark.parametrize("fault", ["ok", "unclosed", "bad_index", "future", "replacement"])
+def test_reload_exhaustion_and_retry_memory_end_with_one_dungeon(tmp_path, monkeypatch, fault):
+    import os
+
+    from scripts.ops.mirror_decisions import DecisionLedger
+
+    parent = tmp_path / "mirror_loop"
+    source, dest = [parent / ("run_20261222_" + s) for s in ("125406", "132059")]
+    advisor = _advisor(tmp_path)
+    saved = dict(mode="endless_15f", team=3, formation_number=3, gift_systems=["charge","tremor"],
+                 starlight_preset="full_3", start_floor=0, outcome="running", modules_before=65,
+                 entry_starlight=1159, owned_gifts=["震荡手环"], trial_ledger=dict(advisor.trial_ledger))
+    write_json(source / "cycle_summary.json", saved)
+    book = DecisionLedger(source)
+    layer = 4 if fault == "future" else 2
+    book.record(layer, "shop_open", amount=1210)
+    book.record(layer, "empty_s1", sinner=20 if fault=="bad_index" else 2)
+    if fault != "unclosed":
+        book.record(layer, "shop_close", amount=500)
+    if fault == "replacement":
+        write_json(book.path, dict(read_json(book.path), run="changed"))
+    beat = dict(floor=3, scene="theme_pack", progress_seq=21, started_at=100, last_progress_at=210,
+                last_touch_at=210, modules_before=65)
+    write_json(source/"last_progress.json", beat)
+    write_json(tmp_path/"latest_progress.json", beat)
+    dest.mkdir()
+    shot = dest / "resume_before.png"
+    shot.touch()
+    os.utime(shot, (212,212))
+    monkeypatch.setattr(recovery, "current_game_start", lambda: 80)
+    monkeypatch.setattr(recovery, "time", SimpleNamespace(time=lambda: 214))
+    assert recovery.restore_reload(advisor, dest, 3, team=3)
+    assert advisor.exhausted_s1 == ({2} if fault=="ok" else set())
+    advisor.last_floor_retries = [[1,2,12]]
+    advisor.reset()
+    assert not advisor.exhausted_s1 and not advisor.last_floor_retries

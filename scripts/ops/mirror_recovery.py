@@ -1298,6 +1298,14 @@ def restore_reload(advisor, out_dir, floor, *, team=2):
             logging.info("已核实寻路进战交接，合并两段饰品及苦难记录，未重放任何操作")
         _restore_fusion_history(advisor, prior, floor)
         _restore_selected_pack(advisor, prior, floor)
+        if push_matches(saved, exact=True) and history is saved:
+            from scripts.ops.mirror_endurance import restore_closed_stock
+            from scripts.ops.mirror_report import _reload_chain
+
+            restore_closed_stock(advisor, prior, floor)
+            for retired in _reload_chain(prior, saved):
+                if push_matches(read_json(retired / "cycle_summary.json"), exact=True):
+                    restore_closed_stock(advisor, retired, floor)
         return dict(source=prior.name, entry_starlight=balance, modules_before=before,
                     skip_skill_floor=floor if recovery.get("skip_skill_floor") == floor else None)
     except (OSError, TypeError, ValueError, KeyError, IndexError, AttributeError, RuntimeError):

@@ -4091,3 +4091,46 @@ def test_reload_never_uses_a_route_click_as_a_safe_boundary(tmp_path):
     _, info = loop.check_heartbeat_staleness(path, now=201)
     assert loop._reload_boundary(info, 201)
     assert not loop._reload_boundary(info, 210)
+
+
+@pytest.mark.parametrize("fault", ["ok", "new_team", "wrong_cut", "later_game", "changed_receipt"])
+def test_verified_reload_before_timeout_retains_opening_and_waves(tmp_path, fault):
+    first, middle, last, summary = _reload_fixtures(tmp_path)
+    for folder in (first, middle):
+        path = folder / "cycle_summary.json"
+        saved = review.read_json(path)
+        saved.update(formation_number=2, gift_systems=["bleed", "charge"])
+        if folder == first:
+            saved.update(start_floor=0, battle_events=[dict(floor=1, elapsed_sec=90, battle_restarts=0)])
+        if fault == "new_team" and folder == first:
+            saved["team"] = 3
+        review.write_json(path, saved)
+    if fault == "wrong_cut":
+        os.utime(middle / "resume_before.png", (175, 175))
+    if fault == "later_game":
+        (first.parent / "run_20261214_031100").mkdir()
+    summary.update(gift_systems=["bleed", "charge"], formation_number=2,
+                   outcome="stuck_battle_timeout", interrupted_at=415, modules_after=None)
+    review.write_json(last / "cycle_summary.json", summary)
+    review.write_json(last / "last_progress.json", dict(floor=15, started_at=300, last_progress_at=410))
+    final = tmp_path / "mirror_loop" / "run_20261214_061000"
+    receipt = dict(mode="endless_15f", preset="full_3", source=last.name, team=2, floor=15, started_at=300,
+                   last_progress_at=410, interrupted_at=415, confirmed_at=427, resumed_scene="battle",
+                   entry_starlight=1233, modules_before=100)
+    review.write_json(final / "recovery.json", receipt)
+    if fault == "changed_receipt":
+        receipt["last_progress_at"] = 414
+    resumed = dict(summary, start_floor=15, outcome="completed", opening_cost=0,
+                   recovery=receipt, advisor_source=last.name, modules_after=95,
+                   battle_events=[dict(floor=15, elapsed_sec=300, battle_restarts=1,
+                                       clash_observations=[dict(marker=[2,2,16], slots=7, hopeless=3, attempt=1)])])
+    review.write_json(final / "cycle_summary.json", resumed)
+    history, reloads = report._review_history(final, resumed)
+    assert not reloads
+    expected = [first, middle, last] if fault == "ok" else [] if fault == "changed_receipt" else [middle, last]
+    assert [p for p, _ in history] == expected
+    current = report.review_cycle(final, resumed)
+    if fault=="ok":
+        assert current["linked_evidence"]["segments"] == 4
+        assert current["linked_evidence"]["restarts"] == 3
+        assert current["final_waves"]["2/2"]["hopeless"] == 3

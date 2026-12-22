@@ -703,7 +703,12 @@ def _review_history(run, summary):
             summary = read_json(run / "cycle_summary.json")
         while (run.parent.name == "mirror_loop" and re.fullmatch(r"run_\d{8}_\d{6}", run.name)
                and summary.get("starlight_preset") == "full_3"):
-            if matched := previous_segment(run, summary):
+            chain = _reload_chain(run, summary)
+            if chain:
+                earlier.extend((p, None) for p in reversed(chain))
+                run = chain[0]
+                summary = read_json(run / "cycle_summary.json")
+            if not (summary.get("recovery") or {}).get("pending_retry") and (matched := previous_segment(run, summary)):
                 earlier.append((matched, None))
                 run = matched
                 summary = read_json(run / "cycle_summary.json")
@@ -739,11 +744,6 @@ def _review_history(run, summary):
             earlier.append((prior, timing))
             run = prior
             summary = read_json(run / "cycle_summary.json")
-            chain = _reload_chain(run, summary)
-            if chain:
-                earlier.extend((p, None) for p in reversed(chain))
-                run = chain[0]
-                summary = read_json(run / "cycle_summary.json")
     except (OSError, TypeError, KeyError, AttributeError, ValueError):
         pass
     return earlier[::-1], reloads
