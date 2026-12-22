@@ -192,6 +192,8 @@ class BattleObservations:
         if self.last and diag.get("target_x") is not None:
             self.last[0]["support"] = dict(x=x, healing=healing, title=diag.get("selected_title"),
                                           loaded=diag.get("confirmed") is True)
+            if "preview_check" in diag:
+                self.last[0]["support"]["preview_check"] = diag["preview_check"]
 
     def finish(self, row, turn_log, departed, toggled):
         current, hp, faces, bad, exposed = self.last

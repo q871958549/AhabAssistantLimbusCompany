@@ -613,3 +613,134 @@ def test_noir_clash_never_preserves_real_unlinked_cards():
     for x in (882.2,1206.5):
         assert receipts.ego_badge(board,x,1.)
         assert not eb._intact_clash_link((board,board.copy()), ("2/3","12"), x, eb._perspective_ribbon_x_1440(x))
+
+
+@pytest.mark.parametrize("case", [
+    "enemy", "clipped", "enemy_without_label", "mixed", "different_turn", "lost_wave",
+    "before_missing", "before_changed", "before_alias", "first_changed", "different_card",
+    "blocked_card", "changed_header", "overclock", "stale", "other_keywords", "missing_title",
+    "different_wave", "unknown_fresh", "blank_header", "ordinary", "lower_scale", "unreadable",
+])
+def test_selected_enemy_counter_needs_same_wave_on_both_sides_and_live_card(monkeypatch, case):
+    """F14 T23. The first wheel reads NEM 9/12 TURN 23, the preview WAVE 3/3 TURN 23."""
+    wheel = _wheel_image()
+    board, first, second, fresh = (wheel.copy() for _ in range(4))
+    if case == "before_alias":
+        board = wheel
+    if case == "stale":
+        fresh = board
+    marker = ("3/3", "23")
+    card = "空即是色"
+    target = (1572, 420)
+    excluded = ("障眼把戏",)
+    diag = {"selected_title": card, "avoid_titles": excluded}
+    if case == "missing_title":
+        diag.pop("selected_title")
+    if case == "blocked_card":
+        diag["avoid_titles"] = (card,)
+
+    def read(f, _):
+        if f is wheel:
+            return marker if case == "ordinary" else ("", "23")
+        if f is board:
+            return ("3/3", "22") if case == "before_changed" else marker
+        if f is first and case == "first_changed":
+            return ("2/3", "23")
+        if f is second and case in ("lost_wave", "different_wave"):
+            return ("" if case == "lost_wave" else "1/2", "23")
+        if f is fresh and case == "unknown_fresh":
+            return ("", "23")
+        return marker
+
+    raw = {"clipped": "NEM 9/12 TURN 23", "enemy_without_label": "9/12 TURN 23",
+           "mixed": "ENEMY 9/12 WAVE 3/3 TURN 23", "different_turn": "ENEMY 9/12 TURN 24",
+           "unreadable": ""}.get(case, "ENEMY 9/12 TURN 23")
+    calls, inspected = [], []
+
+    def inspect(f, **kw):
+        inspected.append(kw["diag_out"].get("avoid_titles"))
+        kw["diag_out"]["selected_title"] = "迫近之日" if case == "different_card" else card
+        return target, True, "侵蚀概率 0%", [card]
+
+    hdr = {"overclock": "更多信息 超频", "changed_header": "更多信息 确认",
+           "blank_header": ""}.get(case, "侵蚀概率 0%")
+    monkeypatch.setattr(eb, "_default_ocr_text", lambda *_: raw)
+    monkeypatch.setattr(eb, "_read_wave_turn", read)
+    monkeypatch.setattr(eb, "_inspect_ego_wheel_once", inspect)
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **kw: fresh)
+    monkeypatch.setattr(eb, "_is_ego_wheel_open", lambda _: (True, hdr))
+    monkeypatch.setattr(eb.auto, "check_stop", lambda: None)
+    monkeypatch.setattr(eb.auto, "mouse_click_settled", lambda *xy: calls.append(xy) or True)
+    keys = eb._TEAM_HEAL_EGO_KEYWORDS if case == "other_keywords" else eb._CLASH_BREAK_EGO_KEYWORDS
+    ok = case in ("enemy", "clipped", "ordinary")
+    result = eb._confirm_card_preview(
+        wheel, first, second, target, .75 if case == "lower_scale" else 1., keys, (), False, diag,
+        None if case == "before_missing" else board,
+    )
+    assert result is ok and calls == ([target] if ok else [])
+    if not ok:
+        assert diag["preview_check"] not in ("pressed", "pressed_after_counter")
+    else:
+        assert diag["preview_check"] == ("pressed" if case == "ordinary" else "pressed_after_counter")
+        assert inspected == [excluded]
+
+
+@pytest.mark.parametrize("reason", ["ok", "heal", "new_title", "guard", "no_badge", "counter_masked", "late_confirm"])
+def test_equipping_keeps_the_original_choice_and_requires_two_badges_after_counter(monkeypatch, reason):
+    wheel = _wheel_image()
+    board, first, second, fresh, badge, after = (wheel.copy() for _ in range(6))
+    shots = iter([board, wheel, first, second, fresh, badge, after, after])
+    clicks = []
+    x = (1572, 420)
+    heal = reason == "heal"
+    title = "液囊" if heal else "空即是色"
+    avoid = () if heal else ("障眼把戏",)
+    diag = {"avoid_titles": avoid}
+
+    def scan(frame, **kw):
+        assert kw["diag_out"].get("avoid_titles", ()) == avoid
+        name = "迫近之日" if reason == "new_title" and frame is second else title
+        kw["diag_out"]["selected_title"] = name
+        return x, True, "侵蚀概率 0%", [name]
+
+    def header(frame):
+        return (any(frame is v for v in (wheel, first, second, fresh)),
+                "更多信息 取消" if reason == "late_confirm" and frame is fresh else "侵蚀概率 0%")
+
+    def marker(frame, scale):
+        if frame is wheel and reason not in ("guard", "late_confirm"):
+            return "", "23"
+        return "3/3", "23"
+
+    text = "9/12 TURN 23" if reason == "counter_masked" else "NEM 9/12 TURN 23"
+    monkeypatch.setattr(eb, "_default_ocr_text", lambda *_: text)
+    monkeypatch.setattr(eb, "_read_wave_turn", marker)
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **kw: next(shots))
+    monkeypatch.setattr(eb, "_long_press_portrait", lambda *a: None)
+    monkeypatch.setattr(eb.time, "sleep", lambda *_: None)
+    monkeypatch.setattr(eb, "_is_ego_wheel_open", header)
+    monkeypatch.setattr(eb, "_inspect_ego_wheel_once", scan)
+    monkeypatch.setattr(eb, "_dismiss_ego_wheel_if_open", lambda *a, **kw: True)
+    monkeypatch.setattr(eb, "_dismiss_battle_detail_drawer_if_present", lambda *_: False)
+    monkeypatch.setattr(eb.auto, "check_stop", lambda: None)
+    monkeypatch.setattr(eb.auto, "mouse_click_settled", lambda *xy: clicks.append(xy) or True)
+    monkeypatch.setattr(receipts, "ego_badge", lambda f, *_: f is badge or (f is after and reason != "no_badge"))
+    keys = eb._TEAM_HEAL_EGO_KEYWORDS if heal else eb._CLASH_BREAK_EGO_KEYWORDS
+    ok = eb._equip_ego_on_slot(1044.4, 1., eb.ExtremeBattleConfig(), keys, True, diag)
+    assert len(clicks) == (2 if reason in ("ok", "heal", "guard", "no_badge") else 1)
+    assert ok == diag["confirmed"] == (reason in ("ok", "heal", "guard"))
+    assert diag["selected_title"] == title
+    assert diag.get("preview_check")
+
+
+@pytest.mark.parametrize("check", ["pressed_after_counter", "target_or_risk", "live_frame", "unverified_counter"])
+def test_preview_does_not_count_as_a_loaded_support_skill(check):
+    from module.expert.battle_telemetry import BattleObservations
+
+    tracking = BattleObservations([], None)
+    row = tracking.start([1, 1, 5], 0, [], [], {})
+    tracking.support(1530.8, dict(target_x=1258, selected_title="液囊", confirmed=False, preview_check=check), True)
+    tracking.finish(row, dict(submit_key_attempted=True), True, [])
+    assert row["support"] == dict(x=1530.8, healing=True, title="液囊", loaded=False, retained=False,
+                                  preview_check=check)
+    assert tracking.pending is None
