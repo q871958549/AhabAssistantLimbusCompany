@@ -4414,3 +4414,85 @@ def test_noir_wheel_order_w3_t24_keeps_group_first_and_follows_healthy_scissors(
         assert not row.get("personal_lantern_probe")
     assert bool(row.get("conditional_heal_skipped")) == (case in (
         "rescue", "late_failure", "no_submit", "group_pending", "group_loaded", "healthy"))
+
+
+@pytest.mark.parametrize("case", ["kept", "dark", "no_key", "unreadable", "lower", "other", "no_evidence", "no_recorder"])
+def test_noir_clash_assignment_checks_real_submit_after_load(tracked_extreme, monkeypatch, case):
+    import numpy as np
+
+    eb = tracked_extreme.eb
+    marks, links, submits, saved = [], [], [], []
+    frames = (np.zeros((48,64,3),np.uint8), np.ones((48,64,3),np.uint8))
+    slots = [dict(col_idx=i, cx=x, owner_portrait_cx=x, is_portrait=True, ribbon_x=x+45.)
+             for i, x in enumerate((720.1,882.2,1044.4,1206.5,1368.6,1530.8,1692.9))]
+    advisor = SimpleNamespace(archetype="bleed" if case=="other" else "charge", secondary_archetype="tremor",
+                              record_stage=lambda stage,meta,screenshot: saved.append((stage,meta)))
+    phases = iter(["select", "victory"])
+    target = 1044.4
+
+    def equip(x, *args, diag_out, **kwargs):
+        marks.append(x)
+        diag_out.update(confirmed=True, target_x=942, selected_title="障眼把戏")
+        if diag_out.get("keep_clash_frames") and case!="no_evidence":
+            diag_out["clash_frames"] = frames
+        return True
+
+    def verify(pair, marker, x, ribbon):
+        assert pair is frames and marker==("2/3","12") and x==target and ribbon==target+45.
+        return case in ("kept","no_key")
+
+    def label(*args, col_x_1440, **kw):
+        if col_x_1440 != target:
+            return "favorable"
+        if not marks:
+            return "绝对劣势"
+        return "unknown" if case in ("unreadable","no_recorder") else "favorable"
+
+    def submit(*a, turn_log, preserve_manual_chain, **kw):
+        submits.append(preserve_manual_chain)
+        sent = case not in ("no_key","unreadable","no_recorder")
+        turn_log["submit_key_attempted"] = sent
+        return sent
+
+    monkeypatch.setattr(eb, "_scale", lambda:1.)
+    monkeypatch.setattr(eb, "cfg", SimpleNamespace(experimental_record_keyframes=case!="no_recorder"))
+    monkeypatch.setattr(eb, "_detect_screen_phase", lambda *a,**kw: next(phases, "victory"))
+    monkeypatch.setattr(eb, "_read_wave_turn", lambda *a: ("2/3","12"))
+    monkeypatch.setattr(eb, "detect_battle_columns_bgr", lambda *a: slots)
+    monkeypatch.setattr(eb, "_try_verified_toggle", lambda *a: False)
+    monkeypatch.setattr(eb, "_classify_ribbon_at_cx_bgr", label)
+    monkeypatch.setattr(eb, "_recover_unreadable_clash", lambda *a: None)
+    monkeypatch.setattr(eb, "read_column_vitals_bgr", lambda *a: (202,45))
+    monkeypatch.setattr(eb, "_equip_ego_on_slot", equip)
+    monkeypatch.setattr(eb, "_ORIG_EQUIP_EGO_ON_SLOT", equip)
+    monkeypatch.setattr(eb, "_intact_clash_link", verify)
+    monkeypatch.setattr(eb, "_ensure_ego_slot_chained", lambda x,*a,**kw: links.append(x) or True)
+    monkeypatch.setattr(eb, "_submit_battle_turn", submit)
+    budget = eb.BattleTimeBudget(eb.time.time())
+    eb.run_extreme_battle(14 if case=="lower" else 15, advisor=advisor,
+                          config=eb.ExtremeBattleConfig(enable_post_p_tactics=False), turn_budget=budget)
+    row = budget.clash_observations[0]
+    card, = row["clash_cards"]
+    retained = case in ("kept","no_key")
+    assert marks == [target] and submits == [True] and links == ([] if retained else [target])
+    assert card.get("kept_link",False) is retained
+    assert row["departed"] is (case not in ("no_key","unreadable","no_recorder"))
+    captures = [name for name, meta in saved if name.startswith("battle_clash_")]
+    assert captures == (["battle_clash_loaded_f15","battle_clash_recheck_f15"]
+                        if case in ("no_key","unreadable") else [])
+    json.dumps(row)
+
+
+def test_noir_clash_link_review_requires_original_and_departure():
+    card = dict(kept_link=True, loaded=True, recheck="favorable", defense_requested=False)
+    first = dict(marker=[2,3,12],attempt=0,slots=7,bad=1,key=True,departed=True,clash_cards=[card])
+    rows = [first, first, dict(first, marker=None), dict(first, marker=[2,3,13],key=False),
+            dict(first,marker=[2,3,14],departed=False)]
+    for turn, change in enumerate([dict(kept_link=False), dict(recheck=None), dict(loaded=False),
+                                   dict(alternative_loaded=True), dict(defense_requested=True)], 15):
+        rows.append(dict(first,marker=[2,3,turn],clash_cards=[dict(card,**change)]))
+    event = dict(floor=15, clash_observations=rows)
+    result = report.analyze(dict(mode="endless_15f", battle_events=[event,dict(event,floor=14)]),[])
+    counts = result["high_floor_clashes"]
+    assert counts["link_checks"]==7 and counts["links_kept"]==6 and counts["kept_departed"]==1
+    assert any("保留原连线 6/7" in text and "选牌 1 次" in text for text in result["review"])

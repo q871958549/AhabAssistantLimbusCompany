@@ -2548,6 +2548,7 @@ def _equip_ego_on_slot(
     # Wheel closure is not a receipt. A persistent, independently
     # verified preview may receive one confirmation, never another retry.
     stable = 0
+    prior_badge = None
     preview = confirmed_preview = None
     covered_boards = []
     limit = 3
@@ -2582,9 +2583,13 @@ def _equip_ego_on_slot(
                 covered_boards.append(board)
             continue
         stable += 1
+        if stable == 1 and diag_out and diag_out.get("keep_clash_frames"):
+            prior_badge = board
         if stable == 2:
             if diag_out is not None:
                 diag_out["confirmed"] = True
+                if prior_badge is not None:
+                    diag_out["clash_frames"] = (prior_badge, board)
                 if diag_out.get("keep_heal_board"):
                     diag_out["heal_board"] = board
             log.info(f"[ExtremeBattle EGO] 槽位 {slot_x_1440:.1f} 两帧确认装填")
@@ -3795,9 +3800,49 @@ def _support_ready(scale: float, x: float, marker: tuple[str, str] | None, log_r
     return False
 
 
+def _loaded_chain_gear(frame: np.ndarray) -> tuple[int, int] | None:
+    """Require the real, lit start gear on an unobstructed seven-person selection."""
+    from module.expert.screen_state import detect_battle_detail_drawer_bgr, trial_status_layout
+
+    current = _detect_orange_gear_center(frame, 1.)
+    if (not current or current[0] < 1700
+            or _fielded_bar(frame) != (7, 7) or not _selection_buttons(frame, 1.)
+            or trial_status_layout(frame) or lowered_six_targets(frame, 1.)
+            or _playback_without_bar(frame, 1.) or _dim_five_controls(frame, 1.)
+            or _unlit_retry_board(frame, 1.) or _inactive_full_bar(frame, 1.)
+            or _is_ego_wheel_open(frame)[0] or detect_battle_detail_drawer_bgr(frame)[0]):
+        return None
+    return current
+
+
+def _intact_clash_link(pair: tuple[np.ndarray, np.ndarray], marker: tuple[str, str],
+                       x: float, ribbon: float) -> bool:
+    """Reuse both post-wheel frames before dragging a skill off an already viable target."""
+    first, last = pair
+    if (not all(isinstance(f, np.ndarray) and f.shape == (1440, 2560, 3) for f in pair)
+            or np.shares_memory(first, last)
+            or not any(abs(x - _LATTICE_CENTER_1440 - i * _LATTICE_PITCH_1440) <= 1 for i in range(-3, 4))
+            or not marker[0] or _wave_fraction(marker[0]) != marker[0]
+            or not re.fullmatch(r"[1-9][0-9]{0,2}", marker[1])):
+        return False
+    gear = _loaded_chain_gear(first)
+    if not gear or _loaded_chain_gear(last) != gear:
+        return False
+    cols = [dict(cx=x, is_portrait=True)]
+    if (_portrait_moves(_portrait_samples(first, cols), _portrait_samples(last, cols)).get(x) != x
+            or not receipts.same_skill_art(receipts.skill_icon(first, x, 1.), receipts.skill_icon(last, x, 1.))):
+        return False
+    for frame in pair:
+        if (not receipts.ego_badge(frame, x, 1.) or classify_column_sins_bgr(frame, x, 1.)[2]
+                or _read_wave_turn(frame, 1.) != marker
+                or _classify_ribbon_at_cx_bgr(frame, ribbon_cx_1440=ribbon, col_x_1440=x, scale=1.,
+                                               strict=True, expected_row=0) != "favorable"):
+            return False
+    return True
+
+
 def _recheck_heal(ref: np.ndarray, x: float, marker: tuple[str, str], check: Callable[[], None]) -> str:
     """F15 WAVE 2/3 T8–11 lost four verified Liquid Sacs before Enter. No input in this check."""
-    from module.expert.screen_state import detect_battle_detail_drawer_bgr, trial_status_layout
 
     if (not isinstance(ref, np.ndarray) or ref.shape != (1440, 2560, 3)
             or not any(abs(x - _LATTICE_CENTER_1440 - i * _LATTICE_PITCH_1440) <= 1 for i in range(-3, 4))
@@ -3819,13 +3864,8 @@ def _recheck_heal(ref: np.ndarray, x: float, marker: tuple[str, str], check: Cal
         if (frame is None or frame.shape != ref.shape or np.shares_memory(frame, previous)
                 or np.shares_memory(frame, ref)):
             return "stale"
-        current = _detect_orange_gear_center(frame, 1.)
-        if (not current or current[0] < 1700 or (gear and gear != current)
-                or _fielded_bar(frame) != (7, 7) or not _selection_buttons(frame, 1.)
-                or trial_status_layout(frame) or lowered_six_targets(frame, 1.)
-                or _playback_without_bar(frame, 1.) or _dim_five_controls(frame, 1.)
-                or _unlit_retry_board(frame, 1.) or _inactive_full_bar(frame, 1.)
-                or _is_ego_wheel_open(frame)[0] or detect_battle_detail_drawer_bgr(frame)[0]):
+        current = _loaded_chain_gear(frame)
+        if not current or (gear and gear != current):
             return "chain"
         if (_read_wave_turn(frame, 1.) != marker
                 or _portrait_moves(face, _portrait_samples(frame, cols)).get(x) != x):
@@ -3916,11 +3956,13 @@ def _log_unfinished_chain(summary, turn, streak, game_turn):
 
 def _record_pending_assignment(
     advisor: Any, floor: int, row: dict[str, Any], before: np.ndarray, after: np.ndarray,
+    *, clash: bool = False,
 ) -> None:
     """Keep existing frames for diagnosis. The E.G.O list only describes attempted changes."""
     from PIL import Image
 
-    for stage, image in (("assigned", before), ("pending", after)):
+    stages = ("clash_loaded", "clash_recheck") if clash else ("assigned", "pending")
+    for stage, image in zip(stages, (before, after), strict=True):
         try:
             advisor.record_stage(
                 f"battle_{stage}_f{floor}",
@@ -4013,6 +4055,7 @@ def run_extreme_battle(
     same_game_turn_streak = 0
     submit_failed_streak = 0
     pending_recorded = False
+    clash_recorded = False
     cover_samples: set[tuple] = set()
     cover_checks: set[tuple] = set()
     ended_cleanly = False
@@ -5183,6 +5226,7 @@ def run_extreme_battle(
         all_bad_intact = not (toggled_slots or defense_fallbacks or ego_equipped or inactive)
         ego_failed_streak = 0
         aborted_hopeless_midturn = False
+        clash_sample = None
         for bad_col in bad_cols:
             check_deadline()
             col_x = float(bad_col["cx"])
@@ -5230,6 +5274,14 @@ def run_extreme_battle(
             sk_clash = _slot_key(portrait_x)
             avoid = clash_memory.avoid(portrait_x) if summary.floor in (14, 15) else ()
             clash_diag: dict[str, Any] = {"avoid_titles": avoid} if avoid else {}
+            # Six solo clash loads on the last Green Forest fight lost their
+            # readable forecast after a drag and never reached a key attempt.
+            if (noir and summary.floor == 15 and tier == "extreme" and scale == 1. and len(cols) == 7
+                    and len(bad_cols) == 1 and col_x == portrait_x and bad_col.get("is_portrait")
+                    and observation and observation.get("marker") and not adjusted_bar
+                    and not rebuilding_rejected and not retry_assignment and not guide_clicked
+                    and not (ego_equipped or defense_fallbacks or toggled_slots or inactive)):
+                clash_diag["keep_clash_frames"] = True
             depleted = sp is not None and sp <= 0
             skip_probe = depleted or sk_clash in no_clash_ego_slot_keys or unopenable_slot_fails.get(sk_clash, 0) >= 2
             if skip_probe:
@@ -5283,11 +5335,21 @@ def run_extreme_battle(
                 all_bad_intact = False
                 ego_failed_streak = 0
                 continue
+            pair = clash_diag.pop("clash_frames", None)
             if equipped:
-                _ensure_ego_slot_chained(col_x, scale, pre_active_row=active_row)
+                if pair is not None and clash_diag.get("keep_clash_frames") and action and action["loaded"]:
+                    action["kept_link"] = _intact_clash_link(
+                        pair, (wave_str, game_turn_str), col_x, float(bad_col["ribbon_x"]),
+                    )
+                    check_deadline()
+                if not (action and action.get("kept_link")):
+                    _ensure_ego_slot_chained(col_x, scale, pre_active_row=active_row)
                 summary.ego_overrides += 1
                 ego_equipped.append(portrait_x)
             chk_after = _safe_color_screenshot(retries=1)
+            if pair is not None and action and "kept_link" in action and chk_after is not None and not clash_recorded:
+                clash_sample = (pair[-1], chk_after)
+            pair = None
             after_verdict: str | None = None
             if chk_after is not None:
                 after_verdict = _classify_ribbon_at_cx_bgr(
@@ -5516,6 +5578,13 @@ def run_extreme_battle(
                                 and care.get("block") in ("chain", "missing_marker")
                                 and care.get("recheck") == "chain" and observation.get("key") is False):
                             blocked_heal_turn = observation.get("marker")
+        if (clash_sample is not None and not clash_recorded and submitted is False
+                and summary.turn_logs[-1].get("submit_key_attempted") is False
+                and getattr(cfg, "experimental_record_keyframes", False)
+                and callable(getattr(advisor, "record_stage", None))):
+            clash_recorded = True
+            _record_pending_assignment(advisor, summary.floor, summary.turn_logs[-1], *clash_sample, clash=True)
+        clash_sample = None
         if trace and pending:
             pending_recorded = True
             _record_pending_assignment(advisor, summary.floor, summary.turn_logs[-1], assigned_frame, pending[-1])

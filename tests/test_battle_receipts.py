@@ -40,8 +40,9 @@ def test_only_a_new_stable_badge_can_confirm_equip(monkeypatch, case):
     monkeypatch.setattr(eb, "_dismiss_ego_wheel_if_open", lambda *a, **kw: True)
     monkeypatch.setattr(eb, "_dismiss_battle_detail_drawer_if_present", lambda f, s: f == drawer)
     monkeypatch.setattr(receipts, "ego_badge", lambda f, x, s: f == equipped or (f == other and x != 720))
-    diag = {}
+    diag = {"keep_clash_frames": True}
     ok = eb._equip_ego_on_slot(720, 1., eb.ExtremeBattleConfig(), diag_out=diag)
+    assert diag.get("clash_frames") == ((equipped, equipped) if ok else None)
     assert ok is (case in ("ok", "delayed"))
     assert len(clicks) == (0 if case == "same" else 1)
     assert diag["confirmed"] == ok
@@ -564,3 +565,51 @@ def test_support_requires_badge_before_single_submit(monkeypatch, case):
     assert inputs == (["return"] if sent else [])
     assert log["submit_key_attempted"] is sent
     assert log["support_badge"] is sent
+
+
+@pytest.mark.parametrize("fault", [
+    "safe", "stale", "wrong_size", "unknown", "bad", "moved", "unmarked", "shift", "face", "art", "missing",
+    "drawer", "trial", "dark", "gear_move", "upper", "wheel", "not_seven", "no_labels", "dim", "same_memory",
+])
+def test_noir_clash_keeps_only_a_readable_active_assignment(monkeypatch, fault):
+    first = np.zeros((1440, 2560, 3), dtype=np.uint8)
+    last = first.copy()
+    marker, x = ("2/3", "12"), 1044.4
+    monkeypatch.setattr(eb, "_detect_orange_gear_center", lambda f, s:
+                        None if fault == "dark" and f is last else (1840 + int(fault == "gear_move" and f is last), 1096))
+    monkeypatch.setattr(eb, "_read_wave_turn", lambda f, s: ("2/3","13") if fault=="moved" and f is last else marker)
+    monkeypatch.setattr(eb, "_fielded_bar", lambda f: (7,8) if fault=="not_seven" else (7,7))
+    monkeypatch.setattr(eb, "_is_ego_wheel_open", lambda f: (fault=="wheel" and f is last, ""))
+    monkeypatch.setattr(eb, "_selection_buttons", lambda *a: fault!="no_labels")
+    for name in ("_inactive_full_bar", "_unlit_retry_board", "_playback_without_bar",
+                 "_dim_five_controls", "lowered_six_targets"):
+        monkeypatch.setattr(eb, name, lambda *a: fault=="dim")
+    monkeypatch.setattr(ss, "trial_status_layout", lambda f: fault=="trial" and f is first)
+    monkeypatch.setattr(ss, "detect_battle_detail_drawer_bgr", lambda f: (fault=="drawer", ""))
+    monkeypatch.setattr(eb, "_portrait_samples", lambda f, cols: {x:first})
+    monkeypatch.setattr(eb, "_portrait_moves", lambda *args: {} if fault=="face" else {x:x})
+    monkeypatch.setattr(receipts, "ego_badge", lambda f, *a: not (fault=="missing" and f is last))
+    icon = np.random.default_rng(9).integers(0,255,(25,30,3),dtype=np.uint8)
+    monkeypatch.setattr(receipts, "skill_icon", lambda f,*a: 255-icon if fault=="art" and f is last else icon)
+    monkeypatch.setattr(eb, "classify_column_sins_bgr", lambda f,*a: ("", "", fault=="upper" and f is last))
+    reads = []
+
+    def forecast(f, *, ribbon_cx_1440, col_x_1440, scale, strict, expected_row):
+        assert strict and scale==1 and expected_row==0 and col_x_1440==x and ribbon_cx_1440==1091.5
+        reads.append(id(f))
+        return {"bad":"绝对劣势", "unknown":"unknown"}.get(fault, "favorable") if f is last else "favorable"
+
+    monkeypatch.setattr(eb, "_classify_ribbon_at_cx_bgr", forecast)
+    pair = (first, {"stale":first, "wrong_size":last[:720], "same_memory":first.view()}.get(fault,last))
+    test_marker = ("","12") if fault=="unmarked" else marker
+    assert eb._intact_clash_link(pair, test_marker, 1020. if fault=="shift" else x, 1091.5) is (fault=="safe")
+    if fault=="safe":
+        assert reads==[id(first),id(last)]
+
+
+def test_noir_clash_never_preserves_real_unlinked_cards():
+    board = cv2.imread(str(GOLDEN / "f11_focused_unlinked_ego_slots.jpg"))
+    assert board.shape == (1440,2560,3)
+    for x in (882.2,1206.5):
+        assert receipts.ego_badge(board,x,1.)
+        assert not eb._intact_clash_link((board,board.copy()), ("2/3","12"), x, eb._perspective_ribbon_x_1440(x))

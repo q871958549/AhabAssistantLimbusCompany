@@ -141,8 +141,17 @@ def summarize_clashes(events):
                     counts["ego_favorable"] += forecast == "favorable"
                 if event["floor"] in (14, 15):
                     for card in row.get("clash_cards") or []:
-                        if (not isinstance(card, dict) or card.get("loaded") is not True
-                                or card.get("initially_unreadable") is not True):
+                        if not isinstance(card, dict) or card.get("loaded") is not True:
+                            continue
+                        if event["floor"] == 15 and type(card.get("kept_link")) is bool:
+                            kept = card["kept_link"]
+                            left = (kept and card.get("recheck") == "favorable"
+                                    and card.get("defense_requested") is False and not card.get("alternative_loaded")
+                                    and row.get("key") is True and row.get("departed") is True)
+                            counts["link_checks"] = counts.get("link_checks", 0) + 1
+                            counts["links_kept"] = counts.get("links_kept", 0) + kept
+                            counts["kept_departed"] = counts.get("kept_departed", 0) + left
+                        if card.get("initially_unreadable") is not True:
                             continue
                         label = card.get("recovered_forecast")
                         counts["initially_unreadable"] = counts.get("initially_unreadable", 0) + 1
