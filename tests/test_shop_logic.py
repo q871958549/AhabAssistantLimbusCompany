@@ -5856,3 +5856,70 @@ def test_noir_farm_skill_budget_does_not_report_a_purchase(monkeypatch):
     shop.selected_id_skill_replacement("search")
     assert not clicks and not actions
     assert len(messages)==1 and "478" in messages[0] and "扣款" not in messages[0]
+
+
+@pytest.mark.parametrize("case", [
+    "ok", "wrong_arrow", "missing_box", "moved", "stale", "not_initial", "unknown_balance", "wrong_price",
+    "changed_preview", "weak_balance", "weak_preview", "no_scores", "wrong_token", "extra", "unreadable",
+    "wrong_current", "wrong_next", "low_field", "missing_coin", "truncated", "wrong_mask", "another_charge",
+    "malformed_score", "bad_scores",
+])
+def test_upgrade_omitted_current_needs_the_arrow_ledger_and_both_prices(monkeypatch, case):
+    mod, _, auto, clicks, actions, _ = _load_in_shop(monkeypatch)
+    # The dim field was missing and the separator was returned as a final 7.
+    pixels = np.full((1440, 2560), 14, np.uint8)
+    header = pixels[130:280, 1800:2260]
+    if case != "missing_coin":
+        header[39:111, 99:171] = 189
+        header[45:105, 105:165] = 17
+    for i in range(21):
+        header[65+i, 283:304-2*abs(i-10)] = 188
+    for x, width, value in [(187, 23, 110), (217, 23, 110), (246, 23, 110),
+                            (318, 15, 183), (338, 15, 183), (358, 24, 183)]:
+        header[49:102, x:x+width] = value
+    if case == "truncated":
+        header[:, 358:382] = 14
+    first = Image.fromarray(pixels)
+    last = first if case == "stale" else first.copy()
+    if case == "moved":
+        last.putpixel((2001, 198), 107)
+    balance = 238 if case == "wrong_price" else 237
+    if case == "unknown_balance":
+        balance = None
+    auto.ocr_texts = ["?", "117", "8" if case == "wrong_token" else "7"]
+    if case == "extra":
+        auto.ocr_texts.append("1")
+    boxes = np.zeros((3, 4, 2))
+    boxes[-1] = [[249, 34], [276, 35], [275, 66], [249, 66]]
+    if case == "wrong_arrow":
+        boxes[-1, :, 0] += 52
+
+    reads = []
+
+    def read(image):
+        if image.size == (418, 106):
+            return SimpleNamespace(txts=auto.ocr_texts, boxes=None if case == "missing_box" else boxes)
+        if image.size == (322, 90):
+            scores = [.61, .97 if case == "weak_balance" else .997, .979 if case == "weak_preview" else .997]
+            values = ["?", "238" if case == "wrong_mask" else str(balance),
+                      "127" if case == "changed_preview" else "117"]
+            if case == "another_charge":
+                values.append("120")
+            if case == "malformed_score":
+                scores[2] = None
+            if case == "bad_scores":
+                scores = "abc"
+            return SimpleNamespace(txts=values, scores=None if case == "no_scores" else scores)
+        reads.append(image.size)
+        text = "237" if len(reads) % 2 else "117"
+        if (case == "wrong_current" and len(reads) == 3) or (case == "wrong_next" and len(reads) == 4):
+            text = "217"
+        return SimpleNamespace(txts=[] if case == "unreadable" else [text],
+                               scores=[.979 if case == "low_field" and len(reads) == 4 else .998])
+
+    monkeypatch.setattr(mod.ocr, "run", read)
+    initial = None if case == "not_initial" else (first, balance)
+    assert mod._upgrade_header(last, initial=initial) == ((237, 120) if case == "ok" else (-1, None))
+    if case == "ok":
+        assert reads == [(118, 114), (100, 114), (126, 118), (108, 118)]
+    assert not clicks and not actions

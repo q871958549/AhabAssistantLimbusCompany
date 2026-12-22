@@ -586,7 +586,13 @@ def _upgrade_header(shot, *, initial: tuple[Image.Image, int] | None = None) -> 
         strip = shot.crop(tuple(round(v * scale) for v in (start, 160, 2240, 250))).convert("L")
         edges = (round((left - start - 3) * scale), 0, round((right - start + 8) * scale), strip.height)
         strip.paste(int(np.median(np.asarray(strip)[:max(1, round(8 * scale))])), edges)
-        amounts = [str(t).strip().replace(",", "") for t in (ocr.run(strip).txts or ())]
+        masked = ocr.run(strip)
+        # 237 -> 117: the coin and bright preview survived, the arrow
+        # became "7" and the dim balance appeared only after masking.
+        if (initial and len(amounts) == 3 and amounts[0] == "?" and amounts[2] == "7"
+                and re.fullmatch(r"[1-9][0-9]{2}", amounts[1])):
+            return _compact_first_quote(initial[0], shot, initial[1], amounts, left, right, masked=masked)
+        amounts = [str(t).strip().replace(",", "") for t in (masked.txts or ())]
         if len(amounts) == 1 and amounts[0].isdecimal():
             # Sometimes only the bright preview survives masking. Recover the
             # dim balance without accepting a change to the digit run we saw.
@@ -659,26 +665,35 @@ def _positive_upgrade_fields(shot: Image.Image, counts: tuple[int, int]) -> tupl
 
 
 def _compact_first_quote(first: Image.Image, last: Image.Image, balance: int, amounts: list[str],
-                         left: int, right: int) -> tuple[int, int | None]:
+                         left: int, right: int, *, masked=None) -> tuple[int, int | None]:
     """Two stable pre-input headers. This path is never used to read a debit or a second upgrade."""
     reject = (-1, None)
     if (type(balance) is not int or not 100 <= balance <= 999 or first is last
             or any(getattr(f, "size", None) != (2560, 1440) for f in (first, last))
-            or len(amounts) not in (3, 4) or amounts[0] != "?" or not re.fullmatch(r"[1-9][0-9]", amounts[2])):
+            or len(amounts) not in (3, 4) or amounts[0] != "?"):
         return reject
-    # 114 → 14 and 115 → 31: a dash was attached to the current amount.
-    # 111 → 41 and 121 → 37: the extra 1 must be on the separator itself.
-    preview = amounts[2]
-    if amounts != ["?", f"{balance}-", preview] and not (
-            amounts == ["?", str(balance), preview, "1"] and _token_over_upgrade_arrow(last, amounts, left, right)):
-        return reject
+    if masked is not None:
+        preview = amounts[1]
+        scores = getattr(masked, "scores", None)
+        if (amounts != ["?", preview, "7"] or not re.fullmatch(r"[1-9][0-9]{2}", preview)
+                or balance - int(preview) != 120 or tuple(masked.txts or ()) != ("?", str(balance), preview)
+                or not isinstance(scores, (tuple, list)) or len(scores) != 3
+                or not all(isinstance(v, (float, np.floating)) and .98 <= v <= 1 for v in scores[1:])
+                or not _token_over_upgrade_arrow(last, amounts, left, right)):
+            return reject
+    else:
+        # A dash may be attached to the balance or a trailing 1 may cover the arrow.
+        preview = amounts[2]
+        if not re.fullmatch(r"[1-9][0-9]", preview) or balance - int(preview) not in (70, 84, 100):
+            return reject
+        if amounts != ["?", f"{balance}-", preview] and not (
+                amounts == ["?", str(balance), preview, "1"] and _token_over_upgrade_arrow(last, amounts, left, right)):
+            return reject
     cost = balance - int(preview)
-    if cost not in (70, 84, 100):
-        return reject
     first, last = [f.crop((1800, 130, 2260, 280)).convert("L") for f in (first, last)]
     if first.tobytes() != last.tobytes():
         return reject
-    parts = _positive_upgrade_fields(last, (3, 2))
+    parts = _positive_upgrade_fields(last, (3, len(preview)))
     if not parts:
         return reject
     current, result = parts
@@ -686,9 +701,14 @@ def _compact_first_quote(first: Image.Image, last: Image.Image, balance: int, am
     end = current[-1][0] + current[-1][2]
     if not (12 <= left - 1800 - end <= 19 and 12 <= result[0][0] - right + 1800 <= 19):
         return reject
-    # Preserve the existing width-specific crops for narrow 1s and
-    # independently read the bright, two-digit preview on both frames.
-    if 53 <= end - start <= 58:
+    # Read both sides independently on both frames. A missing balance
+    # requires three wide current digits and the narrower preview.
+    if masked is not None:
+        span = result[-1][0] + result[-1][2] - result[0][0]
+        if not (80 <= end - start <= 84 and 63 <= span <= 68):
+            return reject
+        layout = ((5, 31, 13), (12, 26, 10))
+    elif 53 <= end - start <= 58:
         layout = ((12, 33, 15), (12, 26, 10))
     elif 63 <= end - start <= 68:
         layout = ((8, 30, 12), (5, 37, 14))
