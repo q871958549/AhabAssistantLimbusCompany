@@ -589,3 +589,35 @@ def test_mist_panel_is_a_single_identified_receipt(fault):
     if fault == "dialog":
         screen["danger_flags"].append("has_abandon_button")
     assert mist_panel(screen, 298) == (fault == "ok")
+
+
+@pytest.mark.parametrize("fault", ["ok", "wrong_source", "nonzero", "missing", "duplicate", "wrong_team", "tampered"])
+def test_review_can_cross_a_verified_reload_after_a_fusion_stop(tmp_path, fault):
+    from scripts.ops.mirror_report import _review_history
+
+    first, probe, retired, summary = fusion_runs(tmp_path)
+    summary.update(formation_number=2, outcome="running", modules_after=None, elapsed_sec=0)
+    summary.pop("opening_cost")
+    if fault == "tampered":
+        summary["opening_cost"] = 930
+    write_json(retired / "cycle_summary.json", summary)
+    write_json(retired / "last_progress.json", dict(started_at=562, last_progress_at=670, last_touch_at=670,
+               floor=14, scene="theme_pack", modules_before=108, progress_seq=88))
+    source = probe if fault == "wrong_source" else first
+    team = 3 if fault == "wrong_team" else 2
+    cost = 930 if fault == "nonzero" else 0
+    start = (f"[RECOVERY] restored advisor history from {source.name}\n"
+             f"[CYCLE_START] mode=endless_15f team={team} preset=full_3 opening_cost={cost} "
+             "gift_systems=bleed+charge observe_gift=False modules_before=108 max_minutes=210.0\n")
+    if fault != "missing":
+        retired.with_suffix(".log").write_text(start * (2 if fault == "duplicate" else 1))
+    run = retired.parent / "run_20260101_000003"
+    run.mkdir()
+    stamp(run / "resume_before.png", 672)
+    current = dict(summary, advisor_source=retired.name, start_floor=14, opening_cost=0,
+                   recovery=None, outcome="timeout")
+    write_json(run / "cycle_summary.json", current)
+    earlier, reloads = _review_history(run, current)
+    assert reloads == [retired]
+    assert [d for d, _ in earlier] == ([first] if fault == "ok" else [])
+    assert read_json(retired / "cycle_summary.json") == summary

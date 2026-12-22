@@ -79,7 +79,7 @@ def test_same_fight_retry_needs_a_new_wave_or_verified_progress():
     assert not retry_progress([[1, 2, 12]], (1, 2, 12))
     assert not retry_progress([[1, 2, 12]], (2, 3, 16))
     assert not retry_progress([[1, 2, 12]], None)
-    assert retry_progress([[1, 2, 12]], (1, 2, 15))
+    assert not retry_progress([[1, 2, 12]], (1, 2, 15))  # time alone cannot justify an extra retry
     assert not retry_progress([[1, 2, 12], [1, 2, 15]], (1, 2, 16))
     assert retry_progress([[1, 2, 12], [1, 2, 15]], (2, 2, 14))
     assert not retry_progress([[1, 2, 12], [1, 2, 15], [2, 2, 14]], (2, 2, 18))
@@ -189,3 +189,72 @@ def test_native_cover_panel_rejects_unreadable_prediction_or_enemy(bug):
                   "技能效果" + ("" if bug=="short" else " 远方袭来的斩击")])
     out = preview_id(np.zeros((1440, 2560, 3)), lambda _: next(lines), required="绝对劣势")
     assert bool(out) == (bug=="ok")
+
+
+def _board(turn, count, *, wave=1, attempt=0):
+    return dict(marker=[wave, 2, turn], slots=7, fielded=count, front_hp=[120] * count, attempt=attempt,
+                departed=True)
+
+
+@pytest.mark.parametrize("fault", ["ok", "turns", "bad_hp", "partial", "wrong_wave", "other_attempt", "header",
+                                   "duplicate", "not_later", "multiple", "old", "gap", "mixed", "wrong_attempt"])
+def test_same_wave_progress_needs_two_matching_boards(fault):
+    from module.expert.endgame import retry_progress
+
+    losses = [[1, 2, 12]]
+    past = [_board(10, 4), _board(11, 3)]
+    rows = [_board(10, 6), _board(11, 5)]
+    mark = (1, 2, 15)
+    if fault == "turns":
+        rows = [_board(10, 4), _board(11, 3)]
+    if fault == "bad_hp":
+        rows[0]["front_hp"] = [None] * 6
+    if fault == "partial":
+        rows[1]["front_hp"].pop()
+    if fault == "wrong_wave":
+        past[0]["marker"] = [2, 2, 10]
+    if fault == "other_attempt":
+        rows[1]["attempt"] = 1
+    if fault == "header":
+        rows[0]["marker"] = None
+    if fault == "duplicate":
+        rows.append(_board(10, 1))
+    if fault == "not_later":
+        mark = (1, 2, 12)
+    if fault == "multiple":
+        losses.append([1, 2, 12])
+    if fault == "old":
+        past[0].pop("front_hp")
+    if fault == "gap":
+        rows[0]["marker"] = past[0]["marker"] = [1, 2, 8]
+    if fault == "mixed":
+        past[1]["fielded"] = 8
+    if fault == "wrong_attempt":
+        past[0]["attempt"] = True
+    assert retry_progress(losses, mark, past, rows) == (fault == "ok")
+
+
+def test_frontline_health_ignores_bonus_actions_and_rejects_unclear_bars():
+    from module.expert.endgame import front_health
+
+    cols = [dict(is_portrait=v) for v in (True, False, True, True)]
+    states = [dict(hp=n) for n in (40, 310, 0, 256)]
+    assert front_health(cols, states, 3) == [40, None, 256]
+    assert front_health(cols, states, 4) is None
+    assert front_health(cols, states, None) is None
+    assert front_health(cols, states[:-1], 3) is None
+
+
+def test_final_wave_tracks_hp_at_entry_and_two_turns_later_across_handoffs():
+    from scripts.ops.mirror_endurance import wave_review
+
+    entry = dict(_board(15, 7, wave=2), front_hp=[270, 50, 170, None, 61, 236, 98])
+    later = _board(17, 3, wave=2)
+    a = dict(floor=15, battle_restarts=1,
+             clash_observations=[_board(14, 7), entry, dict(entry, attempt=1)])
+    b = dict(floor=15, battle_restarts=0, clash_observations=[entry, later])
+    data = wave_review([a,b])["2/2"]["frontline"]
+    assert len(data) == 2 and data[0]["attempt"] == 1 and data[1]["attempt"] == 2
+    assert data[0]["first_turn"] == 15 and data[0]["entry_hp"] == entry["front_hp"]
+    assert "after_two_hp" not in data[0] and data[1]["after_two_hp"] == [120]*3
+    assert "after_two_hp" not in wave_review([dict(b, clash_observations=[entry, _board(18, 3, wave=2)])])["2/2"]["frontline"][0]

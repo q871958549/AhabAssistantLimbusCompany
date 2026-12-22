@@ -687,6 +687,23 @@ def _retry_handoff(run, summary, prior):
     return prior, timing
 
 
+def _retired_summary(run: Path) -> dict:
+    """A verified reload may have retired a recovery before the final cost field was written."""
+    saved = read_json(run / "cycle_summary.json")
+    log = run.with_suffix(".log")
+    if (saved.get("outcome") == "running" and "opening_cost" not in saved
+            and (saved.get("recovery") or {}).get("fusion_stop") is True and saved.get("advisor_source")
+            and push_matches(saved, exact=True) and not log.is_symlink() and log.is_file()):
+        text = log.read_text(encoding="utf-8")
+        prefix = (f"[RECOVERY] restored advisor history from {saved['advisor_source']}\n"
+                  f"[CYCLE_START] mode=endless_15f team={saved['team']} preset=full_3 opening_cost=0 "
+                  f"gift_systems={'+'.join(saved['gift_systems'])} observe_gift=False "
+                  f"modules_before={saved['modules_before']} max_minutes=")
+        if text.count("[CYCLE_START]") == 1 and text.count(prefix) == 1:
+            return dict(saved, opening_cost=0)
+    return saved
+
+
 def _review_history(run, summary):
     """Keep resumed attempts separate from uninterrupted code reloads and the final settlement."""
     from scripts.ops.mirror_recovery import _previous_run
@@ -700,14 +717,14 @@ def _review_history(run, summary):
     try:
         if reloads:
             run = reloads[0]
-            summary = read_json(run / "cycle_summary.json")
+            summary = _retired_summary(run)
         while (run.parent.name == "mirror_loop" and re.fullmatch(r"run_\d{8}_\d{6}", run.name)
                and summary.get("starlight_preset") == "full_3"):
             chain = _reload_chain(run, summary)
             if chain:
                 earlier.extend((p, None) for p in reversed(chain))
                 run = chain[0]
-                summary = read_json(run / "cycle_summary.json")
+                summary = _retired_summary(run)
             if not (summary.get("recovery") or {}).get("pending_retry") and (matched := previous_segment(run, summary)):
                 earlier.append((matched, None))
                 run = matched
@@ -991,6 +1008,13 @@ def review_cycle(run_dir: Path, summary: dict, *, reuse: bool = False) -> dict:
                         f"十五层 {wave} 波，{sample['boards']} 个可读回合，绝对劣势 "
                         f"{sample['hopeless']}/{sample['slots']} 槽，拼点 E.G.O 确认装填 {sample['loaded']}，"
                         f"转好 {sample['favorable']}，仍劣势 {sample['still_bad']}，未知 {sample['unknown']}。")
+                    for board in sample.get("frontline", []):
+                        before = board["entry_hp"]
+                        after = board.get("after_two_hp")
+                        follow = f"两回合后可见 {len(after)} 人" if after else "两回合后无同次可核画面"
+                        report["review"].append(
+                            f"第 {board['attempt']} 次挑战，{wave} 波首次可核为第 {board['first_turn']} 回合，"
+                            f"在场 {len(before)} 人，{follow}。在场数不含后备，不能直接当作阵亡数。")
         turns = turn_evidence(run_dir.with_suffix(".log"))
         if turns:
             report["turn_evidence"] = {str(f): b for f, b in turns.items()}

@@ -3952,7 +3952,7 @@ def run_extreme_battle(
     )
     last_proactive_turn = -99
     last_heal_portrait_x: float | None = None
-    from module.expert.endgame import ClashMemory, retry_progress, wave_care
+    from module.expert.endgame import ClashMemory, front_health, retry_progress, wave_care
 
     clash_memory = ClashMemory()
     previous_faces: dict[float, np.ndarray] = {}
@@ -4062,7 +4062,12 @@ def run_extreme_battle(
                     continue
                 last_frame = fresh
                 previous_losses = getattr(advisor, "last_floor_retries", []) if summary.floor == 15 else []
-                retry_allowed = not previous_losses or retry_progress(previous_losses, observed_turns.last_marker)
+                retry_allowed = not previous_losses or retry_progress(
+                    previous_losses, observed_turns.last_marker, getattr(advisor, "last_loss_boards", ()),
+                    getattr(observed_turns, "clash_observations", ()),
+                )
+                if previous_losses and not retry_allowed:
+                    log.info("十五层未核实新波次或连续两回合在场人数改善，或重试已达上限，不再申请重试")
                 if turn_budget is not None and summary.floor >= 11 and not retry_sent and retry_allowed:
                     from tasks.base.back_init_menu import defeat_retry_controls
 
@@ -4266,12 +4271,11 @@ def run_extreme_battle(
             log.info(f"[ExtremeBattle F{summary.floor}] 指派后未见回合、行动栏或选牌按钮，跳过提交")
             continue
         reported_advance = False
+        visible = None
         if game_turn_str:
             before = observed_turns.advances
-            observed_turns.observe(
-                wave_str, game_turn_str, evidence_clock(),
-                visible=count_fielded_portraits(frame) if turn_budget is not None else None,
-            )
+            visible = count_fielded_portraits(frame) if turn_budget is not None else None
+            observed_turns.observe(wave_str, game_turn_str, evidence_clock(), visible=visible)
             if observed_turns.advances > before:
                 submit_failed_streak = 0
                 # The previous turn already advanced, even if the next input
@@ -4670,6 +4674,8 @@ def run_extreme_battle(
             if summary.floor == 15:
                 observation.update(min_hp=turn_min_hp, heal_threshold=eff_heal_hp,
                                    fielded=sum(bool(c.get("is_portrait")) for c in cols))
+                if marker and not adjusted_bar and (hp_bar := front_health(cols, slot_states, visible)):
+                    observation["front_hp"] = hp_bar
 
         if (summary.floor == 15 and observation and observation.get("marker") and not adjusted_bar
                 and scale == 1. and turn_budget is not None and not rebuilding_rejected

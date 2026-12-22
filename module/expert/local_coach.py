@@ -293,6 +293,32 @@ def _enemy_modifiers(summary: dict[str, Any]) -> dict[str, int | float]:
     return result
 
 
+def _frontline_samples(samples, boards):
+    """Keep the initial bar and its exact +2 turn counterpart separate per attempt."""
+    from module.expert.endgame import checked_health
+
+    clean = []
+    if not isinstance(samples, list) or len(samples) > min(boards, 4):
+        return []
+    for row in samples:
+        if not isinstance(row, dict):
+            return []
+        attempt, turn = row.get("attempt"), row.get("first_turn")
+        if (type(attempt) is not int or not 1 <= attempt <= 4 or type(turn) is not int or not 1 <= turn <= 999
+                or (clean and attempt <= clean[-1]["attempt"])):
+            return []
+        item = dict(attempt=attempt, first_turn=turn)
+        for key in ("entry_hp", "after_two_hp"):
+            if key == "after_two_hp" and key not in row:
+                continue
+            hp = row.get(key)
+            if not isinstance(hp, list) or not checked_health(dict(front_hp=hp, fielded=len(hp))):
+                return []
+            item[key] = list(hp)
+        clean.append(item)
+    return clean if sum(1 + int("after_two_hp" in r) for r in clean) <= boards else []
+
+
 def _wave_facts(review: dict) -> dict:
     """Accept compact numeric evidence, not inferred wins or arbitrary text from an old segment."""
     waves = review.get("final_waves")
@@ -311,6 +337,8 @@ def _wave_facts(review: dict) -> dict:
                 or row["loaded"] > row["slots"]):
             return {}
         result[name] = {k: row[k] for k in fields}
+        if name[0] == name[2] != "1" and (samples := _frontline_samples(row.get("frontline"), row["boards"])):
+            result[name]["frontline"] = samples
         for stat in ("min_hp", "lowest_fielded", "heal_target", "heal_miss"):
             if type(row.get(stat)) is int and 0 <= row[stat] < 10000:
                 result[name][stat] = row[stat]
@@ -684,6 +712,8 @@ class LocalCoach:
             "- proactive_heals 仅见于极难战斗，普通战斗的治疗与EGO使用次数未知。商店治疗见 confirmed_shop_debits.party_heal。"
             "未读到的战损保持未知。只用本局生效的敌方苦难名称调整苦难惩罚。\n"
             "- final_waves 是同局十五层按波汇总。hopeless 是初始绝对劣势槽数，不能推断输拼点次数。"
+            "frontline 只含各次挑战首次核实的末波在场血量和两回合后的独立读数，空值未知。"
+            "栏位会调整，不能按位置推定同一人、阵亡数或治疗量。"
             "settlement_only 仅记录结算，不能据此推断开局即止损、未战斗、无超时或整局耗时。\n"
             "- Leave override maps empty {} if no weight adjustment is clearly justified."
         )
@@ -851,6 +881,13 @@ class LocalCoach:
         for name, row in summary.get("final_waves", {}).items():
             verified.append(f"- 十五层 {name} 波，绝对劣势 {row['hopeless']}/{row['slots']} 槽，"
                             f"E.G.O 装填 {row['loaded']}，预测转好 {row['favorable']}，未知 {row['unknown']}。")
+            for snap in row.get("frontline", []):
+                def show(values):
+                    return "、".join(str(n) if n is not None else "?" for n in values) or "未读到"
+
+                verified.append(f"- 第 {snap['attempt']} 次挑战，末波第 {snap['first_turn']} 回合"
+                                f"在场体力 {show(snap['entry_hp'])}，两回合后 {show(snap.get('after_two_hp', []))}。"
+                                "仅按当时栏位展示，换位后不能逐人相减。")
         if (run_path.parent.name == "mirror_loop" and summary.get("mode") == "endless_15f"
                 and summary.get("outcome") in {"timeout", "stuck_battle_timeout", "stuck_stale_heartbeat",
                                                "running", "recovery_denied", "display_lost", "game_lost"}):

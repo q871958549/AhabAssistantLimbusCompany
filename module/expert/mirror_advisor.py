@@ -190,6 +190,7 @@ class MirrorExpertAdvisor:
     def reset(self) -> None:
         self.exhausted_s1: set[int] = set()
         self.last_floor_retries: list[list[int]] = []
+        self.last_loss_boards: list[dict] = []
         self.trial_ledger = _empty_trial_ledger()
         self.owned_gifts: list[str] = []
         self.current_pack_name = ""

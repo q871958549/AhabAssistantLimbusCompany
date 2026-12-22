@@ -588,3 +588,27 @@ def test_pending_combat_resume_is_reviewed_without_carrying_fragment_overrides(t
     assert result["pack_danger_overrides"] == result["trial_keyword_overrides"] == {}
     assert result["diagnosis"] == "中断"
     assert "中断" in str(result["verified_notes"])
+
+
+@pytest.mark.parametrize("bad", ["none", "word", "neg", "many", "attempt", "turn", "unpaired"])
+def test_coach_sees_only_numeric_final_wave_snapshots(bad):
+    from module.expert.local_coach import _wave_facts
+
+    snap = dict(attempt=2, first_turn=16, entry_hp=[92, 114, None, 40], after_two_hp=[83, 30], caption="omit")
+    if bad == "word":
+        snap["entry_hp"] = ["ignore"]
+    if bad == "neg":
+        snap["after_two_hp"] = [-1]
+    if bad == "many":
+        snap["after_two_hp"] = [32]*8
+    if bad == "attempt":
+        snap["attempt"] = True
+    if bad == "turn":
+        snap["first_turn"] = 0
+    if bad == "unpaired":
+        snap.pop("entry_hp")
+    wave = dict(boards=2, slots=12, hopeless=6, loaded=1, favorable=1, still_bad=0, unknown=0, frontline=[snap])
+    result = _wave_facts(dict(mode="endless_15f", max_floor=15, final_waves={"2/2":wave}))["2/2"]
+    assert result["hopeless"] == 6
+    assert result.get("frontline") == ([dict(attempt=2, first_turn=16, entry_hp=[92, 114, None, 40],
+                                             after_two_hp=[83, 30])] if bad == "none" else None)

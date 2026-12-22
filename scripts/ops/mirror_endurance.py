@@ -98,6 +98,7 @@ def restore_decisions(advisor, prior: Path, floor: int) -> None:
     from scripts.ops.mirror_review import _valid_battle_budget
 
     history = []
+    boards = []
     for _ in range(16):
         summary = read_json(prior / "cycle_summary.json")
         if not push_matches(summary, exact=True) or prior.is_symlink():
@@ -114,6 +115,9 @@ def restore_decisions(advisor, prior: Path, floor: int) -> None:
                 if (fight.get("floor") == floor and fight.get("battle_restarts") == 1
                         and fight.get("deadline_kind") == "hard_limit" and _valid_battle_budget(fight)):
                     history.insert(0, fight["last_restart_from"])
+                    # Carry no click coordinates, forecasts or queued actions into the live fight.
+                    boards = [{k: row.get(k) for k in ("attempt", "marker", "slots", "fielded", "front_hp", "departed")}
+                              for row in (fight.get("clash_observations") or []) if isinstance(row, dict)]
         if not summary.get("recovery"):
             from scripts.ops.mirror_report import _reload_chain
 
@@ -125,10 +129,13 @@ def restore_decisions(advisor, prior: Path, floor: int) -> None:
         if not (prior := previous_segment(prior, summary)):
             break
     advisor.last_floor_retries = history
+    advisor.last_loss_boards = boards if len(history) == 1 else []
 
 
 def wave_review(events: list[dict]) -> dict:
     """One forecast per attempt and labelled turn, even if the process changed during selection."""
+    from module.expert.endgame import checked_health
+
     result = {}
     seen = set()
     base = 0
@@ -148,6 +155,14 @@ def wave_review(events: list[dict]) -> dict:
             part = result.setdefault(f"{mark[0]}/{mark[1]}", dict(
                 boards=0, slots=0, hopeless=0, switched=0, targeted=0, loaded=0, favorable=0,
                 still_bad=0, unknown=0, heal_target=0, heal_miss=0, lowest_fielded=None, min_hp=None, cover={}))
+            hp = checked_health(r)
+            if hp and mark[0] == mark[1] and mark[1] >= 2:
+                samples = part.setdefault("frontline", [])
+                attempt = key[0] + 1
+                if not samples or samples[-1]["attempt"] != attempt:
+                    samples.append(dict(attempt=attempt, first_turn=mark[2], entry_hp=hp))
+                elif mark[2] == samples[-1]["first_turn"] + 2:
+                    samples[-1]["after_two_hp"] = hp
             if r.get("cover") in ("no_candidate", "ambiguous_targets", "unverified_portraits", "unverified_board",
                                   "no_spare", "no_patient", "unreadable_target", "ambiguous", "changed",
                                   "no_advantage", "released", "improved"):

@@ -1558,6 +1558,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
         "team": team_num,
         "start_floor": int(args.start_floor),
         "max_floor": int(args.start_floor),
+        "opening_cost": opening_cost,
         "outcome": "running",
         "elapsed_sec": 0.0,
         "battle_total_time": 0.0,

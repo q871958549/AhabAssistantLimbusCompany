@@ -43,11 +43,59 @@ class ClashMemory:
         return tuple(k for k, turns in self.losses.get(x, {}).items() if len(turns) >= 2)
 
 
-def retry_progress(history: list, marker: tuple | None) -> bool:
-    """One normal retry. After a handoff require deeper progress, then a new wave at most once."""
+def front_health(cols, states, visible):
+    """Count portraits only when the independent bar read agrees. Preserve unknown HP in place."""
+    if type(visible) is not int or not 1 <= visible <= 7 or len(cols) != len(states):
+        return None
+    hp = [s.get("hp") for c, s in zip(cols, states) if c.get("is_portrait")]
+    if len(hp) != visible:
+        return None
+    return [n if type(n) is int and 0 < n <= 9999 else None for n in hp]
+
+
+def checked_health(row):
+    hp, count = row.get("front_hp"), row.get("fielded")
+    if (type(count) is int and 1 <= count <= 7 and isinstance(hp, list) and len(hp) == count
+            and all(n is None or (type(n) is int and 0 < n <= 9999) for n in hp)):
+        return list(hp)
+    return None
+
+
+def _closing_bars(rows, wave, total, turn):
+    """Use the same attempt and the same turns near the previous loss, never a skill count."""
+    bars = {}
+    if not isinstance(rows, (list, tuple)):
+        return bars
+    for row in rows:
+        if not isinstance(row, dict) or type(row.get("attempt")) is not int or row["attempt"] != 0:
+            continue
+        key = row.get("marker")
+        if (not isinstance(key, (list, tuple)) or len(key) != 3 or not all(type(i) is int for i in key)
+                or tuple(key[:2]) != (wave, total) or not max(1, turn - 2) <= key[2] <= turn):
+            continue
+        hp = checked_health(row)
+        if (key[2] in bars or not hp or not any(hp) or row.get("departed") is not True
+                or type(row.get("slots")) is not int or not len(hp) <= row["slots"] <= 12):
+            return {}
+        bars[key[2]] = len(hp)
+    return bars
+
+
+def retry_progress(history: list, marker: tuple | None, prior_rows=(), current_rows=()) -> bool:
+    """Keep the first retry. Beyond that, a longer attempt alone does not justify repeating it."""
     if not history:
         return True
-    if not marker or len(history) >= 3 or any(old[1] != marker[1] for old in history):
+    if (len(history) >= 3 or any(not isinstance(m, (tuple, list)) or len(m) != 3
+                                or not all(type(v) is int and 1 <= v <= 999 for v in m)
+                                or not m[0] <= m[1] <= 9 for m in [marker, *history])
+            or any(old[1] != marker[1] for old in history)):
         return False
     furthest = max((m[0], m[2]) for m in history)
-    return marker[0] > furthest[0] or (len(history) == 1 and (marker[0], marker[2]) > furthest)
+    if marker[0] != furthest[0]:
+        return marker[0] > furthest[0]
+    if len(history) != 1 or marker[2] <= furthest[1]:
+        return False
+    prior = _closing_bars(prior_rows, *history[0])
+    current = _closing_bars(current_rows, *history[0])
+    improved = {turn for turn in prior.keys() & current.keys() if current[turn] > prior[turn]}
+    return any(turn - 1 in improved for turn in improved)
