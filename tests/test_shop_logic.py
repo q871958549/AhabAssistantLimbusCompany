@@ -6133,3 +6133,101 @@ def test_preserve_rerun_budget_on_low_tier_upgrades_only(monkeypatch, tmp_path, 
         assert visit["upgrade_reserve"] == dict(before=609, quote=84, reserve=600)
         report = analyze({"outcome":"running", "mode":"endless_15f", "team":3, "max_floor":6}, [row])
         assert any("预留" in msg and "609" in msg and "84" in msg for msg in report["review"])
+
+
+@pytest.mark.parametrize("case", [
+    "ok", "free", "no_ledger", "mismatch", "gap", "missing_price", "cost", "other_slot", "missing_discount",
+    "red", "not_managed", "farm", "duplicate", "another_cost", "receipt_only", "stale", "changed_header",
+    "weak", "partial", "reading", "left", "preview", "wrong_position", "no_arrow", "bad_size", "clipped",
+    "open", "uncertain", "ambiguous", "changed_shelf", "no_confirm", "not_paid", "low_balance",
+])
+def test_noir_four_digit_upgrade_requires_own_open_visit_and_two_complete_fields(monkeypatch, tmp_path, case):
+    from scripts.ops.mirror_decisions import compact_decisions
+
+    mod, shop, auto, clicks, *_ = _load_in_shop(monkeypatch)
+    book = _track_shop(shop, auto, tmp_path, 3155)
+    book.record(1, "shop_close", amount=3155)
+    book.record(8, "shop_open", amount=3155)
+    last = 2336 if case == "mismatch" else 2335
+    book.record(8, "purchase", before=3154 if case == "gap" else 3155, after=last, gift="蚀刻的指针")
+    if case == "uncertain":
+        book.record(8, "purchase", before=last, after=None)
+    if case in ("free", "another_cost", "missing_price", "changed_shelf", "ambiguous"):
+        book.record(8, "keyword_refresh", before=last, after=last-1 if case == "changed_shelf" else last,
+                    quote={"another_cost":55, "missing_price":None}.get(case,0), shelf_changed=False)
+    if case == "ambiguous":
+        book.record(8, "keyword_refresh", before=last, after=last, quote=0, shelf_changed=False)
+    shop.expert_advisor.owned_gifts = [] if case == "missing_discount" else ["翻新的商品"]
+    shop.expert_advisor.upgrade_route_reserve = lambda _: 0  # Already inside the rerun.
+    shop.expert_advisor.noir_push = case != "not_managed"
+    shop._decision_floor = 8
+    shop.endless_rich_shop = case != "farm"
+    shop.farm_hard = case == "farm"
+    shop.shopping_strategy = False
+    shop.system, shop.second_system_select = ("bleed", "charge") if case=="red" else ("charge", "tremor")
+    shop.second_system, shop.second_system_setting = True, 1
+    shop._upgrade_context = dict(system="poise",tier=3 if case == "other_slot" else 2,special=None)
+    if case == "no_ledger":
+        shop.expert_advisor.decision_ledger = None
+    frame = np.full((1440,2560),15,np.uint8)
+    strip = frame[130:280,1800:2260]
+    strip[39:111,53:126] = 190
+    strip[45:105,59:120] = 15
+    if case != "no_arrow":
+        for i in range(21):
+            strip[65+i,273:294-2*abs(i-10)] = 188
+    for x in (143,173,203,233):
+        strip[49:102,x:x+23] = 110
+    for x in (309,340,370,400):
+        strip[49:102,x:x+24] = 185
+    if case == "clipped":
+        strip[49:102,143:166] = 15
+    first = Image.fromarray(frame)
+    if case=="bad_size":
+        first=first.resize((1920,1080))
+    last_frame = first if case=="stale" else first.copy()
+    if case=="changed_header":
+        last_frame.putpixel((1963,193),80)
+    auto.screenshot = first
+    auto.screenshots_queue = [first,last_frame,last_frame.copy(),last_frame.copy(),last_frame.copy()]
+    auto.find_map["mirror/shop/sort_button_assets.png"] = [(610,115)]
+    auto.find_map["mirror/shop/power_up_assets.png"] = [(1609,1171)]
+    confirm = (900,840)
+    auto.find_map["mirror/shop/power_up_confirm_assets.png"] = (
+        [confirm] if case=="open" else [None, None if case=="no_confirm" else confirm,None])
+    auto.ocr_texts = ["2292" if case=="cost" else "2293"]
+    if case=="duplicate":
+        auto.ocr_texts.append("1")
+    boxes = np.array([[[261,12],[410,12],[410,97],[261,97]]],float)
+    if case=="wrong_position":
+        boxes[:,:,0]-=160
+    calls = []
+    def read(image):
+        if image.size == (418,106):
+            return SimpleNamespace(txts=auto.ocr_texts,scores=[.995],boxes=boxes)
+        calls.append(image.size)
+        word = "2335" if len(calls)%2 else "2293"
+        if (case=="reading" and len(calls)==1) or (case=="left" and len(calls)==3):
+            word="2338"
+        if case=="preview" and len(calls)==4:
+            word="2298"
+        return SimpleNamespace(txts=[] if case=="partial" else [word], scores=[.97 if case=="weak" else .995])
+    monkeypatch.setattr(mod.ocr,"run",read)
+    monkeypatch.setattr(mod,"_is_selected_gift_maxed",lambda:False)
+    monkeypatch.setattr(mod,"_is_region_enabled_bright",lambda *a,**kw:True)
+    monkeypatch.setattr(mod,"_is_button_unaffordable",lambda *a,**kw:case=="low_balance")
+    monkeypatch.setattr(mod,"retry",lambda:True)
+    monkeypatch.setattr(shop,"_read_cost_quiet",lambda **kw:-1)
+    monkeypatch.setattr(shop,"_upgrade_balance_after",lambda:(2335 if case=="not_paid" else 2293,"read"))
+    if case=="receipt_only":
+        assert mod._upgrade_header(last_frame)==(-1,None)
+        return
+    shop.ego_gift_to_power_up()
+    accepted = case in ("ok","free")
+    assert clicks.count((1609,1171)) == int(accepted or case in ("not_paid","no_confirm"))
+    assert clicks.count(confirm) == int(accepted or case=="not_paid")
+    debits = book.floors[8]["shops"][0]["debits"]
+    assert [x["cost"] for x in debits if x["kind"]=="enhance"]==([42] if accepted else [])
+    if case=="free":
+        visit=compact_decisions(tmp_path)[-1]["shops"][0]
+        assert visit["unconfirmed"]==1 and not visit.get("free_keyword_refreshes")

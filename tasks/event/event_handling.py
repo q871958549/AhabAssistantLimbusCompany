@@ -53,6 +53,8 @@ class EventHandling:
     STONE_QUESTION = ("谁来放下石头？", "怠惰/忧郁有利")
     WRATH_QUESTION = ("应该让谁上前？", "暴怒/忧郁有利")
     GIFT_QUESTION = "让哪位罪人带上礼物？"
+    PERMIT_QUESTION = "让哪位罪人去获取许可？"
+    PERMIT_AFFINITIES = ("色欲/怠惰有利", "色欲/怠情有利")
     POLE_QUESTION = ("让哪位罪人去把电线杆拔出来？", "傲慢/嫉妒有利")
     PRIDE_QUESTION = ("应该让谁去呢？", "傲慢/嫉妒有利")
     GLARE_QUESTION = ("应该让谁完成？", "暴食/嫉妒有利")
@@ -201,6 +203,8 @@ class EventHandling:
                     return None
                 clock = cls.intro_clock(screenshot)
                 return (*cls.KNIGHT_QUESTION, clock) if clock is not None else None
+            if question == cls.PERMIT_QUESTION:
+                return cls._permit_question(result, frame, affinity)
             if question == cls.POLE_QUESTION[0]:
                 return cls._pole_question(result, frame, scale)
             if question == cls.STONE_QUESTION[0] and affinity in ("怠惰/忧郁有利", "怠情/忧郁有利"):
@@ -492,6 +496,55 @@ class EventHandling:
         if clock is None:
             return None
         return question, affinity, clock
+
+    @classmethod
+    def _permit_question(cls, reading: object, frame: np.ndarray, affinity: str) -> tuple | None:
+        """The F8 permission check obscures the changing digits. Verify the visible 00 and REC."""
+        from module.ocr import ocr
+
+        if (frame.shape[:2] != (1440, 2560) or frame.dtype != np.uint8 or len(reading.txts) != 2
+                or affinity not in cls.PERMIT_AFFINITIES or not .90 <= float(reading.scores[0]) <= 1
+                or not .95 <= float(reading.scores[1]) <= 1 or not cls._lit_question_card(frame, 1.)):
+            return None
+        boxes = np.asarray(getattr(reading, "boxes", None), dtype=float)
+        if boxes.shape != (2, 4, 2) or not np.isfinite(boxes).all():
+            return None
+        bounds = np.column_stack((boxes.min(axis=1), boxes.max(axis=1)))
+        if np.max(np.abs(bounds - [[353, 68, 645, 113], [222, 162, 623, 201]])) > 12:
+            return None
+        pixels = cv2.cvtColor(frame, cv2.COLOR_RGB2GRAY) if frame.ndim == 3 else frame
+        if (pixels[242:322, 273:400] > 215).mean() < .60:
+            return None
+        prefix, rec = pixels[242:320, 146:232], pixels[244:319, 1160:1270]
+        if min(prefix.std(), rec.std()) < 20:
+            return None
+        for crop, word, minimum in ((pixels[325:460, 1630:2150], cls.PERMIT_QUESTION, .95),
+                                    (pixels[245:349, 1785:2120], affinity, .93),
+                                    (prefix, "00", .96), (rec, "REC", .98)):
+            label = ocr.run(crop)
+            if (not label.txts or not label.scores or len(label.txts) != 1 or len(label.scores) != 1
+                    or label.txts[0].replace("?", "？") != word or not minimum <= float(label.scores[0]) <= 1):
+                return None
+        return cls.PERMIT_QUESTION, affinity, (prefix.copy(), rec.copy())
+
+    @classmethod
+    def _permit_moved(cls, before: object, after: object) -> bool:
+        """Reject a static scene translated by camera shake or brightened by a flash."""
+        if not isinstance(before, tuple) or not isinstance(after, tuple) or len(before) != 2 or len(after) != 2:
+            return False
+        for a, b, shape in zip(before, after, ((78, 86), (75, 110)), strict=True):
+            if not all(isinstance(p, np.ndarray) and p.shape == shape and p.dtype == np.uint8 for p in (a, b)):
+                return False
+            template = a[8:-8, 8:-8]
+            _, score, _, (x, y) = cv2.minMaxLoc(cv2.matchTemplate(b, template, cv2.TM_CCOEFF_NORMED))
+            # Saved frames match at .928/.987. Residual variation after alignment
+            # is 12.93/4.03. Uniform brightness shifts have no residual variation.
+            if not score >= .90:
+                return False
+            moved = b[y:y+template.shape[0], x:x+template.shape[1]]
+            if not 2.0 <= (template.astype(np.float32) - moved).std() <= 20.0:
+                return False
+        return cls._recording_changed(before, after)
 
     @classmethod
     def _pole_question(cls, reading: object, frame: np.ndarray, scale: float) -> tuple | None:
@@ -1256,6 +1309,8 @@ class EventHandling:
         if previous[1] in {"teaching_story", "chicken_debate"}:
             return (len(previous) == len(current) == 4 and (previous[3] or current[3])
                     and cls._recording_changed(before, after))
+        if previous[0] == cls.PERMIT_QUESTION:
+            return previous[1] in cls.PERMIT_AFFINITIES and cls._permit_moved(before, after)
         if previous[:2] == cls.INTERCOM_QUESTION:
             return type(before) is int and type(after) is int and 0 < after - before <= 300
         if type(before) is int and type(after) is int:

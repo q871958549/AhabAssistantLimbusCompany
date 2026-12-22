@@ -461,6 +461,21 @@ class Mirror:
         digits = raw.replace(",", "")
         return int(digits) if groups in (len(digits), len(raw)) else None
 
+    @staticmethod
+    def _watch_rerun_caption(pixels: np.ndarray, title: str) -> bool:
+        """Read a complete rerun caption on the current map, including both suffix characters."""
+        try:
+            read = ocr.run(pixels[232:310, 55:455])
+            boxes = np.asarray(getattr(read, "boxes", None), dtype=float)
+            if (len(read.txts) != 1 or len(read.scores) != 1 or not .98 <= float(read.scores[0]) <= 1
+                    or read.txts[0].replace(" ", "") != title or boxes.shape != (1, 4, 2)
+                    or not np.isfinite(boxes).all()):
+                return False
+            bounds = np.r_[boxes[0].min(axis=0), boxes[0].max(axis=0)]
+            return bool(np.max(np.abs(bounds - [22, 14, 270, 60])) <= 8)
+        except (AttributeError, TypeError, RuntimeError, ValueError):
+            return False
+
     def _read_map_hud_telemetry(self) -> dict[str, int | str]:
         """节流读取大地图右上角星芒/经费与左上角卡包标题，做实时门禁校验。"""
         advisor = getattr(self, "expert_advisor", None)
@@ -536,6 +551,13 @@ class Mirror:
             if key in narrow and re.fullmatch(r"[一-鿿]{2,7}", narrow) and (missing or narrow == previous):
                 hud["pack_observed"] = pack_raw
                 pack_raw = narrow
+        # The F8 strip clipped 复刻 or merged two overlapping OCR boxes.
+        # The exit alone cannot give the plain pack credit for a rerun.
+        if ((w, h) == (2560, 1440) and key == "时间杀人时间复刻"
+                and choice.get("left_screen") is True and getattr(advisor, "confirmed_pack", None) == (self.floor, key)
+                and pack_raw in ("时间杀人时间", "时间杀人时时间", "时间杀时间刻")
+                and self._watch_rerun_caption(arr, key)):
+            hud["pack_observed"], pack_raw = pack_raw, key
         if pack_raw and 2 <= len(pack_raw) <= 20 and pack_raw.lower() != "unknown" and "%" not in pack_raw:
             hud["pack"] = pack_raw
             advisor.current_pack_name = pack_raw

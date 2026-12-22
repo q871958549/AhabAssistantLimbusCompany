@@ -528,6 +528,9 @@ def _upgrade_header(shot, *, initial: tuple[Image.Image, int] | None = None) -> 
         return -1, None
     left, right = arrows[0]
     amounts = read(1830, 2248)
+    if (initial and type(initial[1]) is int and initial[1] >= 1000 and len(amounts) == 1
+            and re.fullmatch(r"[1-9][0-9]{3}", amounts[0])):
+        return _compact_first_quote(initial[0], shot, initial[1], amounts, left, right)
     if (initial and amounts[:1] == ["?"] and len(amounts) in (3, 4)
             and re.fullmatch(r"[1-9][0-9]", amounts[2])
             and (amounts[1].endswith("-") or amounts[3:] == ["1"])):
@@ -668,11 +671,25 @@ def _compact_first_quote(first: Image.Image, last: Image.Image, balance: int, am
                          left: int, right: int, *, masked=None) -> tuple[int, int | None]:
     """Two stable pre-input headers. This path is never used to read a debit or a second upgrade."""
     reject = (-1, None)
-    if (type(balance) is not int or not MIN_ENHANCE_COST <= balance <= 999 or first is last
-            or any(getattr(f, "size", None) != (2560, 1440) for f in (first, last))
-            or len(amounts) not in (3, 4) or amounts[0] != "?"):
+    if (type(balance) is not int or not MIN_ENHANCE_COST <= balance <= 9999 or first is last
+            or any(getattr(f, "size", None) != (2560, 1440) for f in (first, last))):
         return reject
-    if balance < 100:
+    if balance >= 1000:
+        # F8 2335 -> 2293. The full strip detected only the bright preview.
+        if (masked is not None or len(amounts) != 1 or not re.fullmatch(r"[1-9][0-9]{3}", amounts[0])
+                or balance - int(amounts[0]) != 42):
+            return reject
+        preview = amounts[0]
+        raw = ocr.run(last.crop((1830, 151, 2248, 257)))
+        boxes = np.asarray(getattr(raw, "boxes", None))
+        if (tuple(raw.txts or ()) != (preview,) or len(raw.scores or ()) != 1 or not .98 <= raw.scores[0] <= 1
+                or boxes.shape != (1, 4, 2) or not np.issubdtype(boxes.dtype, np.number)
+                or not np.isfinite(boxes).all() or np.max(np.abs(
+                    np.r_[boxes[0].min(axis=0), boxes[0].max(axis=0)] - [261, 12, 410, 97])) > 8):
+            return reject
+    elif len(amounts) not in (3, 4) or amounts[0] != "?":
+        return reject
+    elif balance < 100:
         # Discounted tier II (90 -> 48). A fourth token is permitted only
         # when its location proves it is the arrow. No dash or missing field.
         preview = amounts[2]
@@ -709,9 +726,16 @@ def _compact_first_quote(first: Image.Image, last: Image.Image, balance: int, am
     end = current[-1][0] + current[-1][2]
     if not (12 <= left - 1800 - end <= 19 and 12 <= result[0][0] - right + 1800 <= 19):
         return reject
-    # Read both sides independently on both frames. A missing balance
-    # requires three wide current digits and the narrower preview.
-    if balance < 100:
+    # Read both sides independently on both frames.
+    layout_right = ((5, 31, 13), (12, 26, 10))
+    if balance >= 1000:
+        # Require four full-width digits on each side, not a clipped fifth
+        # digit or part of the ring. The observed spans were 113 and 115 px.
+        if (not 111 <= end - start <= 117 or not 111 <= result[-1][0] + result[-1][2] - result[0][0] <= 117
+                or abs(start - 143) > 3 or abs(result[0][0] - 309) > 3):
+            return reject
+        layout = layout_right = ((12, 26, 10), (8, 33, 0))
+    elif balance < 100:
         span = result[-1][0] + result[-1][2] - result[0][0]
         # The two fields in the 1440p receipt span 53 and 55 px.
         if not (51 <= end - start <= 57 and 51 <= span <= 57
@@ -729,7 +753,7 @@ def _compact_first_quote(first: Image.Image, last: Image.Image, balance: int, am
         layout = ((8, 30, 12), (5, 37, 14))
     else:
         return reject
-    for image, current_crop, next_crop in zip((first, last), layout, ((5, 31, 13), (12, 26, 10)), strict=True):
+    for image, current_crop, next_crop in zip((first, last), layout, layout_right, strict=True):
         readings = ((current, str(balance), current_crop), (result, preview, next_crop))
         for digits, text, (side, margin, pad) in readings:
             a = digits[0][0] - side
@@ -1697,7 +1721,7 @@ class Shop:
             return None
         ledger = getattr(getattr(self, "expert_advisor", None), "decision_ledger", None)
         visits = getattr(ledger, "floors", {}).get(self._decision_floor, {}).get("shops", [])
-        if not visits or visits[-1].get("returned") is not False or visits[-1].get("unconfirmed") != 0:
+        if not visits or visits[-1].get("returned") is not False:
             return None
         amount = visits[-1].get("entry")
         for debit in visits[-1].get("debits", []):
@@ -1706,6 +1730,28 @@ class Shop:
             if not 0 <= debit["after"] < amount or debit.get("cost") != amount - debit["after"]:
                 return None
             amount = debit["after"]
+        if type(amount) is int and 1000 <= amount <= 9999:
+            # A zero-cost keyword attempt on an unchanged shelf is not a
+            # successful refresh. Only allow the exact same balance on both
+            # sides of that attempt. Any uncertain debit still blocks this read.
+            visit = visits[-1]
+            free = dict(kind="keyword_refresh", before=amount, after=amount, quote=0, shelf_changed=False)
+            open_actions = visit.get("unconfirmed_actions", [])
+            if (self.endless_rich_shop and not self.farm_hard and self._noir() and not self.shopping_strategy
+                    and getattr(self.expert_advisor, "noir_push", False) is True
+                    and "翻新的商品" in self.expert_advisor.owned_gifts
+                    and self._upgrade_context.get("tier") == 2 and self._upgrade_context.get("system") in (
+                        "charge", "tremor", "poise")
+                    and visit.get("debits") and not visit.get("upgrade_skip")
+                    and type(visit.get("unconfirmed")) is int
+                    and (visit["unconfirmed"] == 0 and not open_actions
+                         or (visit["unconfirmed"] == 1 and open_actions == [free]
+                             and type(open_actions[0]["quote"]) is int and open_actions[0]["shelf_changed"] is False
+                             and all(type(open_actions[0][k]) is int for k in ("before", "after"))))):
+                return amount
+            return None
+        if visits[-1].get("unconfirmed") != 0:
+            return None
         if type(amount) is int and MIN_ENHANCE_COST <= amount < 100:
             # Limited to a newly selected tier-II inventory card after
             # confirmed spending. Never repeat a prior or pending action.
@@ -1762,6 +1808,10 @@ class Shop:
                         initial = (first, known)
                 cur_cost, expected = (_upgrade_header(auto.screenshot, initial=initial) if initial
                                       else _upgrade_header(auto.screenshot))
+                if initial and initial[1] >= 1000 and (cur_cost != initial[1] or expected is None):
+                    # A missing separator can leave a plausible-looking preview
+                    # alone. Never promote it to an affordable current balance.
+                    cur_cost, expected = -1, None
             else:
                 cur_cost, expected = self._read_cost_quiet(report_health=False), None
             if verified_balance is not None and (cur_cost != verified_balance or expected is None):
