@@ -2283,7 +2283,8 @@ class Mirror:
                     if step == 2:
                         rabbit_probe = auto.screenshot
                     elif rabbit_probe is not None and event_handling.rabbit_story_unchanged(
-                            story[0], rabbit_probe, auto.screenshot, clock, new_clock):
+                            story[0], rabbit_probe, auto.screenshot, clock, new_clock,
+                            prior_roll=story[2] if len(story) == 3 else None):
                         log.info("兔子判定结尾未变，结束被动等待，交回常规识别")
                         return
                 # A question can appear while REC keeps moving. Reuse at most
@@ -2390,6 +2391,10 @@ class Mirror:
         story_roll = story_before = story_probe = story_iteration = None
         prior_question = None
         gift_probe = None
+        # The chicken receipt re-entered as an intro 130s after its story.
+        # Only the next dispatch may use this hint. It never supplies a frame.
+        needle_award = getattr(self, "_pending_needle_award", None)
+        self._pending_needle_award = None
         followup_iteration = None
         advanced_page = None
         teaching_story = False
@@ -2573,6 +2578,20 @@ class Mirror:
                 intro_samples.clear()
             if idle_panel and loop_count in (6, 5) and hasattr(auto.screenshot, "save"):
                 intro_samples.append((iteration, auto.screenshot))
+            # Any intervening action consumes an iteration without spending an idle tick.
+            if (needle_award and loop_count == 5 and iteration == 30 - loop_count
+                    and len(intro_samples) == 2 and not check_selected
+                    and advanced_page is None and event_chance == 15 and needle_award[0] == self.floor
+                    and 0 <= time.monotonic() - needle_award[2] <= 180
+                    and event_handling.needle_award_advanced(intro_samples[0][1], intro_samples[1][1], needle_award[1])
+                    and not event_handling.pending_sinner_check(auto) and not event_handling.check_continue_visible(auto)
+                    and auto.find_element("event/skip_assets.png", threshold=.81, model="clam")
+                    and auto.screenshot is intro_samples[1][1]):
+                needle_award = None
+                intro_samples.clear()
+                auto.mouse_click_blank(coordinate=(round(35 * scale), round(315 * scale)), times=1)
+                log.info("核实针线饰品已获得，推进一次并重新识别")
+                continue
             # Require two matching scores and the movement cue for this page.
             if check_selected and not result_advanced and loop_count in (23, 22, 21, 6, 5, 4) and idle_panel:
                 teaching = bool(advanced_page and advanced_page[:2] == event_handling.TEACHING_QUESTION)
@@ -2608,6 +2627,8 @@ class Mirror:
                             and not event_handling.pending_sinner_check(auto)
                             and not event_handling.check_continue_visible(auto)
                             and auto.find_element("event/skip_assets.png", threshold=.81, model="clam")):
+                        if current[:2] == ("14", "16"):
+                            self._pending_needle_award = (self.floor, current[2], time.monotonic())
                         story_roll = story_before = None
                         intro_samples.clear()
                         auto.mouse_click_blank(coordinate=(round(35 * scale), round(315 * scale)), times=1)
@@ -2701,7 +2722,7 @@ class Mirror:
                     # after advancing must not cut the next animation short.
                     if story_roll:
                         self._wait_for_event_transition(clock, scale, result=True, allow_hint=False,
-                                                        story=(story_before, story_roll[0]))
+                                                        story=(story_before, story_roll[0], last_result[1]))
                     else:
                         intro_hint = self._wait_for_event_transition(
                             clock, scale, result=check_selected,

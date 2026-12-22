@@ -637,8 +637,47 @@ class EventHandling:
                     and lines[6].replace("【", "[").replace("】", "]") == f"罪人[{actor[1]}]十分困惑。")
 
     @classmethod
+    def needle_award_advanced(cls, first: Image.Image, second: Image.Image, story_clock: int) -> bool:
+        """Check the final receipt after the chicken story, never the gift selection dialog."""
+        from module.ocr import ocr
+
+        if (first is second or type(story_clock) is not int or story_clock < 0
+                or any(not isinstance(im, Image.Image) or im.size != (2560, 1440) for im in (first, second))):
+            return False
+        try:
+            rolls = [cls.completed_roll(im) for im in (first, second)]
+            if (any(not r or r[:2] != ("14", "16") or type(r[2]) is not int for r in rolls)
+                    or not story_clock < rolls[0][2] or not 0 < rolls[1][2] - rolls[0][2] <= 100
+                    or not (rolls[0][3] is True or rolls[1][3] is True)):
+                return False
+
+            def single(reading: object, word: str) -> bool:
+                return (tuple(reading.txts or ()) == (word,) and len(reading.scores or ()) == 1
+                        and .95 <= float(reading.scores[0]) <= 1)
+
+            for im in (first, second):
+                frame = np.asarray(im.convert("L"))
+                if (not cls._lit_question_card(frame, 1) or frame[1230:1345,2090:2430].max() > 60
+                        or frame[298:348,22:71].max() >= 20):
+                    return False
+                line = ocr.run(frame[646:1016,129:1313])
+                if not single(line, "获得E.G.O饰品脏污的针与线！"):
+                    return False
+                box = np.asarray(line.boxes, dtype=float)
+                if (box.shape != (1,4,2) or not np.isfinite(box).all()
+                        or np.max(np.abs(box[0].mean(axis=0) - [254,50])) > 10):
+                    return False
+                # The arrow lowered the full-text threshold score to .837.
+                digits = cv2.threshold(frame[785:913,1500:1647], 61, 255, cv2.THRESH_BINARY)[1]
+                if not single(ocr.run(digits), "14") or not single(ocr.run(frame[783:912,2030:2206]), "16"):
+                    return False
+            return True
+        except (AttributeError, TypeError, ValueError, RuntimeError, cv2.error):
+            return False
+
+    @classmethod
     def rabbit_story_unchanged(cls, before: Image.Image, first: Image.Image, second: Image.Image,
-                               first_clock: int, second_clock: int) -> bool:
+                               first_clock: int, second_clock: int, *, prior_roll: tuple | None = None) -> bool:
         """The complete rabbit ending was already printed before the roll input. Never authorize another click."""
         from module.ocr import ocr
 
@@ -651,8 +690,15 @@ class EventHandling:
         # (11 vs 13/16) and the entire ending remained for 2.29–13.32 REC seconds.
         try:
             start = cls.completed_roll(before)
-            if (not start or start[:2] not in (("11", "13"), ("11", "16")) or start[3] is not True
+            if (not start or start[:2] not in (("11", "13"), ("11", "16"))
                     or type(start[2]) is not int or not 200 <= first_clock - start[2] <= 1500):
+                return False
+            # The accepted pair can flash on its first frame only. Keep the
+            # later frame as the text reference and never advance the same page.
+            if start[3] is not True and not (
+                start[3] is False and type(prior_roll) is tuple and len(prior_roll) == 4
+                and prior_roll[3] is True and type(prior_roll[2]) is int and cls.roll_advanced(prior_roll, start)
+            ):
                 return False
             for shot, stamp in ((first, first_clock), (second, second_clock)):
                 if cls.completed_roll(shot) != (*start[:2], stamp, False):

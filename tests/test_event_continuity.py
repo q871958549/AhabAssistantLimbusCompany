@@ -640,7 +640,7 @@ def test_fairy_choice_checks_both_lines_and_moving_recording(monkeypatch, height
         assert a is None and b is None
 
 
-@pytest.mark.parametrize("case", ["rabbit", "bones", "knight", "old", "gap", "frozen", "missed", "pending", "other_action"])
+@pytest.mark.parametrize("case", ["rabbit", "bones", "knight", "needle", "old", "gap", "frozen", "missed", "pending", "other_action"])
 def test_late_roll_story_interrupts_only_the_passive_wait_and_requires_new_frames(monkeypatch, case):
     from tasks.mirror import mirror
 
@@ -648,7 +648,7 @@ def test_late_roll_story_interrupts_only_the_passive_wait_and_requires_new_frame
     run.floor, run.progress_heartbeat, run.defense_for_solo = 4, None, False
     run.event_total_time = run.event_times = 0
     samples, waits, inputs, records = [], [], [], []
-    threshold = {"bones": "22", "knight": "16"}.get(case, "11")
+    threshold = {"bones": "22", "knight": "16", "needle": "14"}.get(case, "11")
     score = "22" if case == "bones" else "16"
 
     def capture():
@@ -708,7 +708,11 @@ def test_late_roll_story_interrupts_only_the_passive_wait_and_requires_new_frame
     monkeypatch.setattr(mirror.event_handling, "new_roll_story", story)
     run.event_handling()
     assert len(waits) == (36 if case in {"old", "gap", "other_action"} else 3)
-    if case in {"rabbit", "bones", "knight"}:
+    if case == "needle":
+        assert run._pending_needle_award[:2] == (4, 1637)
+    else:
+        assert run._pending_needle_award is None
+    if case in {"rabbit", "bones", "knight", "needle"}:
         assert inputs == [26, 37] and not records
     else:
         assert inputs == [26]
@@ -1154,6 +1158,7 @@ def test_hug_timer_rechecks_the_entire_clock_without_the_background(monkeypatch,
     "reread", "different_line", "bad_position", "weak_again", "extra_line",
     "new_number", "failed", "old_clock", "jump", "different_timer", "missing_roll", "lit_skip",
     "initial_dark", "still_flashing", "different_event", "no_prior", "reused", "not_result",
+    "earlier_flash", "earlier_stale", "earlier_dark", "earlier_different", "earlier_failed", "earlier_jump",
 ])
 def test_unchanged_rabbit_only_shortens_passive_wait(monkeypatch, case):
     from module.ocr import ocr
@@ -1191,7 +1196,8 @@ def test_unchanged_rabbit_only_shortens_passive_wait(monkeypatch, case):
         if case == "new_number" and n == 2:
             score = "16"
         t = (initial, first, second)[n]
-        marker = (n == 0 and case != "initial_dark") or (n == 1 and case == "still_flashing")
+        marker = (n == 0 and case != "initial_dark" and not case.startswith("earlier_")) or (
+            n == 1 and case == "still_flashing")
         return ("11", score, t + int(case == "different_timer" and n == 2), marker)
 
     def read(patch):
@@ -1229,5 +1235,110 @@ def test_unchanged_rabbit_only_shortens_passive_wait(monkeypatch, case):
     story = None if case == "no_prior" else (frames[0], "22" if case == "different_event" else "11")
     if case == "gap":
         story = (image(0).resize((1280, 720)), "11")
+    if case.startswith("earlier_"):
+        prior = ("10" if case == "earlier_different" else "11", "8" if case == "earlier_failed" else "13",
+                 {"earlier_stale": 333, "earlier_jump": 1}.get(case, 320), case != "earlier_dark")
+        story = (*story, prior)
     assert run._wait_for_event_transition(300, 1, result=case != "not_result", story=story, allow_hint=False) is None
-    assert len(waits) == (6 if case in ("ok", "score16", "reread") else 36)
+    assert len(waits) == (6 if case in ("ok", "score16", "reread", "earlier_flash") else 36)
+
+
+@pytest.mark.parametrize("fault", [
+    "ok", "old", "reverse", "dark", "still", "unlit", "skip", "margin", "number", "no_title",
+    "unrelated", "different", "weak", "extra", "wrong_place", "jump", "bad_timer", "weak_threshold", "mismatch",
+])
+def test_needle_award_needs_an_exact_new_receipt_and_two_live_results(monkeypatch, fault):
+    from module.ocr import ocr
+
+    def make(n):
+        a = np.zeros((1440, 2560), np.uint8)
+        a[207:504,1450:2310] = 100 if fault == "unlit" else 170
+        if fault == "skip":
+            a[1270,2200] = 105
+        if fault == "margin":
+            a[315,35] = 255
+        a[0,0] = n
+        return Image.fromarray(a)
+
+    def roll(image):
+        i = image.getpixel((0,0))
+        if i == 2 and fault == "bad_timer":
+            return None
+        return ("14", "18" if i==2 and fault=="different" else "16",
+                2350 if i==1 or fault=="still" else 2470 if fault=="jump" else 2360,
+                i == 1 and fault != "dark")
+
+    def read(roi):
+        if roi.shape == (128,147):
+            return SimpleNamespace(txts=("13" if fault=="number" else "14",),
+                                   scores=(.93 if fault=="weak_threshold" else .99,))
+        if roi.shape == (129,176):
+            return _read("15" if fault == "mismatch" else "16")
+        assert roi.shape == (370,1184)
+        words = ["获得E.G.O饰品脏污的针与线！"]
+        if fault == "unrelated":
+            words[0] = "获得E.G.O饰品锐利的针与线！"
+        if fault == "no_title":
+            words[0] = "脏污的针与线！"
+        if fault == "extra":
+            words.append("是否继续")
+        return SimpleNamespace(txts=words, boxes=[[(253, 95 if fault=="wrong_place" else 50)]*4],
+                               scores=[.94 if fault=="weak" else .99]*len(words))
+
+    monkeypatch.setattr(Events, "completed_roll", staticmethod(roll))
+    monkeypatch.setattr(ocr, "run", read)
+    a, b = make(1), make(2)
+    if fault == "reverse":
+        a, b = b, a
+    if fault == "old":
+        b = a
+    assert Events.needle_award_advanced(a, b, 2000) == (fault == "ok")
+    assert not Events.needle_award_advanced(a, b, 2350)
+
+
+@pytest.mark.parametrize("fault", [
+    "ok", "expired", "pending", "continue", "choice", "other_floor", "no_story", "interrupted", "early", "missing_pair",
+])
+def test_needle_award_reentry_requires_a_recent_story_and_consumes_it_once(monkeypatch, fault):
+    from tasks.mirror import mirror
+
+    run = object.__new__(mirror.Mirror)
+    run.floor, run.progress_heartbeat, run.defense_for_solo = 2, None, False
+    run.event_total_time, run.event_times = 0., 0
+    if fault != "no_story":
+        run._pending_needle_award = (3 if fault=="other_floor" else 2, 1200,
+                                     mirror.time.monotonic() - (190 if fault == "expired" else 130))
+    samples, inputs = [], []
+
+    def capture():
+        samples.append(None)
+        controller.screenshot = Image.new("L", (8,8), len(samples))
+        return True
+
+    def find(name, **kw):
+        if name == "event/skip_assets.png":
+            return (2264,1296)
+        if name == "event/choices_assets.png":
+            return fault=="choice" and len(samples)==25
+        if name == "mirror/road_in_mir/legend_assets.png":
+            return len(samples) in (28,56)
+        return False
+
+    controller = SimpleNamespace(find_element=find, click_element=lambda *a, **kw: False,
+                                 mouse_to_blank=lambda **kw: None,
+                                 mouse_click_blank=lambda **kw: inputs.append((len(samples),kw)))
+    monkeypatch.setattr(mirror, "auto", controller)
+    monkeypatch.setattr(mirror, "retry", capture)
+    monkeypatch.setattr(mirror.cfg, "set_win_size", 1440)
+    monkeypatch.setattr(run, "_is_event_skip_button_active", lambda *_: False)
+    monkeypatch.setattr(mirror.event_handling, "pending_sinner_check", lambda _: fault=="pending")
+    monkeypatch.setattr(mirror.event_handling, "check_continue_visible", lambda _: fault=="continue")
+    monkeypatch.setattr(mirror.event_handling, "check_question", lambda _: None)
+    monkeypatch.setattr(Events, "needle_award_advanced", staticmethod(
+        lambda a,b,clock: fault!="missing_pair" and clock==1200 and a is not b))
+    if fault in ("interrupted", "early"):
+        intervening = 25 if fault == "interrupted" else 3
+        controller.click_element = lambda name, **kw: name=="event/proceed_assets.png" and len(samples)==intervening
+    run.event_handling()
+    run.event_handling()
+    assert inputs == ([(25, {"coordinate": (35,315), "times": 1})] if fault=="ok" else [])
