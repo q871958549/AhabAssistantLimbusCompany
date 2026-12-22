@@ -4247,19 +4247,30 @@ def test_injured_faust_keeps_direct_heal_on_last_existing_probe(tracked_extreme,
     assert bool(row.get("support",{}).get("loaded")) == (case in ("unreadable","closed","ready"))
 
 
-@pytest.mark.parametrize("case", ["stable", "unready", "changed", "not_loaded", "not_final"])
+@pytest.mark.parametrize("case", ["stable", "unready", "changed", "not_loaded", "not_final", "next_turn"])
 def test_delayed_f15_heal_is_verified_in_same_turn_before_reassignment(tracked_extreme, monkeypatch, case):
     t, eb = tracked_extreme, tracked_extreme.eb
     t.mirror.floor = 14 if case=="not_final" else 15
     t.mirror.expert_advisor.archetype, t.mirror.expert_advisor.secondary_archetype = "charge", "tremor"
-    phases = iter(["select", "victory"])
+    follow = case=="next_turn"
+    phases = iter(["select"] * (3 if follow else 1) + ["victory"])
     slots = [dict(col_idx=i,cx=x,owner_portrait_cx=x,is_portrait=True,ribbon_x=x+56)
              for i,x in enumerate((720.1,882.2,1044.4,1206.5,1368.6,1530.8,1692.9))]
     confirmed = object()
     checks=[]
     monkeypatch.setattr(eb,"_scale",lambda:1.)
     monkeypatch.setattr(eb,"_detect_screen_phase",lambda *a,**kw:next(phases,"victory"))
-    monkeypatch.setattr(eb,"_read_wave_turn",lambda *a:("2/3","8"))
+    markers=iter(["8","8","9"])
+    monkeypatch.setattr(eb,"_read_wave_turn",lambda *a:("2/3",next(markers)))
+    calls=[]
+    if follow:
+        import numpy as np
+
+        portraits=np.random.default_rng(8).integers(0,255,(7,69,68),dtype=np.uint8)
+        def samples(frame,cols):
+            order=[0,1,2,3,4,5,6] if len(calls)==0 else [0,1,2,4,3,5,6]
+            return {c["cx"]:portraits[i] for c,i in zip(cols,order)}
+        monkeypatch.setattr(eb, "_portrait_samples", samples)
     monkeypatch.setattr(eb,"count_fielded_portraits",lambda _:7)
     monkeypatch.setattr(eb,"detect_battle_columns_bgr",lambda *_:slots)
     monkeypatch.setattr(eb,"read_column_vitals_bgr",lambda f,c,*a:(39 if c["col_idx"]==1 else 291,45))
@@ -4269,7 +4280,12 @@ def test_delayed_f15_heal_is_verified_in_same_turn_before_reassignment(tracked_e
     monkeypatch.setattr(eb.auto,"find_element",lambda *a,**kw:None,raising=False)
     monkeypatch.setattr(eb.auto,"mouse_click",lambda *_:None,raising=False)
     def equip(x,*args,diag_out,**kw):
+        calls.append(x)
+        if len(calls)>1:
+            diag_out.update(target_x=1258, confirmed=False, selected_title="液囊")
+            return False
         assert x==1368.6
+        diag_out.update(wheel_open=True, wheel_txts=["表象放射器","液囊","空洞"])
         diag_out.update(target_x=1258, confirmed=case!="not_loaded", selected_title="液囊")
         if diag_out.get("keep_heal_board") and case!="not_loaded":
             diag_out["heal_board"]=confirmed
@@ -4290,6 +4306,11 @@ def test_delayed_f15_heal_is_verified_in_same_turn_before_reassignment(tracked_e
     t.mirror._fight()
     row=t.events[0]["clash_observations"][0]
     assert len(checks)==int(case not in ("not_final","not_loaded"))
+    if follow:
+        # Same turn is rebuilt without a second heal. On T9, the portrait moved to slot 4.
+        assert calls == [1368.6, 1206.5]
+        assert row["support"]["recheck"]=="chain" and row["key"] is False
+        return
     assert t.actions.count("return")==int(case=="stable")
     assert row["support"]["retained"]==row["departed"]==(case=="stable")
     assert row["support"].get("recheck") == {"stable":"ready", "changed":"changed", "unready":"chain"}.get(case)

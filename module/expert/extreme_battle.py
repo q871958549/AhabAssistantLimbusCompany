@@ -2248,7 +2248,9 @@ def _remember_group_lantern(cache: dict, faces: dict, x: float, names: list[str]
 def _support_wheel_order(cache: dict[float, np.ndarray], faces: dict[float, np.ndarray],
                          keywords: tuple[str, ...], candidates: list[float],
                          deferred: dict[float, np.ndarray] | None = None, *,
-                         lantern: dict[float, np.ndarray] | None = None) -> list[float]:
+                         lantern: dict[float, np.ndarray] | None = None,
+                         loaded_turn: tuple[int, int, int] | None = None,
+                         current_turn: tuple[int, int, int] | None = None) -> list[float]:
     """Hints affect probe order only. Always verify the live wheel before targeting any card."""
     if keywords not in (_SP_EGO_KEYWORDS, _TEAM_HEAL_EGO_KEYWORDS, _HEAL_EGO_KEYWORDS):
         return candidates
@@ -2256,6 +2258,14 @@ def _support_wheel_order(cache: dict[float, np.ndarray], faces: dict[float, np.n
     failed = next(iter(_portrait_moves(deferred, faces).values()), None) if deferred else None
     backup = (next(iter(_portrait_moves(lantern, faces).values()), None)
               if lantern and keywords != _SP_EGO_KEYWORDS else None)
+    # F15 WAVE 2/3 T8–11: a blocked chain demoted a confirmed Liquid Sac behind
+    # every unknown portrait. Keep a known alternative first, then recheck the caster.
+    if (keywords != _SP_EGO_KEYWORDS and owner is not None and owner == failed and owner in candidates
+            and loaded_turn and current_turn and len(loaded_turn) == len(current_turn) == 3
+            and all(type(n) is int and n > 0 for n in (*loaded_turn, *current_turn))
+            and loaded_turn[0] <= loaded_turn[1] and loaded_turn[:2] == current_turn[:2]
+            and current_turn[2] == loaded_turn[2] + 1):
+        return sorted(candidates, key=lambda x: (x != backup, x != owner))
     return sorted(candidates, key=lambda x: (x == failed, x != owner, x != backup))
 
 
@@ -4044,6 +4054,7 @@ def run_extreme_battle(
     liquid_sac_face: dict[float, np.ndarray] = {}
     lantern_face: dict[float, np.ndarray] = {}
     deferred_healer: dict[float, np.ndarray] = {}
+    blocked_heal_turn = None
 
     def _slot_key(px_val: float) -> int:
         return int(round(px_val / 50.0))
@@ -4208,6 +4219,7 @@ def run_extreme_battle(
                 # must not suppress a different sinner's skills or healing.
                 awaiting_retry_board = False
                 clash_memory.move("", {})
+                blocked_heal_turn = None
                 last_game_turn_sig = last_heal_portrait_x = None
                 same_game_turn_streak = submit_failed_streak = consec_hopeless_turns = 0
                 prev_turn_all_unmitigated = False
@@ -4808,7 +4820,7 @@ def run_extreme_battle(
         heal_reference = None
 
         def _try_proactive_ego(start_portrait_x: float, keywords: tuple[str, ...], counter_attr: str) -> None:
-            nonlocal heal_reference
+            nonlocal heal_reference, blocked_heal_turn
             nonlocal last_proactive_turn, last_heal_portrait_x, proactive_used
             # Extra action columns have neither a separate wheel nor independent HP.
             hp_by_owner = {
@@ -4845,10 +4857,15 @@ def run_extreme_battle(
             # In F13 a conditional heal captured four successive attempts
             # despite an earlier clash wheel showing Faust and Liquid Sac.
             if cached not in cand_portraits or (healing and (deferred_healer or eff_heal_hp > normal_heal_hp)):
-                cand_portraits = _support_wheel_order(liquid_sac_face, previous_faces, keywords, cand_portraits,
-                                                     deferred_healer if healing else None, lantern=lantern_face)
+                cand_portraits = _support_wheel_order(
+                    liquid_sac_face, previous_faces, keywords, cand_portraits,
+                    deferred_healer if healing else None, lantern=lantern_face,
+                    loaded_turn=blocked_heal_turn if healing and not submit_failed_streak else None,
+                    current_turn=observation.get("marker") if observation else None,
+                )
             if healing:
                 deferred_healer.clear()
+                blocked_heal_turn = None
             # An unavailable cached healer must not exclude every other
             # caster in an emergency. Stop as soon as we have a receipt.
             urgent = healing and tier == "extreme" and summary.floor >= 11 and (
@@ -5463,6 +5480,10 @@ def run_extreme_battle(
                         last_heal_portrait_x = None
                     if x in previous_faces:
                         deferred_healer[x] = previous_faces[x]
+                        if (summary.floor == 15 and care.get("title") in ("液囊", "水袋")
+                                and care.get("block") in ("chain", "missing_marker")
+                                and care.get("recheck") == "chain" and observation.get("key") is False):
+                            blocked_heal_turn = observation.get("marker")
         if trace and pending:
             pending_recorded = True
             _record_pending_assignment(advisor, summary.floor, summary.turn_logs[-1], assigned_frame, pending[-1])

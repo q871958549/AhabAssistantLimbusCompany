@@ -121,3 +121,46 @@ def test_heal_recheck_review_is_receipt_scoped(case):
         assert summary["heal_recovered"]==int(case=="ok")
         assert summary["heal_chain_blocked"]==int(case!="conflict")
         assert any("治疗装填" in n for n in stats["review"])
+
+
+@pytest.mark.parametrize("issue", [
+    "ok", "backup", "next_wave", "repeat", "skipped", "unknown", "other", "moved", "ambiguous", "unavailable",
+    "sp", "no_card", "stale", "corrupt", "blocked",
+])
+def test_blocked_liquid_sac_only_reorders_one_verified_next_turn(issue):
+    from module.expert import extreme_battle as eb
+
+    a,b,c,d=np.random.default_rng(24).integers(0,255,(4,69,68),dtype=np.uint8)
+    owner, old, new = 1368.6, 1044.4, 1206.5
+    team={720.:a,882.:b,old:c,new:d}
+    ready=[720.,882.,new]
+    known={owner:d.copy()}
+    delayed={owner:d.copy()}
+    lantern={}
+    if issue=="backup":
+        lantern[old]=a.copy()
+        ready=[882.,720.,new]
+    if issue=="other":
+        delayed={owner:b.copy()}
+    if issue=="moved":
+        team[old],team[new]=team[new],team[old]
+        ready.append(old)
+    if issue=="ambiguous":
+        team[old]=d.copy()
+    if issue=="unavailable":
+        ready.remove(new)
+    if issue=="no_card":
+        known={}
+    if issue=="blocked":
+        ready=[new,720.,882.]
+    kind=eb._SP_EGO_KEYWORDS if issue=="sp" else eb._HEAL_EGO_KEYWORDS
+    marker={"next_wave":(3,3,9),"repeat":(2,3,8),"unknown":None,"skipped":(2,3,11),"corrupt":(2,3,"9")}.get(issue,(2,3,9))
+    previous=None if issue in ("stale","blocked") else (2,3,8)
+    prior=eb._support_wheel_order(known,team,kind,ready,delayed,lantern=lantern)
+    revised=eb._support_wheel_order(known,team,kind,ready,delayed,lantern=lantern,
+                                    loaded_turn=previous, current_turn=marker)
+    expected={"ok":[new,720.,882.],"backup":[720.,new,882.],"moved":[old,720.,882.,new]}
+    assert revised==expected.get(issue,prior)
+    assert sorted(revised)==sorted(ready)
+    if issue=="blocked":
+        assert revised[-1]==new
