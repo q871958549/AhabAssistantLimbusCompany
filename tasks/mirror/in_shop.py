@@ -2269,6 +2269,26 @@ class Shop:
             _sync_budget()
             return False
 
+        def _prioritize_charge_part(points: list, system_name: str) -> str:
+            # No new search or refresh. Use only fully visible nameplates on
+            # this shelf; do not preempt the watch or servomotor route.
+            if (system_name != "charge" or len(points) < 2 or not endless_rich or self.farm_hard
+                    or not self._noir() or scale != 1 or self.shopping_strategy or any(rerun_parts.values())
+                    or getattr(advisor, "noir_push", False) is not True
+                    or type(self._decision_floor) is not int or not 1 <= self._decision_floor <= 15):
+                return ""
+            from module.expert.gift_routes import noir_charge_finisher
+
+            target = noir_charge_finisher(advisor.owned_gifts)
+            if not target:
+                return ""
+            hits = [i for i, point in enumerate(points) if not _slot_visited(point)
+                    and _shelf_recipe_name(auto.screenshot, point, scale, {target}) == target]
+            if len(hits) != 1 or hits[0] == 0:
+                return ""
+            points.insert(0, points.pop(hits[0]))
+            return target
+
         def _buy_system_gifts(system_name: str, *, min_reserve: int | None = None) -> None:
             if not _can_afford_buying():
                 return
@@ -2282,7 +2302,9 @@ class Shop:
             )
             if not system_gift:
                 return
-            for gift in _same_shelf_slots(sort_points(system_gift), template, .85, min_reserve or 0):
+            points = sort_points(system_gift)
+            priority = _prioritize_charge_part(points, system_name)
+            for gift in _same_shelf_slots(points, template, .85, min_reserve or 0):
                 if not _can_afford_buying():
                     return
                 if min_reserve is not None and 0 <= budget["cost"] < min_reserve:
@@ -2291,9 +2313,14 @@ class Shop:
                     _mark_visited(gift)
                     continue
                 _mark_visited(gift)
-                auto.mouse_action_with_pos((gift[0], gift[1]), offset=True)
+                exact = priority if gift == points[0] else ""
+                reserve = min_reserve or 0
+                if exact:
+                    final_reserve = MIN_BUY_AFTER_REFRESH if final_shop and not self.do_not_enhance else 0
+                    reserve = max(reserve, saved_for_route, final_reserve)
+                auto.mouse_action_with_pos((gift[0], gift[1]), offset=not exact)
                 auto.sleep(0.55)
-                _attempt_purchase_selected(gift, "keyword", system=system_name, reserve=min_reserve or 0)
+                _attempt_purchase_selected(gift, "keyword", system=system_name, reserve=reserve, exact_name=exact)
 
         def _buy_last_parts(*, special=False):
             if not (farm or (endless_rich and self._noir())) or scale != 1 or self.shopping_strategy:

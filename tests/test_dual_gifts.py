@@ -340,3 +340,29 @@ def test_hollow_keeps_keyword_fusion_without_the_fixed_team_recipe_scan():
     trial = _configure_mirror_team(template, 1, "farm_hard", hollow=True)
     assert trial.do_not_system_fuse and not trial.only_system_fuse
     assert not _configure_mirror_team(template, 2, "endless_15f").do_not_system_fuse
+
+
+@pytest.mark.parametrize(
+    "observed,expected",
+    [
+        (T5[:2] + INSULATOR[:1], "微型电线杆"),
+        (T5[:2] + INSULATOR[1:], "不间断电源装置"),
+        (T5[1:], "简历"),
+        (["简历", "绝缘子++"], "避雷针"),
+        (["绝缘子", "避雷针+"], "简历"),
+        (T5[:2], None),
+        (T5[:2] + ["微型电线杆++", "不间断电源装置"], None),
+        (T5[:2] + ["第五类永动机++", "不间断电源装置"], None),
+        (T5, None),
+        ([], None),
+    ],
+)
+def test_noir_t5_last_part_needs_both_finished_cores_and_one_gap(observed, expected):
+    from module.expert.gift_routes import material_targets, noir_charge_finisher
+
+    for pair in ([], ["第一类永动机"], ["暴雨"], T1 + ["暴雨"]):
+        assert noir_charge_finisher(pair + observed) is None
+    full = ["第一类永动机+", "暴雨", *observed]
+    assert noir_charge_finisher(full) == expected
+    # This hint cannot authorize new rolls, even in the final shop.
+    assert material_targets(full, noir=True, farm=False, finishing_only=True) == {"charge": set(), "tremor": set()}

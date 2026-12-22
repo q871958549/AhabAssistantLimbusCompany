@@ -39,6 +39,17 @@ def core_progress(observed: list[str], *, include_alternative: bool = False, noi
     return {name: dict(seen=name in seen, unseen=unseen(name, set())) for name in names}
 
 
+def noir_charge_finisher(observed: list[str]) -> str | None:
+    """Rank one existing Charge offer, never infer stock or change the roll budget."""
+    view = core_progress(observed, include_alternative=True, noir=True)
+    if not all(view[core]["seen"] for core in NOIR_CORES):
+        return None
+    gap = view[CHARGE_ALTERNATIVE]["unseen"]
+    if len(gap) == 1 and gap[0] in {"简历", "避雷针", "不间断电源装置", "微型电线杆"}:
+        return gap[0]
+    return None
+
+
 def keyword_order(observed: list[str], *, noir: bool = False) -> tuple[str, str]:
     """Prefer a near-complete recipe on a tie for funds. Keep both keywords eligible."""
     view = core_progress(observed, include_alternative=True, noir=noir)

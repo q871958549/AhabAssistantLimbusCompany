@@ -6462,3 +6462,143 @@ def test_mirror_shop_rechecks_other_hits_after_selection(monkeypatch, tmp_path, 
         assert all(
             a is b for a, b in zip(takes[:5], [panel, panel, after, after, panel], strict=True)
         )  # confirmation and post-debit, no third shelf read
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "exact",
+        "final",
+        "reserve",
+        "low",
+        "duplicate",
+        "no_match",
+        "unmanaged",
+        "saved",
+        "not_mature",
+        "ready",
+        "not_dual",
+        "red",
+        "single",
+        "wrong_title",
+        "changed_price",
+        "missing_debit",
+        "moved",
+        "missing_price",
+        "bought",
+        "noir_pole",
+        "first",
+        "noir_resume",
+        "two_gaps",
+        "rerun",
+        "costlier",
+        "inadequate",
+        "open",
+        "stale_name",
+    ],
+)
+def test_noir_t5_existing_shelf_priority_with_fresh_offer(monkeypatch, tmp_path, case):
+    mod, shop, auto, clicks, actions, _ = _load_in_shop(monkeypatch)
+    floor = 15 if case in ("final", "inadequate") else 8 if case in ("low", "reserve") else 11
+    opening = {"low": 804, "reserve": 805, "inadequate": 354}.get(case, 490)
+    book = _track_shop(shop, auto, tmp_path, opening)
+    book.record(floor, "shop_open", amount=opening)
+    _early_dual_shop(shop, floor)
+    shop.system, shop.second_system_select = ("bleed", "charge") if case == "red" else ("charge", "tremor")
+    shop.second_system_setting = 0 if case == "not_dual" else 1
+    shop.expert_advisor.decision_ledger = book
+    shop.expert_advisor.noir_push = case != "unmanaged"
+    shop.expert_advisor.confirmed_pack = (floor, "时间杀人时间复刻" if case == "rerun" else "解放的暴怒")
+    shop.max_normal_refresh = shop.max_keyword_refresh = 0
+    shop.skill_replacement = False
+    wanted = "简历" if case == "noir_resume" else "微型电线杆"
+    available = ["第一类永动机", "暴雨", "简历", "避雷针", "不间断电源装置"]
+    if case == "not_mature":
+        available.remove("暴雨")
+    if case == "two_gaps":
+        available.remove("避雷针")
+    if case == "noir_resume":
+        available.remove("简历")
+        available.append("绝缘子")
+    if case == "saved":
+        available.append("第五类永动机")
+    if case == "ready":
+        available.append("微型电线杆++")
+    shop.expert_advisor.owned_gifts = list(available)
+    received = []
+    shop.expert_advisor.record_acquired_gift = lambda name, source: received.append((name, source))
+    a, b = (1294, 677), (1600, 677)
+    button = (1507, 968)
+    auto.screenshot = Image.new("L", (2560, 1440), 90)
+    tag = "mirror/shop/enhance_gifts/shop_charge.png"
+    auto.find_map[tag] = [[a] if case == "single" else [a, b], None]
+    buy = "mirror/shop/purchase_assets.png"
+    auto.find_map[buy] = [button, (1550, 955) if case == "moved" else button]
+    auto.click_map[buy] = [False]
+    reads = []
+
+    def title(frame, pos, scale, names):
+        reads.append(tuple(pos))
+        if wanted not in names:
+            return ""
+        if case == "duplicate":
+            return wanted
+        if case == "no_match":
+            return ""
+        return wanted if tuple(pos) == (a if case == "first" else b) else ""
+
+    monkeypatch.setattr(mod, "_shelf_recipe_name", title)
+    monkeypatch.setattr(mod, "_is_shop_slot_purchased", lambda frame, pos, scale: tuple(pos) == b and case == "bought")
+    monkeypatch.setattr(mod, "_has_red_cost_text", lambda *a: False)
+    monkeypatch.setattr(mod, "_extract_first_int_from_roi", lambda *a, **kw: None)
+    if case == "costlier":
+        monkeypatch.setattr(mod, "_extract_first_int_from_roi", lambda *a, **kw: 705)
+    panel_reads = []
+
+    def panel(*args, **kw):
+        panel_reads.append(1)
+        if case == "wrong_title" or (case == "stale_name" and len(panel_reads) > 1):
+            return "护腕"
+        return wanted if clicks and clicks[0] == b else "护腕"
+
+    monkeypatch.setattr(mod, "_purchase_title", panel)
+    prices = iter([None if case == "missing_price" else 205, 220 if case == "changed_price" else 205])
+    monkeypatch.setattr(mod, "_recipe_price", lambda *a: next(prices, None))
+    monkeypatch.setattr(
+        shop,
+        "_get_cost",
+        lambda **kw: opening if button not in clicks else opening - (210 if case == "missing_debit" else 205),
+    )
+    if case == "open":
+        shop.shopping_strategy = True
+    if case == "noir_pole":
+        shop.expert_advisor.owned_gifts[4] += "++"
+    shop.buy_gifts()
+    paid = case in ("exact", "final", "reserve", "noir_pole", "noir_resume", "missing_debit")
+    if case in ("costlier", "open"):
+        assert not clicks
+    else:
+        preferred = paid or case in (
+            "changed_price",
+            "stale_name",
+            "wrong_title",
+            "moved",
+            "missing_price",
+            "low",
+            "inadequate",
+        )
+        assert clicks and clicks[0] == (b if preferred else a)
+    assert (button in clicks) == paid
+    assert clicks.count(button) <= 1
+    assert received == ([(wanted, "shop")] if paid and case != "missing_debit" else [])
+    assert not any("refresh" in a for a in actions)
+    visit = book.floors[floor]["shops"][0]
+    assert len(visit["debits"]) == len(received)
+    if case == "missing_debit":
+        assert visit["unconfirmed"] == 1
+    if case in ("saved", "ready", "two_gaps", "red", "not_dual", "single", "unmanaged"):
+        assert not reads
+    if received:
+        assert visit["debits"][0]["cost"] == 205 and visit["debits"][0]["gift"] == wanted
+        assert len(panel_reads) == 2 and clicks[:2] == [b, button]
+        assert not visit.get("fusion_prompts")
