@@ -824,6 +824,20 @@ class EventHandling:
             if (not start or start[0] != threshold or start[:2] not in (("11", "13"), ("11", "16"), ("14", "15"))
                     or type(start[2]) is not int or not 200 <= first_clock - start[2] <= 1500):
                 return False
+            # F3 bones: the whole 11 < 16 narration was visible on both accepted frames.
+            # A _PrintedRoll already verifies the exact story, both glyphs, the dark skip
+            # button and the full REC clock. A plain tuple can compare equal but lacks that proof.
+            if isinstance(start, _PrintedRoll):
+                if (start[:2] != ("11", "16") or not isinstance(prior_roll, _PrintedRoll)
+                        or prior_roll.marker is not False or start.marker is not False
+                        or type(prior_roll.clock) is not int or not cls.roll_advanced(prior_roll, start)):
+                    return False
+                for shot, stamp in ((first, first_clock), (second, second_clock)):
+                    page = cls.completed_roll(shot)
+                    if (not isinstance(page, _PrintedRoll) or page.marker is not False or page[:2] != start[:2]
+                            or type(stamp) is not int or type(page.clock) is not int or page.clock != stamp):
+                        return False
+                return 0 < second_clock - first_clock <= 100
             if threshold == "14" and start[3] is not True:
                 return False
             # The accepted pair can flash on its first frame only. Keep the

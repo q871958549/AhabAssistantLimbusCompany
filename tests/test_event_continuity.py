@@ -1412,3 +1412,56 @@ def test_gloom_choice_verifies_the_split_icon_without_dropping_text(monkeypatch,
             assert not Events.question_advanced(a,a)
     else:
         assert a is None and b is None
+
+
+@pytest.mark.parametrize("case", [
+    "matched", "old_marker", "early", "expired", "jump", "reused", "pending",
+    "no_prior", "mixed_prior", "stale_prior", "jump_prior", "wrong_prior", "rabbit",
+    "timer", "flashing", "missing_after", "mixed_after", "other_score", "other_roll", "not_result",
+])
+def test_complete_bone_ending_can_only_shorten_the_passive_wait(monkeypatch, case):
+    """F3 retained the same fully printed 11 < 16 ending from REC 06:27 to 21:06."""
+    from tasks.event.event_handling import _PrintedRoll
+    from tasks.mirror import mirror
+
+    frames = [Image.new("L", (2560, 1440), color=i) for i in range(3)]
+    waits = []
+    first = {"early": 826, "expired": 2128}.get(case, 2084)
+    second = first + (101 if case == "jump" else 22)
+    prior = _PrintedRoll("11", "13" if case == "wrong_prior" else "16",
+                         {"stale_prior": 627, "jump_prior": 526}.get(case, 610), False)
+    if case == "no_prior":
+        prior = None
+    elif case == "mixed_prior":
+        prior = tuple(prior)
+
+    def take():
+        ctrl.screenshot = frames[1 if len(waits) <= 3 or case == "reused" else 2]
+        return ctrl.screenshot
+
+    def find(name, **kw):
+        if name == "event/skip_assets.png":
+            return 2264, 1296
+        return name == "event/choices_assets.png" and case == "pending" and len(waits) == 3
+
+    def roll(f):
+        i = f.getpixel((0, 0))
+        if case == "missing_after" and i == 2:
+            return None
+        stamp = (627, first, second)[i] + int(case == "timer" and i == 1)
+        marker = case == "old_marker" and i == 0 or case == "flashing" and i == 2
+        data = _PrintedRoll("11", "8" if case == "other_score" and i == 2 else "16", stamp, marker)
+        return tuple(data) if case == "rabbit" or case == "mixed_after" and i == 1 else data
+
+    ctrl = SimpleNamespace(find_element=find, sleep=waits.append, take_screenshot=take)
+    run = object.__new__(mirror.Mirror)
+    monkeypatch.setattr(mirror, "auto", ctrl)
+    monkeypatch.setattr(run, "_is_event_skip_button_active", lambda *a: False)
+    monkeypatch.setattr(mirror.event_handling, "intro_clock", lambda *a, **kw: first if len(waits) == 3
+                        else second + len(waits) - 6)
+    monkeypatch.setattr(Events, "completed_roll", staticmethod(roll))
+    monkeypatch.setattr(mirror.event_handling, "new_roll_story", lambda *a: False)
+    monkeypatch.setattr(mirror.event_handling, "check_result_visible", lambda _: True)
+    story = frames[0], "14" if case == "other_roll" else "11", prior
+    assert run._wait_for_event_transition(700, 1, result=case != "not_result", story=story, allow_hint=False) is None
+    assert waits == [1.5] * (6 if case == "matched" else 36)
