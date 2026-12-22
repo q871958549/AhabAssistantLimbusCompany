@@ -1017,15 +1017,31 @@ def _close_exhausted_battle(state, now, summary, games):
     from scripts.ops.inspect_screen import _managed_probe_display
 
     source = Path(state.get("run_dir") or "")
-    if (state.get("phase") != "STALLED" or state.get("wait_reason") != "同一层续局次数已达上限"
-            or summary.get("outcome") != "stuck_battle_timeout" or state.get("recover_from")
+    pending = (summary.get("outcome") == "recovery_denied"
+               and str(state.get("wait_reason")).startswith("自动止损已停止，禁止重复领取：止损未核实下一画面"))
+    exhausted = (state.get("wait_reason") == "同一层续局次数已达上限"
+                 and summary.get("outcome") == "stuck_battle_timeout")
+    if (state.get("phase") != "STALLED" or not (pending or exhausted) or state.get("recover_from")
             or state.get("previous_issue") != review.issue_key(summary)
             or source.parent != LOOP_DIR or len(games) != 1 or not game_in_loop_scope(games)
             or _farm_unit_active() or not _runner_slot_available() or load_state() != state):
         return False
     display = _managed_probe_display()
-    if (not display or not mirror_stop.ready(source, summary, display, now)
-            or load_state() != state or latest_summary(state) != summary or wd.scan_procs() != ([], games)
+    if not display:
+        return False
+    if pending:
+        from scripts.ops import mirror_recovery as recovery
+        prior = recovery._previous_run(source)
+        if not prior:
+            return False
+        origin = review.read_json(prior / "cycle_summary.json")
+        info = mirror_stop.capped(prior, origin, recovery.current_game_start(), now)
+        if not mirror_stop.pending_award(prior, source, info):
+            return False
+        source = prior
+    elif not mirror_stop.ready(source, summary, display, now):
+        return False
+    if (load_state() != state or latest_summary(state) != summary or wd.scan_procs() != ([], games)
             or not game_in_loop_scope(games) or _managed_probe_display() != display or _farm_unit_active()):
         return False
     state["recover_from"] = str(source)

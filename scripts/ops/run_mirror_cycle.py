@@ -1114,16 +1114,23 @@ def _run_cycle(args: argparse.Namespace) -> int:
             raise recovery.RecoveryDenied("未确认上一局已回到大厅")
         recovery.check_screen(initial)
     stop_only = getattr(args, "settle_only", False)
+    previous_exit = None
     game = recovery.current_game_start() if getattr(args, "mode", None) == "endless_15f" else None
     if stop_only:
-        from scripts.ops.mirror_stop import capped
+        from scripts.ops.mirror_stop import capped, pending_award
 
         source = args.recover_from
         resume = capped(source, read_json(source / "cycle_summary.json"), game, time.time())
-        if (not resume or source.parent != out_dir.parent or recovery._previous_run(out_dir) != source
+        if (not resume or source.parent != out_dir.parent
                 or (args.mode, args.team, args.starlight_preset) != (resume["mode"], resume["team"], resume["preset"])
                 or resume["modules_before"] < args.min_modules):
             raise recovery.RecoveryDenied("未确认同局止损凭据")
+        prior = recovery._previous_run(out_dir)
+        if prior != source:
+            proof = pending_award(source, prior, resume) if prior else None
+            if not proof:
+                raise recovery.RecoveryDenied("前次止损凭据不符，保留现场")
+            previous_exit = prior, proof
         args.start_floor = resume["floor"]
         args.resume_in_place = True
         modules_before = resume["modules_before"]
@@ -1644,6 +1651,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
             and args.team in (2, 3) and out_dir.parent == ROOT / "logs/ops/mirror_loop"):
         from scripts.ops.mirror_stop import Settlement
         controller = Settlement(auto, out_dir, args.display, game, m.progress_heartbeat)
+        controller.prior = previous_exit
         m.expert_advisor.loss_controller = controller
     _emit(
         f"[CYCLE_START] mode={args.mode} team={team_num} preset={args.starlight_preset} "

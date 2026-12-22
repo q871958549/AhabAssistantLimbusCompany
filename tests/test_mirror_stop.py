@@ -238,3 +238,55 @@ def test_paid_loss_handoff_rejects_plain_summary_and_changed_entrance(monkeypatc
         rc.check_empty_entrance(dict(verified), {"stars": 590})
     verified["modules_after"] = 82
     assert not rc.loss_candidate(verified)
+
+
+@pytest.mark.parametrize("case", ["ok", "cancel", "no_mvp", "duplicates", "no_damage", "wrong_location", "low"])
+def test_mvp_interstitial_is_not_a_claim_or_a_generic_confirmation(case):
+    from scripts.ops.mirror_stop import control
+
+    words = [token("优秀员工", 196, 256), token("战斗胜利", 2126, 266),
+             token("累计造成伤害", 188, 329), token("确认", 2295, 1141)]
+    if case == "cancel":
+        words.append(token("取消", 980, 960))
+    if case == "no_mvp":
+        words.pop(0)
+    if case == "duplicates":
+        words.append(words[-1])
+    if case == "no_damage":
+        words.pop(2)
+    if case == "wrong_location":
+        words[-1]["cx"] = 1300
+    if case == "low":
+        words[-1]["score"] = .8
+    assert bool(control("mvp", words, 15)) == (case == "ok")
+    for k in ("offer", "pay", "received", "summary", "end"):
+        assert not control(k, words, 15)
+
+
+def test_resume_after_exit_never_sends_abandon_twice(tmp_path, monkeypatch):
+    import json
+
+    from scripts.ops import mirror_stop as ms
+    from scripts.ops.mirror_state import write_json
+
+    origin = tmp_path / "run_20261222_090437"
+    origin.mkdir()
+    (origin / "stop_actions.json").write_text(json.dumps(list(ms._EXIT)))
+    assert ms._actions(origin) == list(ms._EXIT)
+    write_json(origin / "stop_actions.json", dict(actions=list(ms._EXIT)))
+    assert ms._actions(origin) == list(ms._EXIT)
+    proof = ls.Collapse((2, 2, 18), 137943, "古老海洋的黑之丝", 3)
+    c = ms.Settlement(None, tmp_path, ":2", 20, None)
+    c.prior = (origin, proof)
+    c.history = list(ms._EXIT)
+    sent = []
+
+    def advance(*steps):
+        sent.append(steps[0])
+        return steps[0]
+
+    monkeypatch.setattr(c, "advance", advance)
+    monkeypatch.setattr(c, "check", lambda: None)
+    ret = c.finish(ls.HopelessSettle(15, proof), 1277)
+    assert ret["exit_run"] == origin.name
+    assert sent == ["mvp", "summary", "offer", "pay", "received", "lobby"]

@@ -1,6 +1,7 @@
 """Verified early Mirror settlement. No generic confirmation or repeat purchase."""
 from __future__ import annotations
 
+import json
 import os
 import re
 import time
@@ -46,6 +47,11 @@ def control(step, items, floor):
         return None
     if any(k in "".join(words) for k in ("取消", "是否", "确定", "终止", "要领取", "？", "?")):
         return None
+    if step == "mvp":
+        if (find("优秀员工", 196, 256) and find("累计造成伤害", 188, 329) and find("战斗胜利", 2126, 267)
+                and not result and not offer and "放弃" not in "".join(words)):
+            return find("确认", 2295, 1141)
+        return None
     if step in ("received", "levelup"):
         if not result or offer or "放弃" in "".join(words):
             return None
@@ -66,7 +72,7 @@ def control(step, items, floor):
     if step == "menu" and explore and find("迷宫进度", 1280, 458) and find("继续", 1280, 928) and find("游戏设置", 1673, 926):
         return find("放弃", 1084, 928)
     if step == "summary" and result and not offer and find("最终探索区域", 473, 669) and find("总进度", 474, 974):
-        if find(rf"{floor}层\[EXTREME\]", 472, 843) and find(r"[1-9]\d?%", 480, 1075):
+        if find(rf"{floor}层\[(?:EXTREME|INFINITY)\]", 472, 843) and find(r"(?:[1-9]\d?|100)%", 480, 1075):
             return find("领取奖励", 2299, 1198)
     if (step == "offer" and result and offer and find("星芒", 995, 875) and find("返回玻璃窗", 1280, 1090)
             and find("-5", 1938, 1090, 60, 32) and not any(w == "放弃" for w in words)):
@@ -193,6 +199,59 @@ def ready(source, summary, display, now):
             and rc.current_game_start() == game and _managed_probe_display() == display)
 
 
+_EXIT = ("battle", "pause", "map", "menu", "end")
+
+
+def _actions(folder):
+    path = folder / "stop_actions.json"
+    if path.is_symlink():
+        return None
+    data = json.loads(path.read_text(encoding="utf8"))
+    return data.get("actions") if isinstance(data, dict) else data
+
+
+def pending_award(origin, prior, info):
+    """Rejoin the next verified receipt stage. Never replay an earlier purchase or exit."""
+    from PIL import Image
+
+    from scripts.ops.mirror_credit import _ocr
+
+    try:
+        stopped = read_json(prior / "cycle_summary.json")
+        receipt = read_json(prior / "recovery.json")
+        actions = _actions(prior)
+        if (not info or prior.is_symlink() or rc._previous_run(prior) != origin
+                or stopped.get("outcome") != "recovery_denied" or stopped.get("team") != info["team"]
+                or not str(stopped.get("error_detail")).startswith("自动止损已停止，禁止重复领取：止损未核实下一画面")
+                or any(receipt.get(k) != v for k, v in info.items()) or actions != list(_EXIT)
+                or any((prior / f).exists() for f in ("reward_offer.png", "stop_pay.png", "verified_reward.png",
+                                                      "reward_pending_total.png", "stop_summary.png"))):
+            return None
+        floor = info["floor"]
+        names = ["collapse_first", "collapse_verified", "stop_pause", "stop_map", "stop_menu", "stop_end", "stop_unverified"]
+        files = [prior / (name + ".png") for name in names]
+        if any(not f.is_file() or f.is_symlink() for f in files):
+            return None
+        times = [f.stat().st_mtime_ns for f in files]
+        if (any(a >= b for a, b in zip(times, times[1:])) or receipt["confirmed_at"] * 1e9 > times[0]
+                or times[-1] > (prior / "cycle_summary.json").stat().st_mtime_ns):
+            return None
+        for key, file in zip(_EXIT[1:], files[2:6], strict=True):
+            items, size = _ocr(file)
+            if size != (2560, 1440) or not control(key, items, floor):
+                return None
+        with Image.open(files[0]) as a, Image.open(files[1]) as b:
+            proof = read_board(floor, a)
+            if not follows(info["last_wave_turn"], proof) or proof != read_board(floor, b):
+                return None
+        items, size = _ocr(files[-1])
+        if size == (2560, 1440) and any(control(k, items, floor) for k in ("mvp", "summary")):
+            return proof
+    except (OSError, TypeError, ValueError, KeyError, AttributeError, RuntimeError):
+        pass
+    return None
+
+
 def owner(folder, display, game):
     from scripts.ops import mirror_loop as loop
 
@@ -214,6 +273,7 @@ class Settlement:
         self.history = []
         self.floor = None
         self.total = None
+        self.prior = None
 
     def check(self):
         self.auto.check_stop()
@@ -236,6 +296,16 @@ class Settlement:
                 if loop.load_state().get("run_dir") == str(self.folder):
                     break
                 self.auto.sleep(.25)
+        if self.prior:
+            prior, proof = self.prior
+            shot = self.frame()
+            if not shot or shot.size != (2560, 1440) or not follows(marker, proof):
+                return None
+            items = _run_ocr_on_image(shot, quiet=False)
+            if not any(control(k, items, floor) for k in ("mvp", "summary")):
+                return None
+            self.history = list(_EXIT)
+            return proof
         last = None
         for _ in range(10 if marker else 5):
             shot = self.frame()
@@ -259,7 +329,7 @@ class Settlement:
         if not target or step in self.history:
             raise rc.RecoveryDenied(f"禁止重复提交止损操作 {step}")
         self.history.append(step)
-        write_json(self.folder / "stop_actions.json", self.history)
+        write_json(self.folder / "stop_actions.json", {"actions": self.history})
         self.heartbeat.mark_progress("hopeless_settle", floor=self.floor, detail=step)
         self.check()
         if target == "escape":
@@ -303,13 +373,19 @@ class Settlement:
         self.floor, self.entry = request.floor, entry
         if type(entry) is not int or entry < 1100:
             raise rc.RecoveryDenied("止损缺少开局记录")
-        self.send("battle", "escape")
-        for key in ("pause", "map", "menu", "end", "summary", "offer", "pay", "received"):
+        if not self.prior:
+            self.send("battle", "escape")
+            for key in _EXIT[1:]:
+                self.advance(key)
+        if self.advance("mvp", "summary") == "mvp":
+            self.advance("summary")
+        for key in ("offer", "pay", "received"):
             self.advance(key)
         if self.advance("lobby", "levelup") == "levelup":
             self.advance("lobby")
         self.check()
-        return dict(**asdict(request.evidence), actions=self.history, floor=self.floor,
+        return dict(selection=asdict(request.evidence), actions=self.history, floor=self.floor,
+                    **({"exit_run": self.prior[0].name} if self.prior else {}),
                     game_start=self.game, receipt=True, cost=5)
 
 
@@ -324,13 +400,19 @@ def confirmed_stop(run, summary, game):
         files = [run / name for name in ("collapse_verified.png", "stop_end.png", "stop_summary.png",
                                           "reward_offer.png", "stop_pay.png", receipt, "lobby_after.png",
                                           "cycle_summary.json")]
+        if info.get("exit_run"):
+            prior = rc._previous_run(run)
+            if (not prior or prior.is_symlink() or prior.name != info["exit_run"]
+                    or _actions(prior) != list(_EXIT)):
+                return False
+            files[:2] = [prior / f.name for f in files[:2]]
         if (not game or info["game_start"] != game or not push_matches(summary, exact=True)
                 or summary["starlight_preset"] != "full_3" or summary["outcome"] != "hopeless_settled"
                 or summary.get("error_detail") or info["receipt"] is not True or info["cost"] != 5
                 or not 11 <= floor == info["floor"] <= 15 or summary["modules_after"] < 10
                 or summary["modules_before"] - summary["modules_after"] != 5 or summary["entry_starlight"] < 1100
                 or run.is_symlink() or any(f.is_symlink() or not f.is_file() for f in files)
-                or read_json(files[-1]) != summary or info["actions"] != read_json(run / "stop_actions.json")):
+                or read_json(files[-1]) != summary or info["actions"] != _actions(run)):
             return False
         stamps = [f.stat().st_mtime_ns for f in files]
         if game * 1e9 > stamps[0] or any(a >= b for a, b in zip(stamps, stamps[1:])):
