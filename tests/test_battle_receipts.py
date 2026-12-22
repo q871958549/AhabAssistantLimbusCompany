@@ -902,3 +902,56 @@ def test_guard_receipt_requires_two_clean_post_click_frames(monkeypatch, fault):
     assert len(scans) <= 1
     if result != "unclear":
         assert scans == [1]
+
+@pytest.mark.parametrize("case", [
+    "clear", "second", "third", "missing", "stale", "shared", "wrong_size", "blocked", "drawer",
+    "trial", "no_controls", "refused", "not_open",
+])
+def test_wheel_exit_needs_a_new_visible_board(monkeypatch, case):
+    wheel = np.full((720, 1280, 3), 44, np.uint8)
+    clear = np.full_like(wheel, 85)
+    extra = {"second": 1, "third": 2, "blocked": 3}.get(case, 0)
+    last = {"stale": wheel, "shared": wheel.view(), "missing": None, "wrong_size": clear[:80]}.get(case, clear)
+    frames = iter([wheel.copy() for _ in range(extra)] + [last])
+    actions = []
+    monkeypatch.setattr(eb.time, "sleep", lambda _: None)
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **kw: next(frames, last))
+    monkeypatch.setattr(eb, "_send_escape_key", lambda: actions.append("esc"))
+    monkeypatch.setattr(eb.auto, "mouse_click", lambda *xy: actions.append(xy) or case != "refused")
+    monkeypatch.setattr(eb, "_dismiss_battle_detail_drawer_if_present", lambda *a: case == "drawer")
+    monkeypatch.setattr(ss, "detect_battle_detail_drawer_bgr", lambda *a: (case == "drawer", ""))
+    monkeypatch.setattr(ss, "trial_status_layout", lambda f: case == "trial")
+    monkeypatch.setattr(eb, "_selection_buttons", lambda *a: case != "no_controls")
+    monkeypatch.setattr(eb, "_detect_screen_phase", lambda *a, **kw: "animating" if case == "no_controls" else "select")
+    monkeypatch.setattr(eb, "_is_ego_wheel_open", lambda f: (
+        case != "not_open" and f is not None and int(f[0, 0, 0]) == 44, "侵蚀概率 0%"))
+    result = eb._dismiss_ego_wheel_if_open(wheel, .5)
+    expected = {"not_open": False, "clear": True, "second": True, "third": True}.get(case)
+    assert result is expected
+    assert actions == [(170, 55), (1190, 640), (380, 55)][:0 if case == "not_open" else 1 + extra]
+
+
+@pytest.mark.parametrize("case", ["empty", "refused", "missing_wheel", "missing_after", "pending", "closed"])
+def test_wheel_hold_survives_unconfirmed_input_and_preview(monkeypatch, case):
+    original = np.zeros((720, 1280, 3), np.uint8)
+    wheel = original.copy()
+    frames = iter([original, None if case == "missing_wheel" else wheel])
+    clicks, exits = [], []
+    monkeypatch.setattr(eb.time, "sleep", lambda *_: None)
+    monkeypatch.setattr(eb, "_safe_color_screenshot",
+                        lambda **kw: next(frames, None if case == "missing_after" else wheel))
+    monkeypatch.setattr(eb, "_long_press_portrait", lambda *args: None)
+    monkeypatch.setattr(eb, "_inspect_ego_wheel_once", lambda f, **kw: (
+        None if case in ("empty", "missing_wheel") else (540, 210), f is wheel, "", []))
+    monkeypatch.setattr(eb, "_is_ego_wheel_open", lambda f: (f is wheel, ""))
+    monkeypatch.setattr(eb, "_confirm_card_preview", lambda *a: False)
+    monkeypatch.setattr(eb, "_dismiss_ego_wheel_if_open",
+                        lambda *a, **kw: exits.append(True) or (True if case == "closed" else None))
+    monkeypatch.setattr(eb.auto, "mouse_click_settled", lambda *xy: clicks.append(xy) or case != "refused")
+    diag = {}
+    assert not eb._equip_ego_on_slot(720, .5, eb.ExtremeBattleConfig(), eb._CLASH_BREAK_EGO_KEYWORDS, True, diag)
+    assert diag["confirmed"] is False and "dismissed_clash" not in diag
+    assert diag.get("wheel_hold") == {"refused": "refused", "closed": None,
+                                      "missing_wheel": "unseen", "missing_after": "unseen"}.get(case, "unresolved")
+    assert len(clicks) == int(case not in ("empty", "missing_wheel"))
+    assert len(exits) == int(case in ("closed", "pending", "empty"))

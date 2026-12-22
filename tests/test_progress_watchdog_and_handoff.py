@@ -1372,7 +1372,8 @@ def test_equip_ego_on_slot_dismisses_wheel_via_safe_margin_not_bare_esc(monkeypa
     fake_frame = np.zeros((1440, 2560, 3), dtype=np.uint8)
 
     monkeypatch.setattr(eb, "_long_press_portrait", lambda *_a, **_kw: None)
-    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **_kw: fake_frame)
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **_kw: fake_frame.copy())
+    monkeypatch.setattr(eb, "_selection_buttons", lambda *_: True)
     monkeypatch.setattr(
         eb,
         "_inspect_ego_wheel_once",
@@ -1397,6 +1398,7 @@ def test_equip_ego_on_slot_dismisses_wheel_via_safe_margin_not_bare_esc(monkeypa
     assert diag.get("wheel_open") is True
     assert (340, 110) in clicks
     assert (2380, 1280) in clicks
+    assert clicks == [(340, 110), (2380, 1280)] and "wheel_hold" not in diag
     assert esc_calls == []
 
 

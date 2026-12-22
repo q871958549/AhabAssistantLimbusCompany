@@ -2314,42 +2314,39 @@ def _dismiss_battle_detail_drawer_if_present(frame: Any, scale: float) -> bool:
     return True
 
 
-def _dismiss_ego_wheel_if_open(frame: Any, scale: float, *, known_open: bool = False) -> bool:
-    """检测并闭环关闭已展开的 E.G.O 轮盘。
+def _wheel_board_visible(frame: np.ndarray, scale: float, *, drawer_checked: bool = False) -> bool:
+    """A missing wheel header alone is not evidence that the battle bar is back."""
+    from module.expert.screen_state import detect_battle_detail_drawer_bgr, trial_status_layout
 
-    《边狱巴士》中按 ESC 无法关闭 E.G.O 轮盘；必须点击轮盘外侧且避开战场敌方本体的
-    安全空白边缘（左上/右下/中上），每次点击后复核 `_is_ego_wheel_open` 确认已收起。
-    """
-    if not known_open:
-        if frame is None:
-            return False
-        wheel_open, header_txt = _is_ego_wheel_open(frame)
-        if not wheel_open:
-            return False
-    else:
-        header_txt = ""
+    return (not trial_status_layout(frame) and _selection_buttons(frame, scale)
+            and (drawer_checked or not detect_battle_detail_drawer_bgr(frame)[0]))
 
-    safe_points = (
-        (int(round(340 * scale)), int(round(110 * scale))),
-        (int(round(2380 * scale)), int(round(1280 * scale))),
-        (int(round(760 * scale)), int(round(110 * scale))),
-    )
-    for idx, (cx, cy) in enumerate(safe_points):
-        auto.mouse_click(cx, cy)
-        if idx == len(safe_points) - 1:
-            _send_escape_key()
-        time.sleep(0.28)
-        chk = _safe_color_screenshot(retries=1)
-        still_open, _ = _is_ego_wheel_open(chk)
-        if not still_open:
-            if chk is not None:
-                _dismiss_battle_detail_drawer_if_present(chk, scale)
-            return True
 
-    log.warning(
-        f"[ExtremeBattle EGO] 多次点击安全空白边缘后 E.G.O 轮盘仍未完全收起 (hdr={header_txt[:36]!r})"
-    )
-    return True
+def _dismiss_ego_wheel_if_open(frame: Any, scale: float, *, known_open: bool = False) -> bool | None:
+    """False if absent, True for a fresh selection, None for an unresolved open wheel."""
+    if not known_open and (frame is None or not _is_ego_wheel_open(frame)[0]):
+        return False
+    if not isinstance(frame, np.ndarray) or frame.ndim != 3 or frame.shape[2] != 3:
+        return None
+
+    # Three established 1440p margins. A new positive wheel read is
+    # required before another click. ESC cannot dismiss this overlay.
+    seen = [frame]
+    for x, y in ((340, 110), (2380, 1280), (760, 110)):
+        if auto.mouse_click(round(x * scale), round(y * scale)) is False:
+            return None
+        time.sleep(.28)
+        current = _safe_color_screenshot(retries=1)
+        if (not isinstance(current, np.ndarray) or current.shape != frame.shape or current.dtype != frame.dtype
+                or any(np.shares_memory(current, f) for f in seen)):
+            return None
+        if not _is_ego_wheel_open(current)[0]:
+            if _dismiss_battle_detail_drawer_if_present(current, scale):
+                return None
+            return True if _wheel_board_visible(current, scale, drawer_checked=True) else None
+        seen.append(current)
+    log.warning("[ExtremeBattle EGO] 三次收起后轮盘仍可见，保留当前回合")
+    return None
 
 
 def _portrait_samples(frame: np.ndarray, cols: list[dict[str, Any]]) -> dict[float, np.ndarray]:
@@ -2725,7 +2722,14 @@ def _equip_ego_on_slot(
     _long_press_portrait(px, py, cfg_obj.long_press_sec)
     time.sleep(0.35)
 
+    def hold(reason: str) -> bool:
+        if diag_out is not None:
+            diag_out["wheel_hold"] = reason
+        return False
+
     frame = _safe_color_screenshot(retries=2)
+    if frame is None:
+        return hold("unseen")
     target, wheel_open, header_txt, wheel_txts = _inspect_ego_wheel_once(
         frame,
         preferred_keywords=preferred_keywords,
@@ -2758,13 +2762,13 @@ def _equip_ego_on_slot(
         if not wheel_open and frame is not None:
             _dismiss_battle_detail_drawer_if_present(frame, scale)
         # 仅当轮盘确实已展开时才收起：点击安全空白边缘并闭环复核（游戏内 ESC 关不掉 E.G.O 轮盘）
-        if wheel_open:
-            _dismiss_ego_wheel_if_open(frame, scale, known_open=True)
+        if wheel_open and _dismiss_ego_wheel_if_open(frame, scale, known_open=True) is not True:
+            return hold("unresolved")
         return False
 
     if auto.mouse_click_settled(*target) is False:
         log.warning(f"[ExtremeBattle EGO] 槽位 {slot_x_1440:.1f} 选卡条件已变，未按下卡片")
-        return False
+        return hold("refused")
     # Wheel closure is not a receipt. A persistent, independently
     # verified preview may receive one confirmation, never another retry.
     stable = 0
@@ -2778,7 +2782,7 @@ def _equip_ego_on_slot(
         time.sleep(delay)
         board = _safe_color_screenshot(retries=1)
         if board is None:
-            break
+            return hold("unseen")
         if _is_ego_wheel_open(board)[0]:
             stable = 0
             if (attempt == 2 and require_preferred_match and preferred_keywords
@@ -2794,7 +2798,9 @@ def _equip_ego_on_slot(
                 log.info(f"[ExtremeBattle EGO] 槽位 {slot_x_1440:.1f} 轮盘仍打开，收起停止"
                          f" 预览={(diag_out or {}).get('preview_check', 'unverified')}")
                 dismissed = _dismiss_ego_wheel_if_open(board, scale, known_open=True)
-                if (dismissed and diag_out is not None and not replacing and scale == 1. and attempt == 3 and title
+                if dismissed is not True:
+                    return hold("unresolved")
+                if (diag_out is not None and not replacing and scale == 1. and attempt == 3 and title
                         and preferred_keywords == _CLASH_BREAK_EGO_KEYWORDS
                         and diag_out.get("preview_check") == "target_or_risk"
                         and diag_out.get("preview_block") == "no_candidate"):
@@ -4361,6 +4367,7 @@ def run_extreme_battle(
     submit_failed_streak = 0
     pending_recorded = False
     clash_recorded = False
+    wheel_hold: str | None = None
     cover_samples: set[tuple] = set()
     cover_checks: set[tuple] = set()
     ended_cleanly = False
@@ -4449,6 +4456,27 @@ def run_extreme_battle(
             frame = _safe_color_screenshot(retries=2)
             if frame is not None:
                 last_frame = frame
+            # An unverified wheel invalidates the entire assignment. Do not
+            # let controls behind it trigger a guide click, P, or Enter.
+            if wheel_hold:
+                check_deadline()
+                if frame is None:
+                    time.sleep(cfg_obj.turn_poll_interval_sec)
+                    continue
+                if _is_ego_wheel_open(frame)[0]:
+                    if wheel_hold in ("unseen", "refused"):
+                        # No close was attempted yet. Consume the one close budget.
+                        wheel_hold = "unresolved"
+                        _dismiss_ego_wheel_if_open(frame, scale, known_open=True)
+                    time.sleep(cfg_obj.turn_poll_interval_sec)
+                    continue
+                if not _wheel_board_visible(frame, scale):
+                    # A result may supersede a lost frame. Re-use the ordinary
+                    # outcome checks (including the second defeat read) below.
+                    if _detect_screen_phase(frame, scale) not in ("victory", "defeat"):
+                        time.sleep(cfg_obj.turn_poll_interval_sec)
+                        continue
+                wheel_hold = None
             # A pending attack dragged over 胜率 can look like a mandatory guide.
             # Never send P/Enter through the lowered controls.
             if aim_unresolved and _lowered_controls(frame, scale):
@@ -4611,8 +4639,12 @@ def run_extreme_battle(
             # 残留 E.G.O 轮盘或详情抽屉遮挡时自动收起并立即恢复回合等待
             # （miss_count % 3 == 1 节流，常规回合轮询零额外开销）
             if miss_count % 3 == 1 and frame is not None:
-                if _dismiss_ego_wheel_if_open(frame, scale):
-                    log.warning(f"[ExtremeBattle F{summary.floor}] 检测到残留 E.G.O 轮盘遮挡，已自动收起并恢复回合等待")
+                wheel_exit = _dismiss_ego_wheel_if_open(frame, scale)
+                if wheel_exit is not False:
+                    if wheel_exit is None:
+                        wheel_hold = "unresolved"
+                    else:
+                        log.info(f"[ExtremeBattle F{summary.floor}] 已核实残留轮盘收起")
                     miss_count = 0
                     continue
                 if _dismiss_battle_detail_drawer_if_present(frame, scale):
@@ -5244,7 +5276,7 @@ def run_extreme_battle(
         heal_reference = None
 
         def _try_proactive_ego(start_portrait_x: float, keywords: tuple[str, ...], counter_attr: str) -> None:
-            nonlocal heal_reference, blocked_heal_turn
+            nonlocal heal_reference, blocked_heal_turn, wheel_hold
             nonlocal last_proactive_turn, last_heal_portrait_x, proactive_used
             # Extra action columns have neither a separate wheel nor independent HP.
             hp_by_owner = {
@@ -5368,6 +5400,9 @@ def run_extreme_battle(
                             preferred_keywords=pass_kw,
                             require_preferred_match=True,
                         )
+                    if diag.get("wheel_hold"):
+                        wheel_hold = diag["wheel_hold"]
+                        return
                     if matched_wheels and px_try in previous_faces:
                         matched_wheels.see(px_try, diag)
                     if (healing and summary.floor in (14, 15) and not ok_eq
@@ -5454,6 +5489,8 @@ def run_extreme_battle(
                     actions.append(dict(slot_idx=caster["slot_idx"], action="use_heal_ego"))
             priority = {"use_defense": 0, "use_heal_ego": 1, "use_sp_ego": 2}
             for dec in sorted(actions, key=lambda d: priority.get(d.get("action"), 3)):
+                if wheel_hold:
+                    break
                 s_idx = int(dec.get("slot_idx", -1))
                 act = str(dec.get("action") or "keep")
                 target_row = int(dec.get("target_row", 0))
@@ -5486,7 +5523,7 @@ def run_extreme_battle(
                         time.sleep(0.25)
                         defense_fallbacks.append(portrait_x)
 
-        if tier == "extreme" and rose_gimmick_active and cols:
+        if not wheel_hold and tier == "extreme" and rose_gimmick_active and cols:
             rose_needs_heal = rose_opening or (turn_min_hp is not None and turn_min_hp <= eff_heal_hp)
             if (not proactive_used) and rose_needs_heal:
                 _try_proactive_ego(
@@ -5494,7 +5531,7 @@ def run_extreme_battle(
                     _HEAL_EGO_KEYWORDS,
                     "proactive_heals",
                 )
-            if len(ego_equipped) < 3 and (rose_opening or bool(bad_cols)):
+            if not wheel_hold and len(ego_equipped) < 3 and (rose_opening or bool(bad_cols)):
                 aoe_candidates: list[float] = []
 
                 def _push_aoe(val: float, min_dist: float) -> None:
@@ -5520,12 +5557,14 @@ def run_extreme_battle(
                     check_deadline()
                     if len(ego_equipped) >= 3:
                         break
+                    aoe_diag: dict[str, Any] = {}
                     if _equip_ego_on_slot(
                         px_try,
                         scale,
                         cfg_obj,
                         preferred_keywords=_AOE_BURST_EGO_KEYWORDS,
                         require_preferred_match=True,
+                        **({"diag_out": aoe_diag} if _equip_ego_on_slot is _ORIG_EQUIP_EGO_ON_SLOT else {}),
                     ):
                         matching_row = None
                         for s in slot_states:
@@ -5542,8 +5581,11 @@ def run_extreme_battle(
                             f"[ExtremeBattle F{summary.floor} T{turn}] 玫瑰清花群体E.G.O装填 "
                             f"cx={px_try:.1f} (本回合EGO总数={len(ego_equipped)})"
                         )
+                    elif aoe_diag.get("wheel_hold"):
+                        wheel_hold = aoe_diag["wheel_hold"]
+                        break
 
-        if use_focused_redirect and slot_states and engine is not None:
+        if not wheel_hold and use_focused_redirect and slot_states and engine is not None:
             redir = plan_focused_redirection(frame, slot_states, scale=scale, engine=engine)
             summary.focused_redirects += len(redir)
             redir_def_slots = {
@@ -5573,7 +5615,7 @@ def run_extreme_battle(
                     defense_fallbacks.append(portrait_x)
                     log.info(f"[ExtremeBattle F{summary.floor} T{turn}] 红币/低血先手切守备 cx={portrait_x}")
 
-        if tier == "extreme":
+        if not wheel_hold and tier == "extreme":
             crit_hp_cap = 80 if summary.floor >= 6 else 65
             for s in slot_states:
                 if s.get("hp") is None or not (1 <= int(s["hp"]) <= crit_hp_cap):
@@ -5596,6 +5638,8 @@ def run_extreme_battle(
         aborted_hopeless_midturn = False
         clash_sample = None
         for bad_col in bad_cols:
+            if wheel_hold:
+                break
             check_deadline()
             col_x = float(bad_col["cx"])
             portrait_x = float(bad_col["owner_portrait_cx"])
@@ -5680,6 +5724,9 @@ def run_extreme_battle(
                         preferred_keywords=_CLASH_BREAK_EGO_KEYWORDS,
                         require_preferred_match=True,
                     )
+                if clash_diag.get("wheel_hold"):
+                    wheel_hold = clash_diag["wheel_hold"]
+                    break
                 if heal_wheels and portrait_x in previous_faces:
                     heal_wheels.see(portrait_x, clash_diag)
                 if summary.floor == 15 and clash_diag.get("wheel_open"):
@@ -5794,6 +5841,9 @@ def run_extreme_battle(
                     diag_out=retry_diag,
                     exclude_x_centers=(first_target_x,),
                 )
+                if retry_diag.get("wheel_hold"):
+                    wheel_hold = retry_diag["wheel_hold"]
+                    break
                 if action is not None and retry_diag.get("target_x") is not None:
                     if "preview_check" in retry_diag:
                         action["alternative_preview"] = retry_diag["preview_check"]
@@ -5964,6 +6014,12 @@ def run_extreme_battle(
             f"dt={turn_elapsed:.1f}s tier={tier} (wave={wave_str or '?'} game_turn={game_turn_str or '?'})"
         )
 
+        if wheel_hold:
+            all_bad_intact = False
+            summary.turn_logs[-1].update(wheel_hold=wheel_hold, submit_key_attempted=False)
+            if observation is not None:
+                observation["wheel_hold"] = wheel_hold
+            log.warning(f"[ExtremeBattle F{summary.floor} T{turn}] 轮盘退出未核实，跳过剩余操作与提交 ({wheel_hold})")
         if not all_bad_intact:
             consec_hopeless_turns = 0
         prev_turn_all_unmitigated = bool(
@@ -5980,7 +6036,7 @@ def run_extreme_battle(
                            and not wave_str and game_turn_str and not guide_clicked and frame is assigned_frame)
         if observation and (support := observation.get("support")) and support["loaded"]:
             summary.turn_logs[-1]["support_x"] = support["x"]
-        submitted = _submit_battle_turn(
+        submitted = False if wheel_hold else _submit_battle_turn(
             scale, same_turn_streak=eff_streak, preserve_manual_chain=preserve_chain,
             rescue_turn=(wave_str, game_turn_str),
             on_pending=pending.append if trace or check_rejection else None,

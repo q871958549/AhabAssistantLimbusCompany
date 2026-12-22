@@ -443,7 +443,8 @@ def test_proactive_ego_caches_non_heal_slots_across_turns(monkeypatch, replaceme
     rng = np.random.default_rng(228)
     dummy_frame[1280:1355] = rng.integers(0, 256, (75, 2560, 3), dtype=np.uint8)
 
-    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda retries=5: dummy_frame)
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda retries=5: dummy_frame.copy())
+    monkeypatch.setattr(eb, "_selection_buttons", lambda *_: True)
     monkeypatch.setattr(eb, "_read_wave_turn", lambda _f, _s: ("1/1", str(turn_box["t"] + 1)))
     monkeypatch.setattr(eb, "_submit_battle_turn", lambda _s, **kw: None)
     monkeypatch.setattr(eb.time, "sleep", lambda _s: None)
@@ -477,6 +478,7 @@ def test_proactive_ego_caches_non_heal_slots_across_turns(monkeypatch, replaceme
     monkeypatch.setattr(eb, "classify_column_sins_bgr", lambda *_a, **_kw: ("lust", "lust", False))
     monkeypatch.setattr(eb, "slot_has_s3_glow", lambda *_a, **_kw: False)
 
+    monkeypatch.setattr(eb, "_is_ego_wheel_open", lambda *_: (False, ""))
     # 模拟真实 _equip_ego_on_slot 写入 diag_out：轮盘打开但无治疗关键词（森罗炎象/裹尸袋）
     def _fake_inspect(_frame, **_kw):
         return (None, True, "E.G.O 侵蚀概率 0%", ["森罗炎象", "裹尸袋"])

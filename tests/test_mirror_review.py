@@ -4853,3 +4853,130 @@ def test_guard_receipt_report_excludes_inconsistent_or_legacy_evidence(fault):
     counts = r.get("high_floor_clashes", {})
     assert counts.get("guard_checks", 0) == counts.get("guard_removed", 0) == int(fault == "ok")
     assert any("守备" in text and "徽记" in text for text in r["review"]) is (fault == "ok")
+
+@pytest.mark.parametrize("source", ["healing", "morale", "clash", "alternative", "rose"])
+@pytest.mark.parametrize("hold", ["unresolved", "unseen", "refused"])
+def test_f15_wheel_hold_blocks_remaining_inputs_until_reassignment(tracked_extreme, monkeypatch, source, hold):
+    import numpy as np
+
+    eb = tracked_extreme.eb
+    advisor = SimpleNamespace(archetype="charge", secondary_archetype="tremor")
+    xs = (720.1, 882.2, 1044.4, 1206.5, 1368.6, 1530.8, 1692.9)
+    slots = [dict(col_idx=i, cx=x, ribbon_x=x+45, is_portrait=True, owner_portrait_cx=x) for i, x in enumerate(xs)]
+    board = np.full((48, 64, 3), 80, np.uint8)
+    wheel, recovered = board.copy(), board.copy()
+    calls, actions, submits, closes = [], [], [], []
+    alt = source == "alternative"
+    faces = iter([wheel, recovered, recovered, recovered])
+
+    def grab(**kw):
+        if len(calls) <= int(alt):
+            return board
+        return next(faces, recovered)
+
+    def scan(x, *a, preferred_keywords, diag_out=None, **kw):
+        calls.append(x)
+        if alt and len(calls) == 1:
+            diag_out.update(target_x=942, confirmed=True, selected_title="覆水难收", clash_alternative=True)
+            return True
+        if diag_out is not None:
+            diag_out.update(wheel_hold=hold, confirmed=False, wheel_open=True, wheel_txts=["表象放射器"])
+        return False
+
+    def plan(*a, **kw):
+        kinds = {"healing": "use_heal_ego", "morale": "use_sp_ego"}
+        return {"actions": [dict(slot_idx=1, action=kinds[source]),
+                            dict(slot_idx=3, action="toggle_row", target_row=1)] if source in kinds else []}
+
+    def phase(frame, *a, **kw):
+        return "victory" if submits else "select"
+
+    def submit(*a, turn_log, **kw):
+        submits.append(turn_log["turn"])
+        turn_log["submit_key_attempted"] = True
+        return True
+
+    monkeypatch.setattr(eb, "_scale", lambda: 1.)
+    monkeypatch.setattr(eb, "_safe_color_screenshot", grab)
+    monkeypatch.setattr(eb, "_detect_screen_phase", phase)
+    monkeypatch.setattr(eb, "_selection_buttons", lambda f, *a: f is recovered)
+    monkeypatch.setattr(eb, "_is_ego_wheel_open", lambda f: (f is wheel, ""))
+    monkeypatch.setattr(eb, "_dismiss_ego_wheel_if_open", lambda f, *a, **kw: closes.append(f is wheel) or True)
+    monkeypatch.setattr(eb, "_read_wave_turn", lambda *a: ("1/3", "1"))
+    monkeypatch.setattr(eb, "detect_battle_columns_bgr", lambda *a: slots)
+    monkeypatch.setattr(eb, "read_column_vitals_bgr", lambda f, c, s: (65 if source == "healing" else 310, 45))
+    monkeypatch.setattr(eb, "_classify_ribbon_at_cx_bgr", lambda *a, col_x_1440, **kw:
+                        "绝对劣势" if col_x_1440 in (xs[0], xs[2]) else "favorable")
+    monkeypatch.setattr(eb, "_try_verified_toggle", lambda *a: actions.append("switch") or False)
+    monkeypatch.setattr(eb, "plan_post_p_board", plan)
+    monkeypatch.setattr(eb._RoseSign, "observe", lambda *a: (source == "rose", False))
+    monkeypatch.setattr(eb, "_equip_ego_on_slot", scan)
+    monkeypatch.setattr(eb, "_ORIG_EQUIP_EGO_ON_SLOT", scan)
+    monkeypatch.setattr(eb, "_ensure_ego_slot_chained", lambda *a, **kw: True)
+    monkeypatch.setattr(eb, "_loaded_clash_recheck", lambda *a: "绝对劣势")
+    monkeypatch.setattr(eb.auto, "mouse_click", lambda *a: actions.append("guard") or True, raising=False)
+    monkeypatch.setattr(eb, "_click_winrate_and_start", lambda *a, **kw: actions.append("assignment") or True)
+    monkeypatch.setattr(eb, "_submit_battle_turn", submit)
+    budget = eb.BattleTimeBudget(eb.time.time())
+    result = eb.run_extreme_battle(15, advisor=advisor, turn_budget=budget, config=eb.ExtremeBattleConfig(max_turns=3))
+    assert len(calls) == 1 + int(alt) and submits == [2]
+    assert closes == ([] if hold == "unresolved" else [True])
+    assert actions == (["switch"] if source in ("clash", "alternative") else []) + ["assignment"]
+    first, second = result.turn_logs
+    assert first["wheel_hold"] == hold and first["submit_key_attempted"] is False
+    assert second["retry_assignment"] and not second.get("wheel_hold")
+    row, = budget.clash_observations
+    assert row["wheel_hold"] == hold and not row["key"] and not row["departed"]
+    assert row["reassignments"] == [dict(key=True, departed=True)]
+    assert result.outcome == "victory"
+
+@pytest.mark.parametrize("case", ["lost", "still_open", "terminal", "stale_button", "trial", "drawer"])
+def test_wheel_hold_observes_a_real_transition_or_the_original_deadline(tracked_extreme, monkeypatch, case):
+    import numpy as np
+
+    from module.expert import screen_state as ss
+
+    t = tracked_extreme
+    eb = t.eb
+    board = np.full((48, 64, 3), 10, np.uint8)
+    obstructed = board.copy()
+    now = [0.]
+    presses = []
+    xs = [720.1, 882.2, 1044.4, 1206.5, 1368.6, 1530.8, 1692.9]
+    columns = [dict(col_idx=i, cx=x, ribbon_x=x+45, is_portrait=True, owner_portrait_cx=x)
+               for i, x in enumerate(xs)]
+
+    def blocked(x, *a, diag_out, **kw):
+        presses.append(x)
+        diag_out["wheel_hold"] = "unresolved"
+        return False
+
+    def advance(seconds):
+        now[0] += max(.01, seconds)
+
+    monkeypatch.setattr(t.clock, "monotonic", lambda: now[0])
+    monkeypatch.setattr(t.clock, "sleep", advance)
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **kw:
+                        (None if case == "lost" else obstructed) if presses else board)
+    monkeypatch.setattr(eb, "_detect_screen_phase", lambda *a, **kw:
+                        "victory" if presses and case == "terminal" else "select")
+    monkeypatch.setattr(eb, "_selection_buttons", lambda f, s: case in ("drawer", "trial"))
+    monkeypatch.setattr(ss, "trial_status_layout", lambda f: f is obstructed and case == "trial")
+    monkeypatch.setattr(ss, "detect_battle_detail_drawer_bgr", lambda f: (f is obstructed and case == "drawer", ""))
+    monkeypatch.setattr(eb, "_is_ego_wheel_open", lambda f: (f is obstructed and case == "still_open", ""))
+    monkeypatch.setattr(eb, "_read_wave_turn", lambda *a: ("1/3", "1"))
+    monkeypatch.setattr(eb, "detect_battle_columns_bgr", lambda *a: columns)
+    monkeypatch.setattr(eb, "_classify_ribbon_at_cx_bgr", lambda *a, col_x_1440, **kw:
+                        "绝对劣势" if col_x_1440 == xs[0] else "favorable")
+    monkeypatch.setattr(eb, "_try_verified_toggle", lambda *a: False)
+    monkeypatch.setattr(eb, "read_column_vitals_bgr", lambda *a: (305, 45))
+    monkeypatch.setattr(eb, "_equip_ego_on_slot", blocked)
+    monkeypatch.setattr(eb, "_ORIG_EQUIP_EGO_ON_SLOT", blocked)
+    monkeypatch.setattr(eb, "_click_winrate_and_start", lambda *a, **kw: pytest.fail("stale board"))
+    monkeypatch.setattr(eb, "_dismiss_ego_wheel_if_open", lambda *a, **kw: pytest.fail("second close budget"))
+    result = eb.run_extreme_battle(15, config=eb.ExtremeBattleConfig(
+        enable_post_p_tactics=False, turn_poll_interval_sec=.2, turn_poll_timeout_sec=1., max_turns=3))
+    assert result.outcome == ("victory" if case == "terminal" else "timeout")
+    assert t.actions == ["p"] and presses == [xs[0]]
+    assert len(result.turn_logs) == 1 and result.turn_logs[0]["submit_key_attempted"] is False
+    assert now[0] < 2.1
