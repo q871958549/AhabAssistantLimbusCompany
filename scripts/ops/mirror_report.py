@@ -11,6 +11,7 @@ from pathlib import Path
 
 from module.expert.battle_evidence import valid_battle_budget, valid_marker
 from module.expert.battle_telemetry import summarize_clashes
+from module.expert.trial_text import level_total
 from scripts.ops.mirror_decisions import DEBIT_KINDS, compact_decisions
 from scripts.ops.mirror_farm_history import farm_history, farm_window
 from scripts.ops.mirror_shop_history import fusion_history, observed_window, shop_history
@@ -402,7 +403,11 @@ def analyze(summary: dict, decisions: list[dict], *, settlement: dict | None = N
                 checks[status] = checks.get(status, 0) + n
         offers.extend(dict(offer, floor=row["floor"]) for offer in row.get("noir_offers", []))
     drops = []
+    enemy_levels = None
     if push_matches(summary, exact=True):
+        enemy_levels = level_total(decisions)
+        if enemy_levels is not None:
+            notes.append(f"前十四层双选合计敌方等级 +{enemy_levels}，与攻击等级和防御等级分开记录。")
         for row in decisions:
             last = row.get("last_pack") or {}
             if (summary["team"] == 3 and row.get("floor") == 15 and last.get("candidate") == "绽放的绿林"
@@ -504,6 +509,7 @@ def analyze(summary: dict, decisions: list[dict], *, settlement: dict | None = N
                          f"{clashes['higher_hp']}/{clashes['hp_pairs']}，无法单独归因于治疗。")
     return {
         **({"high_floor_clashes": clashes} if clashes else {}),
+        **({"enemy_level_bonus": enemy_levels} if enemy_levels is not None else {}),
         **({"history_incomplete": True} if partial_history else {}),
         **({"entry_checks": checks} if checks else {}),
         **({"noir_offers": offers} if offers else {}),

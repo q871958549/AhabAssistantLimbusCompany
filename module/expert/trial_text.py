@@ -22,6 +22,31 @@ _CLIPPED_TITLES = {
 }
 
 
+def enemy_level(text: str) -> int | None:
+    """Read the enemy level line only. Offense level and gift descriptions are distinct."""
+    if (not isinstance(text, str) or text.count("追加的苦") != 1 or text.count("敌方等级增加") != 1):
+        return None
+    match = re.search(r"(?m)^追加的苦难\n敌方等级增加\n\+([12])$", text)
+    return int(match[1]) if match else None
+
+
+def level_total(rows: list[dict]) -> int | None:
+    """Only an entire fourteen-floor history can qualify a final offer."""
+    pairs = {}
+    for row in rows:
+        f = row.get("floor")
+        if type(f) is not int or not 1 <= f <= 15 or f in pairs:
+            return None
+        if f == 15:
+            continue
+        levels = row.get("enemy_levels")
+        if (not isinstance(levels, list) or len(levels) != 2
+                or not all(type(n) is int and n in (1, 2) for n in levels)):
+            return None
+        pairs[f] = sum(levels)
+    return sum(pairs.values()) if len(pairs) == 14 else None
+
+
 def clipped_header_index(choices: list[dict]) -> int | None:
     """Only restore the single missing 难 beside three complete trial headers."""
     if len(choices) != 4:

@@ -23,7 +23,7 @@ from module.expert.self_audit import (
     SelfAuditWatchdog,
     count_alive_sinners_from_bar,
 )
-from module.expert.trial_text import TrialMatch, complete_trial
+from module.expert.trial_text import TrialMatch, complete_trial, enemy_level, level_total
 from module.logger import log
 
 _VALID_ARCHETYPES = frozenset(
@@ -120,10 +120,10 @@ def _relative_level_costs(choices):
     levels = {}
     for choice in choices:
         text = choice["trial_text"]
-        matches = re.findall(r"(?m)^追加的苦难\n敌方等级增加\n\+([12])$", text)
-        if text.count("追加的苦难") != 1 or len(matches) != 1:
+        level = enemy_level(text)
+        if level is None:
             return {}
-        levels[choice["index"]] = int(matches[0])
+        levels[choice["index"]] = level
     # About the base planner's cost of one additional attack level.
     lowest = min(levels.values(), default=0)
     return {i: 3 * (value - lowest) for i, value in levels.items()}
@@ -193,6 +193,7 @@ class MirrorExpertAdvisor:
         self.last_floor_retries: list[list[int]] = []
         self.last_loss_boards: list[dict] = []
         self.trial_ledger = _empty_trial_ledger()
+        self._level_page: tuple[int, dict[str, tuple[int | None, bool]], list[int]] | None = None
         self.owned_gifts: list[str] = []
         self.current_pack_name = ""
         self.confirmed_pack: tuple[int, str] | None = None
@@ -274,6 +275,7 @@ class MirrorExpertAdvisor:
         pick_count: int = 1,
         screenshot: Any = None,
     ) -> list[int] | None:
+        self._level_page = None
         engine = self._get_engine()
         if engine is None or not cards:
             return None
@@ -439,6 +441,15 @@ class MirrorExpertAdvisor:
              **({"catalog_matches": evidence} if evidence else {})},
             screenshot=screenshot,
         )
+        # Bind each confirmation to the raw card, including an independently
+        # repaired header. Recommendations never count as selections.
+        if (self.decision_ledger is not None and calibrated and not self.dual_farm and not self.hollow_farm
+                and pick_count == 2 and len(cards) == 4 and 1 <= floor <= 14):
+            repaired = {r["index"] for r in header_reads}
+            levels = {str(card.get("trial_text") or ""): (enemy_level(choices[i]["trial_text"]), i in repaired)
+                      for i, card in enumerate(cards)}
+            if len(levels) == 4 and all(v for v, _ in levels.values()):
+                self._level_page = floor, levels, []
         return ordered_indices[: max(1, int(pick_count))]
 
     def record_picked_trial(
@@ -449,6 +460,17 @@ class MirrorExpertAdvisor:
         floor: int = 1,
         has_trial: bool = False,
     ) -> None:
+        if self._level_page and self.decision_ledger is not None:
+            page, candidates, picked = self._level_page
+            value, repaired = candidates.pop(trial_text, (None, False))
+            if page != floor or not value or not (has_trial or repaired) or len(picked) >= 2:
+                if len(picked) == 2:
+                    self.decision_ledger.record(page, "trial_levels", levels=[])
+                self._level_page = None
+            else:
+                picked.append(value)
+                if len(picked) == 2:
+                    self.decision_ledger.record(page, "trial_levels", levels=picked.copy())
         cleaned_gift = self._trial_gift_name(gift_name.strip(), trial_text)
         if _is_valid_gift_name(cleaned_gift) and cleaned_gift not in self.owned_gifts:
             self.owned_gifts.append(cleaned_gift)
@@ -851,9 +873,11 @@ class MirrorExpertAdvisor:
                     and sum(score == best_score for score, _ in combined) >= 2
                     and all(pair == (0, 0) for pair in priority)
                     and self._noir_page_advanced(pack_names, request["refreshes_left"])):
-                ref = prior(forest)
-                if ref and comparable_final(self.trial_ledger, ref[1]):
-                    target["final_reference"] = ref[0]
+                levels = level_total(list(self.decision_ledger.floors.values()))
+                ref = prior(forest) if levels is not None else None
+                if (ref and len(ref) == 3 and type(ref[2]) is int and levels <= ref[2] <= 56
+                        and comparable_final(self.trial_ledger, ref[1])):
+                    target.update(final_reference=ref[0], final_levels=[levels, ref[2]])
                     best_idx, should_refresh = idx, False
                     log.info("第 15 层绿林与首选风险同分，核实上次三波通关及本局苦难后保留当前页")
         if checks:

@@ -454,6 +454,7 @@ def _last_noir_win():
     "ok", "stronger", "first", "missing_gift", "weak", "reduction", "missing_key", "empty", "unknown",
     "not_paid", "other", "defeat", "no_victory", "mass", "retry", "timeout", "override", "revive", "bad_health",
     "not_push", "farm", "preferred", "different", "lost_count", "same_page", "duplicate", "fragment", "leader",
+    "more_levels", "no_levels", "old_levels_missing", "bad_levels", "previous_low", "less_levels",
     "special", "not_tied", "item", "not_boss", "missing_route", "previous_revive", "better_power_worse_coin",
 ])
 def test_noir_last_pack_preserves_a_comparable_paid_tie_only(tmp_path, monkeypatch, case):
@@ -520,15 +521,29 @@ def test_noir_last_pack_preserves_a_comparable_paid_tie_only(tmp_path, monkeypat
     if case != "first":
         a.decision_ledger.record(15, "pack", candidate="紫色编码", refresh=True, left=4 if case=="lost_count" else 5,
                                  alternatives=names if case=="same_page" else ["紫色编码", "5号线", "1号线", "2号线", "3号线"])
+    for f in range(1, 15):
+        if case == "no_levels" and f == 7:
+            continue
+        level = 2 if f <= 6 else 1
+        if f == 7 and case == "more_levels":
+            level = 2
+        if f == 7 and case == "bad_levels":
+            level = True
+        if f == 6 and case == "less_levels":
+            level = 1
+        a.decision_ledger.record(f, "trial_levels", levels=[level, 2])
     source = "run_20261223_030049"
-    ref = None if case=="not_paid" else (source, _last_noir_win())
+    ref = None if case=="not_paid" else (source, _last_noir_win(), 47 if case=="previous_low" else 48)
+    if case=="old_levels_missing":
+        ref = (source, _last_noir_win())
     monkeypatch.setattr(a.decision_ledger, "prior_noir_final", lambda name: ref if case != "other" else None, raising=False)
     rewards = [[], [dict(system="charge", owned=False)], [], [], []] if case == "item" else None
     choice = a.choose_theme_pack(15, True, names, weights, left, pack_rewards=rewards, secondary_reward_system="tremor")
     detail = a.decision_ledger.floors[15]["packs"][-1]
-    if case in ("ok", "stronger"):
+    if case in ("ok", "stronger", "less_levels"):
         assert choice == (3, False)
         assert detail["final_reference"] == source and detail["noir_scores"][3]["total"] == -71.
+        assert detail["final_levels"] == [47 if case == "less_levels" else 48, 48]
         assert "duration_tiebreak" not in detail and "noir_goal" not in detail
         assert "绿林" in " ".join(analyze(push(), compact_decisions(tmp_path, all_floors=True))["review"])
     else:
@@ -548,6 +563,8 @@ def test_prior_noir_final_never_uses_only_a_memory_victory(tmp_path, monkeypatch
     parent = tmp_path/"mirror_loop"
     source, target = parent/"run_20261223_030049", parent/"run_20261223_071501"
     ledger = DecisionLedger(source)
+    for f in range(1,15):
+        ledger.record(f, "trial_levels", levels=[2 if f<=6 else 1, 2])
     name = "绽放的绿林"
     ledger.record(15, "pack", candidate=name, refresh=False, left=0, alternatives=[name])
     ledger.record(15, "pack_exit", title=name if case!="bad_title" else "绿林", left_screen=case!="not_exit")
@@ -583,8 +600,8 @@ def test_prior_noir_final_never_uses_only_a_memory_victory(tmp_path, monkeypatch
     write_json(source/"cycle_summary.json",summary)
     if case=="earlier":
         write_json(parent/"run_20261223_050100"/"cycle_summary.json",dict(summary,outcome="hopeless_settled"))
-    starts = iter([10., 20. if case == "changed" else 10.])
+    starts = iter([10., 20. if case == "changed" else 10., 10.])
     monkeypatch.setattr(rc, "current_game_start",lambda: None if case=="stale" else next(starts))
     monkeypatch.setattr(credit, "archived_push_clear", lambda *a: case!="no_proof")
     result = DecisionLedger(target).prior_noir_final(name)
-    assert result == ((source.name, _last_noir_win()) if case=="ok" else None)
+    assert result == ((source.name, _last_noir_win(), 48) if case=="ok" else None)

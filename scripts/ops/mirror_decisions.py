@@ -110,7 +110,7 @@ class DecisionLedger:
         except (OSError, ValueError, TypeError) as exc:
             logging.warning("镜牢决策记录未能保存: %s", exc)
 
-    def prior_noir_final(self, name: str) -> tuple[str, dict] | None:
+    def prior_noir_final(self, name: str) -> tuple[str, dict, int] | None:
         """Same session, latest Noir final only. Historical evidence never resumes a game."""
         import time
 
@@ -162,7 +162,11 @@ class DecisionLedger:
                 started = current_game_start()
                 if (started and archived_push_clear(prior, summary, dict(start=started, end=time.time()))
                         and current_game_start() == started):
-                    return prior.name, summary["trial_ledger"]
+                    from scripts.ops.trial_replay import final_enemy_level
+
+                    levels = final_enemy_level(prior, summary, rows)
+                    if levels is not None and current_game_start() == started:
+                        return prior.name, summary["trial_ledger"], levels
                 return None
         except (KeyError, TypeError, ValueError, AttributeError, IndexError, OSError, RuntimeError) as exc:
             logging.warning("上次末层战报不完整，保留原选包判断 %s", exc)
@@ -179,6 +183,13 @@ class DecisionLedger:
         if action == "pack":
             row["packs"].append(fields)
             row["packs"] = row["packs"][-12:]
+        elif action == "trial_levels":
+            values = fields.get("levels")
+            if ("enemy_levels" not in row and isinstance(values, list) and len(values) == 2
+                    and all(type(n) is int and n in (1, 2) for n in values) and floor < 15):
+                row["enemy_levels"] = values.copy()
+            else:
+                row["enemy_levels"] = []
         elif action == "pack_exit":
             row["pack_exit"] = fields
         elif action == "route":
@@ -506,6 +517,8 @@ def _compact(floors: list[dict], *, all_floors: bool = False) -> list[dict]:
                      "pack_exit": row.get("pack_exit"), "routes": len(routes),
                      "fallbacks": sum(r["direction"] is None for r in routes),
                      "last_route": routes[-1] if routes else None, "shops": []}
+            if "enemy_levels" in row:
+                entry["enemy_levels"] = row["enemy_levels"]
             if row.get("entry_checks"):
                 entry["entry_checks"] = row["entry_checks"]
             if row.get("boss_reward") and routes and floor >= 11:
