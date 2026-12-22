@@ -10,6 +10,7 @@ import re
 from pathlib import Path
 
 from module.expert.battle_telemetry import summarize_clashes
+from module.expert.progress_watchdog import valid_marker
 from scripts.ops.mirror_decisions import DEBIT_KINDS, compact_decisions
 from scripts.ops.mirror_farm_history import farm_history, farm_window
 from scripts.ops.mirror_shop_history import fusion_history, observed_window, shop_history
@@ -69,12 +70,6 @@ def turn_evidence(path: Path) -> dict[int, dict]:
                 bucket["after_ego"] += int(prior[4])
             prior = (floor, seq, m[4], m[5], bool(re.search(rb"\bego=[1-9]\d*\b", m[3])))
     return counts
-
-
-def valid_marker(value: object) -> bool:
-    return (isinstance(value, (list, tuple)) and len(value) == 3
-            and all(type(n) is int for n in value)
-            and 1 <= value[0] <= value[1] <= 10 and 1 <= value[2] <= 999)
 
 
 def _slow_battle(event: dict, notes: list[str]) -> dict:

@@ -9,7 +9,8 @@ import re
 import subprocess
 from pathlib import Path
 
-from scripts.ops.mirror_report import review_cycle, valid_marker
+from module.expert.progress_watchdog import valid_marker, valid_wave_rosters
+from scripts.ops.mirror_report import review_cycle
 from scripts.ops.mirror_state import read_json, write_json
 from scripts.ops.run_mirror_cycle import repeated_stall
 
@@ -206,38 +207,11 @@ def save_case(run_dir: Path, summary: dict, commit: str | None, previous_issue: 
     review_cycle(run_dir, summary, reuse=True)
 
 
-def _valid_wave_rosters(event: dict) -> bool:
-    if "wave_rosters" not in event:
-        return True
-    rows = event["wave_rosters"]
-    marker = event.get("last_wave_turn")
-    retries = event.get("battle_restarts")
-    if not isinstance(rows, list) or not rows or not valid_marker(marker) or type(retries) is not int:
-        return False
-    previous = (0, 0)
-    keys = ("attempt", "wave", "first_turn", "last_turn", "first_visible", "last_visible")
-    for row in rows:
-        if not isinstance(row, dict) or not all(type(row.get(k)) is int for k in keys):
-            return False
-        attempt, wave, first, last, start_n, end_n = (row[k] for k in keys)
-        if not (previous < (attempt, wave) and 1 <= attempt <= retries + 1 and 1 <= wave <= marker[1]
-                and 1 <= first <= last <= 999 and 1 <= start_n <= 12 and 1 <= end_n <= 12):
-            return False
-        if first == last and start_n != end_n:
-            return False
-        if attempt >= retries:
-            bound = marker if attempt == retries + 1 else event.get("last_restart_from")
-            if not valid_marker(bound) or (wave, last) > (bound[0], bound[2]):
-                return False
-        previous = (attempt, wave)
-    return True
-
-
 def _valid_battle_budget(event: dict) -> bool:
     """Replay a recorded clock. Raw OCR and script submission counts are not accepted advances."""
     retry_fields = {"attempt_advances", "battle_restarts", "last_restart_from"}
     clock_fields = {"deadline_kind", "hard_limit_remaining_sec", "last_advance_age_sec"}
-    if not _valid_wave_rosters(event):
+    if not valid_wave_rosters(event):
         return False
     if not (retry_fields | clock_fields).intersection(event):
         return True  # Legacy runs did not record the clock.

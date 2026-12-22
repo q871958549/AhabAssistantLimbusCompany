@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from module.expert.gemini_coach import parse_gemini_coaching_payload
+from module.expert.progress_watchdog import valid_wave_rosters
 from module.expert.self_audit import DEFAULT_LEARNED_MEMORY_PATH, load_learned_memory
 from module.logger import log
 
@@ -584,6 +585,41 @@ def _casualty_coverage(summary: dict[str, Any]) -> str | None:
     return None
 
 
+def _visible_roster(summary: dict[str, Any]) -> tuple[int, int, int] | None:
+    """At most one sample per timed segment. A visible bar gives a lower bound, never a death count."""
+    events = summary.get("battle_events")
+    if not isinstance(events, list):
+        return None
+    peaks = []
+    for event in events:
+        if not isinstance(event, dict) or not event.get("wave_rosters") or not valid_wave_rosters(event):
+            continue
+        peaks.append(max(max(row["first_visible"], row["last_visible"]) for row in event["wave_rosters"]))
+    return (len(peaks), len(events), max(peaks)) if peaks else None
+
+
+def _understated_roster(text: str, visible: int) -> bool:
+    """Reject claims about the size of our team, not counts of injured or remaining sinners."""
+    counts = {"单": 1, "一": 1, "双": 2, "二": 2, "两": 2, "三": 3, "四": 4,
+              "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
+    number = r"(\d{1,2}|[单一双二两三四五六七八九十])"
+    claims = (
+        rf"(?<![\d十]){number}人(?:队(?!友)|小队|阵容|编队)",
+        rf"(?:队伍|编队|阵容|[一二三123]队)(?:仅有|只有|仅|总共|共|为){number}"
+        r"(?:个?人|名(?:队员|罪人|成员))(?=$|[，、。；,.！：])",
+    )
+    unrelated = ("不是", "非", "敌方", "敌人", "对方", "敌方的", "敌人的", "对方的",
+                 "仅剩", "只剩", "减员后", "阵亡后")
+    for pattern in claims:
+        for match in re.finditer(pattern, text):
+            if text.endswith(unrelated, 0, match.start()):
+                continue
+            token = match[1]
+            if (int(token) if token.isdecimal() else counts[token]) < visible:
+                return True
+    return False
+
+
 def _unsupported_health(text: str, waves: dict) -> bool:
     """A headcount cannot establish an absolute low-HP reading."""
     if not waves:
@@ -604,6 +640,11 @@ def _unsupported_health(text: str, waves: dict) -> bool:
 def _unverified_claim(summary: dict[str, Any], proposal: dict[str, Any]) -> bool:
     """Veto known contradictions, never use prose as a positive signal to apply a change."""
     text = re.sub(r"\s", "", "\n".join([proposal["diagnosis"], *proposal["root_causes"]]))
+    if observed := _visible_roster(summary):
+        # Recommendations have also mistaken the team ID for its size.
+        prose = "。".join([proposal["diagnosis"], *proposal["root_causes"], *proposal.get("notes", [])])
+        if _understated_roster(re.sub(r"\s", "", prose), observed[2]):
+            return True
     if _unsupported_health(text, summary.get("final_waves") or {}):
         return True
     warnings = _compact_health_gate(summary.get("health_gate"))
@@ -636,7 +677,6 @@ def _unverified_claim(summary: dict[str, Any], proposal: dict[str, Any]) -> bool
 def _trim_summary(summary: dict[str, Any]) -> dict[str, Any]:
     keys = (
         "mode",
-        "team",
         "start_floor",
         "max_floor",
         "outcome",
@@ -648,6 +688,14 @@ def _trim_summary(summary: dict[str, Any]) -> dict[str, Any]:
         "telemetry",
     )
     trimmed = {k: summary[k] for k in keys if k in summary}
+    if summary.get("gift_systems") == ["charge", "tremor"]:
+        trimmed["饰品路线"] = "充能、震颤"
+    elif summary.get("gift_systems") == ["bleed", "charge"]:
+        trimmed["饰品路线"] = "流血、充能"
+    # Legacy farm ID 1 can deploy physical row 3. Neither number says how many are fighting.
+    if observed := _visible_roster(summary):
+        samples, total, peak = observed
+        trimmed["在场观测"] = {"计时段覆盖": f"{samples}/{total}", "最多同时可见": f"{peak}人"}
     if (deadlines := _battle_deadlines(summary)) is not None:
         trimmed["battle_deadlines_reached"] = deadlines
     telemetry = summary.get("telemetry")
@@ -899,6 +947,7 @@ class LocalCoach:
             "- Max 8 keys in pack_danger_overrides and max 8 keys in trial_keyword_overrides.\n"
             "- enemy_trial_modifiers 只描述敌方苦难。体力上限、造成伤害、受到伤害为敌方百分比修正。"
             "队员血量仅以各波最低可见体力和已读体力栏为准，人数不代表血量。输出占比未知。只按 run_warnings.violations 原文说明告警。\n"
+            "- 饰品路线只表示目标，不证明持有或激活。编队编号不代表人数。在场观测仅统计本段各波首尾可读人数，不能推断编队规模、全程存活或阵亡人数。\n"
             "- battle_deadlines_reached 是单场时限触发次数。字段缺失时未知，不能填零。"
             "结算段只看 prior_combat 内此数值，和整局时限分开。\n"
             "- proactive_heals 仅见于极难战斗，普通战斗的治疗与EGO使用次数未知。商店治疗见 confirmed_shop_debits.party_heal。"
@@ -1123,6 +1172,9 @@ class LocalCoach:
         if timing := summary.get("boss_timing"):
             verified.append(f"- 十五层同一场首领战分为 {timing['samples']} 段，"
                             f"战中事件后接回 {timing['event_returns']} 次，共 {timing['seconds']} 秒。")
+        if observed := _visible_roster(summary):
+            samples, total, peak = observed
+            verified.append(f"- 在场人数读数覆盖 {samples}/{total} 段，波次首尾最多同时可见 {peak} 人。")
         if coverage := _casualty_coverage(summary):
             verified.append(f"- 战损观测覆盖 {coverage} 段，无法确认全局阵亡人数。")
         if _unverified_claim(summary, validated):

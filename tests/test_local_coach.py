@@ -894,3 +894,121 @@ def test_distinguish_frontline_count_from_lowest_health(tmp_path, claim, hp, ok)
     assert bool(result["pack_danger_overrides"]) is ok
     if not ok:
         assert result["rejected_analysis"]["diagnosis"] == claim
+
+
+def _roster_event(visible=7):
+    return dict(last_wave_turn=[1, 1, 3], battle_restarts=0, wave_rosters=[
+        dict(attempt=1, wave=1, first_turn=1, last_turn=3, first_visible=visible, last_visible=visible)
+    ])
+
+
+@pytest.mark.parametrize("bad", ["missing", "attempt", "future", "duplicate", "bool", "over", "reversed",
+                                 "contradiction", "wrong_wave", "partial", "bad_marker"])
+def test_coach_roster_evidence_uses_only_verified_wave_rows(bad):
+    from module.expert.local_coach import _trim_summary
+
+    invalid = _roster_event(12)
+    row = invalid["wave_rosters"][0]
+    if bad == "missing":
+        invalid.pop("wave_rosters")
+    elif bad == "attempt":
+        row["attempt"] = 2
+    elif bad == "future":
+        row["last_turn"] = 4
+    elif bad == "duplicate":
+        invalid["wave_rosters"].append(row.copy())
+    elif bad == "bool":
+        row["first_visible"] = True
+    elif bad == "over":
+        row["first_visible"] = 13
+    elif bad == "reversed":
+        row["first_turn"] = 4
+    elif bad == "contradiction":
+        row.update(first_turn=3, first_visible=4)
+    elif bad == "wrong_wave":
+        row["wave"] = 2
+    elif bad == "partial":
+        row.pop("last_visible")
+    elif bad == "bad_marker":
+        invalid["last_wave_turn"] = None
+    raw = dict(mode="farm_hard", team=1, formation_number=3, battle_events=[invalid, {}])
+    assert "在场观测" not in _trim_summary(raw)
+    valid = _roster_event()
+    valid["wave_rosters"][0]["last_visible"] = 4
+    raw["battle_events"].extend([valid, _roster_event(5)])
+    facts = _trim_summary(raw)
+    assert "team" not in facts and "formation_number" not in facts
+    assert facts["在场观测"] == {"计时段覆盖": "2/4", "最多同时可见": "7人"}
+    assert raw["team"] == 1 and raw["formation_number"] == 3
+
+
+@pytest.mark.parametrize(("section", "claim", "allowed"), [
+    ("diagnosis", "双人队伍在高血环境下输出不足", False),
+    ("diagnosis", "二队只有两个人", False),
+    ("root_causes", "队伍仅2人、礼物15件", False),
+    ("root_causes", "2人队容错过低", False),
+    ("root_causes", "编队仅有 3 名队员", False),
+    ("notes", "沿用当前3人队与26件礼物配置", False),
+    ("diagnosis", "单人阵容承压", False),
+    ("diagnosis", "队伍只有4人。", False),
+    ("diagnosis", "二队最多看到7人，战损不全", True),
+    ("diagnosis", "三队末波只剩2人", True),
+    ("diagnosis", "七人队，第二波2人受伤", True),
+    ("diagnosis", "第2层遇到敌方三人队伍", True),
+    ("root_causes", "队伍仅2人残血", True),
+    ("root_causes", "不是双人队伍，末波可见人数未知", True),
+    ("notes", "建议两人配合拦截，三人准备防御", True),
+    ("notes", "观察两人队友的拼点", True),
+    ("root_causes", "首波减员后队伍仅2人。", True),
+    ("diagnosis", "遭遇敌方的三人小队", True),
+    ("root_causes", "末波仅剩3人队伍", True),
+])
+def test_team_numbers_never_justify_policy_when_more_sinners_were_seen(tmp_path, section, claim, allowed):
+    run = _write_synthetic_run(tmp_path / "run")
+    path = run / "cycle_summary.json"
+    original = json.loads(path.read_text())
+    original.update(team=3, formation_number=3, gift_systems=["charge", "tremor"], battle_events=[
+        _roster_event(), _roster_event(2), {}, {},
+    ])
+    path.write_text(json.dumps(original))
+    proposed = dict(diagnosis="观察本局", trial_keyword_overrides={"破坏力": 3}, pack_danger_overrides={"切磋": 4})
+    proposed[section] = claim if section == "diagnosis" else [claim]
+    client = _FakeClient(json.dumps(proposed))
+    result = LocalCoach(client=client, memory_dir=tmp_path/"policy", kb=False).postmortem(run, dry_run=True)
+    assert bool(result["trial_keyword_overrides"]) is allowed
+    assert bool(result["pack_danger_overrides"]) is allowed
+    report = LocalCoach._render_postmortem_md(result, run, None)
+    assert (claim in report) is allowed
+    if not allowed:
+        assert result["rejected_analysis"][section] == proposed[section]
+    assert "2/4" in report and "最多同时可见 7 人" in report
+    prompt = client.calls[0]["messages"][1]["content"]
+    evidence = json.loads(prompt.split("Run summary:\n")[1].split("\n\n")[0])
+    assert "team" not in evidence and "formation_number" not in evidence
+    assert evidence["饰品路线"] == "充能、震颤"
+    assert evidence["在场观测"] == {"计时段覆盖": "2/4", "最多同时可见": "7人"}
+    assert json.loads(path.read_text()) == original
+    assert not (run / "postmortem.md").exists()
+
+
+@pytest.mark.parametrize("case", ["retry", "out_of_order", "past_restart", "no_prior", "bad_route"])
+def test_roster_evidence_checks_each_attempt_and_never_infers_a_route_from_team(case):
+    from module.expert.local_coach import _trim_summary
+
+    fight = _roster_event(3)
+    fight.update(battle_restarts=1, last_restart_from=[2, 2, 4], last_wave_turn=[1, 2, 3])
+    fight["wave_rosters"][0].update(wave=2, last_visible=7)
+    fight["wave_rosters"].append(dict(_roster_event(2)["wave_rosters"][0], attempt=2))
+    if case == "out_of_order":
+        fight["wave_rosters"].reverse()
+    elif case == "past_restart":
+        fight["wave_rosters"][0]["last_turn"] = 5
+    elif case == "no_prior":
+        fight.pop("last_restart_from")
+    route = ["bleed", "charge"] if case != "bad_route" else ["bleed", "other"]
+    facts = _trim_summary(dict(mode="farm_hard", team=1, gift_systems=route, battle_events=[fight]))
+    if case in {"retry", "bad_route"}:
+        assert facts["在场观测"] == {"计时段覆盖": "1/1", "最多同时可见": "7人"}
+    else:
+        assert "在场观测" not in facts
+    assert facts.get("饰品路线") == ("流血、充能" if case != "bad_route" else None)
