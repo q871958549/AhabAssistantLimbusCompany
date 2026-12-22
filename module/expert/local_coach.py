@@ -337,6 +337,10 @@ def _wave_facts(review: dict) -> dict:
                 or row["loaded"] > row["slots"]):
             return {}
         result[name] = {k: row[k] for k in fields}
+        pairs, lower, critical = (row.get(k) for k in ("risk_pairs", "risk_lower", "risk_critical"))
+        if (all(type(n) is int for n in (pairs, lower, critical)) and 0 <= critical <= lower <= pairs <= row["hopeless"]
+                and 0 < pairs <= 7 * (row["boards"] - 1)):
+            result[name]["after_hopeless"] = dict(pairs=pairs, lower=lower, critical=critical)
         if name[0] == name[2] != "1" and (samples := _frontline_samples(row.get("frontline"), row["boards"])):
             result[name]["frontline"] = samples
         # target_x is set by the wheel scan, before load, submission and next-turn HP checks.
@@ -760,6 +764,8 @@ class LocalCoach:
             "未读到的战损保持未知。只用本局生效的敌方苦难名称调整苦难惩罚。\n"
             "- final_waves 汇总十五层同一首领的各波记录。2/3 指第二波，共三波。各波汇总多个回合，不能当成开局或楼层。"
             "hopeless 是初始绝对劣势槽数，不能推断输拼点次数。"
+            "after_hopeless 的 pairs 是初判绝对劣势主槽与次回合同一头像可比的次数，lower 为净掉血，"
+            "critical 是其中降至 80 血以内的次数。不能推断实际承伤、输拼点、阵亡或具体行动效果。"
             "heal_card_search 仅为治疗轮盘找卡，located 定位到卡片，not_located 未找到卡片。"
             "两者均不能推断装填、施放、命中、空放或实际回复量。"
             "frontline 只含各次挑战首次核实的末波在场血量和两回合后的独立读数，空值未知。"
@@ -933,6 +939,10 @@ class LocalCoach:
         for name, row in summary.get("final_waves", {}).items():
             verified.append(f"- 十五层 {name} 波，绝对劣势 {row['hopeless']}/{row['slots']} 槽，"
                             f"E.G.O 装填 {row['loaded']}，预测转好 {row['favorable']}，未知 {row['unknown']}。")
+            if risk := row.get("after_hopeless"):
+                verified.append(f"- {name} 波初判绝对劣势后，次回合同一头像净掉血 "
+                                f"{risk['lower']}/{risk['pairs']}，其中降至 80 血以内 {risk['critical']} 次。"
+                                "血量变化还受治疗和其他伤害影响。")
             if search := row.get("heal_card_search"):
                 verified.append(f"- {name} 波查找治疗卡，定位 {search['located']} 次，未定位 {search['not_located']} 次。"
                                 "施放和回复情况需另核。")

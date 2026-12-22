@@ -447,6 +447,16 @@ def analyze(summary: dict, decisions: list[dict], *, settlement: dict | None = N
     if clashes:
         notes.append(f"高层 {clashes['boards']} 个已核回合，初判劣势 {clashes['bad']}/{clashes['slots']} 槽，"
                      f"含绝对劣势 {clashes['hopeless']} 槽。换招后两帧转好 {clashes['switched']} 槽。")
+        if clashes.get("risk_pairs"):
+            kinds = "、".join(f"{name} {clashes['risk_'+key+'_lower']}/{clashes['risk_'+key]}"
+                             for key, name in (("switch", "换招"), ("guard", "请求守备"),
+                                               ("load", "拼点装填"), ("other", "其他"))
+                             if clashes.get("risk_"+key))
+            notes.append(f"初判绝对劣势的主槽，次回合同一头像净掉血 {clashes['risk_lower']}/{clashes['risk_pairs']}，"
+                         f"其中降至 80 血以内 {clashes['risk_critical']} 次。{kinds}。无法单独归因于拼点。")
+        if clashes.get("repeat_care"):
+            notes.append(f"十五层同一人连续绝对劣势且大幅掉血，提前检查治疗 {clashes['repeat_care']} 次。"
+                         "计数不代表治疗已施放。")
         if clashes.get("staggered"):
             notes.append(f"高层混乱共 {clashes['staggered']} 人次，确认不高于 80 血 "
                          f"{clashes['staggered_critical']} 人次，其中补读 {clashes['staggered_recovered']} 人次。"
@@ -1147,6 +1157,10 @@ def review_cycle(run_dir: Path, summary: dict, *, reuse: bool = False) -> dict:
                         f"十五层 {wave} 波，{sample['boards']} 个可读回合，绝对劣势 "
                         f"{sample['hopeless']}/{sample['slots']} 槽，拼点 E.G.O 确认装填 {sample['loaded']}，"
                         f"转好 {sample['favorable']}，仍劣势 {sample['still_bad']}，未知 {sample['unknown']}。")
+                    if sample.get("risk_pairs"):
+                        report["review"].append(
+                            f"{wave} 波，初判绝对劣势后同一头像次回合净掉血 "
+                            f"{sample['risk_lower']}/{sample['risk_pairs']}，其中降至 80 血以内 {sample['risk_critical']} 次。")
                     for board in sample.get("frontline", []):
                         before = board["entry_hp"]
                         after = board.get("after_two_hp")

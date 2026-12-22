@@ -187,6 +187,7 @@ def final_fights(segments):
 
 def wave_review(events: list[dict]) -> dict:
     """One forecast per attempt and labelled turn, even if the process changed during selection."""
+    from module.expert.battle_telemetry import count_followup
     from module.expert.endgame import checked_health
 
     result = {}
@@ -197,7 +198,8 @@ def wave_review(events: list[dict]) -> dict:
             continue
         if event.get("map_replay") is True:
             base += 1
-        for r in event.get("clash_observations") or []:
+        rows = event.get("clash_observations") or []
+        for idx, r in enumerate(rows):
             mark = r.get("marker")
             if (not isinstance(mark, (tuple, list)) or len(mark) != 3
                     or not all(type(n) is int and n > 0 for n in mark) or mark[0] > mark[1]
@@ -210,6 +212,7 @@ def wave_review(events: list[dict]) -> dict:
             part = result.setdefault(f"{mark[0]}/{mark[1]}", dict(
                 boards=0, slots=0, hopeless=0, switched=0, targeted=0, loaded=0, favorable=0,
                 still_bad=0, unknown=0, heal_target=0, heal_miss=0, lowest_fielded=None, min_hp=None, cover={}))
+            count_followup(part, r, rows[idx+1] if idx+1 < len(rows) else None)
             hp = checked_health(r)
             if hp and mark[0] == mark[1] and mark[1] >= 2:
                 samples = part.setdefault("frontline", [])

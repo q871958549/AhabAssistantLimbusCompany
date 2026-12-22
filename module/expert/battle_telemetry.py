@@ -68,6 +68,66 @@ def iter_battles(lines: Iterable[str]) -> Iterator[dict]:
         yield pending
 
 
+def _portrait_slots(cols: list[dict], states: list[dict]) -> dict[float, int]:
+    """One primary slot per portrait, excluding inferred bars and extra actions."""
+    if len(cols) != len(states) or any(c.get("bar_adjusted") for c in cols):
+        return {}
+    slots = {}
+    for index, col in enumerate(cols, 1):
+        if col.get("is_portrait") is not True:
+            continue
+        x = col["cx"]
+        if x in slots or x != col.get("owner_portrait_cx"):
+            return {}
+        slots[x] = index
+    return slots
+
+
+def _consecutive(old: dict, marker: tuple | list | None, attempt: int) -> bool:
+    prev = old.get("marker")
+    return (type(attempt) is int and type(old.get("attempt")) is int and attempt == old["attempt"] >= 0
+            and all(isinstance(m, (tuple, list)) and len(m) == 3 and all(type(n) is int for n in m)
+                    and 1 <= m[0] <= m[1] <= 10 and 1 <= m[2] <= 999 for m in (marker, prev))
+            and tuple(marker[:2]) == tuple(prev[:2]) and marker[2] == prev[2] + 1)
+
+
+def _response(x: float, row: dict, log: dict, toggled: list[float]) -> str:
+    # A guard request does not prove mitigation. A load does not prove a cast.
+    if x in log.get("defense_fallbacks", ()):
+        return "guard"
+    if x in toggled:
+        return "switch"
+    if (x in log.get("ego_equipped", ()) and any(card.get("x") == x and card.get("loaded") is True
+                                                for card in row.get("clash_cards", ()))):
+        return "load"
+    return "other"
+
+
+def count_followup(counts: dict, row: dict, following: dict | None) -> None:
+    """Count same-owner HP only when the adjacent turn still exists in this attempt."""
+    pairs = row.get("hopeless_hp")
+    if (not isinstance(pairs, list) or not isinstance(following, dict) or row.get("key") is not True or row.get("departed") is not True
+            or not _consecutive(row, following.get("marker"), following.get("attempt"))
+            or type(row.get("hopeless")) is not int or not 1 <= len(pairs) <= min(row["hopeless"], 7)
+            or any(type(r.get("slots")) is not int or not 1 <= r["slots"] <= 12 for r in (row, following))):
+        return
+    sources, destinations = set(), set()
+    for pair in pairs:
+        if (not isinstance(pair, dict) or pair.get("action") not in ("switch", "load", "guard", "other")
+                or not all(type(pair.get(k)) is int and 0 < pair[k] <= limit for k, limit in (
+                    ("slot", row["slots"]), ("next_slot", following["slots"]), ("before", 500), ("after", 500)))
+                or pair["slot"] in sources or pair["next_slot"] in destinations):
+            return
+        sources.add(pair["slot"])
+        destinations.add(pair["next_slot"])
+    for pair in pairs:
+        lower = pair["after"] < pair["before"]
+        label = "risk_" + pair["action"]
+        for key, n in (("risk_pairs", 1), ("risk_lower", lower), ("risk_critical", lower and pair["after"] <= 80),
+                       (label, 1), (label + "_lower", lower)):
+            counts[key] = counts.get(key, 0) + n
+
+
 class BattleObservations:
     """Observe existing high-floor frames. Nothing here authorizes input or extends the clock."""
 
@@ -76,23 +136,40 @@ class BattleObservations:
         self.match_faces = match_faces
         self.last = None
         self.pending = None
+        self.matched_front = None
 
     def start(self, marker, attempt, cols, states, faces):
         hp = {float(c["owner_portrait_cx"]): s["hp"] for c, s in zip(cols, states)
               if c.get("is_portrait") and type(s.get("hp")) is int and s["hp"] > 0}
+        slots = _portrait_slots(cols, states)
+        self.matched_front = None
         if self.pending:
-            earlier, old_hp, portraits = self.pending
+            earlier, old_hp, portraits, risks, healing = self.pending
             self.pending = None
-            prior = earlier["marker"]
-            if (marker and attempt == earlier["attempt"] and marker[:2] == prior[:2]
-                    and marker[2] == prior[2] + 1):
+            if _consecutive(earlier, marker, attempt):
                 moved = self.match_faces(portraits, faces) if portraits and faces else {}
-                earlier["support"]["hp_pairs"] = [[old_hp[x], hp[y]] for x, y in moved.items()
-                                                  if x in old_hp and y in hp]
+                if healing:
+                    earlier["support"]["hp_pairs"] = [[old_hp[x], hp[y]] for x, y in moved.items()
+                                                      if x in old_hp and y in hp]
+                if risks and len(set(moved.values())) == len(moved):
+                    pairs = []
+                    for x, (index, action) in risks.items():
+                        y = moved.get(x)
+                        if (x in portraits and y in faces and y in slots and x in old_hp and y in hp
+                                and old_hp[x] <= 500 and hp[y] <= 500):
+                            pairs.append(dict(slot=index, next_slot=slots[y], before=old_hp[x],
+                                              after=hp[y], action=action))
+                    if pairs:
+                        earlier["hopeless_hp"] = pairs
+                        if (len(moved) == len(slots) == len(cols) == earlier["slots"] == 7
+                                and set(moved) == set(portraits) and set(moved.values()) == set(faces) == set(slots)):
+                            self.matched_front = earlier
         bad = {float(c["cx"]) for c in cols if c.get("verdict") in ("绝对劣势", "劣势")}
         row = dict(marker=marker, attempt=attempt, slots=len(cols), bad=len(bad),
                    hopeless=sum(c.get("verdict") == "绝对劣势" for c in cols))
-        self.last = row, hp, faces, bad
+        exposed = {c["cx"]: slots[c["cx"]] for c in cols if c.get("is_portrait") and c["cx"] in slots
+                   and c["cx"] in hp and c["cx"] in faces and c.get("verdict") == "绝对劣势"}
+        self.last = row, hp, faces, bad, exposed
         self.rows.append(row)
         return row
 
@@ -102,7 +179,7 @@ class BattleObservations:
                                           loaded=diag.get("confirmed") is True)
 
     def finish(self, row, turn_log, departed, toggled):
-        current, hp, faces, bad = self.last
+        current, hp, faces, bad, exposed = self.last
         self.last = None
         if row is not current:
             return
@@ -116,9 +193,11 @@ class BattleObservations:
                 support["block"] = turn_log["support_block"]
                 if turn_log.get("heal_recheck"):
                     support["recheck"] = turn_log["heal_recheck"]
-            if (row["marker"] and row["departed"] and support["loaded"] and support["retained"]
-                    and (support["healing"] or support["title"] in ("液囊", "水袋"))):
-                self.pending = (row, hp, faces)
+        healing = bool(support and support["loaded"] and support["retained"]
+                       and (support["healing"] or support["title"] in ("液囊", "水袋")))
+        if row["marker"] and row["departed"] and (healing or exposed):
+            risks = {x: (slot, _response(x, row, turn_log, toggled)) for x, slot in exposed.items()}
+            self.pending = (row, hp, faces, risks, healing)
 
 
 def summarize_clashes(events):
@@ -129,13 +208,17 @@ def summarize_clashes(events):
         if type(event.get("floor")) is not int or not 11 <= event["floor"] <= 15:
             continue
         seen = set()
-        for row in event.get("clash_observations") or []:
+        rows = event.get("clash_observations") or []
+        for idx, row in enumerate(rows):
             marker = row.get("marker")
             if marker and (key := (row["attempt"], *marker)) not in seen:
                 seen.add(key)
                 counts["boards"] += 1
+                count_followup(counts, row, rows[idx+1] if idx+1 < len(rows) else None)
                 for field in ("slots", "bad", "hopeless", "switched"):
                     counts[field] += row.get(field, 0)
+                if event["floor"] == 15 and row.get("repeat_care") is True:
+                    counts["repeat_care"] = counts.get("repeat_care", 0) + 1
                 patients = row.get("staggered_hp")
                 if isinstance(patients, list) and 1 <= len(patients) <= 7:
                     critical = sum(type(v) is int and 1 <= v <= 80 for v in patients)

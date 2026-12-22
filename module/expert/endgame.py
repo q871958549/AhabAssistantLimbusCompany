@@ -20,6 +20,32 @@ def wave_care(floor: int, wave: str, turn: str, hp: list[int | None], threshold:
     return max(threshold, limit), bad >= 2 and (min(valid) <= 70 or sum(h <= 115 for h in valid) >= 2)
 
 
+def repeat_threat(prior: dict | None, current: dict, cols: list[dict], inactive: set[float],
+                  threshold: int) -> int | None:
+    """A second hopeless forecast after a large net loss may warrant earlier support."""
+    if (not prior or current.get("bad") != 1 or current.get("hopeless") != 1 or len(cols) != 7
+            or any(not c.get("is_portrait") or c.get("owner_portrait_cx") != c.get("cx") for c in cols)):
+        return None
+    wave, total, turn = current["marker"]
+    if total < 2 or (wave < total and turn < 10):
+        return None
+    old, new = checked_health(prior), checked_health(current)
+    if (not old or not new or len(old) != 7 or len(new) != 7
+            or any(type(v) is not int or not 1 <= v <= 500 for v in old + new)):
+        return None
+    for pair in prior.get("hopeless_hp", []):
+        i, j = pair["slot"] - 1, pair["next_slot"] - 1
+        if not (0 <= i < 7 and 0 <= j < 7) or cols[j]["verdict"] != "绝对劣势" or cols[j]["cx"] in inactive:
+            continue
+        before, after = old[i], new[j]
+        # Between the existing 145 single-patient and 190 multi-threat thresholds,
+        # another loss of this size would reach the 80 HP emergency guard range.
+        if (before == pair["before"] and after == pair["after"] == min(new)
+                and max(threshold, 145) < after <= 190 and after - (before - after) <= 80):
+            return after
+    return None
+
+
 class HealWheels:
     """Track two wheel types by matched portrait within one wave. Never cache a click."""
 

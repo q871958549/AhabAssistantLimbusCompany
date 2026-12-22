@@ -4129,7 +4129,7 @@ def run_extreme_battle(
     )
     last_proactive_turn = -99
     last_heal_portrait_x: float | None = None
-    from module.expert.endgame import ClashMemory, HealWheels, front_health, retry_progress, wave_care
+    from module.expert.endgame import ClashMemory, HealWheels, front_health, repeat_threat, retry_progress, wave_care
 
     clash_memory = ClashMemory()
     heal_wheels = HealWheels() if noir and summary.floor == 15 and tier == "extreme" else None
@@ -4876,6 +4876,13 @@ def run_extreme_battle(
                                    fielded=sum(bool(c.get("is_portrait")) for c in cols))
                 if marker and not adjusted_bar and (hp_bar := front_health(cols, slot_states, visible)):
                     observation["front_hp"] = hp_bar
+                    if (noir and tier == "extreme" and not rebuilding_rejected and not rose_gimmick_active
+                            and not guide_clicked and turn - last_proactive_turn >= eff_proactive_cooldown
+                            and any(s.get("has_heal_ego") for s in slot_states)):
+                        earlier = repeat_threat(observer.matched_front, observation, cols, inactive, eff_heal_hp)
+                        if earlier is not None:
+                            eff_heal_hp = earlier
+                            observation.update(heal_threshold=earlier, repeat_care=True)
 
         if (summary.floor == 15 and observation and observation.get("marker") and not adjusted_bar
                 and scale == 1. and turn_budget is not None and not rebuilding_rejected
