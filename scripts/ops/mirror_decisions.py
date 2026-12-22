@@ -45,6 +45,22 @@ def _upgrade_readings(folder: Path, floor: int, visit: int, samples: list, *, sk
     return result
 
 
+def _party_offer(folder: Path, floor: int, index: int, frame) -> dict:
+    """Keep only the quote and second-row button when recovery is uncertain."""
+    if getattr(frame, "size", None) != (2560, 1440):
+        return {}
+    path = folder / f"recovery_f{floor}_visit{index}_offer.png"
+    try:
+        data = io.BytesIO()
+        frame.crop((2180, 518, 2454, 773)).convert("L").save(data, format="PNG")
+        with path.open("xb") as stream:
+            stream.write(data.getvalue())
+        return {"offer": path.name}
+    except (OSError, ValueError, TypeError, AttributeError) as exc:
+        logging.warning("无法留存全队恢复报价 %s", exc)
+        return {}
+
+
 def _shelf_gap(folder: Path, floor: int, index: int, visit: dict, sample: tuple | None, last) -> dict | None:
     """Preserve a clean chain's unexplained drop, without labeling it an upgrade."""
     if (not isinstance(sample, tuple) or len(sample) != 3 or sample[0] is not visit or visit.get("unconfirmed") != 0
@@ -294,6 +310,12 @@ class DecisionLedger:
                         refusal[key] = path.name
                     except (OSError, ValueError, TypeError, AttributeError) as exc:
                         logging.warning("技能报价画面未保存 %s", exc)
+            elif (action == "party_check" and "party_check" not in visit
+                  and fields.get("state") in ("no_quote", "no_result", "not_sent", "unreadable", "mismatch")):
+                visit["party_check"] = dict(state=fields["state"], before=_balance(fields.get("before")),
+                                            quote=_balance(fields.get("quote")), shelf=_balance(fields.get("shelf")),
+                                            result=fields.get("result") is True,
+                                            images=_party_offer(self.path.parent, floor, len(row["shops"]), fields.get("frame")))
             elif action == "upgrade_reserve" and "upgrade_reserve" not in visit:
                 before, quote, reserve = (_balance(fields.get(k)) for k in ("before", "quote", "reserve"))
                 if (before and quote and reserve and 0 <= before - quote < reserve <= before):
@@ -601,7 +623,7 @@ def _compact(floors: list[dict], *, all_floors: bool = False) -> list[dict]:
                 if shop.get("missing_panel"):
                     visit["missing_panel"] = shop["missing_panel"]
                 for key in ("upgrade_skip", "upgrade_followup", "upgrade_reserve", "unnamed_purchases",
-                            "upgrade_blocked", "balance_gap"):
+                            "upgrade_blocked", "balance_gap", "party_check"):
                     if shop.get(key):
                         visit[key] = shop[key]
                 tracked = 0

@@ -7274,3 +7274,164 @@ def test_in_shop_carries_only_matching_visible_upgrade_shelves_to_close(monkeypa
     for label, value in (("entry", 182), ("exit", 193)):
         with Image.open(tmp_path / gap["images"][label]) as crop:
             assert crop.getextrema() == (value, value)
+
+@pytest.mark.parametrize("push", [False, True])
+@pytest.mark.parametrize("case", [
+    "paid", "delayed", "no_quote", "no_result", "no_input", "lost_input", "stale", "shadow",
+    "shelf_dim", "wrong_price", "paid_wrong", "old_file", "moved", "changed", "missing_anchor",
+    "delayed_shelf", "repeated_shelf", "shelf_reused_result", "missing_balance",
+])
+def test_recovery_receipt_never_repeats_heal_on_an_unchanged_menu(monkeypatch, tmp_path, push, case):
+    from scripts.ops.mirror_decisions import DecisionLedger, compact_decisions
+    from scripts.ops.mirror_report import analyze
+
+    _, shop, auto, clicks, _, *_ = _load_in_shop(monkeypatch)
+    floor = 12 if push else 4
+    _managed_farm(shop, floor, [])
+    book = DecisionLedger(tmp_path)
+    shop.expert_advisor = SimpleNamespace(decision_ledger=book, hard_mode=True, dual_farm=not push, noir_push=push)
+    shop.endless_rich_shop, shop.farm_hard = push, not push
+    if push:
+        shop.system, shop.second_system_select = "charge", "tremor"
+    start = 3661 if push else 731
+    book.record(floor, "shop_open", amount=start)
+    menu = "mirror/shop/heal_sinner/heal_sinner_return_assets.png"
+    heal = "mirror/shop/heal_sinner/heal_all_sinner_assets.png"
+    coins = "mirror/shop/shop_coins_assets.png"
+    no_quote = case in ("no_quote", "old_file", "shadow", "shelf_dim", "missing_anchor")
+    refused = case in ("no_input", "lost_input", "moved", "changed")
+    paid = case in ("paid", "delayed", "delayed_shelf")
+    show = paid or case in ("wrong_price", "paid_wrong", "no_result", "shelf_reused_result", "missing_balance")
+    scenes = ["menu", *(["menu"] if case in ("delayed", "stale") else []),
+              *(["result"] if show else ["menu"] if not refused else []), "shelf"]
+    if not show and not refused:
+        scenes.insert(-1, "menu")
+    stages, buttons = [], []
+    original = Image.new("L", (2560, 1440), 174)
+    after = start - (100 if show else 0) - (1 if case == "paid_wrong" else 0)
+    old = tmp_path / f"recovery_f{floor}_visit1_offer.png"
+    if case == "old_file":
+        old.write_bytes(b"prior")
+
+    def take(**kwargs):
+        assert len(stages) < 8
+        stages.append(scenes[min(len(stages), len(scenes)-1)])
+        level = 90 if case == "shelf_dim" and stages[-1] == "shelf" else 195
+        if case == "shelf_reused_result" and stages[-1] == "shelf":
+            return auto.screenshot
+        auto.screenshot = original if len(stages) == 1 or case == "stale" else Image.new("L", original.size, level)
+        return auto.screenshot
+
+    def find(target, **kwargs):
+        if kwargs.get("take_screenshot"):
+            take()
+        scene = stages[-1]
+        if scene == "menu" and target == menu:
+            return (2264, 1294)
+        if scene == "menu" and target == heal:
+            return (400, 691) if case == "moved" else (2301, 691)
+        if scene == "result" and target == "额外恢复":
+            return (2152, 601)
+        if scene == "shelf" and target == coins:
+            return (1160, 273)
+        if scene == "shelf" and target == "mirror/shop/leave_assets.png" and case != "missing_anchor":
+            return (2200, 1300)
+        return None
+
+    def click(target, **kw):
+        buttons.append(target)
+        if target == heal:
+            return True
+        if target == menu or target == "离开":
+            # The next capture is the shelf, without another contact on the menu.
+            del scenes[len(stages):-1]
+            if case in ("delayed_shelf", "repeated_shelf"):
+                scenes.insert(-1, "waiting")
+            return True
+        return False
+
+    def price():
+        if case == "changed":
+            auto.screenshot = auto.screenshot.copy()
+        return (None if case == "missing_balance" else start), None if no_quote else 110 if case == "wrong_price" else 100
+
+    def send(*args):
+        clicks.append(args)
+        return {"no_input": False, "lost_input": None}.get(case, True)
+
+    monkeypatch.setattr(auto, "take_screenshot", take)
+    monkeypatch.setattr(auto, "find_element", find)
+    monkeypatch.setattr(auto, "click_element", click)
+    monkeypatch.setattr(auto, "mouse_click", send)
+    monkeypatch.setattr(shop, "_recovery_offer", price)
+    monkeypatch.setattr(shop, "_get_cost", lambda **kw: start if stages[-1] != "shelf" else after)
+    monkeypatch.setattr(shop, "_party_heal_result", lambda:
+                        stages[-1] == "result" and case != "no_result")
+    shop.heal_sinner()
+    book.record(floor, "shop_close", amount=after)
+    rows = compact_decisions(tmp_path)
+    visit, = rows[0]["shops"]
+    assert buttons.count(heal) == 0
+    assert clicks == ([] if case in ("moved", "changed") else [(2301, 691)])
+    assert buttons.count(menu) + buttons.count("离开") <= 1
+    assert visit["unconfirmed"] == int(not paid and not refused)
+    assert len(stages) <= 5
+    if paid:
+        assert visit["party_heal"] == dict(count=1, spent=100)
+        assert "party_check" not in visit and not list(tmp_path.glob("*.png"))
+        assert len(stages) == (4 if case in ("delayed", "delayed_shelf") else 3)
+        return
+    assert "party_heal" not in visit
+    detail = visit["party_check"]
+    if refused:
+        assert detail["state"] == "not_sent" and "unconfirmed_actions" not in visit
+    else:
+        attempt, = visit["unconfirmed_actions"]
+        assert attempt["kind"] == "party_heal" and attempt["before"] == (None if case == "missing_balance" else start)
+        if no_quote:
+            assert attempt == dict(kind="party_heal", before=start, after=None)
+        if case in ("shelf_dim", "missing_anchor", "stale", "shelf_reused_result"):
+            assert detail.get("shelf") is None
+        elif case not in ("paid_wrong", "wrong_price"):
+            assert detail["shelf"] == after
+        if case == "old_file":
+            assert old.read_bytes() == b"prior" and "offer" not in detail["images"]
+        elif case == "no_quote":
+            assert detail["state"] == "no_quote" and detail["shelf"] == start
+            assert detail["result"] is False
+            with Image.open(tmp_path / detail["images"]["offer"]) as crop:
+                assert crop.width < 400 and crop.height < 300 and crop.getextrema() == (174, 174)
+        if case in ("wrong_price", "paid_wrong"):
+            assert detail["state"] == "mismatch" and detail["result"] is True
+    notes = analyze(dict(mode="farm_hard", outcome="completed"), rows)["review"]
+    assert any("全队恢复" in line and "未计" in line for line in notes)
+    book.record(floor, "shop_open", amount=after)
+    assert "party_check" not in compact_decisions(tmp_path)[0]["shops"][-1]
+
+@pytest.mark.parametrize("issue", ["lost", "reused", "dim", "delayed", "changed", "normal", "missing"])
+def test_returned_recovery_uses_a_bounded_visible_shelf(monkeypatch, issue):
+    _, shop, auto, *_ = _load_in_shop(monkeypatch)
+    offer = Image.new("L", (2560, 1440), 174)
+    result = offer.copy()
+    current = {"reused": result, "lost": None, "dim": Image.new("L", offer.size, 74),
+               "changed": offer.resize((1280, 720))}.get(issue, offer.copy())
+    frames = iter([current, current if issue != "delayed" else offer.copy()])
+    checks = []
+
+    def capture():
+        checks.append(1)
+        auto.screenshot = next(frames)
+        return auto.screenshot
+
+    def find(key, **kwargs):
+        assert not kwargs.get("take_screenshot"), "a passive read must not run an open-ended recapture loop"
+        if key.endswith("shop_coins_assets.png"):
+            return (1160, 273)
+        if key.endswith("leave_assets.png") and (issue != "missing" and (issue != "delayed" or len(checks) == 2)):
+            return (2090, 1188)
+        return None
+
+    monkeypatch.setattr(auto, "take_screenshot", capture)
+    monkeypatch.setattr(auto, "find_element", find)
+    assert shop._recovery_shelf(offer, result) is (issue in ("normal", "delayed"))
+    assert len(checks) == (1 if issue == "normal" else 2)

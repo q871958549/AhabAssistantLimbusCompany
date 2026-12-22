@@ -311,6 +311,12 @@ def analyze(summary: dict, decisions: list[dict], *, settlement: dict | None = N
         notes.append(f"技能替换未提交，{refusal['reason']}。")
     for row in decisions:
         for index, shop in enumerate(row["shops"], 1):
+            if party := shop.get("party_check"):
+                reason = {"no_quote": "未读到报价", "no_result": "未核实恢复提示", "not_sent": "未确认输入",
+                          "unreadable": "缺少有效余额", "mismatch": "报价与余额差不符"}.get(party.get("state"), "缺少回执")
+                before, after = party.get("before"), party.get("shelf")
+                unchanged = "，返回货架余额未变" if type(before) is int and before == after else ""
+                notes.append(f"第 {row['floor']} 层第 {index} 次入店，全队恢复{reason}{unchanged}，未计扣款。")
             if gap := shop.get("balance_gap"):
                 notes.append(f"第 {row['floor']} 层第 {index} 次入店，最后核实余额 {gap['posted']}，"
                              f"强化前读到 {gap['upgrade_entry']}，离店前读到 {gap['exit']}，差额未算作强化。")

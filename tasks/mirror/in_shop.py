@@ -4218,6 +4218,80 @@ class Shop:
             log.debug(f"全体恢复结果不可读: {exc}")
             return False
 
+    def _send_party_heal(self) -> tuple[Image.Image, tuple] | None:
+        """Use the input handler's own acknowledgement, not a template hit, on managed runs."""
+        icon = "mirror/shop/heal_sinner/heal_all_sinner_assets.png"
+        pos = auto.find_element(icon, model="clam")
+        if not pos:
+            return None
+        frame = auto.screenshot
+        offer = self._recovery_offer()
+        scale = cfg.set_win_size / 1440
+        # The second-row template covers x=2227..2375, y=637..746 at 1440p.
+        # The normal click_element wrapper returns True even on a refused input.
+        if (frame is not None and frame is auto.screenshot and frame.size == (round(2560*scale), round(1440*scale))
+                and 2227*scale <= pos[0] <= 2375*scale and 637*scale <= pos[1] <= 746*scale
+                and auto.mouse_click(round(pos[0]), round(pos[1])) is True):
+            return frame, offer
+        self._note_party_check("not_sent", frame, offer, False, None)
+        return None
+
+    @staticmethod
+    def _recovery_shelf(offer: Image.Image | None, previous: Image.Image | None) -> bool:
+        """A late shelf gets one passive check. No second leave or treatment input."""
+        icon = "mirror/shop/shop_coins_assets.png"
+        if offer is None:
+            return bool(auto.find_element(icon, take_screenshot=True))
+        first = None
+        for i in range(2):
+            if i:
+                auto.sleep(.3)
+            frame = auto.take_screenshot()
+            if (frame is not None and frame is auto.screenshot and frame is not previous and frame is not offer
+                    and frame is not first and frame.size == offer.size
+                    and auto.find_element("mirror/shop/leave_assets.png", model="clam")
+                    and _visible_roll_shelf(frame, cfg.set_win_size / 1440) and frame is auto.screenshot):
+                return True
+            first = frame
+        return False
+
+    def _note_party_check(self, state: str, frame: Image.Image | None, offer: tuple,
+                          result: bool, shelf: int | None) -> None:
+        book = getattr(getattr(self, "expert_advisor", None), "decision_ledger", None)
+        if self._decision_floor is not None and callable(getattr(book, "record", None)):
+            book.record(self._decision_floor, "party_check", state=state, before=offer[0], quote=offer[1],
+                        result=result, shelf=shelf, frame=frame)
+
+    def _finish_party_heal(self, pending: tuple, frame: Image.Image | None, *, result: bool = False,
+                           returned: bool = False) -> None:
+        """Only a positive result followed by the quoted debit may count as party healing."""
+        before, quote = pending
+        after = None
+        if frame is None:
+            after = self._observed_shop_balance() if result and returned else None
+        elif returned:
+            shelf = auto.screenshot
+            amount = self._observed_shop_balance()
+            if shelf is auto.screenshot and type(amount) is int and amount >= 0:
+                after = amount
+        # Preserve the recovery ledger's unknown action shape. Even an unchanged
+        # shelf does not establish that healing was free or took effect.
+        reported = after if frame is None or (result and quote is not None) else None
+        self._record_debit("party_heal", before, reported, quote=quote)
+        if frame is None:
+            return
+        if quote is None:
+            state = "no_quote"
+        elif not result:
+            state = "no_result"
+        elif before is None or after is None:
+            state = "unreadable"
+        elif before - after != quote:
+            state = "mismatch"
+        else:
+            return
+        self._note_party_check(state, frame, pending, result, after)
+
     def heal_sinner(self, always_check_revive: bool = False):
         # 全体治疗与阵亡罪人复活
         advisor = getattr(self, "expert_advisor", None)
@@ -4235,6 +4309,11 @@ class Shop:
         healed_all = False
         pending_heal = None
         tracking = getattr(self, "_decision_floor", None) is not None
+        checked = tracking and (self._managed_farm() or (
+            self.endless_rich_shop and self._noir() and getattr(advisor, "noir_push", False) is True))
+        party_checked = False
+        offer_frame = None
+        settled_menu = False
         revive_offer = pending_revive = None
         left_revive_result = False
         no_dead_left = False
@@ -4508,7 +4587,15 @@ class Shop:
                 break
 
             in_heal_menu = bool(auto.find_element("mirror/shop/heal_sinner/heal_sinner_return_assets.png"))
-            party_result = pending_heal is not None and not in_heal_menu and self._party_heal_result()
+            if in_heal_menu and offer_frame is not None and pending_heal and not settled_menu:
+                # A late result can still replace the menu. Use one of the existing
+                # passes for a fresh read, never a second request.
+                settled_menu = True
+                auto.sleep(.25)
+                continue
+            party_result = (pending_heal is not None and not in_heal_menu
+                            and (offer_frame is None or auto.screenshot is not offer_frame)
+                            and self._party_heal_result())
             in_revive_select = not party_result and bool(auto.find_element("选择要复活", find_type="text", model="clam"))
             if in_heal_menu and not in_revive_select:
                 _finish_revive_receipt(returned=True)
@@ -4554,8 +4641,8 @@ class Shop:
                 if (not revive_done) or (not healed_all):
                     if pending_heal is not None:
                         # A different recovery could be charged before we see the shelf.
-                        self._record_debit("party_heal", pending_heal[0], None, quote=pending_heal[1])
-                        pending_heal = None
+                        self._finish_party_heal(pending_heal, offer_frame)
+                        pending_heal = offer_frame = None
                     if auto.click_element("额外恢复", find_type="text", model="clam") or auto.click_element(
                         "选择恢复类型", find_type="text", model="clam"
                     ):
@@ -4567,18 +4654,21 @@ class Shop:
                 revive_fully_cleared = (not needs_revive and sinner_be_heal) or (
                     revived_any and no_dead_left and not revive_blocked_by_cost
                 )
+                result_frame = auto.screenshot
                 if auto.click_element("离开", find_type="text", model="clam") or auto.click_element(
                     "mirror/shop/heal_sinner/heal_sinner_return_assets.png"
                 ):
                     auto.sleep(0.6)
-                    if auto.find_element("mirror/shop/shop_coins_assets.png", take_screenshot=True):
+                    if self._recovery_shelf(offer_frame, result_frame):
                         if pending_heal is not None:
-                            before, quote = pending_heal
-                            after = self._observed_shop_balance() if party_result else None
-                            self._record_debit("party_heal", before, after, quote=quote)
+                            self._finish_party_heal(pending_heal, offer_frame, result=party_result, returned=True)
                             pending_heal = None
                         if revive_fully_cleared:
                             _clear_revive_flag()
+                        break
+                    if offer_frame is not None:
+                        self._finish_party_heal(pending_heal, offer_frame, result=party_result)
+                        pending_heal = None
                         break
                     continue
 
@@ -4644,19 +4734,22 @@ class Shop:
                 auto.sleep(0.4)
                 continue
 
-            if (
-                in_heal_menu
-                and (not in_result_screen)
-                and (not in_revive_select)
-                and (not healed_all)
-                and auto.click_element("mirror/shop/heal_sinner/heal_all_sinner_assets.png")
-            ):
-                if tracking:
-                    pending_heal = self._recovery_offer()
-                healed_all = True
-                sinner_be_heal = True
-                auto.sleep(0.55)
-                continue
+            if in_heal_menu and not in_result_screen and not in_revive_select and not healed_all and not party_checked:
+                if checked:
+                    party_checked = True
+                    attempt = self._send_party_heal()
+                    sent = attempt is not None
+                    if attempt:
+                        offer_frame, pending_heal = attempt
+                else:
+                    sent = auto.click_element("mirror/shop/heal_sinner/heal_all_sinner_assets.png")
+                    if sent and tracking:
+                        pending_heal = self._recovery_offer()
+                if sent:
+                    healed_all = True
+                    sinner_be_heal = True
+                    auto.sleep(0.55)
+                    continue
 
             revive_done = (
                 (not needs_revive)
@@ -4668,12 +4761,18 @@ class Shop:
                 revived_any and no_dead_left and not revive_blocked_by_cost
             )
 
+            menu_frame = auto.screenshot
             if sinner_be_heal is True and revive_done and auto.click_element(
                 "mirror/shop/heal_sinner/heal_sinner_return_assets.png"
             ):
-                if auto.find_element("mirror/shop/shop_coins_assets.png", take_screenshot=True):
+                if self._recovery_shelf(offer_frame, menu_frame):
+                    if pending_heal is not None and offer_frame is not None:
+                        self._finish_party_heal(pending_heal, offer_frame, returned=True)
+                        pending_heal = None
                     if revive_fully_cleared:
                         _clear_revive_flag()
+                    break
+                if offer_frame is not None:
                     break
                 if auto.find_element("mirror/shop/heal_sinner/heal_sinner_return_assets.png"):
                     continue
@@ -4698,7 +4797,7 @@ class Shop:
 
         _finish_revive_receipt()
         if pending_heal is not None:
-            self._record_debit("party_heal", pending_heal[0], None, quote=pending_heal[1])
+            self._finish_party_heal(pending_heal, offer_frame)
 
     def enhance_gifts(self):
         def enhance_selected(system, tier=None, *, special=None):
