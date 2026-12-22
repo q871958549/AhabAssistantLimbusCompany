@@ -4707,3 +4707,31 @@ def test_noir_last_floor_checks_red_lower_banner_before_giving_up_on_the_slot(tr
         assert not presses
         if case not in ("weak", "not_red", "ordinary"):
             assert not reads
+
+
+@pytest.mark.parametrize("kind", ["farm", "event", "clock", "roster"])
+def test_cycle_review_does_not_import_the_coordinator_at_settlement(monkeypatch, tmp_path, kind):
+    """A deployment during a long battle must not reload the runner to check a clock."""
+    import sys
+
+    monkeypatch.setitem(sys.modules, "scripts.ops.mirror_review", None)
+    floor = 5 if kind == "farm" else 15
+    a = dict(floor=floor, elapsed_sec=312.8, last_wave_turn=[1, 3, 5], recent_wave_turns=[[1, 3, 5]],
+             battle_restarts=0, verified_advances=4, attempt_advances=4, last_restart_from=None,
+             deadline_kind=None, deadline_reached=False, last_advance_age_sec=20, stalled=False,
+             hard_limit_remaining_sec=1487.2)
+    b = dict(a, elapsed_sec=335., last_wave_turn=[2, 3, 8], recent_wave_turns=[[2, 3, 6], [2, 3, 8]],
+             hard_limit_remaining_sec=1152.2, verified_advances=1, attempt_advances=1)
+    if kind != "farm":
+        b.update(after_battle_event=a["last_wave_turn"], event_first_turn=b["recent_wave_turns"][0])
+    if kind == "clock":
+        b["hard_limit_remaining_sec"] = 1465.
+    if kind == "roster":
+        b["wave_rosters"] = [dict(attempt=1, wave=2, first_turn=7, last_turn=9, first_visible=7, last_visible=7)]
+    summary = dict(mode="farm_hard" if kind == "farm" else "endless_15f", outcome="completed", team=3,
+                   elapsed_sec=708, max_floor=floor, battle_events=[a, b], battle_total_time=647.8)
+    data = report.review_cycle(tmp_path, summary)
+    assert data["battle_samples"] == 2 and data["slowest_battle"]["elapsed_sec"] == 335.
+    assert data.get("event_continuations", 0) == int(kind == "event")
+    assert json.loads((tmp_path / "cycle_review.json").read_text()) == data
+    assert report.review_cycle(tmp_path, summary, reuse=True) == data

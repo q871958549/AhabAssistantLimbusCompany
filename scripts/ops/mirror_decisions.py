@@ -7,6 +7,7 @@ import logging
 import re
 from pathlib import Path
 
+from module.expert.battle_evidence import valid_battle_budget
 from scripts.ops.mirror_state import read_json, write_json
 from scripts.ops.mirror_teams import push_matches
 
@@ -320,8 +321,6 @@ def _resumed_shop_title(run, summary, floor):
 
 
 def _record_pack_retries(history, run, summary, rows, *, long_pack_floors=None):
-    from scripts.ops.mirror_review import _valid_battle_budget
-
     events = summary.get("battle_events")
     if (summary.get("outcome") in (None, "running") or not isinstance(events, list)
             or any(not isinstance(e, dict) or type(e.get("floor")) is not int for e in events)):
@@ -339,7 +338,7 @@ def _record_pack_retries(history, run, summary, rows, *, long_pack_floors=None):
             continue
         fights = [e for e in events if e["floor"] == floor]
         if not fights or not all(type(e.get("verified_advances")) is int and e["verified_advances"] > 0
-                                 and type(e.get("battle_restarts")) is int and _valid_battle_budget(e)
+                                 and type(e.get("battle_restarts")) is int and valid_battle_budget(e)
                                  for e in fights):
             continue
         title = picks[floor]
@@ -399,8 +398,6 @@ def recent_pack_history(
         if prior not in recent:
             continue
         if proven_reruns is not None and team == 3:
-            from scripts.ops.mirror_review import _valid_battle_budget
-
             for row in rows:
                 floor, title = row["floor"], _picked_title(row)
                 if not (6 <= floor <= 9 and title == "WARP快车谋杀案复刻"):
@@ -413,7 +410,7 @@ def recent_pack_history(
                         and any(r["floor"] == floor + 1 and _picked_title(r) for r in rows)
                         and all(e.get("battle_restarts") == 0 and e.get("stalled") is False
                                 and not e.get("interrupted_by") and e.get("outcome") != "defeat"
-                                and _valid_battle_budget(e) for e in events)):
+                                and valid_battle_budget(e) for e in events)):
                     proven_reruns.add(key)
         for row in rows:
             choice, exited = row.get("last_pack"), row.get("pack_exit")

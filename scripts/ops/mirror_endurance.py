@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from module.expert.battle_evidence import BATTLE_HARD_LIMIT_SEC, valid_battle_budget, valid_marker
 from scripts.ops.mirror_state import read_json
 from scripts.ops.mirror_teams import push_matches
 
@@ -16,14 +17,12 @@ def final_cutoff_budget(events):
 
 def _active_limit(events: list, floor: int) -> float | None:
     """Only an unfinished, advancing boss fight may retain the balance of its battle clock."""
-    from scripts.ops.mirror_review import _valid_battle_budget
-
     last = events[-1] if isinstance(events, (list, tuple)) and events else None
     if (not isinstance(last, dict) or type(last.get("floor")) is not int or last["floor"] != floor
             or last.get("interrupted_by") != "cycle_timeout" or last.get("exit_scene")
             or last.get("stalled") is not False or last.get("deadline_reached") is not False
             or type(last.get("attempt_advances")) is not int or last["attempt_advances"] < 2
-            or not _valid_battle_budget(last) or last["last_advance_age_sec"] > 180):
+            or not valid_battle_budget(last) or last["last_advance_age_sec"] > 180):
         return None
     remaining = last["hard_limit_remaining_sec"]
     return remaining if remaining > 0 else None
@@ -31,10 +30,6 @@ def _active_limit(events: list, floor: int) -> float | None:
 
 def continues_after_event(before: dict, after: dict) -> bool:
     """Validate an explicit live link. Old rows without a link remain separate."""
-    from module.expert.progress_watchdog import BATTLE_HARD_LIMIT_SEC
-    from scripts.ops.mirror_report import valid_marker
-    from scripts.ops.mirror_review import _valid_battle_budget
-
     previous, start = after.get("after_battle_event"), after.get("event_first_turn")
     floor = before.get("floor")
     history, recent = before.get("recent_wave_turns"), after.get("recent_wave_turns")
@@ -49,7 +44,7 @@ def continues_after_event(before: dict, after: dict) -> bool:
             or start[1] != previous[1] or start[2] != previous[2] + 1
             or before.get("stalled") is not False or before.get("battle_restarts") != 0
             or before.get("exit_scene") or before.get("interrupted_by") or before.get("loss_requested")
-            or before.get("outcome") or not _valid_battle_budget(before) or not _valid_battle_budget(after)):
+            or before.get("outcome") or not valid_battle_budget(before) or not valid_battle_budget(after)):
         return False
     left, end = before.get("hard_limit_remaining_sec"), after.get("hard_limit_remaining_sec")
     prior, duration = before.get("elapsed_sec"), after.get("elapsed_sec")
@@ -60,7 +55,6 @@ def continues_after_event(before: dict, after: dict) -> bool:
 
 def boss_cutoff_budget(summary: dict) -> float | None:
     """Preserve only a verified first F14 boss or an eligible F15 encounter."""
-    from module.expert.progress_watchdog import BATTLE_HARD_LIMIT_SEC
     from scripts.ops.mirror_decisions import _picked_title
 
     floor = summary.get("max_floor")
@@ -214,7 +208,6 @@ def restore_closed_stock(advisor, prior: Path, floor: int) -> None:
 def restore_decisions(advisor, prior: Path, floor: int) -> None:
     """Called after restore_advisor verifies the latest landing. No previous screen position is retained."""
     from scripts.ops.mirror_decisions import _picked_title, compact_decisions
-    from scripts.ops.mirror_review import _valid_battle_budget
 
     history = []
     boards = []
@@ -232,7 +225,7 @@ def restore_decisions(advisor, prior: Path, floor: int) -> None:
         if floor == 15 and summary.get("outcome") == "stuck_battle_timeout":
             for fight in reversed(summary.get("battle_events") or []):
                 if (fight.get("floor") == floor and fight.get("battle_restarts") == 1
-                        and fight.get("deadline_kind") == "hard_limit" and _valid_battle_budget(fight)):
+                        and fight.get("deadline_kind") == "hard_limit" and valid_battle_budget(fight)):
                     history.insert(0, fight["last_restart_from"])
                     # Carry no click coordinates, forecasts or queued actions into the live fight.
                     boards = [{k: row.get(k) for k in ("attempt", "marker", "slots", "fielded", "front_hp", "departed")}

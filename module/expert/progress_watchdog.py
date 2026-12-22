@@ -19,6 +19,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
+from module.expert.battle_evidence import BATTLE_HARD_LIMIT_SEC
+
+# Keep the public names used by older observers and the local coach.
+from module.expert.battle_evidence import valid_marker as valid_marker
+from module.expert.battle_evidence import valid_wave_rosters as valid_wave_rosters
+
 logger = logging.getLogger("aalc.progress_watchdog")
 
 # ============================================================================
@@ -156,43 +162,6 @@ def _atomic_write_json(target_path: Path, data: dict[str, Any], *, compact: bool
 # ============================================================================
 # Progress Heartbeat
 # ============================================================================
-
-
-BATTLE_HARD_LIMIT_SEC = 1800.0
-
-
-def valid_marker(value: object) -> bool:
-    return (isinstance(value, (list, tuple)) and len(value) == 3
-            and all(type(n) is int for n in value)
-            and 1 <= value[0] <= value[1] <= 10 and 1 <= value[2] <= 999)
-
-
-def valid_wave_rosters(event: dict) -> bool:
-    """Validate optional first and last bar readings against their attempt's accepted clock."""
-    if "wave_rosters" not in event:
-        return True
-    rows = event["wave_rosters"]
-    marker = event.get("last_wave_turn")
-    retries = event.get("battle_restarts")
-    if not isinstance(rows, list) or not rows or not valid_marker(marker) or type(retries) is not int:
-        return False
-    previous = (0, 0)
-    keys = ("attempt", "wave", "first_turn", "last_turn", "first_visible", "last_visible")
-    for row in rows:
-        if not isinstance(row, dict) or not all(type(row.get(k)) is int for k in keys):
-            return False
-        attempt, wave, first, last, start_n, end_n = (row[k] for k in keys)
-        if not (previous < (attempt, wave) and 1 <= attempt <= retries + 1 and 1 <= wave <= marker[1]
-                and 1 <= first <= last <= 999 and 1 <= start_n <= 12 and 1 <= end_n <= 12):
-            return False
-        if first == last and start_n != end_n:
-            return False
-        if attempt >= retries:
-            bound = marker if attempt == retries + 1 else event.get("last_restart_from")
-            if not valid_marker(bound) or (wave, last) > (bound[0], bound[2]):
-                return False
-        previous = (attempt, wave)
-    return True
 
 
 class BattleDeadlineReached(RuntimeError):

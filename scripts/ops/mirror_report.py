@@ -9,8 +9,8 @@ import math
 import re
 from pathlib import Path
 
+from module.expert.battle_evidence import valid_battle_budget, valid_marker
 from module.expert.battle_telemetry import summarize_clashes
-from module.expert.progress_watchdog import valid_marker
 from scripts.ops.mirror_decisions import DEBIT_KINDS, compact_decisions
 from scripts.ops.mirror_farm_history import farm_history, farm_window
 from scripts.ops.mirror_shop_history import fusion_history, observed_window, shop_history
@@ -1048,8 +1048,6 @@ def _linked_evidence(parts: list[dict]) -> dict:
 
 def _victory_tail(summary: dict, prior: Path) -> bool:
     """An already linked hard-stop fight may end on its last animation. No credit or input."""
-    from scripts.ops.mirror_review import _valid_battle_budget
-
     receipt = summary.get("recovery")
     if (not isinstance(receipt, dict) or receipt.get("final_victory") is not True
             or receipt.get("source") != prior.name or receipt.get("resumed_scene") != "battle"
@@ -1072,7 +1070,7 @@ def _victory_tail(summary: dict, prior: Path) -> bool:
         return False
     last = fights[-1]
     return (last.get("floor") == 15 and last.get("last_wave_turn") == marker and not last.get("exit_scene")
-            and last.get("deadline_kind") == "hard_limit" and _valid_battle_budget(last)
+            and last.get("deadline_kind") == "hard_limit" and valid_battle_budget(last)
             and last.get("attempt_advances", 0) >= 2)
 
 
