@@ -78,6 +78,7 @@ class EventHandling:
     FAIRY_CHOICE = ("该如何抉择？", "暴食/忧郁有利")
     STEP_QUESTION = ("让哪位罪人上前？", "暴怒/色欲有利")
     SLOTH_ENVY_QUESTION = ("让哪位罪人上前？", "怠惰/嫉妒有利")
+    INTERCOM_QUESTION = ("让哪位罪人上前？", "色欲/忧郁有利")
     HUNTER_LINES = ("套索精准地瞄准了我们。", "一瞬间，充满力量的套索向罪人们挥来。")
     TEACHING_QUESTION = ("Who will put his teaching into practice?", "暴食有利")
     PRAYER_QUESTION = ("应该让谁去呢？", "暴食/色欲有利")
@@ -302,6 +303,20 @@ class EventHandling:
                     return None
                 clock = cls.intro_clock(screenshot)
                 return (title, pair, clock) if clock is not None else None
+            if (question, affinity) == cls.INTERCOM_QUESTION:
+                # At 1440p the wide read scored .924 on this title. Require
+                # the original two lines plus independent REC, title and pair.
+                boxes = np.asarray(getattr(result, "boxes", None), dtype=float)
+                if (scale != 1 or len(words) != 2 or not .95 <= float(scores[0]) <= 1
+                        or not .90 <= float(scores[1]) <= 1 or boxes.shape != (2, 4, 2)
+                        or not np.isfinite(boxes).all()):
+                    return None
+                bounds = np.column_stack((boxes.min(axis=1), boxes.max(axis=1)))
+                if (np.max(np.abs(bounds - [[351, 68, 645, 115], [279, 161, 566, 202]])) > 10
+                        or cls._sinner_intro_pair(frame, scale, question, affinity) != affinity):
+                    return None
+                clock = cls.intro_clock(screenshot)
+                return (*cls.INTERCOM_QUESTION, clock) if clock is not None else None
             if (question, affinity) == cls.SLOTH_ENVY_QUESTION:
                 return cls._sloth_envy_question(result, frame, scale)
             if question == "让哪位罪人止前？" and affinity in ("怠情/暴食有利", "怠惰/暴食有利"):
@@ -706,10 +721,42 @@ class EventHandling:
         except (AttributeError, TypeError, ValueError, RuntimeError, cv2.error):
             return False
 
+    @staticmethod
+    def _intercom_ending(pixels: np.ndarray, story: object) -> bool:
+        """Match the three printed lines, sinner, and roll in the 1440p intercom ending."""
+        from module.ocr import ocr
+
+        words, scores = story.txts, story.scores
+        boxes = np.asarray(getattr(story, "boxes", None), dtype=float)
+        # Scanlines turn the closing quotation mark into an opening one.
+        # The name is also independently printed above the roll.
+        if (words is None or len(words) != 3 or scores is None or len(scores) != 3
+                or not .93 <= float(scores[0]) <= 1 or not all(.98 <= float(s) <= 1 for s in scores[1:])
+                or not re.fullmatch("罪人希斯克利夫以“优[“”]的结果完成了工作。", words[0])
+                or tuple(words[1:]) != ("离开收容单元的罪人胸前，多了一台会发出与收容单元内部类似的杂", "音的对讲机。")
+                or boxes.shape != (3, 4, 2) or not np.isfinite(boxes).all()):
+            return False
+        bounds = np.column_stack((boxes.min(axis=1), boxes.max(axis=1)))
+        if np.max(np.abs(bounds - [[24, 30, 652, 72], [25, 79, 1049, 115], [26, 126, 208, 162]])) > 10:
+            return False
+        # The up arrow touched 14 in the full panel (.832). Require both
+        # numbers separately without the arrow, on every frame.
+        threshold = cv2.threshold(pixels[785:913, 1500:1647], 61, 255, cv2.THRESH_BINARY)[1]
+        for patch, expected in (
+            (pixels[325:488, 1510:2210], ("高级定制", "红派裁缝之王希斯克利夫")),
+            (threshold, ("14",)), (pixels[783:912, 2030:2206], ("15",)),
+        ):
+            row = ocr.run(patch)
+            if (tuple(row.txts or ()) != expected or len(row.scores or ()) != len(expected)
+                    or not all(.98 <= float(s) <= 1 for s in row.scores)):
+                return False
+        return True
+
     @classmethod
-    def rabbit_story_unchanged(cls, before: Image.Image, first: Image.Image, second: Image.Image,
-                               first_clock: int, second_clock: int, *, prior_roll: tuple | None = None) -> bool:
-        """The complete rabbit ending was already printed before the roll input. Never authorize another click."""
+    def roll_ending_unchanged(cls, before: Image.Image, first: Image.Image, second: Image.Image,
+                              first_clock: int, second_clock: int, *, threshold: str,
+                              prior_roll: tuple | None = None) -> bool:
+        """A complete ending was already printed before the roll input. Never authorize another click."""
         from module.ocr import ocr
 
         frames = (before, first, second)
@@ -721,8 +768,10 @@ class EventHandling:
         # (11 vs 13/16) and the entire ending remained for 2.29–13.32 REC seconds.
         try:
             start = cls.completed_roll(before)
-            if (not start or start[:2] not in (("11", "13"), ("11", "16"))
+            if (not start or start[0] != threshold or start[:2] not in (("11", "13"), ("11", "16"), ("14", "15"))
                     or type(start[2]) is not int or not 200 <= first_clock - start[2] <= 1500):
+                return False
+            if threshold == "14" and start[3] is not True:
                 return False
             # The accepted pair can flash on its first frame only. Keep the
             # later frame as the text reference and never advance the same page.
@@ -739,6 +788,10 @@ class EventHandling:
                 if not cls._lit_question_card(pixels, 1) or pixels[1230:1345, 2090:2430].max() > 60:
                     return False
                 story = ocr.run(pixels[645:876, 129:1313])
+                if threshold == "14":
+                    if not cls._intercom_ending(pixels, story):
+                        return False
+                    continue
                 if (not story.txts or not story.scores or len(story.txts) != 1 or len(story.scores) != 1
                         or story.txts[0] not in cls.RABBIT_ENDINGS or not .90 <= float(story.scores[0]) <= 1):
                     return False
@@ -1203,6 +1256,8 @@ class EventHandling:
         if previous[1] in {"teaching_story", "chicken_debate"}:
             return (len(previous) == len(current) == 4 and (previous[3] or current[3])
                     and cls._recording_changed(before, after))
+        if previous[:2] == cls.INTERCOM_QUESTION:
+            return type(before) is int and type(after) is int and 0 < after - before <= 300
         if type(before) is int and type(after) is int:
             return after > before
         return (previous[:2] in (("让谁去交谈？", "忧郁/傲慢有利"), cls.TEACHING_QUESTION, cls.HUNTER_QUESTION,

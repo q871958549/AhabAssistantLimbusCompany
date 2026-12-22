@@ -2253,7 +2253,7 @@ class Mirror:
         """Return a page hint on a moving intro. This passive wait never sends input."""
         # One bounded wait per stage. The slowest observed REC advanced about
         # 0.14 seconds per real second. Leave early when the panel changes.
-        rabbit_probe = None
+        ending_probe = None
         for step in range(36):
             auto.sleep(1.5)
             if auto.take_screenshot() is None:
@@ -2278,14 +2278,14 @@ class Mirror:
                     return
                 # Reuse the first two passive clock samples. A stationary
                 # ending can stop this wait only, never count as a new page.
-                if (result and story and story[1] == "11" and step in (2, 5)
+                if (result and story and story[1] in ("11", "14") and step in (2, 5)
                         and not auto.find_element("event/choices_assets.png", model="clam")):
                     if step == 2:
-                        rabbit_probe = auto.screenshot
-                    elif rabbit_probe is not None and event_handling.rabbit_story_unchanged(
-                            story[0], rabbit_probe, auto.screenshot, clock, new_clock,
+                        ending_probe = auto.screenshot
+                    elif ending_probe is not None and event_handling.roll_ending_unchanged(
+                            story[0], ending_probe, auto.screenshot, clock, new_clock, threshold=story[1],
                             prior_roll=story[2] if len(story) == 3 else None):
-                        log.info("兔子判定结尾未变，结束被动等待，交回常规识别")
+                        log.info("已核实判定结尾未变，结束被动等待，交回常规识别")
                         return
                 # A question can appear while REC keeps moving. Reuse at most
                 # three clock samples instead of waiting out all 36 captures.
