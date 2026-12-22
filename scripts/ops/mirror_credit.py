@@ -240,14 +240,19 @@ def _opening_run(run, summary, earlier, window):
     return run
 
 
-def push_clear_candidate(summary):
-    """A paid final floor may be checked against a receipt, never treated as a balance."""
+def push_clear_candidate(summary: dict) -> bool:
+    """Only an eligible paid push above the farming floor can lead to another entrance."""
+    return _paid_push_candidate(summary) and summary["modules_after"] >= 10
+
+
+def _paid_push_candidate(summary: dict) -> bool:
+    """Separate the conditions at entry from the balance required to keep playing."""
     before, after = summary.get("modules_before"), summary.get("modules_after")
     entry, paid = summary.get("entry_starlight"), summary.get("starlight_after")
     return (push_matches(summary)
             and summary.get("starlight_preset") == "full_3" and summary.get("max_floor") == 15
             and summary.get("outcome") == "completed" and not summary.get("error_detail")
-            and type(before) is int and type(after) is int and after >= 10 and before - after == 5
+            and type(before) is int and type(after) is int and before >= 10 and before - after == 5
             and type(entry) is int and entry >= 1100
             and (paid is None or (type(paid) is int and paid >= max(30, entry - 930))))
 
@@ -922,6 +927,27 @@ def confirmed_push_clear(run, summary, session_start):
     """Require the same session's 15F receipt and lobby debit before probing an empty entrance."""
     if not session_start or not push_clear_candidate(summary):
         return False
+    return _push_receipt(run, summary, session_start)
+
+
+def archived_push_clear(run: Path, summary: dict, window: dict) -> bool:
+    """Historical measurement only. A receipt never grants permission to resume."""
+    if (not _paid_push_candidate(summary) or summary.get("manual_settlement")
+            or summary.get("early_settlement")):
+        return False
+    start, end = window.get("start"), window.get("end")
+    crash = window.get("crash_at")
+    if (type(start) not in (int, float) or type(end) not in (int, float)
+            or not 0 < start < end < float("inf")):
+        return False
+    if crash is not None:
+        if type(crash) not in (int, float) or not start < crash < float("inf"):
+            return False
+        end = min(end, crash)
+    return _push_receipt(run, summary, start, end)
+
+
+def _push_receipt(run: Path, summary: dict, session_start: float, session_end: float | None = None) -> bool:
     try:
         paid = summary.get("starlight_after")
         report, progress = run / "cycle_summary.json", run / "last_progress.json"
@@ -933,6 +959,7 @@ def confirmed_push_clear(run, summary, session_start):
         fingerprints = [_digest(p) for p in paths]
         beat = read_json(progress)
         if (read_json(report) != summary or beat.get("floor") != 15
+                or (session_end is not None and lobby.stat().st_mtime > session_end)
                 or beat.get("modules_before") != summary["modules_before"]
                 or not (session_start <= beat["started_at"] <= beat["last_progress_at"]
                         <= progress.stat().st_mtime <= receipt.stat().st_mtime

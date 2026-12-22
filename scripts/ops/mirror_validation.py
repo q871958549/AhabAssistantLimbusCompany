@@ -17,7 +17,12 @@ from PIL import Image
 
 from module.expert.battle_telemetry import iter_battles
 from scripts.ops.game_runtime import BACKUPS, LOG_BYTES, STATE
-from scripts.ops.mirror_credit import farm_debit_candidate, verified_debit_interval, verified_farm_interval
+from scripts.ops.mirror_credit import (
+    archived_push_clear,
+    farm_debit_candidate,
+    verified_debit_interval,
+    verified_farm_interval,
+)
 from scripts.ops.mirror_report import settlement_timing, turn_evidence
 from scripts.ops.mirror_state import read_json, write_json
 from scripts.ops.watchdog_mirror import ROOT, scan_procs
@@ -404,10 +409,17 @@ def compare(ops, windows, *, save_credit=False, history_path=None):
             and isinstance(s.get("modules_after"), int)
             and (s.get("modules_before") or 0) > s["modules_after"]
         ):
-            b["settlements"] += 1
-            b["resumed_settlements"] += int(resumed)
             if timing := settlement_timing(run, s, h):
                 b.setdefault("settlement_timings", {})[run.name] = timing
+            # Preserve the measured return time even when the reward is unresolved.
+            # A resumed clear can prove the reward but cannot supply full-run time.
+            if key[1] == "endless_15f" and key[3] == 15:
+                if starts[launch_order(path)] != 1 or not archived_push_clear(run, s, w):
+                    b.setdefault("unverified_pushes", []).append(run.name)
+                    continue
+                b.setdefault("verified_push_receipts", []).append(run.name)
+            b["settlements"] += 1
+            b["resumed_settlements"] += int(resumed)
             target = {"farm_hard": 5, "farm_normal": 5, "endless_15f": 15}.get(s.get("mode"))
             if target and s.get("max_floor") == target:
                 b["full_clears"] += 1

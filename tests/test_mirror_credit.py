@@ -1513,3 +1513,68 @@ def test_farm_report_separates_only_a_verified_badge_from_three_digits(tmp_path,
     assert credit._report_opening(path, screen, amount) is (case == "ok")
     if case == "ok":
         assert len(set(widths)) == 2
+
+
+@pytest.mark.parametrize("issue", [
+    "ok", "tail", "low", "too_low", "missing", "late", "crash", "debit", "wrong_team", "foreign",
+    "manual", "early", "partial", "moved", "interrupted", "changed", "duplicate", "corrupt", "no_lobby",
+])
+def test_push_validation_does_not_infer_a_clear_from_a_module_drop(tmp_path, monkeypatch, issue):
+    run = tmp_path / "mirror_loop" / "run_20261222_120000"
+    before = 14 if issue == "low" else 9 if issue == "too_low" else 67
+    after = before - (4 if issue == "debit" else 5)
+    summary = dict(mode="endless_15f", team=3, formation_number=2 if issue == "wrong_team" else 3,
+                   gift_systems=["charge", "tremor"], starlight_preset="full_3", max_floor=15, elapsed_sec=300,
+                   start_floor=15 if issue == "tail" else 0, modules_before=before, modules_after=after,
+                   entry_starlight=1159, outcome="completed", battle_events=[dict(floor=15, elapsed_sec=200)])
+    if issue == "manual":
+        summary["manual_settlement"] = True
+    if issue == "early":
+        summary["early_settlement"] = True
+    if issue == "interrupted":
+        summary["outcome"] = "stuck_battle_timeout"
+    report, heartbeat = run / "cycle_summary.json", run / "last_progress.json"
+    receipt, lobby = run / "reward_pending_total.png", run / "lobby_after.png"
+    write_json(report, summary)
+    write_json(heartbeat, dict(started_at=100, last_progress_at=380, modules_before=before, floor=15))
+    receipt.write_bytes(b"reward")
+    lobby.write_bytes(b"home")
+    for path, instant in ((heartbeat,381), (receipt,385), (lobby,399), (report,400)):
+        os.utime(path,(instant,instant))
+    if issue == "duplicate":
+        write_json(tmp_path / "farm_20261222_120000" / "cycle_summary.json", dict(outcome="running"))
+    if issue == "missing":
+        receipt.unlink()
+    if issue == "no_lobby":
+        lobby.unlink()
+    window = dict(start=50, end=395 if issue == "late" else 500, renderer="Direct3D 11")
+    if issue == "crash":
+        window["crash_at"] = 397
+
+    def read(path):
+        if issue == "corrupt":
+            raise OSError("no readable pixels")
+        if path == receipt:
+            return _screen([("探索完成",474,257), ("获得奖励",1281,503), ("确认",1311,944),
+                            ("总进度",474,974), ("98%" if issue == "partial" else "100%",470,1075),
+                            ("14层[EXTREME]" if issue == "foreign" else "15层[EXTREME]",471,843)])
+        assert path == lobby
+        if issue == "changed":
+            receipt.write_bytes(b"stale")
+        return _screen([(str(after + int(issue=="moved")),922,1282), ("驾驶席",1963,1311)])
+
+    monkeypatch.setattr(credit, "_ocr", read)
+    group, = validation.compare(tmp_path, [window])
+    verified = issue in {"ok", "tail", "low"}
+    assert group["full_clears"] == group["settlements"] == int(verified)
+    assert group["full_clear_sec"] == ([300] if issue in {"ok", "low"} else [])
+    assert group["resumed_settlements"] == int(issue == "tail")
+    assert group.get("unverified_pushes", []) == ([] if verified or issue=="interrupted" else [run.name])
+    assert group.get("verified_push_receipts", []) == ([run.name] if verified else [])
+    if issue == "low":
+        # A legitimate last payment does not permit another farming run.
+        assert not credit.push_clear_candidate(summary)
+        assert not credit.confirmed_push_clear(run,summary,50)
+    if issue == "ok":
+        assert credit.confirmed_push_clear(run,summary,50)
+    assert read_json(report) == summary
