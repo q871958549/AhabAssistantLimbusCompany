@@ -1456,6 +1456,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
         m.expert_advisor.dual_farm = True
         profile["farm_policy"] = "dual-v3"
     m.expert_advisor.hollow_farm = hollow
+    m.expert_advisor.noir_push = team_num == 3 and m.endless_mode and not hollow
     m.managed_formation = not hollow
     if not hollow and m.shop.second_system and m.shop.second_system_setting == 1:
         m.expert_advisor.secondary_archetype = m.shop.second_system_select

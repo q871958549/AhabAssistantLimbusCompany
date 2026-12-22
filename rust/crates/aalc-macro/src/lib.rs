@@ -47,6 +47,7 @@ mod tests {
         let req = TrialDecisionRequest {
             secondary_archetype: None,
             hollow_farm: false,
+            noir_push: false,
             floor: 13,
             archetype: Archetype::Poise,
             owned_gifts: vec![],

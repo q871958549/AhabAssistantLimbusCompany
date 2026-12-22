@@ -167,6 +167,7 @@ class MirrorExpertAdvisor:
         self._engine = engine
         self._engine_failed = False
         self.dual_farm = False
+        self.noir_push = False
         self.proven_reruns: set[tuple[int, str]] = set()
         self._recorder = recorder
         self.decision_ledger = None
@@ -294,6 +295,9 @@ class MirrorExpertAdvisor:
                 for idx, card in enumerate(cards)
             ],
         }
+        if (self.noir_push and self.hard_mode and not self.dual_farm and not self.hollow_farm
+                and (self.archetype, self.secondary_archetype) == ("charge", "tremor")):
+            request["noir_push"] = True
         # Avoid making a card with a truncated description look safer than a
         # neighbor whose risk could be reconstructed. Score the whole board alike.
         choices = request["choices"]

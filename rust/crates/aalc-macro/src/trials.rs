@@ -23,6 +23,8 @@ pub struct TrialDecisionRequest {
     #[serde(default)]
     pub hollow_farm: bool,
     #[serde(default)]
+    pub noir_push: bool,
+    #[serde(default)]
     pub owned_gifts: Vec<String>,
     #[serde(default)]
     pub ledger: TrialLedger,
@@ -106,9 +108,24 @@ pub fn evaluate_trial_choices(req: &TrialDecisionRequest, kb: &KnowledgeBase) ->
                 } else {
                     tier
                 };
-                gift_value = f64::from(valued_tier) * 8.0
-                    + meta.clash_power_bonus * 16.0
-                    + meta.damage_bonus * 6.0;
+                gift_value = f64::from(valued_tier) * 8.0;
+                // The managed Noir seven have no Sinking attacks. The trap
+                // excludes E.G.O and its two-coin bonus still needs Sinking.
+                // Retain material value and evaluate the enemy modifier in full.
+                if req.noir_push
+                    && !req.hollow_farm
+                    && req.archetype == Archetype::Charge
+                    && req.secondary_archetype == Some(Archetype::Tremor)
+                    && (power_risk || off_team_attack)
+                    && meta.archetype == Archetype::Sinking
+                    && matches!(meta.id, 9122 | 19122 | 29122)
+                    && meta.name.trim_end_matches('+') == "古木陷阱"
+                {
+                    tags.push("黑派首发缺少沉沦攻击，仅计材料价值");
+                } else {
+                    gift_value += meta.clash_power_bonus * 16.0;
+                    gift_value += meta.damage_bonus * 6.0;
+                }
                 if meta.archetype == req.archetype {
                     gift_value += 16.0;
                     tags.push("本体系契合");
@@ -205,6 +222,7 @@ mod tests {
             archetype: Archetype::Bleed,
             secondary_archetype: Some(Archetype::Charge),
             hollow_farm: false,
+            noir_push: false,
             owned_gifts: Vec::new(),
             ledger: TrialLedger::default(),
             choices: vec![
