@@ -267,3 +267,144 @@ def test_child_does_not_reenter_or_click_the_previous_challenge(tmp_path, monkey
         assert recovery.restore_advisor(advisor, run, out, record)
         assert advisor.owned_gifts == ["震颤耦合"] and advisor.trial_ledger == {"base_power": 1}
         assert not advisor.current_pack_name
+
+
+def _pack_review_pair(root, monkeypatch):
+    import os
+
+    from scripts.ops import mirror_pack_cutoff as check
+
+    prior, saved, beat, _ = _stop(root)
+    saved["battle_events"][0].update(elapsed_sec=504.57, battle_restarts=0)
+    saved["battle_total_time"] = 504.57
+    receipt = _verify(prior, saved, beat)
+    run = prior.parent / "run_20261223_030049"
+    run.mkdir()
+    stop = saved["interrupted_at"]
+    for i, name in enumerate(("recover_initial.png", "resume_before.png")):
+        page = _screen(run / name)
+        os.utime(run / name, (stop+100+i,)*2)
+    monkeypatch.setattr(check.probe, "_run_ocr_on_image", lambda *_a, **_kw: page["ocr_items"])
+    monkeypatch.setattr(check.probe, "classify_screen", lambda _: {"scene": "mirror_map", "danger_flags": []})
+    receipt.update(resumed_scene="theme_pack", confirmed_at=stop+102, gap_sec=117., recovery_sec=102.)
+    summary = dict(saved, start_floor=15, max_floor=15, opening_cost=0, outcome="stuck_battle_timeout",
+                   advisor_source=prior.name, recovery=receipt, battle_total_time=420.97,
+                   battle_events=[dict(floor=15, elapsed_sec=420.97, stalled=False, battle_restarts=0)])
+    write_json(run / "recovery.json", receipt)
+    write_json(run / "cycle_summary.json", summary)
+    write_json(run / "last_progress.json", dict(modules_before=50, started_at=stop+103, floor=15))
+    write_json(run / "floor_decisions.json", dict(run=run.name, version=1, floors=[
+        dict(floor=15, packs=[dict(candidate="绽放的绿林", left=3, refresh=False)],
+             pack_exit=dict(title="绽放的绿林", left_screen=True), shops=[], routes=[])]))
+    return run, summary, prior
+
+
+def test_review_connects_the_actual_opening_but_never_grants_a_clear(tmp_path, monkeypatch):
+    from scripts.ops import mirror_report as report
+
+    run, summary, prior = _pack_review_pair(tmp_path, monkeypatch)
+    earlier, reloads = report._review_history(run, summary)
+    assert not reloads and len(earlier) == 1
+    source, timing = earlier[0]
+    assert source == prior and timing == {"floor": 15, "pack_left": 3, "recovery_sec": 102.}
+    review = report.review_cycle(run, summary)
+    assert review["before_recovery"][0]["pack_stop"] == timing
+    linked = review["linked_evidence"]
+    assert linked["segments"] == 2 and linked["battle_samples"] == 2 and linked["battle_sample_sec"] == 925.54
+    assert linked["restarts"] == 0 and review["outcome"] == "stuck_battle_timeout"
+    assert "observed_window_sec" not in linked
+    assert review["battle_sample_sec"] == 420.97
+    assert any("选包" in text and "3/5" in text for text in review["review"])
+    assert not any("事件超时" in text or "跨段重试" in text for text in review["review"])
+    assert report.review_cycle(run, summary, reuse=True) == review
+    (run / "recover_initial.png").unlink()
+    remaining = report.review_cycle(run, summary, reuse=True)
+    assert not remaining.get("before_recovery") and not remaining.get("linked_evidence")
+
+
+@pytest.mark.parametrize("bad", [
+    "source", "team", "modules", "stars", "charge", "first", "receipt", "gap", "stale", "later", "marker",
+    "duplicate", "switched", "symlink", "bad_time", "corrupted", "wrong_title", "wrong_refresh", "candidate",
+    "candidate_seen", "elapsed", "missing", "prior_changed", "missing_progress", "wrong_launch", "claim",
+])
+def test_pack_review_rejects_inconsistent_history(monkeypatch, tmp_path, bad):
+    import os
+
+    from scripts.ops import mirror_pack_cutoff as check
+    from scripts.ops import mirror_report as report
+
+    run, summary, prior = _pack_review_pair(tmp_path, monkeypatch)
+    info = summary["recovery"]
+    edits = {"source": dict(advisor_source="run_20261222_231800"), "team": dict(team=2),
+             "modules": dict(modules_before=40), "stars": dict(entry_starlight=1130), "charge": dict(opening_cost=930),
+             "first": dict(start_floor=14)}
+    summary.update(edits.get(bad, {}))
+    if bad == "receipt":
+        info["attempt"] = 2
+    if bad == "gap":
+        info["gap_sec"] += 1
+    if bad == "marker":
+        info["last_scene"] = "theme_pack"
+    if bad == "candidate_seen":
+        info["confirmed_pack"] = "血腥味"
+    if bad == "stale":
+        info["confirmed_at"] += 2000
+    if bad == "elapsed":
+        info["recovery_sec"] = -1
+    write_json(run / "cycle_summary.json", summary)
+    write_json(run / "recovery.json", info)
+    if bad == "later":
+        (run.parent/"run_20261223_020200").mkdir()
+    initial = run / "recover_initial.png"
+    if bad == "duplicate":
+        initial.unlink()
+        os.link(run / "resume_before.png", initial)
+    if bad == "switched":
+        Image.new("L", (2560,1440), 120).save(initial)
+        os.utime(initial, (info["confirmed_at"]-2,)*2)
+    if bad == "symlink":
+        initial.symlink_to(initial.rename(run/"other.png"))
+    if bad == "bad_time":
+        os.utime(initial, (info["confirmed_at"]+5,)*2)
+    if bad == "corrupted":
+        initial.write_bytes(b"not an image")
+        os.utime(initial, (info["confirmed_at"]-2,)*2)
+    if bad in ("wrong_title", "wrong_refresh"):
+        items = _screen(tmp_path/"bad.png", "title" if bad == "wrong_title" else "left")["ocr_items"]
+        monkeypatch.setattr(check.probe, "_run_ocr_on_image", lambda *_a, **_kw: items)
+    if bad == "candidate":
+        doc = recovery.read_json(run/"floor_decisions.json")
+        doc["floors"][0]["packs"][0]["left"] = 5
+        write_json(run/"floor_decisions.json", doc)
+    if bad == "missing":
+        (run / "recovery.json").unlink()
+    if bad == "prior_changed":
+        (prior / "floor_decisions.json").unlink()
+    if bad == "missing_progress":
+        (run / "last_progress.json").unlink()
+    if bad == "wrong_launch":
+        write_json(run/"last_progress.json", dict(modules_before=55, started_at=info["confirmed_at"]+1, floor=15))
+    if bad == "claim":
+        saved = recovery.read_json(prior/"cycle_summary.json")
+        saved["modules_consumed"] = 5
+        write_json(prior/"cycle_summary.json", saved)
+    assert report._review_history(run, summary) == ([], [])
+
+
+@pytest.mark.parametrize("gift", ["震颤耦合", "翻新的商品", ""])
+def test_pack_report_keeps_the_confirmed_tremor_gift_once_in_its_original_visit(tmp_path, monkeypatch, gift):
+    from scripts.ops import mirror_report as report
+
+    run, summary, prior = _pack_review_pair(tmp_path, monkeypatch)
+    book = recovery.read_json(prior/"floor_decisions.json")
+    shop = dict(entry=300, exit=300, returned=True, unconfirmed=0, debits=[],
+                fusion_prompts=[dict(method="system", recipe="tremor_hard_1.png", gift=gift)])
+    book["floors"].insert(0, dict(floor=8, packs=[], routes=[], shops=[shop]))
+    write_json(prior/"floor_decisions.json", book)
+    original = recovery.read_json(prior/"cycle_summary.json")
+    original["floor_decisions"] = compact_decisions(prior)
+    write_json(prior/"cycle_summary.json", original)
+    results = report.review_cycle(run, summary)
+    assert results["core_gifts"]["震颤耦合"] == dict(seen=True, unseen=[], receipts=0)
+    expected = [dict(run=prior.name, floor=8, visit=1)] if gift == "震颤耦合" else []
+    assert results["linked_evidence"]["core_receipts"]["震颤耦合"] == expected

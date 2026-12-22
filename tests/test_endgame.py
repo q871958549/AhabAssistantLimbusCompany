@@ -287,3 +287,21 @@ def test_verify_critical_teens_requires_two_independent_reads(monkeypatch, case)
 
     monkeypatch.setattr(eb, "ocr", SimpleNamespace(run=raw))
     assert eb._confirm_hp_drop(frame, col, hp, .5 if case=="scaled" else 1., marker) == (case in ("ok","low"))
+
+
+def test_middle_wave_needs_actual_front_bar_and_matched_plus_two_turn():
+    from scripts.ops.mirror_endurance import wave_review
+
+    def row(turn, n, attempt=0):
+        return dict(_board(turn, n, attempt=attempt), marker=[2, 3, turn])
+
+    first = row(6, 7)
+    first.pop("front_hp")
+    start = row(7, 7)
+    end = row(9, 6)
+    rows = [first, start, row(8, 6), end, dict(end, attempt=1)]
+    data = wave_review([dict(floor=15, battle_restarts=1, clash_observations=rows)])["2/3"]["frontline"]
+    assert data[0] == dict(first_turn=7, attempt=1, entry_hp=[120]*7, after_two_hp=[120]*6)
+    assert data[1] == dict(first_turn=9, attempt=2, entry_hp=[120]*6)
+    assert "frontline" not in wave_review([dict(floor=15, clash_observations=[first])])["2/3"]
+    assert "frontline" not in wave_review([dict(floor=15, clash_observations=[_board(1, 7)])])["1/2"]

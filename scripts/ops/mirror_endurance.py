@@ -301,7 +301,9 @@ def wave_review(events: list[dict]) -> dict:
                 still_bad=0, unknown=0, heal_target=0, heal_miss=0, lowest_fielded=None, min_hp=None, cover={}))
             count_followup(part, r, rows[idx+1] if idx+1 < len(rows) else None)
             hp = checked_health(r)
-            if hp and mark[0] == mark[1] and mark[1] >= 2:
+            # A three-wave finale can lose the front line in wave two.
+            # Use only a verified portrait bar in the same wave and attempt.
+            if hp and 2 <= mark[0] <= mark[1] <= 10:
                 samples = part.setdefault("frontline", [])
                 attempt = key[0] + 1
                 if not samples or samples[-1]["attempt"] != attempt:

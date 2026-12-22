@@ -431,6 +431,10 @@ def analyze(summary: dict, decisions: list[dict], *, settlement: dict | None = N
             from module.expert.gift_routes import RERUN_PAIRS
 
             seen = set(summary.get("owned_gifts") or [])
+            # The system recipe image is not an ingredient list or a success receipt.
+            # Only the named result can be credited to the original shop.
+            tremor = "震颤耦合"
+            cores[tremor] = dict(seen=tremor in seen, unseen=[] if tremor in seen else [tremor])
             for name in ("永动伺服电机", "怀表：Type E"):
                 cores[name] = dict(seen=name in seen, unseen=[] if name in seen else
                                    [part for part in RERUN_PAIRS[name] if part not in seen])
@@ -841,7 +845,11 @@ def _review_history(run, summary):
             if not prior or prior.is_symlink():
                 break
             receipt = summary["recovery"]
-            if receipt.get("fusion_stop") is True:
+            if receipt.get("resumed_scene") == "theme_pack":
+                from scripts.ops.mirror_pack_cutoff import review_handoff
+
+                timing = review_handoff(run, summary, prior)
+            elif receipt.get("fusion_stop") is True:
                 link = fusion_history(run, summary)
                 if not link:
                     break
@@ -1112,6 +1120,11 @@ def review_cycle(run_dir: Path, summary: dict, *, reuse: bool = False) -> dict:
                             message += (f"合成暂停画面至续接 {timing['fusion_pause_sec']} 秒，"
                                         f"原店经费 {timing['paid_balance']}，不重复统计扣款。")
                         report["review"].append(message)
+                    elif timing and "pack_left" in timing:
+                        part["pack_stop"] = timing
+                        report["review"].append(
+                            f"十四层苦难已确认，十五层选包中断 {timing['recovery_sec']:.2f} 秒后接回，"
+                            f"剩余刷新 {timing['pack_left']}/5。中断期间不计战斗或战败重试。")
                     elif timing and "pack" in timing:
                         part["battle_stop"] = timing
                     elif timing:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import time
+from functools import lru_cache
 from pathlib import Path
 
 from PIL import Image, ImageChops
@@ -121,3 +122,66 @@ def verify(source: Path, info: dict, screen: dict, display: str) -> bool:
             return same_panel(original, image) and recovery.current_game_start() == game
     except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, recovery.RecoveryDenied):
         return False
+
+
+@lru_cache(maxsize=4)
+def _archived_header(path: Path, left: int, stamp: tuple[int, ...]) -> bool:
+    """Cache only the OCR of an unchanged archive. The two independent landing frames are checked afresh."""
+    from scripts.ops.mirror_credit import _ocr
+
+    items, size = _ocr(path)
+    screen = dict(probe.classify_screen(items), ocr_items=items, ocr_total=len(items), image_size=list(size))
+    return _header(screen, left)
+
+
+def review_handoff(run: Path, summary: dict, prior: Path) -> dict | None:
+    """Join the F14 reward and F15 pack for reporting only. Never authorize a retry, payment or clear."""
+    from scripts.ops import mirror_recovery as recovery
+
+    try:
+        if (prior.parent != run.parent or run.is_symlink() or recovery._previous_run(run) != prior
+                or summary.get("advisor_source") != prior.name or not push_matches(summary, exact=True)
+                or summary.get("start_floor") != 15 or summary.get("starlight_preset") != "full_3"
+                or summary.get("opening_cost") != 0 or summary.get("trial_sources")
+                or any((run / name).is_symlink() for name in ("cycle_summary.json", "last_progress.json",
+                                                              "recovery.json", "floor_decisions.json"))):
+            return None
+        info = summary["recovery"]
+        expected = recovery.checkpoint(prior, "endless_15f", 3, "full_3")
+        left = expected["pack_left"]
+        beat = read_json(run / "last_progress.json")
+        stop, progress, confirmed = expected["interrupted_at"], expected["last_progress_at"], info["confirmed_at"]
+        delay = round(confirmed-stop, 2)
+        if (info != read_json(run / "recovery.json") or info != dict(
+                expected, confirmed_at=confirmed, resumed_scene="theme_pack",
+                gap_sec=round(confirmed-progress, 2), recovery_sec=delay)
+                or any(summary[k] != expected[k] for k in ("team", "entry_starlight", "modules_before"))
+                or beat["modules_before"] != expected["modules_before"] or beat["floor"] != 15
+                or not 0 <= confirmed-stop <= 1800 or not 0 <= beat["started_at"]-confirmed <= 30):
+            return None
+        saved = read_json(prior / "cycle_summary.json")
+        record = read_json(run / "floor_decisions.json")
+        if (saved.get("modules_consumed") is not None or record.get("version") != 1
+                or record.get("run") != run.name or len(record["floors"]) != 1
+                or record["floors"][0]["floor"] != 15 or record["floors"][0]["packs"][0]["left"] != left):
+            return None
+        reference = prior / "unverified_after.png"
+        initial, landing = run / "recover_initial.png", run / "resume_before.png"
+        files = (reference, initial, landing)
+        if any(p.is_symlink() or not p.is_file() for p in files):
+            return None
+        original, first, last = [p.stat() for p in files]
+        if (len({(s.st_dev, s.st_ino) for s in (original, first, last)}) != 3
+                or not stop <= original.st_mtime <= first.st_mtime <= last.st_mtime <= confirmed
+                or confirmed-first.st_mtime > 30):
+            return None
+        for path in (initial, landing):
+            with Image.open(path) as frame:
+                if not same_panel(reference, frame):
+                    return None
+        stamp = (original.st_dev, original.st_ino, original.st_size, original.st_mtime_ns, original.st_ctime_ns)
+        if _archived_header(reference, left, stamp):
+            return dict(floor=15, pack_left=left, recovery_sec=delay)
+    except (recovery.RecoveryDenied, OSError, KeyError, ValueError, TypeError, IndexError, AttributeError, RuntimeError):
+        return None
+    return None
