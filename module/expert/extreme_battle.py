@@ -1044,10 +1044,30 @@ def _confirm_one_hp(frame, col, scale, marker):
                 and _read_wave_turn(fresh, scale) == marker and _one_hp_glyph(fresh, cx, scale))
 
 
+def _critical_pair(frame, cx, hp):
+    """The F15 3/3 board showed 10 HP. Check both orange components and the unmasked crop."""
+    mask = _paired_hp_digits(frame, cx, 1.)
+    if mask is None:
+        return False
+    try:
+        enlarged = cv2.resize(mask, (126, 104), interpolation=cv2.INTER_CUBIC)
+        if _default_ocr_text(cv2.cvtColor(enlarged, cv2.COLOR_GRAY2BGR)).strip() != str(hp):
+            return False
+        crop = frame[1361:1406, round(cx-58):round(cx-10)]
+        raw = ocr.run(cv2.resize(crop, None, fx=4, fy=4, interpolation=cv2.INTER_CUBIC))
+        return (tuple(raw.txts or ()) == (str(hp),) and len(raw.scores) == 1
+                and .98 <= float(raw.scores[0]) <= 1)
+    except (ValueError, TypeError, RuntimeError, AttributeError, cv2.error):
+        return False
+
+
 def _confirm_hp_drop(frame: np.ndarray, col: dict[str, Any], hp: int, scale: float,
                      marker: tuple[str, str]) -> bool:
     """Recheck a sudden drop on a second selection frame before waiting another turn."""
-    if not (15 <= hp <= 25 and all(marker) and col.get("is_portrait") and not col.get("paired_hp_only")):
+    if not (10 <= hp <= 25 and all(marker) and col.get("is_portrait") and not col.get("paired_hp_only")):
+        return False
+    if hp < 15 and (marker[0] not in ("2/2", "3/3") or scale != 1. or col.get("bar_adjusted")
+                    or frame.shape != (1440, 2560, 3) or _read_wave_turn(frame, scale) != marker):
         return False
     # Only the standard seven-person bar, with no bonus actions. Verify the
     # exact portrait position before reading the orange glyphs separately.
@@ -1060,6 +1080,12 @@ def _confirm_hp_drop(frame: np.ndarray, col: dict[str, Any], hp: int, scale: flo
     if (check is None or check is frame or check.shape != frame.shape or _fielded_bar(check) != (7, 7)
             or _detect_orange_gear_center(check, scale) is None or _read_wave_turn(check, scale) != marker):
         return False
+    if hp < 15:
+        x = col["cx"]
+        if np.shares_memory(frame, check):
+            return False
+        moved = _portrait_moves(_portrait_samples(frame, [col]), _portrait_samples(check, [col]))
+        return moved.get(x) == x and _critical_pair(frame, x, hp) and _critical_pair(check, x, hp)
     paired = _read_paired_vitals(check, cx, scale)
     return paired is not None and paired[0] == hp
 
@@ -4332,7 +4358,7 @@ def run_extreme_battle(
                     low_hp_confirm_streak[k] = low_hp_confirm_streak.get(k, 0) + 1
                 streak = low_hp_confirm_streak[k]
                 if streak < 2:
-                    if (num_cols == 7 and not submit_failed_streak
+                    if (num_cols == 7 and not submit_failed_streak and (summary.floor == 15 or raw_hp >= 15)
                             and _confirm_hp_drop(frame, col_dict, raw_hp, scale, (wave_str, game_turn_str))):
                         low_hp_confirm_streak[k] = 0
                         last_valid_col_hp[k] = raw_hp

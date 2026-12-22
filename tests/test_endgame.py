@@ -258,3 +258,32 @@ def test_final_wave_tracks_hp_at_entry_and_two_turns_later_across_handoffs():
     assert data[0]["first_turn"] == 15 and data[0]["entry_hp"] == entry["front_hp"]
     assert "after_two_hp" not in data[0] and data[1]["after_two_hp"] == [120]*3
     assert "after_two_hp" not in wave_review([dict(b, clash_observations=[entry, _board(18, 3, wave=2)])])["2/2"]["frontline"][0]
+
+
+@pytest.mark.parametrize("case", ["ok","low","one_digit","read_error","wrong_wave","other_turn","no_badge",
+                                  "other_owner","adjusted","bad_mask","scaled","extra","unknown","stale","weak"])
+def test_verify_critical_teens_requires_two_independent_reads(monkeypatch, case):
+    from module.expert import extreme_battle as eb
+
+    frame = np.zeros((1440, 2560, 3), np.uint8)
+    fresh = frame.view() if case=="stale" else frame.copy()
+    col = dict(col_idx=0, cx=720.1, is_portrait=True, bar_adjusted=case=="adjusted")
+    marker = ("1/3" if case=="wrong_wave" else "3/3", "23")
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **kw: fresh)
+    monkeypatch.setattr(eb, "_fielded_bar", lambda f: (7,8) if case=="extra" else (7,7))
+    monkeypatch.setattr(eb, "_detect_orange_gear_center", lambda *a: (1858, 1130))
+    monkeypatch.setattr(eb, "_read_wave_turn", lambda f,s: ("3/3", "24") if f is fresh and case=="other_turn" else marker)
+    monkeypatch.setattr(eb, "_portrait_samples", lambda *_: {720.1: frame})
+    monkeypatch.setattr(eb, "_portrait_moves", lambda *_: {} if case=="other_owner" else {720.1:720.1})
+    mask = np.zeros((52,63), np.uint8)
+    monkeypatch.setattr(eb, "_paired_hp_digits", lambda *_: None if case=="no_badge" else mask)
+    hp = 14 if case=="low" else 9 if case=="one_digit" else 10
+    monkeypatch.setattr(eb, "_default_ocr_text", lambda f: "18" if case=="bad_mask" else str(hp))
+
+    def raw(crop):
+        if case=="read_error":
+            raise RuntimeError("OCR unavailable")
+        return SimpleNamespace(txts=("1O" if case=="unknown" else str(hp),), scores=(.85 if case=="weak" else .99,))
+
+    monkeypatch.setattr(eb, "ocr", SimpleNamespace(run=raw))
+    assert eb._confirm_hp_drop(frame, col, hp, .5 if case=="scaled" else 1., marker) == (case in ("ok","low"))
