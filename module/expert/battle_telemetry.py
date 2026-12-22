@@ -260,6 +260,13 @@ def summarize_clashes(events):
                     for card in row.get("clash_cards") or []:
                         if not isinstance(card, dict) or card.get("loaded") is not True:
                             continue
+                        result = card.get("guard_result")
+                        if (event["floor"] == 15 and card.get("recheck") in ("绝对劣势", "劣势")
+                                and result in ("refused", "removed", "retained", "unclear")
+                                and card.get("defense_requested") is (result != "refused")
+                                and card.get("badge_gone", False) is (result == "removed")):
+                            for key in ("guard_checks", "guard_refused", "guard_removed", "guard_retained"):
+                                counts[key] = counts.get(key, 0) + int(key in ("guard_checks", "guard_" + result))
                         if event["floor"] == 15 and type(card.get("kept_link")) is bool:
                             kept = card["kept_link"]
                             left = (kept and card.get("recheck") == "favorable"

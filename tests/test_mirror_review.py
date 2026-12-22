@@ -4735,3 +4735,121 @@ def test_cycle_review_does_not_import_the_coordinator_at_settlement(monkeypatch,
     assert data.get("event_continuations", 0) == int(kind == "event")
     assert json.loads((tmp_path / "cycle_review.json").read_text()) == data
     assert report.review_cycle(tmp_path, summary, reuse=True) == data
+
+
+@pytest.mark.parametrize("case", ["removed", "retained", "refused", "unclear", "no_frame", "alternative", "plain"])
+def test_noir_guard_receipt_does_not_retry_or_train_on_unverified_input(tracked_extreme, monkeypatch, case):
+    import numpy as np
+
+    eb = tracked_extreme.eb
+    phases = iter(["select", "victory"])
+    xs = (720.1, 882.2, 1044.4, 1206.5, 1368.6, 1530.8, 1692.9)
+    target = xs[0]
+    slots = [dict(col_idx=i, cx=x, owner_portrait_cx=x, is_portrait=True, ribbon_x=x+45.) for i,x in enumerate(xs)]
+    advisor = SimpleNamespace(archetype="charge", secondary_archetype="tremor")
+    clicks, probes, checks, submits, remembered = [], [], [], [], []
+    original, second, after = [np.full((48, 64, 3), i, np.uint8) for i in (1, 2, 3)]
+
+    def equip(x, *a, diag_out, **kw):
+        probes.append(x)
+        if case == "plain":
+            return False
+        alt = len(probes) > 1
+        diag_out.update(confirmed=True, target_x=1257 if alt else 942, selected_title="太虚幻境" if alt else "覆水难收",
+                        clash_alternative=case == "alternative")
+        return True
+
+    def guard(before, board, marker, x, check):
+        assert marker == ("1/3", "1") and x == target and callable(check)
+        assert before is (second if case == "alternative" else original)
+        checks.append(x)
+        assert board is (None if case == "no_frame" else after)
+        return {"alternative": "removed", "no_frame": "unclear"}.get(case, case)
+
+    def current(**kw):
+        if clicks:
+            return None if case == "no_frame" else after
+        return second if len(probes) > 1 else original
+
+    def submit(*args, turn_log, preserve_manual_chain, **kwargs):
+        submits.append(preserve_manual_chain)
+        turn_log["submit_key_attempted"] = True
+        return True
+
+    def label(board, *args, col_x_1440, **kw):
+        return "绝对劣势" if col_x_1440 == target and board is not after else "favorable"
+
+    monkeypatch.setattr(eb, "_scale", lambda: 1.)
+    monkeypatch.setattr(eb, "_detect_screen_phase", lambda *a, **kw: next(phases, "victory"))
+    monkeypatch.setattr(eb, "_safe_color_screenshot", current)
+    monkeypatch.setattr(eb, "_read_wave_turn", lambda *a: ("1/3", "1"))
+    monkeypatch.setattr(eb, "detect_battle_columns_bgr", lambda *a: slots)
+    monkeypatch.setattr(eb, "_try_verified_toggle", lambda *a: False)
+    monkeypatch.setattr(eb, "_classify_ribbon_at_cx_bgr", label)
+    monkeypatch.setattr(eb, "_loaded_clash_recheck", lambda *a: "绝对劣势")
+    monkeypatch.setattr(eb, "read_column_vitals_bgr", lambda *a: (350, 45))
+    monkeypatch.setattr(eb, "_equip_ego_on_slot", equip)
+    monkeypatch.setattr(eb, "_ORIG_EQUIP_EGO_ON_SLOT", equip)
+    monkeypatch.setattr(eb, "_ensure_ego_slot_chained", lambda *a, **kw: True)
+    monkeypatch.setattr(eb, "_guard_receipt", guard, raising=False)
+    monkeypatch.setattr(eb.receipts, "ego_badge", lambda *a: False)
+    monkeypatch.setattr(eb.auto, "mouse_click", lambda *xy: clicks.append(xy) or case not in ("refused", "plain"), raising=False)
+    monkeypatch.setattr(eb, "_submit_battle_turn", submit)
+    monkeypatch.setattr("module.expert.endgame.ClashMemory.observe", lambda self, x, t, a: remembered.append(x))
+    budget = eb.BattleTimeBudget(eb.time.time())
+    result = eb.run_extreme_battle(15, advisor=advisor, config=eb.ExtremeBattleConfig(enable_post_p_tactics=False),
+                                   turn_budget=budget)
+    assert clicks == [(720, 1305)] and submits == [True]
+    assert probes == [target] * (2 if case == "alternative" else 1)
+    row, = budget.clash_observations
+    log, = result.turn_logs
+    assert row["departed"] is True
+    refused = case in ("refused", "plain")
+    assert log["defense_fallbacks"] == ([] if refused else [target])
+    assert checks == ([] if refused else [target])
+    assert log["unmitigated_bad_clashes"] == []
+    assert remembered == ([target] if case == "removed" else [])
+    assert log["ego_equipped"] == ([] if case in ("removed", "alternative", "plain") else [target])
+    if case == "plain":
+        assert not row.get("clash_cards") and target in log["reserved_portraits"]
+        return
+    card, = row["clash_cards"]
+    assert card["defense_requested"] is not refused
+    assert card["guard_result"] == {"no_frame": "unclear", "alternative": "removed"}.get(case, case)
+    assert card.get("badge_gone", False) is (case in ("removed", "alternative"))
+    analysis = report.analyze(dict(outcome="completed", battle_events=[
+        dict(floor=15, clash_observations=[json.loads(json.dumps(row))])]), [])
+    counts = analysis["high_floor_clashes"]
+    assert counts["guard_checks"] == 1
+    assert counts["guard_removed"] == int(case in ("removed", "alternative"))
+    assert counts["guard_refused"] == int(refused)
+    assert any("守备" in text and "徽记" in text for text in analysis["review"])
+
+
+@pytest.mark.parametrize("fault", [
+    "ok", "refused", "retained", "unknown", "no_click", "untargeted", "no_load", "good_label",
+    "no_disappearance", "legacy", "not_final", "no_marker",
+])
+def test_guard_receipt_report_excludes_inconsistent_or_legacy_evidence(fault):
+    card = dict(loaded=True, recheck="绝对劣势", defense_requested=True, guard_result="removed", badge_gone=True)
+    if fault in ("refused", "retained", "unknown"):
+        card["guard_result"] = fault
+    if fault == "no_click":
+        card["defense_requested"] = False
+    if fault == "untargeted":
+        card.pop("defense_requested")
+    if fault == "no_load":
+        card["loaded"] = False
+    if fault == "good_label":
+        card["recheck"] = "favorable"
+    if fault == "no_disappearance":
+        card.pop("badge_gone")
+    if fault == "legacy":
+        card.pop("guard_result")
+    row = dict(marker=None if fault == "no_marker" else [1, 3, 1], attempt=0, slots=7, bad=4,
+               hopeless=4, clash_cards=[card])
+    event = dict(floor=14 if fault=="not_final" else 15, clash_observations=[row, dict(row)])
+    r = report.analyze(dict(outcome="completed", battle_events=[event]), [])
+    counts = r.get("high_floor_clashes", {})
+    assert counts.get("guard_checks", 0) == counts.get("guard_removed", 0) == int(fault == "ok")
+    assert any("守备" in text and "徽记" in text for text in r["review"]) is (fault == "ok")

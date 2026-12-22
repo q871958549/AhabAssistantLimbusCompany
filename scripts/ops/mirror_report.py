@@ -482,6 +482,11 @@ def analyze(summary: dict, decisions: list[dict], *, settlement: dict | None = N
             notes.append(f"末两层已装填但首读不明的 E.G.O，原技能复核读清 "
                          f"{clashes['restored_labels']}/{clashes['initially_unreadable']} 次，"
                          f"其中转好 {clashes['restored_favorable']} 次。")
+        if clashes.get("guard_checks"):
+            unclear = clashes["guard_checks"] - sum(clashes["guard_" + k] for k in ("removed", "retained", "refused"))
+            notes.append(f"十五层拼点 E.G.O 仍劣势后尝试守备 {clashes['guard_checks']} 次，"
+                         f"输入未确认 {clashes['guard_refused']} 次，徽记消失 {clashes['guard_removed']} 次，"
+                         f"徽记仍在 {clashes['guard_retained']} 次，画面未核实 {unclear} 次。不能据此确认减伤。")
         if clashes.get("link_checks"):
             notes.append(f"十五层拼点 E.G.O 保留原连线 {clashes['links_kept']}/{clashes['link_checks']} 次，"
                          f"其中复核非劣势并提交离开选牌 {clashes['kept_departed']} 次。实际拼点胜负另核。")

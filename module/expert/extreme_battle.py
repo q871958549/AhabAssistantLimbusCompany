@@ -4043,6 +4043,46 @@ def _loaded_chain_gear(frame: np.ndarray) -> tuple[int, int] | None:
     return current
 
 
+def _guard_receipt(loaded: np.ndarray | None, after: np.ndarray | None, marker: tuple[str, str],
+                   x: float, check: Callable[[], None]) -> str:
+    """Confirm a badge change, never the result of a defense. Do not send another input."""
+    if (not isinstance(loaded, np.ndarray) or loaded.shape != (1440, 2560, 3) or loaded.dtype != np.uint8
+            or not marker[0] or _wave_fraction(marker[0]) != marker[0]
+            or not re.fullmatch(r"[1-9][0-9]{0,2}", marker[1])
+            or not any(abs(x - _LATTICE_CENTER_1440 - i * _LATTICE_PITCH_1440) <= 1 for i in range(-3, 4))
+            or not receipts.ego_badge(loaded, x, 1.) or _read_wave_turn(loaded, 1.) != marker):
+        return "unclear"
+    cols = [dict(cx=x, is_portrait=True)]
+    face, art = _portrait_samples(loaded, cols), receipts.skill_icon(loaded, x, 1.)
+    if not face:
+        return "unclear"
+    # The ordinary post-click frame can be a fade. Require the same live owner,
+    # card art and gear on one further read, within the existing 2.5 s read budget.
+    first_gear = first_badge = first_icon = None
+    for i in range(2):
+        check()
+        if i:
+            time.sleep(.12)
+        start = time.monotonic()
+        board = _safe_color_screenshot(retries=1) if i else after
+        if (not isinstance(board, np.ndarray) or board.shape != loaded.shape or board.dtype != np.uint8
+                or np.shares_memory(loaded, board) or (i and np.shares_memory(after, board))
+                or _portrait_moves(face, _portrait_samples(board, cols)).get(x) != x):
+            return "unclear"
+        gear = _loaded_chain_gear(board)
+        if not gear or _read_wave_turn(board, 1.) != marker or time.monotonic() - start > 2.5:
+            return "unclear"
+        badge, icon = receipts.ego_badge(board, x, 1.), receipts.skill_icon(board, x, 1.)
+        if not (receipts.same_skill_art(art, icon) if badge else receipts.different_skill(art, icon)):
+            return "unclear"
+        if not i:
+            first_gear, first_badge, first_icon = gear, badge, icon
+        elif gear != first_gear or badge != first_badge or not receipts.same_skill_art(first_icon, icon):
+            return "unclear"
+    check()
+    return "retained" if first_badge else "removed"
+
+
 def _recheck_dismissed_clash(before: np.ndarray, marker: tuple[str, str], x: float, ribbon: float) -> bool:
     """After rejecting a preview, require the original lower skill and two fresh hopeless forecasts."""
     if (not isinstance(before, np.ndarray) or before.shape != (1440, 2560, 3) or before.dtype != np.uint8
@@ -5735,6 +5775,7 @@ def run_extreme_battle(
                 # An alternative may overwrite the final verdict. Keep the original card separate.
                 if action is not None and not adjusted_bar:
                     action.update(initially_unreadable=True, recovered_forecast=after_verdict)
+            guard_reference = chk_after
             first_target_x = clash_diag.get("target_x") if (equipped and sk_clash not in no_clash_ego_slot_keys) else None
             if (
                 equipped
@@ -5768,6 +5809,7 @@ def run_extreme_battle(
                 # Even if the second wheel had no target, the old forecast
                 # predates that interaction. Never use it to cancel the skill.
                 chk_retry = _safe_color_screenshot(retries=1)
+                guard_reference = chk_retry
                 after_verdict = None
                 if chk_retry is not None:
                     ribbon = float(bad_col["ribbon_x"])
@@ -5793,31 +5835,53 @@ def run_extreme_battle(
                 ))
             )
             if action is not None and action["loaded"]:
-                action.update(recheck=after_verdict, defense_requested=need_def_fallback)
-                log.info(f"[ExtremeBattle F{summary.floor} T{turn}] 拼点复核 {action}")
+                action.update(recheck=after_verdict, defense_requested=False)
             if need_def_fallback:
+                verify_guard = (noir and summary.floor == 15 and tier == "extreme" and scale == 1.
+                                and len(cols) == 7 and not adjusted_bar and col_x == portrait_x
+                                and bad_col.get("is_portrait") and action is not None and action["loaded"])
                 if portrait_x not in defense_fallbacks:
-                    auto.mouse_click(int(round(portrait_x * scale)), int(round(_SLOT_PORTRAIT_Y_1440 * scale)))
+                    check_deadline()
+                    sent = auto.mouse_click(int(round(portrait_x * scale)), int(round(_SLOT_PORTRAIT_Y_1440 * scale)))
+                    if sent is False or (verify_guard and sent is not True):
+                        if verify_guard:
+                            action["guard_result"] = "refused"
+                        inactive.add(portrait_x)
+                        all_bad_intact = False
+                        ego_failed_streak = 0
+                        log.warning(f"[ExtremeBattle F{summary.floor} T{turn}] 守备输入未确认，保留槽位 {portrait_x}")
+                        continue
+                    if action is not None and action["loaded"]:
+                        action["defense_requested"] = True
                     time.sleep(0.25)
                     defense_fallbacks.append(portrait_x)
                 # The pre-defense label is no longer evidence for ending a run.
                 after_verdict = None
                 chk_def = _safe_color_screenshot(retries=1)
+                if verify_guard:
+                    action["guard_result"] = _guard_receipt(
+                        guard_reference, chk_def, (wave_str, game_turn_str), portrait_x, check_deadline,
+                    )
                 if chk_def is not None:
                     if (equipped and portrait_x in ego_equipped
-                            and not receipts.ego_badge(chk_def, portrait_x, scale)):
+                            and (action["guard_result"] == "removed" if verify_guard
+                                 else not receipts.ego_badge(chk_def, portrait_x, scale))):
                         ego_equipped.remove(portrait_x)
                         if action is not None:
                             action["badge_gone"] = True
-                            if summary.floor in (14, 15) and observation.get("marker"):
+                            if (summary.floor in (14, 15) and observation.get("marker")
+                                    and not action.get("alternative_loaded")):
                                 clash_memory.observe(portrait_x, game_turn_str, action)
-                    after_verdict = _classify_ribbon_at_cx_bgr(
-                        chk_def,
-                        ribbon_cx_1440=float(bad_col["ribbon_x"]),
-                        col_x_1440=col_x,
-                        scale=scale,
-                        strict=True,
-                    )
+                    if not verify_guard or action["guard_result"] != "unclear":
+                        after_verdict = _classify_ribbon_at_cx_bgr(
+                            chk_def,
+                            ribbon_cx_1440=float(bad_col["ribbon_x"]),
+                            col_x_1440=col_x,
+                            scale=scale,
+                            strict=True,
+                        )
+            if action is not None and action["loaded"]:
+                log.info(f"[ExtremeBattle F{summary.floor} T{turn}] 拼点复核 {action}")
             still_bad = after_verdict in {"绝对劣势", "劣势"}
             if not still_bad:
                 all_bad_intact = False

@@ -109,6 +109,8 @@ class ClashMemory:
         name = card.get("title")
         if (not self.wave or not turn or not name or card.get("loaded") is not True
                 or card.get("alternative_loaded") or card.get("recheck") != "绝对劣势"
+                or ("guard_result" in card and (card["guard_result"] != "removed"
+                                                or card.get("defense_requested") is not True))
                 or card.get("badge_gone") is not True):
             return
         self.losses.setdefault(x, {}).setdefault(name, set()).add(turn)

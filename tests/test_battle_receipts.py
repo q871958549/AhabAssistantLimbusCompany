@@ -850,3 +850,55 @@ def test_rejected_preview_only_supplies_the_original_board_after_dismissal(monke
     assert (diag.get("dismissed_clash") is base) is (case == "no_candidate")
     assert diag["preview_block"] == ({"unsafe_header": "header", "missing_header": "header",
                                       "not_open": "header", "other_card": "changed_card"}.get(case, "no_candidate"))
+
+
+@pytest.mark.parametrize("fault", [
+    "ok", "no_frame", "duplicate", "lost", "late", "wrong_turn", "portrait", "different_post", "unchanged",
+    "loading", "dark", "faded_badge", "missing_badge", "retained", "reappeared", "bad_owner", "wrong_size",
+])
+def test_guard_receipt_requires_two_clean_post_click_frames(monkeypatch, fault):
+    x = 1044.4
+    old, after, last = [np.full((1440, 2560, 3), n, np.uint8) for n in range(3)]
+    marker = ("1/3", "1")
+    scans = []
+
+    def shot(retries):
+        scans.append(retries)
+        if fault == "lost":
+            return None
+        return after.view() if fault == "duplicate" else last
+
+    def badge(f, *args):
+        if f is old:
+            return fault != "missing_badge"
+        return fault == "retained" or (fault == "reappeared" and f is last) or (fault == "faded_badge" and f is after)
+
+    def wave(f, *args):
+        return ("1/3", "2") if fault == "wrong_turn" and f is last else marker
+
+    def gear(f):
+        if fault == "dark" and f is after:
+            return None
+        return (1818 if fault == "loading" and f is last else 1858, 1090)
+
+    def faces(f, cols):
+        return {} if fault == "portrait" and f is last else {x: True}
+
+    monkeypatch.setattr(eb.time, "sleep", lambda n: None)
+    monkeypatch.setattr(eb.time, "monotonic", iter([0., 3. if fault == "late" else .2, .3, .4, .5]).__next__)
+    monkeypatch.setattr(eb, "_read_wave_turn", wave)
+    monkeypatch.setattr(eb, "_loaded_chain_gear", gear)
+    monkeypatch.setattr(eb, "_portrait_samples", faces)
+    monkeypatch.setattr(eb, "_portrait_moves", lambda a, b: {x: x} if a and b else {})
+    monkeypatch.setattr(eb, "_safe_color_screenshot", shot)
+    monkeypatch.setattr(receipts, "ego_badge", badge)
+    monkeypatch.setattr(receipts, "skill_icon", lambda f, *a: f)
+    monkeypatch.setattr(receipts, "different_skill", lambda a, b: fault not in ("unchanged", "retained"))
+    monkeypatch.setattr(receipts, "same_skill_art", lambda a, b: fault != "different_post")
+    ref = old[:720] if fault == "wrong_size" else old
+    result = eb._guard_receipt(ref, None if fault == "no_frame" else after, marker,
+                               1300. if fault == "bad_owner" else x, lambda: None)
+    assert result == {"ok": "removed", "retained": "retained"}.get(fault, "unclear")
+    assert len(scans) <= 1
+    if result != "unclear":
+        assert scans == [1]

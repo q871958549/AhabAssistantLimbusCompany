@@ -305,3 +305,16 @@ def test_middle_wave_needs_actual_front_bar_and_matched_plus_two_turn():
     assert data[1] == dict(first_turn=9, attempt=2, entry_hp=[120]*6)
     assert "frontline" not in wave_review([dict(floor=15, clash_observations=[first])])["2/3"]
     assert "frontline" not in wave_review([dict(floor=15, clash_observations=[_board(1, 7)])])["1/2"]
+
+
+@pytest.mark.parametrize("state", ["refused", "retained", "unclear", "removed", None])
+def test_guard_receipt_does_not_suppress_unconfirmed_ego(state):
+    from module.expert.endgame import ClashMemory
+
+    mem = ClashMemory()
+    mem.move("1/3", {})
+    action = dict(title="覆水难收", loaded=True, recheck="绝对劣势", badge_gone=True, guard_result=state,
+                  defense_requested=state != "refused")
+    for n in ("1", "2"):
+        mem.observe(720.1, n, action)
+    assert mem.avoid(720.1) == (("覆水难收",) if state == "removed" else ())
