@@ -442,6 +442,10 @@ def analyze(summary: dict, decisions: list[dict], *, settlement: dict | None = N
             notes.append(f"末两层已装填但首读不明的 E.G.O，原技能复核读清 "
                          f"{clashes['restored_labels']}/{clashes['initially_unreadable']} 次，"
                          f"其中转好 {clashes['restored_favorable']} 次。")
+        if clashes.get("heal_blocked"):
+            notes.append(f"十五层治疗装填后首次复核未通过 {clashes['heal_blocked']} 次，"
+                         f"其中连线或控件未就绪 {clashes['heal_chain_blocked']} 次。"
+                         f"补读后保留原卡并离开选牌 {clashes['heal_recovered']} 次，实际回复另核。")
         if clashes["support_targeted"]:
             notes.append(f"支援 E.G.O 已装填 {clashes['support_loaded']} 次，提交前保留并离开选牌 "
                          f"{clashes['support_departed']} 次。次回合同一头像血量上升 "

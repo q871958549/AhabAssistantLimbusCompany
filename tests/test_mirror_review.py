@@ -4245,3 +4245,52 @@ def test_injured_faust_keeps_direct_heal_on_last_existing_probe(tracked_extreme,
     if case not in ("pending", "ready"):
         assert probes[-1][1] == (eb._DIRECT_HEAL if case in ("unreadable","closed") else eb._SELF_HEAL_EGO_KEYWORDS)
     assert bool(row.get("support",{}).get("loaded")) == (case in ("unreadable","closed","ready"))
+
+
+@pytest.mark.parametrize("case", ["stable", "unready", "changed", "not_loaded", "not_final"])
+def test_delayed_f15_heal_is_verified_in_same_turn_before_reassignment(tracked_extreme, monkeypatch, case):
+    t, eb = tracked_extreme, tracked_extreme.eb
+    t.mirror.floor = 14 if case=="not_final" else 15
+    t.mirror.expert_advisor.archetype, t.mirror.expert_advisor.secondary_archetype = "charge", "tremor"
+    phases = iter(["select", "victory"])
+    slots = [dict(col_idx=i,cx=x,owner_portrait_cx=x,is_portrait=True,ribbon_x=x+56)
+             for i,x in enumerate((720.1,882.2,1044.4,1206.5,1368.6,1530.8,1692.9))]
+    confirmed = object()
+    checks=[]
+    monkeypatch.setattr(eb,"_scale",lambda:1.)
+    monkeypatch.setattr(eb,"_detect_screen_phase",lambda *a,**kw:next(phases,"victory"))
+    monkeypatch.setattr(eb,"_read_wave_turn",lambda *a:("2/3","8"))
+    monkeypatch.setattr(eb,"count_fielded_portraits",lambda _:7)
+    monkeypatch.setattr(eb,"detect_battle_columns_bgr",lambda *_:slots)
+    monkeypatch.setattr(eb,"read_column_vitals_bgr",lambda f,c,*a:(39 if c["col_idx"]==1 else 291,45))
+    monkeypatch.setattr(eb,"_classify_ribbon_at_cx_bgr",lambda *a,**kw:"favorable")
+    monkeypatch.setattr(eb,"plan_post_p_board",lambda *a,**kw:dict(actions=[dict(slot_idx=4,action="use_heal_ego")]))
+    monkeypatch.setattr(eb,"_try_verified_toggle",lambda *_:False)
+    monkeypatch.setattr(eb.auto,"find_element",lambda *a,**kw:None,raising=False)
+    monkeypatch.setattr(eb.auto,"mouse_click",lambda *_:None,raising=False)
+    def equip(x,*args,diag_out,**kw):
+        assert x==1368.6
+        diag_out.update(target_x=1258, confirmed=case!="not_loaded", selected_title="液囊")
+        if diag_out.get("keep_heal_board") and case!="not_loaded":
+            diag_out["heal_board"]=confirmed
+        return case!="not_loaded"
+
+    def recheck(image, pos, mark, check):
+        assert image is confirmed and pos==1368.6 and mark==("2/3","8")
+        checks.append(True)
+        return {"stable":"ready", "changed":"changed"}.get(case, "chain")
+
+    monkeypatch.setattr(eb,"_equip_ego_on_slot",equip)
+    monkeypatch.setattr(eb,"_ORIG_EQUIP_EGO_ON_SLOT",equip)
+    monkeypatch.setattr(eb,"_ensure_ego_slot_chained",lambda *a,**kw:True)
+    monkeypatch.setattr(eb,"_manual_chain_ready",lambda *a:False)
+    monkeypatch.setattr(eb,"_recheck_heal",recheck)
+    monkeypatch.setattr(eb,"_submission_state",lambda *a,**kw:"departed")
+    monkeypatch.setattr(eb,"_submit_battle_turn",t.original_submit)
+    t.mirror._fight()
+    row=t.events[0]["clash_observations"][0]
+    assert len(checks)==int(case not in ("not_final","not_loaded"))
+    assert t.actions.count("return")==int(case=="stable")
+    assert row["support"]["retained"]==row["departed"]==(case=="stable")
+    assert row["support"].get("recheck") == {"stable":"ready", "changed":"changed", "unready":"chain"}.get(case)
+    assert json.dumps(t.events)

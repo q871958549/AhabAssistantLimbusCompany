@@ -62,6 +62,15 @@ def skill_icon(frame, x, scale):
     return None if crop is None else cv2.resize(crop, (30, 25))
 
 
+def same_skill_art(before: np.ndarray | None, after: np.ndarray | None) -> bool:
+    """Require a positive match, including visible detail on both icons, before keeping a delayed heal."""
+    if before is None or after is None or before.shape != (25, 30, 3) or after.shape != before.shape:
+        return False
+    a, b = (cv2.cvtColor(f, cv2.COLOR_BGR2GRAY) for f in (before, after))
+    # Use the icon detail floor below and the existing same-portrait match threshold.
+    return bool(min(a.std(), b.std()) >= 14 and cv2.matchTemplate(a,b,cv2.TM_CCOEFF_NORMED)[0,0] >= .93)
+
+
 def different_skill(before, after) -> bool:
     if before is None or after is None:
         return False

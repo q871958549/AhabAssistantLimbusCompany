@@ -112,6 +112,10 @@ class BattleObservations:
         support = row.get("support")
         if support:
             support["retained"] = turn_log.get("support_badge") is True
+            if support.get("healing") and support.get("loaded") and turn_log.get("support_block"):
+                support["block"] = turn_log["support_block"]
+                if turn_log.get("heal_recheck"):
+                    support["recheck"] = turn_log["heal_recheck"]
             if (row["marker"] and row["departed"] and support["loaded"] and support["retained"]
                     and (support["healing"] or support["title"] in ("液囊", "水袋"))):
                 self.pending = (row, hp, faces)
@@ -150,6 +154,13 @@ def summarize_clashes(events):
                 counts["support_targeted"] += 1
                 if support["loaded"]:
                     counts["support_loaded"] += 1
+                    if (event["floor"] == 15 and marker and support.get("healing") is True and support.get("block")):
+                        counts["heal_blocked"] = counts.get("heal_blocked", 0) + 1
+                        chain = support["block"] == "chain"
+                        counts["heal_chain_blocked"] = counts.get("heal_chain_blocked", 0) + chain
+                        kept = (support.get("recheck") == "ready" and support.get("retained") is True
+                                and row.get("departed") is True)
+                        counts["heal_recovered"] = counts.get("heal_recovered", 0) + kept
                     if support.get("retained") and row.get("departed"):
                         counts["support_departed"] += 1
                         for before, after in support.get("hp_pairs", []):

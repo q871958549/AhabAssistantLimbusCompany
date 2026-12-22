@@ -2567,6 +2567,8 @@ def _equip_ego_on_slot(
         if stable == 2:
             if diag_out is not None:
                 diag_out["confirmed"] = True
+                if diag_out.get("keep_heal_board"):
+                    diag_out["heal_board"] = board
             log.info(f"[ExtremeBattle EGO] 槽位 {slot_x_1440:.1f} 两帧确认装填")
             return True
     if (len(covered_boards) == 3 and _reveal_covered_ego(
@@ -3751,22 +3753,71 @@ def _retry_rescue_gear(first: np.ndarray, scale: float, marker: tuple[str, str])
     auto.mouse_click(*gear)
 
 
-def _support_ready(scale: float, x: float, marker: tuple[str, str] | None) -> bool:
-    """Wait once for a delayed badge. No Enter or new assignment during verification."""
-    if not marker or not all(marker):
-        return False
-    for attempt in range(2):
-        if attempt:
-            time.sleep(.25)
-        frames = []
-        if not _manual_chain_ready(scale, frames) or not frames:
-            return False
-        frame = frames[-1]
-        if _read_wave_turn(frame, scale) != marker:
-            return False
-        if receipts.ego_badge(frame, x, scale):
-            return True
+def _support_ready(scale: float, x: float, marker: tuple[str, str] | None, log_row: dict | None = None) -> bool:
+    """Distinguish a blocked chain, a missing marker and a card that was no longer visible."""
+    reason = "missing_marker"
+    if marker and all(marker):
+        for attempt in range(2):
+            if attempt:
+                time.sleep(.25)
+            frames = []
+            if not _manual_chain_ready(scale, frames) or not frames:
+                reason = "chain"
+                break
+            frame = frames[-1]
+            current = _read_wave_turn(frame, scale)
+            if current != marker:
+                reason = "marker_conflict" if any(a and a != b for a, b in zip(current, marker)) else "missing_marker"
+                break
+            if receipts.ego_badge(frame, x, scale):
+                return True
+            reason = "badge"
+    if log_row is not None:
+        log_row["support_block"] = reason
     return False
+
+
+def _recheck_heal(ref: np.ndarray, x: float, marker: tuple[str, str], check: Callable[[], None]) -> str:
+    """F15 WAVE 2/3 T8–11 lost four verified Liquid Sacs before Enter. No input in this check."""
+    from module.expert.screen_state import detect_battle_detail_drawer_bgr, trial_status_layout
+
+    if (not isinstance(ref, np.ndarray) or ref.shape != (1440, 2560, 3)
+            or not any(abs(x - _LATTICE_CENTER_1440 - i * _LATTICE_PITCH_1440) <= 1 for i in range(-3, 4))
+            or not marker or not marker[0] or _wave_fraction(marker[0]) != marker[0]
+            or not re.fullmatch(r"[1-9][0-9]{0,2}", marker[1])
+            or _fielded_bar(ref) != (7, 7) or not receipts.ego_badge(ref, x, 1.)
+            or _read_wave_turn(ref, 1.) != marker):
+        return "unverified_load"
+    # Compare against the confirmed card, never the pre-wheel assignment.
+    cols = [dict(cx=x, is_portrait=True)]
+    face = _portrait_samples(ref, cols)
+    icon = receipts.skill_icon(ref, x, 1.)
+    previous = ref
+    gear = None
+    for delay in (.25, .15):
+        check()
+        time.sleep(delay)
+        frame = _safe_color_screenshot(retries=1)
+        if (frame is None or frame.shape != ref.shape or np.shares_memory(frame, previous)
+                or np.shares_memory(frame, ref)):
+            return "stale"
+        current = _detect_orange_gear_center(frame, 1.)
+        if (not current or current[0] < 1700 or (gear and gear != current)
+                or _fielded_bar(frame) != (7, 7) or not _selection_buttons(frame, 1.)
+                or trial_status_layout(frame) or lowered_six_targets(frame, 1.)
+                or _playback_without_bar(frame, 1.) or _dim_five_controls(frame, 1.)
+                or _unlit_retry_board(frame, 1.) or _inactive_full_bar(frame, 1.)
+                or _is_ego_wheel_open(frame)[0] or detect_battle_detail_drawer_bgr(frame)[0]):
+            return "chain"
+        if (_read_wave_turn(frame, 1.) != marker
+                or _portrait_moves(face, _portrait_samples(frame, cols)).get(x) != x):
+            return "changed"
+        new_icon = receipts.skill_icon(frame, x, 1.)
+        if not receipts.ego_badge(frame, x, 1.) or not receipts.same_skill_art(icon, new_icon):
+            return "badge"
+        previous, gear = frame, current
+    check()
+    return "ready"
 
 
 def _submit_battle_turn(
@@ -3777,6 +3828,7 @@ def _submit_battle_turn(
     rescue_turn: tuple[str, str] | None = None,
     on_pending: Callable[[np.ndarray], None] | None = None,
     turn_log: dict[str, Any] | None = None,
+    heal_reference: tuple[np.ndarray, Callable[[], None]] | None = None,
 ) -> bool:
     """One keyboard submit per assignment. Confirm the transition separately.
 
@@ -3786,8 +3838,15 @@ def _submit_battle_turn(
     if preserve_manual_chain:
         support_x = (turn_log or {}).get("support_x")
         if support_x is not None:
-            turn_log["support_badge"] = _support_ready(scale, support_x, rescue_turn)
-            ready = turn_log["support_badge"]
+            ready = _support_ready(scale, support_x, rescue_turn, turn_log)
+            if (not ready and heal_reference is not None and scale == 1. and not same_turn_streak
+                    and rescue_turn and turn_log.get("support_block") in {"chain", "missing_marker"}
+                    and not turn_log.get("submit_key_attempted")):
+                ref, check = heal_reference
+                reason = _recheck_heal(ref, support_x, rescue_turn, check)
+                turn_log["heal_recheck"] = reason
+                ready = reason == "ready"
+            turn_log["support_badge"] = ready
         else:
             ready = _manual_chain_ready(scale)
         if not ready:
@@ -4746,7 +4805,10 @@ def run_extreme_battle(
                             if c["owner_portrait_cx"] in inactive:
                                 s.update(has_heal_ego=False, has_sp_ego=False, can_defense=False)
 
+        heal_reference = None
+
         def _try_proactive_ego(start_portrait_x: float, keywords: tuple[str, ...], counter_attr: str) -> None:
+            nonlocal heal_reference
             nonlocal last_proactive_turn, last_heal_portrait_x, proactive_used
             # Extra action columns have neither a separate wheel nor independent HP.
             hp_by_owner = {
@@ -4829,6 +4891,10 @@ def run_extreme_battle(
                     if any(abs(px_try - ex) < 45.0 for ex in ego_equipped):
                         continue
                     diag: dict[str, Any] = {}
+                    if (healing and summary.floor == 15 and scale == 1. and turn_budget is not None
+                            and observation and observation.get("marker") and not adjusted_bar
+                            and not retry_assignment and not rebuilding_rejected):
+                        diag["keep_heal_board"] = True
                     if _equip_ego_on_slot is _ORIG_EQUIP_EGO_ON_SLOT:
                         ok_eq = _equip_ego_on_slot(
                             px_try,
@@ -4861,6 +4927,9 @@ def run_extreme_battle(
                         if summary.floor == 15:
                             _remember_group_lantern(lantern_face, previous_faces, px_try, titles)
                     if ok_eq:
+                        if (diag.get("keep_heal_board") and diag.get("confirmed") is True
+                                and diag.get("heal_board") is not None):
+                            heal_reference = diag.pop("heal_board"), check_deadline
                         matching_row = None
                         for s in slot_states:
                             c = col_lookup.get(int(s["slot_idx"]))
@@ -5375,7 +5444,7 @@ def run_extreme_battle(
             scale, same_turn_streak=eff_streak, preserve_manual_chain=preserve_chain,
             rescue_turn=(wave_str, game_turn_str),
             on_pending=pending.append if trace or check_rejection else None,
-            turn_log=summary.turn_logs[-1],
+            turn_log=summary.turn_logs[-1], heal_reference=heal_reference,
         )
         if observer is not None:
             observer.finish(observation, summary.turn_logs[-1], submitted, toggled_slots)
