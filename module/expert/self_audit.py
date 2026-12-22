@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 from difflib import SequenceMatcher
@@ -98,9 +101,65 @@ def load_learned_memory(path: Path | str | None = None) -> dict[str, Any]:
     return base
 
 
+@contextmanager
+def _watchdog_policy_lock(path: Path, *, writing: bool) -> Iterator[None]:
+    """Share PolicyGate's POSIX lock. Its candidate file can still be rejected during replay."""
+    lock = path.parent / "history" / ".policy_gate.lock"
+    if os.name != "posix" or (not writing and not lock.exists()):
+        yield
+        return
+    import fcntl
+
+    if writing:
+        lock.parent.mkdir(parents=True, exist_ok=True)
+    with lock.open("a+" if writing else "r", encoding="utf-8") as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX if writing else fcntl.LOCK_SH)
+        yield
+
+
+class _WatchdogMemory(dict[str, Any]):
+    """Keep a private baseline only for the two maps also edited by the offline coach."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        with _watchdog_policy_lock(path, writing=False):
+            super().__init__(load_learned_memory(path))
+        self._remember()
+
+    def _remember(self) -> None:
+        self.baseline = {key: dict(self[key]) for key in ("trial_keyword_overrides", "pack_danger_overrides")}
+
+    def save_observation(self) -> Path:
+        with _watchdog_policy_lock(self.path, writing=True):
+            current = load_learned_memory(self.path)
+            payload = dict(self)
+            for field, prior in self.baseline.items():
+                # Keep independent in-game edits. A later policy decision wins
+                # collisions, including a rollback that removed the key.
+                merged = dict(self[field])
+                for key in prior.keys() | current[field].keys():
+                    if prior.get(key) != current[field].get(key):
+                        if key in current[field]:
+                            merged[key] = current[field][key]
+                        else:
+                            merged.pop(key, None)
+                payload[field] = merged
+            saved = _write_memory(payload, self.path)
+            for field in self.baseline:
+                self[field] = payload[field]
+            self._remember()
+            return saved
+
+
 def save_learned_memory(memory: dict[str, Any], path: Path | str | None = None) -> Path:
-    """持久化学习记忆到本地 JSON。"""
+    """Persist observations without undoing a concurrent review. Explicit replacements stay exact."""
     resolved = Path(path) if path else DEFAULT_LEARNED_MEMORY_PATH
+    if isinstance(memory, _WatchdogMemory) and memory.path == resolved:
+        return memory.save_observation()
+    return _write_memory(memory, resolved)
+
+
+def _write_memory(memory: dict[str, Any], resolved: Path) -> Path:
     resolved.parent.mkdir(parents=True, exist_ok=True)
     payload = deepcopy(memory)
     stats = payload.setdefault("run_stats", {})
@@ -238,10 +297,10 @@ class SelfAuditWatchdog:
         self.anomalies_dir = (
             Path(anomalies_dir) if anomalies_dir else self.memory_path.parent / "anomalies"
         )
-        self.memory = load_learned_memory(self.memory_path)
+        self.memory = _WatchdogMemory(self.memory_path)
 
     def reload(self) -> dict[str, Any]:
-        self.memory = load_learned_memory(self.memory_path)
+        self.memory = _WatchdogMemory(self.memory_path)
         return self.memory
 
     def _record_anomaly(self, event: AnomalyEvent, *, write_file: bool = True) -> dict[str, Any]:

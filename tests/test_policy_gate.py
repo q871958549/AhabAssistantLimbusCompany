@@ -547,3 +547,127 @@ def test_ambiguous_payment_and_missing_defeat_never_train_gate(tmp_path, outcome
     gate = PolicyGate(memory_dir=tmp_path / "memory")
     _, b = _push_evidence(tmp_path, outcome=outcome)
     assert record_cycle(gate, b)["skipped"] and not gate.ledger_path.exists()
+
+
+@pytest.mark.parametrize("previous,accepted", [(40, 55), (40, 25), (50, 60)])
+@pytest.mark.parametrize("source", ["hidden", "battle", "shop"])
+def test_watchdog_cannot_revert_the_previous_runs_review(tmp_path, previous, accepted, source):
+    from module.expert.self_audit import SelfAuditWatchdog
+
+    path = tmp_path / "learned_memory.json"
+    key = "拼点威力" if accepted == 25 else "受到伤害"
+    initial = load_learned_memory(path)
+    initial["trial_keyword_overrides"][key] = previous
+    initial["pack_danger_overrides"]["同层"] = 3
+    save_learned_memory(initial, path)
+    wd = SelfAuditWatchdog(memory_path=path)
+    gate = PolicyGate(memory_path=path, replay_runner=lambda: True)
+    result = gate.apply(dict(trial_keyword_overrides={key: accepted, "硬币威力": 7},
+                             pack_danger_overrides={"同层": 12, "前局": 5}))
+    assert result["accepted"]
+    if source == "hidden":
+        wd.record_hidden_encounter(floor=12, avoided=True)
+    elif source == "battle":
+        wd.audit_battle_outcome(floor=6, pack_name="本局", pre_alive=12, post_alive=11, elapsed_sec=90, trial_ledger={})
+    else:
+        # Both map observations and the shop persist the revive flag directly.
+        wd.memory["needs_shop_revive"] = True
+        save_learned_memory(wd.memory, path)
+    expected = {"同层": 12, "前局": 5}
+    if source == "battle":
+        expected["本局"] = 8
+    for mem in (wd.memory, load_learned_memory(path)):
+        assert mem["trial_keyword_overrides"] == {key: accepted, "硬币威力": 7}
+        assert mem["pack_danger_overrides"] == expected
+        if source == "hidden":
+            assert mem["run_stats"]["hidden_encounters_avoided"] == 1
+        else:
+            assert mem["needs_shop_revive"]
+    assert wd.extra_trial_penalty(key) == accepted
+    # The next observation in this process may still update a rebased pack.
+    wd.audit_battle_outcome(floor=7, pack_name="同层", pre_alive=12, post_alive=11, elapsed_sec=80, trial_ledger={})
+    assert load_learned_memory(path)["pack_danger_overrides"]["同层"] == 20
+    assert set(json.loads(path.read_text())) == set(initial)
+
+
+def test_watchdog_keeps_rollback_and_unrelated_battle_data(tmp_path):
+    from module.expert.self_audit import SelfAuditWatchdog
+
+    path = tmp_path / "learned_memory.json"
+    gate = PolicyGate(memory_path=path, replay_runner=lambda: True)
+    assert gate.apply(dict(trial_keyword_overrides={"拼点威力": 10}, pack_danger_overrides={"同层": 9}))["accepted"]
+    wd = SelfAuditWatchdog(memory_path=path)
+    assert gate.rollback()["rolled_back"]
+    wd.audit_battle_outcome(floor=7, pack_name="同层", pre_alive=12, post_alive=11, elapsed_sec=80, trial_ledger={})
+    for mem in (wd.memory, load_learned_memory(path)):
+        assert not mem["trial_keyword_overrides"] and not mem["pack_danger_overrides"]
+        assert mem["needs_shop_revive"] and mem["run_stats"]["total_casualties"] == 1
+
+
+def test_watchdog_reloads_only_real_overrides_and_does_not_limit_an_explicit_save(tmp_path):
+    from module.expert.self_audit import SelfAuditWatchdog
+
+    path = tmp_path / "learned_memory.json"
+    wd = SelfAuditWatchdog(memory_path=path)
+    assert not path.exists()
+    gate = PolicyGate(memory_path=path, replay_runner=lambda: True)
+    gate.apply(dict(trial_keyword_overrides={"拼点威力": 10}))
+    wd.reload()
+    gate.apply(dict(trial_keyword_overrides={"拼点威力": 17}))
+    wd.memory["trial_keyword_overrides"]["硬币威力"] = 5
+    save_learned_memory(wd.memory, path)
+    assert load_learned_memory(path)["trial_keyword_overrides"] == {"拼点威力": 17, "硬币威力": 5}
+    save_learned_memory({"trial_keyword_overrides": {"拼点威力": 15}}, path)
+    assert load_learned_memory(path)["trial_keyword_overrides"] == {"拼点威力": 15}
+
+
+@pytest.mark.parametrize("accepted", [True, False])
+@pytest.mark.parametrize("operation", ["read", "write"])
+def test_watchdog_cannot_see_or_overwrite_an_unverified_candidate(tmp_path, monkeypatch, operation, accepted):
+    import fcntl
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from module.expert.self_audit import SelfAuditWatchdog
+
+    path = tmp_path / "learned_memory.json"
+    save_learned_memory({"trial_keyword_overrides": {"基础威力": 12}}, path)
+    live = SelfAuditWatchdog(memory_path=path)
+    waiting = threading.Event()
+    replaying = threading.Event()
+    decide = threading.Event()
+    flock = fcntl.flock
+    pending = fcntl.LOCK_SH if operation == "read" else fcntl.LOCK_EX
+
+    def observed_lock(fd, flags):
+        if flags == pending and replaying.is_set():
+            waiting.set()
+        return flock(fd, flags)
+
+    def replay():
+        replaying.set()
+        assert decide.wait(timeout=5)
+        return accepted
+
+    def observe():
+        if operation == "read":
+            return live.reload()
+        live.record_hidden_encounter(floor=11, avoided=True)
+        return live.memory
+
+    monkeypatch.setattr(fcntl, "flock", observed_lock)
+    gate = PolicyGate(memory_path=path, replay_runner=replay)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        policy = pool.submit(gate.apply, {"trial_keyword_overrides": {"基础威力": 19}})
+        try:
+            assert replaying.wait(timeout=5)
+            check = pool.submit(observe)
+            assert waiting.wait(timeout=5) and not check.done()
+        finally:
+            decide.set()
+        assert policy.result(timeout=5)["accepted"] is accepted
+        memory = check.result(timeout=5)
+    for mem in (memory, load_learned_memory(path)):
+        assert mem["trial_keyword_overrides"] == {"基础威力": 19 if accepted else 12}
+        if operation == "write":
+            assert mem["run_stats"]["hidden_encounters_avoided"] == 1
