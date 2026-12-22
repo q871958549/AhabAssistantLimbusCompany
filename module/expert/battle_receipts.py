@@ -82,12 +82,21 @@ def different_skill(before, after) -> bool:
 
 
 def possible_stagger(frame, x, scale) -> bool:
-    """Gate a narrow OCR read of the gold stagger caption on the portrait."""
+    """Gate a narrow OCR read of the gold or red stagger caption."""
     patch = _crop(frame, x, scale, (-65, 1270, 65, 1340))
     if patch is None:
         return False
     b, g, r = cv2.split(patch.astype(np.int16))
-    return bool(((r > 130) & (g > 95) & (b < 72) & (g > b+72) & (r > b+90)).mean() > .13)
+    if ((r > 130) & (g > 95) & (b < 72) & (g > b+72) & (r > b+90)).mean() > .13:
+        return True
+    # The red variant on F12 T12 and F15 T23 has four white glyphs.
+    # Red artwork alone (including the adjacent portrait) is not a caption.
+    if scale != 1. or ((r > 114) & (r > g+65) & (r > b+50)).mean() < .11:
+        return False
+    light = (r > 180) & (b > 120) & (g > 120)
+    line = light[32:60, 15:115]
+    return bool(light[:28, 10:120].mean() < .01 and .15 < line.mean() < .33
+                and line.reshape(28, 4, 25).mean(axis=(0, 2)).min() > .08)
 
 
 def rescue_threshold(floor: int, normal: int, hp: list[int | None], bad: int, *, noir: bool = False,

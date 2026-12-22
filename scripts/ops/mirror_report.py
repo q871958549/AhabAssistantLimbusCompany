@@ -444,6 +444,10 @@ def analyze(summary: dict, decisions: list[dict], *, settlement: dict | None = N
     if clashes:
         notes.append(f"高层 {clashes['boards']} 个已核回合，初判劣势 {clashes['bad']}/{clashes['slots']} 槽，"
                      f"含绝对劣势 {clashes['hopeless']} 槽。换招后两帧转好 {clashes['switched']} 槽。")
+        if clashes.get("staggered"):
+            notes.append(f"高层混乱共 {clashes['staggered']} 人次，确认不高于 80 血 "
+                         f"{clashes['staggered_critical']} 人次，其中补读 {clashes['staggered_recovered']} 人次。"
+                         "不让混乱者行动，血量仍计入全队治疗判断。")
         if clashes.get("initially_unreadable"):
             notes.append(f"末两层已装填但首读不明的 E.G.O，原技能复核读清 "
                          f"{clashes['restored_labels']}/{clashes['initially_unreadable']} 次，"

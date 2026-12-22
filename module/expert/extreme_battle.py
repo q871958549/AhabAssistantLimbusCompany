@@ -1044,6 +1044,37 @@ def _confirm_one_hp(frame, col, scale, marker):
                 and _read_wave_turn(fresh, scale) == marker and _one_hp_glyph(fresh, cx, scale))
 
 
+def _stagger_health(frame: np.ndarray, col: dict[str, Any]) -> int | None:
+    """F12 T12 read 209 minimum with a staggered 34 HP ally. Never read the adjacent SP orb."""
+    idx = col.get("col_idx")
+    x = col.get("cx")
+    if (type(idx) is not int or not 0 <= idx < 7 or not col.get("is_portrait")
+            or col.get("bar_adjusted") or col.get("paired_hp_only")
+            or x is None or x != col.get("owner_portrait_cx")
+            or abs(x - _LATTICE_CENTER_1440 - (idx - 3) * _LATTICE_PITCH_1440) > 1):
+        return None
+    mask = _paired_hp_digits(frame, x, 1.)
+    if mask is None:
+        return None
+    # Auto-rotation misreads the orange 34 as "hE". Fixed orientation is
+    # warranted only on the aligned bar. Retain the stricter 1–25 HP guards.
+    raw = frame[1367:1400, round(x-51):round(x-12)]
+    try:
+        value = None
+        for crop in (raw, mask[8:-8, 17:55]):
+            result = copy(ocr.engine)(crop, use_det=False, use_cls=False)
+            if (len(result.txts) != 1 or len(result.scores) != 1 or not .99 <= float(result.scores[0]) <= 1
+                    or not re.fullmatch(r"[1-9][0-9]", result.txts[0])):
+                return None
+            hp = int(result.txts[0])
+            if not 26 <= hp <= 80 or (value is not None and value != hp):
+                return None
+            value = hp
+        return value
+    except (AttributeError, TypeError, RuntimeError, ValueError, cv2.error):
+        return None
+
+
 def _critical_pair(frame, cx, hp):
     """The F15 3/3 board showed 10 HP. Check both orange components and the unmasked crop."""
     mask = _paired_hp_digits(frame, cx, 1.)
@@ -4793,6 +4824,20 @@ def run_extreme_battle(
         inactive = {float(c["owner_portrait_cx"]) for c in cols if c.get("is_portrait")
                     and receipts.staggered(frame, float(c["owner_portrait_cx"]), scale, _default_ocr_text)}
         staggered_count = len(inactive)
+        staggered_hp = []
+        recovered_hp = 0
+        if staggered_count and summary.floor >= 11:
+            for c, state in zip(cols, slot_states):
+                if not c.get("is_portrait") or c["owner_portrait_cx"] not in inactive:
+                    continue
+                if (state.get("hp") is None and tier == "extreme" and scale == 1. and len(cols) == 7
+                        and not adjusted_bar and not submit_failed_streak and wave_str and game_turn_str
+                        and _fielded_bar(frame) == (7, 7) and (hp := _stagger_health(frame, c)) is not None):
+                    state["hp"] = hp
+                    recovered_hp += 1
+                    turn_min_hp = min(turn_min_hp or hp, hp)
+                    summary.min_hp_seen = min(summary.min_hp_seen or hp, hp)
+                staggered_hp.append(state.get("hp"))
         inactive.update(reserved)
         inactive.update(float(c["owner_portrait_cx"]) for c in cols
                         if c.get("is_portrait") and receipts.ego_badge(frame, float(c["cx"]), scale))
@@ -4824,6 +4869,8 @@ def run_extreme_battle(
             if marker and (wave_str, game_turn_str) != (f"{marker[0]}/{marker[1]}", str(marker[2])):
                 marker = None
             observation = observer.start(marker, observed_turns.restarts, cols, slot_states, previous_faces)
+            if staggered_hp:
+                observation.update(staggered_hp=staggered_hp, staggered_recovered=recovered_hp)
             if summary.floor == 15:
                 observation.update(min_hp=turn_min_hp, heal_threshold=eff_heal_hp,
                                    fielded=sum(bool(c.get("is_portrait")) for c in cols))

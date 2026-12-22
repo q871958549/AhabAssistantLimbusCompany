@@ -136,6 +136,14 @@ def summarize_clashes(events):
                 counts["boards"] += 1
                 for field in ("slots", "bad", "hopeless", "switched"):
                     counts[field] += row.get(field, 0)
+                patients = row.get("staggered_hp")
+                if isinstance(patients, list) and 1 <= len(patients) <= 7:
+                    critical = sum(type(v) is int and 1 <= v <= 80 for v in patients)
+                    counts["staggered"] = counts.get("staggered", 0) + len(patients)
+                    counts["staggered_critical"] = counts.get("staggered_critical", 0) + critical
+                    recovered = row.get("staggered_recovered")
+                    valid = type(recovered) is int and 0 <= recovered <= critical
+                    counts["staggered_recovered"] = counts.get("staggered_recovered", 0) + (recovered if valid else 0)
                 for forecast in row.get("ego_rechecks", []):
                     counts["ego_rechecks"] += forecast in ("劣势", "绝对劣势", "favorable")
                     counts["ego_favorable"] += forecast == "favorable"
