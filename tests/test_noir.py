@@ -254,8 +254,10 @@ def test_noir_customer_ties_keep_verbatim_titles_and_do_not_override_a_score_lea
     penalties = {"习蛮的顾客": 12, "精灵童话": 15}
     a.watchdog.memory["pack_danger_overrides"] = penalties
     assert a.choose_theme_pack(15, True, names, [-5]*5, 0) == (0, False)
+    # The ledger retains the last 12 pages. Save the first before the alias cases evict it.
+    first = a.decision_ledger.floors[15]["packs"][0]["noir_scores"]
     penalties["寸蛮的顾客"] = 15
-    for spelling in ("寸蛮的顾客", "习蛮的顾客", "刁蛮的顾客"):
+    for spelling in ("寸蛮的顾客", "习蛮的顾客", "刁蛮的顾客", "可蛮的顾客"):
         names[0] = spelling
         assert a.choose_theme_pack(15, True, names, [-5]*5, 0) == (4, False)
         page = compact_decisions(tmp_path)[-1]["last_pack"]
@@ -270,7 +272,6 @@ def test_noir_customer_ties_keep_verbatim_titles_and_do_not_override_a_score_lea
     assert not costly_final_pack(15, "蛮的顾客")
     assert not costly_final_pack(15, "其他的顾客")
     assert penalties == {"习蛮的顾客": 12, "精灵童话": 15, "寸蛮的顾客": 15}
-    first = a.decision_ledger.floors[15]["packs"][0]["noir_scores"]
     assert first[0]["history"] == 12 and first[4]["history"] == 15
 
 
@@ -335,6 +336,26 @@ def test_f15_same_team_repeat_cost_beats_cross_floor_memory(tmp_path, monkeypatc
     a.long_pack_floors.clear()
     a.pack_retries[(14, "刁蛮的顾客")] = 3
     assert a.choose_theme_pack(15, True, names, [-5]*5, 0) == (4, False)
+
+
+def test_customer_misread_carries_only_the_same_final_floor_cost(tmp_path, monkeypatch):
+    from module.expert.noir_route import final_cost
+
+    adv = _noir_map(tmp_path, monkeypatch, 14)
+    names = ["N公司新九人会", "可蛮的顾客", "绽放的绿林", "4号线-第3区段", "4号线-第4区段"]
+    adv.watchdog.memory["pack_danger_overrides"] = {names[0]: 15, "寸蛮的顾客": 15}
+    adv.pack_retries[15, "寸蛮的顾客"] = 1
+    adv.long_pack_floors.add((15, "寸蛮的顾客"))
+    assert adv.choose_theme_pack(15, True, names, [-5]*5, 0) == (2, False)
+    page = adv.decision_ledger.floors[15]["packs"][-1]
+    assert page["alternatives"] == names
+    scores = page["noir_scores"]
+    assert [s["timeout_cost"] for s in scores] == [0, 15.75, 0, 0, 0]
+    assert scores[1]["costly"] and scores[1]["history"] == 15
+    assert final_cost("可蛮的顾客", {(14, "寸蛮的顾客"): 1}, adv.long_pack_floors, 15, -71) == 0
+    assert final_cost("可蛮的顾客", adv.pack_retries, set(), 15, -71) == 0
+    assert final_cost("可蛮的顾客复刻", adv.pack_retries, adv.long_pack_floors, 15, -71) == 0
+    assert final_cost("可蛮的顾客", adv.pack_retries, adv.long_pack_floors, 15, -110) == 0
 
 
 def test_funded_rerun_with_two_charge_gifts_but_no_servo_proof(tmp_path, monkeypatch):

@@ -75,9 +75,7 @@ def goal_for(
 
 
 def costly_final_pack(floor: int, name: str) -> bool:
-    # Two observed readings of the first glyph on the F14/F15 cards.
-    # Use them only for the cost tie-break, never as a save or win/loss identity.
-    return floor >= 14 and (name in {"刁蛮的顾客", "寸蛮的顾客", "习蛮的顾客", "5号线"} or name.startswith("6号线"))
+    return floor >= 14 and (pack_key(name) in {"刁蛮的顾客", "5号线"} or name.startswith("6号线"))
 
 
 # Both Type E materials list at 180. Ring-fence another 240 for a roll
@@ -118,8 +116,8 @@ def offer_priority(title: str) -> int:
 
 
 def pack_key(name: str) -> str:
-    """Only alias the three observed customer readings, never store the alias as a save title."""
-    return "刁蛮的顾客" if name in {"寸蛮的顾客", "习蛮的顾客"} else name
+    """Reconcile observed card readings for routing costs only, never saves or win/loss identity."""
+    return "刁蛮的顾客" if name in {"寸蛮的顾客", "习蛮的顾客", "可蛮的顾客"} else name
 
 
 def final_cost(name: str, retries: dict, stalls: set, history: float, tier_risk: float) -> float:
