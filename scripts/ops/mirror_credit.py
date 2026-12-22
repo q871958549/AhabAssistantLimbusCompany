@@ -175,9 +175,77 @@ def _archived_opening(path, screen, balance):
     return True
 
 
+def _narrow_owned(path: Path, screen: tuple, balance: int) -> bool:
+    """Three narrow leading 1s can merge with the star. Never replace a conflicting digit."""
+    items, size = screen
+    if (type(balance) is not int or not 1100 <= balance <= 9999 or size != (2560, 1440)
+            or not path.is_file() or path.is_symlink()
+            or _field(screen, 495, 89, 175, 35) != "西西弗的星之恩惠"
+            or _field(screen, 1488, 95, 62, 30) != "拥有" or _field(screen, 1885, 96, 62, 30) != "可用"
+            or _field(screen, 2392, 1340, 106, 65) != "完成"
+            or any(word in i["text"] for i in items for word in ("确认", "取消", "是否", "放弃", "购买", "确定"))):
+        return False
+    tokens = [i for i in items if 1560 <= i["cx"] <= 1775 and 60 <= i["cy"] <= 125]
+    if (len(tokens) != 1 or tokens[0]["text"] != str(balance)
+            or not .80 <= (tokens[0].get("score") or 0) < .85
+            or abs(tokens[0]["cx"] - 1670) > 4 or abs(tokens[0]["cy"] - 97) > 4):
+        return False
+    from copy import copy
+
+    import cv2
+    import numpy as np
+
+    from module.ocr import ocr
+
+    with Image.open(path) as im:
+        if im.size != size:
+            return False
+        band = np.asarray(im.crop((1590, 60, 1745, 125)).convert("L"))
+        ink = (band > 120).astype(np.uint8)
+        parts = sorted((x,y,w,h) for x,y,w,h,area in cv2.connectedComponentsWithStats(ink)[2][1:] if area > 80)
+        if len(parts) != 5:
+            return False
+        x,y,w,h = parts[0]
+        if abs(x-28) > 2 or abs(y-18) > 2 or abs(w-35) > 2 or abs(h-36) > 2:
+            return False
+        for (x,y,w,h), start, digit in zip(parts[1:], (72,86,99,114), str(balance), strict=True):
+            if (abs(x-start) > 2 or abs(y-19) > 2 or abs(h-34) > 2
+                    or abs(w - (9 if digit=="1" else 14)) > 1):
+                return False
+        # Include the whole last glyph. Cutting into the 6 can turn it into a 0.
+        for box in ((1656,69,1725,122), (1654,66,1727,125)):
+            read = copy(ocr.engine)(np.asarray(im.crop(box).convert("RGB")), use_cls=False)
+            if (tuple(read.txts or ()) != (str(balance),) or len(read.scores or ()) != 1
+                    or not .98 <= float(read.scores[0]) <= 1):
+                return False
+    return True
+
+
+def matched_push_opening(run: Path, screen: dict, balance: int) -> bool:
+    """Require two chronological captures and independent reads of the original opening."""
+    first, second = run/"starlight_entry.png", run/"verified_opening.png"
+    try:
+        if (screen.get("saved_path") != str(second) or run.is_symlink()
+                or any(p.is_symlink() or not p.is_file() for p in (first, second)) or first.samefile(second)
+                or not 0 < second.stat().st_mtime - first.stat().st_mtime <= 15):
+            return False
+        hashes = [_digest(p) for p in (first, second)]
+        # The surrounding animation may move, but the complete numeric field must not.
+        box = (1654, 66, 1727, 125)
+        with Image.open(first) as left, Image.open(second) as right:
+            if left.crop(box).convert("RGB").tobytes() != right.crop(box).convert("RGB").tobytes():
+                return False
+        return (_narrow_owned(second, (screen["ocr_items"], tuple(screen["image_size"])), balance)
+                and _narrow_owned(first, _ocr(first), balance)
+                and hashes == [_digest(p) for p in (first, second)])
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        logging.warning("入口星芒局部核验失败，保留现场 %s", exc)
+        return False
+
+
 def _report_opening(path, screen, balance):
     """Reporting only. A star merged into 本809 needs both the artwork and two numeric reads."""
-    if _archived_opening(path, screen, balance):
+    if _archived_opening(path, screen, balance) or _narrow_owned(path, screen, balance):
         return True
     if not _owned_field_visible(path, screen, balance, report_icon=True):
         return False

@@ -27,7 +27,7 @@ class RecoveryDenied(RuntimeError):
     pass
 
 
-def owned_starlight(screen):
+def owned_starlight(screen, *, opening: Path | None = None, expected: int | None = None):
     """Read the owned balance, never the available bonus or the coin conversion."""
     check_screen(screen)
     if not {"西西弗的星之恩惠", "拥有", "可用"} <= set(_words(screen)):
@@ -39,7 +39,12 @@ def owned_starlight(screen):
         and re.fullmatch(r"[0-9]{1,5}", i["text"])
     ]
     if len(values) != 1 or (values[0].get("score") or 0) < 0.85:
-        raise RecoveryDenied("星芒余额不明确")
+        from scripts.ops.mirror_credit import matched_push_opening
+
+        if (opening is None or type(expected) is not int or len(values) != 1
+                or values[0]["text"] != str(expected) or not matched_push_opening(opening, screen, expected)):
+            raise RecoveryDenied("星芒余额不明确")
+        logging.info("已核实两帧拥有星芒数额，四次局部读数与入口一致")
     return int(values[0]["text"])
 
 
@@ -51,7 +56,13 @@ def record_opening(summary, value, out_dir, display, *, resuming):
         if type(value) is not int or value < 1100:
             raise RecoveryDenied("未确认拥有至少 1100 星芒，停止满加成")
         screen, rc = inspect_screen(display=display, save_path=out_dir / "verified_opening.png", quiet=False)
-        if rc or owned_starlight(screen) != value:
+        fresh = (summary.get("mode") == "endless_15f" and summary.get("team") == 3
+                 and summary.get("formation_number") == 3 and summary.get("gift_systems") == ["charge", "tremor"]
+                 and summary.get("start_floor") == 0 and summary.get("opening_cost") == 930
+                 and summary.get("outcome") == "running" and summary.get("entry_starlight") is None
+                 and not summary.get("recovery") and type(summary.get("modules_before")) is int
+                 and summary["modules_before"] >= 10 and screen.get("display") == display)
+        if rc or owned_starlight(screen, opening=out_dir if fresh else None, expected=value) != value:
             raise RecoveryDenied("两次星芒读数不符，停止满加成")
     if type(value) is not int or value < 0:
         return

@@ -1578,3 +1578,84 @@ def test_push_validation_does_not_infer_a_clear_from_a_module_drop(tmp_path, mon
     if issue == "ok":
         assert credit.confirmed_push_clear(run,summary,50)
     assert read_json(report) == summary
+
+
+@pytest.mark.parametrize("issue", [
+    "ok", "single", "mismatch", "conflict", "unreadable", "overlay", "foreign", "multiple", "no_header",
+    "low", "not_full", "changed", "shifted", "stale", "same", "symlink", "page", "wrong_source", "noise",
+    "bad_one", "resumed", "short", "wrong_team", "excess", "server", "no_modules", "paid", "hidden",
+])
+def test_push_opening_weak_four_digits_need_two_real_readings(tmp_path, monkeypatch, issue):
+    from PIL import ImageDraw
+
+    from module import ocr as ocr_module
+    from scripts.ops import mirror_recovery as recovery
+
+    source = tmp_path / "starlight_entry.png"
+    verified = tmp_path / "verified_opening.png"
+    frame = Image.new("L",(2560,1440))
+    draw = ImageDraw.Draw(frame)
+    draw.rectangle((1618,78,1652,113), outline=198, width=2)
+    for i,left in enumerate((1662,1676,1689,1704)):
+        draw.rectangle((left,79,left+(13 if i==3 or (i==2 and issue=="bad_one") else 8),112),fill=198)
+    if issue=="noise":
+        draw.rectangle((1722,79,1731,112),fill=177)
+    if issue!="single":
+        frame.save(source)
+    if issue=="changed":
+        frame.putpixel((1709,91),0)
+    if issue=="same":
+        verified.hardlink_to(source)
+    elif issue=="symlink":
+        verified.symlink_to(source)
+    else:
+        frame.save(verified)
+    if issue!="single":
+        import os
+
+        os.utime(source,(100,100))
+        os.utime(verified,(118 if issue=="stale" else 101,)*2)
+    items=[dict(cx=x,cy=y,text=t,score=.99) for x,y,t in (
+        (495,89,"西西弗的星之恩惠"),(1488,94,"拥有"),(1885,96,"可用"),(2392,1340,"完成"))]
+    if issue=="no_header":
+        items.pop()
+    if issue=="overlay":
+        items.append(dict(text="是否",cx=1050,cy=320,score=.99))
+    items.append(dict(cx=1701 if issue=="shifted" else 1670,cy=97,text="1110" if issue=="conflict" else "1116",
+                      score=.28 if issue=="unreadable" else .8095))
+    if issue=="multiple":
+        items.append(dict(items[-1]))
+    if issue=="hidden":
+        items.append(dict(text="本",cx=1603,cy=91,score=.43))
+    screen=dict(source="file" if issue=="wrong_source" else "live_display",display_alive=True,
+                processes=dict(ops_runners=[],limbus=[123]),image_size=[2560,1440],ocr_items=items,
+                saved_path=str(source if issue=="foreign" else verified),display=":2")
+    def inspect(**kw):
+        return screen, int(issue=="server")
+    monkeypatch.setattr(recovery,"inspect_screen",inspect)
+    monkeypatch.setattr(credit,"_ocr",lambda p:(items[:-1] if issue=="page" else items,(2560,1440)))
+    calls=[]
+    def engine(pixels,*,use_cls):
+        assert use_cls is False
+        calls.append(pixels.shape[:2])
+        weak = issue=="low" and len(calls)==4
+        text="1110" if issue=="mismatch" and len(calls)==2 else "1116"
+        return SimpleNamespace(txts=[text], scores=[.979 if weak else .99])
+    monkeypatch.setattr(ocr_module,"ocr",SimpleNamespace(engine=engine))
+    summary=dict(mode="endless_15f",team=2 if issue=="wrong_team" else 3,formation_number=3,
+                 starlight_preset="full_3",opening_cost=0 if issue=="not_full" else 930,
+                 start_floor=0,entry_starlight=1116 if issue=="paid" else None,
+                 modules_before=9 if issue=="no_modules" else 50,outcome="running",gift_systems=["charge","tremor"])
+    def check():
+        amount={"short":1099,"excess":11160}.get(issue,1116)
+        return recovery.record_opening(summary,amount,tmp_path,":2",resuming=issue=="resumed")
+    if issue=="ok":
+        check()
+        assert summary["entry_starlight"]==1116 and len(calls)==4 and len(set(calls))==2
+        assert credit._report_opening(verified,(items,(2560,1440)),1116)
+    else:
+        with pytest.raises(recovery.RecoveryDenied):
+            check()
+        assert not (tmp_path/"cycle_summary.json").exists()
+    with pytest.raises(recovery.RecoveryDenied):
+        recovery.owned_starlight(screen)
