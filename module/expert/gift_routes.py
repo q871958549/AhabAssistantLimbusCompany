@@ -151,3 +151,43 @@ def special_keyword(title: str, observed: list[str]) -> str | None:
     if route and route[1] not in observed and route[1] not in special_pairs(observed):
         return route[0]
     return None
+
+
+# Only break an existing tie. In particular, a useful effect cannot offset a harder trial.
+_FREE_EFFECTS = {
+    "便携式急救包": ("体力不高于50%", "友方单位恢复其体力上限25%的体力"),
+    "异想狩猎": ("集中遭遇战开始时", "使全体友方单位获得2层伤害强化"),
+    "星象盘碎片": ("暴食以外属性的E.G.O技能", "随机获得1个E.G.O资源"),
+}
+
+
+def free_gift_tie(ranked: list[dict], choices: list[dict], owned: list[str]) -> dict | None:
+    """First place was determined by card position on the free three-gift screen."""
+    if (len(ranked) != 3 or len(choices) != 3
+            or any(type(r.get("index")) is not int for r in ranked)
+            or {r["index"] for r in ranked} != {0, 1, 2}
+            or len({c.get("gift_name") for c in choices}) != 3):
+        return None
+    top = ranked[0]
+    fallback = top.get("gift_name")
+    if (fallback not in ("强压的重担", "试用计划指南", "预约优惠券", "包装缎带")
+            or type(top.get("net_score")) not in (float, int) or top["net_score"] <= 0):
+        return None
+    for row in ranked:
+        card = choices[row["index"]]
+        text, title = card["trial_text"], card["gift_name"]
+        if (not title or title != row.get("gift_name") or "苦难" in text or "敌方等级" in text
+                or not text.removeprefix("已持有\n").startswith(f"获得E.G.O饰品\n{title}\n")
+                or row.get("threat_penalty") != 0):
+            return None
+    seen = {s.strip().rstrip("+") for s in owned if isinstance(s, str)}
+    for name, effects in _FREE_EFFECTS.items():
+        if name in seen or (fallback == "包装缎带" and name != "便携式急救包"):
+            continue
+        for row in ranked[1:]:
+            text = choices[row["index"]]["trial_text"].replace("\n", "")
+            if (row["gift_name"] == name and row.get("net_score") == top["net_score"]
+                    and choices[row["index"]]["gift_tier"] == choices[top["index"]]["gift_tier"]
+                    and "已持有" not in text and all(e in text for e in effects)):
+                return row
+    return None

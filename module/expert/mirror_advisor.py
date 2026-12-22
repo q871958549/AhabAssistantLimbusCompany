@@ -383,6 +383,15 @@ class MirrorExpertAdvisor:
                 if adjusted[0] != ranked_items[0]:
                     result.update(ranked=adjusted, recommended_index=adjusted[0]["index"], farm_choice="recipe_material")
 
+        if calibrated and not self.dual_farm and not self.hollow_farm and pick_count == 1:
+            from module.expert.gift_routes import free_gift_tie
+
+            if winner := free_gift_tie(ranked_items, choices, self.owned_gifts):
+                original = ranked_items[0]["gift_name"]
+                winner["reason"] = f"[免费同分，优先团队收益，原首选{original}] " + str(winner.get("reason", ""))
+                result.update(ranked=[winner, *(row for row in ranked_items if row is not winner)],
+                              recommended_index=winner["index"], free_gift_priority=winner["gift_name"])
+
         ranked = result.get("ranked") or []
         ordered_indices = [int(item["index"]) for item in ranked if 0 <= int(item["index"]) < len(cards)]
         if not ordered_indices:

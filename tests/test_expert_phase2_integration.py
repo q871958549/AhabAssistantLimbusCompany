@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import pytest
 from PIL import Image
 from PySide6.QtWidgets import QApplication
 
@@ -417,3 +418,58 @@ def test_half_incoming_damage_and_long_fight_trial_pair(monkeypatch, tmp_path):
     assert advisor.trial_ledger["damage_taken_pct"] == -7.5
     assert advisor.trial_ledger["damage_dealt_pct"] == 7.5
     assert 1 not in advisor.choose_trial_gift_order(floor=2, cards=cards, pick_count=2)
+
+
+@pytest.mark.parametrize("team", [("charge", "tremor"), ("bleed", "charge")])
+@pytest.mark.parametrize("fault", ["ok", "owned", "label", "cost", "weaker", "incomplete", "wrong_title",
+                                   "breadth", "wrong_effect", "not_dual", "farm", "higher", "hollow"])
+def test_free_reward_tie_respects_the_whole_offer_and_never_pays_for_power(tmp_path, team, fault):
+    advisor = MirrorExpertAdvisor(archetype=team[0], hard_mode=True, memory_path=tmp_path / "memo")
+    advisor.secondary_archetype = team[1] if fault != "not_dual" else None
+    advisor.dual_farm = fault == "farm"
+    advisor.hollow_farm = fault == "hollow"
+    records = []
+    advisor.record_stage = lambda stage, result, **kw: records.append(result)
+    options = [
+        ("强压的重担", "回合结束时，若没有除自身以外的友方单位存活，则下回合消耗剩余体力5%的体力"),
+        ("异想狩猎", "集中遭遇战开始时，使全体友\n方单位获得2层伤害强化。"),
+        ("试用计划指南", "商店技能替换所需经费减少30%（不包括技能观测的消耗）"),
+    ]
+    cards = [dict(gift_name=name, gift_tier=2, trial_text=f"获得E.G.O饰品\n{name}\n{effect}")
+             for name, effect in options]
+    if fault == "owned":
+        advisor.owned_gifts = ["异想狩猎+"]
+    if fault == "label":
+        cards[1]["trial_text"] = "已持有\n" + cards[1]["trial_text"]
+    if fault == "cost":
+        cards[2]["trial_text"] += "\n追加的苦难\n敌方等级增加\n+2\n拼点威力+1"
+    if fault == "weaker":
+        cards[1]["gift_tier"] = 1
+    if fault == "higher":
+        cards[0]["gift_tier"] = 4
+    if fault == "incomplete":
+        cards[2]["trial_text"] = ""
+    if fault == "wrong_title":
+        cards[1]["trial_text"] = cards[1]["trial_text"].replace("异想狩猎", "其他")
+    if fault == "wrong_effect":
+        cards[1]["trial_text"] = cards[1]["trial_text"].replace("伤害强化", "伤害降低")
+    if fault == "breadth":
+        cards.pop()
+    gifts, ledger = list(advisor.owned_gifts), dict(advisor.trial_ledger)
+    order = advisor.choose_trial_gift_order(5, cards)
+    assert order == ([1] if fault == "ok" else [0])
+    assert bool(records[0]["result"].get("free_gift_priority")) == (fault == "ok")
+    assert advisor.owned_gifts == gifts and advisor.trial_ledger == ledger
+
+
+@pytest.mark.parametrize("name,request_text,original", [
+    ("便携式急救包", "回合开始时，使体力不高于50%的1名友方单位恢复其体力上限25%的体力", "包装缎带"),
+    ("星象盘碎片", "回合开始时，上回合每使用一个暴食以外属性的E.G.O技能，随机获得1个E.G.O资源。", "预约优惠券"),
+])
+def test_free_reward_prefers_observed_healing_and_resources(tmp_path, name, request_text, original):
+    advisor = MirrorExpertAdvisor(archetype="charge", hard_mode=True, memory_path=tmp_path / "memo")
+    advisor.secondary_archetype = "tremor"
+    advisor.record_stage = lambda *a, **kw: None
+    cards = [dict(gift_name=title, gift_tier=2, trial_text=f"获得E.G.O饰品\n{title}\n{text}")
+             for title, text in [(original, "泛用加成"), (name, request_text), ("试用计划指南", "商店技能替换")]]
+    assert advisor.choose_trial_gift_order(5, cards) == [1]
