@@ -230,3 +230,102 @@ def test_f4_amber_uses_remaining_roll_only_for_a_slow_unpreferred_page(team,case
     assert page.get("farm_refresh_reason")==("amber_duration" if tag else None)
     if case in ("no_roll","endless","other_floor","threshold","finished","positive"):
         assert choice==(selected,False)
+
+
+@pytest.mark.parametrize("case", [
+    "actual", "rgb", "noir", "fifteen", "missing", "cropped", "blur", "two", "unequal",
+    "shifted", "fourth", "touching", "tilt", "short", "wide", "misplaced", "no_button", "nan",
+    "trial", "unparsed", "conflict", "multi", "title", "truncated", "wrong_header", "foreign",
+    "hollow", "easy", "other", "all_owned", "reordered", "unknown_title",
+])
+def test_read_actual_tier_on_complete_three_card_free_page(tmp_path, monkeypatch, case):
+    """F4 after the paid pair. A duplicate was beating an unowned III read as the fallback II."""
+    from copy import deepcopy
+
+    import numpy as np
+    from PIL import Image
+
+    from module.expert.mirror_advisor import MirrorExpertAdvisor
+
+    monkeypatch.setattr("module.expert.mirror_advisor.cfg.experimental_rust_expert", True, raising=False)
+    monkeypatch.setattr("module.expert.mirror_advisor.cfg.experimental_record_keyframes", False, raising=False)
+    advisor = MirrorExpertAdvisor(archetype="charge" if case == "noir" else "bleed", hard_mode=case != "easy",
+                                  memory_path=tmp_path / "memo")
+    advisor.secondary_archetype = {"noir": "tremor", "other": "slash"}.get(case, "charge")
+    advisor.hollow_farm = case == "hollow"
+    advisor.dual_farm = case != "fifteen"
+    advisor.noir_push = False
+    advisor.owned_gifts = ["烟霾与铁丝网"]
+    records = []
+    advisor.record_stage = lambda stage, metadata, screenshot: records.append(metadata)
+    pixels = np.zeros((1440, 2560), dtype=np.uint8)
+    cards = []
+    for i, title in enumerate(("包装缎带", "破碎罗盘", "烟霾与铁丝网")):
+        x = 553 + 529*i
+        for j in range(3):
+            left = x + 169 + 10*j
+            pixels[441:475, left:left+5] = 187
+        prefix = "已持有\n" if i != 1 or case == "all_owned" else ""
+        cards.append(dict(button=(x, 720), gift_tier=2, gift_name=title, has_trial=False,
+                          trial_text=f"{prefix}获得E.G.O饰品\n{title}\n波次的首个回合开始时，施加效果。"))
+    x = cards[1]["button"][0]
+    if case == "blur":
+        pixels[441:475, x+169:x+174] = 124
+    if case in ("two", "unequal"):
+        for i in (range(3) if case == "two" else [2]):
+            pixels[441:475, 553+529*i+189:553+529*i+194] = 0
+    if case == "shifted":
+        pixels = np.roll(pixels, 6, axis=0)
+    if case == "fourth":
+        pixels[441:475, x+159:x+164] = 187
+    if case == "touching":
+        pixels[447:457, x+173:x+180] = 187
+    if case == "tilt":
+        pixels[456:475] = np.roll(pixels[456:475], 3, axis=1)
+    if case == "short":
+        pixels[441:449, x+165:x+195] = 0
+    if case == "wide":
+        pixels[441:475, x+177:x+187] = 187
+    if case == "misplaced":
+        cards[0]["button"] = (553, 591)
+    if case == "no_button":
+        cards[2].pop("button")
+    if case == "nan":
+        cards[1]["button"] = (float("nan"), 720)
+    if case == "trial":
+        cards[2]["has_trial"] = True
+    if case == "unparsed":
+        cards[0]["trial_text"] += "\n追加的苦难\n敌方等级增加+2"
+    if case == "conflict":
+        cards[2]["gift_tier"] = 4
+    if case == "title":
+        cards[0]["gift_name"] = "其他"
+    if case == "truncated":
+        cards[1]["trial_text"] = "获得E.G.O饰品\n破碎罗盘\n"
+    if case == "wrong_header":
+        cards[1]["trial_text"] += "\n获得E.G.O饰品\n另一张"
+    if case == "foreign":
+        cards[1]["trial_text"] += "\n敌方等级增加"
+    if case == "reordered":
+        cards.reverse()
+    if case == "unknown_title":
+        cards[1].update(gift_name="未识别", trial_text="获得E.G.O饰品\n未识别\n无法读取")
+    frame = Image.fromarray(pixels)
+    if case == "missing":
+        frame = None
+    if case == "cropped":
+        frame = frame.crop((0, 0, 2560, 1190))
+    if case == "rgb":
+        frame = frame.convert("RGB")
+    original = deepcopy(cards)
+    picked = advisor.choose_trial_gift_order(12 if case == "fifteen" else 4, cards,
+                                              2 if case == "multi" else 1, screenshot=frame)
+    applied = case in ("actual", "rgb", "noir", "fifteen")
+    rec, = records
+    tiers = [c["gift_tier"] for c in rec["request"]["choices"]]
+    assert tiers == ([3]*3 if applied else [c["gift_tier"] for c in original])
+    assert rec.get("visible_reward_tier") == (3 if applied else None)
+    assert cards == original and advisor.owned_gifts == ["烟霾与铁丝网"]
+    if applied:
+        assert picked == [1] and rec["result"]["ranked"][0]["gift_value"] == 24
+        assert all(r["threat_penalty"] == 0 for r in rec["result"]["ranked"])

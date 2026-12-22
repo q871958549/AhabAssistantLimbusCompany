@@ -301,6 +301,14 @@ class MirrorExpertAdvisor:
         # Avoid making a card with a truncated description look safer than a
         # neighbor whose risk could be reconstructed. Score the whole board alike.
         choices = request["choices"]
+        printed_tier = None
+        if self.hard_mode and self._dual_route() and not self.hollow_farm and pick_count == 1:
+            from module.expert.gift_routes import visible_reward_tier
+
+            printed_tier = visible_reward_tier(cards, screenshot, self.owned_gifts)
+            if printed_tier is not None:
+                for choice in choices:
+                    choice["gift_tier"] = printed_tier
         corrected = []
         for choice in choices:
             raw, name = choice["trial_text"], choice["gift_name"]
@@ -425,6 +433,7 @@ class MirrorExpertAdvisor:
         self.record_stage(
             f"mirror_trial_f{request['floor']}",
             {"request": request, "result": result, "pick_count": pick_count,
+             **({"visible_reward_tier": printed_tier} if printed_tier is not None else {}),
              **({"gift_title_reads": corrected} if corrected else {}),
              **({"trial_header_reads": header_reads} if header_reads else {}),
              **({"catalog_matches": evidence} if evidence else {})},

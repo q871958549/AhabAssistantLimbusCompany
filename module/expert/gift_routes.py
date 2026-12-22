@@ -172,6 +172,65 @@ def special_keyword(title: str, observed: list[str]) -> str | None:
     return None
 
 
+@cache
+def _reward_names() -> frozenset[str]:
+    try:
+        catalogue = json.loads(DEFAULT_KB_PATH.read_text(encoding="utf-8"))
+        return frozenset(g["name"] for g in catalogue["gifts"] if g["name"])
+    except (KeyError, ValueError, TypeError, OSError):
+        return frozenset()
+
+
+def visible_reward_tier(cards: list[dict], screenshot: object, owned: list[str]) -> int | None:
+    """Recover a higher printed tier on a free page, never transfer a neighbor's tier."""
+    import numpy as np
+    from PIL import Image
+
+    if (not isinstance(screenshot, Image.Image) or screenshot.size != (2560, 1440)
+            or screenshot.mode not in ("L", "RGB", "RGBA") or len(cards) != 3):
+        return None
+    names = [card.get("gift_name") for card in cards]
+    if (not all(isinstance(name, str) and name in _reward_names() for name in names)
+            or len(set(names)) != 3):
+        return None
+    seen = {name.strip().rstrip("+").strip() for name in owned if isinstance(name, str)}
+    fresh = False
+    for i, (card, title) in enumerate(zip(cards, names)):
+        label, pos = card.get("trial_text"), card.get("button")
+        if (card.get("has_trial") is not False or card.get("gift_tier") != 2
+                or not isinstance(label, str) or "苦难" in label or "敌方等级" in label
+                or label.count("获得E.G.O饰品") != 1 or not isinstance(pos, (list, tuple)) or len(pos) != 2):
+            return None
+        text = label.removeprefix("已持有\n")
+        heading = f"获得E.G.O饰品\n{title}\n"
+        if not text.startswith(heading) or not text[len(heading):].strip() or "已持有" in text:
+            return None
+        fresh |= label == text and title not in seen
+
+        # Same three fixed anchors as the ownership badges. The four-card trial row is higher.
+        x = 553 + i*529
+        if (any(not isinstance(n, (int, float, np.integer, np.floating)) for n in pos)
+                or not abs(float(pos[0])-x) <= 18 or not abs(float(pos[1])-720) <= 24):
+            return None
+        # F4 rerun: the white III has 34px strokes, 3–5px wide and 10px apart.
+        # Reject extra ink, joined strokes, truncated numerals and the adjacent artwork.
+        patch = np.asarray(screenshot.crop((x+157, 437, x+196, 479)).convert("L"))
+        ink = patch > 155
+        edges = np.diff(np.r_[0, ink.sum(axis=0) >= 30, 0])
+        starts, ends = np.flatnonzero(edges == 1), np.flatnonzero(edges == -1)
+        if (len(starts) != 3 or np.max(abs(starts - [12, 22, 32])) > 1
+                or not np.all((ends-starts >= 3) & (ends-starts <= 5))):
+            return None
+        for left, right in zip(starts, ends):
+            if not ink[5:37, left+1:right-1].all():
+                return None
+            ink[3:39, left:right] = False
+        if ink.any():
+            return None
+    # If all three are duplicates, keep the existing material preference.
+    return 3 if fresh else None
+
+
 # Only break an existing tie. In particular, a useful effect cannot offset a harder trial.
 _FREE_EFFECTS = {
     "便携式急救包": ("体力不高于50%", "友方单位恢复其体力上限25%的体力"),
