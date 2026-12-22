@@ -723,6 +723,52 @@ def _retired_summary(run: Path) -> dict:
     return saved
 
 
+def _archived_modules(path):
+    """Offline crop only. Never initialize a game window for a historical report."""
+    import numpy as np
+    from PIL import Image
+
+    from module.ocr import ocr
+    from scripts.ops.mirror_recovery import upright_digits
+
+    with Image.open(path) as shot:
+        if shot.size != (2560, 1440):
+            return None
+        digits = upright_digits(ocr.engine, np.asarray(shot.crop((876, 1250, 963, 1310)).convert("RGB")))
+        return int(digits) if digits and digits.isdecimal() else None
+
+
+def _converted_before_return(run, prior, summary, saved):
+    """A short, evidenced lobby conversion may join reports only. No restoration or credit."""
+    receipt = summary["recovery"]
+    first, last = saved["modules_after"], summary["modules_before"]
+    log = run.with_suffix(".log")
+    frames = [prior/"lobby_after.png", run/"lobby_before.png", run/"recover_lobby.png"]
+    try:
+        if (type(first) is not int or type(last) is not int or not 10 <= first < last
+                or prior != run.parent/receipt["source"] or "landing_modules" in receipt
+                or receipt.get("last_scene") != "extreme_battle" or saved["max_floor"] != 15
+                or any(p.is_symlink() or not p.is_file() for p in (*frames, log, run/"last_progress.json"))):
+            return False
+        live = read_json(run/"last_progress.json")
+        stop, menu = saved["interrupted_at"], receipt["menu_verified_at"]
+        a, b, c = (p.stat().st_mtime for p in frames)
+        if (live.get("modules_before") != last or not stop <= a < b < c <= menu <= receipt["confirmed_at"]
+                <= live["started_at"] <= stop + 300):
+            return False
+        with log.open(encoding="utf-8") as stream:
+            text = stream.read(65536)
+        check = re.findall(r"^\[PRE_CHECK\] modules=(\d+) stamina=(\d+)/(\d+) min_modules=10$", text, re.M)
+        before = re.fullmatch(r"(\d+)/(\d+)", saved["stamina_after"])
+        if (not before or len(check) != 1 or int(check[0][0]) != last or before[2] != check[0][2]
+                or not 0 <= int(check[0][1]) + 20*(last-first) - int(before[1]) <= 1
+                or not 0 <= text.find("开始执行 体力换饼") < text.find("结束执行 体力换饼") < text.find("[PRE_CHECK]")):
+            return False
+        return [_archived_modules(path) for path in frames] == [first, last, last]
+    except (AttributeError, ImportError, OSError, ValueError, TypeError, KeyError, RuntimeError):
+        return False
+
+
 def _review_history(run, summary):
     """Keep resumed attempts separate from uninterrupted code reloads and the final settlement."""
     from scripts.ops.mirror_recovery import _previous_run
@@ -744,7 +790,8 @@ def _review_history(run, summary):
                 earlier.extend((p, None) for p in reversed(chain))
                 run = chain[0]
                 summary = _retired_summary(run)
-            if not (summary.get("recovery") or {}).get("pending_retry") and (matched := previous_segment(run, summary)):
+            if (not (summary.get("recovery") or {}).get("pending_retry")
+                    and (matched := previous_segment(run, summary, review_conversion=_converted_before_return))):
                 earlier.append((matched, None))
                 run = matched
                 summary = read_json(run / "cycle_summary.json")
@@ -1022,14 +1069,16 @@ def review_cycle(run_dir: Path, summary: dict, *, reuse: bool = False) -> dict:
                 logging.warning("无法核实换版前战报，仅保留当前段 %s", exc)
                 sources = None
         if summary.get("mode") == "endless_15f" and summary.get("max_floor") == 15:
-            from scripts.ops.mirror_endurance import wave_review
+            from scripts.ops.mirror_endurance import final_fights, wave_review
 
             segments = []
             if sources is not None:
                 segments = [read_json(p / "cycle_summary.json") for p, _ in earlier]
                 segments.extend(read_json(p / "cycle_summary.json") for p in chain)
-            fights = [e for segment in [*segments, summary] for e in segment.get("battle_events") or []
-                      if isinstance(e, dict) and e.get("floor") == 15]
+            fights = final_fights([*segments, summary])
+            if replays := sum(e.get("map_replay") is True for e in fights):
+                report["final_map_replays"] = replays
+                report["review"].append(f"十五层回图后从首波重打 {replays} 次，和战败重试分开统计。")
             waves = wave_review(fights)
             if waves:
                 report["final_waves"] = waves

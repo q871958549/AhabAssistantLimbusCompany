@@ -9,7 +9,38 @@ from scripts.ops.mirror_state import read_json
 from scripts.ops.mirror_teams import push_matches
 
 
-def previous_segment(run: Path, summary: dict) -> Path | None:
+def final_cutoff_budget(events):
+    """Only an unfinished, advancing boss fight may retain the balance of its battle clock."""
+    from scripts.ops.mirror_review import _valid_battle_budget
+
+    last = events[-1] if events else None
+    if (not isinstance(last, dict) or last.get("floor") != 15 or last.get("interrupted_by") != "cycle_timeout"
+            or last.get("exit_scene") or last.get("stalled") is not False or last.get("deadline_reached") is not False
+            or type(last.get("attempt_advances")) is not int or last["attempt_advances"] < 2
+            or not _valid_battle_budget(last) or last["last_advance_age_sec"] > 180):
+        return None
+    remaining = last["hard_limit_remaining_sec"]
+    return remaining if remaining > 0 else None
+
+
+def carried_budget(resume, saved):
+    """Only after the normal same-game, same-fight verification. A map landing is a new fight."""
+    if (not resume or not saved or resume.get("resumed_scene") != "battle"
+            or resume.get("last_scene") != "extreme_battle" or resume.get("cycle_playback") is not True
+            or not resume.get("floor") == saved.get("max_floor") == 15
+            or not resume.get("mode") == saved.get("mode") == "endless_15f"
+            or not resume.get("preset") == saved.get("starlight_preset") == "full_3"
+            or not resume.get("team") == saved.get("team") in (2, 3)
+            or saved.get("modules_after") is not None or saved.get("outcome") != "timeout"):
+        return None
+    events = saved.get("battle_events")
+    remaining = final_cutoff_budget(events)
+    if remaining and events[-1]["last_wave_turn"] == resume.get("last_wave_turn"):
+        return remaining
+    return None
+
+
+def previous_segment(run: Path, summary: dict, *, review_conversion=None) -> Path | None:
     from scripts.ops.mirror_recovery import _previous_run
 
     source = summary.get("advisor_source")
@@ -54,7 +85,8 @@ def previous_segment(run: Path, summary: dict) -> Path | None:
                 or receipt["floor"] != floor or receipt["preset"] != "full_3"
                 or (not playback and receipt["resumed_scene"] not in ("battle", "settlement_check"))
                 or any(receipt[k] != saved[k] for k in ("team", "mode", "entry_starlight", "interrupted_at", "modules_before"))
-                or receipt.get("landing_modules", receipt["modules_before"]) != summary["modules_before"]
+                or (receipt.get("landing_modules", receipt["modules_before"]) != summary["modules_before"]
+                    and not (playback and review_conversion and review_conversion(run, prior, summary, saved)))
                 or any(receipt[k] != beat[k] for k in ("started_at", "last_progress_at"))
                 or not 0 < beat["started_at"] <= beat["last_progress_at"] <= saved["interrupted_at"]
                 <= receipt["confirmed_at"] <= saved["interrupted_at"] + 7200):
@@ -132,6 +164,27 @@ def restore_decisions(advisor, prior: Path, floor: int) -> None:
     advisor.last_loss_boards = boards if len(history) == 1 else []
 
 
+def final_fights(segments):
+    """Keep a verified return from the saved map separate from in-battle defeat retries."""
+    fights = []
+    for segment in segments:
+        rows = [e for e in segment.get("battle_events") or [] if isinstance(e, dict) and e.get("floor") == 15]
+        receipt = segment.get("recovery") or {}
+        if (rows and fights and receipt.get("cycle_playback") is True and receipt.get("infinity_menu") is True
+                and receipt.get("resumed_scene") == "mirror_map" and segment.get("start_floor") == 15
+                and receipt.get("floor") == 15 and segment.get("opening_cost") == 0
+                and segment.get("advisor_source") and segment["advisor_source"] == receipt.get("source")
+                and fights[-1].get("interrupted_by") == "cycle_timeout"):
+            prior = receipt.get("last_wave_turn")
+            first = next((row for e in rows for row in e.get("clash_observations") or [] if row.get("marker")), {})
+            if (isinstance(prior, list) and len(prior) == 3 and prior == fights[-1].get("last_wave_turn")
+                    and all(type(n) is int and n >= 1 for n in prior) and 1 < prior[0] <= prior[1]
+                    and first.get("attempt") == 0 and first.get("marker") == [1, prior[1], 1]):
+                rows[0] = dict(rows[0], map_replay=True)
+        fights.extend(rows)
+    return fights
+
+
 def wave_review(events: list[dict]) -> dict:
     """One forecast per attempt and labelled turn, even if the process changed during selection."""
     from module.expert.endgame import checked_health
@@ -142,6 +195,8 @@ def wave_review(events: list[dict]) -> dict:
     for event in events:
         if event.get("floor") != 15:
             continue
+        if event.get("map_replay") is True:
+            base += 1
         for r in event.get("clash_observations") or []:
             mark = r.get("marker")
             if (not isinstance(mark, (tuple, list)) or len(mark) != 3
