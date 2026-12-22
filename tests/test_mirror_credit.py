@@ -1659,3 +1659,36 @@ def test_push_opening_weak_four_digits_need_two_real_readings(tmp_path, monkeypa
         assert not (tmp_path/"cycle_summary.json").exists()
     with pytest.raises(recovery.RecoveryDenied):
         recovery.owned_starlight(screen)
+
+
+@pytest.mark.parametrize("issue", ["ok", "hidden_confirm", "overflow", "another_amount"])
+def test_push_opening_keeps_bottom_actions_and_checks_entire_page(tmp_path, monkeypatch, issue):
+    from scripts.ops import mirror_recovery as recovery
+    items = [dict(cx=x, cy=95, score=.99, text=text) for x,text in (
+        (495,"西西弗的星之恩惠"),(1488,"拥有"),(1670,"1116"),(1885,"可用"))]
+    items += [dict(cx=500,cy=940,score=.99,text="星") for i in range(85)]
+    items.append(dict(cx=2392,cy=1340,score=.99,text="完成"))
+    if issue=="hidden_confirm":
+        items.append(dict(cx=1440,cy=1210,score=.99,text="确认"))
+    elif issue=="another_amount":
+        items.append(dict(cx=1675,cy=97,score=.99,text="65"))
+    elif issue=="overflow":
+        items*=4
+    def inspect(*,max_lines=80, **kw):
+        return dict(source="live_display",display_alive=True,display=":2",image_size=[2560,1440],
+                    processes=dict(ops_runners=[],limbus=[23]),ocr_items=items[:max_lines],ocr_total=len(items)),0
+    monkeypatch.setattr(recovery,"inspect_screen",inspect)
+    summary = dict(starlight_preset="full_3",outcome="running",team=3)
+    if issue=="ok":
+        items[2]["score"]=.8095
+        summary.update(formation_number=3,mode="endless_15f",gift_systems=["charge","tremor"],
+                       start_floor=0,opening_cost=930,modules_before=50)
+        def proof(run,screen,value):
+            return len(screen["ocr_items"])==len(items) and screen["ocr_items"][-1]["text"]=="完成"
+        monkeypatch.setattr(credit,"matched_push_opening",proof)
+        recovery.record_opening(summary,1116,tmp_path,":2",resuming=False)
+        assert summary["entry_starlight"]==1116
+    else:
+        with pytest.raises(recovery.RecoveryDenied):
+            recovery.record_opening(summary,1116,tmp_path,":2",resuming=False)
+        assert not (tmp_path/"cycle_summary.json").exists()

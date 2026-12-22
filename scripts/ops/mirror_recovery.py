@@ -55,14 +55,19 @@ def record_opening(summary, value, out_dir, display, *, resuming):
     if summary.get("starlight_preset") == "full_3":
         if type(value) is not int or value < 1100:
             raise RecoveryDenied("未确认拥有至少 1100 星芒，停止满加成")
-        screen, rc = inspect_screen(display=display, save_path=out_dir / "verified_opening.png", quiet=False)
+        # The blessing page can return 91 tokens. Its final action and
+        # any late modal must be checked along with the amount at the top.
+        screen, rc = inspect_screen(display=display, save_path=out_dir / "verified_opening.png",
+                                    max_lines=256, quiet=False)
+        if rc or screen.get("ocr_total", len(screen["ocr_items"])) != len(screen["ocr_items"]):
+            raise RecoveryDenied("未完整读取星芒加护页")
         fresh = (summary.get("mode") == "endless_15f" and summary.get("team") == 3
                  and summary.get("formation_number") == 3 and summary.get("gift_systems") == ["charge", "tremor"]
                  and summary.get("start_floor") == 0 and summary.get("opening_cost") == 930
                  and summary.get("outcome") == "running" and summary.get("entry_starlight") is None
                  and not summary.get("recovery") and type(summary.get("modules_before")) is int
                  and summary["modules_before"] >= 10 and screen.get("display") == display)
-        if rc or owned_starlight(screen, opening=out_dir if fresh else None, expected=value) != value:
+        if owned_starlight(screen, opening=out_dir if fresh else None, expected=value) != value:
             raise RecoveryDenied("两次星芒读数不符，停止满加成")
     if type(value) is not int or value < 0:
         return
