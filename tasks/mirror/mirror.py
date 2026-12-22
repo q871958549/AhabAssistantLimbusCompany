@@ -3326,9 +3326,13 @@ class Mirror:
                     log.info("识别到通行证等级提升弹窗，确认关闭")
                     return auto.mouse_action_with_pos(fresh, offset=False)
             raise cannotOperateGameError("奖励确认后回执仍在，停止重复提交")
+        first = getattr(auto, "screenshot", None)
         fresh = auto.find_element(asset, take_screenshot=True, **match)
         if not fresh or max(abs(int(a) - int(b)) for a, b in zip(pos, fresh)) > 5:
-            raise cannotOperateGameError("奖励确认位置发生变化，保留当前画面")
+            review = getattr(self, "review_moved_award", None)
+            fresh = review(first) if callable(review) else None
+            if not fresh:
+                raise cannotOperateGameError("奖励确认位置发生变化，保留当前画面")
         if not observe(auto.screenshot):
             raise cannotOperateGameError("无法核实奖励回执，保留当前画面")
         self._receipt_submitted = True

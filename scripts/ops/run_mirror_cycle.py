@@ -1531,6 +1531,11 @@ def _run_cycle(args: argparse.Namespace) -> int:
             trial_sources = restore_trials(m.expert_advisor, out_dir, args.start_floor, team=team_num)
             _emit(f"[RELOAD] 仅恢复已核实苦难记录 {trial_sources or '无匹配'}")
     m.observe_receipt = lambda shot: capture_receipt(m, out_dir, shot)
+    if args.mode == "endless_15f" and args.starlight_preset == "full_3" and args.team in (2, 3):
+        from scripts.ops.mirror_credit import moved_award
+
+        m.observe_offer = lambda shot: capture_offer(out_dir, shot) if m.floor == 15 else None
+        m.review_moved_award = lambda first: moved_award(m, out_dir, first, auto)
     if args.mode == "farm_hard" and (resume or not args.start_floor):
         m.observe_offer = lambda shot: capture_offer(out_dir, shot)
         if args.display == ":2":

@@ -72,6 +72,47 @@ def _field(screen, cx, cy, rx, ry):
     return None
 
 
+def moved_award(mirror, run, first, auto):
+    """A shifting checkmark invalidates both positions. Never press the background claim."""
+    from scripts.ops.inspect_screen import _run_ocr_on_image
+
+    entry = getattr(mirror, "entry_starlight", None)
+    if (getattr(mirror, "floor", None) != 15 or type(entry) is not int or entry < 1100
+            or getattr(mirror, "_receipt_submitted", False)):
+        return None
+    try:
+        for key, shot in (("first", first), ("next", auto.screenshot)):
+            if shot is not None:
+                with (run / f"reward_shift_{key}.png").open("xb") as stream:
+                    shot.save(stream, format="PNG", compress_level=1)
+        previous = auto.screenshot
+        last = None
+        for _ in range(2):
+            auto.sleep(.25)
+            pos = auto.find_element("mirror/claim_reward/rewards_acquired_assets.png", take_screenshot=True,
+                                    model="normal", threshold=.90)
+            fresh = auto.screenshot
+            if (not pos or fresh is None or fresh is first or fresh is previous or fresh.size != (2560, 1440)
+                    or abs(pos[0]-1233) > 40 or abs(pos[1]-941) > 18
+                    or (last and max(abs(a-b) for a,b in zip(last,pos,strict=True)) > 5)):
+                return None
+            items = _run_ocr_on_image(fresh, quiet=False)
+            page = items, fresh.size
+            if (not _receipt_dialog(*page)
+                    or _field(page, 471, 843, 125, 33) != "15层[EXTREME]"
+                    or _field(page, 474, 974, 90, 40) != "总进度"
+                    or _field(page, 470, 1075, 90, 40) != "100%"
+                    or _field(page, 1311, 944, 56, 30) != "确认"
+                    or (receipt_balance(*page, entry) is None and not _receipt_dialog(*page, pending_total=True))):
+                return None
+            last, previous = pos, fresh
+        # The normal receipt observer must still validate and archive this exact frame.
+        return last if auto.screenshot is previous else None
+    except (AttributeError, KeyError, TypeError, ValueError, OSError) as exc:
+        logging.warning("十五层移动回执核验失败，未确认 %s", exc)
+        return None
+
+
 def _opening(screen, balance):
     tokens = {item["text"].replace(" ", "") for item in screen[0]}
     return ({"西西弗的星之恩惠", "拥有", "可用"} <= tokens
