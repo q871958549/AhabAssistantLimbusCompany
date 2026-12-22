@@ -2457,9 +2457,18 @@ def _confirm_card_preview(
         diag_out=diagnostics, preview_target=target,
     )
     unsafe = ("确认", "超频", "取消", "放弃")
-    if (not opened or not checked or checked[1] != target[1] or abs(checked[0]-target[0]) > 4
-            or (title and diagnostics.get("selected_title") != title)
-            or "侵蚀" not in header or any(k in header for k in unsafe)):
+    if not opened or "侵蚀" not in header or any(k in header for k in unsafe):
+        block = "header"
+    elif not checked:
+        block = "no_candidate"
+    elif (checked[1] != target[1] or abs(checked[0]-target[0]) > 4
+          or (title and diagnostics.get("selected_title") != title)):
+        block = "changed_card"
+    else:
+        block = None
+    if block:
+        if selection is not None:
+            selection["preview_block"] = block
         return reject("target_or_risk")
     # Reacquire after OCR. Never confirm from a saved picture, a closing
     # wheel, another turn, or a changed banner (including overclock).
@@ -2656,7 +2665,13 @@ def _equip_ego_on_slot(
             elif attempt == limit:
                 log.info(f"[ExtremeBattle EGO] 槽位 {slot_x_1440:.1f} 轮盘仍打开，收起停止"
                          f" 预览={(diag_out or {}).get('preview_check', 'unverified')}")
-                _dismiss_ego_wheel_if_open(board, scale, known_open=True)
+                dismissed = _dismiss_ego_wheel_if_open(board, scale, known_open=True)
+                if (dismissed and diag_out is not None and not replacing and scale == 1. and attempt == 3 and title
+                        and preferred_keywords == _CLASH_BREAK_EGO_KEYWORDS
+                        and diag_out.get("preview_check") == "target_or_risk"
+                        and diag_out.get("preview_block") == "no_candidate"):
+                    # Dismissal alone does not establish that the normal skill is back.
+                    diag_out["dismissed_clash"] = before
             preview = board
             continue
         if _dismiss_battle_detail_drawer_if_present(board, scale):
@@ -3898,6 +3913,43 @@ def _loaded_chain_gear(frame: np.ndarray) -> tuple[int, int] | None:
             or _is_ego_wheel_open(frame)[0] or detect_battle_detail_drawer_bgr(frame)[0]):
         return None
     return current
+
+
+def _recheck_dismissed_clash(before: np.ndarray, marker: tuple[str, str], x: float, ribbon: float) -> bool:
+    """After rejecting a preview, require the original lower skill and two fresh hopeless forecasts."""
+    if (not isinstance(before, np.ndarray) or before.shape != (1440, 2560, 3) or before.dtype != np.uint8
+            or not marker[0] or _wave_fraction(marker[0]) != marker[0]
+            or not re.fullmatch(r"[1-9][0-9]{0,2}", marker[1])
+            or not any(abs(x - _LATTICE_CENTER_1440 - i * _LATTICE_PITCH_1440) <= 1 for i in range(-3, 4))
+            or abs(ribbon - _perspective_ribbon_x_1440(x)) > .1):
+        return False
+    gear = _loaded_chain_gear(before)
+    if (not gear or _read_wave_turn(before, 1.) != marker or receipts.ego_badge(before, x, 1.)
+            or classify_column_sins_bgr(before, x, 1.)[2]):
+        return False
+    cols = [dict(cx=x, is_portrait=True)]
+    face, art = _portrait_samples(before, cols), receipts.skill_icon(before, x, 1.)
+    previous = before
+    # Each acquisition must still be fresh when its OCR finishes (same limit as _confirm_card_preview).
+    # The second read must independently pass all checks. No retries after a slow or missing frame.
+    for delay in (.25, .15):
+        time.sleep(delay)
+        started = time.monotonic()
+        board = _safe_color_screenshot(retries=1)
+        if (not isinstance(board, np.ndarray) or board.shape != before.shape or board.dtype != np.uint8
+                or np.shares_memory(previous, board) or np.shares_memory(before, board)
+                or receipts.changed_sin_rows(before, board) != () or receipts.ego_badge(board, x, 1.)
+                or not receipts.same_skill_art(art, receipts.skill_icon(board, x, 1.))
+                or classify_column_sins_bgr(board, x, 1.)[2]
+                or _portrait_moves(face, _portrait_samples(board, cols)).get(x) != x
+                or receipts.staggered(board, x, 1., _default_ocr_text)
+                or _loaded_chain_gear(board) != gear or _read_wave_turn(board, 1.) != marker
+                or _classify_ribbon_at_cx_bgr(board, ribbon_cx_1440=ribbon, col_x_1440=x, scale=1.,
+                                               strict=True, expected_row=0) != "绝对劣势"
+                or time.monotonic() - started > 2.5):
+            return False
+        previous = board
+    return True
 
 
 def _intact_clash_link(pair: tuple[np.ndarray, np.ndarray], marker: tuple[str, str],
@@ -5446,8 +5498,36 @@ def run_extreme_battle(
                               loaded=clash_diag.get("confirmed") is True)
                 if "preview_check" in clash_diag:
                     action["preview_check"] = clash_diag["preview_check"]
+                if "preview_block" in clash_diag:
+                    action["preview_block"] = clash_diag["preview_block"]
                 observation.setdefault("clash_cards", []).append(action)
             if not equipped and clash_diag.get("target_x") is not None:
+                # F15 Green Forest T1: slot two was reserved without a guard request (355 -> 233).
+                # Reconsider only a dismissed preview. Never try the card again or count an E.G.O.
+                original = clash_diag.pop("dismissed_clash", None)
+                if (original is not None and action and not action["loaded"]
+                        and action.get("preview_check") == "target_or_risk"
+                        and action.get("preview_block") == "no_candidate" and action["before"] == "绝对劣势"
+                        and noir and summary.floor == 15 and tier == "extreme" and scale == 1.
+                        and len(cols) == 7 and col_x == portrait_x and bad_col.get("is_portrait")
+                        and observation.get("marker") and not adjusted_bar and not same_game_turn_streak
+                        and not rebuilding_rejected and not retry_assignment and not guide_clicked
+                        and not rose_gimmick_active):
+                    check_deadline()
+                    verified = _recheck_dismissed_clash(
+                        original, (wave_str, game_turn_str), col_x, float(bad_col["ribbon_x"]),
+                    )
+                    check_deadline()
+                    action["ordinary_hopeless"] = verified
+                    if verified:
+                        auto.check_stop()
+                        sent = auto.mouse_click_settled(round(portrait_x), _SLOT_PORTRAIT_Y_1440) is True
+                        action["defense_requested"] = sent
+                        if sent:
+                            defense_fallbacks.append(portrait_x)
+                            time.sleep(.25)
+                    log.info(f"[ExtremeBattle F15 T{turn}] 预览收起后复核 {action}")
+                original = None
                 inactive.add(portrait_x)
                 all_bad_intact = False
                 ego_failed_streak = 0

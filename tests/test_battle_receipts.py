@@ -744,3 +744,109 @@ def test_preview_does_not_count_as_a_loaded_support_skill(check):
     assert row["support"] == dict(x=1530.8, healing=True, title="液囊", loaded=False, retained=False,
                                   preview_check=check)
     assert tracking.pending is None
+
+
+@pytest.mark.parametrize("fault", [
+    "safe", "turn", "missing_turn", "owner", "badge_before", "badge", "skill", "faded", "upper",
+    "unknown", "improved", "only_bad", "ambiguous", "geometry", "shifted", "not_ready", "gear_moved",
+    "duplicate", "alias", "height", "wrong_dtype", "absent", "late", "stagger", "upper_before",
+    "sin_change", "sin_unreadable", "two_fresh", "board_missing",
+])
+def test_dismissed_fire_match_requires_original_skill_and_fresh_hopeless_pair(monkeypatch, fault):
+    """Green Forest wave one, no confirmation after the slot-two E.G.O preview."""
+    x, marker = 882.2, ("1/3", "1")
+    base, first, last = (np.empty((1440, 2560, 3), np.uint8) for _ in range(3))
+    art = np.random.default_rng(12).integers(0, 255, (25, 30, 3), dtype=np.uint8)
+    boards = [first, {"duplicate": first, "alias": base.view(), "absent": None,
+                      "height": last[:720], "wrong_dtype": last.view(np.int8)}.get(fault, last)]
+    calls = []
+
+    def ribbon(f, *, ribbon_cx_1440, col_x_1440, scale, strict, expected_row):
+        assert strict and scale == 1 and expected_row == 0 and col_x_1440 == x
+        assert abs(ribbon_cx_1440 - eb._perspective_ribbon_x_1440(x)) < .1
+        calls.append(id(f))
+        if f is first and fault == "unknown":
+            return "unknown"
+        if f is last:
+            return {"improved": "favorable", "only_bad": "劣势"}.get(fault, "绝对劣势")
+        return "绝对劣势"
+
+    def gear(f):
+        if fault == "board_missing" and f is base:
+            return None
+        if fault == "two_fresh" and f is not base:
+            now[0] += 1.5
+        if f is last and fault == "not_ready":
+            return None
+        return (1900 + int(f is last and fault == "gear_moved") * 20, 1140)
+
+    def icon(f, *_):
+        if f is last and fault == "skill":
+            return 255 - art
+        return np.zeros_like(art) if f is first and fault == "faded" else art
+
+    now = [1.]
+    monkeypatch.setattr(eb.time, "sleep", lambda _: None)
+    monkeypatch.setattr(eb.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(eb, "_loaded_chain_gear", gear)
+    monkeypatch.setattr(eb, "_portrait_samples", lambda f, _: {x: f})
+    monkeypatch.setattr(eb, "_portrait_moves", lambda a, b: {} if fault == "owner" and b[x] is last else {x: x})
+    monkeypatch.setattr(eb, "_read_wave_turn", lambda f, _: ("1/3", "2") if fault == "turn" and f is last else marker)
+    monkeypatch.setattr(receipts, "ego_badge", lambda f, *_: (
+        fault == "badge" and f is last or fault == "badge_before" and f is base))
+    monkeypatch.setattr(receipts, "skill_icon", icon)
+    monkeypatch.setattr(receipts, "changed_sin_rows", lambda b, f: {"sin_change": (3,), "sin_unreadable": None}.get(
+        fault, ()) if f is last else ())
+    monkeypatch.setattr(receipts, "staggered", lambda f, *_: fault == "stagger" and f is last)
+    monkeypatch.setattr(eb, "classify_column_sins_bgr", lambda f, *_: ("lust", "pride", (
+        fault == "upper" and f is first or fault == "upper_before" and f is base or fault == "ambiguous" and f is last)))
+    monkeypatch.setattr(eb, "_classify_ribbon_at_cx_bgr", ribbon)
+
+    def read(**kw):
+        if fault == "late":
+            now[0] += 3
+        return boards.pop(0)
+
+    monkeypatch.setattr(eb, "_safe_color_screenshot", read)
+    found = eb._recheck_dismissed_clash(base, ("", "1") if fault == "missing_turn" else marker,
+                                        899. if fault == "geometry" else x,
+                                        eb._perspective_ribbon_x_1440(x) + (50 if fault == "shifted" else 0))
+    assert found is (fault in ("safe", "two_fresh"))
+    if found:
+        assert not boards and calls[-2:] == [id(first), id(last)]
+
+
+@pytest.mark.parametrize("case", ["no_candidate", "unsafe_header", "other_card", "missing_header",
+                                   "no_title", "support", "not_open", "not_dismissed"])
+def test_rejected_preview_only_supplies_the_original_board_after_dismissal(monkeypatch, case):
+    wheel = _wheel_image()
+    base, first, second, last = (wheel.copy() for _ in range(4))
+    frames = iter([base, wheel, first, second, last])
+    title = "液囊" if case == "support" else "第四根火柴之焰"
+    keys = eb._TEAM_HEAL_EGO_KEYWORDS if case == "support" else eb._CLASH_BREAK_EGO_KEYWORDS
+    target = 1572, 420
+    clicks = []
+
+    def inspect(f, *, diag_out, **kw):
+        if case != "no_title":
+            diag_out["selected_title"] = title
+        if f is wheel:
+            return target, True, "侵蚀概率 0%", [title]
+        header = {"unsafe_header": "确认 侵蚀概率 0%", "missing_header": "更多信息"}.get(case, "侵蚀概率 50%")
+        return ((940, 420) if case == "other_card" else None), case != "not_open", header, [title]
+
+    monkeypatch.setattr(eb, "_read_wave_turn", lambda f, s: ("1/3", "1"))
+    monkeypatch.setattr(eb.time, "sleep", lambda _: None)
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **kw: next(frames))
+    monkeypatch.setattr(eb, "_long_press_portrait", lambda *a: None)
+    monkeypatch.setattr(eb.auto, "mouse_click_settled", lambda *xy: clicks.append(xy) or True)
+    monkeypatch.setattr(eb, "_inspect_ego_wheel_once", inspect)
+    monkeypatch.setattr(eb, "_is_ego_wheel_open", lambda f: (True, ""))
+    monkeypatch.setattr(eb, "_dismiss_ego_wheel_if_open", lambda *a, **kw: case != "not_dismissed")
+    monkeypatch.setattr(receipts, "ego_badge", lambda *a: False)
+    diag = {}
+    assert not eb._equip_ego_on_slot(882.2, 1., eb.ExtremeBattleConfig(), keys, True, diag)
+    assert clicks == [target] and diag["confirmed"] is False and diag["preview_check"] == "target_or_risk"
+    assert (diag.get("dismissed_clash") is base) is (case == "no_candidate")
+    assert diag["preview_block"] == ({"unsafe_header": "header", "missing_header": "header",
+                                      "not_open": "header", "other_card": "changed_card"}.get(case, "no_candidate"))

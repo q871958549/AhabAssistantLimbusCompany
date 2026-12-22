@@ -4526,3 +4526,81 @@ def test_high_floor_rebuild_preserves_first_submission_result(tracked_extreme, m
     [row] = budget.clash_observations
     assert row["key"] and not row["departed"]
     assert row["reassignments"] == [dict(key=key, departed=leave)]
+
+
+@pytest.mark.parametrize("case", ["verified", "no_pair", "changed", "missing", "refused", "other_team",
+                                   "lower_floor", "one_bad", "ordinary", "already_pressed", "unconfirmed"])
+def test_green_forest_guard_after_fire_match_preview(tracked_extreme, monkeypatch, case):
+    """F15 T1 had four hopeless slots, slot two reserved and HP 355 -> 233 on T2."""
+    import numpy as np
+
+    eb = tracked_extreme.eb
+    xs = (720.1, 882.2, 1044.4, 1206.5, 1368.6, 1530.8, 1692.9)
+    slots = [dict(col_idx=i, cx=x, owner_portrait_cx=x, is_portrait=True,
+                  ribbon_x=eb._perspective_ribbon_x_1440(x)) for i, x in enumerate(xs)]
+    advisor = SimpleNamespace(archetype="bleed" if case == "other_team" else "charge", secondary_archetype="tremor")
+    target, base = xs[1], np.zeros((48, 64, 3), np.uint8)
+    probes, checks, clicks, submitted = [], [], [], []
+    phases = iter(["select", "victory"])
+
+    def equip(x, *args, diag_out, **kwargs):
+        probes.append(x)
+        if x != target:
+            return False
+        diag_out.update(confirmed=False, wheel_open=True, selected_title="第四根火柴之焰", target_x=1258,
+                        preview_check="pressed" if case == "already_pressed" else "target_or_risk",
+                        preview_block="changed_card" if case == "changed" else "no_candidate")
+        if case not in ("missing", "unconfirmed"):
+            diag_out["dismissed_clash"] = base
+        if case == "unconfirmed":
+            diag_out.pop("preview_check")
+        return False
+
+    def recheck(before, marker, x, ribbon):
+        assert before is base and marker == ("1/3", "1") and x == target
+        checks.append(x)
+        return case != "no_pair"
+
+    def label(*args, col_x_1440, **kw):
+        if col_x_1440 == target:
+            return "劣势" if case == "ordinary" else "绝对劣势"
+        if col_x_1440 in xs[:4] and case != "one_bad":
+            return "绝对劣势" if not kw.get("strict") else "favorable"
+        return "favorable"
+
+    def submit(*a, turn_log, preserve_manual_chain, **kw):
+        submitted.append(preserve_manual_chain)
+        turn_log["submit_key_attempted"] = True
+        return True
+
+    monkeypatch.setattr(eb, "_scale", lambda: 1.)
+    monkeypatch.setattr(eb, "_detect_screen_phase", lambda *a, **kw: next(phases, "victory"))
+    monkeypatch.setattr(eb, "_read_wave_turn", lambda *a: ("1/3", "1"))
+    monkeypatch.setattr(eb, "detect_battle_columns_bgr", lambda *a: slots)
+    monkeypatch.setattr(eb, "_try_verified_toggle", lambda *a: False)
+    monkeypatch.setattr(eb, "_classify_ribbon_at_cx_bgr", label)
+    monkeypatch.setattr(eb, "read_column_vitals_bgr", lambda *a: (355, 45))
+    monkeypatch.setattr(eb, "_equip_ego_on_slot", equip)
+    monkeypatch.setattr(eb, "_ORIG_EQUIP_EGO_ON_SLOT", equip)
+    monkeypatch.setattr(eb, "_recheck_dismissed_clash", recheck, raising=False)
+    monkeypatch.setattr(eb.auto, "check_stop", lambda: None, raising=False)
+    monkeypatch.setattr(eb.auto, "mouse_click_settled",
+                        lambda *xy: clicks.append(xy) or case != "refused", raising=False)
+    monkeypatch.setattr(eb, "_submit_battle_turn", submit)
+    budget = eb.BattleTimeBudget(eb.time.time())
+    result = eb.run_extreme_battle(14 if case == "lower_floor" else 15, advisor=advisor,
+                                   config=eb.ExtremeBattleConfig(enable_post_p_tactics=False), turn_budget=budget)
+    assert probes.count(target) == 1 and submitted == [True] and result.ego_overrides == 0
+    log = result.turn_logs[0]
+    row = budget.clash_observations[0]
+    card, = row["clash_cards"]
+    eligible = case in ("verified", "one_bad", "no_pair", "refused")
+    guard = case in ("verified", "one_bad")
+    assert checks == ([target] if eligible else [])
+    assert clicks == ([(882, 1305)] if guard or case == "refused" else [])
+    assert log["defense_fallbacks"] == ([target] if guard else [])
+    assert target in log["reserved_portraits"] and log["unmitigated_bad_clashes"] == []
+    assert not row.get("ego_rechecks") and card["loaded"] is False and row["departed"] is True
+    assert card.get("defense_requested", False) is guard
+    assert not card.get("recheck")
+    json.dumps(row)
