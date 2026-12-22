@@ -4604,3 +4604,106 @@ def test_green_forest_guard_after_fire_match_preview(tracked_extreme, monkeypatc
     assert card.get("defense_requested", False) is guard
     assert not card.get("recheck")
     json.dumps(row)
+
+
+@pytest.mark.parametrize("case", [
+    "recover", "cool", "no_detail", "weak", "not_red", "ordinary", "badge", "staggered", "wrong_row",
+    "fewer", "fallback", "red_team", "other_floor", "no_wave", "missing_post", "upper_bad", "rejected_input", "lost_restore", "no_change",
+])
+def test_noir_last_floor_checks_red_lower_banner_before_giving_up_on_the_slot(tracked_extreme, monkeypatch, case):
+    """F15 W1 T5. The sixth portrait's upper neighbour had 133 red pixels and masked the actual lower label."""
+    import numpy as np
+
+    eb = tracked_extreme.eb
+    xs = (720.1, 882.2, 1044.4, 1206.5, 1368.6, 1530.8, 1692.9)
+    index, x = 5, xs[5]
+    board = np.zeros((1440, 2560, 3), np.uint8)
+    if case != "no_detail":
+        board[1011:1040, 1444:1481:2] = 51
+    board[1128:1170, 1488:1546:4] = 220
+    if case != "cool":
+        board[1176:1201, 1547:1580] = (0, 0, 222)
+    slots = [dict(col_idx=i, cx=cx, ribbon_x=round(eb._perspective_ribbon_x_1440(cx), 1),
+                  owner_portrait_cx=cx, is_portrait=True) for i, cx in enumerate(xs)]
+    if case == "fallback":
+        slots[0]["bar_adjusted"] = True
+    presses, reads, keys, wheels = [], [], [], []
+    phases = iter(["select", "victory"])
+    marker = ("", "5") if case == "no_wave" else ("1/2", "5")
+    floor = 14 if case == "other_floor" else 15
+    advisor = SimpleNamespace(archetype="bleed" if case == "red_team" else "charge", secondary_archetype="tremor")
+
+    def forecast(img, *, col_x_1440, ribbon_cx_1440, strict=False, expected_row=None, **kw):
+        if col_x_1440 != x or not strict:
+            return "favorable"
+        reads.append((ribbon_cx_1440, expected_row))
+        if expected_row == 1:
+            return "绝对劣势" if case in ("upper_bad", "lost_restore") else "favorable"
+        return {"weak": "unknown", "not_red": "favorable", "ordinary": "劣势"}.get(case, "绝对劣势")
+
+    def pressed(px, py):
+        presses.append((px, py))
+        return case != "rejected_input"
+
+    def capture(**kw):
+        if (presses and case == "missing_post") or (len(presses) > 1 and case == "lost_restore"):
+            return None
+        return board.copy()
+
+    def submit(*a, turn_log, **kw):
+        keys.append("enter")
+        turn_log["submit_key_attempted"] = True
+        return True
+
+    def row(f, a, *_a, **kw):
+        return "lust", "pride", (a == x and (case == "wrong_row" or (len(presses) == 1 and case != "no_change")))
+
+    monkeypatch.setattr(eb, "_safe_color_screenshot", capture)
+    monkeypatch.setattr(eb, "_scale", lambda: 1.)
+    monkeypatch.setattr(eb, "_detect_screen_phase", lambda *a, **kw: next(phases, "victory"))
+    monkeypatch.setattr(eb, "_read_wave_turn", lambda *a: marker)
+    monkeypatch.setattr(eb, "detect_battle_columns_bgr", lambda *a: slots)
+    monkeypatch.setattr(eb, "count_fielded_portraits", lambda *a: 6 if case == "fewer" else 7)
+    monkeypatch.setattr(eb, "_fielded_bar", lambda *a: (7, 7))
+    monkeypatch.setattr(eb, "_detect_orange_gear_center", lambda *a: (1854, 1137))
+    monkeypatch.setattr(eb, "_loaded_chain_gear", lambda f: (1854, 1137))
+    monkeypatch.setattr(eb, "_portrait_samples", lambda f, c: {x: f})
+    monkeypatch.setattr(eb, "_portrait_moves", lambda a, b: {x: x} if a else {})
+    monkeypatch.setattr(eb, "_classify_ribbon_at_cx_bgr", forecast)
+    monkeypatch.setattr(eb, "classify_column_sins_bgr", row)
+    monkeypatch.setattr(eb, "_bright_upper_skill", lambda f, a, *args: row(f, a)[2])
+    monkeypatch.setattr(eb.receipts, "ego_badge", lambda f, a, *args: a == x and case == "badge")
+    monkeypatch.setattr(eb.receipts, "staggered", lambda f, a, *args: a == x and case == "staggered")
+    monkeypatch.setattr(eb, "read_column_vitals_bgr", lambda *a: (355, 45))
+    monkeypatch.setattr(eb, "_equip_ego_on_slot", lambda *a, **kw: wheels.append(a[0]) or False)
+    monkeypatch.setattr(eb.auto, "check_stop", lambda: None, raising=False)
+    monkeypatch.setattr(eb.auto, "mouse_click", pressed, raising=False)
+    monkeypatch.setattr(eb, "_submit_battle_turn", submit)
+    budget = eb.BattleTimeBudget(eb.time.time())
+    result = eb.run_extreme_battle(floor, advisor=advisor,
+                                   config=eb.ExtremeBattleConfig(enable_post_p_tactics=False), turn_budget=budget)
+    assert keys == ["enter"] and result.ego_overrides == 0
+    assert result.resonance_toggles == int(case == "recover")
+    assert result.turn_logs[0]["toggled_slots"] == ([x] if case == "recover" else [])
+    if case in {"recover", "missing_post", "upper_bad", "rejected_input", "lost_restore", "no_change"}:
+        obs, = budget.clash_observations
+        assert obs["hopeless"] == 1 and obs["switched"] == int(case == "recover")
+        assert obs["upper_switches"][0]["slot"] == index + 1
+        # When the restored lower skill still reads hopeless, keep the normal single guard request.
+        expected = [(1462, 1025)]
+        if case in {"upper_bad", "lost_restore"}:
+            expected.append((1517, 1189))
+        if case in {"upper_bad", "no_change"}:
+            expected.append((1531, 1305))
+        assert presses == expected
+        assert wheels == ([x] if case in {"upper_bad", "no_change"} else [])
+        assert (x in result.turn_logs[0]["reserved_portraits"]) is (
+            case in {"missing_post", "rejected_input", "lost_restore"})
+        assert obs["lower_warnings"] == [6]
+        if case == "recover":
+            assert reads == [(1564.2, 0)]*2 + [(1527, 1)]*2
+        json.dumps(obs)
+    else:
+        assert not presses
+        if case not in ("weak", "not_red", "ordinary"):
+            assert not reads

@@ -31,6 +31,7 @@ from module.expert.progress_watchdog import (
     VICTORY_SETTLEMENT_MARKERS_ZH,
     BattleTimeBudget,
     has_defeat_markers,
+    valid_marker,
 )
 from module.logger import log
 from module.ocr import ocr
@@ -766,8 +767,135 @@ def _recover_unreadable_clash(frame: np.ndarray, scale: float, marker: tuple[str
     return result if _loaded_clash_recheck(fresh, scale, marker, x, ribbon) == result else None
 
 
-def _try_verified_toggle(col: dict, target_row: int, scale: float) -> bool:
+def _upper_lane(col: dict) -> tuple[int, int, int] | None:
+    """Seven-slot 1440p bar: idle upper tile, raised ribbon and original lower tile."""
+    i, x = col.get("col_idx"), col.get("cx")
+    if (type(i) is not int or i not in (0, 1, 2, 4, 5, 6) or col.get("is_portrait") is not True
+            or col.get("bar_adjusted") or col.get("solo_chain") or x != col.get("owner_portrait_cx")
+            or not isinstance(x, (int, float)) or not abs(x - _LATTICE_CENTER_1440 - (i-3)*_LATTICE_PITCH_1440) <= 1
+            or not isinstance(col.get("ribbon_x"), (float, int))
+            or not abs(col["ribbon_x"] - _perspective_ribbon_x_1440(x)) <= .1):
+        return None
+    # The rear row has a 125px pitch, the front 153px. An active upper
+    # skill moves toward the viewer (same projection as _bright_upper_skill).
+    return 1212 + (i-3)*125, round(1280 + .84*(x-1280) + 36), 1211 + (i-3)*153
+
+
+def _lower_skill_visible(frame: np.ndarray, col: dict, lane: tuple[int, int, int]) -> bool:
+    # The inactive upper tile is dim but still has detail. Exclude a
+    # bright effect, missing tile or active upper skill behind an overlay.
+    button, _, lower = lane
+    thumb = frame[1011:1040, button-18:button+19]
+    active = frame[1128:1170, lower-29:lower+29]
+    x = col["cx"]
+    return bool(thumb.std() >= 5 and 25 <= int(thumb.max()) <= 110 and active.std() >= 35
+                and not classify_column_sins_bgr(frame, x, 1.)[2] and not receipts.ego_badge(frame, x, 1.))
+
+
+def _missed_lower_warning(frame: np.ndarray, col: dict) -> bool:
+    """A bright neighbouring tile can end the fast scan before the actual lower ribbon."""
+    lane = _upper_lane(col)
+    if not lane or frame.shape != (1440, 2560, 3) or frame.dtype != np.uint8:
+        return False
+    # F15 T5 slot six: 765 crimson pixels on the lower label. Colour alone
+    # only schedules a strict read, never a toggle or E.G.O request.
+    center = round(col["ribbon_x"])
+    b, g, r = cv2.split(frame[1171:1207, center-40:center+41].astype(np.int16))
+    red = (r > 130) & (g < 85) & (r-b > 40) & (r-g > 65)
+    if (red.sum() < 600 or not _lower_skill_visible(frame, col, lane) or _fielded_bar(frame) != (7, 7)
+            or receipts.staggered(frame, col["cx"], 1., _default_ocr_text)):
+        return False
+    return _classify_ribbon_at_cx_bgr(
+        frame, ribbon_cx_1440=col["ribbon_x"], col_x_1440=col["cx"], scale=1., strict=True, expected_row=0,
+    ) == "绝对劣势"
+
+
+def _try_noir_upper(col: dict, before: np.ndarray, observation: dict) -> bool:
+    """Try the existing free switch. Neither a changed board nor a blank ribbon is a receipt."""
+    lane = _upper_lane(col)
+    if (not lane or not isinstance(before, np.ndarray) or before.shape != (1440, 2560, 3)
+            or before.dtype != np.uint8 or not valid_marker(observation.get("marker"))):
+        return False
+    wave, total, turn = observation["marker"]
+    marker = f"{wave}/{total}", str(turn)
+    button, banner, lower = lane
+    x = col["cx"]
+    result = dict(slot=col["col_idx"]+1, state="unverified")
+    observation.setdefault("upper_switches", []).append(result)
+    if not _lower_skill_visible(before, col, lane):
+        return False
+    face = _portrait_samples(before, [col])
+    icon = receipts.skill_icon(before, lower, 1.)
+
+    def original(board: np.ndarray, start: float) -> bool:
+        return (isinstance(board, np.ndarray) and board.shape == before.shape and board.dtype == np.uint8
+                and not np.shares_memory(before, board) and _lower_skill_visible(board, col, lane)
+                and _portrait_moves(face, _portrait_samples(board, [col])).get(x) == x
+                and receipts.same_skill_art(icon, receipts.skill_icon(board, lower, 1.))
+                and not receipts.staggered(board, x, 1., _default_ocr_text)
+                and _loaded_chain_gear(board) == gear and _read_wave_turn(board, 1.) == marker
+                and _classify_ribbon_at_cx_bgr(board, ribbon_cx_1440=col["ribbon_x"], col_x_1440=x,
+                                               scale=1., strict=True, expected_row=0) == "绝对劣势"
+                and time.monotonic() - start <= 2.5)
+
+    # Other portraits may already have acted since assignment. The old
+    # screen locates the owner, but cannot authorize a different input.
+    result["state"] = "lost_board"
+    gear = _detect_orange_gear_center(before, 1.)
+    if not gear:
+        return False
+    started = time.monotonic()
+    current = _safe_color_screenshot(retries=1)
+    if not original(current, started):
+        return False
+    auto.check_stop()
+    if auto.mouse_click(button, 1025) is not True:
+        result["state"] = "rejected"
+        return False
+    previous = current
+    for delay in (.35, .12):
+        time.sleep(delay)
+        started = time.monotonic()
+        frame = _safe_color_screenshot(retries=1)
+        if (not isinstance(frame, np.ndarray) or frame.shape != before.shape or frame.dtype != np.uint8
+                or np.shares_memory(before, frame) or np.shares_memory(previous, frame)
+                or np.shares_memory(current, frame) or receipts.ego_badge(frame, x, 1.)
+                or _portrait_moves(face, _portrait_samples(frame, [col])).get(x) != x):
+            return False
+        if not classify_column_sins_bgr(frame, x, 1.)[2] or not _bright_upper_skill(frame, x, 1.):
+            result["state"] = "row_unconfirmed"
+            result["original_confirmed"] = original(frame, started)
+            return False
+        if _loaded_chain_gear(frame) != gear or _read_wave_turn(frame, 1.) != marker:
+            return False
+        verdict = _classify_ribbon_at_cx_bgr(frame, ribbon_cx_1440=banner, col_x_1440=x,
+                                              scale=1., strict=True, expected_row=1)
+        if time.monotonic() - started > 2.5:
+            return False
+        if verdict != "favorable":
+            result["state"] = verdict
+            auto.check_stop()
+            result["restore_sent"] = auto.mouse_click(lower, 1189) is True
+            if result["restore_sent"]:
+                time.sleep(.25)
+                started = time.monotonic()
+                restored = _safe_color_screenshot(retries=1)
+                result["original_confirmed"] = bool(
+                    original(restored, started) and not any(
+                        np.shares_memory(restored, ref) for ref in (current, previous, frame)
+                    ))
+            return False
+        previous = frame
+    result["state"] = "favorable"
+    return True
+
+
+def _try_verified_toggle(col: dict, target_row: int, scale: float,
+                         upper: tuple[np.ndarray, dict] | None = None) -> bool:
     """Accept only a stable, readable forecast for the requested row."""
+    if (upper and target_row == 1 and scale == 1. and col.get("col_idx") != 3
+            and col.get("verdict") == "绝对劣势"):
+        return _try_noir_upper(col, *upper)
     x = float(col["cx"])
     y = (1145, 1025)
     auto.mouse_click(round(x * scale), round(y[target_row] * scale))
@@ -4654,6 +4782,14 @@ def run_extreme_battle(
         ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], int | None, int]:
             nonlocal previous_faces, last_heal_portrait_x
             cols = detect_battle_columns_bgr(img, scale)
+            known = observed_turns.last_marker
+            check_lower = (
+                noir and summary.floor == 15 and tier == "extreme" and scale == 1. and not guide_clicked
+                and not retry_assignment and not rebuilding_rejected and not same_game_turn_streak
+                and not rose_gimmick_active and visible == len(cols) == 7
+                and all(c.get("is_portrait") and not c.get("bar_adjusted") for c in cols)
+                and known and (wave_str, game_turn_str) == (f"{known[0]}/{known[1]}", str(known[2]))
+            )
             if not cols:
                 # 兜底：若无法定位蓝 SP 圈，退回 7 个固定槽位布局
                 h_i, w_i = img.shape[:2]
@@ -4720,6 +4856,9 @@ def run_extreme_battle(
                     col_x_1440=col_x,
                     scale=scale,
                 )
+                if check_lower and verdict == "favorable" and _missed_lower_warning(img, col):
+                    verdict = "绝对劣势"
+                    col["lower_warning"] = True
                 col["verdict"] = verdict
                 if verdict in {"绝对劣势", "劣势"}:
                     bad_cols.append(col)
@@ -4982,6 +5121,8 @@ def run_extreme_battle(
             if marker and (wave_str, game_turn_str) != (f"{marker[0]}/{marker[1]}", str(marker[2])):
                 marker = None
             observation = observer.start(marker, observed_turns.restarts, cols, slot_states, previous_faces)
+            if recovered := [c["col_idx"]+1 for c in cols if c.get("lower_warning")]:
+                observation["lower_warnings"] = recovered
             if staggered_hp:
                 observation.update(staggered_hp=staggered_hp, staggered_recovered=recovered_hp)
             if summary.floor == 15:
@@ -5039,6 +5180,26 @@ def run_extreme_battle(
                         for c, s in zip(cols, slot_states):
                             if c["owner_portrait_cx"] in inactive:
                                 s.update(has_heal_ego=False, has_sp_ego=False, can_defense=False)
+
+        aligned_upper = None
+        if (noir and summary.floor == 15 and tier == "extreme" and scale == 1. and not adjusted_bar
+                and not rose_gimmick_active and not rebuilding_rejected and not guide_clicked
+                and not same_game_turn_streak and observation and observation.get("marker")
+                and visible == len(cols) == 7 and all(c.get("is_portrait") for c in cols)):
+            aligned_upper = frame, observation
+
+        def switch_row(col: dict, target_row: int) -> bool:
+            if not aligned_upper:
+                return _try_verified_toggle(col, target_row, scale)
+            prior_checks = len(observation.get("upper_switches", ()))
+            switched = _try_verified_toggle(col, target_row, scale, aligned_upper)
+            checks = observation.get("upper_switches", ())
+            if not switched and len(checks) > prior_checks:
+                # A rejected click, lost screen or unverified restoration
+                # cannot authorize another wheel or defense on this slot.
+                if checks[-1]["state"] != "unverified" and not checks[-1].get("original_confirmed"):
+                    inactive.add(col["owner_portrait_cx"])
+            return switched
 
         heal_reference = None
 
@@ -5272,7 +5433,7 @@ def run_extreme_battle(
                             or target_row == slot_lookup[s_idx]["active_row"]):
                         continue
                     tried_rows.add(s_idx)
-                    if _try_verified_toggle(col, target_row, scale):
+                    if switch_row(col, target_row):
                         summary.resonance_toggles += 1
                         toggled_slots.append(col_x)
                 elif act == "use_heal_ego" and not proactive_used:
@@ -5416,11 +5577,16 @@ def run_extreme_battle(
             # 开 E.G.O 前先试切该列另一行技能（0 消耗避开第一行劣势），转优则直接跳过 E.G.O
             c_idx = int(bad_col["col_idx"])
             active_row = int(state_by_idx.get(c_idx, {}).get("active_row", 0))
-            if c_idx not in tried_rows and _try_verified_toggle(bad_col, 1 - active_row, scale):
+            if c_idx not in tried_rows and switch_row(bad_col, 1 - active_row):
                 summary.resonance_toggles += 1
                 toggled_slots.append(col_x)
                 all_bad_intact = False
                 log.info(f"[ExtremeBattle F{summary.floor} T{turn}] 列 cx={col_x} 换招后两帧确认，保留 E.G.O")
+                continue
+
+            if portrait_x in inactive:
+                all_bad_intact = False
+                ego_failed_streak = 0
                 continue
 
             # 多槽位回合：非头像额外行动槽不再强行长按主头像，避免覆写处于优势的主槽技能

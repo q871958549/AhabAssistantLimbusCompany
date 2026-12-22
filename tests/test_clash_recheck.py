@@ -134,3 +134,95 @@ def test_all_bad_opening_requires_failed_clashes_after_the_last_action(monkeypat
     assert len(attempts) >= 2 and result.ego_overrides == 0
     if case in ("no_target", "no_target_only", "after_guard", "guard_unreadable", "guard_no_frame", "unknown"):
         assert not result.turn_logs[0]["unmitigated_bad_clashes"]
+
+
+@pytest.mark.parametrize("index,button,banner,restore", [
+    (0, 837, 846, 752), (1, 962, 982, 905), (2, 1087, 1118, 1058),
+    (4, 1337, 1390, 1364), (5, 1462, 1527, 1517), (6, 1587, 1663, 1670),
+])
+def test_raised_skill_is_not_directly_above_its_portrait(index, button, banner, restore):
+    x = round(1206.5 + (index - 3) * 162.125, 1)
+    col = dict(COL, cx=x, col_idx=index, owner_portrait_cx=x, ribbon_x=round(eb._perspective_ribbon_x_1440(x), 1))
+    assert eb._upper_lane(col) == (button, banner, restore)
+    for key, value in [("is_portrait", False), ("owner_portrait_cx", x + 162), ("cx", x + 5),
+                       ("col_idx", 3), ("bar_adjusted", True), ("solo_chain", True), ("ribbon_x", x)]:
+        assert eb._upper_lane(dict(col, **{key: value})) is None
+
+
+@pytest.mark.parametrize("case", [
+    "safe", "stale", "denied", "wrong_face", "new_turn", "unlit", "badge", "not_raised", "same_row",
+    "red", "blank", "reversed", "not_fresh", "missing", "no_upper", "before_badge", "dim",
+    "misplaced", "another_row", "false_bar", "rejected_restore", "old_board", "different_skill", "expired",
+])
+def test_noir_raised_switch_requires_two_matching_forecasts(monkeypatch, case):
+    frame = np.zeros((1440, 2560, 3), dtype=np.uint8)
+    frame[1011:1040, 819:856:2] = 47
+    frame[1128:1170, 723:781:2] = 175
+    if case == "no_upper":
+        frame[1011:1040] = 0
+    if case == "dim":
+        frame[1128:1170] = 0
+    current = frame if case == "old_board" else frame.copy()
+    first, second = frame.copy(), frame.copy()
+    frames = iter([current, None if case == "missing" else frame if case == "stale" else first,
+                   first if case == "not_fresh" else second, frame.copy()])
+    calls, reads = [], []
+    col = dict(COL, cx=720.1, owner_portrait_cx=720.1, ribbon_x=776.2, verdict="绝对劣势")
+    if case == "misplaced":
+        col["ribbon_x"] = 872.
+    review = dict(marker=(1, 3, 2))
+
+    def click(x, y):
+        calls.append((x, y))
+        return case != "denied" and not (case == "rejected_restore" and len(calls) == 2)
+
+    def verdict(board, *, col_x_1440, ribbon_cx_1440, scale, strict, expected_row):
+        assert scale == 1. and strict and col_x_1440 == 720.1
+        reads.append(ribbon_cx_1440)
+        if board is current or case == "same_row":
+            assert expected_row == 0 and ribbon_cx_1440 == 776.2
+            return "unknown" if case == "another_row" else "绝对劣势"
+        assert expected_row == 1 and ribbon_cx_1440 == 846
+        if case == "red" or (case == "reversed" and board is second):
+            return "绝对劣势"
+        if case in ("blank", "rejected_restore"):
+            return "unknown"
+        return "favorable"
+
+    def raised(board, *args):
+        return board is not frame and board is not current and case != "same_row"
+
+    monkeypatch.setattr(eb, "auto", SimpleNamespace(mouse_click=click, check_stop=lambda: None))
+    monkeypatch.setattr(eb.time, "sleep", lambda _: None)
+    if case == "expired":
+        ticks = iter((0., 2.6))
+        monkeypatch.setattr(eb, "time", SimpleNamespace(monotonic=lambda: next(ticks), sleep=lambda _: None))
+    monkeypatch.setattr(eb.receipts, "same_skill_art", lambda *a: case != "different_skill")
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **kw: next(frames))
+    monkeypatch.setattr(eb, "_classify_ribbon_at_cx_bgr", verdict)
+    monkeypatch.setattr(eb, "_read_wave_turn", lambda f, *_: ("1/3", "3" if case == "new_turn" and f is second else "2"))
+    monkeypatch.setattr(eb, "_detect_orange_gear_center", lambda *a: (1850, 1130))
+    monkeypatch.setattr(eb, "_loaded_chain_gear", lambda f:
+                        None if case == "false_bar" or (case == "unlit" and f is first) else (1850, 1130))
+    monkeypatch.setattr(eb, "classify_column_sins_bgr", lambda f, *_: ("lust", "pride", raised(f)))
+    monkeypatch.setattr(eb, "_bright_upper_skill", lambda f, *_: raised(f) and case != "not_raised")
+    monkeypatch.setattr(eb.receipts, "ego_badge", lambda f, *_:
+                        (case == "badge" and f is second) or (case == "before_badge" and f is frame))
+    monkeypatch.setattr(eb, "_portrait_samples", lambda f, *_: {720.1: f})
+    monkeypatch.setattr(eb, "_portrait_moves", lambda a, b:
+                        {} if case == "wrong_face" and b[720.1] is second else {720.1: 720.1})
+    ok = eb._try_verified_toggle(col, 1, 1., (frame, review))
+    assert ok is (case == "safe")
+    if case in ("no_upper", "before_badge", "dim", "misplaced", "another_row", "false_bar", "old_board",
+                "different_skill", "expired"):
+        assert not calls
+    elif case in ("blank", "red", "reversed", "rejected_restore"):
+        assert calls == [(837, 1025), (752, 1189)]
+        assert review["upper_switches"][0]["restore_sent"] is (case != "rejected_restore")
+    else:
+        assert calls == [(837, 1025)]
+    if ok:
+        assert reads == [776.2, 846, 846]
+        assert review["upper_switches"] == [dict(slot=1, state="favorable")]
+    if case == "denied":
+        assert review["upper_switches"] == [dict(slot=1, state="rejected")]
