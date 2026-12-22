@@ -1186,6 +1186,57 @@ def _autoheal_paused_farm(state: dict, now: float) -> bool:
     return False
 
 
+def _live_final_cutoff(state: dict, games: list[int]) -> bool:
+    """A reviewed cycle cutoff can retain a live F15 fight without waiting a second timer interval."""
+    from scripts.ops import daily_schedule, inspect_screen, mirror_endurance
+    from scripts.ops import mirror_recovery as recovery
+
+    source = Path(state["run_dir"])
+
+    def available():
+        return (not source.is_symlink() and not _farm_unit_active() and load_state() == state
+                and not (daily_schedule.enabled() and daily_schedule.DailyPlan().status() == "pending"))
+
+    try:
+        if state.get("previous_issue") != "timeout:F15" or source.parent != LOOP_DIR or not available():
+            return False
+        summary = latest_summary(state) or {}
+        case = review.read_json(source / "review-case.json")
+        report = review.read_json(source / "cycle_review.json")
+        if (not mirror_teams.push_matches(summary, exact=True) or summary.get("team") != 3
+                or summary.get("outcome") != "timeout" or summary.get("max_floor") != 15
+                or summary.get("modules_after") is not None or summary.get("starlight_after") is not None
+                or case.get("run") != source.name or case.get("issue") != "timeout:F15"
+                or case.get("resume_checked") is not True or case.get("expected") != "STARTING"
+                or case.get("battles") != summary.get("battle_events")
+                or case.get("decision_version") != review.DECISION_VERSION or not review.replay_case(case)
+                or report.get("run") != source.name or not isinstance(report.get("review"), list)
+                or any(report.get(k) != summary[k] for k in ("mode", "outcome", "team", "max_floor"))
+                or mirror_endurance.final_cutoff_budget(case["battles"]) is None):
+            return False
+        info = recovery.checkpoint(source, "endless_15f", 3, "full_3")
+        if (not recovery._late_playback(info) or not info.get("confirmed_pack")
+                or not 0 <= time.time() - info["interrupted_at"] <= 180):
+            return False
+        display = inspect_screen._managed_probe_display()
+        if not display:
+            return False
+        # Read only. The child still checks the save and remaining clock under
+        # the runner lock. A different wave or an unreadable HUD takes the usual path.
+        screen, rc = inspect_screen.inspect_screen(display=display, no_save=True)
+        if rc or screen.get("display") != display:
+            return False
+        start = recovery.current_game_start(candidates=screen["processes"]["limbus"])
+        return (recovery.same_battle(info, screen, start) and available()
+                and inspect_screen._managed_probe_display() == display and game_in_loop_scope(games)
+                and latest_summary(state) == summary and review.read_json(source / "review-case.json") == case
+                and review.read_json(source / "cycle_review.json") == report
+                and 0 <= time.time() - info["interrupted_at"] <= 180)
+    except (recovery.RecoveryDenied, OSError, KeyError, ValueError, TypeError, AttributeError, RuntimeError) as exc:
+        log(f"末层总时限后未核实现场，保留常规续局检查：{exc}")
+        return False
+
+
 def tick() -> int:
     LOOP_DIR.mkdir(parents=True, exist_ok=True)
     state = load_state()
@@ -1420,9 +1471,11 @@ def tick() -> int:
             handoff(state, now)
         elif (new_phase == "STARTING" and not runners and len(games) == 1
               and state.get("recover_from") and state["recover_from"] == state.get("run_dir")
-              and str(state.get("previous_issue", "")).startswith(("stuck_battle_timeout:F",
-                                                                  "exception:SkillQuoteRejected:F"))
-              and game_in_loop_scope(games) and wd.scan_procs() == ([], games)):
+              and game_in_loop_scope(games)
+              and (str(state.get("previous_issue", "")).startswith(("stuck_battle_timeout:F",
+                                                                   "exception:SkillQuoteRejected:F"))
+                   or _live_final_cutoff(state, games))
+              and wd.scan_procs() == ([], games)):
             # The checkpoint and its review were just saved under loop.lock.
             # Keep STARTING on contention. The child still verifies the live
             # HUD or save and takes the normal exclusive controller lock.
