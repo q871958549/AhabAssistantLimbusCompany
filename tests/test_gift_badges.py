@@ -170,3 +170,37 @@ def test_owned_badge_after_confirmed_selection(monkeypatch, tmp_path, case):
         assert resumed.owned_gifts == advisor.owned_gifts
         resumed.reset()
         assert not resumed.owned_gifts
+
+
+@pytest.mark.parametrize("case", ["rerun", "same", "no_match", "different", "bare_title", "story"])
+def test_event_badge_needs_exact_name_in_local_gifts_and_second_frame(monkeypatch, case):
+    from module.expert.game_kb import GameKB
+    from tasks.mirror import in_shop
+    from tasks.mirror.gift_badges import observed_badges
+
+    name = "夹杂着噪音的对讲机"
+    monkeypatch.setattr(in_shop, "_gift_names", lambda: frozenset())
+
+    class DB:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def get(self, kind, text):
+            return None if case == "no_match" else dict(kind=kind, name=name, id="1011" if case == "story" else "9233")
+
+    monkeypatch.setattr(GameKB, "load", lambda: DB())
+    first = Image.new("L", (2560, 1440), 0)
+    selected = first if case == "same" else Image.new("L", first.size, 40)
+    cards = [
+        dict(gift_name=n, button=(286 + 529 * i, 591), trial_text=f"已持有\n获得E.G.O饰品\n{n}\n描述")
+        for i, n in enumerate(("护腕", "简历", name, "谷底之星"))
+    ]
+    if case == "bare_title":
+        cards[2]["trial_text"] = name
+    seen = observed_badges(
+        cards, [0, 1], ["谷底之星"], first, selected, lambda im: _header("员工证" if case == "different" else name)
+    )
+    assert seen == ([name] if case == "rerun" else [])

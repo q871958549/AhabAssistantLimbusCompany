@@ -43,6 +43,27 @@ def _upgrade_readings(folder: Path, floor: int, visit: int, samples: list, *, sk
     return result
 
 
+def _unnamed_purchase(folder: Path, floor: int, visit: int, index: int, frames: tuple) -> dict:
+    """Two small existing nameplates at most, no new screenshot or inferred name."""
+    images = {}
+    if index > 2:
+        return images
+    for i, (label, box) in enumerate((("offer", (672, 715, 1019, 879)), ("receipt", (628, 840, 1016, 964)))):
+        try:
+            frame = frames[i]
+            if frame is None or frame.size != (2560, 1440) or (i and frame is frames[0]):
+                continue
+            data = io.BytesIO()
+            frame.crop(box).convert("L").save(data, format="PNG")
+            path = folder / f"item_f{floor}_visit{visit}_{index}_{label}.png"
+            with path.open("xb") as stream:
+                stream.write(data.getvalue())
+            images[label] = path.name
+        except (OSError, ValueError, TypeError, AttributeError, IndexError) as exc:
+            logging.warning("未能保存未具名饰品局部图 %s", exc)
+    return images
+
+
 def _missing_purchase_panel(folder: Path, floor: int, visit: int, fields: dict) -> dict:
     """Keep the existing shelf and two checks. No purchase was submitted here."""
     images = {}
@@ -192,6 +213,11 @@ class DecisionLedger:
                     visit["debits"].append({"kind": action, "before": before, "after": after,
                                             "cost": before - after, "gift": str(fields.get("gift") or "")[:40],
                                             "selection": fields.get("selection")})
+                    if action == "purchase" and not fields.get("gift") and fields.get("purchase_frames"):
+                        missing = visit.setdefault("unnamed_purchases", [])
+                        images = _unnamed_purchase(self.path.parent, floor, len(row["shops"]), len(missing) + 1,
+                                                   fields["purchase_frames"])
+                        missing.append(dict(before=before, after=after, cost=before - after, images=images))
                 else:
                     visit["unconfirmed"] += 1
                     # An unchanged shelf balance can mean a missed input. Keep
@@ -442,7 +468,7 @@ def _compact(floors: list[dict], *, all_floors: bool = False) -> list[dict]:
                     visit["skill_refusal"] = shop["skill_refusal"]
                 if shop.get("missing_panel"):
                     visit["missing_panel"] = shop["missing_panel"]
-                for key in ("upgrade_skip", "upgrade_reserve"):
+                for key in ("upgrade_skip", "upgrade_reserve", "unnamed_purchases"):
                     if shop.get(key):
                         visit[key] = shop[key]
                 tracked = 0

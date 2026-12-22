@@ -6231,3 +6231,234 @@ def test_noir_four_digit_upgrade_requires_own_open_visit_and_two_complete_fields
     if case=="free":
         visit=compact_decisions(tmp_path)[-1]["shops"][0]
         assert visit["unconfirmed"]==1 and not visit.get("free_keyword_refreshes")
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "verified",
+        "no_receipt",
+        "different",
+        "conflict",
+        "no_header",
+        "weak",
+        "stale",
+        "wrong_button",
+        "wrong_title",
+        "no_debit",
+        "unknown",
+        "story",
+        "missing_kb",
+        "two_titles",
+        "reward_only",
+        "enhanced",
+        "stale_db",
+        "red",
+        "not_tracked",
+        "unreadable",
+        "exception",
+        "weak_header",
+        "duplicate",
+    ],
+)
+def test_mirror_shop_receipt_only_recovers_corroborated_event_names(monkeypatch, tmp_path, case):
+    from module.expert.game_kb import GameKB
+    from scripts.ops.mirror_decisions import compact_decisions
+
+    mod, shop, auto, _, actions, _ = _load_in_shop(monkeypatch)
+    book = _track_shop(shop, auto, tmp_path, 3990)
+    shop.endless_rich_shop = case != "not_tracked"
+    shop.system, shop.second_system_select = ("bleed", "charge") if case == "red" else ("charge", "tremor")
+    shop.second_system_setting = 1
+    shop.expert_advisor.owned_gifts = []
+    acquired = []
+    shop.expert_advisor.record_acquired_gift = lambda name, source: acquired.append((name, source))
+    name = "强制纠缠定序器" + ("+" if case == "enhanced" else "")
+
+    class DB:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def get(self, kind, text):
+            assert kind == "ego_gift"
+            if case == "exception":
+                import sqlite3
+
+                raise sqlite3.DatabaseError()
+            if case == "unknown":
+                return None
+            return dict(
+                id="1012" if case == "story" else "9814", kind=kind, name=name + "!" if case == "stale_db" else name
+            )
+
+    monkeypatch.setattr(GameKB, "load", lambda: None if case == "missing_kb" else DB())
+    monkeypatch.setattr(mod, "_gift_names", lambda: frozenset({"护腕"}))
+    purchase = "mirror/shop/purchase_assets.png"
+    confirm = "mirror/road_in_mir/ego_gift_get_confirm_assets.png"
+    auto.find_map["mirror/shop/must_buy_1.png"] = [(610, 300)]
+    auto.find_map[purchase] = [(1260 if case == "wrong_button" else 1507, 968)]
+    auto.click_map[purchase] = [True]
+    auto.click_map[confirm] = [case != "no_receipt"]
+    shelf, offer, reward = (Image.new("L", (2560, 1440), v) for v in (100, 20, 30))
+    if case == "stale":
+        reward = offer
+    if case == "duplicate":
+        reward = offer.copy()
+
+    def take(**kwargs):
+        auto.screenshot = shelf if confirm in actions else reward if purchase in actions else offer
+        return auto.screenshot
+
+    def read(crop):
+        pic = np.asarray(crop)
+        texts = []
+        score = 0.997
+        if pic[0, 0] == 20 and pic.shape[:2] in ((164, 347), (148, 331)) and case != "reward_only":
+            texts = [name if case != "conflict" else "交织的时间"]
+            if case == "weak":
+                score = 0.58
+        if pic[0, 0] == 30 or case == "duplicate":
+            if pic.shape[:2] in ((173, 576), (157, 560)):
+                score = 0.96082
+                texts = ["获得E.G.O饰品！" if case != "no_header" else "购买E.G.O饰品"]
+                if case == "weak_header":
+                    score = 0.76
+            if pic.shape[:2] in ((124, 388), (108, 372)) and case != "unreadable":
+                texts = [name if case != "different" else "交织的时间"]
+                if case == "two_titles":
+                    texts.append("试验")
+                if case == "wrong_title":
+                    score = float("nan")
+        return SimpleNamespace(txts=tuple(texts), scores=tuple(score for _ in texts))
+
+    monkeypatch.setattr(mod.ocr, "run", read)
+    monkeypatch.setattr(auto, "take_screenshot", take)
+    monkeypatch.setattr(shop, "_get_cost", lambda **kw: 3990 if confirm not in actions or case == "no_debit" else 3841)
+    shop.buy_gifts()
+    assert actions.count(purchase) == actions.count(confirm) == 1
+    ok = case in ("verified", "red")
+    assert acquired == ([(name, "shop")] if ok else [])
+    raw = book.floors[1]["shops"][0]
+    brief = compact_decisions(tmp_path)[0]["shops"][0]
+    if case == "no_debit":
+        assert not raw["debits"] and not brief.get("unnamed_purchases")
+        return
+    assert brief["purchase"] == dict(count=1, spent=149)
+    assert raw["debits"][0]["gift"] == (name if ok else "")
+    if ok:
+        assert not brief.get("unnamed_purchases")
+    elif case != "not_tracked":
+        [row] = brief["unnamed_purchases"]
+        assert (row["cost"], row["before"], row["after"]) == (149, 3990, 3841)
+        assert row["images"].get("offer")
+        assert set(row["images"]) == ({"offer"} if case in ("no_receipt", "stale") else {"offer", "receipt"})
+        for label, path in row["images"].items():
+            with Image.open(tmp_path / path) as im:
+                assert im.mode == "L" and im.size == ((347, 164) if label == "offer" else (388, 124))
+
+@pytest.mark.parametrize("badge", ["tier", "keyword"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "sold",
+        "moved",
+        "modal",
+        "info",
+        "no_coins",
+        "empty",
+        "stable",
+        "gone",
+        "shift",
+        "stale",
+        "insufficient",
+        "charged",
+        "ambiguous",
+    ],
+)
+def test_mirror_shop_rechecks_other_hits_after_selection(monkeypatch, tmp_path, badge, case):
+    mod, shop, auto, clicks, buttons, _ = _load_in_shop(monkeypatch)
+    book = _track_shop(shop, auto, tmp_path, 2413)
+    shop.endless_rich_shop = True
+    shop.system, shop.second_system_select = "charge", "tremor"
+    shop.second_system_setting = 1
+    shop.expert_advisor.owned_gifts = []
+    shop.max_keyword_refresh = shop.max_normal_refresh = 0
+    first = (1598, 676)
+    second = (1293, 984) if badge == "keyword" else (1210, 806)
+    icon = "mirror/shop/" + ("enhance_gifts/shop_poise.png" if badge == "keyword" else "level_III_to_buy.png")
+    buy = "mirror/shop/purchase_assets.png"
+    shelf, panel, after = (Image.new("L", (2560, 1440), v) for v in (20, 50, 80))
+    auto.screenshot = shelf
+    checks = []
+    takes = []
+    after_charge = []
+
+    def take(**kw):
+        if not clicks:
+            auto.screenshot = shelf
+        elif not takes or len(clicks) > 1 or (case == "charged" and buy not in buttons):
+            auto.screenshot = panel
+        elif case == "empty":
+            auto.screenshot = None
+        else:
+            auto.screenshot = panel if case == "stale" else after
+        if clicks:
+            takes.append(auto.screenshot)
+        return auto.screenshot
+
+    def find(path, **kw):
+        if kw.get("take_screenshot"):
+            take()
+        shot = auto.screenshot
+        if path == "mirror/shop/shop_coins_assets.png":
+            return None if case == "no_coins" and shot is after else (1100, 250)
+        if path == "mirror/road_in_mir/ego_gift_get_confirm_assets.png" and case == "info" and shot is after:
+            return (1204, 1063)
+        if path == buy and (shot is panel or (shot is after and case == "modal")):
+            return (1507, 968)
+        if path == icon:
+            checks.append(shot)
+            if shot is shelf:
+                return [first, second]
+            if case == "gone":
+                return None
+            if case == "ambiguous":
+                return [second, (second[0] + 2, second[1] + 1)]
+            return [(second[0] + {"moved": 75, "shift": 2}.get(case, 0), second[1])]
+        return None
+
+    def cost(**kw):
+        if buy in buttons:
+            after_charge.append(auto.screenshot)
+            return 2264
+        return 90 if clicks and case == "insufficient" else 2413
+
+    def purchased(shot, pos, scale):
+        return bool(tuple(pos) == second and shot is after and case == "sold")
+
+    monkeypatch.setattr(auto, "find_element", find)
+    monkeypatch.setattr(auto, "take_screenshot", take)
+    monkeypatch.setattr(shop, "_get_cost", cost)
+    monkeypatch.setattr(mod, "_is_shop_slot_purchased", purchased)
+    monkeypatch.setattr(mod, "_is_button_unaffordable", lambda *args, **kw: case != "charged" or len(clicks) > 1)
+    monkeypatch.setattr(mod, "_purchase_title", lambda *args, **kw: "护腕")
+    auto.click_map[buy] = [True]
+    shop.buy_gifts()
+    expected = [first]
+    if case in ("stable", "shift", "charged"):
+        expected.append((second[0] + (2 if case == "shift" else 0), second[1]))
+    assert clicks == expected
+    assert buttons.count(buy) == int(case == "charged")
+    visit = book.floors[1]["shops"][0]
+    assert len(visit["debits"]) == int(case == "charged")
+    assert not visit.get("missing_panel")
+    if case in ("sold", "moved", "gone", "shift", "stable", "charged"):
+        assert checks[0] is shelf and checks[1] is after
+    if case == "charged":
+        assert after_charge[0] is after
+        assert all(
+            a is b for a, b in zip(takes[:5], [panel, panel, after, after, panel], strict=True)
+        )  # confirmation and post-debit, no third shelf read

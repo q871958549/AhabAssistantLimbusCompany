@@ -608,3 +608,47 @@ def test_shop_difference_never_substitutes_for_itemized_costs(tmp_path):
         {"floor": 1, "visit": 1, "delta": -250}, {"floor": 2, "visit": 2, "delta": 210},
     ]
     assert any("-250" in note for note in report["review"])
+
+
+@pytest.mark.parametrize("case", ["missing", "existing", "cap", "no_charge", "wrong_shape", "named", "read_only"])
+def test_unnamed_purchase_never_creates_an_extra_charge(tmp_path, monkeypatch, case):
+    from PIL import Image
+
+    book = DecisionLedger(tmp_path)
+    book.record(8, "shop_open", amount=900)
+    path = tmp_path / "item_f8_visit1_1_offer.png"
+    if case == "existing":
+        path.write_bytes(b"old")
+    if case == "read_only":
+        monkeypatch.setattr(Image.Image, "save", lambda *_a, **_kw: (_ for _ in ()).throw(OSError()))
+    size = (1280, 720) if case == "wrong_shape" else (2560, 1440)
+    offer = Image.new("L", size, 200)
+    receipt = None if case == "missing" else Image.new("L", size, 90)
+    count = 3 if case == "cap" else 1
+    before = 900
+    for i in range(count):
+        after = before if case == "no_charge" else before - 170
+        book.record(
+            8,
+            "purchase",
+            before=before,
+            after=after,
+            gift="护腕" if case == "named" else "",
+            purchase_frames=(offer, receipt),
+        )
+        before = after
+    visit = compact_decisions(tmp_path)[0]["shops"][0]
+    assert visit["purchase"] == dict(count=0 if case == "no_charge" else count, spent=900 - before)
+    if case in ("no_charge", "named"):
+        assert not visit.get("unnamed_purchases") and not list(tmp_path.glob("item*"))
+        return
+    rows = visit["unnamed_purchases"]
+    assert len(rows) == count
+    if case == "existing":
+        assert path.read_bytes() == b"old" and set(rows[0]["images"]) == {"receipt"}
+    if case == "missing":
+        assert set(rows[0]["images"]) == {"offer"}
+    if case == "cap":
+        assert len(list(tmp_path.glob("item*"))) == 4 and not rows[-1]["images"]
+    if case in ("wrong_shape", "read_only"):
+        assert not rows[0]["images"]

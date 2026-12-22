@@ -1,7 +1,9 @@
 
 import json
 import re
+import sqlite3
 import time
+from collections.abc import Iterator
 from functools import cache, cached_property
 
 import numpy as np
@@ -30,6 +32,60 @@ def _gift_names() -> frozenset[str]:
 
     catalog = json.loads(DEFAULT_KB_PATH.read_text(encoding="utf-8"))
     return frozenset(g["name"] for g in catalog["gifts"] if g.get("name")) | {"中指规矩"}
+
+
+def _observed_gift_name(name: str) -> bool:
+    """Extra event names are evidence only. Never extend a purchase or confirmation allowlist."""
+    try:
+        if name in _gift_names():
+            return True
+        if not 2 <= len(name) <= 16 or name != name.strip() or "+" in name or not name.isprintable():
+            return False
+        from module.expert.game_kb import GameKB
+
+        db = GameKB.load()
+        if db is None:
+            return False
+        with db:
+            row = db.get("ego_gift", name)
+        # Exclude story-only and enhanced records. get() can also return
+        # a normalized name or an ID lookup, neither proves the printed name.
+        return bool(row and row["kind"] == "ego_gift" and row["name"] == name
+                    and re.fullmatch(r"9[0-9]{3}", str(row["id"])))
+    except (ImportError, KeyError, OSError, sqlite3.Error, ValueError, TypeError):
+        return False
+
+
+def _paired_purchase_name(offer: Image.Image, receipt: Image.Image | None,
+                          button: tuple[int, int] | None) -> str:
+    """Recover a missing item only after a debit, from two distinct 1440p panels."""
+    if (not isinstance(offer, Image.Image) or not isinstance(receipt, Image.Image) or offer is receipt
+            or offer.size != (2560, 1440) or receipt.size != offer.size or not button
+            or not 1440 <= button[0] <= 1575 or not 920 <= button[1] <= 1010):
+        return ""
+
+    def exact(crop: Image.Image, minimum: float = .98) -> str:
+        row = ocr.run(crop)
+        if (len(row.txts or ()) == len(row.scores or ()) == 1 and minimum <= float(row.scores[0]) <= 1
+                and isinstance(row.txts[0], str)):
+            return row.txts[0].strip()
+        return ""
+
+    try:
+        # Independent margins only after both normal reads missed. The
+        # archived plate 0.962 -> 0.996 with 8 px more around each edge.
+        # The fixed reward header (0.961) scores lower than both names.
+        header_box = (982, 243, 1558, 416)
+        if offer.crop(header_box) == receipt.crop(header_box):
+            return ""
+        title = exact(offer.crop((672, 715, 1019, 879)))
+        if (title and _observed_gift_name(title)
+                and exact(receipt.crop(header_box), .95) in ("获得E.G.O饰品", "获得E.G.O饰品！", "获得E.G.O饰品!")
+                and exact(receipt.crop((628, 840, 1016, 964))) == title):
+            return title
+    except (AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError):
+        pass
+    return ""
 
 
 def _purchase_title(shot, button, *, minimum_score: float = 0) -> str:
@@ -1624,11 +1680,11 @@ class Shop:
         self._upgrade_context = None
 
     def _record_debit(self, kind, before, after, gift="", *, quote=None, shelf_changed=False, selection=None,
-                      upgrade_samples=None):
+                      upgrade_samples=None, purchase_frames=None):
         ledger = getattr(getattr(self, "expert_advisor", None), "decision_ledger", None)
         if ledger is not None and self._decision_floor is not None:
             ledger.record(self._decision_floor, kind, before=before, after=after, gift=gift, quote=quote,
-                          shelf_changed=shelf_changed, upgrade_samples=upgrade_samples,
+                          shelf_changed=shelf_changed, upgrade_samples=upgrade_samples, purchase_frames=purchase_frames,
                           selection=self._upgrade_context if kind == "enhance" else selection)
 
     def _record_fusion_prompt(self, shot, method, *, recipe=None):
@@ -2045,10 +2101,52 @@ class Shop:
             price = _extract_first_int_from_roi(auto.screenshot, price_roi, min_value=50, max_value=999)
             return price is not None and budget["cost"] < price
 
+        selection_count = 0
+        paid_shelf = None
+
+        def _same_shelf_slots(points: list, template: str, threshold: float, reserve: int) -> Iterator:
+            """Keep the initial candidate set. Recheck pending hits after leaving a purchase panel."""
+            if not (self._decision_floor is not None and self.endless_rich_shop and self._charge_pair()):
+                yield from points
+                return
+            checked = selection_count
+            remaining = points
+            for point in points:
+                if not _can_afford_buying() or budget["cost"] < reserve or _slot_visited(point):
+                    continue
+                if checked != selection_count:
+                    # A cancelled panel can still be auto.screenshot. Reuse only
+                    # the returned shelf whose post-purchase balance was read.
+                    previous = auto.screenshot
+                    if previous is None or previous is not paid_shelf:
+                        current = auto.take_screenshot(gray=False)
+                        if (current is None or current is previous or current is not auto.screenshot
+                                or not auto.find_element("mirror/shop/shop_coins_assets.png", model="clam")):
+                            budget.update(cost=-1, broke=True)
+                            return
+                    if (auto.find_element("mirror/shop/purchase_assets.png", model="clam")
+                            or auto.find_element("mirror/road_in_mir/ego_gift_get_confirm_assets.png", model="clam")):
+                        budget.update(cost=-1, broke=True)
+                        return
+                    hits = auto.find_element(template, find_type="image_with_multiple_targets", threshold=threshold)
+                    if not hits:
+                        return
+                    remaining = [hits] if isinstance(hits, tuple) else hits
+                    checked = selection_count
+                # Match only the original badge, allowing minor template jitter,
+                # not the next row or a card moved by a page transition.
+                matches = [q for q in remaining if abs(q[0] - point[0]) <= 4 * scale
+                           and abs(q[1] - point[1]) <= 4 * scale]
+                if len(matches) == 1:
+                    yield matches[0]
+
         def _attempt_purchase_selected(
             candidate, source: str, *, system: str | None = None, need_retry: bool = False, reserve: int = 0,
             exact_name: str = "",
         ) -> bool:
+            nonlocal selection_count, paid_shelf
+            selection_count += 1
+            paid_shelf = None
             # One post-selection frame for the filter and quote. The purchase
             # and balance checks each still take their own fresh frame.
             shelf = auto.screenshot
@@ -2130,6 +2228,7 @@ class Shop:
             else:
                 submitted = auto.click_element("mirror/shop/purchase_assets.png", take_screenshot=True)
             if submitted:
+                submitted_frame = auto.screenshot
                 selected_name = exact_name or (_purchase_title(auto.screenshot, purchase_pos) if advisor is not None else "")
                 auto.sleep(0.55)
                 if need_retry and retry() is False:
@@ -2138,6 +2237,7 @@ class Shop:
                     "mirror/road_in_mir/ego_gift_get_confirm_assets.png",
                     take_screenshot=True,
                 )
+                receipt_frame = auto.screenshot if confirmed else None
                 if confirmed and not selected_name and advisor is not None:
                     selected_name = _fusion_receipt_name(auto.screenshot) or ""
                 auto.mouse_click_blank(times=1)
@@ -2148,8 +2248,15 @@ class Shop:
                     budget.update(cost=-1, broke=True)
                     log.warning("饰品扣费与报价不符，未登记获得，停止本次购买和刷新")
                     return False
-                self._record_debit("purchase", before, after, selected_name)
+                frames = None
+                if (not selected_name and 0 <= after < before and self._decision_floor is not None
+                        and self.endless_rich_shop and self._charge_pair() and advisor is not None):
+                    selected_name = _paired_purchase_name(submitted_frame, receipt_frame, purchase_pos)
+                    if not selected_name:
+                        frames = (submitted_frame, receipt_frame)
+                self._record_debit("purchase", before, after, selected_name, purchase_frames=frames)
                 if 0 <= after < before:
+                    paid_shelf = auto.screenshot
                     log.info(f"饰品购买已扣款 {before - after}，剩余 {after}，饰品={selected_name or '未识别'}")
                     if selected_name and advisor is not None and hasattr(advisor, "record_acquired_gift"):
                         advisor.record_acquired_gift(selected_name, source="shop")
@@ -2167,14 +2274,15 @@ class Shop:
                 return
             if min_reserve is not None and 0 <= budget["cost"] < min_reserve:
                 return
+            template = f"mirror/shop/enhance_gifts/shop_{system_name}.png"
             system_gift = _find_on_shelf(
-                f"mirror/shop/enhance_gifts/shop_{system_name}.png",
+                template,
                 find_type="image_with_multiple_targets",
                 threshold=0.85,
             )
             if not system_gift:
                 return
-            for gift in sort_points(system_gift):
+            for gift in _same_shelf_slots(sort_points(system_gift), template, .85, min_reserve or 0):
                 if not _can_afford_buying():
                     return
                 if min_reserve is not None and 0 <= budget["cost"] < min_reserve:
@@ -2285,7 +2393,8 @@ class Shop:
                         if isinstance(tier_matches, tuple):
                             tier_matches = [tier_matches]
                         tier_limit = 6 if ultra_rich else 3
-                        for t_pos in sort_points(list(tier_matches))[:tier_limit]:
+                        points = sort_points(list(tier_matches))[:tier_limit]
+                        for t_pos in _same_shelf_slots(points, tier_tmpl, .82, reserve + min_buy_cost):
                             if not _can_afford_buying():
                                 return
                             if budget["cost"] < reserve + min_buy_cost:

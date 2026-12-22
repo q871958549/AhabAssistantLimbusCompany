@@ -55,9 +55,9 @@ def observed_badges(cards: list[dict], picked: list[int], owned: list[str], firs
         if abs(bx / scale - x) > 18 or abs(by / scale - height) > 24:
             continue
         try:
-            from tasks.mirror.in_shop import _gift_names
+            from tasks.mirror.in_shop import _observed_gift_name
 
-            if name not in _gift_names():
+            if not _observed_gift_name(name):
                 continue
             region = tuple(round(v * scale) for v in (x - 48, 287, x + 449, 425))
             if _matches_header(read(selected.crop(region)), name, scale):
