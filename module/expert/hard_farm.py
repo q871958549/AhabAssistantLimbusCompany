@@ -55,6 +55,23 @@ def _recipe_gain(names: set[str], progress: dict) -> int:
     return gain
 
 
+def refresh_amber(
+    names: list[str], weights: list[int], index: int, score: float, left: int,
+    materials: list[list[str]], owned: list[str], *, noir: bool,
+) -> bool:
+    """The 4F Amber boss alone took 1,134s and 1,442s on the two farm teams."""
+    if (not 0 < left <= 3 or not len(names) == len(weights) == len(materials) == 5
+            or not 0 <= index < 5 or weights[index] != -5 or max(weights) != 0 or not score < -18):
+        return False
+    # A zero-weight alternative blocked refreshing even though it lost the
+    # comparison. Never discard a visible finishing ingredient for a time estimate.
+    label = names[index]
+    if label not in ("黄昏", "琥珀色的黄昏") or names.count(label) != 1:
+        return False
+    progress = core_progress(owned, noir=noir, include_alternative=True)
+    return not any(item["unseen"] and set(item["unseen"]).issubset(materials[index]) for item in progress.values())
+
+
 def _scored(row: dict) -> bool:
     return (type(row.get("index")) is int and isinstance(row.get("gift_name"), str)
             and all(type(row.get(field)) in (int, float) for field in ("net_score", "threat_penalty")))

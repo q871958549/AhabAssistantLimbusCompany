@@ -182,3 +182,51 @@ def test_farm_never_adds_a_spike_or_pays_for_a_redundant_machine():
     costs = [[i, j, 0] for i in range(4) for j in range(i + 1, 4)]
     assert prefer_pair(offers, costs, ["黏性淤浆"], noir=True) is None
     assert not shop_plan(5, ["第一类永动机", "暴雨", "避雷针", "简历"], noir=True).one_away
+
+
+@pytest.mark.parametrize("team", ["charge","bleed"])
+@pytest.mark.parametrize("case", ["ok","low","one_left","no_roll","endless","positive","threshold",
+                                   "repeat","finished","other_floor","unmatched","missing","other_pack"])
+def test_f4_amber_uses_remaining_roll_only_for_a_slow_unpreferred_page(team,case,tmp_path,monkeypatch):
+    from module.expert.mirror_advisor import MirrorExpertAdvisor
+    from scripts.ops.mirror_decisions import DecisionLedger, compact_decisions
+
+    monkeypatch.setattr("module.expert.mirror_advisor.cfg.experimental_rust_expert",True,raising=False)
+    monkeypatch.setattr("module.expert.mirror_advisor.cfg.experimental_record_keyframes",False,raising=False)
+    a=MirrorExpertAdvisor(archetype=team,hard_mode=True,memory_path=tmp_path/"memo")
+    a.dual_farm=case!="endless"
+    a.secondary_archetype="tremor" if team=="charge" else "charge"
+    a.decision_ledger=DecisionLedger(tmp_path)
+    names,weights,selected=(["黄昏","保存的","时间杀人","虚张声势","落的忧"],[-5,-3,-5,-5,0],0) if team=="charge" else (
+        ["寒微","谋杀","黄昏","清扫","纷繁"],[0,-5,-5,-5,-3],2)
+    a.watchdog.memory["pack_danger_overrides"]={"琥珀色的黄昏":8,"时间杀人":24,"保存的":8,"落的忧":24,
+                                              "寒微":36,"清扫":12,"谋杀":8}
+    if case=="positive":
+        weights[selected]=2
+    if case=="low":
+        a.watchdog.memory["pack_danger_overrides"].clear()
+    if case=="repeat":
+        names[1]="黄昏"
+    if case=="other_pack":
+        names[selected]="虚张声势"
+    rewards=[[] for _ in names]
+    if team=="bleed":
+        rewards[selected]=[dict(ingredient="锈蚀的笼头",system="bleed",owned=False)]
+        if case=="finished":
+            a.owned_gifts=["烟霾与铁丝网","被扣留的颂歌","蜜拉卡"]
+    elif case=="finished":
+        a.owned_gifts=["护腕","1B型八角螺栓"]
+        rewards[selected]=[dict(ingredient="物理屏蔽力场",system="charge",owned=False)]
+    floor=3 if case=="other_floor" else 4
+    left={"no_roll":0,"one_left":1}.get(case,3)
+    sec="burn" if case=="unmatched" else a.secondary_archetype
+    choice=a.choose_theme_pack(floor,True,names,weights,left,preferred_threshold=-1 if case=="threshold" else 0,
+                               pack_rewards=[] if case=="missing" else rewards,secondary_reward_system=sec)
+    tag=case in ("ok","one_left")
+    if tag:
+        assert choice==(selected,True)
+        assert not a.current_pack_name and not a.confirmed_pack
+    page=compact_decisions(tmp_path)[0]["last_pack"]
+    assert page.get("farm_refresh_reason")==("amber_duration" if tag else None)
+    if case in ("no_roll","endless","other_floor","threshold","finished","positive"):
+        assert choice==(selected,False)

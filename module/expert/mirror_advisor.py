@@ -719,6 +719,15 @@ class MirrorExpertAdvisor:
         # A free reroll also discards the whole offer. A verified route can keep
         # a neutral page, but cannot undo a more specific existing safety decision.
         target = {}
+        if (hard_mode and self.dual_farm and not self.hollow_farm and self._dual_route()
+                and resolved_floor == 4 and preferred_threshold == 0 and not should_refresh):
+            from module.expert.hard_farm import refresh_amber
+
+            if refresh_amber(pack_names, legacy_weights, best_idx, best_score, request["refreshes_left"],
+                             materials, self.owned_gifts, noir=noir):
+                should_refresh = True
+                target["farm_refresh_reason"] = "amber_duration"
+                log.info("困五第四层首选黄昏且没有成型材料，使用剩余刷新寻找较短路线")
         checks = {n: "safety_or_preference" for n in pack_names if noir and track_offer(n)}
         funds = preboss_funds(self.decision_ledger, resolved_floor) if checks else None
         if (noir and resolved_floor >= 6 and preferred_threshold == 0 and max_legacy <= 0
