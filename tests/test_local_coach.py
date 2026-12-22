@@ -709,3 +709,188 @@ def test_only_explicit_deadlines_from_every_combat_segment_count(bad):
         assert result["battle_deadlines_reached"] == 1
     else:
         assert "battle_deadlines_reached" not in result
+
+
+def _green_review(tmp_path):
+    run = tmp_path / "mirror_loop" / "run_20261223_030049"
+    run.mkdir(parents=True)
+    source = "run_20261222_231710"
+    common = dict(mode="endless_15f", team=3, max_floor=15, elapsed_sec=1333.63, outcome="completed")
+    stop = dict(floor=15, pack_left=3, recovery_sec=815.35)
+    receipt = dict(stop, source=source, resumed_scene="theme_pack", attempt=1)
+    events = [
+        dict(floor=15, elapsed_sec=420.97, last_wave_turn=[2, 3, 6], hard_limit_remaining_sec=1374.83,
+             battle_restarts=0, stalled=False, deadline_reached=False),
+        dict(floor=15, elapsed_sec=640.7, last_wave_turn=[3, 3, 15], hard_limit_remaining_sec=730.38,
+             battle_restarts=0, stalled=False, deadline_reached=False,
+             after_battle_event=[2, 3, 6], event_first_turn=[2, 3, 7]),
+    ]
+    summary = dict(common, start_floor=15, recovery=receipt, advisor_source=source, opening_cost=0,
+                   entry_starlight=1116, last_map_starlight=385, net_starlight_est=-731, starlight_after=None,
+                   battle_events=events, battle_total_time=1061.67, shop_total_time=101.34,
+                   telemetry=dict(battles_count=2, extreme_battles_count=2, casualty_samples=0, casualties=0,
+                                  avg_battle_sec=530.84, max_battle_sec=640.7),
+                   trial_ledger=dict(offense_level=90))
+    wave = dict(boards=6, slots=42, hopeless=3, loaded=0, favorable=0, still_bad=0, unknown=0,
+                frontline=[dict(attempt=1,first_turn=7,entry_hp=[330,355,None,279,319,None,356])])
+    linked = dict(segments=2, battle_samples=40, battle_sample_sec=9022.31, observed_window_sec=14748.15,
+                  without_battle_samples=[], restarts=0)
+    prior = dict(run=source, battle_samples=38, battle_sample_sec=7960.64, pack_stop=stop)
+    report = dict(common, run=run.name, decisions=[], battle_samples=2, battle_sample_sec=1061.67, restarts=0,
+                  event_continuations=1, final_waves={"2/3":wave}, before_recovery=[prior], linked_evidence=linked)
+    return run, summary, report
+
+
+def _replay_green(run, summary, review, claim, extra=None):
+    (run/"cycle_summary.json").write_text(json.dumps(summary))
+    (run/"cycle_review.json").write_text(json.dumps(review))
+    payload = dict(diagnosis=claim, root_causes=extra or [], pack_danger_overrides={"绿林": 9})
+    client = _FakeClient(json.dumps(payload))
+    result = LocalCoach(client=client,memory_dir=run/"private",kb=False).postmortem(run,dry_run=True)
+    prompt = client.calls[0]["messages"][1]["content"]
+    evidence = json.loads(prompt.split("Run summary:\n")[1].split("\n\n")[0])
+    assert not (run/"postmortem.md").exists()
+    return result, evidence
+
+
+def test_coach_separates_one_boss_from_dispatches_and_actual_elapsed_time(tmp_path):
+    run, summary, review = _green_review(tmp_path)
+    diagnosis = "两段计时来自同一场首领战，战损未知。"
+    result, evidence = _replay_green(run,summary,review,diagnosis)
+    assert "net_starlight_est" not in evidence and "-731" not in str(evidence)
+    assert "elapsed_sec" not in evidence and "battle_total_time" not in evidence
+    assert evidence["resumed_segment"]["elapsed_sec"] == 1333.63
+    assert evidence["resumed_segment"]["battle_total_time"] == 1061.67
+    assert evidence["linked_run"] == dict(samples=40, battle_sec=9022.31, elapsed_sec=14748.15, recovery_sec=815.35)
+    assert evidence["boss_timing"] == dict(samples=2, seconds=1061.67, event_returns=1)
+    assert not {"battles_count", "extreme_battles_count", "avg_battle_sec", "max_battle_sec",
+                "casualties_in_observed_subset_only"} & evidence["telemetry"].keys()
+    assert evidence["final_waves"]["2/3"]["frontline"][0]["entry_hp"][2] is None
+    notes = "\n".join(result["verified_notes"])
+    assert "共 2 场战斗" not in notes and "同一场" in notes and "1061.67" in notes
+    assert "末波第 7 回合" not in notes and "2/3 波第 7 回合" in notes
+    assert "9022.31" in notes and "14748.15" in notes and "815.35" in notes
+    assert result["pack_danger_overrides"] == {"绿林":9}
+
+
+@pytest.mark.parametrize("bad", [
+    "link", "clock", "wrong_wave", "wrong_turn", "missing", "moved", "retry", "exit", "time", "multiple",
+    "bool", "infinite", "mixed", "stale", "unbound", "prior_time", "window", "negative", "first", "red",
+])
+def test_coach_never_imports_mismatched_final_clock_or_link(tmp_path,bad):
+    run, summary, review = _green_review(tmp_path)
+    a,b = summary["battle_events"]
+    if bad=="link":
+        b["after_battle_event"]=[1,3,6]
+    if bad=="clock":
+        b["hard_limit_remaining_sec"]=1750.
+    if bad=="wrong_wave":
+        b["event_first_turn"]=[1,3,7]
+    if bad=="wrong_turn":
+        b["event_first_turn"]=[2,3,8]
+    if bad=="missing":
+        a.pop("last_wave_turn")
+    if bad=="moved":
+        a["floor"]=14
+    if bad=="retry":
+        b["battle_restarts"]=1
+    if bad=="exit":
+        a["exit_scene"]="mirror_map"
+    if bad=="time":
+        review["battle_sample_sec"]=650
+    if bad=="multiple":
+        review["event_continuations"]=2
+    if bad=="bool":
+        review["event_continuations"]=True
+    if bad=="infinite":
+        a["elapsed_sec"]=float("inf")
+    if bad=="mixed":
+        review["before_recovery"][0]["run"]="run_20261222_000000"
+    if bad=="stale":
+        review["elapsed_sec"]=1
+    if bad=="unbound":
+        summary["advisor_source"]="other"
+    if bad=="prior_time":
+        review["before_recovery"][0]["battle_sample_sec"]=120
+    if bad=="window":
+        review["linked_evidence"]["observed_window_sec"]=1000
+    if bad=="negative":
+        review["before_recovery"][0]["pack_stop"]["recovery_sec"]=-5
+    if bad=="first":
+        summary["recovery"]["pack_left"]=2
+    if bad=="red":
+        summary["team"]=2
+    summary["boss_timing"] = summary["linked_run"] = {"forged": True}
+    result, evidence = _replay_green(run,summary,review,"证据不足")
+    assert "linked_run" not in evidence
+    if bad not in {"mixed","unbound","prior_time","window","negative","first"}:
+        assert "boss_timing" not in evidence
+    assert "共 2 场战斗" not in str(result["verified_notes"])
+
+
+@pytest.mark.parametrize("claim,allowed", [
+    ("首领耗时421秒与640秒、星光净损-731",False), ("星芒净亏 731",False),
+    ("净收益为 731 星芒",False), ("本局没有阵亡",False), ("无减员",False),
+    ("确认两场独立战斗",False), ("共2场战斗",False), ("战斗时间占整局79.6%",False),
+    ("两段计时合计1061.67秒",True), ("第二波首次看到七人，全局阵亡人数未知",True),
+    ("无法确认星芒净收益",True), ("无法确认是否有减员",True), ("没有阵亡数据",True),
+    ("战斗时间占续局段79.6%", True),
+])
+def test_coach_rejects_unsupported_green_claims_before_adjusting_pack_risk(tmp_path,claim,allowed):
+    run, summary, review = _green_review(tmp_path)
+    proposal,_ = _replay_green(run,summary,review,"复核绿林",[claim])
+    assert bool(proposal["pack_danger_overrides"]) is allowed
+
+
+@pytest.mark.parametrize("claim", ["两场战斗超时（421.0s、640.7s）", "发生战斗超时", "净收益731星芒",
+                                   "整局战斗占比79.6%", "共三场战斗", "零人阵亡"])
+def test_blocked_f15_advice_is_kept_for_audit_not_treated_as_a_diagnosis(tmp_path, claim):
+    run, summary, review = _green_review(tmp_path)
+    summary["health_gate"] = dict(status="warning", violations=["单场战斗耗时过长 (421.0s)",
+                                                                 "单场战斗耗时过长 (640.7s)"])
+    proposal, evidence = _replay_green(run, summary, review, claim, ["推断建议"])
+    assert "battle_events_tail" not in evidence and "battle_events_count" not in evidence
+    assert evidence["slow_timing_warnings"] == 2 and "violations" not in evidence["run_warnings"]
+    assert "421.0" not in str(evidence) and "640.7" not in str(evidence)
+    assert not proposal["diagnosis"] and proposal["rejected_analysis"]["diagnosis"] == claim
+    assert not proposal["pack_danger_overrides"] and not proposal["trial_keyword_overrides"]
+    md = LocalCoach._render_postmortem_md(proposal, run, None)
+    assert claim not in md and "推断建议" not in md
+    assert "已拦截" in md and "1061.67" in md and "触发战斗时限 0 次" in md
+
+
+@pytest.mark.parametrize("claim", ["没有触发战斗超时", "未发生战斗超时", "不是两场独立战斗",
+                                   "整局战斗占比61.2%", "战斗占整局61%", "战斗耗时占续局段79.6%"])
+def test_verified_evidence_is_not_rejected_as_a_positive_timeout_claim(tmp_path, claim):
+    run, summary, review = _green_review(tmp_path)
+    result, _ = _replay_green(run, summary, review, claim)
+    assert result["diagnosis"] == claim and "rejected_analysis" not in result
+    assert result["pack_danger_overrides"] == {"绿林": 9}
+
+
+def test_ordinary_warning_during_an_event_chain_is_not_hidden(tmp_path):
+    run, summary, review = _green_review(tmp_path)
+    summary["health_gate"] = dict(status="warning", violations=["单场战斗耗时过长 (421.0s)", "连续减员"])
+    _, evidence = _replay_green(run, summary, review, "首领耗时较长")
+    assert evidence["run_warnings"]["violations"] == ["连续减员"]
+    assert evidence["slow_timing_warnings"] == 1
+
+
+@pytest.mark.parametrize(("claim","hp","ok"), [
+    ("最低在场血量读数仅7，血线承压",233,False), ("开局血线一度压到7",233,False),
+    ("最低HP为7",233,False), ("仅剩7血",233,False), ("最低可见体力为233",233,True),
+    ("全程最低在场7人，尚无全员阵亡依据",233,True), ("剩余7人，体力上限+887.5%",233,True),
+    ("最低在场血量读数仅7",7,True), ("最低体力未知",None,True), ("最低可见体力为7",None,False),
+    ("第一波体力压到7%",233,True), ("7人中有两人血量未读到",233,True),
+])
+def test_distinguish_frontline_count_from_lowest_health(tmp_path, claim, hp, ok):
+    run, summary, review = _green_review(tmp_path)
+    row = review["final_waves"]["2/3"]
+    row.update(min_hp=hp, lowest_fielded=7)
+    result, evidence = _replay_green(run, summary, review, claim)
+    facts = evidence["final_waves"]["2/3"]
+    assert facts["最少在场人数"] == "7人" and "lowest_fielded" not in facts
+    assert facts.get("最低可见体力") == hp
+    assert bool(result["pack_danger_overrides"]) is ok
+    if not ok:
+        assert result["rejected_analysis"]["diagnosis"] == claim

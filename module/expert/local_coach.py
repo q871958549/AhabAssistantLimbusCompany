@@ -341,15 +341,19 @@ def _wave_facts(review: dict) -> dict:
         if (all(type(n) is int for n in (pairs, lower, critical)) and 0 <= critical <= lower <= pairs <= row["hopeless"]
                 and 0 < pairs <= 7 * (row["boards"] - 1)):
             result[name]["after_hopeless"] = dict(pairs=pairs, lower=lower, critical=critical)
-        if name[0] == name[2] != "1" and (samples := _frontline_samples(row.get("frontline"), row["boards"])):
+        if name[0] != "1" and (samples := _frontline_samples(row.get("frontline"), row["boards"])):
             result[name]["frontline"] = samples
         # target_x is set by the wheel scan, before load, submission and next-turn HP checks.
         if (all(type(row.get(k)) is int and 0 <= row[k] < 10000 for k in ("heal_target", "heal_miss"))
                 and row["heal_target"] + row["heal_miss"] > 0):
             result[name]["heal_card_search"] = {"located": row["heal_target"], "not_located": row["heal_miss"]}
-        for stat in ("min_hp", "lowest_fielded"):
-            if type(row.get(stat)) is int and 0 <= row[stat] < 10000:
-                result[name][stat] = row[stat]
+        # The former adjacent scalar fields led the coach to report seven HP
+        # for a seven-person bar whose lowest observed HP was 233.
+        hp, count = row.get("min_hp"), row.get("lowest_fielded")
+        if type(hp) is int and 0 < hp < 10000:
+            result[name]["最低可见体力"] = hp
+        if type(count) is int and 1 <= count <= 7:
+            result[name]["最少在场人数"] = f"{count}人"
         if isinstance(row.get("cover"), dict):
             for kind in ("released", "improved"):
                 count = row["cover"].get(kind, 0)
@@ -400,6 +404,83 @@ def _prior_combat(summary: dict, review: dict) -> dict:
     return timing
 
 
+def _positive_seconds(value: Any) -> bool:
+    return type(value) in (int, float) and 0 < value < math.inf
+
+
+def _one_boss_timing(summary: dict, review: dict) -> dict:
+    """Use only the review's verified event links, cross-checked against the current segment."""
+    from module.expert.progress_watchdog import BATTLE_HARD_LIMIT_SEC
+
+    events = summary.get("battle_events")
+    joins = review.get("event_continuations")
+    if (summary.get("mode") != "endless_15f" or summary.get("max_floor") != 15
+            or not isinstance(events, list) or len(events) < 2 or type(joins) is not int
+            or joins != len(events)-1 or review.get("battle_samples") != len(events)
+            or review.get("restarts") != 0 or any(not isinstance(e, dict) for e in events)):
+        return {}
+    remaining = BATTLE_HARD_LIMIT_SEC
+    total = 0.
+    prior = None
+    start = None
+    for e in events:
+        seconds = e.get("elapsed_sec")
+        left = e.get("hard_limit_remaining_sec")
+        end = e.get("last_wave_turn")
+        if (e.get("floor") != 15 or not _positive_seconds(seconds) or not _positive_seconds(left)
+                or seconds+left > remaining+.1 or e.get("stalled") is not False
+                or e.get("deadline_reached") is not False or e.get("battle_restarts") != 0
+                or e.get("interrupted_by") or not isinstance(end, list) or len(end) != 3
+                or not all(type(n) is int for n in end) or not 1 <= end[0] <= end[1] <= 10 or not 1 <= end[2] <= 999):
+            return {}
+        if prior:
+            marker = e.get("event_first_turn")
+            if (prior.get("exit_scene") or prior.get("outcome") or prior.get("loss_requested")
+                    or e.get("after_battle_event") != start or not isinstance(marker, list)
+                    or len(marker) != 3 or not all(type(n) is int for n in marker)
+                    or start[0] >= start[1] or marker[0] not in (start[0], start[0]+1)
+                    or marker[1] != start[1] or marker[2] != start[2]+1
+                    or end[0] < marker[0] or end[1] != marker[1] or end[2] < marker[2]):
+                return {}
+        elif e.get("after_battle_event") is not None or e.get("event_first_turn") is not None:
+            return {}
+        total += seconds
+        prior, start, remaining = e, end, left
+    if (round(total, 2) != review.get("battle_sample_sec") or not _positive_seconds(summary.get("battle_total_time"))
+            or abs(summary["battle_total_time"] - total) > .01*len(events)):
+        return {}
+    return dict(samples=len(events), seconds=round(total, 2), event_returns=joins)
+
+
+def _pack_run_timing(summary: dict, review: dict, boss: dict) -> dict:
+    """The original run and the returned F15 shelf share one elapsed window, including the gap."""
+    parts, linked = review.get("before_recovery"), review.get("linked_evidence")
+    resume = summary.get("recovery")
+    if (not isinstance(parts, list) or len(parts) != 1 or not isinstance(parts[0], dict)
+            or not isinstance(linked, dict) or linked.get("segments") != 2 or linked.get("without_battle_samples") != []
+            or summary.get("start_floor") != 15 or summary.get("team") != 3 or summary.get("opening_cost") != 0
+            or summary.get("outcome") != "completed" or review.get("before_reload")
+            or not isinstance(resume, dict) or resume.get("resumed_scene") != "theme_pack"
+            or resume.get("attempt") != 1 or resume.get("floor") != 15):
+        return {}
+    first = parts[0]
+    source = first.get("run")
+    delay, left = resume.get("recovery_sec"), resume.get("pack_left")
+    count, duration = linked.get("battle_samples"), linked.get("battle_sample_sec")
+    elapsed = linked.get("observed_window_sec")
+    if (not isinstance(source, str) or not re.fullmatch(r"run_\d{8}_\d{6}", source)
+            or not source == summary.get("advisor_source") == resume.get("source") or source >= review["run"]
+            or type(left) is not int or not 0 <= left <= 4 or not _positive_seconds(delay) or delay > 1800
+            or first.get("pack_stop") != dict(floor=15, pack_left=left, recovery_sec=delay)
+            or type(count) is not int or type(first.get("battle_samples")) is not int or first["battle_samples"] <= 0
+            or count != first["battle_samples"]+boss["samples"] or not _positive_seconds(first.get("battle_sample_sec"))
+            or not _positive_seconds(duration) or duration != round(first["battle_sample_sec"]+boss["seconds"], 2)
+            or not _positive_seconds(elapsed) or not _positive_seconds(summary.get("elapsed_sec"))
+            or elapsed < duration+delay or elapsed < summary["elapsed_sec"]):
+        return {}
+    return dict(samples=count, battle_sec=duration, elapsed_sec=elapsed, recovery_sec=delay)
+
+
 def _review_decisions(run: Path, summary: dict[str, Any]) -> list[dict[str, Any]]:
     """The summary has only the last three floors. Use a matching full review for context."""
     path = run / "cycle_review.json"
@@ -414,6 +495,10 @@ def _review_decisions(run: Path, summary: dict[str, Any]) -> list[dict[str, Any]
         rows = review["decisions"]
         if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
             return []
+        if boss := _one_boss_timing(summary, review):
+            summary["boss_timing"] = boss
+            if linked := _pack_run_timing(summary, review, boss):
+                summary["linked_run"] = linked
         if timing := _prior_combat(summary, review):
             summary["prior_combat"] = timing
         if waves := _wave_facts(review):
@@ -499,19 +584,53 @@ def _casualty_coverage(summary: dict[str, Any]) -> str | None:
     return None
 
 
+def _unsupported_health(text: str, waves: dict) -> bool:
+    """A headcount cannot establish an absolute low-HP reading."""
+    if not waves:
+        return False
+    known = {row["最低可见体力"] for row in waves.values() if "最低可见体力" in row}
+    for row in waves.values():
+        for snap in row.get("frontline", ()):
+            for key in ("entry_hp", "after_two_hp"):
+                known.update(v for v in snap.get(key, ()) if type(v) is int)
+    numbers = re.findall(
+        r"(?:最低(?:可见|在场|观测)?(?:血量|体力|HP)(?:读数)?(?:降至|为|仅有|仅|是|[:：])?"
+        r"|(?:血量|血线|体力|HP)(?:一度)?(?:跌至|降至|压到|降到|只剩|仅剩|低至))"
+        r"(\d{1,4})(?![\d.%％人])", text, re.I)
+    numbers.extend(re.findall(r"(?:仅剩|只剩|最低)(\d{1,4})血", text))
+    return any(not known or int(n) < min(known) for n in numbers)
+
+
 def _unverified_claim(summary: dict[str, Any], proposal: dict[str, Any]) -> bool:
     """Veto known contradictions, never use prose as a positive signal to apply a change."""
     text = re.sub(r"\s", "", "\n".join([proposal["diagnosis"], *proposal["root_causes"]]))
+    if _unsupported_health(text, summary.get("final_waves") or {}):
+        return True
     warnings = _compact_health_gate(summary.get("health_gate"))
     if isinstance(warnings, dict) and warnings.get("violations") and all(
         note.startswith("单场战斗耗时过长") for note in warnings["violations"]
     ):
         if re.search(r"(?<!未)(?<!没有)触发(?:了)?(?:血线|血量|残血|低血量)(?:警告|告警|警报)", text):
             return True
-    if _casualty_coverage(summary) and re.search(r"(?:零|0)(?:人|次)?(?:阵亡|减员|战损)", text):
+    if _casualty_coverage(summary) and re.search(
+            r"(?:零|0|没有|无)(?:人|次)?(?:阵亡|减员|战损)(?!数据|统计|样本|读数|记录)", text):
         return True
-    return _battle_deadlines(summary) == 0 and bool(
-        re.search(r"(?:发生|出现|触发|导致|连续|[一二两三四五六七八九1-9]场)(?:战斗)?超时", text))
+    # The last map counter precedes the reward. It cannot substantiate a net return.
+    if summary.get("starlight_after") is None and re.search(
+            r"星[光芒][^。！？\n]{0,10}净(?:损失?|亏损?|收益|增|赚|消耗)(?:为|约|了|共计)?[+−-]?\d"
+            r"|净(?:收益|增|损失?|亏损?|消耗)(?:为|约|了|共计)?[+−-]?\d+(?:\.\d+)?星[光芒]", text):
+        return True
+    if summary.get("boss_timing") and re.search(
+            r"(?<!非)(?<!不是)(?<!并非)(?:两|[二三四五六七八九]|[2-9])场(?:独立)?战斗", text):
+        return True
+    if linked := summary.get("linked_run"):
+        share = linked["battle_sec"] / linked["elapsed_sec"] * 100
+        for value in re.findall(r"(?:战斗(?:时间|耗时)?占整局|整局战斗占比)(\d{1,3}(?:\.\d{1,3})?)%", text):
+            # Permit rounding at the precision the model actually used.
+            if abs(share-float(value)) > .5 * 10**-len(value.partition(".")[2]) + 1e-6:
+                return True
+    return _battle_deadlines(summary) == 0 and bool(re.search(
+        r"(?<!未)(?<!没有)(?<!未曾)(?:发生|出现|触发|导致|连续|[一二两三四五六七八九1-9]场)(?:战斗)?超时", text))
 
 
 def _trim_summary(summary: dict[str, Any]) -> dict[str, Any]:
@@ -526,7 +645,6 @@ def _trim_summary(summary: dict[str, Any]) -> dict[str, Any]:
         "battle_total_time",
         "shop_total_time",
         "event_total_time",
-        "net_starlight_est",
         "telemetry",
     )
     trimmed = {k: summary[k] for k in keys if k in summary}
@@ -542,6 +660,8 @@ def _trim_summary(summary: dict[str, Any]) -> dict[str, Any]:
         partial = trimmed["telemetry"].pop("casualties", None)
         if partial is not None:
             trimmed["telemetry"]["casualties_in_observed_subset_only"] = partial
+        if not telemetry.get("casualty_samples"):
+            trimmed["telemetry"].pop("casualties_in_observed_subset_only", None)
         trimmed["战损观测不完整"] = coverage
     if "health_gate" in summary:
         trimmed["health_gate"] = _compact_health_gate(summary["health_gate"])
@@ -704,6 +824,27 @@ class LocalCoach:
         kb_snippets: list[dict[str, Any]],
     ) -> list[dict[str, str]]:
         trimmed_summary = _trim_summary(summary)
+        if summary.get("boss_timing"):
+            trimmed_summary["boss_timing"] = summary["boss_timing"]
+            trimmed_summary.pop("battle_events_tail", None)
+            trimmed_summary.pop("battle_events_count", None)
+            warnings = trimmed_summary.get("health_gate")
+            if isinstance(warnings, dict) and warnings.get("violations"):
+                labels = warnings.pop("violations")
+                other = [note for note in labels if not note.startswith("单场战斗耗时过长")]
+                if other:
+                    warnings["violations"] = other
+                if len(labels) > len(other):
+                    trimmed_summary["slow_timing_warnings"] = len(labels) - len(other)
+            if "telemetry" in trimmed_summary:
+                # These are per-dispatch counts, not independent encounters.
+                trimmed_summary["telemetry"] = {k: v for k, v in trimmed_summary["telemetry"].items() if k not in (
+                    "battles_count", "extreme_battles_count", "avg_battle_sec", "max_battle_sec")}
+        if summary.get("linked_run"):
+            trimmed_summary["linked_run"] = summary["linked_run"]
+        if summary.get("recovery") and not _settlement_only(summary):
+            keys = ("elapsed_sec", "battle_total_time", "shop_total_time", "event_total_time")
+            trimmed_summary["resumed_segment"] = {k: trimmed_summary.pop(k) for k in keys if k in trimmed_summary}
         if summary.get("final_waves"):
             trimmed_summary["final_waves"] = summary["final_waves"]
         if _settlement_only(summary):
@@ -757,18 +898,22 @@ class LocalCoach:
             "- Only propose numeric overrides in [0, 60] with |delta| <= 15 from current overrides.\n"
             "- Max 8 keys in pack_danger_overrides and max 8 keys in trial_keyword_overrides.\n"
             "- enemy_trial_modifiers 只描述敌方苦难。体力上限、造成伤害、受到伤害为敌方百分比修正。"
-            "队员剩余血量与输出占比未知。只按 run_warnings.violations 原文说明告警。\n"
+            "队员血量仅以各波最低可见体力和已读体力栏为准，人数不代表血量。输出占比未知。只按 run_warnings.violations 原文说明告警。\n"
             "- battle_deadlines_reached 是单场时限触发次数。字段缺失时未知，不能填零。"
             "结算段只看 prior_combat 内此数值，和整局时限分开。\n"
             "- proactive_heals 仅见于极难战斗，普通战斗的治疗与EGO使用次数未知。商店治疗见 confirmed_shop_debits.party_heal。"
             "未读到的战损保持未知。只用本局生效的敌方苦难名称调整苦难惩罚。\n"
+            "- resumed_segment 只计续局段。整局时间只看 linked_run，其中包含接回等待。"
+            "boss_timing 表示同一场首领战被战中事件分段。samples 是计时段数，不可当成独立战斗次数。"
+            "slow_timing_warnings 是慢速计时段的提示次数，不代表超时。"
+            "星芒净变化需另核结算，不从地图、投入或耗时推算。\n"
             "- final_waves 汇总十五层同一首领的各波记录。2/3 指第二波，共三波。各波汇总多个回合，不能当成开局或楼层。"
             "hopeless 是初始绝对劣势槽数，不能推断输拼点次数。"
             "after_hopeless 的 pairs 是初判绝对劣势主槽与次回合同一头像可比的次数，lower 为净掉血，"
             "critical 是其中降至 80 血以内的次数。不能推断实际承伤、输拼点、阵亡或具体行动效果。"
             "heal_card_search 仅为治疗轮盘找卡，located 定位到卡片，not_located 未找到卡片。"
             "两者均不能推断装填、施放、命中、空放或实际回复量。"
-            "frontline 只含各次挑战首次核实的末波在场血量和两回合后的独立读数，空值未知。"
+            "frontline 只含各次挑战第二波起首次核实的在场血量和两回合后的独立读数，空值未知。"
             "栏位会调整，不能按位置推定同一人、阵亡数或治疗量。"
             "settlement_only 仅记录结算处理，不能据此推断领取成功、未战斗、无超时或整局耗时。"
             "settlement_segment_sec 只计收尾。prior_combat 为此前战斗计时段数和秒数，不能推断独立场次。\n"
@@ -802,11 +947,10 @@ class LocalCoach:
             "## 本局记录",
             *proposal.get("verified_notes", []),
             "",
-            "## 模型判断（待验证）",
-            proposal.get("diagnosis") or "(none)",
-            "",
-            "## 可能原因",
         ]
+        if "rejected_analysis" in proposal:
+            return "\n".join(lines)
+        lines.extend(["## 模型判断（待验证）", proposal.get("diagnosis") or "(none)", "", "## 可能原因"])
         causes = proposal.get("root_causes") or []
         lines.extend(f"- {c}" for c in causes) if causes else lines.append("- (none)")
         lines.extend(["", "## Proposed Overrides", "### Pack Danger Overrides"])
@@ -858,6 +1002,8 @@ class LocalCoach:
             self.last_status = "no_summary"
             return None
 
+        summary.pop("boss_timing", None)
+        summary.pop("linked_run", None)
         summary.pop("prior_combat", None)
         summary.pop("final_waves", None)
         summary.pop("confirmed_shop_debits", None)
@@ -939,6 +1085,9 @@ class LocalCoach:
         for name, row in summary.get("final_waves", {}).items():
             verified.append(f"- 十五层 {name} 波，绝对劣势 {row['hopeless']}/{row['slots']} 槽，"
                             f"E.G.O 装填 {row['loaded']}，预测转好 {row['favorable']}，未知 {row['unknown']}。")
+            if "最低可见体力" in row:
+                verified.append(f"- {name} 波最低可见体力 {row['最低可见体力']}，"
+                                f"最少在场人数 {row.get('最少在场人数', '未知')}。")
             if risk := row.get("after_hopeless"):
                 verified.append(f"- {name} 波初判绝对劣势后，次回合同一头像净掉血 "
                                 f"{risk['lower']}/{risk['pairs']}，其中降至 80 血以内 {risk['critical']} 次。"
@@ -950,7 +1099,7 @@ class LocalCoach:
                 def show(values):
                     return "、".join(str(n) if n is not None else "?" for n in values) or "未读到"
 
-                verified.append(f"- 第 {snap['attempt']} 次挑战，末波第 {snap['first_turn']} 回合"
+                verified.append(f"- 第 {snap['attempt']} 次挑战，{name} 波第 {snap['first_turn']} 回合"
                                 f"在场体力 {show(snap['entry_hp'])}，两回合后 {show(snap.get('after_two_hp', []))}。"
                                 "仅按当时栏位展示，换位后不能逐人相减。")
         if (run_path.parent.name == "mirror_loop" and summary.get("mode") == "endless_15f"
@@ -968,14 +1117,23 @@ class LocalCoach:
                 if "battle_deadlines_reached" in timing:
                     note += f"触发单场时限 {timing['battle_deadlines_reached']} 次。"
                 verified.append(note)
+        if timing := summary.get("linked_run"):
+            verified.append(f"- 开局至回厅 {timing['elapsed_sec']} 秒，含接回等待 {timing['recovery_sec']} 秒。"
+                            f"合并 {timing['samples']} 段战斗计时，共 {timing['battle_sec']} 秒。")
+        if timing := summary.get("boss_timing"):
+            verified.append(f"- 十五层同一场首领战分为 {timing['samples']} 段，"
+                            f"战中事件后接回 {timing['event_returns']} 次，共 {timing['seconds']} 秒。")
         if coverage := _casualty_coverage(summary):
-            verified.append(f"- 战损观测覆盖 {coverage} 场，无法确认全局阵亡人数。")
+            verified.append(f"- 战损观测覆盖 {coverage} 段，无法确认全局阵亡人数。")
         if _unverified_claim(summary, validated):
+            # Retain the model text for audit, not in the fields read by a later reviewer.
+            validated["rejected_analysis"] = {k: validated[k] for k in ("diagnosis", "root_causes", "notes")}
+            validated.update(diagnosis="", root_causes=[], notes=[])
             validated["trial_keyword_overrides"] = {}
             validated["pack_danger_overrides"] = {}
             verified.append("- 模型判断包含记录不支持的结论，已拦截本轮调权。")
         if not _settlement_only(summary) and (deadlines := _battle_deadlines(summary)) is not None:
-            verified.append(f"- 共 {len(summary['battle_events'])} 场战斗，触发战斗时限 {deadlines} 次。")
+            verified.append(f"- 共 {len(summary['battle_events'])} 段战斗计时，触发战斗时限 {deadlines} 次。")
         if effects:
             percent = {"体力上限", "造成伤害", "受到伤害", "首领体力上限"}
             stats = [f"{k} {v:+g}{'%' if k in percent else ''}" for k, v in effects.items()]
