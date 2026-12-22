@@ -241,3 +241,65 @@ def test_isolated_balance_requires_two_upright_reads_without_conflict(monkeypatc
     monkeypatch.setattr(runner, "_load_runtime", lambda: dict(auto=None, ScreenShot=None, np=np, ocr=ocr))
     result = runner.read_lobby_resources(Image.new("RGB", (2560, 1440)))
     assert result[:3] == (91 if case == "ok" else None, 13, 135)
+
+
+@pytest.mark.parametrize("case", [
+    "ok", "conflict", "weak_conflict", "weak_letter", "other_letter", "shift", "other_frame", "bad_height",
+    "stamina", "missing", "hundreds", "one_digit", "bad_bar", "shadow", "low", "no_engine", "live", "changed",
+])
+def test_lobby_double_four_needs_geometry_and_two_upright_reads(monkeypatch, case):
+    import numpy as np
+    from PIL import Image
+
+    from scripts.ops import run_mirror_cycle as runner
+
+    def sample():
+        arr = np.zeros((1440, 2560, 3), np.uint8)
+        for x in (910, 928):
+            if case == "one_digit" and x == 910:
+                continue
+            arr[1266:1286, x:x+4] = 219
+            arr[1274:1297, x+9:x+13] = 219
+            if case != "bad_bar":
+                arr[1282:1286, x:x+13] = 219
+            if case == "shadow":
+                arr[1286:1295, x:x+6] = 219
+        if case == "hundreds":
+            arr[1266:1296, 896:900] = 210
+        return Image.fromarray(arr[:1439] if case == "bad_height" else arr)
+
+    def detect(patch):
+        w = patch.shape[1]
+        if w in (370, 772):
+            x, y = (570, 110) if w == 772 else (277, 47)
+            return SimpleNamespace(txts=("h", "?" if case == "stamina" else "2/135"),
+                                   boxes=([(x, y)], [(131, 111 if w == 370 else 236)]), scores=(.96, .98))
+        if w == 392:
+            return SimpleNamespace(txts=("4" if case in ("conflict", "weak_conflict") else "44",),
+                                   boxes=([(191, 99)],), scores=(.99 if case == "conflict" else .82,))
+        return SimpleNamespace(txts=("b" if case == "other_letter" else "h",),
+                               boxes=([(43 if case == "shift" else 86, 42)],),
+                               scores=(.72 if case == "weak_letter" else .97,))
+
+    calls = []
+    def upright(engine, pixels):
+        calls.append(pixels.shape)
+        if len(calls) == 2:
+            return {"other_frame": "48", "low": "4", "missing": None}.get(case, "44")
+        return "44"
+    shots = [sample(), sample(), sample()]
+    if case == "changed":
+        shots[1] = shots[2] = Image.new("RGB", (2560,1440))
+    reads = iter(shots)
+    rt = dict(auto=SimpleNamespace(mouse_to_blank=lambda: None), np=np,
+              ScreenShot=SimpleNamespace(take_screenshot=lambda **kw: next(reads)),
+              ocr=SimpleNamespace(run=detect) if case == "no_engine" else SimpleNamespace(run=detect, engine=object()))
+    monkeypatch.setattr(runner, "_load_runtime", lambda: rt)
+    monkeypatch.setattr(runner.recovery, "upright_digits", upright)
+    monkeypatch.setattr(runner.time, "sleep", lambda s: None)
+    out = runner.read_lobby_resources(None if case in ("live", "changed") else shots[0])
+    assert out[0] == (44 if case in ("ok", "live") else None)
+    if case in ("ok", "live"):
+        assert calls == [(80, 138, 3), (78, 77, 3)] * (2 if case == "live" else 1)
+    if case == "live":
+        assert out[3] is shots[1]

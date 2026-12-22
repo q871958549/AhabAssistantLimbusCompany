@@ -710,6 +710,32 @@ def _is_rotated_module_pair(a: int, b: int) -> bool:
     return sa[::-1].translate(_ROTATE_180_DIGITS) == sb
 
 
+def _confirmed_double_four(shot: Any, ocr: Any) -> bool:
+    """1440p post-daily lobby: three passes read h, the scaled digits read 44 at 0.83."""
+    import numpy as np
+
+    if shot.size != (2560, 1440):
+        return False
+    # Both open-top fours have a left stem, crossbar and lower right tail.
+    # Exclude another leading digit, a joined pair or obscured strokes.
+    ink = np.asarray(shot.crop((845, 1260, 946, 1302)).convert("L")) > 162
+    if ink[:, :62].any() or ink[:, 79:82].any():
+        return False
+    for x in (65, 83):
+        glyph = ink[6:37, x:x+13]
+        if (glyph[2:15, 1:4].mean() < .9 or glyph[17:20, 1:12].mean() < .9
+                or glyph[9:30, 10:13].mean() < .9 or glyph[3:7, 9:12].any() or glyph[22:30, :4].any()):
+            return False
+    try:
+        for box, level in (((844, 1241, 982, 1321), 95), ((882, 1243, 959, 1321), 140)):
+            patch = shot.crop(box).convert("L").point(lambda v: 255 if v > level else 0).convert("RGB")
+            if recovery.upright_digits(ocr.engine, np.asarray(patch)) != "44":
+                return False
+    except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
+        return False
+    return True
+
+
 def read_lobby_resources(shot_override: Any = None) -> tuple[int | None, int | None, int | None, Any]:
     """Read (modules, stamina_cur, stamina_max, last_shot) from Lobby bottom bar."""
     from PIL import ImageOps
@@ -762,6 +788,9 @@ def read_lobby_resources(shot_override: Any = None) -> tuple[int | None, int | N
             else:
                 cx_1440 = (crop_coords_1440[0] + crop_coords_1440[2]) / 2.0
                 cy_1440 = (crop_coords_1440[1] + crop_coords_1440[3]) / 2.0
+            if cx_1440 >= 835 and cy_1440 <= 1320 and "/" not in txt:
+                quality = float(scores[idx]) if scores is not None and idx < len(scores) else 0.
+                balance_tokens.append((txt, cx_1440, cy_1440, quality))
             # A weak rotated 66 in the wide pass must not tie two clear
             # 99 reads. Leave the independent stamina fraction untouched.
             if (cy_1440 <= 1320 and "/" not in txt and scores is not None
@@ -800,6 +829,7 @@ def read_lobby_resources(shot_override: Any = None) -> tuple[int | None, int | N
         # The wide bar can consistently read 89 as 68 even on two live
         # frames. Check the isolated digits before accepting this frame.
         votes = []
+        balance_tokens = []
         ambiguous = set()
         for up in (False, True):
             try:
@@ -832,6 +862,14 @@ def read_lobby_resources(shot_override: Any = None) -> tuple[int | None, int | N
                 break
 
         winners = {v for v in votes if votes.count(v) >= 2}
+        # The letter is not a vote. Only attempt shape verification for
+        # the observed failure, with no conflicting token even at low confidence.
+        if (not votes and stamina_cur is not None and len(balance_tokens) == 4
+                and [item[0] for item in balance_tokens] == ["h", "h", "h", "44"]
+                and all(abs(x-927) <= 5 and abs(y-1282) <= 5 and (.90 if token == "h" else .80) <= score <= 1
+                        for token, x, y, score in balance_tokens)
+                and _confirmed_double_four(shot, ocr)):
+            winners.add(44)
         if (
             len(winners) == 2
             and len(votes) == 4
