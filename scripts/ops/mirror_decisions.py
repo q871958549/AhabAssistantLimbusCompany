@@ -86,6 +86,10 @@ class DecisionLedger:
         except (OSError, ValueError, TypeError) as exc:
             logging.warning("镜牢决策记录未能保存: %s", exc)
 
+    def confirmed_boss_pack(self, floor):
+        row = self.floors.get(floor) or {}
+        return _boss_pack(row) if 11 <= floor <= 15 else None
+
     def record(self, floor, action, **fields):
         if type(floor) is not int or not 1 <= floor <= 15:
             return
@@ -98,6 +102,12 @@ class DecisionLedger:
         elif action == "route":
             row["routes"].append(fields)
             row["routes"] = row["routes"][-24:]
+        elif action == "boss_reward" and row["routes"]:
+            from module.expert.boss_rewards import DROPS
+
+            pack, gift = fields.get("pack"), fields.get("gift")
+            if pack in DROPS and DROPS[pack] == gift and self.confirmed_boss_pack(floor) == pack:
+                row.setdefault("boss_reward", dict(pack=pack, gift=gift))
         elif action == "node_guard":
             status = fields.get("status")
             if status not in ("avoided", "warning", "unknown", "unconfirmed"):
@@ -216,6 +226,13 @@ def _picked_title(row):
             and 1 < len(name) < 48 and name.lower() not in ("unknown", "未知")):
         return name
     return None
+
+
+def _boss_pack(row):
+    routes, packs = row.get("routes"), row.get("packs")
+    if not routes or not packs or routes[-1].get("path") != ["boss"] or routes[-1].get("enter_clicked") is not True:
+        return None
+    return _picked_title(dict(last_pack=packs[-1], pack_exit=row.get("pack_exit")))
 
 
 def _resumed_shop_title(run, summary, floor):
@@ -380,6 +397,12 @@ def _compact(floors: list[dict], *, all_floors: bool = False) -> list[dict]:
                      "last_route": routes[-1] if routes else None, "shops": []}
             if row.get("entry_checks"):
                 entry["entry_checks"] = row["entry_checks"]
+            if row.get("boss_reward") and routes and floor >= 11:
+                from module.expert.boss_rewards import DROPS
+
+                pack = _boss_pack(row)
+                if pack in DROPS and row["boss_reward"] == dict(pack=pack, gift=DROPS[pack]):
+                    entry["boss_reward"] = row["boss_reward"]
             offers = [{k: p[k] for k in ("candidate", "left", "refresh", "pack_funds", "noir_goal", "noir_checks")
                        if k in p} for p in packs if p.get("noir_checks")]
             if offers:

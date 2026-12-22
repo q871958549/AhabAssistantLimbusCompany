@@ -1285,8 +1285,12 @@ class Mirror:
                     break
                 continue
 
-            # 如果遇到获取ego饰品的情况
+            # Keep the pre-click panel. The next frame can already be the encounter reward selection.
+            reward_shot = getattr(auto, "screenshot", None)
             if auto.click_element("mirror/road_in_mir/ego_gift_get_confirm_assets.png"):
+                observer = getattr(getattr(self, "expert_advisor", None), "observe_boss_reward", None)
+                if callable(observer):
+                    observer(self.floor, reward_shot, final=True)
                 continue
 
             # 选择奖励卡

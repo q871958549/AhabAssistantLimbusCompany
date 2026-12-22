@@ -387,6 +387,13 @@ def analyze(summary: dict, decisions: list[dict], *, settlement: dict | None = N
             if type(n) is int and n > 0:
                 checks[status] = checks.get(status, 0) + n
         offers.extend(dict(offer, floor=row["floor"]) for offer in row.get("noir_offers", []))
+    drops = []
+    if push_matches(summary, exact=True):
+        for row in decisions:
+            if row.get("boss_reward"):
+                drop = row["boss_reward"]
+                drops.append(dict(floor=row["floor"], **drop))
+                notes.append(f"第 {row['floor']} 层「{drop['pack']}」确认首领奖励「{drop['gift']}」，不计入商店或合成。")
     if offers and push_matches(summary, exact=True) and summary["team"] == 3:
         notes.extend(_offer_notes(offers))
     if checks:
@@ -440,6 +447,7 @@ def analyze(summary: dict, decisions: list[dict], *, settlement: dict | None = N
         **({"history_incomplete": True} if partial_history else {}),
         **({"entry_checks": checks} if checks else {}),
         **({"noir_offers": offers} if offers else {}),
+        **({"boss_rewards": drops} if drops else {}),
         **({"core_gifts": cores} if cores else {}),
         **({"trial_hp": trial_hp} if trial_hp else {}),
         **({"farm_trial": trial} if trial else {}),
@@ -865,6 +873,17 @@ def _linked_evidence(parts: list[dict]) -> dict:
         "unconfirmed_debits": sum(p.get("unconfirmed_debits") or 0 for p in parts) if shops else None,
         "shop_discrepancies": [dict(gap, run=p["run"]) for p in parts for gap in p["shop_discrepancies"]],
     }
+    # Only the segment that actually saw the named grant can own it.
+    # A duplicated record on both sides of a handoff is ambiguous.
+    boss_grants = {}
+    for part in parts:
+        for row in part["decisions"]:
+            if row.get("boss_reward"):
+                boss_grants.setdefault(row["floor"], []).append(
+                    dict(run=part["run"], floor=row["floor"], **row["boss_reward"]))
+    unique = [claims[0] for claims in boss_grants.values() if len(claims) == 1]
+    if unique:
+        result["boss_rewards"] = unique
     observed = [part["high_floor_clashes"] for part in parts if part.get("high_floor_clashes")]
     if observed:
         result["high_floor_clashes"] = {key: sum(row[key] for row in observed) for key in observed[0]}
@@ -1043,6 +1062,10 @@ def review_cycle(run_dir: Path, summary: dict, *, reuse: bool = False) -> dict:
             if evidence:
                 parts = [*report.get("before_recovery", []), *report.get("before_reload", []), report]
                 linked = report["linked_evidence"] = _linked_evidence(parts)
+                for grant in linked.get("boss_rewards", []):
+                    if grant["run"] != run_dir.name:
+                        report["review"].append(
+                            f"前段第 {grant['floor']} 层「{grant['pack']}」确认首领奖励「{grant['gift']}」。")
                 if "core_receipts" in linked:
                     counts = "、".join(f"{name} {len(rows)} 次" for name, rows in linked["core_receipts"].items())
                     report["review"].append(f"已核实的双体系各段合成回执共计{counts}。战斗触发需另验。")

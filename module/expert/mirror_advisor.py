@@ -197,6 +197,7 @@ class MirrorExpertAdvisor:
         self.confirmed_pack: tuple[int, str] | None = None
         self.last_health_halt = None
         self._pending_extreme = None
+        self._pending_boss_drop: tuple[int, str] | None = None
         if hasattr(self, "health_gate"):
             self.health_gate.reset_floor(1)
         if hasattr(self, "watchdog"):
@@ -1046,6 +1047,35 @@ class MirrorExpertAdvisor:
         title = _battle_pack_title(self.confirmed_pack[1])
         return title if title == _battle_pack_title(self.current_pack_name) else ""
 
+    def observe_boss_reward(self, floor, screenshot, *, final=False):
+        """Keep a failed read unknown. The existing reward acknowledgement may supply the last frame."""
+        from module.expert import boss_rewards
+
+        expected = self._pending_boss_drop
+        if not expected:
+            return
+        self._pending_boss_drop = None
+        if (floor != expected[0] or not self.decision_ledger or self._battle_pack(floor) != expected[1]
+                or self.confirmed_pack != expected):
+            return
+        pack = expected[1]
+        check_pack = getattr(self.decision_ledger, "confirmed_boss_pack", None)
+        if not callable(check_pack) or check_pack(floor) != pack:
+            return
+        name = boss_rewards.identify_drop(screenshot, pack)
+        if not name or name != boss_rewards.DROPS.get(pack):
+            if not final:
+                self._pending_boss_drop = expected
+            return
+        self.record_acquired_gift(name, source="boss_reward")
+        self.decision_ledger.record(floor, "boss_reward", pack=pack, gift=name)
+        log.info(f"第 {floor} 层「{pack}」首领奖励已核实：{name}")
+        try:
+            self.record_stage(f"mirror_boss_reward_f{floor}", dict(floor=floor, pack=pack, gift=name),
+                              screenshot=screenshot)
+        except (OSError, ValueError, RuntimeError) as exc:
+            log.warning(f"未能保存首领奖励画面 {exc}")
+
     def on_battle_finished(
         self,
         *,
@@ -1070,6 +1100,14 @@ class MirrorExpertAdvisor:
         if not (used_extreme_battle and pending and pending["floor"] == floor_num
                 and pending["pack"] == battle_pack and pending["archetype"] == self.archetype):
             pending = None
+        self._pending_boss_drop = None
+        if (pending and pending.get("outcome") == "victory" and self.hard_mode and not self.dual_farm
+                and not self.hollow_farm and self._dual_route() and self.decision_ledger and 11 <= floor_num <= 15):
+            from module.expert.boss_rewards import DROPS
+
+            if battle_pack in DROPS and self.confirmed_pack == (floor_num, battle_pack):
+                self._pending_boss_drop = self.confirmed_pack
+                self.observe_boss_reward(floor_num, screenshot)
         already_counted_extreme = pending is not None and self.health_gate.battles_count > 0
         prior_loss = int(already_counted_extreme and pending["outcome"] == "defeat")
         recorded_casualties = max(0, casualties - prior_loss)
