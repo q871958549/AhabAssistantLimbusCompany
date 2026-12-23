@@ -3323,6 +3323,11 @@ def _give_up_hopeless_battle(scale: float) -> bool:
 def _battle_button_crop(frame: np.ndarray, scale: float, gear: tuple[int, int]) -> np.ndarray:
     # A fixed left edge at 1920 clips the first glyph on a six-slot board.
     h, w = frame.shape[:2]
+    if gear[0] / scale >= 2080:
+        return frame[
+            max(0, round(940 * scale)) : min(h, round(1260 * scale)),
+            max(0, round(gear[0] - 120 * scale)) : min(w, round(2520 * scale)),
+        ]
     left = min(w - 1, round(1920 * scale), gear[0] + round(100 * scale))
     # On the five-action board the orange mask only sees the right
     # edge of the gear. A crop based on that edge cuts off both labels.
@@ -3432,6 +3437,22 @@ def _detect_orange_gear_center(frame: np.ndarray | None, scale: float) -> tuple[
     if compact := _compact_lit_gear(frame, scale):
         return compact
     h, w = frame.shape[:2]
+    # Expanded >= 10-slot action bar shifts START gear right to ~x=2226, y=1103.
+    bar = _fielded_bar(frame)
+    if bar is not None and bar[1] >= 10:
+        ex1 = max(0, min(w - 1, int(round(2080 * scale))))
+        ex2 = max(ex1 + 1, min(w, int(round(2360 * scale))))
+        ey1 = max(0, min(h - 1, int(round(950 * scale))))
+        ey2 = max(ey1 + 1, min(h, int(round(1280 * scale))))
+        epatch = frame[ey1:ey2, ex1:ex2]
+        if epatch.size > 0:
+            ebc = epatch[:, :, 0].astype(np.int16)
+            egc = epatch[:, :, 1].astype(np.int16)
+            erc = epatch[:, :, 2].astype(np.int16)
+            eorange = (erc > 180) & (egc > 85) & (egc < 175) & (ebc < 80) & ((erc - ebc) > 100)
+            eys, exs = np.where(eorange)
+            if len(exs) >= max(50, int(round(600 * scale * scale))):
+                return (int(round(ex1 + float(exs.mean()))), int(round(ey1 + float(eys.mean()))))
     x1 = max(0, min(w - 1, int(round(1750 * scale))))
     x2 = max(x1 + 1, min(w, int(round(2080 * scale))))
     y1 = max(0, min(h - 1, int(round(1050 * scale))))

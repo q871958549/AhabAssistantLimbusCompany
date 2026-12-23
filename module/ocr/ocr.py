@@ -21,6 +21,22 @@ def _isolated_options(platform: str, display: str | None, cpus: int | None) -> d
     return {"EngineConfig.onnxruntime.intra_op_num_threads": 8, "EngineConfig.onnxruntime.inter_op_num_threads": 8}
 
 
+class _EmptyDetectionFilter(logging.Filter):
+    """Drop repetitive RapidOCR empty-detection warnings while keeping real errors."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        return "The text detection result is empty" not in record.getMessage()
+
+
+def _install_empty_detection_filter(logger_name: str = "RapidOCR") -> None:
+    rapid_logger = logging.getLogger(logger_name)
+    if not any(isinstance(f, _EmptyDetectionFilter) for f in rapid_logger.filters):
+        rapid_logger.addFilter(_EmptyDetectionFilter())
+    for handler in rapid_logger.handlers:
+        if not any(isinstance(f, _EmptyDetectionFilter) for f in handler.filters):
+            handler.addFilter(_EmptyDetectionFilter())
+
+
 class OCR(metaclass=SingletonMeta):
     def __init__(self, logger: logging.Logger):
         self.logger = logger
@@ -38,6 +54,7 @@ class OCR(metaclass=SingletonMeta):
             },
             config_path=r"assets\config\default_rapidocr.yaml",
         )
+        _install_empty_detection_filter()
 
     def run(self, image: Image.Image | np.ndarray | str) -> RapidOCROutput:
         """执行OCR识别，支持Image对象、文件路径和np.ndarray对象"""
