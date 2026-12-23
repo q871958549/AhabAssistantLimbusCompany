@@ -1012,3 +1012,30 @@ def test_roster_evidence_checks_each_attempt_and_never_infers_a_route_from_team(
     else:
         assert "在场观测" not in facts
     assert facts.get("饰品路线") == ("流血、充能" if case != "bad_route" else None)
+
+
+def test_durability_trial_keywords_capped_at_25() -> None:
+    raw = {
+        "diagnosis": "耐力词条限幅",
+        "root_causes": [],
+        "pack_danger_overrides": {},
+        "trial_keyword_overrides": {"体力上限": 50.0, "最大体力": 40.0, "防御等级": 35.0, "硬币威力": 40.0},
+        "notes": [],
+    }
+    cur = {"trial_keyword_overrides": {"体力上限": 20.0, "硬币威力": 30.0}}
+    res = validate_and_clamp_proposal(raw, current_memory=cur)
+    assert res is not None
+    t = res["trial_keyword_overrides"]
+    assert t["体力上限"] == 25.0
+    assert t["最大体力"] == 15.0
+    assert t["防御等级"] == 15.0
+    assert t["硬币威力"] == 40.0
+
+    # Existing legacy >25 durability entry gets clamped down toward 25.
+    res_legacy = validate_and_clamp_proposal(
+        {"diagnosis": "收敛旧值", "trial_keyword_overrides": {"体力上限": 20.0}},
+        current_memory={"trial_keyword_overrides": {"体力上限": 60.0}},
+    )
+    assert res_legacy is not None
+    assert res_legacy["trial_keyword_overrides"]["体力上限"] == 25.0
+

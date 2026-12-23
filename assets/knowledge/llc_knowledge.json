@@ -8745,6 +8745,42 @@
       "min_safe_floor": 1,
       "max_safe_floor": 15,
       "notes": "机制直观、敌方拼点压力低"
+    },
+    {
+      "keyword": "即刻处刑时间",
+      "display_name": "即刻处刑时间",
+      "base_danger": 13.0,
+      "lethal_unbreakable": false,
+      "min_safe_floor": 1,
+      "max_safe_floor": 15,
+      "notes": "MD7 F11-13 实测 5 选 0 超时 0 卡死，均耗时 12 分钟/层"
+    },
+    {
+      "keyword": "插翅虎",
+      "display_name": "插翅虎",
+      "base_danger": 15.0,
+      "lethal_unbreakable": false,
+      "min_safe_floor": 1,
+      "max_safe_floor": 15,
+      "notes": "MD7 F12-13 实测 3 选 0 减员 0 超时 0 卡死，均耗时 15 分钟/层"
+    },
+    {
+      "keyword": "去·海·边·激·蟹/去海边激蟹",
+      "display_name": "去·海·边·激·蟹",
+      "base_danger": 15.0,
+      "lethal_unbreakable": false,
+      "min_safe_floor": 1,
+      "max_safe_floor": 15,
+      "notes": "MD7 F11/F14 实测 4 选 0 减员 0 超时 0 卡死，均耗时 18 分钟/层"
+    },
+    {
+      "keyword": "N公司 新九人会/N公司新九人会",
+      "display_name": "N公司 新九人会",
+      "base_danger": 16.0,
+      "lethal_unbreakable": false,
+      "min_safe_floor": 1,
+      "max_safe_floor": 15,
+      "notes": "MD7 F11/F13/F14 实测 3 选 0 减员 0 超时 0 卡死，均耗时 17 分钟/层"
     }
   ]
 }

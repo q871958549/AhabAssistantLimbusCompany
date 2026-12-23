@@ -71,7 +71,12 @@ def main(argv: list[str] | None = None) -> int:
     if proposal.get("proposal_path") and not args.dry_run and getattr(args, "apply", True):
         try:
             gate_res = PolicyGate(memory_path=args.memory_path).apply(Path(proposal["proposal_path"]))
-            if gate_res.get("noop"):
+            if gate_res.get("status") == "deferred_soak" or gate_res.get("deferred"):
+                gate_status = (
+                    f"deferred_soak:v{gate_res['version']}"
+                    f"({gate_res.get('runs_on_current', 0)}/{gate_res.get('min_soak_runs', 2)})"
+                )
+            elif gate_res.get("noop"):
                 gate_status = f"noop:v{gate_res['version']}"
             elif gate_res.get("accepted"):
                 gate_status = f"applied:v{gate_res['version']}"

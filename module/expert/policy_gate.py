@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import difflib
 import fcntl
 import inspect
 import json
 import math
 import os
+import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
@@ -16,15 +19,25 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from module.expert.local_coach import MAX_OVERRIDE_DELTA, OVERRIDE_MAX, OVERRIDE_MIN
+from module.expert.local_coach import (
+    DURABILITY_OVERRIDE_MAX,
+    DURABILITY_TRIAL_KEYWORDS,
+    MAX_OVERRIDE_DELTA,
+    OVERRIDE_MAX,
+    OVERRIDE_MIN,
+)
 from module.expert.replay_harness import DEFAULT_KB_PATH, _matches_safe_pack
 from module.expert.self_audit import DEFAULT_LEARNED_MEMORY_PATH, load_learned_memory, save_learned_memory
 from module.logger import log
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_GAME_KB_PATH = Path.home() / ".local" / "share" / "aalc" / "game_kb.sqlite"
 DEFAULT_MIN_EVAL_RUNS = 2
+DEFAULT_MIN_SOAK_RUNS = 2
 DEFAULT_ROLLBACK_MARGIN = 10.0
 DEFAULT_REPLAY_TIMEOUT_SEC = 60.0
+_PACK_EDGE_PUNCT_RE = re.compile(r"^[·•.,;:!?！？。，、\-\s]+|[·•.,;:!?！？。，、\-\s]+$")
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 
 _SKIP_OUTCOMES = frozenset({"stopped_low_modules", "lobby_ocr_failed", "running"})
 
@@ -103,6 +116,103 @@ def _load_safe_pack_tokens(kb_path: Path = DEFAULT_KB_PATH) -> list[str]:
     return safe_tokens
 
 
+def _cjk_only(text: str) -> str:
+    return "".join(_CJK_RE.findall(text))
+
+
+def _load_known_pack_names(
+    kb_path: Path = DEFAULT_KB_PATH,
+    game_kb_path: Path | None = None,
+) -> tuple[set[str], set[str]]:
+    """加载官方主题包名集合与 llc_knowledge.json 显式中文词条集合。"""
+    db_path = Path(game_kb_path) if game_kb_path is not None else DEFAULT_GAME_KB_PATH
+    official_names: set[str] = set()
+    if db_path.is_file():
+        try:
+            conn = sqlite3.connect(str(db_path))
+            try:
+                rows = conn.execute("SELECT name FROM records WHERE kind='theme_pack'").fetchall()
+                official_names = {str(r[0]).strip() for r in rows if r and str(r[0]).strip()}
+            finally:
+                conn.close()
+        except sqlite3.Error:
+            official_names = set()
+
+    json_tokens: set[str] = set()
+    if kb_path.is_file():
+        try:
+            kb_data = json.loads(kb_path.read_text(encoding="utf-8"))
+            for rule in kb_data.get("dangerous_packs") or []:
+                if not isinstance(rule, dict):
+                    continue
+                for raw_tok in str(rule.get("keyword") or "").split("/"):
+                    tok = raw_tok.strip()
+                    if tok and _cjk_only(tok):
+                        json_tokens.add(tok)
+                        json_tokens.add(_cjk_only(tok))
+        except (OSError, ValueError):
+            pass
+    return official_names, json_tokens
+
+
+def _canonicalize_pack_name(
+    raw_name: str,
+    known_packs: set[str],
+    json_tokens: set[str] | None = None,
+) -> tuple[str | None, str | None]:
+    """将带 OCR 噪音/空格/错别字的主题包名归一化到官方名，并拦截纯截断垃圾键。"""
+    clean = _PACK_EDGE_PUNCT_RE.sub("", raw_name.strip())
+    if not clean:
+        return None, "ocr_noise_pack_key"
+    if not known_packs:
+        return clean, None
+    if clean in known_packs:
+        return clean, None
+
+    rc = _cjk_only(clean)
+    if not rc:
+        return None, "ocr_noise_pack_key"
+
+    for kp in sorted(known_packs):
+        if _cjk_only(kp) == rc:
+            return kp, None
+
+    best_name: str | None = None
+    best_ratio = 0.0
+    for kp in sorted(known_packs):
+        kc = _cjk_only(kp)
+        if not kc:
+            continue
+        ratio = difflib.SequenceMatcher(None, rc, kc).ratio()
+        if ratio > best_ratio:
+            best_ratio = ratio
+            best_name = kp
+    if best_name is not None and best_ratio >= 0.72:
+        return best_name, None
+
+    if json_tokens and (clean in json_tokens or rc in json_tokens):
+        return clean, None
+
+    if len(rc) >= 2:
+        return clean, None
+    return None, "ocr_noise_pack_key"
+
+
+def _count_runs_on_version(rows: list[dict[str, Any]], version: int, mode: str | None = None) -> int:
+    """统计 ledger 中落在指定版本（可选按 mode 过滤）的已记录局数。"""
+    target_mode = str(mode).strip() if mode else ""
+    count = 0
+    for row in rows:
+        if row.get("event") != "run":
+            continue
+        if int(row.get("version") or 0) != version:
+            continue
+        if target_mode and str(row.get("mode") or "").strip() != target_mode:
+            continue
+        count += 1
+    return count
+
+
 def _check_candidate_invariants(
     candidate_memory: dict[str, Any],
     kb_path: Path = DEFAULT_KB_PATH,
@@ -115,6 +225,11 @@ def _check_candidate_invariants(
     base_packs = (
         baseline_memory.get("pack_danger_overrides")
         if isinstance(baseline_memory, dict) and isinstance(baseline_memory.get("pack_danger_overrides"), dict)
+        else {}
+    )
+    base_trials = (
+        baseline_memory.get("trial_keyword_overrides")
+        if isinstance(baseline_memory, dict) and isinstance(baseline_memory.get("trial_keyword_overrides"), dict)
         else {}
     )
 
@@ -136,6 +251,16 @@ def _check_candidate_invariants(
                 continue
             if not math.isfinite(num) or not (0.0 <= num <= 60.0):
                 violations.append(f"{field_name}[{key}] 超出安全范围 [0, 60]: {num}")
+            elif field_name == "trial_keyword_overrides" and key in DURABILITY_TRIAL_KEYWORDS and num > DURABILITY_OVERRIDE_MAX:
+                if baseline_memory is not None and key in base_trials:
+                    try:
+                        if float(base_trials[key]) == num:
+                            continue
+                    except (TypeError, ValueError):
+                        pass
+                violations.append(
+                    f"生存向苦难词条超过上限 {DURABILITY_OVERRIDE_MAX}: {key}={num}"
+                )
             elif field_name == "pack_danger_overrides" and _matches_safe_pack(key, safe_tokens) and num > 12.0:
                 # 既有记忆中未被本轮提案改动的历史条目不阻塞其他有效字段升级
                 if baseline_memory is not None and key in base_packs:
@@ -224,9 +349,11 @@ def _filter_proposal_overrides(
     current_memory: dict[str, Any],
     *,
     kb_path: Path = DEFAULT_KB_PATH,
+    game_kb_path: Path | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], bool, int]:
-    """筛选并钳位提案覆写字段：丢弃非法键或受保护安全卡包键并记录原因，保留其余有效键。"""
+    """筛选并钳位提案覆写字段：归一化卡包名、限制生存苦难上限、丢弃非法键并保留有效键。"""
     safe_tokens = _load_safe_pack_tokens(kb_path)
+    known_packs, json_tokens = _load_known_pack_names(kb_path, game_kb_path)
     filtered: dict[str, dict[str, float]] = {}
     dropped: list[dict[str, Any]] = []
     had_raw_overrides = False
@@ -245,6 +372,19 @@ def _filter_proposal_overrides(
                 dropped.append({"field": field_name, "key": str(raw_key), "value": raw_val, "reason": "invalid_key"})
                 continue
             clean_key = raw_key.strip()
+            if field_name == "pack_danger_overrides":
+                canon_key, noise_reason = _canonicalize_pack_name(clean_key, known_packs, json_tokens)
+                if canon_key is None:
+                    dropped.append(
+                        {
+                            "field": field_name,
+                            "key": clean_key,
+                            "value": raw_val,
+                            "reason": noise_reason or "ocr_noise_pack_key",
+                        }
+                    )
+                    continue
+                clean_key = canon_key
             if isinstance(raw_val, bool):
                 dropped.append({"field": field_name, "key": clean_key, "value": raw_val, "reason": "invalid_type"})
                 continue
@@ -264,7 +404,12 @@ def _filter_proposal_overrides(
             if not math.isfinite(cur_val):
                 cur_val = 0.0
             delta = max(-MAX_OVERRIDE_DELTA, min(MAX_OVERRIDE_DELTA, num - cur_val))
-            bounded = round(max(OVERRIDE_MIN, min(OVERRIDE_MAX, cur_val + delta)), 2)
+            upper = (
+                DURABILITY_OVERRIDE_MAX
+                if field_name == "trial_keyword_overrides" and clean_key in DURABILITY_TRIAL_KEYWORDS
+                else OVERRIDE_MAX
+            )
+            bounded = round(max(OVERRIDE_MIN, min(upper, cur_val + delta)), 2)
 
             if field_name == "pack_danger_overrides" and _matches_safe_pack(clean_key, safe_tokens) and bounded > 12.0:
                 dropped.append(
@@ -278,15 +423,18 @@ def _filter_proposal_overrides(
                 )
                 continue
 
-            kept[clean_key] = bounded
-            surviving_count += 1
+            if clean_key in kept:
+                kept[clean_key] = max(kept[clean_key], bounded)
+            else:
+                kept[clean_key] = bounded
+                surviving_count += 1
         filtered[field_name] = kept
 
     return filtered, dropped, had_raw_overrides, surviving_count
 
 
 def _merge_clamped_overrides(memory_path: Path, proposal: dict[str, Any]) -> dict[str, Any]:
-    """按 [0, 60] 与单次 |delta| <= 15 钳位并直接覆写权重（允许双向升降学习）。"""
+    """按 [0, 60]（生存向苦难 <= 25）与单次 |delta| <= 15 钳位并直接覆写权重。"""
     mem = load_learned_memory(memory_path)
     for field_name in ("pack_danger_overrides", "trial_keyword_overrides"):
         raw_map = proposal.get(field_name)
@@ -312,7 +460,12 @@ def _merge_clamped_overrides(memory_path: Path, proposal: dict[str, Any]) -> dic
             if not math.isfinite(cur_val):
                 cur_val = 0.0
             delta = max(-MAX_OVERRIDE_DELTA, min(MAX_OVERRIDE_DELTA, num - cur_val))
-            bounded = max(OVERRIDE_MIN, min(OVERRIDE_MAX, cur_val + delta))
+            upper = (
+                DURABILITY_OVERRIDE_MAX
+                if field_name == "trial_keyword_overrides" and clean_key in DURABILITY_TRIAL_KEYWORDS
+                else OVERRIDE_MAX
+            )
+            bounded = max(OVERRIDE_MIN, min(upper, cur_val + delta))
             target[clean_key] = round(bounded, 2)
     save_learned_memory(mem, memory_path)
     return mem
@@ -551,10 +704,11 @@ class PolicyGate:
         passed = bool(raw_res)
         return {"passed": passed, "violations": [] if passed else ["replay_runner 未通过"]}
 
-    def _move_proposal_file(self, prop_path: Path | None, *, accepted: bool) -> str | None:
+    def _move_proposal_file(self, prop_path: Path | None, *, accepted: bool, bucket: str | None = None) -> str | None:
         if prop_path is None or not prop_path.is_file():
             return None
-        dest_dir = self.proposals_dir / ("applied" if accepted else "rejected")
+        folder = bucket or ("applied" if accepted else "rejected")
+        dest_dir = self.proposals_dir / folder
         dest_dir.mkdir(parents=True, exist_ok=True)
         dest = dest_dir / prop_path.name
         if dest.exists():
@@ -596,8 +750,14 @@ class PolicyGate:
             "gate": gate_res,
         }
 
-    def apply(self, proposal_path_or_dict: Path | str | dict[str, Any]) -> dict[str, Any]:
-        """快照当前记忆、合并提案权重、运行离线回放门禁；通过则落版，失败则恢复原记忆。"""
+    def apply(
+        self,
+        proposal_path_or_dict: Path | str | dict[str, Any],
+        *,
+        min_soak_runs: int = DEFAULT_MIN_SOAK_RUNS,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """快照当前记忆、校验 soak 观察局数、合并提案权重并运行离线回放门禁。"""
         prop_path: Path | None = None
         if isinstance(proposal_path_or_dict, (str, Path)):
             prop_path = Path(proposal_path_or_dict)
@@ -614,6 +774,36 @@ class PolicyGate:
         with self._locked():
             state = self._ensure_baseline_locked()
             pre_version = int(state["current_version"])
+            eff_soak = max(0, int(min_soak_runs))
+            prop_mode = str(proposal.get("mode") or "").strip() or None
+            if not force and eff_soak > 0 and pre_version > 1:
+                runs_on_cur = _count_runs_on_version(self._read_ledger(), pre_version, prop_mode)
+                if runs_on_cur < eff_soak:
+                    self._append_ledger(
+                        {
+                            "event": "deferred_soak",
+                            "version": pre_version,
+                            "mode": prop_mode,
+                            "runs_on_current": runs_on_cur,
+                            "min_soak_runs": eff_soak,
+                            "run_id": proposal.get("run_id"),
+                            "proposal_path": str(prop_path) if prop_path else None,
+                        }
+                    )
+                    return {
+                        "accepted": False,
+                        "deferred": True,
+                        "status": "deferred_soak",
+                        "version": pre_version,
+                        "mode": prop_mode,
+                        "runs_on_current": runs_on_cur,
+                        "min_soak_runs": eff_soak,
+                        "snapshot": None,
+                        "proposal_dest": str(prop_path) if prop_path else None,
+                        "dropped_keys": [],
+                        "gate": None,
+                    }
+
             had_memory_file = self.memory_path.is_file()
             pre_bytes = self.memory_path.read_bytes() if had_memory_file else None
             pre_memory = load_learned_memory(self.memory_path)
@@ -731,18 +921,36 @@ class PolicyGate:
                 "gate": gate_res,
             }
 
-    def apply_pending(self) -> dict[str, Any]:
-        """按文件名顺序依次将 `proposals/*.json` 待审提案送入策略门禁。"""
+    def apply_pending(
+        self,
+        *,
+        min_soak_runs: int = DEFAULT_MIN_SOAK_RUNS,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """处理 `proposals/*.json` 待审提案；启用 soak 且堆积多条时仅应用最新并归档旧提案。"""
         if not self.proposals_dir.is_dir():
-            return {"total": 0, "applied": 0, "rejected": 0, "results": []}
+            return {"total": 0, "applied": 0, "rejected": 0, "deferred": 0, "superseded": 0, "results": []}
         pending = sorted(self.proposals_dir.glob("*.json"))
+        if not pending:
+            return {"total": 0, "applied": 0, "rejected": 0, "deferred": 0, "superseded": 0, "results": []}
         results: list[dict[str, Any]] = []
         applied = 0
         rejected = 0
-        for prop_file in pending:
+        deferred = 0
+        superseded = 0
+
+        to_process = pending
+        older: list[Path] = []
+        if not force and max(0, int(min_soak_runs)) > 0 and len(pending) > 1:
+            to_process = [pending[-1]]
+            older = pending[:-1]
+
+        for prop_file in to_process:
             try:
-                res = self.apply(prop_file)
-                if res.get("accepted"):
+                res = self.apply(prop_file, min_soak_runs=min_soak_runs, force=force)
+                if res.get("deferred") or res.get("status") == "deferred_soak":
+                    deferred += 1
+                elif res.get("accepted"):
                     applied += 1
                 else:
                     rejected += 1
@@ -751,7 +959,157 @@ class PolicyGate:
                 rejected += 1
                 log.warning(f"应用待审提案失败 ({prop_file}): {exc}")
                 results.append({"file": prop_file.name, "accepted": False, "error": str(exc)})
-        return {"total": len(pending), "applied": applied, "rejected": rejected, "results": results}
+
+        if older and deferred == 0:
+            for old_file in older:
+                dest = self._move_proposal_file(old_file, accepted=False, bucket="superseded")
+                superseded += 1
+                results.append({"file": old_file.name, "superseded": True, "proposal_dest": dest})
+
+        return {
+            "total": len(pending),
+            "applied": applied,
+            "rejected": rejected,
+            "deferred": deferred,
+            "superseded": superseded,
+            "results": results,
+        }
+
+    def sanitize(self, *, game_kb_path: Path | None = None) -> dict[str, Any]:
+        """归一化去重 OCR 噪音卡包键、收紧生存向苦难词条上限并经回放门禁落新版本。"""
+        with self._locked():
+            state = self._ensure_baseline_locked()
+            pre_version = int(state["current_version"])
+            had_memory_file = self.memory_path.is_file()
+            pre_bytes = self.memory_path.read_bytes() if had_memory_file else None
+            pre_memory = load_learned_memory(self.memory_path)
+            safe_tokens = _load_safe_pack_tokens(DEFAULT_KB_PATH)
+            known_packs, json_tokens = _load_known_pack_names(DEFAULT_KB_PATH, game_kb_path)
+
+            candidate = json.loads(json.dumps(pre_memory, ensure_ascii=False))
+            dropped: list[dict[str, Any]] = []
+            merged_dups: list[dict[str, Any]] = []
+
+            raw_packs = pre_memory.get("pack_danger_overrides")
+            if isinstance(raw_packs, dict):
+                clean_packs: dict[str, float] = {}
+                for raw_key, raw_val in raw_packs.items():
+                    if not isinstance(raw_key, str) or isinstance(raw_val, bool):
+                        dropped.append({"field": "pack_danger_overrides", "key": str(raw_key), "value": raw_val, "reason": "invalid_key"})
+                        continue
+                    try:
+                        num = float(raw_val)
+                    except (TypeError, ValueError):
+                        dropped.append({"field": "pack_danger_overrides", "key": raw_key, "value": raw_val, "reason": "non_numeric"})
+                        continue
+                    if not math.isfinite(num):
+                        dropped.append({"field": "pack_danger_overrides", "key": raw_key, "value": str(raw_val), "reason": "non_finite"})
+                        continue
+                    canon_key, noise_reason = _canonicalize_pack_name(raw_key, known_packs, json_tokens)
+                    if canon_key is None:
+                        dropped.append({"field": "pack_danger_overrides", "key": raw_key, "value": num, "reason": noise_reason or "ocr_noise_pack_key"})
+                        continue
+                    num_clamped = round(max(OVERRIDE_MIN, min(OVERRIDE_MAX, num)), 2)
+                    # 对新增合并到规范名的安全卡包保护 >12，已有规范名历史值保持原样
+                    if _matches_safe_pack(canon_key, safe_tokens) and num_clamped > 12.0 and canon_key not in raw_packs:
+                        num_clamped = 12.0
+                    if canon_key != raw_key:
+                        merged_dups.append({"from": raw_key, "to": canon_key, "value": num_clamped})
+                    if canon_key in clean_packs:
+                        clean_packs[canon_key] = max(clean_packs[canon_key], num_clamped)
+                    else:
+                        clean_packs[canon_key] = num_clamped
+                candidate["pack_danger_overrides"] = clean_packs
+
+            raw_trials = pre_memory.get("trial_keyword_overrides")
+            if isinstance(raw_trials, dict):
+                clean_trials: dict[str, float] = {}
+                for raw_key, raw_val in raw_trials.items():
+                    if not isinstance(raw_key, str) or isinstance(raw_val, bool):
+                        continue
+                    clean_key = raw_key.strip()
+                    try:
+                        num = float(raw_val)
+                    except (TypeError, ValueError):
+                        continue
+                    if not math.isfinite(num):
+                        continue
+                    upper = DURABILITY_OVERRIDE_MAX if clean_key in DURABILITY_TRIAL_KEYWORDS else OVERRIDE_MAX
+                    clean_trials[clean_key] = round(max(OVERRIDE_MIN, min(upper, num)), 2)
+                candidate["trial_keyword_overrides"] = clean_trials
+
+            if (
+                candidate.get("pack_danger_overrides") == pre_memory.get("pack_danger_overrides")
+                and candidate.get("trial_keyword_overrides") == pre_memory.get("trial_keyword_overrides")
+            ):
+                return {
+                    "accepted": True,
+                    "noop": True,
+                    "version": pre_version,
+                    "dropped_keys": [],
+                    "merged_keys": [],
+                }
+
+            try:
+                save_learned_memory(candidate, self.memory_path)
+                gate_res = self._run_replay_gate(candidate, baseline_memory=pre_memory)
+            except Exception as exc:
+                if had_memory_file and pre_bytes is not None:
+                    self.memory_path.write_bytes(pre_bytes)
+                elif not had_memory_file:
+                    self.memory_path.unlink(missing_ok=True)
+                return {
+                    "accepted": False,
+                    "version": pre_version,
+                    "dropped_keys": dropped,
+                    "merged_keys": merged_dups,
+                    "gate": {"passed": False, "violations": [str(exc)]},
+                }
+
+            if gate_res.get("passed"):
+                new_version = int(state["next_version"])
+                state["next_version"] = new_version + 1
+                state["current_version"] = new_version
+                accepted = list(state.get("accepted_versions") or [])
+                accepted.append(new_version)
+                state["accepted_versions"] = accepted
+                snap_path = self._write_snapshot(new_version, candidate)
+                self._save_state(state)
+                self._append_ledger(
+                    {
+                        "event": "sanitize",
+                        "version": new_version,
+                        "previous_version": pre_version,
+                        "snapshot": snap_path.name,
+                        "packs_before": len(raw_packs or {}),
+                        "packs_after": len(candidate.get("pack_danger_overrides") or {}),
+                        "dropped_keys": dropped,
+                        "merged_keys": merged_dups,
+                    }
+                )
+                return {
+                    "accepted": True,
+                    "version": new_version,
+                    "previous_version": pre_version,
+                    "snapshot": str(snap_path),
+                    "packs_before": len(raw_packs or {}),
+                    "packs_after": len(candidate.get("pack_danger_overrides") or {}),
+                    "dropped_keys": dropped,
+                    "merged_keys": merged_dups,
+                    "gate": gate_res,
+                }
+
+            if had_memory_file and pre_bytes is not None:
+                self.memory_path.write_bytes(pre_bytes)
+            elif not had_memory_file:
+                self.memory_path.unlink(missing_ok=True)
+            return {
+                "accepted": False,
+                "version": pre_version,
+                "dropped_keys": dropped,
+                "merged_keys": merged_dups,
+                "gate": gate_res,
+            }
 
     def record_run(
         self,
@@ -926,6 +1284,7 @@ class PolicyGate:
                     "previous_runs": len(prev_runs),
                 }
 
+            pending_ready = bool(self.proposals_dir.is_dir() and any(self.proposals_dir.glob("*.json")))
             return {
                 "action": "keep",
                 "rolled_back": False,
@@ -938,6 +1297,7 @@ class PolicyGate:
                 "margin": eff_margin,
                 "current_runs": len(cur_runs),
                 "previous_runs": len(prev_runs),
+                "pending_ready": pending_ready,
             }
 
     def _rollback_locked(
@@ -1050,7 +1410,9 @@ class PolicyGate:
 
 
 __all__ = [
+    "DEFAULT_GAME_KB_PATH",
     "DEFAULT_MIN_EVAL_RUNS",
+    "DEFAULT_MIN_SOAK_RUNS",
     "DEFAULT_REPLAY_TIMEOUT_SEC",
     "DEFAULT_ROLLBACK_MARGIN",
     "PolicyGate",

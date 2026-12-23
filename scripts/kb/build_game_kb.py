@@ -11,7 +11,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from module.expert.game_kb import DEFAULT_KB_PATH, build_game_kb  # noqa: E402
+from module.expert.game_kb import DEFAULT_KB_PATH, build_game_kb, is_kb_stale  # noqa: E402
 from module.expert.team_data import DEFAULT_COMMUNITY_STATS_DIR  # noqa: E402
 
 
@@ -21,7 +21,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", default=str(DEFAULT_KB_PATH), help="输出 SQLite 文件路径")
     parser.add_argument("--stats-dir", default=None, help="结构化战斗数值目录（默认自动探测 ~/.local/share/aalc/community_stats）")
     parser.add_argument("--no-stats", action="store_true", help="跳过合并结构化战斗数值")
+    parser.add_argument("--if-stale", action="store_true", help="仅当知识库缺失或落后于游戏 JSON 时重建")
     args = parser.parse_args(argv)
+
+    if args.if_stale and not is_kb_stale(lang_dir=args.lang_dir, db_path=args.out):
+        sys.stdout.write(f"status=fresh path={args.out}\n")
+        return 0
 
     stats_dir = None
     if not args.no_stats:

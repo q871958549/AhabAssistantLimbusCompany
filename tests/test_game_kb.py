@@ -345,3 +345,32 @@ def test_identity_enrichment_with_skills_and_passives(tmp_path: Path) -> None:
         hits = kb.search("震颤", kinds=["identity"], limit=3)
         assert hits and hits[0]["id"] == "10105"
 
+
+def test_is_kb_stale_and_if_stale_cli(tmp_path: Path, capsys) -> None:
+    import os
+    import time
+
+    from module.expert.game_kb import is_kb_stale
+    from scripts.kb import build_game_kb as kb_cli
+
+    lang_dir = tmp_path / "LLC_zh-CN"
+    lang_dir.mkdir()
+    json_file = lang_dir / "MirrorDungeonTheme-1.json"
+    json_file.write_text('{"dataList":[{"id":1502,"name":"绽放的绿林"}]}', encoding="utf-8")
+    db_path = tmp_path / "kb.sqlite"
+
+    assert is_kb_stale(lang_dir=lang_dir, db_path=db_path) is True
+    assert kb_cli.main(["--lang-dir", str(lang_dir), "--out", str(db_path), "--no-stats", "--if-stale"]) == 0
+    assert "游戏知识库构建完成" in capsys.readouterr().out
+    assert is_kb_stale(lang_dir=lang_dir, db_path=db_path) is False
+
+    assert kb_cli.main(["--lang-dir", str(lang_dir), "--out", str(db_path), "--no-stats", "--if-stale"]) == 0
+    assert "status=fresh" in capsys.readouterr().out
+
+    future = time.time() + 10.0
+    os.utime(json_file, (future, future))
+    assert is_kb_stale(lang_dir=lang_dir, db_path=db_path) is True
+    assert kb_cli.main(["--lang-dir", str(lang_dir), "--out", str(db_path), "--no-stats", "--if-stale"]) == 0
+    assert "游戏知识库构建完成" in capsys.readouterr().out
+
+

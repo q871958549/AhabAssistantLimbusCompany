@@ -114,8 +114,8 @@ def test_apply_fail_and_exception_restores_memory_and_marks_rejected(tmp_path: P
 
 def test_apply_pending_processes_only_top_level_proposals(tmp_path: Path) -> None:
     mem_path = tmp_path / "recordings" / "learned_memory.json"
-    _write_proposal(tmp_path / "recordings" / "proposals" / "001.json", pack_overrides={"A包": 10.0})
-    _write_proposal(tmp_path / "recordings" / "proposals" / "002.json", pack_overrides={"B包": 20.0})
+    _write_proposal(tmp_path / "recordings" / "proposals" / "001.json", pack_overrides={"甲主题包": 10.0})
+    _write_proposal(tmp_path / "recordings" / "proposals" / "002.json", pack_overrides={"乙主题包": 20.0})
     _write_proposal(tmp_path / "recordings" / "proposals" / "applied" / "old.json", pack_overrides={"Old": 5.0})
 
     calls = {"n": 0}
@@ -125,7 +125,7 @@ def test_apply_pending_processes_only_top_level_proposals(tmp_path: Path) -> Non
         return calls["n"] == 1
 
     gate = PolicyGate(memory_path=mem_path, replay_runner=runner)
-    summary = gate.apply_pending()
+    summary = gate.apply_pending(force=True)
 
     assert summary["total"] == 2
     assert summary["applied"] == 1
@@ -311,7 +311,7 @@ def test_drops_safe_pack_and_invalid_keys_while_applying_valid_and_noisy_keys(
     mem_path = tmp_path / "recordings" / "learned_memory.json"
     mem = load_learned_memory(mem_path)
     # Pre-existing legacy safe-pack override must not block unrelated valid pack updates.
-    mem["pack_danger_overrides"] = {"电闪雷鸣": 16.0, "魅惑、 仿徨、 猜疑": 36.0, "地狱鸡": 40.0}
+    mem["pack_danger_overrides"] = {"电闪雷鸣": 16.0, "魅惑、彷徨、猜疑": 36.0, "地狱鸡": 40.0}
     save_learned_memory(mem, mem_path)
 
     seen_env: dict[str, str] = {}
@@ -344,7 +344,7 @@ def test_drops_safe_pack_and_invalid_keys_while_applying_valid_and_noisy_keys(
     assert dropped == {"地狱鸡": "safe_pack_protected", "布尔": "invalid_type"}
 
     updated = load_learned_memory(mem_path)["pack_danger_overrides"]
-    assert updated["魅惑、 仿徨、 猜疑"] == 28.0
+    assert updated["魅惑、彷徨、猜疑"] == 28.0
     assert updated["经验记忆"] == 15.0  # 0 -> 34 clamped to +15; not blocked as safe pack
     assert updated["刀与作品"] == 15.0  # 0 -> 32 clamped to +15
     assert updated["电闪雷鸣"] == 16.0  # untouched legacy entry preserved
@@ -613,7 +613,7 @@ def test_watchdog_reloads_only_real_overrides_and_does_not_limit_an_explicit_sav
     gate = PolicyGate(memory_path=path, replay_runner=lambda: True)
     gate.apply(dict(trial_keyword_overrides={"拼点威力": 10}))
     wd.reload()
-    gate.apply(dict(trial_keyword_overrides={"拼点威力": 17}))
+    gate.apply(dict(trial_keyword_overrides={"拼点威力": 17}), force=True)
     wd.memory["trial_keyword_overrides"]["硬币威力"] = 5
     save_learned_memory(wd.memory, path)
     assert load_learned_memory(path)["trial_keyword_overrides"] == {"拼点威力": 17, "硬币威力": 5}
@@ -671,3 +671,81 @@ def test_watchdog_cannot_see_or_overwrite_an_unverified_candidate(tmp_path, monk
         assert mem["trial_keyword_overrides"] == {"基础威力": 19 if accepted else 12}
         if operation == "write":
             assert mem["run_stats"]["hidden_encounters_avoided"] == 1
+
+
+def test_soak_gate_defers_until_min_runs_and_supersedes_old_pending(tmp_path: Path) -> None:
+    mem_path = tmp_path / "recordings" / "learned_memory.json"
+    gate = PolicyGate(memory_path=mem_path, replay_runner=lambda: True)
+
+    p1 = _write_proposal(tmp_path / "recordings" / "proposals" / "001.json", pack_overrides={"刀与作品": 12.0})
+    r1 = gate.apply(p1)  # v1 -> v2 bypasses soak gate (baseline)
+    assert r1["accepted"] is True and r1["version"] == 2
+
+    p2 = _write_proposal(tmp_path / "recordings" / "proposals" / "002.json", pack_overrides={"束缚的色欲": 10.0})
+    p2_data = json.loads(p2.read_text(encoding="utf-8"))
+    p2_data["mode"] = "farm_hard"
+    p2.write_text(json.dumps(p2_data, ensure_ascii=False), encoding="utf-8")
+
+    r2 = gate.apply(p2)  # v2 has 0 runs -> deferred
+    assert r2["accepted"] is False and r2["deferred"] is True and r2["status"] == "deferred_soak"
+    assert p2.is_file()
+
+    gate.record_run({"mode": "farm_hard", "max_floor": 5, "outcome": "completed", "telemetry": {}}, version=2)
+    assert gate.apply(p2)["status"] == "deferred_soak"
+
+    # Add an even newer pending proposal; once v2 has 2 runs, apply_pending applies newest and supersedes older.
+    p3 = _write_proposal(tmp_path / "recordings" / "proposals" / "003.json", pack_overrides={"破竹之势": 14.0})
+    p3_data = json.loads(p3.read_text(encoding="utf-8"))
+    p3_data["mode"] = "farm_hard"
+    p3.write_text(json.dumps(p3_data, ensure_ascii=False), encoding="utf-8")
+
+    gate.record_run({"mode": "farm_hard", "max_floor": 5, "outcome": "completed", "telemetry": {}}, version=2)
+    pend = gate.apply_pending()
+    assert pend["applied"] == 1 and pend["superseded"] == 1 and pend["deferred"] == 0
+    assert (tmp_path / "recordings" / "proposals" / "superseded" / "002.json").is_file()
+    assert (tmp_path / "recordings" / "proposals" / "applied" / "003.json").is_file()
+    assert gate.status()["current_version"] == 3
+
+
+def test_canonicalize_durability_cap_and_sanitize(tmp_path: Path) -> None:
+    import sqlite3
+
+    kb_db = tmp_path / "game_kb.sqlite"
+    conn = sqlite3.connect(kb_db)
+    conn.execute("CREATE TABLE records (kind TEXT, id TEXT, name TEXT, text TEXT, keywords TEXT)")
+    conn.executemany(
+        "INSERT INTO records VALUES (?, ?, ?, ?, ?)",
+        [
+            ("theme_pack", "1529", "刁蛮的顾客", "", ""),
+            ("theme_pack", "1050", "时间杀人时间 复刻", "", ""),
+            ("theme_pack", "1001", "电闪雷鸣", "", ""),
+        ],
+    )
+    conn.commit()
+    conn.close()
+
+    mem_path = tmp_path / "recordings" / "learned_memory.json"
+    mem = load_learned_memory(mem_path)
+    mem["pack_danger_overrides"] = {
+        "习蛮的顾客": 12.0,
+        "寸蛮的顾客": 15.0,
+        "时间杀人日时间复刻": 12.0,
+        "时间杀人时间复刻": 24.0,
+        "Spring Cultivation Sprin": 24.0,
+        "电闪雷鸣": 16.0,
+    }
+    mem["trial_keyword_overrides"] = {"体力上限": 60.0, "防御等级": 50.0, "硬币威力": 45.0}
+    save_learned_memory(mem, mem_path)
+
+    gate = PolicyGate(memory_path=mem_path, replay_runner=lambda: True)
+    res = gate.sanitize(game_kb_path=kb_db)
+    assert res["accepted"] is True and res["version"] == 2
+    cleaned = load_learned_memory(mem_path)
+    assert cleaned["pack_danger_overrides"] == {
+        "刁蛮的顾客": 15.0,
+        "时间杀人时间 复刻": 24.0,
+        "电闪雷鸣": 16.0,
+    }
+    assert cleaned["trial_keyword_overrides"] == {"体力上限": 25.0, "防御等级": 25.0, "硬币威力": 45.0}
+    assert any(d["key"] == "Spring Cultivation Sprin" and d["reason"] == "ocr_noise_pack_key" for d in res["dropped_keys"])
+

@@ -29,6 +29,8 @@ DEFAULT_MAX_TOKENS = 4096
 
 OVERRIDE_MIN = 0.0
 OVERRIDE_MAX = 60.0
+DURABILITY_OVERRIDE_MAX = 25.0
+DURABILITY_TRIAL_KEYWORDS = frozenset({"体力上限", "最大体力", "防御等级"})
 MAX_OVERRIDE_DELTA = 15.0
 MAX_OVERRIDE_KEYS = 8
 MAX_OVERRIDE_KEY_LEN = 80
@@ -115,7 +117,12 @@ def validate_and_clamp_proposal(
                 if not math.isfinite(cur_val):
                     cur_val = 0.0
                 delta = max(-MAX_OVERRIDE_DELTA, min(MAX_OVERRIDE_DELTA, num - cur_val))
-                bounded = max(OVERRIDE_MIN, min(OVERRIDE_MAX, cur_val + delta))
+                upper = (
+                    DURABILITY_OVERRIDE_MAX
+                    if field_name == "trial_keyword_overrides" and clean_key in DURABILITY_TRIAL_KEYWORDS
+                    else OVERRIDE_MAX
+                )
+                bounded = max(OVERRIDE_MIN, min(upper, cur_val + delta))
                 target[clean_key] = round(bounded, 2)
         clamped_fields[field_name] = target
 
@@ -944,6 +951,7 @@ class LocalCoach:
             "Constraints:\n"
             "- Keep root_causes <= 4 concise items and notes <= 4 concise items.\n"
             "- Only propose numeric overrides in [0, 60] with |delta| <= 15 from current overrides.\n"
+            "- Durability trial keywords (体力上限/最大体力/防御等级) are capped at 25 so they cannot outrank clash power threats.\n"
             "- Max 8 keys in pack_danger_overrides and max 8 keys in trial_keyword_overrides.\n"
             "- enemy_trial_modifiers 只描述敌方苦难。体力上限、造成伤害、受到伤害为敌方百分比修正。"
             "队员血量仅以各波最低可见体力和已读体力栏为准，人数不代表血量。输出占比未知。只按 run_warnings.violations 原文说明告警。\n"
@@ -1231,6 +1239,8 @@ __all__ = [
     "DEFAULT_API_KEY",
     "DEFAULT_COACH_MODEL",
     "DEFAULT_ENDPOINTS",
+    "DURABILITY_OVERRIDE_MAX",
+    "DURABILITY_TRIAL_KEYWORDS",
     "FALLBACK_LLAMA_MODEL",
     "LocalCoach",
     "LocalLLMClient",

@@ -579,6 +579,31 @@ def _create_fts_table(conn: sqlite3.Connection) -> str:
     return "none"
 
 
+def is_kb_stale(
+    lang_dir: Path | str | None = None,
+    db_path: Path | str | None = None,
+) -> bool:
+    """判断 SQLite 知识库是否缺失或落后于任一 LLC_zh-CN JSON 文件的修改时间。"""
+    target_path = Path(db_path).expanduser() if db_path is not None else DEFAULT_KB_PATH
+    if not target_path.is_file():
+        return True
+    try:
+        db_mtime = target_path.stat().st_mtime
+    except OSError:
+        return True
+    try:
+        source_dir = resolve_lang_dir(lang_dir)
+    except FileNotFoundError:
+        return False
+    for json_path in source_dir.glob("*.json"):
+        try:
+            if json_path.stat().st_mtime > db_mtime:
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def build_game_kb(
     lang_dir: Path | str | None = None,
     out_path: Path | str | None = None,
