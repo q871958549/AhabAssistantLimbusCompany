@@ -158,9 +158,14 @@ def test_idle_free_conversion_never_launches_or_repeats_refills(env):
     assert daily.DailyPlan().status() == "complete"
 
 
-def test_fresh_mirror_inherits_exact_lock_and_waits_for_verified_daily(env, monkeypatch):
-    args = SimpleNamespace(display=":2", start_floor=0, recover_from=None, resume_in_place=False,
-                           check_after_loss=None)
+@pytest.mark.parametrize("display", [":2", ":3"])
+@pytest.mark.parametrize("after_loss", [None, "old"])
+def test_fresh_mirror_inherits_exact_lock_and_waits_for_verified_daily(env, monkeypatch, display, after_loss):
+    from scripts.ops import managed_display as md
+
+    monkeypatch.setattr(md, "active", lambda: display)
+    args = SimpleNamespace(display=display, start_floor=0, recover_from=None, resume_in_place=False,
+                           check_after_loss=after_loss)
     env.runners = [os.getppid()]
     daily.RUNNER.parent.mkdir(parents=True)
     with daily.RUNNER.open("a") as lock:
@@ -175,10 +180,11 @@ def test_fresh_mirror_inherits_exact_lock_and_waits_for_verified_daily(env, monk
 
         monkeypatch.setattr(daily.subprocess, "run", spawn)
         for key, value in (("start_floor", 10), ("recover_from", "run"), ("resume_in_place", True),
-                           ("check_after_loss", "old"), ("display", ":1")):
+                           ("display", ":1")):
             assert daily.before_mirror(SimpleNamespace(**(vars(args) | {key: value})), lock)
         assert not env.calls
         assert not daily.before_mirror(args, lock)
+        assert [call.display for call in env.calls] == [display]
         monkeypatch.setattr(run_daily_once, "run_daily", lambda args: _finish(args.plan) or 0)
         assert daily.before_mirror(args, lock)
         assert daily.DailyPlan().status() == "complete"
@@ -594,10 +600,10 @@ def test_idle_host_lobby_game_is_closed_before_isolated_relaunch(env, monkeypatc
     env.safe = False
     closed = []
     monkeypatch.setattr(autoheal, "probe", lambda _d: ("lobby", []))
-    monkeypatch.setattr(autoheal, "close_game", lambda _log: closed.append(1) or False)
+    monkeypatch.setattr(autoheal, "close_game", lambda _log, *, expected: closed.append(expected) or False)
     monkeypatch.setattr(autoheal, "notify_once", lambda *a, **k: True)
     assert daily.tick() == daily.DEFER
-    assert closed == [1]
+    assert closed == env.games
 
 
 def test_free_check_never_closes_host_game(env, monkeypatch):

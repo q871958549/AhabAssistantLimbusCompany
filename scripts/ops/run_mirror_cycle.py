@@ -31,6 +31,7 @@ from module.expert.progress_watchdog import (  # noqa: E402
     build_handoff_packet,
     write_handoff_packet,
 )
+from scripts.ops import managed_display  # noqa: E402
 from scripts.ops import mirror_recovery as recovery  # noqa: E402
 from scripts.ops.mirror_credit import capture_offer, confirmed_push_clear, farm_debit_balance  # noqa: E402
 from scripts.ops.mirror_decisions import DecisionLedger, compact_decisions, recent_pack_history  # noqa: E402
@@ -1134,7 +1135,7 @@ def main() -> int:
     probe.add_argument("--check-after-debit", type=Path, help="Reconcile a paid farm with a missing final receipt")
     parser.add_argument("--min-modules", type=int, default=10)
     parser.add_argument("--max-minutes", type=float, default=55.0)
-    parser.add_argument("--display", default=":2", help="Isolated X11 display (default: :2)")
+    parser.add_argument("--display", help="Isolated X11 display (defaults to the managed game)")
     parser.add_argument(
         "--out-dir",
         default=None,
@@ -1159,7 +1160,13 @@ def main() -> int:
         help="Capture the selected team code (mandatory for managed Hard and 15F runs)",
     )
     args = parser.parse_args()
-    if args.hollow and (args.resume_in_place or args.start_floor or args.recover_from or args.display != ":2"
+
+    display = managed_display.active()
+    if not display or (managed_display.enabled() and args.display and display != args.display):
+        _emit("未核实独立游戏窗口，保留现场")
+        return os.EX_TEMPFAIL
+    args.display = args.display or display
+    if args.hollow and (args.resume_in_place or args.start_floor or args.recover_from or not managed_display.matches(args.display)
                         or (args.mode, args.team, args.starlight_preset) != ("farm_hard", 1, "value")):
         parser.error("Hollow requires a fresh isolated Hard 5 farm with team 1 and the value preset")
     if (args.check_after_loss or args.check_after_clear or args.check_after_debit) and (
@@ -1301,7 +1308,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
             pending_charge = recovery.resume_paid_fusion(auto, args.recover_from, out_dir, resume, initial, args.display)
             args.resume_in_place = True
             modules_before = resume["modules_before"]
-        elif resume.get("timeout_shop_slots") and (initial["scene"] != "lobby" or args.display != ":2"):
+        elif resume.get("timeout_shop_slots") and (initial["scene"] != "lobby" or not managed_display.matches(args.display)):
             recovery.verify_in_place_shop_map(args.recover_from, out_dir, resume, initial, args.display,
                                               read_resources=read_lobby_resources)
             modules_before = resume["landing_modules"]
@@ -1358,7 +1365,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
                                           read_resources=read_lobby_resources)
             args.resume_in_place = True
             modules_before = resume["landing_modules"]
-        elif args.display == ":2" and recovery.pending_farm_extension(args.recover_from, resume, initial):
+        elif managed_display.matches(args.display) and recovery.pending_farm_extension(args.recover_from, resume, initial):
             farm_prompt = recovery._farm_extension(initial)[:2]
             args.resume_in_place = True
             modules_before = resume["modules_before"]
@@ -1537,7 +1544,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
     hollow = is_trial(args.mode, team_num, args.starlight_preset, explicit=getattr(args, "hollow", False),
                       fresh=not (resume or args.resume_in_place or args.start_floor), saved=saved)
     if (getattr(args, "hollow", False) or (saved or {}).get("farm_profile") == "hollow") and (
-            not hollow or args.display != ":2" or cfg.set_win_size != 1440):
+            not hollow or not managed_display.matches(args.display) or cfg.set_win_size != 1440):
         raise recovery.RecoveryDenied("无法关联第九编队与本局，保留现场")
     team_setting = _configure_mirror_team(base_team, team_num, args.mode, hollow=hollow)
 
@@ -1678,7 +1685,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
         m.review_moved_award = lambda first: moved_award(m, out_dir, first, auto)
     if args.mode == "farm_hard" and (resume or not args.start_floor):
         m.observe_offer = lambda shot: capture_offer(out_dir, shot)
-        if args.display == ":2":
+        if managed_display.matches(args.display):
             m.decline_extension = lambda: recovery.decline_farm_extension(m, auto, expected=farm_prompt)
     m._entry_starlight_shot_path = str(out_dir / "starlight_entry.png")
     if int(args.start_floor) > 0:

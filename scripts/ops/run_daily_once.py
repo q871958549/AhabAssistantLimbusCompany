@@ -55,7 +55,7 @@ def _verified_lobby(display: str) -> bool:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run daily tasks on an isolated display.")
-    parser.add_argument("--display", default=":2", help="Isolated X11 display (default: :2)")
+    parser.add_argument("--display", help="Isolated X11 display (defaults to the managed game)")
     parser.add_argument(
         "--out-dir",
         default=str(ROOT / "logs" / "ops"),
@@ -64,6 +64,13 @@ def main() -> int:
     parser.add_argument("--refill-only", action="store_true", help="Only top up today's refills and convert modules")
     parser.add_argument("--no-refill", action="store_true", help="Convert natural stamina only")
     args = parser.parse_args()
+    from scripts.ops import managed_display
+
+    display = managed_display.active()
+    if not display or (managed_display.enabled() and args.display and display != args.display):
+        _emit("未核实独立游戏窗口，保留现场")
+        return os.EX_TEMPFAIL
+    args.display = args.display or display
     from scripts.ops.inspect_screen import collect_processes
 
     lock_path = ROOT / "logs" / "ops" / "mirror-runner.lock"
@@ -75,7 +82,7 @@ def main() -> int:
             return os.EX_TEMPFAIL
         if collect_processes()["ops_runners"]:
             return os.EX_TEMPFAIL
-        if not args.no_refill and not args.refill_only and args.display == ":2":
+        if not args.no_refill and not args.refill_only and managed_display.matches(args.display):
             from scripts.ops.daily_schedule import DailyPlan, enabled
 
             if enabled():

@@ -13,6 +13,7 @@ from pathlib import Path
 
 import psutil
 
+from scripts.ops import managed_display
 from scripts.ops.inspect_screen import inspect_screen
 from scripts.ops.mirror_state import read_json, write_json
 from scripts.ops.mirror_teams import push_matches  # noqa: E402
@@ -1062,7 +1063,7 @@ def _advanced_battle_history(prior, saved, beat, target, floor):
     """A stopped dispatch may have been unblocked in place. Prove a later turn, not another fight."""
     events = saved.get("battle_events")
     transitions = beat.get("recent_transitions")
-    if (os.environ.get("AALC_ISOLATED_DISPLAY") != ":2"
+    if (not managed_display.matches(os.environ.get("AALC_ISOLATED_DISPLAY"))
             or not isinstance(events, list) or not events or not isinstance(transitions, list)
             or len(transitions) < 2 or floor < 11 or not _selected_pack(prior, floor)):
         return False
@@ -1082,7 +1083,7 @@ def _advanced_battle_history(prior, saved, beat, target, floor):
     matches = 0
     for i in range(8):
         path = target / f"reload_battle_{i}.png"
-        screen, rc = inspect_screen(display=":2", save_path=path, quiet=False)
+        screen, rc = inspect_screen(display=managed_display.required(), save_path=path, quiet=False)
         if (rc or screen.get("scene") != "battle" or screen.get("danger_flags") != []
                 or screen.get("floor_hint") not in (None, floor) or screen.get("wave_hint") not in (None, wave)
                 or screen.get("saved_path") != str(path)):
@@ -1102,7 +1103,7 @@ def _advanced_battle_history(prior, saved, beat, target, floor):
 def replayed_dance_page(prior, beat, target):
     """Read only. Require three long event returns and the same unfinished event on two fresh frames."""
     history = beat.get("recent_transitions")
-    if (os.environ.get("AALC_ISOLATED_DISPLAY") != ":2" or beat.get("scene") != "event"
+    if (not managed_display.matches(os.environ.get("AALC_ISOLATED_DISPLAY")) or beat.get("scene") != "event"
             or beat.get("floor") != 2 or _selected_pack(prior, 2) != "地狱鸡"
             or not isinstance(history, list) or len(history) < 3
             or beat.get("last_touch_at") != beat.get("last_progress_at")):
@@ -1128,9 +1129,9 @@ def _live_dance_page(target, *, idle):
     first = None
     for i in (1, 2):
         path = target / f"reload_event_{i}.png"
-        screen, code = inspect_screen(display=":2", save_path=path, quiet=False)
+        screen, code = inspect_screen(display=managed_display.required(), save_path=path, quiet=False)
         if idle:
-            if code or screen.get("display") != ":2":
+            if code or not managed_display.matches(screen.get("display")):
                 return False
             check_screen(screen)
         if (code or screen.get("source") != "live_display" or screen.get("saved_path") != str(path)
@@ -1463,7 +1464,7 @@ def _moving_intro(screen):
 def pending_sapling_ready(info, display, *, initial=None):
     """Verify the exact panel twice without input. The runner verifies disabled colors before cancelling."""
     start = current_game_start()
-    if (not info.get("sapling_stop") or display != ":2" or info.get("floor") != 15
+    if (not info.get("sapling_stop") or not managed_display.matches(display) or info.get("floor") != 15
             or not start or start > (info.get("started_at") or 0)):
         return False
     for i in range(2):
@@ -1491,7 +1492,7 @@ def verify_crab_board(source, out_dir, info, display):
     import cv2
 
     game = current_game_start()
-    if (not game or game > info["started_at"] or display != ":2" or _previous_run(out_dir) != source
+    if (not game or game > info["started_at"] or not managed_display.matches(display) or _previous_run(out_dir) != source
             or info.get("source") != source.name or not info.get("crab_stop") or info.get("floor") != 11
             or info.get("attempt") != 1 or info.get("confirmed_pack") != "去海边激蟹"):
         return False
@@ -1527,7 +1528,7 @@ def verify_sapling_board(source, out_dir, info, display, *, already_closed=False
     start = current_game_start()
     marker = info["last_wave_turn"]
     relinked = info.get("aim_stop") is True
-    if (not start or start > info["started_at"] or display != ":2" or info["source"] != source.name
+    if (not start or start > info["started_at"] or not managed_display.matches(display) or info["source"] != source.name
             or (relinked and (already_closed or marker[:2] != [1, 3] or marker[2] < 3))
             or (not relinked and (not info.get("sapling_stop") or marker != [1, 3, 1]))):
         return False
@@ -1604,14 +1605,14 @@ def pending_event_ready(info, display, *, initial=None, out_dir=None):
         # The runner independently checks the advance cue on fresh frames.
         prompt = _event_panel(info, screen)
         if info.get("mode") == "farm_hard":
-            if display != ":2" or screen.get("display") != display or not prompt:
+            if not managed_display.matches(display) or screen.get("display") != display or not prompt:
                 return False
         else:
             prompt = prompt or _moving_intro(screen)
             # A blinking dot can turn REC into ·REC on the second frame.
             # For this saved pack re-read both timers and pages together,
             # even if the first full-screen read recognized the narration.
-            if (i == 1 and screen.get("scene") == "unknown" and display == ":2"
+            if (i == 1 and screen.get("scene") == "unknown" and managed_display.matches(display)
                     and screen.get("display") == display and info.get("mode") == "endless_15f"
                     and info.get("floor") == 2 and info.get("confirmed_pack") == "地狱鸡"
                     and screen.get("floor_hint") is None and not screen.get("wave_hint")):
@@ -1635,7 +1636,7 @@ def pending_event_ready(info, display, *, initial=None, out_dir=None):
 
 def _farm_extension(screen):
     """Identify only the optional sixth floor. Return the left Cancel label, never Confirm."""
-    if (screen.get("source") != "live_display" or screen.get("display") != ":2"
+    if (screen.get("source") != "live_display" or not managed_display.matches(screen.get("display"))
             or screen.get("scene") != "mirror_map" or screen.get("floor_hint") != 5
             or screen.get("wave_hint") or not screen.get("image_size")
             or screen.get("ocr_total") != len(screen.get("ocr_items", []))):
@@ -1726,7 +1727,7 @@ def decline_farm_extension(mirror, auto, *, expected=None):
     start = current_game_start()
     first = None
     for _ in range(2):
-        screen, rc = inspect_screen(display=":2", no_save=True, quiet=False)
+        screen, rc = inspect_screen(display=managed_display.required(), no_save=True, quiet=False)
         prompt = None if rc else _farm_extension(screen)
         if not prompt:
             if required or first or any("平行叠加" in word for word in _words(screen)):
@@ -2343,7 +2344,7 @@ def return_from_paused_skill(auto, source, out_dir, info, initial, display):
     elif (source != _previous_run(out_dir)
           or read_json(source / "last_progress.json") != read_json(source.parent.parent / "latest_progress.json")):
         raise RecoveryDenied("无法核实技能替换中断时的原局")
-    if (display != ":2" or not game or game > info["started_at"] or info["source"] != source.name
+    if (not managed_display.matches(display) or not game or game > info["started_at"] or info["source"] != source.name
             or source.parent != out_dir.parent
             or not 0 <= time.time() - info["interrupted_at"] <= 1800):
         raise RecoveryDenied("无法核实技能替换中断时的原局")
@@ -2833,7 +2834,7 @@ def resume_paid_fusion(auto, source, out_dir, info, initial, display):
     """Dismiss only a recognized pause. The normal shop handler can then leave without trading."""
     game = current_game_start()
     prior = _previous_run(out_dir)
-    if (source.parent != out_dir.parent or source.name != info["source"] or display != ":2" or not game
+    if (source.parent != out_dir.parent or source.name != info["source"] or not managed_display.matches(display) or not game
             or game > info["started_at"] or not 0 <= time.time() - info["pause_at"] <= 1800):
         raise RecoveryDenied("无法关联原商店进程和本局记录")
     evidence = [source / "unverified_after.png"]
@@ -3362,7 +3363,7 @@ def shop_map_origin(source, out_dir, info, initial, display, *, read_resources):
             prior = _previous_run(prior)
         if prior and _map_read_rejection(prior, info, captured=False):
             prior = _previous_run(prior)
-    if (display != ":2" or not info.get("timeout_shop_slots") or not prior or _previous_run(prior) != source
+    if (not managed_display.matches(display) or not info.get("timeout_shop_slots") or not prior or _previous_run(prior) != source
             or (prior / "last_progress.json").exists() or not (current_game_start() or math.inf) <= info["started_at"]):
         raise RecoveryDenied("没有相邻的商店断线续局记录")
     check_screen(initial)
@@ -3459,7 +3460,7 @@ def enter_save(auto, info, out_dir, display, *, after_loss=False, after_clear=Fa
 
     check_empty = after_loss or after_clear or debit_balance is not None
     slots = info.get("timeout_shop_slots")
-    if slots and (not read_resources or display != ":2" or check_empty or info.get("infinity_menu")
+    if slots and (not read_resources or not managed_display.matches(display) or check_empty or info.get("infinity_menu")
                   or _previous_run(out_dir) != out_dir.parent / info["source"]):
         raise RecoveryDenied("商店超时仅允许从原局相邻的空闲大厅续局")
     if not check_empty and (info.get("infinity_menu") or info.get("hollow_menu")):
@@ -3475,7 +3476,7 @@ def enter_save(auto, info, out_dir, display, *, after_loss=False, after_clear=Fa
             click("home/drive_assets.png")
         menu = frame("drive")
         if menu["scene"] == "lobby":
-            verify = (drove and debit_balance is not None and display == ":2"
+            verify = (drove and debit_balance is not None and managed_display.matches(display)
                       and {"玻璃窗", "驾驶席"} <= set(_words(menu)))
             click("home/mirror_dungeons_assets.png", verify_drive=verify)
             menu = frame("menu")
@@ -3735,7 +3736,7 @@ def verify_hollow_restart(source, info, initial, out_dir, display):
     check_screen(initial)
     game = current_game_start(candidates=initial["processes"]["limbus"])
     later = [p for p in source.parent.glob("farm_*") if p > source and p != out_dir and p.is_dir()]
-    if (display != ":2" or not info.get("hollow_restart")
+    if (not managed_display.matches(display) or not info.get("hollow_restart")
             or not game or not info["interrupted_at"] < game <= time.time() <= info["interrupted_at"] + 1800
             or source.name != info["source"] or source.parent != out_dir.parent or not source < out_dir
             or (later and (len(later) != 1 or later[0] >= out_dir or initial["scene"] != "mirror_map"))
@@ -3787,7 +3788,7 @@ def verify_hollow_controls(source, info, initial, out_dir, display):
 
     check_screen(initial)
     game = current_game_start()
-    if (not info.get("hollow_controls") or display != ":2" or not game or game > info["started_at"]
+    if (not info.get("hollow_controls") or not managed_display.matches(display) or not game or game > info["started_at"]
             or initial["scene"] != "battle" or initial.get("floor_hint") not in (None, 1)
             or initial.get("wave_hint") not in (None, "WAVE 1/1")
             or source.parent != out_dir.parent or source.name != info["source"] or out_dir <= source

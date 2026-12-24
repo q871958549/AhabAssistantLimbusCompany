@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
-from scripts.ops import daily_refill
+from scripts.ops import daily_refill, managed_display
 from scripts.ops.mirror_state import read_json, write_json
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -199,26 +199,31 @@ def execute(plan, *, parent=None):
         if autoheal.heal_host_instance(runners, games, False, print):
             runners, games = loop.wd.scan_procs()
     if not games and parent is None and not free_only:
-        if Path("/tmp/.X11-unix/X2").exists() or not loop._runner_slot_available():
+        if not managed_display.free_display() or not loop._runner_slot_available():
             return DEFER
         if not loop.wd.relaunch_game():
             return 2
         runners, games = loop.wd.scan_procs()
     if runners != allowed or len(games) != 1 or not loop.game_in_loop_scope(games):
         return DEFER
-    live, rc = inspect_screen(display=":2", no_save=True)
+    display = managed_display.active()
+    if not display:
+        return DEFER
+    live, rc = inspect_screen(display=display, no_save=True)
     if (rc or live.get("scene") != "lobby" or live.get("danger_flags") or not live.get("display_alive")
             or [r["pid"] for r in live["processes"]["ops_runners"]] != allowed):
+        return DEFER
+    if not managed_display.matches(display) or loop.wd.scan_procs() != (allowed, games):
         return DEFER
     plan.check_day()
     out = OPS / time.strftime("daily_%Y%m%d_%H%M%S")
     if free_only:
-        rc = run_daily(SimpleNamespace(display=":2", out_dir=str(out), no_refill=True, refill_only=True))
+        rc = run_daily(SimpleNamespace(display=display, out_dir=str(out), no_refill=True, refill_only=True))
         if not rc:
             plan.save(last_free_check=time.time())
         return rc
     plan.save(attempts=plan.data.get("attempts", 0) + 1, run=out.name, completed=False)
-    args = SimpleNamespace(display=":2", out_dir=str(out), no_refill=False, refill_only=False, plan=plan)
+    args = SimpleNamespace(display=display, out_dir=str(out), no_refill=False, refill_only=False, plan=plan)
     rc = run_daily(args)
     return 0 if not rc and plan.status() == "complete" else rc or 4
 
@@ -251,8 +256,10 @@ def tick(owner_fd=None):
 
 
 def before_mirror(args, lock):
-    if (not enabled() or args.display != ":2" or args.start_floor or args.recover_from
-            or args.resume_in_place or args.check_after_loss or DailyPlan().status() != "pending"):
+    if not managed_display.matches(args.display):
+        return not managed_display.enabled()
+    if (not enabled() or args.start_floor or args.recover_from
+            or args.resume_in_place or DailyPlan().status() != "pending"):
         return True
     fd = lock.fileno()
     result = subprocess.run(

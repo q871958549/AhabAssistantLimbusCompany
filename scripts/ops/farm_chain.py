@@ -12,7 +12,7 @@ from pathlib import Path
 
 import psutil
 
-from scripts.ops import daily_schedule
+from scripts.ops import autoheal, daily_schedule, managed_display
 from scripts.ops import mirror_loop as loop
 from scripts.ops import mirror_recovery as recovery
 from scripts.ops.daily_refill import due, game_day
@@ -57,17 +57,27 @@ def _is_starlight_blessing_screen(screen: dict) -> bool:
     )
 
 
+def _inspect_game() -> tuple[dict, int]:
+    display = managed_display.active()
+    if display is None:
+        return {"scene": "unverified_display", "display_alive": False}, 2
+    return inspect_screen(display=display, no_save=True)
+
+
 def _relaunch_to_lobby(games):
     """One kill+relaunch round when the run is stuck on an entry page, never clicks."""
     if games:
-        loop.kill_game_chain()
+        # Closing all Wine/Gamescope helpers would also take down other games.
+        if (len(games) != 1 or loop.wd.scan_procs() != ([], games) or not loop.game_in_loop_scope(games)
+                or not managed_display.active() or not autoheal.close_game(_emit, expected=games[0])):
+            return None
     _emit("停在入口页或未在大厅，重开游戏回大厅后再转困五")
     if not loop.wd.relaunch_game():
         return None
     runners, games = loop.wd.scan_procs()
     if runners or len(games) != 1 or not loop.game_in_loop_scope(games):
         return None
-    screen, rc = inspect_screen(display=":2", no_save=True)
+    screen, rc = _inspect_game()
     return screen if not rc and screen.get("scene") == "lobby" else None
 
 
@@ -154,7 +164,7 @@ def recover_game_if_lost(stamp):
         return False
     # No input into a different application, even if it took the previous display number.
     for _ in range(10):
-        if not Path("/tmp/.X11-unix/X2").exists():
+        if managed_display.free_display():
             break
         time.sleep(0.5)
     else:
@@ -168,7 +178,7 @@ def recover_game_if_lost(stamp):
 def free_lobby(stamp):
     if not still_authorized(stamp):
         return False
-    d, rc = inspect_screen(display=":2", no_save=True)
+    d, rc = _inspect_game()
     return (
         not rc
         and d.get("scene") == "lobby"
@@ -254,7 +264,7 @@ def start_after_push(state, bundle):
     if (runners or len(games) != 1 or not loop.game_in_loop_scope(games) or not loop._runner_slot_available()
             or (daily_schedule.enabled() and daily_schedule.DailyPlan().status() == "pending")):
         return False
-    lobby, rc = inspect_screen(display=":2", no_save=True)
+    lobby, rc = _inspect_game()
     if rc or lobby.get("scene") != "lobby":
         return False
     try:
@@ -263,9 +273,12 @@ def start_after_push(state, bundle):
         return False
     # The child verifies the empty entrance twice while owning the runner lock.
     # Pause first so it observes a stable stamp and no second timer can race it.
+    display = managed_display.active()
+    if not display:
+        return False
     loop.save_state(dict(state, phase="PAUSED", paused_phase="WAIT_RESOURCES"))
     cmd = ["systemd-run", "--user", "--collect", "--quiet", "--unit=aalc-mirror-review-farm",
-           f"--working-directory={loop.ROOT}", "--setenv=AALC_ISOLATED_DISPLAY=:2",
+           f"--working-directory={loop.ROOT}", f"--setenv=AALC_ISOLATED_DISPLAY={display}",
            str(loop.wd.PY), "-u", "-m", "scripts.ops.farm_chain", "--after", str(source)]
     try:
         proc = loop._run(cmd, timeout=30)
@@ -297,7 +310,7 @@ def start_for_starlight(state, summary):
     if (runners or not loop._runner_slot_available()
             or (daily_schedule.enabled() and daily_schedule.DailyPlan().status() == "pending")):
         return False
-    lobby, rc = inspect_screen(display=":2", no_save=True)
+    lobby, rc = _inspect_game()
     scene = lobby.get("scene")
     if rc or scene != "lobby":
         # A starlight denial parks the game on the new-run blessing page, not
@@ -318,6 +331,9 @@ def start_for_starlight(state, summary):
         return False
     team = _latest_farm_team()
     run_dir = OPS / time.strftime("farm_%Y%m%d_%H%M%S")
+    display = managed_display.active()
+    if not display:
+        return False
     loop.save_state(dict(state, phase="PAUSED", paused_phase="WAIT_RESOURCES",
                          wait_reason=f"星芒不足转困五: {summary.get('error_detail')}"[:200]))
     farm = shlex.join([str(loop.wd.PY), "-u", str(loop.wd.RUNNER_SCRIPT),
@@ -328,7 +344,7 @@ def start_for_starlight(state, summary):
     chain = shlex.join([str(loop.wd.PY), "-u", "-m", "scripts.ops.farm_chain", "--after", str(run_dir)])
     log_path = shlex.quote(str(run_dir) + ".log")
     cmd = ["systemd-run", "--user", "--collect", "--quiet", "--unit=aalc-mirror-review-farm",
-           f"--working-directory={loop.ROOT}", "--setenv=AALC_ISOLATED_DISPLAY=:2",
+           f"--working-directory={loop.ROOT}", f"--setenv=AALC_ISOLATED_DISPLAY={display}",
            "/bin/sh", "-c", f"{farm} > {log_path} 2>&1; exec {chain} >> {log_path} 2>&1"]
     try:
         proc = loop._run(cmd, timeout=30)
@@ -369,7 +385,7 @@ def _return_to_push(summary, stamp, *, verified_by_child=False, clear_balance=No
     # A child receipt already has two agreeing frames. Only check freshness
     # after that handoff. An interrupted probe needs both reads here.
     for _ in range(1 if verified_by_child else 2):
-        screen, rc = inspect_screen(display=":2", no_save=True)
+        screen, rc = _inspect_game()
         if rc:
             return 0
         try:
@@ -435,7 +451,9 @@ def follow(run_dir, stamp):
             if not (controls or frozen or info.get("farm_quote_hashes")) and not recover_game_if_lost(stamp):
                 _emit("已暂停、游戏未就绪或已有其他控制程序")
                 return 0
-        fresh = not resume_args or after_clear or debit_balance is not None
+        # A verified loss also leads to a new run. Never convert stamina
+        # separately while a prior day's EXP or Thread debit needs reconciling.
+        fresh = "--recover-from" not in resume_args
         with (loop.LOOP_DIR / "loop.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             if controls:
@@ -455,7 +473,7 @@ def follow(run_dir, stamp):
                     _emit("九队选牌无反馈，仅允许重登后核对原局")
                     return 0
                 # The locked child rechecks the lobby or reconciles the matched menu and both lobby frames.
-                live, rc = inspect_screen(display=":2", no_save=True)
+                live, rc = _inspect_game()
                 try:
                     recovery.check_screen(live)
                     if live["scene"] != "lobby":
@@ -480,9 +498,9 @@ def follow(run_dir, stamp):
             elif after_push:
                 return _return_to_push(summary, stamp)
             elif summary.get("outcome") in recovery.INTERRUPTED and still_authorized(stamp) and loop._runner_slot_available():
-                screen, rc = inspect_screen(display=":2", no_save=True)
+                screen, rc = _inspect_game()
                 try:
-                    ready = not rc and (recovery.pending_event_ready(info, ":2", initial=screen)
+                    ready = not rc and (recovery.pending_event_ready(info, managed_display.required(), initial=screen)
                                         if info.get("event_stop") else
                                         recovery.pending_farm_extension(run_dir, info, screen)
                                         or recovery.same_battle(info, screen, recovery.current_game_start()))

@@ -2942,7 +2942,7 @@ def test_reload_after_loss_respects_pause_and_never_relaunches_existing_game(mon
     monkeypatch.setattr(loop.wd, "scan_procs", lambda: ([], []))
     monkeypatch.setattr(loop, "_runner_slot_available", lambda: True)
     monkeypatch.setattr(loop.wd, "relaunch_game", lambda: calls.append("login") or True)
-    monkeypatch.setattr(farm, "Path", lambda p: tmp_path / "no-display")
+    monkeypatch.setattr(farm.managed_display, "free_display", lambda: ":3")
     assert not farm.recover_game_if_lost(stamp - 1)
     assert farm.recover_game_if_lost(stamp)
     monkeypatch.setattr(loop.wd, "scan_procs", lambda: ([], [900]))

@@ -27,6 +27,11 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from scripts.ops import managed_display  # noqa: E402
+
 PY = ROOT / ".venv/bin/python"
 WD_DIR = ROOT / "logs" / "ops" / "watchdog"
 STATE_PATH = WD_DIR / "state.json"
@@ -155,11 +160,14 @@ def relaunch_game() -> bool:
             time.sleep(.5)
         else:
             return 1, "Previous gamescope still active"
+        display = managed_display.free_display()
+        if not display:
+            return 1, "No free isolated display"
         proc = subprocess.run(
             [
                 "systemd-run", "--user", "--scope", "--quiet",
                 f"--unit={GAME_SCOPE_UNIT}",
-                str(PY), str(ROOT / "scripts" / "ops" / "relaunch_and_login.py"),
+                str(PY), str(ROOT / "scripts" / "ops" / "relaunch_and_login.py"), "--display", display,
             ],
             cwd=str(ROOT),
             stdin=subprocess.DEVNULL,
@@ -194,8 +202,11 @@ def relaunch_game() -> bool:
 
 
 def wait_display_ready(timeout: float = 30.0) -> bool:
-    """等待隔离显示 :2 的 X socket 就绪（relaunch 到 LOBBY_READY 后偶有竞态）。"""
-    socket_path = Path("/tmp/.X11-unix/X2")
+    """等待游戏所在隔离显示的 X socket 就绪（relaunch 到 LOBBY_READY 后偶有竞态）。"""
+    display = managed_display.active()
+    if not display:
+        return False
+    socket_path = Path("/tmp/.X11-unix") / f"X{display[1:]}"
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if socket_path.exists():

@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from scripts.ops import autoheal, managed_display
 from scripts.ops import farm_chain as farm
 from scripts.ops import mirror_loop as loop
 from scripts.ops.mirror_state import write_json
@@ -141,11 +142,11 @@ def test_entry_page_relaunch_once_before_launch(monkeypatch, tmp_path):
     screens = iter([_scene_payload("challenge_constraints"), (_lobby(), 0)])
     monkeypatch.setattr(farm, "inspect_screen", lambda **kw: next(screens))
     kills = []
-    monkeypatch.setattr(loop, "kill_game_chain", lambda: kills.append(1))
+    monkeypatch.setattr(autoheal, "close_game", lambda _, *, expected: kills.append(expected) or True)
     relaunches = _patch_relaunch(monkeypatch, [True])
     state = dict(phase="RUNNING", run_dir=str(tmp_path / "run_x"))
     assert farm.start_for_starlight(state, DENIED)
-    assert kills == [1] and len(relaunches) == 1
+    assert kills == [123] and len(relaunches) == 1
     assert calls and "--mode" in calls[0][-1]
     saved = loop.load_state()
     assert saved["phase"] == "PAUSED" and saved["paused_phase"] == "WAIT_RESOURCES"
@@ -158,7 +159,7 @@ def test_missing_game_relaunches_without_kill(monkeypatch, tmp_path):
     screens = iter([_scene_payload("no_display", rc=2), (_lobby(), 0)])
     monkeypatch.setattr(farm, "inspect_screen", lambda **kw: next(screens))
     kills = []
-    monkeypatch.setattr(loop, "kill_game_chain", lambda: kills.append(1))
+    monkeypatch.setattr(autoheal, "close_game", lambda _, *, expected: kills.append(expected) or True)
     relaunches = _patch_relaunch(monkeypatch, [True])
     assert farm.start_for_starlight(dict(phase="RUNNING"), DENIED)
     assert kills == [] and len(relaunches) == 1 and calls
@@ -177,7 +178,7 @@ def test_failed_relaunch_keeps_state_unchanged(monkeypatch, tmp_path):
     calls = _setup(monkeypatch, tmp_path)
     monkeypatch.setattr(farm, "inspect_screen", lambda **kw: _scene_payload("challenge_constraints"))
     _patch_relaunch(monkeypatch, [False])
-    monkeypatch.setattr(loop, "kill_game_chain", lambda: None)
+    monkeypatch.setattr(autoheal, "close_game", lambda _, *, expected: True)
     state = dict(phase="RUNNING", run_dir=str(tmp_path / "run_x"))
     loop.save_state(state)
     assert not farm.start_for_starlight(state, DENIED)
@@ -306,7 +307,24 @@ def test_starlight_blessing_misclassified_as_shop_triggers_relaunch_and_real_sho
     kills = []
     relaunches = []
     monkeypatch.setattr(farm, "inspect_screen", lambda **kw: next(screens))
-    monkeypatch.setattr(loop, "kill_game_chain", lambda: kills.append(1))
+    monkeypatch.setattr(autoheal, "close_game", lambda _, *, expected: kills.append(expected) or True)
     monkeypatch.setattr(loop.wd, "relaunch_game", lambda: relaunches.append(1) or True)
     assert farm.start_for_starlight(dict(phase="RUNNING", run_dir=str(tmp_path / "run_x")), DENIED) is True
-    assert kills == [1] and relaunches == [1] and len(calls) == 1
+    assert kills == [123] and relaunches == [1] and len(calls) == 1
+
+
+def test_farm_uses_the_verified_display_for_both_probe_and_launch(monkeypatch, tmp_path):
+    calls = _setup(monkeypatch, tmp_path)
+    seen = []
+    monkeypatch.setattr(managed_display, "active", lambda: ":3")
+    monkeypatch.setattr(farm, "inspect_screen", lambda **kw: seen.append(kw["display"]) or (_lobby(), 0))
+    assert farm.start_for_starlight(dict(phase="RUNNING"), DENIED)
+    assert seen == [":3"] and "--setenv=AALC_ISOLATED_DISPLAY=:3" in calls[0]
+
+
+def test_farm_never_relaunches_after_losing_the_inspected_player(monkeypatch, tmp_path):
+    calls = _setup(monkeypatch, tmp_path)
+    monkeypatch.setattr(farm, "inspect_screen", lambda **kw: _scene_payload("challenge_constraints"))
+    monkeypatch.setattr(autoheal, "close_game", lambda _, *, expected: False)
+    assert not farm.start_for_starlight(dict(phase="RUNNING"), DENIED)
+    assert not calls

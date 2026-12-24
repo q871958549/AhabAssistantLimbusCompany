@@ -6,7 +6,7 @@ import pytest
 
 
 @pytest.fixture(autouse=True)
-def _block_real_side_effects(monkeypatch):
+def _block_real_side_effects(monkeypatch, tmp_path_factory):
     """Fail any test that reaches the live game, systemd units or foreign processes.
 
     A test that legitimately needs one of these primitives must monkeypatch the
@@ -14,6 +14,11 @@ def _block_real_side_effects(monkeypatch):
     """
     from scripts.ops import autoheal
     from scripts.ops import mirror_loop as loop
+
+    # Never inherit an installed coordinator's display or a preceding
+    # screen probe's destination. Individual tests can opt in explicitly.
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path_factory.getbasetemp() / "test-config"))
+    monkeypatch.setenv("AALC_ISOLATED_DISPLAY", "")
 
     def forbidden(name):
         def _fail(*_args, **_kwargs):
