@@ -1,0 +1,11 @@
+[Unit]
+Description=AALC stamina stockpile guardian (3x daily refill + near-full convert + auto-exit)
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/Projects/AALC
+ExecStart=%h/Projects/AALC/.venv/bin/python -u -m scripts.ops.stamina_stockpile tick
+Environment=PYTHONUNBUFFERED=1
+SuccessExitStatus=75
+TimeoutStartSec=2h
+UMask=0077

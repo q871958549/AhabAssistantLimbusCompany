@@ -21,6 +21,47 @@ EXIT_MAINTENANCE_OR_OLD_CLIENT = 2
 EXIT_BROKEN_CUSTOM_LANG = 3
 EXIT_LOGIN_TIMEOUT = 4
 
+UNSAFE_DIALOG_WORDS = ("放弃", "购买", "消耗狂气", "退出游戏", "是否清除", "是否删除", "迷宫进度")
+MODAL_WORDS_CN = ("确认", "关闭", "今日不再显示", "领取", "下载", "更新", "资源", "签到", "获得奖励")
+MODAL_WORDS_LOW = ("download", "confirm", "attendance check")
+POPUP_TRIGGER_CN = ("公告", "今日不再显示", "签到奖励", "登录奖励", "维护补偿", "签到", "获得奖励")
+POPUP_TRIGGER_LOW = ("attendance check",)
+POPUP_BUTTON_TARGETS = ["关闭", "领取", "确认", "确定", "Close", "Confirm", "OK"]
+
+
+def classify_login_modal(
+    pairs: list[tuple[str, int, int]],
+    w: int,
+    h: int,
+) -> tuple[str, tuple[str, int, int] | None] | None:
+    """Classify a login/event modal overlay without risking unsafe dialogs."""
+    joined = " | ".join(t for t, _, _ in pairs)
+    low = joined.lower()
+    if "abandon" in low or any(k in joined for k in UNSAFE_DIALOG_WORDS):
+        return ("unsafe", None)
+    has_lobby_cn = "玻璃窗" in joined and "驾驶席" in joined
+    if any(k in joined for k in POPUP_TRIGGER_CN) or any(k in low for k in POPUP_TRIGGER_LOW):
+        btn = find_btn(pairs, POPUP_BUTTON_TARGETS, w, h)
+        if btn:
+            return ("click", btn)
+        # Only press ESC when an attendance/event overlay is actually covering the lobby;
+        # pressing ESC in clean lobby opens Settings / Exit Game.
+        if (not has_lobby_cn) and ("设置" not in joined):
+            return ("esc", None)
+    return None
+
+
+def _press_escape(auto_obj: Any, display: str) -> None:
+    """Dismiss a harmless event overlay with Escape (caller must reject unsafe dialogs first)."""
+    if hasattr(auto_obj, "key_press"):
+        auto_obj.key_press("esc")
+        return
+    subprocess.run(
+        ["xdotool", "key", "Escape"],
+        env={**os.environ, "DISPLAY": display},
+        check=False,
+    )
+
 
 def _emit(msg: str) -> None:
     sys.stdout.write(msg + "\n")
@@ -176,7 +217,7 @@ def main() -> int:
 
         has_lobby_cn = "玻璃窗" in joined and "驾驶席" in joined
         has_abandon = "放弃" in joined or "abandon" in low
-        if has_abandon or any(k in joined for k in ("购买", "消耗狂气", "退出游戏", "是否清除", "是否删除", "迷宫进度")):
+        if has_abandon or any(k in joined for k in UNSAFE_DIALOG_WORDS):
             img.save(diag_lobby)
             _emit("STATUS=UNSAFE_DIALOG")
             return EXIT_LOGIN_TIMEOUT
@@ -197,9 +238,7 @@ def main() -> int:
             return EXIT_BROKEN_CUSTOM_LANG
 
         # Clean Lobby check BEFORE download/notice checks unless a modal overlay exists
-        has_modal_words = any(k in joined for k in ("确认", "关闭", "今日不再显示", "领取", "下载", "更新", "资源")) or any(
-            k in low for k in ("download", "confirm")
-        )
+        has_modal_words = any(k in joined for k in MODAL_WORDS_CN) or any(k in low for k in MODAL_WORDS_LOW)
         has_loading = "nowloading" in nospc or "小贴士" in joined or "loading" in nospc or "connecting" in nospc
 
         if has_lobby_cn and (not has_loading) and (not has_modal_words):
@@ -228,14 +267,24 @@ def main() -> int:
             time.sleep(5)
             continue
 
-        # 2. Notice / event / login popup (with Lobby possibly visible underneath)
-        if any(k in joined for k in ("公告", "今日不再显示", "签到奖励", "登录奖励", "维护补偿")):
-            btn = find_btn(pairs, ["关闭", "领取", "Close"], w, h)
-            if btn and can_click:
+        # 2. Notice / event / attendance popup (with Lobby possibly visible underneath)
+        modal_action = classify_login_modal(pairs, w, h)
+        if modal_action is not None:
+            kind, btn = modal_action
+            if kind == "unsafe":
+                img.save(diag_lobby)
+                _emit("STATUS=UNSAFE_DIALOG")
+                return EXIT_LOGIN_TIMEOUT
+            if kind == "click" and btn and can_click:
                 _emit(f"t={elapsed:.0f}s Dismissing popup btn={btn}")
                 auto.mouse_click(btn[1], btn[2])
                 last_click_ts = time.monotonic()
                 last_action = f"popup:{btn[0]}"
+            elif kind == "esc" and can_click:
+                _emit(f"t={elapsed:.0f}s Dismissing overlay via ESC")
+                _press_escape(auto, args.display)
+                last_click_ts = time.monotonic()
+                last_action = "popup:esc"
             time.sleep(5)
             continue
 

@@ -1,0 +1,12 @@
+[Unit]
+Description=Check AALC stamina ledger every 10 minutes and run 05:00 dailies in stockpile mode
+
+[Timer]
+OnCalendar=*-*-* 05:00:00 Asia/Shanghai
+OnStartupSec=2min
+OnUnitInactiveSec=10min
+AccuracySec=10s
+Persistent=true
+
+[Install]
+WantedBy=timers.target
