@@ -127,6 +127,11 @@ class Mirror:
         self.last_map_starlight: int | None = None
         self.settle_on_hopeless: bool = False
         self._request_forfeit_settle: bool = False
+        self._forfeit_clicked: bool = False
+        self._forfeit_settle_attempts: int = 0
+        self._consecutive_battle_stalls: int = 0
+        self._force_extreme_next_battle: bool = False
+        self._last_battle_stalled: bool = False
         self._entry_starlight_shot_path: str | None = None
 
         self.progress_heartbeat: ProgressHeartbeat | None = None
@@ -505,7 +510,30 @@ class Mirror:
             return " ".join(str(t).strip() for t in txts if str(t).strip()) if txts is not None else ""
 
         cost_roi = (int(w * 2175 / 2560), int(h * 38 / 1440), int(w * 2345 / 2560), int(h * 142 / 1440))
+        floor_roi = (int(w * 45 / 2560), int(h * 105 / 1440), int(w * 560 / 2560), int(h * 250 / 1440))
         pack_roi = (int(w * 70 / 2560), int(h * 240 / 1440), int(w * 480 / 2560), int(h * 300 / 1440))
+
+        try:
+            from tasks.mirror.get_floor import extract_floor_from_ocr_texts, has_extreme_floor_marker
+
+            hud_floor_txt = _ocr_crop_str(floor_roi)
+            hud_pack_txt = _ocr_crop_str(pack_roi)
+            hud_floor = extract_floor_from_ocr_texts([hud_floor_txt, hud_pack_txt])
+            if hud_floor is not None and hud_floor > (self.floor or 0):
+                log.info(f"[MapHUD] 地图左上角楼层修正: floor {self.floor} -> {hud_floor}")
+                self.floor = hud_floor
+                self.floor_detect_failed = False
+                self.mirror_map.refresh_floor(self.floor)
+            elif (self.floor or 0) < 11 and has_extreme_floor_marker([hud_floor_txt, hud_pack_txt]):
+                log.warning(
+                    f"[MapHUD] 检测到极难高层卡包/标记 ({hud_pack_txt or hud_floor_txt})，"
+                    f"修正 floor {self.floor} -> 11 以启用极难战斗"
+                )
+                self.floor = 11
+                self.floor_detect_failed = False
+                self.mirror_map.refresh_floor(self.floor)
+        except Exception:
+            pass
 
         hud: dict[str, int | str] = {}
         star_val = self._map_starlight(arr)
@@ -601,7 +629,14 @@ class Mirror:
         )
         used_extreme = False
         extreme_unmitigated = 0
-        if self.hard_mode and (self.floor or 0) >= escalation_floor and advisor is not None and advisor.is_enabled:
+        battle_stalled_or_failed = False
+        should_use_extreme = (
+            self.hard_mode
+            and advisor is not None
+            and advisor.is_enabled
+            and ((self.floor or 0) >= escalation_floor or bool(getattr(self, "_force_extreme_next_battle", False)))
+        )
+        if should_use_extreme:
             from module.expert.extreme_battle import (
                 _dismiss_ego_wheel_if_open,
                 _safe_color_screenshot,
@@ -626,6 +661,7 @@ class Mirror:
                 if outcome_now not in {"victory", "defeat", "hopeless_abort"}:
                     if capped or turns_now == 0 or outcome_now in {"timeout", "stalled", "stall"}:
                         self._last_battle_stalled = True
+                        battle_stalled_or_failed = True
                     if getattr(self, "_battle_budget", None) is not None:
                         self._save_forensic_screenshot()
                     # timeout/stalled 后画面可能仍被残留 E.G.O 轮盘或详情抽屉遮挡，先闭环清理再决定破局方式
@@ -642,9 +678,12 @@ class Mirror:
                         for t in (extreme_summary.turn_logs or [])
                         if isinstance(t, dict)
                     )
-                if outcome_now in {"hopeless_abort", "defeat"} and getattr(self, "settle_on_hopeless", False):
-                    self._request_forfeit_settle = True
-                    log.warning(f"[HopelessSettle] 极难战斗 outcome={outcome_now}，触发直接结算")
+                if outcome_now in {"hopeless_abort", "defeat"}:
+                    battle_stalled_or_failed = True
+                    self._last_battle_stalled = True
+                    if getattr(self, "settle_on_hopeless", False):
+                        self._request_forfeit_settle = True
+                        log.warning(f"[HopelessSettle] 极难战斗 outcome={outcome_now}，触发放弃镜牢直接结算")
                 elif outcome_now == "stalled" or capped:
                     log.warning(
                         f"[ExtremeBattle] 第 {self.floor} 层极难控制结束({outcome_now})，退回常规 battle.fight() 破局一次"
@@ -664,6 +703,9 @@ class Mirror:
                         turn_budget=getattr(self, "_battle_budget", None),
                     )
                     elapsed += fb_elapsed
+                    if getattr(battle, "timed_out", False) or getattr(battle, "fail_times", 0) >= 1:
+                        battle_stalled_or_failed = True
+                        self._last_battle_stalled = True
         else:
             trial = getattr(self, "farm_strategy", None)
             if trial:
@@ -678,6 +720,28 @@ class Mirror:
                 turn_budget=getattr(self, "_battle_budget", None),
                 **({"opening_action": trial.play_turn} if trial else {}),
             )
+            if getattr(battle, "timed_out", False) or getattr(battle, "fail_times", 0) >= 1:
+                battle_stalled_or_failed = True
+                self._last_battle_stalled = True
+                if self.hard_mode and getattr(self, "endless_mode", False):
+                    self._force_extreme_next_battle = True
+                    log.warning(
+                        f"[ExtremeEscalate] 第 {self.floor} 层常规战斗超时/战败"
+                        f"(timed_out={getattr(battle, 'timed_out', False)}, fail_times={getattr(battle, 'fail_times', 0)})，"
+                        f"下一轮强制升级至 ExtremeBattle"
+                    )
+
+        if battle_stalled_or_failed:
+            self._consecutive_battle_stalls = int(getattr(self, "_consecutive_battle_stalls", 0)) + 1
+            if getattr(self, "settle_on_hopeless", False) and self._consecutive_battle_stalls >= 2:
+                self._request_forfeit_settle = True
+                log.warning(
+                    f"[HopelessSettle] 连续 {self._consecutive_battle_stalls} 场战斗超时/战败无法破局"
+                    f"（floor={self.floor}），触发放弃镜牢并结算当前层奖励"
+                )
+        else:
+            self._consecutive_battle_stalls = 0
+            self._force_extreme_next_battle = False
         self.battle_total_time += elapsed
         if advisor is not None and advisor.is_enabled:
             from module.expert.self_audit import save_learned_memory
@@ -990,6 +1054,52 @@ class Mirror:
             if retry() is False:
                 continue
 
+            if getattr(self, "_request_forfeit_settle", False):
+                self._forfeit_settle_attempts = int(getattr(self, "_forfeit_settle_attempts", 0)) + 1
+                if self._forfeit_settle_attempts > 30:
+                    log.warning("[HopelessSettle] 放弃结算尝试达上限，退出镜牢主循环")
+                    break
+                if self._dismiss_battle_defeat_modal():
+                    continue
+                if auto.find_element("mirror/claim_reward/claim_rewards_assets.png") or auto.find_element(
+                    "mirror/claim_reward/use_enkephalin_assets.png"
+                ):
+                    break
+                if getattr(self, "_forfeit_clicked", False) and auto.find_element(
+                    "mirror/claim_reward/battle_statistics_assets.png"
+                ):
+                    break
+                if auto.click_element("mirror/road_in_mir/towindow&forfeit_confirm_assets.png"):
+                    auto.sleep(1.2)
+                    # 只有已点击「放弃探索(forfeit_assets)」后的确认弹窗，才代表整把镜牢结算完成；
+                    # 若只是战斗内「放弃」确认，点完退回地图后继续点击设置->放弃探索完成结算。
+                    if getattr(self, "_forfeit_clicked", False):
+                        break
+                    continue
+                if auto.click_element("mirror/road_in_mir/forfeit_assets.png"):
+                    self._forfeit_clicked = True
+                    auto.sleep(0.6)
+                    continue
+                if auto.click_element("battle/give_up_assets.png"):
+                    auto.sleep(0.5)
+                    continue
+                if auto.click_element("mirror/road_in_mir/setting_assets.png"):
+                    auto.sleep(0.6)
+                    continue
+                # 若战斗超时返回大厅，主动导航至镜牢入口以便执行「放弃探索并结算」
+                if auto.click_element("home/drive_assets.png"):
+                    auto.sleep(0.8)
+                    continue
+                if auto.click_element("mirror/road_to_mir/enter_assets.png"):
+                    auto.sleep(0.8)
+                    continue
+                if auto.click_element("mirror/road_to_mir/resume_assets.png"):
+                    auto.sleep(1.0)
+                    continue
+                auto.key_press("esc")
+                auto.sleep(0.8)
+                continue
+
             if cfg.floor_3_exit and self.floor >= 4:
                 if auto.click_element("mirror/road_in_mir/towindow&forfeit_confirm_assets.png"):
                     break
@@ -997,29 +1107,6 @@ class Mirror:
                     continue
                 if auto.click_element("mirror/road_in_mir/setting_assets.png"):
                     continue
-
-            if getattr(self, "_request_forfeit_settle", False):
-                if self._dismiss_battle_defeat_modal():
-                    continue
-                if auto.find_element("mirror/claim_reward/claim_rewards_assets.png") or auto.find_element(
-                    "mirror/claim_reward/battle_statistics_assets.png"
-                ):
-                    break
-                if auto.click_element("mirror/road_in_mir/towindow&forfeit_confirm_assets.png"):
-                    auto.sleep(1.0)
-                    break
-                if auto.click_element("mirror/road_in_mir/forfeit_assets.png"):
-                    auto.sleep(0.5)
-                    continue
-                if auto.click_element("battle/give_up_assets.png"):
-                    auto.sleep(0.5)
-                    continue
-                if auto.click_element("mirror/road_in_mir/setting_assets.png"):
-                    auto.sleep(0.5)
-                    continue
-                auto.key_press("esc")
-                auto.sleep(0.8)
-                continue
 
             # 镜牢结束领取奖励
             # 注意：battle_statistics 图标在单场战斗胜利页也会出现，不能单靠它判整轮结束；

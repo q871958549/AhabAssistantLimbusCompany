@@ -43,6 +43,7 @@ class Battle:
         self.running = True  # 用于外部打断战斗逻辑执行
         self.defense_all_time = False
         self.fail_times = 0
+        self.timed_out = False
         self.cur_turn = 1
         self.is_tool = is_tool
         self.on_turn_progress: Optional[Callable[[int, str, str], None]] = None
@@ -500,6 +501,7 @@ class Battle:
             )
 
         self.fail_times = 0
+        self.timed_out = False
         while self.running:
             from tasks.base.retry import check_times
 
@@ -512,6 +514,8 @@ class Battle:
             elif infinite_battle is False and check_times(start_time, timeout=900 + 300 * combat_count, logs=False):
                 from tasks.base.back_init_menu import back_init_menu
 
+                self.timed_out = True
+                self.fail_times += 1
                 back_init_menu()
                 return False
 
