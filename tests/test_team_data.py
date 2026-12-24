@@ -3,18 +3,23 @@
 from __future__ import annotations
 
 import json
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
 from module.expert.game_kb import GameKB, build_game_kb
 from module.expert.team_data import (
+    add_owned_to_roster,
     analyze_team,
     construct_team_code,
     format_ego_stats_text,
     format_identity_stats_text,
+    get_identity_notes,
     import_team_code_to_roster,
     load_roster,
     parse_team_code,
+    save_roster,
+    set_identity_notes,
     summarize_ego_stats,
     summarize_identity_stats,
 )
@@ -632,3 +637,152 @@ def test_isolated_input_text_and_apply_slot_round_trip(tmp_path: Path, monkeypat
     bad_code = construct_team_code(_sample_identities(), None, [1, 2, 3, 4, 5, 6])
     monkeypatch.setattr(tf, "capture_team_code_in_game", lambda display=":2": bad_code)
     assert collector.main(["--apply-slot", "2", "--code", code, "--display", ":2"]) == 5
+
+
+def test_import_team_code_preserves_identity_notes_and_unknown_keys(tmp_path: Path) -> None:
+    roster_path = tmp_path / "account_roster.json"
+    seed = {
+        "owned_identities": ["10212"],
+        "owned_egos": [],
+        "teams": {},
+        "identity_notes": {"10212": {"uptie": 4, "note": "x"}},
+        "custom_meta": {"a": 1},
+    }
+    roster_path.write_text(json.dumps(seed, ensure_ascii=False), encoding="utf-8")
+
+    code = construct_team_code(_sample_identities(), None, [1, 2, 3, 4, 5, 6])
+    import_team_code_to_roster("team1", code, roster_path=roster_path)
+
+    saved = json.loads(roster_path.read_text(encoding="utf-8"))
+    assert saved["identity_notes"] == {"10212": {"uptie": 4, "note": "x"}}
+    assert saved["custom_meta"] == {"a": 1}
+    assert "team1" in saved["teams"]
+
+
+def test_add_owned_preserves_identity_notes(tmp_path: Path) -> None:
+    roster_path = tmp_path / "account_roster.json"
+    seed = {
+        "owned_identities": ["10212"],
+        "owned_egos": [],
+        "teams": {},
+        "identity_notes": {"10212": {"uptie": 4, "note": "x"}},
+        "custom_meta": {"a": 1},
+    }
+    roster_path.write_text(json.dumps(seed, ensure_ascii=False), encoding="utf-8")
+
+    add_owned_to_roster(["10999"], roster_path=roster_path)
+
+    saved = json.loads(roster_path.read_text(encoding="utf-8"))
+    assert "10999" in saved["owned_identities"]
+    assert saved["identity_notes"] == {"10212": {"uptie": 4, "note": "x"}}
+    assert saved["custom_meta"] == {"a": 1}
+
+
+def test_load_save_roundtrip_is_lossless(tmp_path: Path) -> None:
+    roster_path = tmp_path / "account_roster.json"
+    original = {
+        "owned_identities": ["10101", "10212"],
+        "owned_egos": ["20101", "20202"],
+        "teams": {"team1": {"team_code": "ABC", "notes": "n"}},
+        "identity_notes": {"10212": {"level": 65, "uptie": 4, "note": "核实"}},
+        "custom_meta": {"schema": 2, "flags": ["keep"]},
+    }
+    roster_path.write_text(json.dumps(original, ensure_ascii=False), encoding="utf-8")
+
+    save_roster(load_roster(roster_path), roster_path)
+
+    assert json.loads(roster_path.read_text(encoding="utf-8")) == original
+
+
+def test_save_roster_guards_dropped_keys(tmp_path: Path) -> None:
+    roster_path = tmp_path / "account_roster.json"
+    seed = {
+        "owned_identities": ["10212"],
+        "owned_egos": [],
+        "teams": {},
+        "identity_notes": {"10212": {"level": 65, "uptie": 4, "note": "keep"}},
+        "extra_flag": True,
+    }
+    roster_path.write_text(json.dumps(seed, ensure_ascii=False), encoding="utf-8")
+
+    save_roster({"owned_identities": [], "owned_egos": [], "teams": {}}, roster_path)
+
+    saved = json.loads(roster_path.read_text(encoding="utf-8"))
+    assert saved["identity_notes"] == {"10212": {"level": 65, "uptie": 4, "note": "keep"}}
+    assert saved["extra_flag"] is True
+
+
+def test_save_roster_rotates_backups(tmp_path: Path) -> None:
+    roster_path = tmp_path / "account_roster.json"
+    roster_path.write_text(json.dumps({"owned_identities": [], "owned_egos": [], "teams": {}}), encoding="utf-8")
+
+    for i in range(5):
+        save_roster(
+            {"owned_identities": [f"10{i:03d}"], "owned_egos": [], "teams": {}, "identity_notes": {}},
+            roster_path,
+            keep_backups=3,
+        )
+
+    backup_dir = tmp_path / "roster_backups"
+    backups = sorted(backup_dir.glob("account_roster.*.json"))
+    assert len(backups) == 3
+
+
+def test_set_identity_notes_merges_fields(tmp_path: Path) -> None:
+    roster_path = tmp_path / "account_roster.json"
+    seed = {
+        "owned_identities": ["10212"],
+        "owned_egos": [],
+        "teams": {},
+        "identity_notes": {"10212": {"uptie": 4, "note": "原有备注"}},
+    }
+    roster_path.write_text(json.dumps(seed, ensure_ascii=False), encoding="utf-8")
+
+    updated = set_identity_notes(
+        {"10212": {"level": 65, "uptie": 4}},
+        roster_path=roster_path,
+        verified_at="2026-12-24T22:00+08:00",
+    )
+
+    assert updated["10212"] == {
+        "uptie": 4,
+        "note": "原有备注",
+        "level": 65,
+        "verified_at": "2026-12-24T22:00+08:00",
+    }
+    assert get_identity_notes(roster_path)["10212"] == updated["10212"]
+
+
+def test_concurrent_add_owned_no_lost_update(tmp_path: Path) -> None:
+    roster_path = tmp_path / "account_roster.json"
+    seed = {
+        "owned_identities": [],
+        "owned_egos": [],
+        "teams": {},
+        "identity_notes": {"10212": {"uptie": 4, "note": "stay"}},
+    }
+    roster_path.write_text(json.dumps(seed, ensure_ascii=False), encoding="utf-8")
+    barrier = threading.Barrier(2)
+    errors: list[BaseException] = []
+
+    def worker(prefix: str) -> None:
+        try:
+            barrier.wait(timeout=10)
+            for i in range(10):
+                add_owned_to_roster([f"{prefix}{i:02d}"], roster_path=roster_path)
+        except BaseException as exc:  # pragma: no cover - surfaced in assertion below
+            errors.append(exc)
+
+    t1 = threading.Thread(target=worker, args=("101",))
+    t2 = threading.Thread(target=worker, args=("102",))
+    t1.start()
+    t2.start()
+    t1.join(timeout=30)
+    t2.join(timeout=30)
+
+    assert not t1.is_alive() and not t2.is_alive()
+    assert not errors
+    roster = load_roster(roster_path)
+    expected = {f"101{i:02d}" for i in range(10)} | {f"102{i:02d}" for i in range(10)}
+    assert expected.issubset(set(roster["owned_identities"]))
+    assert roster["identity_notes"] == {"10212": {"uptie": 4, "note": "stay"}}

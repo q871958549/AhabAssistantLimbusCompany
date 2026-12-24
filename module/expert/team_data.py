@@ -3,21 +3,27 @@
 from __future__ import annotations
 
 import base64
+import contextlib
+import fcntl
 import gzip
 import json
 import logging
 import os
+import shutil
 import tempfile
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any, Iterable, Iterator, Sequence
 
 log = logging.getLogger(__name__)
 
 DEFAULT_COMMUNITY_STATS_DIR = Path.home() / ".local" / "share" / "aalc" / "community_stats"
 DEFAULT_ROSTER_PATH = Path.home() / ".local" / "share" / "aalc" / "account_roster.json"
+ROSTER_KNOWN_KEYS: tuple[str, ...] = ("owned_identities", "owned_egos", "teams", "identity_notes")
+ROSTER_BACKUP_KEEP = 10
 COMMUNITY_DATA_BASE_URL = "https://limbus-assets.eldritchtools.com/data"
 
 SINNER_NAMES_ZH: tuple[str, ...] = (
@@ -556,22 +562,106 @@ def load_community_stats(stats_dir: Path | str = DEFAULT_COMMUNITY_STATS_DIR) ->
     return identities, egos
 
 
+@contextlib.contextmanager
+def _roster_lock(path: Path) -> Iterator[None]:
+    """Acquire an exclusive advisory lock guarding roster read-modify-write cycles."""
+    lock_path = path.with_name(f"{path.name}.lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "a+", encoding="utf-8") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def _backup_roster(path: Path, keep: int = ROSTER_BACKUP_KEEP) -> None:
+    """Copy an existing roster file into a rotating backup directory before overwrite."""
+    if not path.is_file() or keep <= 0:
+        return
+    backup_dir = path.parent / "roster_backups"
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    dest = backup_dir / f"{path.stem}.{stamp}.json"
+    suffix = 1
+    while dest.exists():
+        dest = backup_dir / f"{path.stem}.{stamp}-{suffix}.json"
+        suffix += 1
+    shutil.copy2(path, dest)
+    existing = sorted(backup_dir.glob(f"{path.stem}.*.json"), key=lambda p: p.name)
+    for stale in existing[:-keep]:
+        stale.unlink(missing_ok=True)
+
+
 def load_roster(path: Path | str = DEFAULT_ROSTER_PATH) -> dict[str, Any]:
-    """Load the user's owned identity/E.G.O roster and imported team loadouts."""
+    """Load the user's owned identity/E.G.O roster, team loadouts, notes, and unknown keys."""
     resolved = Path(path).expanduser()
     data = _read_json(resolved)
     if not isinstance(data, dict):
         data = {}
-    return {
-        "owned_identities": sorted({str(x) for x in data.get("owned_identities") or ()}),
-        "owned_egos": sorted({str(x) for x in data.get("owned_egos") or ()}),
-        "teams": dict(data.get("teams") or {}),
-    }
+    result: dict[str, Any] = {k: v for k, v in data.items() if k not in ROSTER_KNOWN_KEYS}
+    raw_notes = data.get("identity_notes")
+    notes = (
+        {str(k): dict(v) for k, v in raw_notes.items() if isinstance(v, dict)}
+        if isinstance(raw_notes, dict)
+        else {}
+    )
+    result["owned_identities"] = sorted({str(x) for x in data.get("owned_identities") or ()})
+    result["owned_egos"] = sorted({str(x) for x in data.get("owned_egos") or ()})
+    result["teams"] = dict(data.get("teams") or {})
+    result["identity_notes"] = notes
+    return result
 
 
-def save_roster(roster: dict[str, Any], path: Path | str = DEFAULT_ROSTER_PATH) -> None:
-    """Persist the user's roster atomically outside the git repository."""
-    _atomic_write_json(Path(path).expanduser(), roster)
+def save_roster(
+    roster: dict[str, Any],
+    path: Path | str = DEFAULT_ROSTER_PATH,
+    *,
+    keep_backups: int = ROSTER_BACKUP_KEEP,
+) -> None:
+    """Persist the user's roster atomically outside the git repository with key-loss guard and backup."""
+    resolved = Path(path).expanduser()
+    merged: dict[str, Any] = dict(roster)
+    existing = _read_json(resolved)
+    if isinstance(existing, dict):
+        dropped = [k for k in existing if k not in merged]
+        if dropped:
+            for key in dropped:
+                merged[key] = existing[key]
+            log.warning("roster save preserved dropped keys: %s", sorted(dropped))
+    if keep_backups > 0:
+        _backup_roster(resolved, keep=keep_backups)
+    _atomic_write_json(resolved, merged)
+
+
+def get_identity_notes(roster_path: Path | str = DEFAULT_ROSTER_PATH) -> dict[str, dict[str, Any]]:
+    """Return per-identity metadata notes (level, uptie, source, note) from the roster."""
+    return dict(load_roster(roster_path).get("identity_notes") or {})
+
+
+def set_identity_notes(
+    updates: dict[str, dict[str, Any]],
+    *,
+    roster_path: Path | str = DEFAULT_ROSTER_PATH,
+    verified_at: str | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Shallow-merge per-identity notes under the roster lock while preserving existing fields."""
+    resolved = Path(roster_path).expanduser()
+    with _roster_lock(resolved):
+        roster = load_roster(resolved)
+        notes = dict(roster.get("identity_notes") or {})
+        for iid, fields in updates.items():
+            key = str(iid).strip()
+            if not key or not isinstance(fields, dict):
+                continue
+            entry = dict(notes.get(key) or {})
+            entry.update(fields)
+            if verified_at is not None and "verified_at" not in fields:
+                entry["verified_at"] = verified_at
+            notes[key] = entry
+        roster["identity_notes"] = notes
+        save_roster(roster, resolved)
+        return notes
 
 
 def _resolve_kb_name(kb: Any, kind: str, item_id: str, fallback: str | None = None) -> str:
@@ -595,31 +685,33 @@ def import_team_code_to_roster(
     if decoded is None:
         raise ValueError("无法解码该编队码（请确认完整复制了游戏内的 Base64 编队码）")
 
-    roster = load_roster(roster_path)
-    owned_id_set = set(roster["owned_identities"])
-    owned_ego_set = set(roster["owned_egos"])
-
-    for iid in decoded["identities"]:
-        if iid:
-            owned_id_set.add(str(iid))
-    for sinner_egos in decoded["egos"]:
-        for eid in sinner_egos:
-            if eid:
-                owned_ego_set.add(str(eid))
-
+    resolved = Path(roster_path).expanduser()
     names = [_resolve_kb_name(kb, "identity", iid) for iid in decoded["identities"]]
-    roster["owned_identities"] = sorted(owned_id_set)
-    roster["owned_egos"] = sorted(owned_ego_set)
-    roster["teams"][str(team_name)] = {
-        "team_code": "".join(str(code).split()),
-        "deployment_order": decoded["deployment_order"],
-        "identities": decoded["identities"],
-        "identity_names": names,
-        "egos": decoded["egos"],
-        "notes": notes,
-    }
-    save_roster(roster, roster_path)
-    return roster["teams"][str(team_name)]
+    with _roster_lock(resolved):
+        roster = load_roster(resolved)
+        owned_id_set = set(roster["owned_identities"])
+        owned_ego_set = set(roster["owned_egos"])
+
+        for iid in decoded["identities"]:
+            if iid:
+                owned_id_set.add(str(iid))
+        for sinner_egos in decoded["egos"]:
+            for eid in sinner_egos:
+                if eid:
+                    owned_ego_set.add(str(eid))
+
+        roster["owned_identities"] = sorted(owned_id_set)
+        roster["owned_egos"] = sorted(owned_ego_set)
+        roster["teams"][str(team_name)] = {
+            "team_code": "".join(str(code).split()),
+            "deployment_order": decoded["deployment_order"],
+            "identities": decoded["identities"],
+            "identity_names": names,
+            "egos": decoded["egos"],
+            "notes": notes,
+        }
+        save_roster(roster, resolved)
+        return roster["teams"][str(team_name)]
 
 
 def add_owned_to_roster(
@@ -629,21 +721,23 @@ def add_owned_to_roster(
     roster_path: Path | str = DEFAULT_ROSTER_PATH,
 ) -> dict[str, Any]:
     """Merge additional owned identity/E.G.O IDs into the account roster."""
-    roster = load_roster(roster_path)
-    owned_id_set = set(roster["owned_identities"])
-    owned_ego_set = set(roster["owned_egos"])
-    for iid in identity_ids:
-        cleaned = str(iid).strip()
-        if cleaned:
-            owned_id_set.add(cleaned)
-    for eid in ego_ids:
-        cleaned = str(eid).strip()
-        if cleaned:
-            owned_ego_set.add(cleaned)
-    roster["owned_identities"] = sorted(owned_id_set)
-    roster["owned_egos"] = sorted(owned_ego_set)
-    save_roster(roster, roster_path)
-    return roster
+    resolved = Path(roster_path).expanduser()
+    with _roster_lock(resolved):
+        roster = load_roster(resolved)
+        owned_id_set = set(roster["owned_identities"])
+        owned_ego_set = set(roster["owned_egos"])
+        for iid in identity_ids:
+            cleaned = str(iid).strip()
+            if cleaned:
+                owned_id_set.add(cleaned)
+        for eid in ego_ids:
+            cleaned = str(eid).strip()
+            if cleaned:
+                owned_ego_set.add(cleaned)
+        roster["owned_identities"] = sorted(owned_id_set)
+        roster["owned_egos"] = sorted(owned_ego_set)
+        save_roster(roster, resolved)
+        return roster
 
 
 def analyze_team(
