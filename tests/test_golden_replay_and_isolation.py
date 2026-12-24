@@ -329,17 +329,19 @@ def test_floor5_pack_baseline_corpses_ban_and_refresh_active_check(tmp_path: Pat
 
     from tasks.mirror.select_theme_pack import _is_refresh_button_active
 
-    # 1) 默认未知权重 -5 应视作中立 0，不可把安全的「经验」压到刷新线以下
+    # 1) 经验记忆在五层已列为高危。用地狱鸡验证未知权重 -5 不会压低安全卡包。
     advisor = MirrorExpertAdvisor(archetype="bleed", hard_mode=True, memory_path=tmp_path / "mem.json")
     choice = advisor.choose_theme_pack(
         floor=5,
         hard_mode=True,
-        pack_names=["谋杀", "经验", "沉沦泛"],
+        pack_names=["谋杀", "地狱鸡", "沉沦泛"],
         legacy_weights=[-5, -5, -5],
         refreshes_left=3,
         preferred_threshold=10,
     )
     assert choice == (1, False)
+    risky = advisor.choose_theme_pack(5, True, ["谋杀", "经验", "沉沦泛"], [-5] * 3, 3, preferred_threshold=10)
+    assert risky is not None and risky[0] != 1 and risky[1] is True
 
     # 2) 「尸山血海 / 血海」在 4 层以上必须被高危惩罚隔离
     dec = ExpertEngine().rank_theme_packs(

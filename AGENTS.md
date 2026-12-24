@@ -45,6 +45,14 @@ Keep the local gaming window lean (`64K`) and escalate only on the triggers in s
   - Resume paused dungeon in place (only if `inspect_screen.py` confirms an active/paused Mirror run):
     `nohup .venv/bin/python scripts/ops/run_mirror_cycle.py --mode endless_15f --team 2 --starlight-preset full_3 --start-floor 10 --resume-in-place --max-minutes 210 --out-dir logs/ops/run_resume > logs/ops/run_resume.log 2>&1 &`
 
+## 3b. Self-Improvement Loop (local Qwen4 expert growth)
+Real-time battle stays deterministic; the local model only coaches between runs and picks low-frequency event options.
+- **Game KB** (rebuild after each game patch): `.venv/bin/python scripts/kb/build_game_kb.py` → `~/.local/share/aalc/game_kb.sqlite` (E.G.O / gifts / theme packs / events / identities / statuses).
+- **Postmortem coach** (auto-spawned after each `run_mirror_cycle.py`, disable with `--no-postmortem`): `.venv/bin/python scripts/ops/postmortem.py --run-dir logs/ops/<run> [--dry-run] [--no-apply]` → `<run>/postmortem.md` + clamped proposal (overrides in [0, 60], |delta| ≤ 15).
+- **Policy gate** (proposal → replay check → new version; KPI ledger; auto-rollback when ≥2 runs per version score clearly worse): `.venv/bin/python scripts/ops/policy_gate.py status|apply-pending|record <run_dir>|evaluate|rollback [--to N]`.
+- **Event advisor** (on by default, `--no-event-advisor` to disable): cached Qwen4 choice for Mirror event options, falls back to rule engine on timeout; never picks `放弃`.
+- Review growth: `policy_gate.py status` + latest `logs/ops/<run>/postmortem.md`. If a bad version slips through, `policy_gate.py rollback`.
+
 ## 4. Dev, Audit & Test Commands
 - Lint changed files: `.venv/bin/ruff check scripts/ops module tasks tests`
 - Core regression tests: `.venv/bin/pytest tests/test_ops_handover.py tests/test_golden_replay_and_isolation.py tests/test_golden_battle_perception.py tests/test_expert_battle_evolution.py`
