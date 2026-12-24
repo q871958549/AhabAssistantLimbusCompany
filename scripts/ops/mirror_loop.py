@@ -23,6 +23,7 @@
     .venv/bin/python scripts/ops/mirror_loop.py proceed   # 强制开下一把
     .venv/bin/python scripts/ops/mirror_loop.py redispatch # 重新交分析官
     .venv/bin/python scripts/ops/mirror_loop.py pause|resume
+    .venv/bin/python scripts/ops/mirror_loop.py record-settlement --run RUN --offer OFFER.png --received RECEIPT.png [--preview]
 """
 from __future__ import annotations
 
@@ -60,6 +61,7 @@ from module.expert.progress_watchdog import (  # noqa: E402
 from scripts.ops import mirror_review as review  # noqa: E402
 from scripts.ops import mirror_teams  # noqa: E402
 from scripts.ops.mirror_decisions import compact_decisions  # noqa: E402
+from scripts.ops.mirror_settlement import verify_receipt, with_receipt  # noqa: E402
 
 ORCA = Path(os.environ.get("ORCA_CLI_COMMAND") or "/home/timmy/.config/orca/linux-orca-cli-shim/orca")
 GIT = ["git", "-C", str(ROOT)]
@@ -266,7 +268,8 @@ def latest_summary(state: dict) -> dict | None:
     run_dir = state.get("run_dir")
     if not run_dir:
         return None
-    return review.read_json(Path(run_dir) / "cycle_summary.json") or None
+    summary = review.read_json(Path(run_dir) / "cycle_summary.json")
+    return with_receipt(state, summary) or None
 
 
 def _filter_log_lines(path: Path, tail: int = 300) -> str:
@@ -361,13 +364,14 @@ def package_handoff(state: dict) -> Path | None:
                 pass
     if not launch_commit:
         launch_commit = "(未记录)"
+    summary_label = "执行记录与人工结算凭证（原始占位记录保留）" if summary.get("manual_settlement") else "cycle_summary.json"
     body = (
         f"# 镜牢 15F 交接包 {stamp}\n\n"
         f"- run_dir: `{run_dir}`\n"
         f"- runner 日志: `{run_log}`\n"
         f"- 代码版本（本轮所用）: {launch_commit}\n"
         f"- 当前 HEAD: {git_head_short()}\n\n"
-        f"## cycle_summary.json\n```json\n{json.dumps(summary, ensure_ascii=False, indent=2)}\n```\n\n"
+        f"## {summary_label}\n```json\n{json.dumps(summary, ensure_ascii=False, indent=2)}\n```\n\n"
         f"## 截图清单\n{chr(10).join('- ' + s for s in shots) or '(无)'}\n\n"
         f"## 异常行（过滤后）\n```\n{_anomaly_lines(run_log)}\n```\n\n"
         f"## runner 日志尾部（OCR 噪声已滤）\n```\n{_filter_log_lines(run_log)}\n```\n\n"
@@ -433,13 +437,19 @@ def dispatch_analyst(state: dict, bundle: Path) -> bool:
         if base.returncode or not re.fullmatch(r"[0-9a-f]{40}", base.stdout.strip()):
             state["wait_reason"] = "无法读取当前版本"
             return False
-        state.update(ticket=ticket, base_commit=base.stdout.strip())
+        # Repairs can land while the operator is checking a manual settlement.
+        launch = state.get("commit_at_launch") if summary.get("manual_settlement") else None
+        base_sha = launch if re.fullmatch(r"[0-9a-f]{40}", str(launch or "")) else base.stdout.strip()
+        state.update(ticket=ticket, base_commit=base_sha)
         save_state(state)
     state.pop("analyst_route", None)
     pool = load_config().get("analyst_pool", "gemini")
     started = time.monotonic()
     resources, remaining = _pool_observation(state, pool)
     local = review.local_review(Path(state["run_dir"]), bundle, resources)
+    if summary.get("manual_settlement"):
+        local["manual_settlement"] = summary["manual_settlement"]
+        review.write_json(bundle.with_name("local-review.json"), local)
     state["triage_mode"] = local["mode"]
     state["triage_digest"] = _triage_digest(local, Path(state["run_dir"]).name)
     if time.monotonic() - started >= QUOTA_MAX_AGE_SEC:
@@ -1566,6 +1576,42 @@ def pause() -> int:
     return 0
 
 
+def record_settlement(run: str, offer: Path, received: Path, *, preview: bool = False) -> int:
+    """Reconcile only an explicitly named, stopped cycle. Never resume or dispatch here."""
+    from scripts.ops.inspect_screen import inspect_screen
+
+    state = load_state()
+    initial = latest_summary(state) or {}
+    if (state.get("phase") != "PAUSED" or state.get("paused_phase") != "RUNNING"
+            or not re.fullmatch(r"run_\d{8}_\d{6}", run)
+            or state.get("run_dir") != str(LOOP_DIR / run)
+            or initial.get("mode") != "endless_15f" or initial.get("outcome") != "running"):
+        return 2
+    run_dir = LOOP_DIR / run
+    try:
+        with (LOOP_DIR.parent / "mirror-runner.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if wd.scan_procs()[0]:
+                return 2
+            receipt = verify_receipt(run_dir, float(state["run_started_at"]), offer, received)
+            live, rc = inspect_screen(no_save=True)
+            if (rc or live.get("source") != "live_display" or not live.get("display_alive")
+                    or live.get("scene") != "lobby" or live.get("danger_flags")
+                    or live["processes"]["ops_runners"] or not live["processes"]["limbus"]
+                    or wd.scan_procs()[0] or load_state() != state
+                    or initial != latest_summary(state) or (initial.get("max_floor") or 0) > receipt["floor"]):
+                return 2
+            if not preview:
+                state.update(manual_settlement=receipt, paused_phase="HANDOFF")
+                save_state(state)
+            sys.stdout.write(json.dumps({"preview": preview, "phase": "PAUSED", "outcome": "forfeited",
+                                         "receipt": receipt}, ensure_ascii=False) + "\n")
+            return 0
+    except (KeyError, ValueError, OSError, TypeError, subprocess.TimeoutExpired) as exc:
+        sys.stderr.write(f"无法确认结算记录: {exc}\n")
+        return 2
+
+
 def resume() -> int:
     state = load_state()
     if state.get("phase") == "PAUSED":
@@ -1579,7 +1625,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="AALC mirror 15F analyst closed-loop coordinator.")
     commands = {"tick": tick, "status": status, "proceed": proceed,
                 "redispatch": redispatch, "pause": pause, "resume": resume}
-    parser.add_argument("command", nargs="?", default="tick", choices=[*commands, "report", "replay"])
+    parser.add_argument("command", nargs="?", default="tick", choices=[*commands, "report", "replay", "record-settlement"])
+    parser.add_argument("--run", default="")
+    parser.add_argument("--offer", type=Path)
+    parser.add_argument("--received", type=Path)
+    parser.add_argument("--preview", action="store_true")
     parser.add_argument("--ticket", default="")
     parser.add_argument("--dispatch-id", default="")
     parser.add_argument("--triage-verdict", choices=["accepted", "corrected"], default="")
@@ -1587,6 +1637,11 @@ def main() -> int:
     parser.add_argument("--commit", default="")
     parser.add_argument("--reason", default="")
     args = parser.parse_args()
+    if args.command == "record-settlement":
+        if not args.run or not args.offer or not args.received:
+            parser.error("record-settlement requires --run, --offer and --received")
+    elif args.run or args.offer or args.received or args.preview:
+        parser.error("settlement arguments require record-settlement")
     if args.command == "replay":
         result = review.replay_history(LOOP_DIR)
         sys.stdout.write(json.dumps(result, ensure_ascii=False) + "\n")
@@ -1596,6 +1651,8 @@ def main() -> int:
     LOOP_DIR.mkdir(parents=True, exist_ok=True)
     with (LOOP_DIR / "loop.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        if args.command == "record-settlement":
+            return record_settlement(args.run, args.offer, args.received, preview=args.preview)
         if args.command == "report":
             return report(args.ticket, args.decision, args.reason, args.commit, args.dispatch_id, args.triage_verdict)
         return commands[args.command]()

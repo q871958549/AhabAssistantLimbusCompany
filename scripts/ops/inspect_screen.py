@@ -76,6 +76,25 @@ def _extract_wave_hint(joined: str) -> str | None:
     return None
 
 
+def _exploration_result(items):
+    """Final exploration pages retain pause, map and claim controls in the background."""
+    tokens = {str(it.get("text") or "").replace(" ", "") for it in items}
+    if "探索完成" not in tokens:
+        return None, None
+    # An earlier list of cleared floors is also visible. Ignore its plain
+    # labels and only accept the final region with a difficulty suffix.
+    floors = {int(m[1]) for token in tokens
+              if (m := re.match(r"^(\d{1,2})层[\[【]", token)) and 1 <= int(m[1]) <= 15}
+    floor = next(iter(floors)) if len(floors) == 1 else None
+    if {"获得奖励", "确认"} <= tokens and "探索结束奖励" not in tokens:
+        return "mirror_reward_received", floor
+    if {"探索结束奖励", "领取"} <= tokens and "获得奖励" not in tokens:
+        return "mirror_reward_offer", floor
+    if "领取奖励" in tokens and ("总进度" in tokens or "最终探索区域" in tokens):
+        return "mirror_result", floor
+    return None, None
+
+
 def _has_battle_detail_drawer_markers(texts: list[str]) -> bool:
     """复用 screen_state 的确定性抽屉标记规则（懒导入避免 ops 脚本顶层重依赖）。"""
     try:
@@ -93,6 +112,7 @@ def classify_screen(items: list[dict[str, Any]]) -> dict[str, Any]:
 
     floor_hint = _extract_floor_hint(joined)
     wave_hint = _extract_wave_hint(joined)
+    result_scene, result_floor = _exploration_result(items)
 
     is_broken_lang = ("sinners" in low and ("drive" in low or "window" in low)) or (
         "수감자" in joined and "운전석" in joined
@@ -146,6 +166,8 @@ def classify_screen(items: list[dict[str, Any]]) -> dict[str, Any]:
         scene = "update_or_download"
     elif is_settings_overlay:
         scene = "settings_overlay"
+    elif result_scene and not wave_hint and not is_lobby_base:
+        scene, floor_hint = result_scene, result_floor
     elif is_pause_dialog:
         scene = "pause_dialog"
     elif is_battle_detail_drawer:
