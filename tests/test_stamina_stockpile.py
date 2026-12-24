@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 from types import SimpleNamespace
 
-from scripts.ops import relaunch_and_login, stamina_stockpile
+from module.navigation import NavResult
+from scripts.ops import page_nav, relaunch_and_login, stamina_stockpile
 
 
 def test_estimate_stamina_uncalibrated() -> None:
@@ -127,6 +129,7 @@ def _setup_tick_mocks(
     monkeypatch.setattr(stamina_stockpile.daily_schedule, "DailyPlan", FakePlan)
     monkeypatch.setattr(stamina_stockpile.daily_schedule, "LOOP", tmp_path / "loop.lock")
     monkeypatch.setattr(stamina_stockpile.daily_schedule, "RUNNER", tmp_path / "runner.lock")
+    monkeypatch.setattr(stamina_stockpile, "PAGE_NAV_EVENTS_PATH", tmp_path / "page_nav_events.jsonl")
     monkeypatch.setattr(stamina_stockpile.managed_display, "free_display", lambda: ":2")
     monkeypatch.setattr(stamina_stockpile.managed_display, "active", lambda: ":2")
     monkeypatch.setattr(stamina_stockpile, "close_managed_game", fake_close)
@@ -136,7 +139,7 @@ def _setup_tick_mocks(
     monkeypatch.setattr(
         inspect_mod,
         "inspect_screen",
-        lambda display=None, no_save=True: ({"scene": scene, "danger_flags": [], "display_alive": True}, 0),
+        lambda display=None, no_save=True, **_kw: ({"scene": scene, "danger_flags": [], "display_alive": True}, 0),
     )
     monkeypatch.setattr(daily_mod, "run_daily", fake_run_daily)
     monkeypatch.setattr(mirror_mod, "read_lobby_resources", fake_read_resources)
@@ -259,3 +262,205 @@ def test_classify_login_modal_attendance_inner_outer_and_unsafe() -> None:
         ("确认", 1312, 944),
     ]
     assert relaunch_and_login.classify_login_modal(unsafe, 2560, 1440) == ("unsafe", None)
+
+
+_SINNERS_ITEMS = [
+    {"text": t}
+    for t in ("预设#1", "SINICOST", "全人格", "编队", "玻璃窗", "驾驶席")
+]
+_LOBBY_ITEMS = [
+    {"text": t}
+    for t in ("玻璃窗", "驾驶席", "罪人", "提取")
+]
+_DANGER_ITEMS = [
+    {"text": t}
+    for t in ("设置", "画面", "声音", "退出游戏")
+]
+
+
+def _read_nav_events(tmp_path: Path) -> list[dict]:
+    path = tmp_path / "page_nav_events.jsonl"
+    if not path.is_file():
+        return []
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def test_tick_defers_when_user_on_sinners_even_if_scene_says_lobby(monkeypatch, tmp_path: Path) -> None:
+    events, ledger_path, lock_path = _setup_tick_mocks(
+        monkeypatch,
+        tmp_path,
+        daily_status="pending",
+        games=[12345],
+        scene="lobby",
+        stamina_before=125,
+        stamina_after=125,
+    )
+    import scripts.ops.inspect_screen as inspect_mod
+
+    monkeypatch.setattr(
+        inspect_mod,
+        "inspect_screen",
+        lambda display=None, no_save=True, **_kw: (
+            {"scene": "lobby", "danger_flags": [], "display_alive": True, "ocr_items": _SINNERS_ITEMS},
+            0,
+        ),
+    )
+    nav_calls: list[str] = []
+    monkeypatch.setattr(page_nav, "run_return_to_lobby", lambda d=None: nav_calls.append(str(d)) or NavResult(True, ["lobby"], "ok"))
+
+    args = SimpleNamespace(force=False, keep_open=False, force_close=False, no_page_nav=False)
+    rc = stamina_stockpile.cmd_tick(args, ledger_path=ledger_path, lock_path=lock_path)
+    assert rc == os.EX_TEMPFAIL
+    assert nav_calls == []
+    assert not any(k == "run_daily" for k, _ in events)
+    logged = _read_nav_events(tmp_path)
+    assert logged and logged[-1]["page"] == "sinners" and logged[-1]["reason"] == "user_in_game"
+
+
+def test_tick_navigates_from_sinners_when_launched_by_us(monkeypatch, tmp_path: Path) -> None:
+    events, ledger_path, lock_path = _setup_tick_mocks(
+        monkeypatch,
+        tmp_path,
+        daily_status="complete",
+        games=[],
+        scene="lobby",
+        stamina_before=121,
+        stamina_after=1,
+    )
+    import scripts.ops.inspect_screen as inspect_mod
+
+    frames = [
+        {"scene": "lobby", "danger_flags": [], "display_alive": True, "ocr_items": _SINNERS_ITEMS},
+        {"scene": "lobby", "danger_flags": [], "display_alive": True, "ocr_items": _LOBBY_ITEMS},
+    ]
+    idx = {"i": 0}
+
+    def fake_inspect(display=None, no_save=True, **_kw):
+        frame = frames[min(idx["i"], len(frames) - 1)]
+        idx["i"] += 1
+        return frame, 0
+
+    monkeypatch.setattr(inspect_mod, "inspect_screen", fake_inspect)
+    nav_calls: list[str] = []
+    monkeypatch.setattr(
+        page_nav,
+        "run_return_to_lobby",
+        lambda d=None: nav_calls.append(str(d)) or NavResult(True, ["sinners", "lobby"], "reached_lobby"),
+    )
+
+    args = SimpleNamespace(force=False, keep_open=False, force_close=False, no_page_nav=False)
+    rc = stamina_stockpile.cmd_tick(args, ledger_path=ledger_path, lock_path=lock_path)
+    assert rc == 0
+    assert nav_calls == [":2"]
+    assert ("run_daily", (True, True)) in events
+    assert ("close_game", True) in events
+    logged = _read_nav_events(tmp_path)
+    assert any(e["nav_ok"] is True and e["path"] == ["sinners", "lobby"] for e in logged)
+
+
+def test_tick_nav_failure_records_reason_and_closes(monkeypatch, tmp_path: Path) -> None:
+    events, ledger_path, lock_path = _setup_tick_mocks(
+        monkeypatch,
+        tmp_path,
+        daily_status="complete",
+        games=[],
+        scene="lobby",
+        stamina_before=121,
+        stamina_after=1,
+    )
+    import scripts.ops.inspect_screen as inspect_mod
+
+    monkeypatch.setattr(
+        inspect_mod,
+        "inspect_screen",
+        lambda display=None, no_save=True, **_kw: (
+            {"scene": "lobby", "danger_flags": [], "display_alive": True, "ocr_items": _SINNERS_ITEMS},
+            0,
+        ),
+    )
+    monkeypatch.setattr(
+        page_nav,
+        "run_return_to_lobby",
+        lambda d=None: NavResult(False, ["sinners", "sinners", "sinners"], "stuck"),
+    )
+
+    args = SimpleNamespace(force=False, keep_open=False, force_close=False, no_page_nav=False)
+    rc = stamina_stockpile.cmd_tick(args, ledger_path=ledger_path, lock_path=lock_path)
+    assert rc == 3
+    assert ("close_game", True) in events
+    saved = stamina_stockpile.load_ledger(ledger_path)
+    assert saved["last_error"] == "page_nav:stuck"
+    logged = _read_nav_events(tmp_path)
+    assert logged and logged[-1]["nav_ok"] is False and logged[-1]["reason"] == "stuck"
+
+
+def test_tick_never_navigates_on_danger(monkeypatch, tmp_path: Path) -> None:
+    events, ledger_path, lock_path = _setup_tick_mocks(
+        monkeypatch,
+        tmp_path,
+        daily_status="complete",
+        games=[],
+        scene="settings_overlay",
+        stamina_before=121,
+        stamina_after=1,
+    )
+    import scripts.ops.inspect_screen as inspect_mod
+
+    monkeypatch.setattr(
+        inspect_mod,
+        "inspect_screen",
+        lambda display=None, no_save=True, **_kw: (
+            {"scene": "settings_overlay", "danger_flags": ["has_settings_overlay"], "display_alive": True, "ocr_items": _DANGER_ITEMS},
+            0,
+        ),
+    )
+    nav_calls: list[str] = []
+    monkeypatch.setattr(
+        page_nav,
+        "run_return_to_lobby",
+        lambda d=None: nav_calls.append(str(d)) or NavResult(True, ["lobby"], "ok"),
+    )
+
+    args = SimpleNamespace(force=False, keep_open=False, force_close=False, no_page_nav=False)
+    rc = stamina_stockpile.cmd_tick(args, ledger_path=ledger_path, lock_path=lock_path)
+    assert rc == 3
+    assert nav_calls == []
+    assert ("close_game", True) in events
+    logged = _read_nav_events(tmp_path)
+    assert logged and logged[-1]["page"] == "danger"
+
+
+def test_tick_page_nav_env_disable_keeps_legacy_behavior(monkeypatch, tmp_path: Path) -> None:
+    events, ledger_path, lock_path = _setup_tick_mocks(
+        monkeypatch,
+        tmp_path,
+        daily_status="complete",
+        games=[],
+        scene="lobby",
+        stamina_before=121,
+        stamina_after=1,
+    )
+    import scripts.ops.inspect_screen as inspect_mod
+
+    monkeypatch.setenv("AALC_PAGE_NAV", "0")
+    monkeypatch.setattr(
+        inspect_mod,
+        "inspect_screen",
+        lambda display=None, no_save=True, **_kw: (
+            {"scene": "lobby", "danger_flags": [], "display_alive": True, "ocr_items": _SINNERS_ITEMS},
+            0,
+        ),
+    )
+    nav_calls: list[str] = []
+    monkeypatch.setattr(
+        page_nav,
+        "run_return_to_lobby",
+        lambda d=None: nav_calls.append(str(d)) or NavResult(True, ["lobby"], "ok"),
+    )
+
+    args = SimpleNamespace(force=False, keep_open=False, force_close=False, no_page_nav=False)
+    rc = stamina_stockpile.cmd_tick(args, ledger_path=ledger_path, lock_path=lock_path)
+    assert rc == 0
+    assert nav_calls == []
+    assert ("run_daily", (True, True)) in events
+    assert _read_nav_events(tmp_path) == []

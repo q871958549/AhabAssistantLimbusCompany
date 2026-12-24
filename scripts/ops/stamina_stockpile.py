@@ -30,6 +30,14 @@ OPS = ROOT / "logs" / "ops"
 STATE_DIR = daily_refill.STATE.parent
 LEDGER_PATH = STATE_DIR / "stamina_ledger.json"
 LOCK_PATH = OPS / "stockpile.lock"
+PAGE_NAV_EVENTS_PATH = OPS / "page_nav_events.jsonl"
+NAVIGABLE_PAGES: tuple[str, ...] = (
+    "sinners",
+    "identity_list",
+    "identity_detail",
+    "reflectrial_menu",
+    "mirror_menu",
+)
 DEFAULT_WAKE_MARGIN = 16
 REGEN_SEC_PER_POINT = 360
 FAILURE_BACKOFF_LIMIT = 3
@@ -196,6 +204,41 @@ def _record_failure(ledger: dict[str, Any], reason: str, ledger_path: Path = LED
     save_ledger(ledger, ledger_path)
 
 
+def _append_nav_event(
+    *,
+    scene: str | None,
+    page: str,
+    launched_by_us: bool,
+    nav_ok: bool | None,
+    path: list[str],
+    reason: str,
+) -> None:
+    """Best-effort JSONL audit entry for the 1-week page-graph pilot."""
+    try:
+        PAGE_NAV_EVENTS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        entry = {
+            "ts": _iso(time.time()),
+            "scene": scene,
+            "page": page,
+            "launched_by_us": launched_by_us,
+            "nav_ok": nav_ok,
+            "path": path,
+            "reason": reason,
+        }
+        with PAGE_NAV_EVENTS_PATH.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+def _classify_live_page(live: dict[str, Any], classify_fn: Any) -> str:
+    raw_items = live.get("ocr_items")
+    if isinstance(raw_items, list):
+        texts = [str(it.get("text", "")) for it in raw_items if isinstance(it, dict)]
+        return str(classify_fn(texts))
+    return str(live.get("scene") or "unknown")
+
+
 def cmd_enable(args: argparse.Namespace) -> int:
     ledger = load_ledger()
     is_en = _systemctl_user("is-enabled", DAILY_TIMER_UNIT)
@@ -287,8 +330,101 @@ def cmd_tick(
             _emit("STOCKPILE_DEFER reason=game_or_display_unready")
             return DEFER
 
-        live, rc = inspect_screen(display=display, no_save=True)
-        if rc or live.get("scene") != "lobby" or live.get("danger_flags") or not live.get("display_alive"):
+        live, rc = inspect_screen(display=display, no_save=True, max_lines=500)
+        page_nav_enabled = (not bool(getattr(args, "no_page_nav", False))) and (
+            os.environ.get("AALC_PAGE_NAV", "1") != "0"
+        )
+        if page_nav_enabled:
+            from scripts.ops import page_nav
+
+            page = _classify_live_page(live, page_nav.classify_texts)
+            lobby_ok = (
+                not rc
+                and live.get("scene") == "lobby"
+                and page == "lobby"
+                and not live.get("danger_flags")
+                and bool(live.get("display_alive"))
+            )
+            if lobby_ok:
+                _append_nav_event(
+                    scene=live.get("scene"),
+                    page=page,
+                    launched_by_us=launched_by_us,
+                    nav_ok=None,
+                    path=[],
+                    reason="already_lobby",
+                )
+            elif not launched_by_us:
+                _append_nav_event(
+                    scene=live.get("scene"),
+                    page=page,
+                    launched_by_us=False,
+                    nav_ok=None,
+                    path=[],
+                    reason="user_in_game",
+                )
+                _emit(f"STOCKPILE_DEFER reason=user_in_game page={page}")
+                return DEFER
+            elif (
+                page in NAVIGABLE_PAGES
+                and not rc
+                and not live.get("danger_flags")
+                and bool(live.get("display_alive"))
+            ):
+                nav = page_nav.run_return_to_lobby(display)
+                _append_nav_event(
+                    scene=live.get("scene"),
+                    page=page,
+                    launched_by_us=True,
+                    nav_ok=bool(nav.ok),
+                    path=list(nav.path),
+                    reason=nav.reason,
+                )
+                if not nav.ok:
+                    fail_reason = f"page_nav:{nav.reason}"
+                    _record_failure(ledger, fail_reason, ledger_path)
+                    if not args.keep_open:
+                        close_managed_game()
+                    _emit(f"STOCKPILE_FAIL reason={fail_reason}")
+                    return 3
+                live, rc = inspect_screen(display=display, no_save=True, max_lines=500)
+                page2 = _classify_live_page(live, page_nav.classify_texts)
+                _append_nav_event(
+                    scene=live.get("scene"),
+                    page=page2,
+                    launched_by_us=True,
+                    nav_ok=True,
+                    path=[],
+                    reason="post_nav_check",
+                )
+                if (
+                    rc
+                    or live.get("scene") != "lobby"
+                    or page2 != "lobby"
+                    or live.get("danger_flags")
+                    or not live.get("display_alive")
+                ):
+                    fail_reason = f"page_nav:not_lobby_after_nav:{page2}"
+                    _record_failure(ledger, fail_reason, ledger_path)
+                    if not args.keep_open:
+                        close_managed_game()
+                    _emit(f"STOCKPILE_FAIL reason={fail_reason}")
+                    return 3
+            else:
+                _append_nav_event(
+                    scene=live.get("scene"),
+                    page=page,
+                    launched_by_us=True,
+                    nav_ok=None,
+                    path=[],
+                    reason=f"not_lobby:{page}",
+                )
+                _record_failure(ledger, f"not_lobby:{live.get('scene')}", ledger_path)
+                if not args.keep_open:
+                    close_managed_game()
+                _emit(f"STOCKPILE_FAIL reason=not_lobby scene={live.get('scene')}")
+                return 3
+        elif rc or live.get("scene") != "lobby" or live.get("danger_flags") or not live.get("display_alive"):
             if not launched_by_us:
                 _emit(f"STOCKPILE_DEFER reason=user_in_game scene={live.get('scene')}")
                 return DEFER
@@ -435,6 +571,7 @@ def main(argv: list[str] | None = None) -> int:
     p_tick.add_argument("--force", action="store_true", help="Wake & calibrate even if below threshold")
     p_tick.add_argument("--keep-open", action="store_true", help="Keep game open after finishing")
     p_tick.add_argument("--force-close", action="store_true", help="Close managed game even if pre-existing")
+    p_tick.add_argument("--no-page-nav", action="store_true", help="Disable page-graph return pilot for this tick")
 
     sub.add_parser("status", help="Show ledger, stamina estimate, and trigger status")
 

@@ -7,11 +7,17 @@ import json
 import os
 import sys
 import time
+from collections.abc import Sequence
 from dataclasses import asdict
 from typing import Any
 
-from module.navigation import NavStep, classify_page, next_return_step, normalize, return_to_lobby
+from module.navigation import NavResult, NavStep, classify_page, next_return_step, normalize, return_to_lobby
 from scripts.ops import managed_display
+
+
+def classify_texts(texts: Sequence[str]) -> str:
+    """Thin helper returning the canonical page name for raw OCR strings."""
+    return classify_page(texts).name
 
 
 def _box_center(box: Any) -> tuple[int, int]:
@@ -63,7 +69,7 @@ def _act(auto: Any, step: NavStep, items: list[tuple[str, int, int]], width: int
         return False
 
     if step.kind == "click_template":
-        pos = auto.find_element(step.target, take_screenshot=False)
+        pos = auto.find_element(step.target, take_screenshot=True)
         if not pos or len(pos) < 2:
             return False
         px, py = int(pos[0]), int(pos[1])
@@ -74,6 +80,30 @@ def _act(auto: Any, step: NavStep, items: list[tuple[str, int, int]], width: int
         return True
 
     return False
+
+
+def run_return_to_lobby(display: str | None = None, *, max_steps: int = 6) -> NavResult:
+    """Run guarded page-graph navigation back to `lobby` on the managed display."""
+    target_display = display or managed_display.required()
+    os.environ.setdefault("DISPLAY", target_display)
+    os.environ.setdefault("AALC_ISOLATED_DISPLAY", target_display)
+
+    from module.automation import auto
+    from module.ocr.ocr import OCR
+
+    auto.prepare_input()
+    ocr = OCR()
+    last_size = [2560, 1440]
+
+    def observe_fn() -> list[tuple[str, int, int]]:
+        obs, w, h = _observe(auto, ocr)
+        last_size[0], last_size[1] = w, h
+        return obs
+
+    def act_fn(step: NavStep, items: list[tuple[str, int, int]]) -> bool:
+        return _act(auto, step, items, last_size[0], last_size[1])
+
+    return return_to_lobby(observe_fn, act_fn, max_steps=max_steps)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -88,13 +118,12 @@ def main(argv: list[str] | None = None) -> int:
     os.environ.setdefault("DISPLAY", display)
     os.environ.setdefault("AALC_ISOLATED_DISPLAY", display)
 
-    from module.automation import auto
-    from module.ocr.ocr import OCR
-
-    auto.prepare_input()
-    ocr = OCR()
-
     if not args.execute:
+        from module.automation import auto
+        from module.ocr.ocr import OCR
+
+        auto.prepare_input()
+        ocr = OCR()
         items, _, _ = _observe(auto, ocr)
         match = classify_page([t for t, _, _ in items])
         step = next_return_step(match.name)
@@ -108,17 +137,7 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
         return 0
 
-    last_size = [2560, 1440]
-
-    def observe_fn() -> list[tuple[str, int, int]]:
-        obs, w, h = _observe(auto, ocr)
-        last_size[0], last_size[1] = w, h
-        return obs
-
-    def act_fn(step: NavStep, items: list[tuple[str, int, int]]) -> bool:
-        return _act(auto, step, items, last_size[0], last_size[1])
-
-    result = return_to_lobby(observe_fn, act_fn)
+    result = run_return_to_lobby(display)
     payload = {
         "mode": "execute",
         "display": display,

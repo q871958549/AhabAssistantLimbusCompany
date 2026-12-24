@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from module.navigation import (
@@ -124,6 +126,11 @@ def test_sinners_is_never_misclassified_as_lobby() -> None:
     assert classify_page(SINNERS_SAMPLE).name != "lobby"
 
 
+def test_identity_list_tolerates_bleed_through_sinicost() -> None:
+    assert classify_page([*IDENTITY_LIST_SAMPLE, "SINICOST"]).name == "identity_list"
+    assert classify_page(SINNERS_SAMPLE).name == "sinners"
+
+
 def test_lobby_with_exit_dialog_is_danger() -> None:
     assert classify_page([*LOBBY_SAMPLE, "退出游戏"]).name == "danger"
 
@@ -155,6 +162,9 @@ def test_next_return_steps_and_no_keyboard_kinds() -> None:
     for spec in PAGES.values():
         if spec.back_step is not None:
             assert spec.back_step.kind in ("click_text", "click_template")
+            if spec.back_step.kind == "click_template":
+                asset = Path("assets/images/default/share") / spec.back_step.target
+                assert asset.is_file(), f"missing template asset: {asset}"
 
     with pytest.raises(ValueError):
         NavStep(kind="key", target="esc", region=(0, 0, 1, 1), reason="forbidden")  # type: ignore[arg-type]

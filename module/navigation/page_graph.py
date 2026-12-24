@@ -92,6 +92,13 @@ _BACK_TEMPLATE_STEP = NavStep(
     reason="点击左上角返回按钮",
 )
 
+_BACK_LIST_TEMPLATE_STEP = NavStep(
+    kind="click_template",
+    target="home/back_list_assets.png",
+    region=_TOP_LEFT_REGION,
+    reason="全人格列表点击左上角返回",
+)
+
 _SINNERS_TO_LOBBY_STEP = NavStep(
     kind="click_text",
     target="玻璃窗",
@@ -111,8 +118,8 @@ PAGES: dict[str, PageSpec] = {
     "identity_list": PageSpec(
         name="identity_list",
         require_groups=(("已拥有",), ("外观投影", "ALL")),
-        forbid_any=("SINICOST", "理智值"),
-        back_step=_BACK_TEMPLATE_STEP,
+        forbid_any=("理智值",),
+        back_step=_BACK_LIST_TEMPLATE_STEP,
         expected_next=("sinners",),
     ),
     "sinners": PageSpec(
