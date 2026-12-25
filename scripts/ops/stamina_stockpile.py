@@ -354,6 +354,57 @@ def cmd_tick(
                     path=[],
                     reason="already_lobby",
                 )
+            elif (
+                page == "event_popup"
+                and not rc
+                and not live.get("danger_flags")
+                and bool(live.get("display_alive"))
+            ):
+                nav = page_nav.run_return_to_lobby(display)
+                _append_nav_event(
+                    scene=live.get("scene"),
+                    page=page,
+                    launched_by_us=launched_by_us,
+                    nav_ok=bool(nav.ok),
+                    path=list(nav.path),
+                    reason="event_popup",
+                )
+                if not nav.ok:
+                    if not launched_by_us:
+                        _emit(f"STOCKPILE_DEFER reason=event_popup_nav_failed page={page}")
+                        return DEFER
+                    fail_reason = f"page_nav:{nav.reason}"
+                    _record_failure(ledger, fail_reason, ledger_path)
+                    if not args.keep_open:
+                        close_managed_game()
+                    _emit(f"STOCKPILE_FAIL reason={fail_reason}")
+                    return 3
+                live, rc = inspect_screen(display=display, no_save=True, max_lines=500)
+                page2 = _classify_live_page(live, page_nav.classify_texts)
+                _append_nav_event(
+                    scene=live.get("scene"),
+                    page=page2,
+                    launched_by_us=launched_by_us,
+                    nav_ok=True,
+                    path=[],
+                    reason="post_nav_check",
+                )
+                if (
+                    rc
+                    or live.get("scene") != "lobby"
+                    or page2 != "lobby"
+                    or live.get("danger_flags")
+                    or not live.get("display_alive")
+                ):
+                    if not launched_by_us:
+                        _emit(f"STOCKPILE_DEFER reason=event_popup_nav_failed page={page2}")
+                        return DEFER
+                    fail_reason = f"page_nav:not_lobby_after_nav:{page2}"
+                    _record_failure(ledger, fail_reason, ledger_path)
+                    if not args.keep_open:
+                        close_managed_game()
+                    _emit(f"STOCKPILE_FAIL reason={fail_reason}")
+                    return 3
             elif not launched_by_us:
                 _append_nav_event(
                     scene=live.get("scene"),

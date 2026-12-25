@@ -121,6 +121,7 @@ def make_enkephalin_module(cancel=True, skip=True, *, task_name: str = "体力�
     popup_marker_threshold = 0.7
     open_panel_click_cooldown = 0.5
     last_open_panel_click_time = 0.0
+    open_panel_no_popup_count = 0
     panel_without_all_in_count = 0
 
     while True:
@@ -143,6 +144,9 @@ def make_enkephalin_module(cancel=True, skip=True, *, task_name: str = "体力�
                 mediator.link_start.emit()
                 message = f"脚本卡死在{task_name}，请检查语言配置，或检查电脑配置是否支持"
                 mediator.warning.emit(message)
+        if now_time - start_time > 180:
+            log.error(f"已尝试{task_name}超过180秒仍未完成，停止以免占锁空转")
+            return False
         # 自动截图
         if auto.take_screenshot() is None:
             continue
@@ -177,8 +181,13 @@ def make_enkephalin_module(cancel=True, skip=True, *, task_name: str = "体力�
                 offset=False,
             ):
                 last_open_panel_click_time = now_time
+                open_panel_no_popup_count += 1
                 auto.sleep(0.5)
+                if open_panel_no_popup_count >= 15:
+                    log.error(f"连续点击体力盒{open_panel_no_popup_count}次仍未出现换体面板，停止以免占锁空转")
+                    return False
             continue
+        open_panel_no_popup_count = 0
         if auto.click_element(
             "enkephalin/all_in_assets.png",
             threshold=all_in_threshold,

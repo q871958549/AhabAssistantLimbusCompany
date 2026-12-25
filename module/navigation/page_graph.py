@@ -99,6 +99,13 @@ _BACK_LIST_TEMPLATE_STEP = NavStep(
     reason="全人格列表点击左上角返回",
 )
 
+_EVENT_CLOSE_X_STEP = NavStep(
+    kind="click_template",
+    target="home/event_close_x_assets.png",
+    region=(0.8, 0.1, 0.98, 0.35),
+    reason="关闭活动签到弹窗右上角X",
+)
+
 _SINNERS_TO_LOBBY_STEP = NavStep(
     kind="click_text",
     target="玻璃窗",
@@ -142,6 +149,15 @@ PAGES: dict[str, PageSpec] = {
         back_step=_BACK_TEMPLATE_STEP,
         expected_next=(),
     ),
+    "event_popup": PageSpec(
+        name="event_popup",
+        require_groups=(
+            ("ATTENDANCECHECK", "ATTENDANCECATCH"),
+            ("ATTENDANCECATCH", "COLLECTMOREATTENDANCE", "REWARDSFORMISSED", "COMPLETE"),
+        ),
+        back_step=_EVENT_CLOSE_X_STEP,
+        expected_next=("lobby",),
+    ),
     "lobby": PageSpec(
         name="lobby",
         require_groups=(("玻璃窗",), ("驾驶席",)),
@@ -178,6 +194,18 @@ def classify_page(texts: Sequence[str]) -> PageMatch:
     danger_hits = tuple(kw for kw in DANGER_KEYWORDS if _find_anchor(norm_items, kw))
     if danger_hits:
         return PageMatch(name="danger", matched=danger_hits)
+
+    # 1b. Semi-transparent attendance/event popups cover the lobby (checked before battle/lobby).
+    popup_spec = PAGES["event_popup"]
+    popup_hits = []
+    for group in popup_spec.require_groups:
+        hit = next((anchor for anchor in group if _find_anchor(norm_items, anchor)), None)
+        if hit is None:
+            popup_hits = []
+            break
+        popup_hits.append(hit)
+    if popup_hits:
+        return PageMatch(name="event_popup", matched=tuple(popup_hits))
 
     # 2. Active battle dashboard (never auto-leave battle from generic nav).
     if all(_find_anchor(norm_items, kw) for kw in BATTLE_REQUIRED):

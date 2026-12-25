@@ -7,5 +7,5 @@ WorkingDirectory=%h/Projects/AALC
 ExecStart=%h/Projects/AALC/.venv/bin/python -u -m scripts.ops.stamina_stockpile tick
 Environment=PYTHONUNBUFFERED=1
 SuccessExitStatus=75
-TimeoutStartSec=2h
+TimeoutStartSec=45min
 UMask=0077

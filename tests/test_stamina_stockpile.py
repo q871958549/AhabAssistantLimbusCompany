@@ -464,3 +464,84 @@ def test_tick_page_nav_env_disable_keeps_legacy_behavior(monkeypatch, tmp_path: 
     assert nav_calls == []
     assert ("run_daily", (True, True)) in events
     assert _read_nav_events(tmp_path) == []
+
+
+_EVENT_POPUP_ITEMS = [
+    {"text": t}
+    for t in ("EV062", "Christmas Attendance Check Event", "第2天", "COMPLETE", "玻璃窗", "驾驶席")
+]
+
+
+def test_tick_dismisses_event_popup_even_when_not_launched_by_us(monkeypatch, tmp_path: Path) -> None:
+    events, ledger_path, lock_path = _setup_tick_mocks(
+        monkeypatch,
+        tmp_path,
+        daily_status="pending",
+        games=[12345],
+        scene="lobby",
+        stamina_before=125,
+        stamina_after=10,
+    )
+    import scripts.ops.inspect_screen as inspect_mod
+
+    frames = [
+        {"scene": "lobby", "danger_flags": [], "display_alive": True, "ocr_items": _EVENT_POPUP_ITEMS},
+        {"scene": "lobby", "danger_flags": [], "display_alive": True, "ocr_items": _LOBBY_ITEMS},
+    ]
+    idx = {"i": 0}
+
+    def fake_inspect(display=None, no_save=True, **_kw):
+        frame = frames[min(idx["i"], len(frames) - 1)]
+        idx["i"] += 1
+        return frame, 0
+
+    monkeypatch.setattr(inspect_mod, "inspect_screen", fake_inspect)
+    nav_calls: list[str] = []
+    monkeypatch.setattr(
+        page_nav,
+        "run_return_to_lobby",
+        lambda d=None: nav_calls.append(str(d)) or NavResult(True, ["event_popup", "lobby"], "reached_lobby"),
+    )
+
+    args = SimpleNamespace(force=False, keep_open=False, force_close=False, no_page_nav=False)
+    rc = stamina_stockpile.cmd_tick(args, ledger_path=ledger_path, lock_path=lock_path)
+    assert rc == 0
+    assert nav_calls == [":2"]
+    assert ("run_daily", (False, False)) in events
+    logged = _read_nav_events(tmp_path)
+    assert any(e["page"] == "event_popup" and e["reason"] == "event_popup" and e["nav_ok"] is True for e in logged)
+
+
+def test_tick_defers_when_event_popup_nav_fails_for_user_game(monkeypatch, tmp_path: Path) -> None:
+    events, ledger_path, lock_path = _setup_tick_mocks(
+        monkeypatch,
+        tmp_path,
+        daily_status="pending",
+        games=[12345],
+        scene="lobby",
+        stamina_before=125,
+        stamina_after=125,
+    )
+    import scripts.ops.inspect_screen as inspect_mod
+
+    monkeypatch.setattr(
+        inspect_mod,
+        "inspect_screen",
+        lambda display=None, no_save=True, **_kw: (
+            {"scene": "lobby", "danger_flags": [], "display_alive": True, "ocr_items": _EVENT_POPUP_ITEMS},
+            0,
+        ),
+    )
+    monkeypatch.setattr(
+        page_nav,
+        "run_return_to_lobby",
+        lambda d=None: NavResult(False, ["event_popup", "event_popup", "event_popup"], "stuck"),
+    )
+
+    args = SimpleNamespace(force=False, keep_open=False, force_close=False, no_page_nav=False)
+    rc = stamina_stockpile.cmd_tick(args, ledger_path=ledger_path, lock_path=lock_path)
+    assert rc == os.EX_TEMPFAIL
+    assert not any(k == "run_daily" for k, _ in events)
+    assert ("close_game", True) not in events
+    logged = _read_nav_events(tmp_path)
+    assert logged and logged[-1]["page"] == "event_popup" and logged[-1]["nav_ok"] is False

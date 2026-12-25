@@ -131,6 +131,25 @@ def test_identity_list_tolerates_bleed_through_sinicost() -> None:
     assert classify_page(SINNERS_SAMPLE).name == "sinners"
 
 
+def test_attendance_event_popup_overrides_lobby() -> None:
+    popup_sample = [
+        "EV062",
+        "Christmas Attendance Check Event",
+        "Collectmore attendance checks during the event and unlockgreaterrewards.",
+        "第2天",
+        "COMPLETE",
+        "玻璃窗",
+        "驾驶席",
+    ]
+    match = classify_page(popup_sample)
+    assert match.name == "event_popup"
+    assert match.name != "lobby"
+    step = next_return_step("event_popup")
+    assert step is not None
+    assert step.kind == "click_template"
+    assert step.target == "home/event_close_x_assets.png"
+
+
 def test_lobby_with_exit_dialog_is_danger() -> None:
     assert classify_page([*LOBBY_SAMPLE, "退出游戏"]).name == "danger"
 

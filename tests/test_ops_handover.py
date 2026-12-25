@@ -338,3 +338,56 @@ def test_run_daily_once_performs_post_daily_zero_lunacy_module_conversion() -> N
     assert idx_post_mk > idx_reward
 
 
+def test_make_enkephalin_module_returns_false_after_max_box_clicks(monkeypatch) -> None:
+    """体力盒持续被遮挡（连点 15 次仍无换体面板）时必须返回 False，不得占锁空转。"""
+    import time
+
+    from tasks.base import make_enkephalin_module as mem
+
+    clicks: list[str] = []
+    clock = {"t": 1000.0}
+
+    def fake_time() -> float:
+        clock["t"] += 1.0
+        return clock["t"]
+
+    monkeypatch.setattr(time, "time", fake_time)
+    monkeypatch.setattr(mem.auto, "check_stop", lambda: None)
+    monkeypatch.setattr(mem.auto, "get_restore_time", lambda: None)
+    monkeypatch.setattr(mem.auto, "take_screenshot", lambda: object())
+    monkeypatch.setattr(mem.auto, "mouse_to_blank", lambda: None)
+    monkeypatch.setattr(mem.auto, "sleep", lambda _s: None)
+    monkeypatch.setattr(mem.auto, "find_element", lambda _target, **_kw: None)
+    monkeypatch.setattr(mem.auto, "click_element", lambda target, **_kw: clicks.append(target) or True)
+
+    assert mem.make_enkephalin_module(cancel=True, skip=False, task_name="体力换饼") is False
+    assert clicks.count("home/enkephalin_box_assets.png") == 15
+
+
+def test_make_enkephalin_module_returns_false_after_hard_timeout(monkeypatch) -> None:
+    """超过 180 秒仍未完成时必须返回 False（不再仅发 60s 告警继续死循环）。"""
+    import time
+
+    from tasks.base import make_enkephalin_module as mem
+
+    clock = {"t": 2000.0}
+    calls = {"n": 0}
+
+    def fake_time() -> float:
+        clock["t"] += 5.0
+        return clock["t"]
+
+    def fake_shot():
+        calls["n"] += 1
+        assert calls["n"] < 100, "infinite loop guard tripped"
+        return None
+
+    monkeypatch.setattr(time, "time", fake_time)
+    monkeypatch.setattr(mem.auto, "check_stop", lambda: None)
+    monkeypatch.setattr(mem.auto, "get_restore_time", lambda: None)
+    monkeypatch.setattr(mem.auto, "take_screenshot", fake_shot)
+
+    assert mem.make_enkephalin_module(cancel=True, skip=False, task_name="体力换饼") is False
+    assert calls["n"] < 50
+
+
