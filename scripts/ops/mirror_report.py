@@ -838,7 +838,7 @@ def _converted_before_return(run, prior, summary, saved):
             return False
         with log.open(encoding="utf-8") as stream:
             text = stream.read(65536)
-        check = re.findall(r"^\[PRE_CHECK\] modules=(\d+) stamina=(\d+)/(\d+) min_modules=10$", text, re.M)
+        check = re.findall(r"^\[PRE_CHECK\] modules=(\d+) stamina=(\d+)/(\d+) min_modules=\d+$", text, re.M)
         before = re.fullmatch(r"(\d+)/(\d+)", saved["stamina_after"])
         if (not before or len(check) != 1 or int(check[0][0]) != last or before[2] != check[0][2]
                 or not 0 <= int(check[0][1]) + 20*(last-first) - int(before[1]) <= 1

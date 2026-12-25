@@ -853,6 +853,21 @@ def _handle_runner_dead(state: dict, now: float, *, game_lost: bool = False) -> 
         state["previous_issue"] = key
         state["infra_strikes"] = prior + 1
         if action == "STALLED":
+            if summary.get("outcome") == "stopped_low_modules":
+                from scripts.ops import stamina_stockpile
+
+                sw = stamina_stockpile.enter_stockpile_from_low_modules(
+                    modules=summary.get("modules_before"),
+                    stamina_text=summary.get("stamina_after") or summary.get("stamina_before"),
+                    reason="mirror_loop:stopped_low_modules",
+                    update_loop_state=False,
+                )
+                if sw.get("switched"):
+                    state["phase"] = "PAUSED"
+                    state["paused_phase"] = "STARTING"
+                    state["wait_reason"] = str(sw["wait_reason"])[:200]
+                    notify_executor(f"[AALC 镜牢] {state['wait_reason']}")
+                    return "PAUSED"
             if summary.get("outcome") in {"stopped_low_modules", "recovery_denied"} or summary.get("resume_checked") is False:
                 # An old analyst wait must not mask this runner's stop reason.
                 rejection = state.get("wait_reason") if summary.get("resume_checked") is False else None

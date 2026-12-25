@@ -25,7 +25,7 @@ Keep the local gaming window lean (`64K`) and escalate only on the triggers in s
 - **Daily stamina**: use at most three Lunacy refills total per game day (26, 52, 78). Count any prior purchases. Verify the quoted price and balance, then convert stamina to modules. Never purchase a fourth refill or use boxes.
 - **NEVER** click `放弃` / `Abandon` manually or blindly accept unknown modals (automated abort is restricted to `ExtremeBattle`'s `hopeless_settle` path).
 - **NEVER** run `pkill -9 steam`, `steam://run/1973530`, or `steam://validate/1973530`; always use `scripts/launch_isolated_limbus.py`.
-- **Module stop floor**: Stop Mirror Dungeon farming immediately when Lobby modules `< 10` (`--min-modules 10`).
+- **Module stop floor**: Stop Mirror Dungeon farming immediately when Lobby modules `< 20` (`--min-modules 20`); in closed-loop stockpile mode (`--target-modules 100 --auto-resume-mirror`), low modules hand back to `stamina_stockpile.py` and reaching `100` modules resumes `mirror_loop`.
 - **VRAM coexistence**: RTX 5070 Ti (16 GiB) shares `LimbusCompany.exe + gamescope` (~2.4–3.2 GiB) with Qwen4 `gaming` preset (`64K` ctx). Stop ops runners cleanly before heavy GPU benchmarks.
 
 ## 3. Standard Ops Commands (`DISPLAY=:2`)
@@ -39,9 +39,9 @@ Keep the local gaming window lean (`64K`) and escalate only on the triggers in s
   `.venv/bin/python scripts/ops/run_daily_once.py` (idle lobby only, `--refill-only` after completed dailies, `--no-refill` for free stamina only)
 - **Mirror Dungeon Cycle** (launch detached; read `logs/ops/<run>/cycle_summary.json` after exit & append summary to `.agents/mirror_marathon_log.md`):
   - Starlight farm (`< 1100` Starlight, Hard 5F, `value=30`, alternate `--team 1` / `2`):
-    `nohup .venv/bin/python scripts/ops/run_mirror_cycle.py --mode farm_hard --team 1 --starlight-preset value --min-modules 10 --max-minutes 120 --out-dir logs/ops/run_next > logs/ops/run_next.log 2>&1 &`
+    `nohup .venv/bin/python scripts/ops/run_mirror_cycle.py --mode farm_hard --team 1 --starlight-preset value --min-modules 20 --max-minutes 120 --out-dir logs/ops/run_next > logs/ops/run_next.log 2>&1 &`
   - Full-boost 15F push (`>= 1100` Starlight, `full_3=930`, Team 2 Bleed/Slash):
-    `nohup .venv/bin/python scripts/ops/run_mirror_cycle.py --mode endless_15f --team 2 --starlight-preset full_3 --min-modules 10 --max-minutes 210 --out-dir logs/ops/run_15f > logs/ops/run_15f.log 2>&1 &`
+    `nohup .venv/bin/python scripts/ops/run_mirror_cycle.py --mode endless_15f --team 2 --starlight-preset full_3 --min-modules 20 --max-minutes 210 --out-dir logs/ops/run_15f > logs/ops/run_15f.log 2>&1 &`
   - Resume paused dungeon in place (only if `inspect_screen.py` confirms an active/paused Mirror run):
     `nohup .venv/bin/python scripts/ops/run_mirror_cycle.py --mode endless_15f --team 2 --starlight-preset full_3 --start-floor 10 --resume-in-place --max-minutes 210 --out-dir logs/ops/run_resume > logs/ops/run_resume.log 2>&1 &`
 

@@ -39,6 +39,8 @@ NAVIGABLE_PAGES: tuple[str, ...] = (
     "mirror_menu",
 )
 DEFAULT_WAKE_MARGIN = 16
+MIN_MODULES_STOP_FLOOR = 20
+DEFAULT_TARGET_MODULES = 100
 REGEN_SEC_PER_POINT = 360
 FAILURE_BACKOFF_LIMIT = 3
 FAILURE_BACKOFF_SEC = 3600
@@ -173,27 +175,160 @@ def close_managed_game(*, timeout: float = 15.0) -> bool:
     return not wd.scan_procs()[1]
 
 
-def _pause_mirror_loop() -> None:
-    subprocess.run(
-        [sys.executable, str(ROOT / "scripts" / "ops" / "mirror_loop.py"), "pause"],
-        cwd=str(ROOT),
-        capture_output=True,
-        text=True,
-        timeout=15,
-        check=False,
-    )
+def _parse_stamina_ratio(text: Any) -> tuple[int | None, int | None]:
+    if not isinstance(text, str):
+        return None, None
+    parts = text.strip().split("/", 1)
+    if len(parts) != 2:
+        return None, None
+    try:
+        cur, cap = int(parts[0].strip()), int(parts[1].strip())
+    except ValueError:
+        return None, None
+    if cur < 0 or cap <= 0:
+        return None, None
+    return cur, cap
+
+
+def _pause_mirror_loop(
+    wait_reason: str | None = None,
+    *,
+    loop_state_path: Path | None = None,
+    loop_lock_path: Path | None = None,
+) -> None:
+    if loop_state_path is None:
+        subprocess.run(
+            [sys.executable, str(ROOT / "scripts" / "ops" / "mirror_loop.py"), "pause"],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
     loop_dir = OPS / "mirror_loop"
-    state_path = loop_dir / "loop_state.json"
-    lock_path = loop_dir / "loop.lock"
+    state_path = loop_state_path or (loop_dir / "loop_state.json")
+    lock_path = loop_lock_path or (loop_dir / "loop.lock")
     if not state_path.exists():
         return
+    reason_text = wait_reason or "攒饼模式运行中（3次换体+临满体压饼+压完即退）"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
     with lock_path.open("a") as lk:
         fcntl.flock(lk, fcntl.LOCK_EX)
         st = read_json(state_path)
         st["phase"] = "PAUSED"
         st["paused_phase"] = "STARTING"
-        st["wait_reason"] = "攒饼模式运行中（3次换体+临满体压饼+压完即退）"
+        st["wait_reason"] = reason_text
         write_json(state_path, st)
+
+
+def handoff_to_mirror_loop(
+    ledger: dict[str, Any],
+    *,
+    ledger_path: Path = LEDGER_PATH,
+    loop_state_path: Path | None = None,
+    loop_lock_path: Path | None = None,
+) -> dict[str, Any]:
+    """Disable stockpile guardian and resume mirror_loop when target modules are reached."""
+    now_ts = time.time()
+    ledger["enabled"] = False
+    ledger["disabled_at"] = now_ts
+    ledger["disabled_iso"] = _iso(now_ts)
+    ledger["last_handoff"] = "to_mirror_loop"
+    ledger["last_handoff_iso"] = _iso(now_ts)
+    save_ledger(ledger, ledger_path)
+
+    _systemctl_user("disable", "--now", TIMER_UNIT)
+    restored_daily = bool(ledger.get("prev_daily_timer_enabled"))
+    if restored_daily:
+        _systemctl_user("enable", "--now", DAILY_TIMER_UNIT)
+
+    loop_dir = OPS / "mirror_loop"
+    state_path = loop_state_path or (loop_dir / "loop_state.json")
+    lock_path = loop_lock_path or (loop_dir / "loop.lock")
+    mirror_phase: str | None = None
+    if state_path.exists():
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with lock_path.open("a") as lk:
+            fcntl.flock(lk, fcntl.LOCK_EX)
+            st = read_json(state_path)
+            if st.get("phase") == "PAUSED":
+                st["phase"] = st.pop("paused_phase", "STARTING")
+                st.pop("wait_reason", None)
+                st.pop("backoff_until", None)
+                st.pop("cooldown_until", None)
+                write_json(state_path, st)
+            mirror_phase = st.get("phase")
+    return {
+        "handed_off": True,
+        "mirror_phase": mirror_phase,
+        "restored_daily_timer": restored_daily,
+    }
+
+
+def enter_stockpile_from_low_modules(
+    *,
+    modules: int | None = None,
+    stamina_text: Any = None,
+    reason: str = "stopped_low_modules",
+    ledger_path: Path = LEDGER_PATH,
+    loop_state_path: Path | None = None,
+    loop_lock_path: Path | None = None,
+    update_loop_state: bool = True,
+    close_game: bool = True,
+) -> dict[str, Any]:
+    """Re-enable stockpile guardian when Mirror Dungeon stops below MIN_MODULES_STOP_FLOOR."""
+    ledger = load_ledger(ledger_path)
+    if not ledger.get("auto_resume_mirror"):
+        return {"switched": False, "reason": "auto_cycle_disabled"}
+
+    now_ts = time.time()
+    is_en = _systemctl_user("is-enabled", DAILY_TIMER_UNIT)
+    if is_en.returncode == 0 and is_en.stdout.strip() == "enabled":
+        ledger["prev_daily_timer_enabled"] = True
+    _systemctl_user("disable", "--now", DAILY_TIMER_UNIT)
+
+    ledger.update(
+        enabled=True,
+        target_reached=False,
+        consecutive_failures=0,
+        last_error=None,
+        last_handoff="from_mirror_low_modules",
+        last_handoff_iso=_iso(now_ts),
+        last_reason=reason,
+    )
+    if type(modules) is int:
+        ledger["modules"] = modules
+    stam_cur, stam_cap = _parse_stamina_ratio(stamina_text)
+    if stam_cur is not None and stam_cap is not None:
+        ledger.update(
+            stamina=stam_cur,
+            stamina_cap=stam_cap,
+            observed_at=now_ts,
+            observed_iso=_iso(now_ts),
+        )
+    save_ledger(ledger, ledger_path)
+    _systemctl_user("enable", "--now", TIMER_UNIT)
+
+    target = ledger.get("target_modules")
+    wait_reason = (
+        f"饼数不足 {MIN_MODULES_STOP_FLOOR}，自动切回攒饼守护（满 {target} 饼自动恢复刷牢）"
+        if type(target) is int
+        else f"饼数不足 {MIN_MODULES_STOP_FLOOR}，自动切回攒饼守护"
+    )
+    if update_loop_state:
+        _pause_mirror_loop(
+            wait_reason=wait_reason,
+            loop_state_path=loop_state_path,
+            loop_lock_path=loop_lock_path,
+        )
+    closed = close_managed_game() if close_game else False
+    return {
+        "switched": True,
+        "wait_reason": wait_reason,
+        "target_modules": target,
+        "modules": modules,
+        "closed_game": closed,
+    }
 
 
 def _record_failure(ledger: dict[str, Any], reason: str, ledger_path: Path = LEDGER_PATH) -> None:
@@ -245,18 +380,27 @@ def cmd_enable(args: argparse.Namespace) -> int:
     if is_en.returncode == 0 and is_en.stdout.strip() == "enabled":
         ledger["prev_daily_timer_enabled"] = True
         _systemctl_user("disable", "--now", DAILY_TIMER_UNIT)
+    auto_resume_arg = getattr(args, "auto_resume_mirror", None)
+    auto_resume = bool(ledger.get("auto_resume_mirror", False)) if auto_resume_arg is None else bool(auto_resume_arg)
+    target_modules = args.target_modules
     ledger.update(
         enabled=True,
         refill_tier=3,
         wake_margin=int(args.wake_margin),
         regen_sec_per_point=REGEN_SEC_PER_POINT,
-        target_modules=args.target_modules,
+        target_modules=target_modules,
+        auto_resume_mirror=auto_resume,
+        target_reached=False,
         consecutive_failures=0,
         enabled_at=time.time(),
         enabled_iso=_iso(time.time()),
     )
     save_ledger(ledger)
-    _pause_mirror_loop()
+    if auto_resume and type(target_modules) is int:
+        pause_reason = f"攒饼模式运行中（满 {target_modules} 饼自动恢复刷牢）"
+    else:
+        pause_reason = "攒饼模式运行中（3次换体+临满体压饼+压完即退）"
+    _pause_mirror_loop(wait_reason=pause_reason)
     unit_src = ROOT / "scripts" / "ops" / "systemd" / TIMER_UNIT
     user_dir = Path.home() / ".config" / "systemd" / "user"
     if unit_src.exists() and (user_dir / TIMER_UNIT).exists():
@@ -557,9 +701,10 @@ def cmd_tick(
         )
         save_ledger(ledger, ledger_path)
 
+        will_handoff = bool(target_reached and ledger.get("auto_resume_mirror"))
         closed = False
         kept_open = True
-        if (not args.keep_open) and (launched_by_us or args.force_close):
+        if (not args.keep_open) and (args.force_close or (launched_by_us and not will_handoff)):
             closed = close_managed_game()
             kept_open = not closed
 
@@ -578,9 +723,16 @@ def cmd_tick(
             "closed_game": closed,
             "kept_open": kept_open,
             "target_reached": target_reached,
+            "handed_off_to_mirror": False,
         }
-        _emit("STOCKPILE_RESULT " + json.dumps(result, ensure_ascii=False))
-        return 0
+
+    # Release loop.lock / runner.lock before handing off to mirror_loop to avoid deadlock.
+    if will_handoff:
+        handoff_info = handoff_to_mirror_loop(ledger, ledger_path=ledger_path)
+        result["handed_off_to_mirror"] = bool(handoff_info.get("handed_off"))
+        result["mirror_phase"] = handoff_info.get("mirror_phase")
+    _emit("STOCKPILE_RESULT " + json.dumps(result, ensure_ascii=False))
+    return 0
 
 
 def cmd_status(args: argparse.Namespace) -> int:
@@ -615,6 +767,12 @@ def main(argv: list[str] | None = None) -> int:
     p_en = sub.add_parser("enable", help="Enable stockpile guardian and hand off daily timer")
     p_en.add_argument("--wake-margin", type=int, default=DEFAULT_WAKE_MARGIN)
     p_en.add_argument("--target-modules", type=int, default=None)
+    p_en.add_argument(
+        "--auto-resume-mirror",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Automatically resume mirror_loop at target_modules and return to stockpile below 20",
+    )
 
     sub.add_parser("disable", help="Disable stockpile guardian and restore previous daily timer")
 

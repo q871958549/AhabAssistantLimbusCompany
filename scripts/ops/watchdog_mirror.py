@@ -44,7 +44,7 @@ RUNNER_ARGS = [
     "--mode", "endless_15f",
     "--team", "3",
     "--starlight-preset", "full_3",
-    "--min-modules", "10",
+    "--min-modules", "20",
     "--max-minutes", "210",
 ]
 

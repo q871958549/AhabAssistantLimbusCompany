@@ -339,7 +339,7 @@ def start_for_starlight(state, summary):
     farm = shlex.join([str(loop.wd.PY), "-u", str(loop.wd.RUNNER_SCRIPT),
                        "--mode", "farm_hard", "--team", str(team), "--starlight-preset", "value",
                        # Managed rotations always use the two dedicated full formations.
-                       "--min-modules", "10", "--max-minutes", "120", "--out-dir", str(run_dir)])
+                       "--min-modules", "20", "--max-minutes", "120", "--out-dir", str(run_dir)])
     # The chain reviews each finished farm and launches the next rotation or the 15F push.
     chain = shlex.join([str(loop.wd.PY), "-u", "-m", "scripts.ops.farm_chain", "--after", str(run_dir)])
     log_path = shlex.quote(str(run_dir) + ".log")
@@ -408,6 +408,18 @@ def follow(run_dir, stamp):
         summary = recovery.recheck_exit_balance(run_dir, original)
         controls = recovery.unassigned_hollow_stop(summary)
         frozen = recovery.frozen_hollow_stop(summary)
+        if summary.get("outcome") == "stopped_low_modules":
+            from scripts.ops import stamina_stockpile
+
+            sw = stamina_stockpile.enter_stockpile_from_low_modules(
+                modules=summary.get("modules_before"),
+                stamina_text=summary.get("stamina_after") or summary.get("stamina_before"),
+                reason="farm_chain:stopped_low_modules",
+                update_loop_state=True,
+            )
+            if sw.get("switched"):
+                _emit(f"[STOCKPILE_SWITCH] {sw['wait_reason']}")
+                return 0
         if (summary.get("outcome") in {"stopped_low_modules", "lobby_ocr_failed", "recovery_denied"}
                 or (summary.get("outcome") == "hollow_unverified" and not (controls or frozen))):
             _emit(f"保留现场 {run_dir.name} {summary.get('outcome')} {summary.get('error_detail') or ''}")
@@ -540,7 +552,7 @@ def follow(run_dir, stamp):
                         # A saved recovery selects its original profile from its receipt.
                         *resume_args,
                         "--min-modules",
-                        "10",
+                        "20",
                         "--max-minutes",
                         "120",
                         "--out-dir",

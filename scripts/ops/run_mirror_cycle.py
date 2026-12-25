@@ -1142,6 +1142,9 @@ def _attach_hollow_farm(mirror: Any, out_dir: Path, notes: list[dict]) -> None:
     mirror.farm_strategy = HollowFarm(lambda f: _run_ocr_on_image(image(f), quiet=False), record, capture)
 
 
+DEFAULT_MIN_MODULES = 20
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run one Mirror Dungeon cycle with module gate & telemetry.")
     parser.add_argument("--farm-gate-fd", type=int, help=argparse.SUPPRESS)
@@ -1162,7 +1165,7 @@ def main() -> int:
     probe.add_argument("--check-after-loss", type=Path, help="Require an empty farm entrance after a failed boss")
     probe.add_argument("--check-after-clear", type=Path, help="Recheck the 15F receipt and an empty entrance")
     probe.add_argument("--check-after-debit", type=Path, help="Reconcile a paid farm with a missing final receipt")
-    parser.add_argument("--min-modules", type=int, default=10)
+    parser.add_argument("--min-modules", type=int, default=DEFAULT_MIN_MODULES)
     parser.add_argument("--max-minutes", type=float, default=55.0)
     parser.add_argument("--display", help="Isolated X11 display (defaults to the managed game)")
     parser.add_argument(
@@ -1209,7 +1212,7 @@ def main() -> int:
         parser.error("Recovery resolves its own floor and requires a verified save")
     if args.team == 3 and (args.mode != "endless_15f" or args.starlight_preset != "full_3"):
         parser.error("第三编队推深仅用于十五层满增益，困五轮换仍使用 1 与 2")
-    args.min_modules = max(10, args.min_modules)
+    args.min_modules = max(DEFAULT_MIN_MODULES, args.min_modules)
     return _run_exclusively(args)
 
 

@@ -69,7 +69,7 @@ def test_starlight_denial_launches_other_team_farm(monkeypatch, tmp_path, latest
     assert words[words.index("--mode") + 1] == "farm_hard"
     assert words[words.index("--team") + 1] == str(expected_team)
     assert words[words.index("--starlight-preset") + 1] == "value"
-    assert words[words.index("--min-modules") + 1] == "10"
+    assert words[words.index("--min-modules") + 1] == "20"
     assert words[words.index("--max-minutes") + 1] == "120"
     out_dir = words[words.index("--out-dir") + 1]
     assert out_dir.startswith(str(tmp_path)) and "/farm_" in out_dir

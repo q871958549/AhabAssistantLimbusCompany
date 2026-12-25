@@ -545,3 +545,184 @@ def test_tick_defers_when_event_popup_nav_fails_for_user_game(monkeypatch, tmp_p
     assert ("close_game", True) not in events
     logged = _read_nav_events(tmp_path)
     assert logged and logged[-1]["page"] == "event_popup" and logged[-1]["nav_ok"] is False
+
+
+def test_tick_handoffs_to_mirror_loop_when_target_reached_with_auto_resume(monkeypatch, tmp_path: Path) -> None:
+    events, ledger_path, lock_path = _setup_tick_mocks(
+        monkeypatch,
+        tmp_path,
+        daily_status="complete",
+        games=[],
+        scene="lobby",
+        modules_before=95,
+        modules_after=101,
+        stamina_before=120,
+        stamina_after=0,
+    )
+    loop_state_path = tmp_path / "loop_state.json"
+    loop_lock_path = tmp_path / "loop.lock"
+    loop_state_path.write_text(
+        json.dumps(
+            {
+                "phase": "PAUSED",
+                "paused_phase": "STARTING",
+                "wait_reason": "攒饼模式运行中（满 100 饼自动恢复刷牢）",
+                "backoff_until": 999.0,
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    stamina_stockpile.save_ledger(
+        {
+            "enabled": True,
+            "wake_margin": 16,
+            "target_modules": 100,
+            "auto_resume_mirror": True,
+            "prev_daily_timer_enabled": True,
+        },
+        ledger_path,
+    )
+    sys_calls: list[tuple[str, ...]] = []
+    monkeypatch.setattr(
+        stamina_stockpile,
+        "_systemctl_user",
+        lambda *a, **_kw: (sys_calls.append(a) or SimpleNamespace(returncode=0, stdout="enabled\n")),
+    )
+    orig_handoff = stamina_stockpile.handoff_to_mirror_loop
+    monkeypatch.setattr(
+        stamina_stockpile,
+        "handoff_to_mirror_loop",
+        lambda ledger, **kw: orig_handoff(
+            ledger,
+            ledger_path=kw.get("ledger_path", ledger_path),
+            loop_state_path=loop_state_path,
+            loop_lock_path=loop_lock_path,
+        ),
+    )
+
+    args = SimpleNamespace(force=False, keep_open=False, force_close=False, no_page_nav=False)
+    rc = stamina_stockpile.cmd_tick(args, ledger_path=ledger_path, lock_path=lock_path)
+    assert rc == 0
+    assert ("close_game", True) not in events
+    assert ("disable", "--now", stamina_stockpile.TIMER_UNIT) in sys_calls
+    assert ("enable", "--now", stamina_stockpile.DAILY_TIMER_UNIT) in sys_calls
+
+    saved = stamina_stockpile.load_ledger(ledger_path)
+    assert saved["enabled"] is False
+    assert saved["target_reached"] is True
+    assert saved["target_modules"] == 100
+    assert saved["auto_resume_mirror"] is True
+    assert saved["last_handoff"] == "to_mirror_loop"
+
+    loop_after = json.loads(loop_state_path.read_text(encoding="utf-8"))
+    assert loop_after["phase"] == "STARTING"
+    assert "wait_reason" not in loop_after
+    assert "backoff_until" not in loop_after
+
+
+def test_tick_target_reached_without_auto_resume_closes_game_and_stays_in_stockpile(monkeypatch, tmp_path: Path) -> None:
+    events, ledger_path, lock_path = _setup_tick_mocks(
+        monkeypatch,
+        tmp_path,
+        daily_status="complete",
+        games=[],
+        scene="lobby",
+        modules_before=95,
+        modules_after=101,
+        stamina_before=120,
+        stamina_after=0,
+    )
+    stamina_stockpile.save_ledger(
+        {"enabled": True, "wake_margin": 16, "target_modules": 100, "auto_resume_mirror": False},
+        ledger_path,
+    )
+    handoff_called = []
+    monkeypatch.setattr(stamina_stockpile, "handoff_to_mirror_loop", lambda *a, **kw: handoff_called.append(True))
+
+    args = SimpleNamespace(force=False, keep_open=False, force_close=False, no_page_nav=False)
+    rc = stamina_stockpile.cmd_tick(args, ledger_path=ledger_path, lock_path=lock_path)
+    assert rc == 0
+    assert ("close_game", True) in events
+    assert handoff_called == []
+    saved = stamina_stockpile.load_ledger(ledger_path)
+    assert saved["enabled"] is True and saved["target_reached"] is True
+
+
+def test_enter_stockpile_from_low_modules_roundtrip_and_disabled_noop(monkeypatch, tmp_path: Path) -> None:
+    ledger_path = tmp_path / "stamina_ledger.json"
+    loop_state_path = tmp_path / "loop_state.json"
+    loop_lock_path = tmp_path / "loop.lock"
+    loop_state_path.write_text(json.dumps({"phase": "RUNNING"}), encoding="utf-8")
+
+    # Disabled auto_resume_mirror -> clean no-op
+    stamina_stockpile.save_ledger({"enabled": False, "auto_resume_mirror": False}, ledger_path)
+    noop = stamina_stockpile.enter_stockpile_from_low_modules(
+        modules=18,
+        stamina_text="24/136",
+        ledger_path=ledger_path,
+        loop_state_path=loop_state_path,
+        loop_lock_path=loop_lock_path,
+    )
+    assert noop == {"switched": False, "reason": "auto_cycle_disabled"}
+    assert json.loads(loop_state_path.read_text(encoding="utf-8"))["phase"] == "RUNNING"
+
+    # Enabled auto_resume_mirror -> switch back, pause without 星芒, update ledger & close game
+    stamina_stockpile.save_ledger(
+        {"enabled": False, "target_modules": 100, "auto_resume_mirror": True, "target_reached": True},
+        ledger_path,
+    )
+    sys_calls: list[tuple[str, ...]] = []
+    closed = []
+    monkeypatch.setattr(
+        stamina_stockpile,
+        "_systemctl_user",
+        lambda *a, **_kw: (sys_calls.append(a) or SimpleNamespace(returncode=0, stdout="enabled\n")),
+    )
+    monkeypatch.setattr(stamina_stockpile, "close_managed_game", lambda: (closed.append(True) or True))
+
+    res = stamina_stockpile.enter_stockpile_from_low_modules(
+        modules=18,
+        stamina_text="24/136",
+        reason="mirror_loop:stopped_low_modules",
+        ledger_path=ledger_path,
+        loop_state_path=loop_state_path,
+        loop_lock_path=loop_lock_path,
+    )
+    assert res["switched"] is True and res["closed_game"] is True
+    assert "星芒" not in res["wait_reason"]
+    assert "20" in res["wait_reason"] and "100" in res["wait_reason"]
+    assert ("disable", "--now", stamina_stockpile.DAILY_TIMER_UNIT) in sys_calls
+    assert ("enable", "--now", stamina_stockpile.TIMER_UNIT) in sys_calls
+    assert closed == [True]
+
+    saved = stamina_stockpile.load_ledger(ledger_path)
+    assert saved["enabled"] is True
+    assert saved["target_reached"] is False
+    assert saved["modules"] == 18
+    assert saved["stamina"] == 24 and saved["stamina_cap"] == 136
+    assert saved["prev_daily_timer_enabled"] is True
+
+    loop_after = json.loads(loop_state_path.read_text(encoding="utf-8"))
+    assert loop_after["phase"] == "PAUSED"
+    assert loop_after["paused_phase"] == "STARTING"
+    assert "星芒" not in loop_after["wait_reason"]
+
+
+def test_mirror_module_stop_floor_is_20_and_report_accepts_legacy_and_new() -> None:
+    import re
+    from pathlib import Path as _Path
+
+    root = _Path(__file__).resolve().parents[1]
+    from scripts.ops import watchdog_mirror
+
+    assert watchdog_mirror.RUNNER_ARGS[watchdog_mirror.RUNNER_ARGS.index("--min-modules") + 1] == "20"
+    assert "DEFAULT_MIN_MODULES = 20" in (root / "scripts/ops/run_mirror_cycle.py").read_text(encoding="utf-8")
+    fc_txt = (root / "scripts/ops/farm_chain.py").read_text(encoding="utf-8")
+    assert '"--min-modules", "10"' not in fc_txt and '"--min-modules", "20"' in fc_txt
+    mr_txt = (root / "scripts/ops/mirror_report.py").read_text(encoding="utf-8")
+    m = re.search(r'r"(\^\\\[PRE_CHECK\\\].*?min_modules=\\d\+\$)"', mr_txt)
+    assert m is not None
+    pat = re.compile(m.group(1), re.M)
+    assert pat.findall("[PRE_CHECK] modules=15 stamina=10/136 min_modules=10")
+    assert pat.findall("[PRE_CHECK] modules=25 stamina=10/136 min_modules=20")
