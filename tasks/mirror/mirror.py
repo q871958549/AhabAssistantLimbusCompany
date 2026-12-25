@@ -936,10 +936,13 @@ class Mirror:
             if retry() is False:
                 return False
             if auto.find_element("home/first_prompt_assets.png", model="clam",threshold=0.9):
-                if back_button := auto.click_element("home/back_assets.png", model="normal"):
-                    auto.mouse_click(back_button[0],back_button[1])
-                elif back_button := auto.click_element("home/back2_assets.png", model="normal"):
-                    auto.mouse_click(back_button[0], back_button[1])
+                from tasks.base.back_init_menu import safe_page_guard
+
+                if safe_page_guard(auto, None, "click_back_template"):
+                    if back_button := auto.click_element("home/back_assets.png", model="normal"):
+                        auto.mouse_click(back_button[0],back_button[1])
+                    elif back_button := auto.click_element("home/back2_assets.png", model="normal"):
+                        auto.mouse_click(back_button[0], back_button[1])
                 continue
             if auto.find_element("mirror/claim_reward/clear_assets.png"):
                 self.bequest_from_the_previous_game = True
@@ -1096,7 +1099,10 @@ class Mirror:
                 if auto.click_element("mirror/road_to_mir/resume_assets.png"):
                     auto.sleep(1.0)
                     continue
-                auto.key_press("esc")
+                from tasks.base.back_init_menu import safe_page_guard
+
+                if safe_page_guard(auto, None, "press_esc"):
+                    auto.key_press("esc")
                 auto.sleep(0.8)
                 continue
 
@@ -1513,10 +1519,13 @@ class Mirror:
                 continue
 
             if auto.find_element("home/first_prompt_assets.png", model="clam", threshold=0.9):
-                if back_button := auto.click_element("home/back_assets.png", model="normal"):
-                    auto.mouse_click(back_button[0], back_button[1])
-                elif back_button := auto.click_element("home/back2_assets.png", model="normal"):
-                    auto.mouse_click(back_button[0], back_button[1])
+                from tasks.base.back_init_menu import safe_page_guard
+
+                if safe_page_guard(auto, None, "click_back_template"):
+                    if back_button := auto.click_element("home/back_assets.png", model="normal"):
+                        auto.mouse_click(back_button[0], back_button[1])
+                    elif back_button := auto.click_element("home/back2_assets.png", model="normal"):
+                        auto.mouse_click(back_button[0], back_button[1])
                 continue
 
             # 防卡死：先排除详情抽屉遮挡（误点 Boss 本体弹出时 ESC 清理），再走常规兜底

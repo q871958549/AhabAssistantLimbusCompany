@@ -106,6 +106,13 @@ _EVENT_CLOSE_X_STEP = NavStep(
     reason="关闭活动签到弹窗右上角X",
 )
 
+_MIRROR_PAUSE_RETURN_STEP = NavStep(
+    kind="click_text",
+    target="返回玻璃",
+    region=(0.2, 0.4, 0.8, 0.85),
+    reason="镜牢暂停弹窗返回玻璃窗",
+)
+
 _SINNERS_TO_LOBBY_STEP = NavStep(
     kind="click_text",
     target="玻璃窗",
@@ -158,6 +165,70 @@ PAGES: dict[str, PageSpec] = {
         back_step=_EVENT_CLOSE_X_STEP,
         expected_next=("lobby",),
     ),
+    "mirror_pause_dialog": PageSpec(
+        name="mirror_pause_dialog",
+        require_groups=(
+            ("迷宫进度", "暂停探索", "要保存探索进度"),
+            ("返回玻璃", "返回主", "确认", "WINDOW"),
+        ),
+        back_step=_MIRROR_PAUSE_RETURN_STEP,
+        expected_next=("lobby",),
+    ),
+    "mirror_result": PageSpec(
+        name="mirror_result",
+        require_groups=(("探索结果", "探索完成", "探索报酬"),),
+        forbid_any=("玻璃窗",),
+        back_step=None,
+        expected_next=(),
+    ),
+    "mirror_reward": PageSpec(
+        name="mirror_reward",
+        require_groups=(("领取奖励", "奖励选择", "获得奖励"),),
+        forbid_any=("玻璃窗",),
+        back_step=None,
+        expected_next=(),
+    ),
+    "event_choice": PageSpec(
+        name="event_choice",
+        require_groups=(
+            ("判定", "优势", "极高", "极低", "事件选项"),
+            ("选择", "进行判定", "事件"),
+        ),
+        forbid_any=("理智值",),
+        back_step=None,
+        expected_next=(),
+    ),
+    "battle_detail_drawer": PageSpec(
+        name="battle_detail_drawer",
+        require_groups=(("攻击等级", "防御等级", "硬币威力", "技能信息"),),
+        forbid_any=("理智值",),
+        back_step=None,
+        expected_next=(),
+    ),
+    "mirror_map": PageSpec(
+        name="mirror_map",
+        require_groups=(
+            ("经费", "E.G.O饰品", "镜牢", "镜像迷宫"),
+            ("层", "商店", "休息点", "遭遇战", "星芒"),
+        ),
+        forbid_any=("已拥有", "理智值", "玻璃窗"),
+        back_step=None,
+        expected_next=(),
+    ),
+    "loading": PageSpec(
+        name="loading",
+        require_groups=(("LOADING", "正在加载", "连接中", "CONNECTING"),),
+        forbid_any=("玻璃窗",),
+        back_step=None,
+        expected_next=(),
+    ),
+    "title_screen": PageSpec(
+        name="title_screen",
+        require_groups=(("TOUCHTOSCREEN", "TAPTOSTART", "点击屏幕"),),
+        forbid_any=("玻璃窗",),
+        back_step=None,
+        expected_next=(),
+    ),
     "lobby": PageSpec(
         name="lobby",
         require_groups=(("玻璃窗",), ("驾驶席",)),
@@ -168,13 +239,103 @@ PAGES: dict[str, PageSpec] = {
 }
 
 _MATCH_ORDER: tuple[str, ...] = (
+    "mirror_pause_dialog",
+    "mirror_result",
+    "mirror_reward",
+    "event_choice",
+    "battle_detail_drawer",
     "identity_detail",
     "identity_list",
     "sinners",
     "reflectrial_menu",
     "mirror_menu",
+    "mirror_map",
+    "loading",
+    "title_screen",
     "lobby",
 )
+
+_BACK_TEMPLATE_ALLOWED: frozenset[str] = frozenset(
+    {"identity_detail", "identity_list", "reflectrial_menu", "mirror_menu", "unknown"}
+)
+_WINDOW_BLOCKED: frozenset[str] = frozenset(
+    {"danger", "battle", "event_popup", "event_choice", "mirror_map", "mirror_result", "mirror_reward"}
+)
+_TO_WINDOW_BLOCKED: frozenset[str] = frozenset(
+    {"lobby", "sinners", "identity_list", "identity_detail", "danger", "event_popup"}
+)
+_ESC_ALLOWED: frozenset[str] = frozenset({"battle_detail_drawer"})
+_RETURN_ACTION_NAMES: frozenset[str] = frozenset(
+    {"click_back_template", "click_window", "click_to_window", "click_event_close", "press_esc"}
+)
+
+
+@dataclass(frozen=True)
+class ReturnPlan:
+    """Action-safety decision produced after identifying the current page."""
+
+    page: str
+    matched: tuple[str, ...]
+    step: NavStep | None
+    allow_back_template: bool
+    allow_window: bool
+    allow_to_window: bool
+    allow_esc: bool
+    allow_event_close: bool
+    is_settings: bool = False
+    stop_reason: str | None = None
+
+
+def is_settings_overlay(texts: Sequence[str]) -> bool:
+    """Return True when OCR matches the game's settings overlay (safe to dismiss back)."""
+    norm_items = [normalize(t) for t in texts if normalize(t)]
+    if not norm_items:
+        return False
+    if _find_anchor(norm_items, "退出游戏") or _find_anchor(norm_items, "PC快捷键"):
+        return True
+    return all(_find_anchor(norm_items, kw) for kw in ("画面", "声音", "游戏"))
+
+
+def is_return_action_allowed(page: str, action: str, *, is_settings: bool = False) -> bool:
+    """Whitelist gate checking whether a return action is safe on the classified page."""
+    if action not in _RETURN_ACTION_NAMES:
+        return False
+    if action == "click_back_template":
+        return page in _BACK_TEMPLATE_ALLOWED
+    if action == "click_window":
+        return page not in _WINDOW_BLOCKED
+    if action == "click_to_window":
+        return page not in _TO_WINDOW_BLOCKED
+    if action == "click_event_close":
+        return page == "event_popup"
+    if action == "press_esc":
+        return page in _ESC_ALLOWED or (page == "danger" and is_settings)
+    return False
+
+
+def plan_return_action(texts: Sequence[str]) -> ReturnPlan:
+    """Classify the frame and compute allowed return actions before touching the UI."""
+    match = classify_page(texts)
+    page = match.name
+    settings_flag = is_settings_overlay(texts) if page == "danger" else False
+    step = next_return_step(page)
+    stop_reason: str | None = None
+    if page == "danger" and not settings_flag:
+        stop_reason = f"danger:{','.join(match.matched)}"
+    elif page in ("battle", "mirror_result", "mirror_reward", "event_choice"):
+        stop_reason = page
+    return ReturnPlan(
+        page=page,
+        matched=match.matched,
+        step=step,
+        allow_back_template=is_return_action_allowed(page, "click_back_template", is_settings=settings_flag),
+        allow_window=is_return_action_allowed(page, "click_window", is_settings=settings_flag),
+        allow_to_window=is_return_action_allowed(page, "click_to_window", is_settings=settings_flag),
+        allow_esc=is_return_action_allowed(page, "press_esc", is_settings=settings_flag),
+        allow_event_close=is_return_action_allowed(page, "click_event_close", is_settings=settings_flag),
+        is_settings=settings_flag,
+        stop_reason=stop_reason,
+    )
 
 
 def _find_anchor(norm_items: Sequence[str], anchor: str) -> bool:

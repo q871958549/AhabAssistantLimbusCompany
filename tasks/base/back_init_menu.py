@@ -6,6 +6,7 @@ from module.automation import auto
 from module.config import cfg as cfg  # Shared display settings exposed by this module.
 from module.decorator.decorator import begin_and_finish_time_log
 from module.logger import log
+from module.navigation import ReturnPlan, is_return_action_allowed, plan_return_action
 from module.ocr import ocr
 from module.platform_compat import get_isolated_x11_display
 from tasks.base import update_model_for_retry
@@ -14,6 +15,65 @@ from tasks.event import event_handling
 from tasks.mirror.reward_card import get_reward_card
 
 LOOP_COUNT = 30
+
+
+def _is_real_image(shot) -> bool:
+    if shot is None:
+        return False
+    if hasattr(shot, "convert") and hasattr(shot, "size"):
+        return True
+    return bool(hasattr(shot, "shape") and getattr(shot, "ndim", 0) >= 2 and getattr(shot, "size", 0) > 0)
+
+
+def _observe_page_plan(auto_obj=None, ocr_obj=None) -> ReturnPlan | None:
+    """Classify the current screenshot before any return click or Escape key."""
+    target_auto = auto if auto_obj is None else auto_obj
+    target_ocr = ocr if ocr_obj is None else ocr_obj
+    shot = getattr(target_auto, "screenshot", None)
+    if not _is_real_image(shot) or target_ocr is None:
+        return None
+    try:
+        arr = np.asarray(shot.convert("RGB") if hasattr(shot, "convert") else shot)
+        if arr.ndim < 2 or arr.size == 0:
+            return None
+        res = target_ocr.run(arr)
+        raw_txts = getattr(res, "txts", None)
+        if raw_txts is None:
+            return None
+        texts = [str(t).strip() for t in raw_txts if str(t).strip()]
+    except Exception:
+        return None
+    if not texts:
+        return None
+    return plan_return_action(texts)
+
+
+def safe_page_guard(auto_obj, ocr_obj, action: str) -> bool:
+    """Return False when OCR confirms `action` is unsafe on the current page."""
+    plan = _observe_page_plan(auto_obj, ocr_obj)
+    if plan is None:
+        return True
+    allowed = is_return_action_allowed(plan.page, action, is_settings=plan.is_settings)
+    if not allowed:
+        log.warning(f"[PageNavGuard] skip {action} on page={plan.page} matched={plan.matched}")
+    return allowed
+
+
+def _click_template_in_region(target: str, region: tuple[float, float, float, float]) -> bool:
+    pos = auto.find_element(target, take_screenshot=False)
+    shot = getattr(auto, "screenshot", None)
+    if not pos or len(pos) < 2 or not _is_real_image(shot):
+        return False
+    if hasattr(shot, "shape") and getattr(shot, "ndim", 0) >= 2:
+        height, width = int(shot.shape[0]), int(shot.shape[1])
+    else:
+        width, height = shot.size
+    px, py = int(pos[0]), int(pos[1])
+    x0, y0, x1, y1 = region
+    if not (x0 * width <= px <= x1 * width and y0 * height <= py <= y1 * height):
+        return False
+    auto.mouse_click(px, py)
+    return True
 
 
 def _mirror_save_button(shot) -> tuple[int, int] | None:
@@ -300,7 +360,34 @@ def back_init_menu(*, allow_restart: bool = True, preserve_mirror_checks: bool =
             log.info("[BackInitMenu] 选项已经出现，交回镜牢事件处理")
             return False
 
-        if auto.find_element("home/window_assets.png"):
+        page_plan = _observe_page_plan(auto, ocr)
+        if page_plan is not None:
+            if page_plan.page == "lobby":
+                log.info("[PageNavGuard] 已确认大厅，直接完成返回")
+                return True
+            if page_plan.page == "danger" and not page_plan.is_settings:
+                log.warning(f"[PageNavGuard] 检测到危险弹窗 {page_plan.matched}，停止自动返回")
+                return False
+            if page_plan.page == "event_popup":
+                if _click_template_in_region("home/event_close_x_assets.png", (0.8, 0.1, 0.98, 0.35)):
+                    auto.sleep(0.8)
+                    continue
+                log.warning("[PageNavGuard] 检测到活动签到弹窗但未命中右上角X，停止以免误点")
+                return False
+            if page_plan.page == "sinners":
+                if auto.find_element("home/window_assets.png") and auto.click_element("home/window_assets.png"):
+                    auto.sleep(0.6)
+                    continue
+                log.warning("[PageNavGuard] 罪人页未找到底栏玻璃窗，跳过误点与ESC")
+                continue
+            if page_plan.page == "identity_list":
+                if _click_template_in_region("home/back_list_assets.png", (0.0, 0.0, 0.25, 0.2)):
+                    auto.sleep(0.6)
+                    continue
+                log.warning("[PageNavGuard] 全人格列表页未命中专用返回按钮，跳过ESC")
+                continue
+
+        if (page_plan is None or page_plan.allow_window) and auto.find_element("home/window_assets.png"):
             if _dismiss_settings_menu_ocr(getattr(auto, "screenshot", None)):
                 continue
             if auto.click_element("home/window_assets.png") and auto.find_element("home/mail_assets.png", model="normal"):
@@ -337,7 +424,9 @@ def back_init_menu(*, allow_restart: bool = True, preserve_mirror_checks: bool =
             loop_count = LOOP_COUNT
             continue
 
-        if auto.click_element("mirror/road_in_mir/to_window_assets.png", threshold=0.75):
+        if (page_plan is None or page_plan.allow_to_window) and auto.click_element(
+            "mirror/road_in_mir/to_window_assets.png", threshold=0.75
+        ):
             save_requested = True
             continue
         if loop_count % 3 == 0 and getattr(auto, "screenshot", None) is not None:
@@ -410,8 +499,12 @@ def back_init_menu(*, allow_restart: bool = True, preserve_mirror_checks: bool =
             continue
 
         # 左上角有后退键
-        if auto.click_element("home/back_assets.png") or auto.click_element("home/back2_assets.png"):
+        if (page_plan is None or page_plan.allow_back_template) and (
+            auto.click_element("home/back_assets.png") or auto.click_element("home/back2_assets.png")
+        ):
             continue
+        if page_plan is not None and not page_plan.allow_back_template:
+            log.debug(f"[PageNavGuard] skip click_back_template on page={page_plan.page}")
 
         # Lobby recovery has no authority to abandon a mirror battle.
         if preserve_mirror_checks and auto.find_element("battle/setting_assets.png"):
@@ -458,6 +551,12 @@ def back_init_menu(*, allow_restart: bool = True, preserve_mirror_checks: bool =
                 if not auto.find_element("event/skip_assets.png", threshold=.81, model="clam"):
                     break
             else:
-                auto.key_press("esc")
+                if page_plan is None or page_plan.allow_esc:
+                    auto.key_press("esc")
+                else:
+                    log.warning(f"[PageNavGuard] skip press_esc on page={page_plan.page}")
             continue
-        auto.key_press("esc")
+        if page_plan is None or page_plan.allow_esc:
+            auto.key_press("esc")
+        else:
+            log.warning(f"[PageNavGuard] skip press_esc on page={page_plan.page}")

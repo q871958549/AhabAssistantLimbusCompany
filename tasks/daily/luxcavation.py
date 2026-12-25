@@ -514,7 +514,10 @@ def EXP_luxcavation(combat_count: int = 1):
             )
             and not auto.find_element("luxcavation/exp_enter.png", threshold=0.85)
         ):
-            auto.key_press("esc")
+            from tasks.base.back_init_menu import safe_page_guard
+
+            if safe_page_guard(auto, None, "press_esc"):
+                auto.key_press("esc")
             continue
         if auto.find_element("luxcavation/exp_enter.png", threshold=0.85, take_screenshot=True):
             if level := auto.find_element("luxcavation/exp_enter.png", find_type="image_with_multiple_targets"):
@@ -607,7 +610,10 @@ def thread_luxcavation(combat_count: int = 1):
             and not auto.find_element("luxcavation/thread_enter_up80_assets.png")
             and not auto.find_element("luxcavation/thread_consume.png")
         ):
-            auto.key_press("esc")
+            from tasks.base.back_init_menu import safe_page_guard
+
+            if safe_page_guard(auto, None, "press_esc"):
+                auto.key_press("esc")
             continue
 
         scale = cfg.set_win_size / 1440

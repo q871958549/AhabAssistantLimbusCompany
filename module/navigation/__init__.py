@@ -7,9 +7,13 @@ from .page_graph import (
     NavStep,
     PageMatch,
     PageSpec,
+    ReturnPlan,
     classify_page,
+    is_return_action_allowed,
+    is_settings_overlay,
     next_return_step,
     normalize,
+    plan_return_action,
 )
 
 __all__ = [
@@ -19,8 +23,12 @@ __all__ = [
     "PAGES",
     "PageMatch",
     "PageSpec",
+    "ReturnPlan",
     "classify_page",
+    "is_return_action_allowed",
+    "is_settings_overlay",
     "next_return_step",
     "normalize",
+    "plan_return_action",
     "return_to_lobby",
 ]

@@ -11,8 +11,11 @@ from module.navigation import (
     PAGES,
     NavStep,
     classify_page,
+    is_return_action_allowed,
+    is_settings_overlay,
     next_return_step,
     normalize,
+    plan_return_action,
     return_to_lobby,
 )
 
@@ -148,6 +151,50 @@ def test_attendance_event_popup_overrides_lobby() -> None:
     assert step is not None
     assert step.kind == "click_template"
     assert step.target == "home/event_close_x_assets.png"
+
+
+@pytest.mark.parametrize(
+    ("texts", "expected"),
+    [
+        (["迷宫进度", "暂停探索", "返回玻璃窗"], "mirror_pause_dialog"),
+        (["探索完成", "探索结果"], "mirror_result"),
+        (["领取奖励", "奖励选择"], "mirror_reward"),
+        (["事件选项", "判定", "优势", "选择"], "event_choice"),
+        (["攻击等级", "防御等级", "硬币威力"], "battle_detail_drawer"),
+        (["经费", "E.G.O饰品", "商店", "3层"], "mirror_map"),
+        (["LOADING", "连接中"], "loading"),
+        (["TOUCH TO SCREEN"], "title_screen"),
+    ],
+)
+def test_classify_extended_return_pages(texts: list[str], expected: str) -> None:
+    assert classify_page(texts).name == expected
+
+
+def test_action_whitelist_and_settings_distinction() -> None:
+    assert is_settings_overlay(SETTINGS_SAMPLE) is True
+    assert is_settings_overlay([*LOBBY_SAMPLE, "购买"]) is False
+
+    settings_plan = plan_return_action(SETTINGS_SAMPLE)
+    assert settings_plan.page == "danger"
+    assert settings_plan.is_settings is True
+    assert settings_plan.allow_esc is True
+    assert settings_plan.allow_back_template is False
+
+    purchase_plan = plan_return_action([*LOBBY_SAMPLE, "消耗狂气", "购买"])
+    assert purchase_plan.page == "danger"
+    assert purchase_plan.is_settings is False
+    assert purchase_plan.allow_esc is False
+    assert purchase_plan.allow_window is False
+    assert purchase_plan.stop_reason is not None
+
+    for protected in ("lobby", "sinners", "event_popup", "event_choice", "mirror_result", "mirror_reward", "battle"):
+        assert is_return_action_allowed(protected, "press_esc") is False
+        assert is_return_action_allowed(protected, "click_back_template") is False
+
+    assert is_return_action_allowed("event_popup", "click_event_close") is True
+    assert is_return_action_allowed("lobby", "click_event_close") is False
+    assert is_return_action_allowed("identity_list", "click_back_template") is True
+    assert is_return_action_allowed("battle_detail_drawer", "press_esc") is True
 
 
 def test_lobby_with_exit_dialog_is_danger() -> None:

@@ -645,6 +645,29 @@ def _ensure_in_lobby() -> bool:
         if auto.take_screenshot() is None:
             return False
         if _has_overlay():
+            from tasks.base.back_init_menu import safe_page_guard
+
+            if not safe_page_guard(auto, None, "press_esc"):
+                from module.navigation import plan_return_action
+                from module.ocr.ocr import OCR
+
+                try:
+                    import numpy as np
+
+                    shot = getattr(auto, "screenshot", None)
+                    res = OCR().run(np.asarray(shot.convert("RGB") if hasattr(shot, "convert") else shot))
+                    txts = [str(t).strip() for t in (getattr(res, "txts", None) or ()) if str(t).strip()]
+                    pplan = plan_return_action(txts)
+                    if pplan.page == "lobby":
+                        return True
+                    if pplan.page == "event_popup":
+                        from scripts.ops import page_nav
+
+                        nav = page_nav.run_return_to_lobby(getattr(auto, "display", None))
+                        return bool(nav.ok)
+                except Exception:
+                    pass
+                return False
             auto.input_handler.key_press("escape")
             time.sleep(0.5)
             if auto.take_screenshot() is None or _has_overlay():
