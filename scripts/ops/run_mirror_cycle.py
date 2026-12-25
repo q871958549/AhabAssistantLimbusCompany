@@ -355,6 +355,12 @@ def _finalize_policy_and_postmortem(out_dir: Path, args: argparse.Namespace, m: 
             )
     except Exception as exc:
         logging.warning("策略门禁记录/评估失败（已忽略）: %s", exc)
+    try:
+        from scripts.ops.run_metrics import record_and_refresh
+
+        record_and_refresh(out_dir)
+    except Exception as exc:
+        logging.warning("对局关键指标记录/趋势图更新失败（已忽略）: %s", exc)
     if getattr(args, "postmortem", True):
         _spawn_postmortem(out_dir)
 

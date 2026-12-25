@@ -1604,6 +1604,12 @@ def record_settlement(run: str, offer: Path, received: Path, *, preview: bool = 
             if not preview:
                 state.update(manual_settlement=receipt, paused_phase="HANDOFF")
                 save_state(state)
+                try:
+                    from scripts.ops.run_metrics import record_and_refresh
+
+                    record_and_refresh(run_dir)
+                except Exception as exc:
+                    log(f"指标账本/趋势图更新失败（已忽略）: {exc}")
             sys.stdout.write(json.dumps({"preview": preview, "phase": "PAUSED", "outcome": "forfeited",
                                          "receipt": receipt}, ensure_ascii=False) + "\n")
             return 0

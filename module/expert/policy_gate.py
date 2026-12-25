@@ -1159,6 +1159,9 @@ class PolicyGate:
         with self._locked():
             state = self._ensure_baseline_locked()
             used_version = int(version) if version is not None else int(state["current_version"])
+            from module.expert.run_metrics import extract_ego_waste
+
+            ego = extract_ego_waste(summary)
             row: dict[str, Any] = {
                 "event": "run",
                 "version": used_version,
@@ -1174,6 +1177,9 @@ class PolicyGate:
                 "hopeless_aborts": max(0, int(hopeless_raw or 0)),
                 "elapsed_sec": round(float(summary.get("elapsed_sec") or 0.0), 2),
                 "net_starlight": net_starlight,
+                "ego_casts": int(ego.get("ego_casts") or 0),
+                "ego_waste_count": int(ego.get("ego_waste_count") or 0),
+                "ego_waste_rate": float(ego.get("ego_waste_rate") or 0.0),
             }
             if row["mode"] == "endless_15f" and summary.get("opening_run"):
                 opening = summary["opening_run"]
