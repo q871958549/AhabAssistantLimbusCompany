@@ -59,6 +59,7 @@ Real-time battle stays deterministic; the local model only coaches between runs 
 - Rust unit tests: `cd rust && cargo test --workspace --exclude aalc-py`
 - Rebuild PyO3 extension (`module/expert/aalc_core.so`): `.venv/bin/python scripts/build_rust_core.py`
 - Offline replay suite: `.venv/bin/python -m module.expert.replay_harness`
+- Historical replay gate: `.venv/bin/python -m scripts.ops.replay_gate check`
 - Dry-run frame overlay calibration: `.venv/bin/python -m module.expert.calibration --dryrun`
 - Digest large logs before reading: `aalc-triage <log_or_dir>`
 

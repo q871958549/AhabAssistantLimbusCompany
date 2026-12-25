@@ -551,9 +551,12 @@ class SelfAuditWatchdog:
             self.memory["needs_shop_revive"] = True
             self.memory["combat_escalation_level"] = int(self.memory.get("combat_escalation_level", 0)) + casualties
             if pack_name and allow_pack_penalty:
-                overrides = self.memory.setdefault("pack_danger_overrides", {})
-                cur = float(overrides.get(pack_name, 0.0))
-                overrides[pack_name] = min(40.0, cur + 8.0 * casualties)
+                from module.expert.replay_gate import load_safe_pack_tokens, matches_safe_pack
+
+                if not matches_safe_pack(pack_name, load_safe_pack_tokens()):
+                    overrides = self.memory.setdefault("pack_danger_overrides", {})
+                    cur = float(overrides.get(pack_name, 0.0))
+                    overrides[pack_name] = min(40.0, cur + 8.0 * casualties)
 
         ev = self._record_anomaly(
             AnomalyEvent(
@@ -697,6 +700,7 @@ class SelfAuditWatchdog:
                 notes.append(f"combat_escalation_floor:{cur_floor}->{new_floor}")
 
         if changed:
+            params["proactive_heal_hp_threshold"] = max(35, min(85, int(params.get("proactive_heal_hp_threshold", 55))))
             self.memory["tactical_params"] = params
             save_learned_memory(self.memory, self.memory_path)
             log.info(f"[SelfAudit] 闭环自调优生效: {', '.join(notes)}")
@@ -781,13 +785,18 @@ class SelfAuditWatchdog:
         elif bad_clashes > 0:
             root_cause = "unmitigated_clash_under_extreme"
             # 已在 ExtremeBattle 内运行的拼点告警不再反向拉低更低楼层的接管门槛，避免越卡越降级死循环
-            if pack_name and (pack_base_danger is None or pack_base_danger > 12.0):
+            from module.expert.replay_gate import load_safe_pack_tokens, matches_safe_pack
+
+            is_safe_pack = (pack_base_danger is not None and pack_base_danger <= 12.0) or (
+                bool(pack_name) and matches_safe_pack(pack_name, load_safe_pack_tokens())
+            )
+            if pack_name and not is_safe_pack:
                 overrides = self.memory.setdefault("pack_danger_overrides", {})
                 cur_ov = float(overrides.get(pack_name, 0.0))
                 next_ov = min(40.0, cur_ov + 6.0)
                 overrides[pack_name] = next_ov
                 actions_taken.append(f"pack_danger_overrides[{pack_name}]:{cur_ov}->{next_ov}")
-            elif pack_base_danger is not None and pack_base_danger <= 12.0:
+            elif is_safe_pack:
                 actions_taken.append("skip_safe_pack_penalty")
             if casualties > 0:
                 self.memory["needs_shop_revive"] = True
@@ -994,6 +1003,7 @@ class SelfAuditWatchdog:
             suite_path=suite_path or DEFAULT_SUITE_PATH,
             kb_path=kb_path or DEFAULT_KB_PATH,
             candidate_memory=candidate,
+            baseline_memory=self.memory,
         )
         if res["passed"]:
             self.memory = candidate

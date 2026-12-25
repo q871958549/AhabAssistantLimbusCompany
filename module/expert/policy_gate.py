@@ -298,9 +298,10 @@ def _default_replay_gate(
     baseline_memory: dict[str, Any] | None = None,
     timeout: float = DEFAULT_REPLAY_TIMEOUT_SEC,
 ) -> dict[str, Any]:
-    """默认离线门禁：校验目标路径候选记忆不变式并运行 `.venv/bin/python -m module.expert.replay_harness`。"""
-    target_memory = load_learned_memory(memory_path) if memory_path.is_file() else candidate_memory
-    violations = _check_candidate_invariants(target_memory, baseline_memory=baseline_memory)
+    """默认离线门禁：在临时隔离文件上校验候选记忆不变式并运行四层历史回放门禁（绝不提前改写 live 文件）。"""
+    import tempfile
+
+    violations = _check_candidate_invariants(candidate_memory, baseline_memory=baseline_memory)
     if violations:
         return {
             "passed": False,
@@ -308,40 +309,84 @@ def _default_replay_gate(
             "violations": violations,
             "reason": "; ".join(violations[:4]),
             "memory_path": str(memory_path),
+            "mutated_live_before_gate": False,
         }
 
     venv_py = REPO_ROOT / ".venv" / "bin" / "python"
     python_bin = str(venv_py) if venv_py.is_file() else sys.executable
-    env = os.environ.copy()
-    env["AALC_LEARNED_MEMORY_PATH"] = str(memory_path)
-    try:
-        proc = subprocess.run(
-            [python_bin, "-m", "module.expert.replay_harness"],
-            cwd=str(REPO_ROOT),
-            env=env,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=max(5.0, float(timeout)),
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return {
-            "passed": False,
-            "returncode": -1,
-            "violations": [f"replay_harness 执行失败: {exc}"],
-            "reason": str(exc),
-            "memory_path": str(memory_path),
-        }
+    with tempfile.TemporaryDirectory(prefix="aalc_policy_gate_") as tmp_dir_str:
+        tmp_dir = Path(tmp_dir_str)
+        cand_path = tmp_dir / "candidate.json"
+        cand_path.write_text(json.dumps(candidate_memory, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        env = os.environ.copy()
+        env["AALC_LEARNED_MEMORY_PATH"] = str(cand_path)
+        if baseline_memory is not None:
+            base_path = tmp_dir / "baseline.json"
+            base_path.write_text(json.dumps(baseline_memory, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            env["AALC_BASELINE_MEMORY_PATH"] = str(base_path)
+        try:
+            proc = subprocess.run(
+                [python_bin, "-m", "module.expert.replay_harness", "--json"],
+                cwd=str(REPO_ROOT),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=max(5.0, float(timeout)),
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return {
+                "passed": False,
+                "returncode": -1,
+                "violations": [f"replay_harness 执行失败: {exc}"],
+                "reason": str(exc),
+                "memory_path": str(memory_path),
+                "mutated_live_before_gate": False,
+            }
 
-    passed = proc.returncode == 0
-    return {
+    parsed: dict[str, Any] | None = None
+    raw_out = (proc.stdout or "").strip()
+    if raw_out.startswith("{"):
+        try:
+            obj = json.loads(raw_out)
+            if isinstance(obj, dict):
+                parsed = obj
+        except ValueError:
+            parsed = None
+
+    passed = proc.returncode == 0 and (parsed is None or bool(parsed.get("passed", False)))
+    result: dict[str, Any] = {
         "passed": passed,
         "returncode": proc.returncode,
-        "violations": [] if passed else [f"replay_harness 返回退出码 {proc.returncode}"],
+        "violations": (
+            list(parsed.get("violations") or [])
+            if parsed is not None
+            else ([] if passed else [f"replay_harness 返回退出码 {proc.returncode}"])
+        ),
         "output_tail": (proc.stdout or proc.stderr or "").strip()[-400:],
         "memory_path": str(memory_path),
+        "mutated_live_before_gate": False,
     }
+    if parsed is not None:
+        for key in (
+            "corpus_hash",
+            "cases_evaluated",
+            "rust_passed",
+            "rust_total",
+            "macro_cases",
+            "macro_changed",
+            "fatal_picks_introduced",
+            "danger_regression",
+            "trial_cases",
+            "lethal_trial_picks_introduced",
+            "tactics_cases",
+            "ego_waste_violations",
+            "rescue_misses",
+        ):
+            if key in parsed:
+                result[key] = parsed[key]
+    return result
 
 
 def _filter_proposal_overrides(
@@ -433,9 +478,9 @@ def _filter_proposal_overrides(
     return filtered, dropped, had_raw_overrides, surviving_count
 
 
-def _merge_clamped_overrides(memory_path: Path, proposal: dict[str, Any]) -> dict[str, Any]:
-    """按 [0, 60]（生存向苦难 <= 25）与单次 |delta| <= 15 钳位并直接覆写权重。"""
-    mem = load_learned_memory(memory_path)
+def _compute_clamped_overrides(base_memory: dict[str, Any], proposal: dict[str, Any]) -> dict[str, Any]:
+    """在内存副本上按 [0, 60]（生存向苦难 <= 25）与单次 |delta| <= 15 钳位合并权重（不改写磁盘）。"""
+    mem = json.loads(json.dumps(base_memory, ensure_ascii=False))
     for field_name in ("pack_danger_overrides", "trial_keyword_overrides"):
         raw_map = proposal.get(field_name)
         if not isinstance(raw_map, dict):
@@ -467,6 +512,12 @@ def _merge_clamped_overrides(memory_path: Path, proposal: dict[str, Any]) -> dic
             )
             bounded = max(OVERRIDE_MIN, min(upper, cur_val + delta))
             target[clean_key] = round(bounded, 2)
+    return mem
+
+
+def _merge_clamped_overrides(memory_path: Path, proposal: dict[str, Any]) -> dict[str, Any]:
+    """按 [0, 60]（生存向苦难 <= 25）与单次 |delta| <= 15 钳位并直接覆写权重。"""
+    mem = _compute_clamped_overrides(load_learned_memory(memory_path), proposal)
     save_learned_memory(mem, memory_path)
     return mem
 
@@ -804,8 +855,6 @@ class PolicyGate:
                         "gate": None,
                     }
 
-            had_memory_file = self.memory_path.is_file()
-            pre_bytes = self.memory_path.read_bytes() if had_memory_file else None
             pre_memory = load_learned_memory(self.memory_path)
 
             filtered_proposal, dropped_keys, had_raw_overrides, surviving_count = _filter_proposal_overrides(
@@ -843,27 +892,34 @@ class PolicyGate:
                 return self._noop_apply(prop_path, pre_version, proposal, dropped_keys)
 
             try:
-                merged_mem = _merge_clamped_overrides(self.memory_path, filtered_proposal)
-                candidate_memory = load_learned_memory(self.memory_path)
+                candidate_memory = _compute_clamped_overrides(pre_memory, filtered_proposal)
                 if (
                     candidate_memory.get("pack_danger_overrides") == pre_memory.get("pack_danger_overrides")
                     and candidate_memory.get("trial_keyword_overrides") == pre_memory.get("trial_keyword_overrides")
                 ):
-                    if had_memory_file and pre_bytes is not None:
-                        self.memory_path.write_bytes(pre_bytes)
-                    elif not had_memory_file:
-                        self.memory_path.unlink(missing_ok=True)
                     return self._noop_apply(prop_path, pre_version, proposal, dropped_keys)
                 gate_res = self._run_replay_gate(candidate_memory, baseline_memory=pre_memory)
             except Exception as exc:
-                if had_memory_file and pre_bytes is not None:
-                    self.memory_path.write_bytes(pre_bytes)
-                elif not had_memory_file:
-                    self.memory_path.unlink(missing_ok=True)
-                gate_res = {"passed": False, "violations": [str(exc)], "reason": str(exc)}
-                merged_mem = {}
+                gate_res = {"passed": False, "violations": [str(exc)], "reason": str(exc), "mutated_live_before_gate": False}
+                candidate_memory = {}
+
+            replay_summary = {
+                k: gate_res[k]
+                for k in (
+                    "passed",
+                    "corpus_hash",
+                    "cases_evaluated",
+                    "macro_changed",
+                    "fatal_picks_introduced",
+                    "danger_regression",
+                    "ego_waste_violations",
+                    "rescue_misses",
+                )
+                if k in gate_res
+            }
 
             if gate_res.get("passed"):
+                save_learned_memory(candidate_memory, self.memory_path)
                 new_version = int(state["next_version"])
                 state["next_version"] = new_version + 1
                 state["current_version"] = new_version
@@ -880,10 +936,11 @@ class PolicyGate:
                         "previous_version": pre_version,
                         "snapshot": snap_path.name,
                         "run_id": proposal.get("run_id"),
-                        "pack_danger_overrides": merged_mem.get("pack_danger_overrides", {}),
-                        "trial_keyword_overrides": merged_mem.get("trial_keyword_overrides", {}),
+                        "pack_danger_overrides": candidate_memory.get("pack_danger_overrides", {}),
+                        "trial_keyword_overrides": candidate_memory.get("trial_keyword_overrides", {}),
                         "dropped_keys": dropped_keys,
                         "proposal_dest": dest,
+                        "replay_report": replay_summary,
                     }
                 )
                 return {
@@ -896,11 +953,7 @@ class PolicyGate:
                     "gate": gate_res,
                 }
 
-            if had_memory_file and pre_bytes is not None:
-                self.memory_path.write_bytes(pre_bytes)
-            elif not had_memory_file:
-                self.memory_path.unlink(missing_ok=True)
-
+            # 门禁未通过：live memory_path 全程未被修改，直接归档拒绝记录
             dest = self._move_proposal_file(prop_path, accepted=False)
             self._append_ledger(
                 {
@@ -910,6 +963,7 @@ class PolicyGate:
                     "violations": gate_res.get("violations", []),
                     "dropped_keys": dropped_keys,
                     "proposal_dest": dest,
+                    "replay_report": replay_summary,
                 }
             )
             return {
@@ -980,8 +1034,6 @@ class PolicyGate:
         with self._locked():
             state = self._ensure_baseline_locked()
             pre_version = int(state["current_version"])
-            had_memory_file = self.memory_path.is_file()
-            pre_bytes = self.memory_path.read_bytes() if had_memory_file else None
             pre_memory = load_learned_memory(self.memory_path)
             safe_tokens = _load_safe_pack_tokens(DEFAULT_KB_PATH)
             known_packs, json_tokens = _load_known_pack_names(DEFAULT_KB_PATH, game_kb_path)
@@ -1051,22 +1103,18 @@ class PolicyGate:
                 }
 
             try:
-                save_learned_memory(candidate, self.memory_path)
                 gate_res = self._run_replay_gate(candidate, baseline_memory=pre_memory)
             except Exception as exc:
-                if had_memory_file and pre_bytes is not None:
-                    self.memory_path.write_bytes(pre_bytes)
-                elif not had_memory_file:
-                    self.memory_path.unlink(missing_ok=True)
                 return {
                     "accepted": False,
                     "version": pre_version,
                     "dropped_keys": dropped,
                     "merged_keys": merged_dups,
-                    "gate": {"passed": False, "violations": [str(exc)]},
+                    "gate": {"passed": False, "violations": [str(exc)], "mutated_live_before_gate": False},
                 }
 
             if gate_res.get("passed"):
+                save_learned_memory(candidate, self.memory_path)
                 new_version = int(state["next_version"])
                 state["next_version"] = new_version + 1
                 state["current_version"] = new_version
@@ -1085,6 +1133,11 @@ class PolicyGate:
                         "packs_after": len(candidate.get("pack_danger_overrides") or {}),
                         "dropped_keys": dropped,
                         "merged_keys": merged_dups,
+                        "replay_report": {
+                            k: gate_res[k]
+                            for k in ("passed", "corpus_hash", "cases_evaluated", "macro_changed")
+                            if k in gate_res
+                        },
                     }
                 )
                 return {
@@ -1099,10 +1152,6 @@ class PolicyGate:
                     "gate": gate_res,
                 }
 
-            if had_memory_file and pre_bytes is not None:
-                self.memory_path.write_bytes(pre_bytes)
-            elif not had_memory_file:
-                self.memory_path.unlink(missing_ok=True)
             return {
                 "accepted": False,
                 "version": pre_version,

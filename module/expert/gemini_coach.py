@@ -72,12 +72,18 @@ def parse_gemini_coaching_payload(stdout: str) -> dict[str, Any] | None:
 
 
 def _merge_validated_overrides(memory_path: Path, coach_json: dict[str, Any]) -> dict[str, Any]:
+    from copy import deepcopy
+
+    from module.expert.replay_gate import evaluate_replay_gate
+
     mem = load_learned_memory(memory_path)
+    candidate = deepcopy(mem)
+    changed = False
     for field_name in ("pack_danger_overrides", "trial_keyword_overrides"):
         raw_map = coach_json.get(field_name)
         if not isinstance(raw_map, dict):
             continue
-        target = mem.setdefault(field_name, {})
+        target = candidate.setdefault(field_name, {})
         for key, val in raw_map.items():
             clean_key = str(key).strip()
             if not clean_key:
@@ -87,9 +93,18 @@ def _merge_validated_overrides(memory_path: Path, coach_json: dict[str, Any]) ->
             except (TypeError, ValueError):
                 continue
             if 0.0 <= num <= 60.0:
-                target[clean_key] = max(float(target.get(clean_key, 0.0)), round(num, 2))
-    save_learned_memory(mem, memory_path)
-    return mem
+                next_val = max(float(target.get(clean_key, 0.0)), round(num, 2))
+                if target.get(clean_key) != next_val:
+                    target[clean_key] = next_val
+                    changed = True
+    if not changed:
+        return mem
+    report = evaluate_replay_gate(candidate, baseline_memory=mem)
+    if not report.get("passed"):
+        log.warning(f"Gemini 教练建议未通过历史回放门禁，已拒绝写入: {report.get('violations')}")
+        return mem
+    save_learned_memory(candidate, memory_path)
+    return candidate
 
 
 class GeminiCoach:

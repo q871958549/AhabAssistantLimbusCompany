@@ -338,7 +338,12 @@ def test_drops_safe_pack_and_invalid_keys_while_applying_valid_and_noisy_keys(
     assert res["accepted"] is True
     assert res["version"] == 2
     assert res["gate"]["memory_path"] == str(mem_path)
-    assert seen_env.get("AALC_LEARNED_MEMORY_PATH") == str(mem_path)
+    assert res["gate"]["mutated_live_before_gate"] is False
+    # Live memory_path must NOT be passed directly to the replay subprocess before promotion.
+    assert seen_env.get("AALC_LEARNED_MEMORY_PATH")
+    assert seen_env.get("AALC_LEARNED_MEMORY_PATH") != str(mem_path)
+    assert seen_env.get("AALC_BASELINE_MEMORY_PATH")
+    assert seen_env.get("AALC_BASELINE_MEMORY_PATH") != str(mem_path)
 
     dropped = {d["key"]: d["reason"] for d in res["dropped_keys"]}
     assert dropped == {"地狱鸡": "safe_pack_protected", "布尔": "invalid_type"}
