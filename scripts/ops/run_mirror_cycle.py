@@ -937,12 +937,13 @@ def read_lobby_resources(shot_override: Any = None) -> tuple[int | None, int | N
                 pass
         if not winners and not ambiguous and len(set(votes)) <= 1:
             g_hits = [
-                tok.replace("G", "6")
+                (tok.replace("G", "6"), score)
                 for tok, _, _, score in balance_tokens
-                if score >= 0.85 and re.fullmatch(r"(?=.*G)[1-9G][0-9G]{0,3}", tok)
+                if score >= 0.80 and re.fullmatch(r"(?=.*G)[1-9G][0-9G]{0,3}", tok)
             ]
-            if len(g_hits) >= 2 and len(set(g_hits)) == 1:
-                cand_g = g_hits[0]
+            g_vals = {val for val, _ in g_hits}
+            if len(g_hits) >= 2 and len(g_vals) == 1 and max(s for _, s in g_hits) >= 0.86:
+                cand_g = next(iter(g_vals))
                 conflicts = any(
                     score >= 0.75
                     and re.fullmatch(r"[0-9G]{1,4}", tok)

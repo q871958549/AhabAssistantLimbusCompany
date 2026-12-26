@@ -6357,6 +6357,32 @@ def test_leading_and_interior_g_module_recovery_requires_two_binary_reads(monkey
         assert verified == [392, 276]
 
 
+def test_three_pass_low_conf_g1_recovers_only_with_two_binary_reads(monkeypatch):
+    import numpy as np
+    from PIL import Image
+
+    from scripts.ops import run_mirror_cycle as runner
+
+    scores_seq = iter([0.84, 0.88, 0.80, 0.84])
+    verified = []
+
+    def detect(patch):
+        width = patch.shape[1]
+        if width in (370, 772):
+            x, y = (564, 110) if width == 772 else (274, 47)
+            return SimpleNamespace(txts=("G1", "17/136"), boxes=([(x, y)], [(x, 275)]), scores=(next(scores_seq), 0.97))
+        if width == 180 or patch.max() == 100:
+            return SimpleNamespace(txts=("G1",), boxes=(), scores=(next(scores_seq),))
+        verified.append(width)
+        return SimpleNamespace(txts=("61",), boxes=(), scores=(0.99,))
+
+    rt = dict(auto=None, ScreenShot=None, np=np, ocr=SimpleNamespace(run=detect))
+    monkeypatch.setattr(runner, "_load_runtime", lambda: rt)
+    got = runner.read_lobby_resources(Image.new("RGB", (2560, 1440), (100, 100, 100)))
+    assert got[:3] == (61, 17, 136)
+    assert verified == [392, 276]
+
+
 @pytest.mark.parametrize("readings,expected,takes", [
     ([113, 113], 113, 2), ([9, 9], 9, 2), ([9, 19, 9], None, 3), ([19, 9, 9], 9, 3),
     ([None, 85, 85], 85, 3), ([None, 85, None], None, 3), ([85, None, 85], 85, 3),
