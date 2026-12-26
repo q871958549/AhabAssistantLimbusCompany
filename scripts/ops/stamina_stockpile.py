@@ -50,6 +50,7 @@ REGEN_SEC_PER_POINT = 360
 FAILURE_BACKOFF_LIMIT = 3
 FAILURE_BACKOFF_SEC = 3600
 DEFER = os.EX_TEMPFAIL
+SERVICE_UNIT = "aalc-stockpile.service"
 TIMER_UNIT = "aalc-stockpile.timer"
 DAILY_TIMER_UNIT = "aalc-daily.timer"
 GAME_SCOPE_UNIT = "aalc-game-relaunch.scope"
@@ -180,6 +181,31 @@ def _systemctl_user(*args: str, timeout: int = 20) -> subprocess.CompletedProces
         timeout=timeout,
         check=False,
     )
+
+
+def enable_stockpile_timer(*, user_systemd_dir: Path | None = None) -> None:
+    """Install/refresh regular unit files (never fragile top-level symlinks) and enable timer."""
+    if not os.environ.get("AALC_STATE_ROOT", "").strip():
+        target_dir = user_systemd_dir or (Path.home() / ".config" / "systemd" / "user")
+        systemd_src = ROOT / "scripts" / "ops" / "systemd"
+        if systemd_src.is_dir():
+            target_dir.mkdir(parents=True, exist_ok=True)
+            changed = False
+            for unit_name in (SERVICE_UNIT, TIMER_UNIT):
+                src = systemd_src / unit_name
+                dst = target_dir / unit_name
+                if not src.is_file():
+                    continue
+                content = src.read_bytes()
+                if dst.is_symlink() or not dst.is_file() or dst.read_bytes() != content:
+                    if dst.is_symlink() or dst.exists():
+                        dst.unlink()
+                    dst.write_bytes(content)
+                    changed = True
+            if changed:
+                _systemctl_user("daemon-reload")
+    _systemctl_user("reset-failed", TIMER_UNIT, SERVICE_UNIT)
+    _systemctl_user("enable", "--now", TIMER_UNIT)
 
 
 def close_managed_game(*, timeout: float = 15.0) -> bool:
@@ -325,7 +351,7 @@ def enter_stockpile_from_low_modules(
             observed_iso=_iso(now_ts),
         )
     save_ledger(ledger, resolved_ledger)
-    _systemctl_user("enable", "--now", TIMER_UNIT)
+    enable_stockpile_timer()
 
     target = ledger.get("target_modules")
     wait_reason = (
@@ -435,11 +461,7 @@ def cmd_enable(args: argparse.Namespace) -> int:
     else:
         pause_reason = "攒饼模式运行中（3次换体+临满体压饼+压完即退）"
     _pause_mirror_loop(wait_reason=pause_reason)
-    unit_src = ROOT / "scripts" / "ops" / "systemd" / TIMER_UNIT
-    user_dir = Path.home() / ".config" / "systemd" / "user"
-    if unit_src.exists() and (user_dir / TIMER_UNIT).exists():
-        _systemctl_user("daemon-reload")
-        _systemctl_user("enable", "--now", TIMER_UNIT)
+    enable_stockpile_timer()
     _emit(json.dumps({"enabled": True, "ledger": ledger}, ensure_ascii=False))
     return 0
 

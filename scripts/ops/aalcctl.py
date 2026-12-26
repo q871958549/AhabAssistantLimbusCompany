@@ -305,7 +305,7 @@ def switch_mode(
             loop_state_path=st.mirror_loop_state,
             loop_lock_path=st.mirror_loop_lock,
         )
-        stamina_stockpile._systemctl_user("enable", "--now", stamina_stockpile.TIMER_UNIT)
+        stamina_stockpile.enable_stockpile_timer()
         return {"ok": True, "mode": "auto_cycle" if auto_resume else "stockpile_only", "target_modules": eff_target}
 
     if target_mode == "mirror":
