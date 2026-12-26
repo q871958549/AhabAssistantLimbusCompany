@@ -99,6 +99,13 @@ _BACK_LIST_TEMPLATE_STEP = NavStep(
     reason="全人格列表点击左上角返回",
 )
 
+_BACK2_TEMPLATE_STEP = NavStep(
+    kind="click_template",
+    target="home/back2_assets.png",
+    region=_TOP_LEFT_REGION,
+    reason="通行证页面点击左上角返回",
+)
+
 _EVENT_CLOSE_X_STEP = NavStep(
     kind="click_template",
     target="home/event_close_x_assets.png",
@@ -148,6 +155,13 @@ PAGES: dict[str, PageSpec] = {
         require_groups=(("REFLECTRIAL",), ("进入战斗", "推荐配置", "流程说明", "生效的效果")),
         back_step=_BACK_TEMPLATE_STEP,
         expected_next=(),
+    ),
+    "pass_menu": PageSpec(
+        name="pass_menu",
+        require_groups=(("战斗通行证", "通行证任务"), ("通行证等级", "通行证经验", "日常任务", "周常任务", "赛季任务")),
+        forbid_any=("玻璃窗",),
+        back_step=_BACK2_TEMPLATE_STEP,
+        expected_next=("lobby",),
     ),
     # 暂定锚点：当前仓库镜牢入口主要靠模板图识别，待实机采样校准
     "mirror_menu": PageSpec(
@@ -248,6 +262,7 @@ _MATCH_ORDER: tuple[str, ...] = (
     "identity_list",
     "sinners",
     "reflectrial_menu",
+    "pass_menu",
     "mirror_menu",
     "mirror_map",
     "loading",
@@ -256,7 +271,7 @@ _MATCH_ORDER: tuple[str, ...] = (
 )
 
 _BACK_TEMPLATE_ALLOWED: frozenset[str] = frozenset(
-    {"identity_detail", "identity_list", "reflectrial_menu", "mirror_menu", "unknown"}
+    {"identity_detail", "identity_list", "reflectrial_menu", "pass_menu", "mirror_menu", "unknown"}
 )
 _WINDOW_BLOCKED: frozenset[str] = frozenset(
     {"danger", "battle", "event_popup", "event_choice", "mirror_map", "mirror_result", "mirror_reward"}
@@ -352,7 +367,13 @@ def classify_page(texts: Sequence[str]) -> PageMatch:
         return PageMatch(name="unknown", matched=())
 
     # 1. Danger overlays always take precedence (never auto-act on them).
-    danger_hits = tuple(kw for kw in DANGER_KEYWORDS if _find_anchor(norm_items, kw))
+    # Static Season Pass promo copy mentions "购买后立即提升", which is not a purchase modal.
+    danger_items = [item for item in norm_items if "购买后立即提升" not in item]
+    danger_hits = tuple(
+        kw
+        for kw in DANGER_KEYWORDS
+        if _find_anchor(danger_items if kw == "购买" else norm_items, kw)
+    )
     if danger_hits:
         return PageMatch(name="danger", matched=danger_hits)
 

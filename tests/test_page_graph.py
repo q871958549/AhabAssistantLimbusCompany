@@ -294,3 +294,29 @@ def test_return_to_lobby_stops_immediately_on_danger_or_battle(
     assert res.reason == expected_reason
     assert res.path == ["identity_detail", expected_reason]
     assert calls[0] == 1
+
+
+def test_pass_menu_ignores_static_promo_copy_while_real_purchase_stays_danger() -> None:
+    pass_sample = [
+        "战斗通行证",
+        "通行证任务",
+        "日常任务",
+        "周常任务",
+        "赛季任务",
+        "边狱通行证组合包",
+        "购买后立即提升10级通行证等级",
+        "LIMBUSPASS生效中",
+        "通行证等级",
+    ]
+    match = classify_page(pass_sample)
+    assert match.name == "pass_menu"
+    plan = plan_return_action(pass_sample)
+    assert plan.page == "pass_menu"
+    assert plan.step is not None and plan.step.target == "home/back2_assets.png"
+    assert plan.allow_back_template is True
+    assert plan.stop_reason is None
+
+    for dialog in (["确认购买", "取消"], ["购买", "消耗狂气"]):
+        d_plan = plan_return_action(dialog)
+        assert d_plan.page == "danger"
+        assert d_plan.allow_back_template is False
