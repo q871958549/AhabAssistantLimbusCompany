@@ -22,6 +22,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+from module.ops_notify import send_ops_alert
 from module.perception.lobby import parse_stamina_ratio as _parse_stamina_ratio
 from module.state_store import get_state_store
 from scripts.ops import daily_refill, daily_schedule, managed_display
@@ -268,6 +269,12 @@ def handoff_to_mirror_loop(
                 st.pop("cooldown_until", None)
                 write_json(state_path, st)
             mirror_phase = st.get("phase")
+    send_ops_alert(
+        "handoff_to_mirror",
+        "AALC 攒饼达标 → 自动开刷镜牢",
+        f"当前模块 {ledger.get('modules')} 已达目标 {ledger.get('target_modules')}，已自动恢复镜牢循环。",
+        cooldown_sec=60.0,
+    )
     return {
         "handed_off": True,
         "mirror_phase": mirror_phase,
@@ -333,6 +340,12 @@ def enter_stockpile_from_low_modules(
             loop_lock_path=loop_lock_path,
         )
     closed = close_managed_game() if close_game else False
+    send_ops_alert(
+        "handoff_to_stockpile",
+        "AALC 模块不足 20 → 自动切回攒饼",
+        wait_reason,
+        cooldown_sec=60.0,
+    )
     return {
         "switched": True,
         "wait_reason": wait_reason,
@@ -343,12 +356,21 @@ def enter_stockpile_from_low_modules(
 
 
 def _record_failure(ledger: dict[str, Any], reason: str, ledger_path: Path | None = None) -> None:
-    resolved_ledger = LEDGER_PATH if ledger_path is None else ledger_path
-    ledger["consecutive_failures"] = int(ledger.get("consecutive_failures", 0)) + 1
+    resolved_ledger = _resolve_ledger_path(ledger_path)
+    failures = int(ledger.get("consecutive_failures", 0)) + 1
+    ledger["consecutive_failures"] = failures
     ledger["last_failure_at"] = time.time()
     ledger["last_failure_iso"] = _iso(ledger["last_failure_at"])
     ledger["last_error"] = reason
     save_ledger(ledger, resolved_ledger)
+    if failures >= 2:
+        urgency = "critical" if failures >= FAILURE_BACKOFF_LIMIT else "normal"
+        send_ops_alert(
+            f"stockpile_failure:{reason}",
+            "AALC 自动攒饼异常告警",
+            f"已连续失败 {failures} 次：{reason}（执行 ./aalcctl status 查看详情）",
+            urgency=urgency,
+        )
 
 
 def _append_nav_event(

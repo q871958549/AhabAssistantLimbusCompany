@@ -369,6 +369,9 @@ def _compute_period_summary(records: Sequence[dict[str, Any]]) -> dict[str, Any]
     }
 
 
+compute_period_summary = _compute_period_summary
+
+
 def _render_svg(records: Sequence[dict[str, Any]], title: str) -> str:
     w, h = 1600, 1000
     panels = [
