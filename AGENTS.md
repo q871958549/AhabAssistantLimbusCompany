@@ -1,7 +1,7 @@
 # AALC development and operations
 
 ## Architecture and contributions
-- Follow [architecture and coding rules](docs/ARCHITECTURE.md) for changes on `linux-support`. Keep decisions separate from input, and add a regression case before extracting behavior from a large loop.
+- Follow [architecture and coding rules](docs/ARCHITECTURE.md) and [design, dev & usage governance](docs/GOVERNANCE.md) for changes on `linux-support`. Keep decisions separate from input, and add a regression case before extracting behavior from a large loop.
 - Run `.venv/bin/python -m pytest -q tests/test_architecture.py` for dependency changes. Remove retired exceptions in the same change. Review upstream overlap before proposing a contribution. Routine fork delivery never includes opening upstream PRs.
 
 ## Cross-client handover

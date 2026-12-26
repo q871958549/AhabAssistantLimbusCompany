@@ -159,7 +159,8 @@ def test_noir_preserves_rerun_value_with_verified_budget(tmp_path, monkeypatch):
 
 def test_noir_high_floor_survival_and_priority_guards(tmp_path, monkeypatch):
     adv = _noir_map(tmp_path, monkeypatch, 13)
-    names = ["仲春夜之梦2", "6号线！染污", "N公司新九人会", "4号线-第3区段", "号线：疯狂"]
+    assert adv._lookup_pack_base_danger("未收录测试包甲") is None
+    names = ["仲春夜之梦2", "6号线！染污", "未收录测试包甲", "4号线-第3区段", "号线：疯狂"]
     def pick(weights=None):
         return adv.choose_theme_pack(14, True, names, weights or [-5]*5, 5)
     assert pick() == (0, False)
@@ -172,7 +173,7 @@ def test_noir_high_floor_survival_and_priority_guards(tmp_path, monkeypatch):
     adv.secondary_archetype = "tremor"
     names[0] = "仲春夜之梦"
     assert pick()[1]
-    names[:] = ["6号线！染污", "N公司新九人会", "6号线！爱憎", "刁蛮的顾客", "6号线！回想"]
+    names[:] = ["6号线！染污", "未收录测试包甲", "6号线！爱憎", "刁蛮的顾客", "6号线！回想"]
     assert adv.choose_theme_pack(14, True, names, [-5]*5, 0) == (1, False)
 
 
@@ -239,9 +240,13 @@ def test_noir_deep_priorities_and_veto_reasons(tmp_path, monkeypatch):
     a = _noir_map(tmp_path, monkeypatch, 12)
     names = ["精灵童话", "即刻处刑时间", "身负重担者们", "3号线", "紫色编码"]
     assert a.choose_theme_pack(13, True, names, [-5]*5, 5) == (1, False)
+    assert a.decision_ledger.floors[13]["packs"][-1].get("noir_goal") == "中指规矩"
     a.watchdog.memory["needs_shop_revive"] = True
-    assert a.choose_theme_pack(13, True, names, [-5]*5, 5)[1]
-    assert a.decision_ledger.floors[13]["packs"][-1]["noir_checks"]["即刻处刑时间"] == "revive"
+    # 即刻处刑时间 has KB base_danger=13.0 so it stays safe without refreshing even when Noir vetoes its gift goal on revive.
+    assert a.choose_theme_pack(13, True, names, [-5]*5, 5) == (1, False)
+    last_pack = a.decision_ledger.floors[13]["packs"][-1]
+    assert last_pack["noir_checks"]["即刻处刑时间"] == "revive"
+    assert "noir_goal" not in last_pack
     names[1] = "血腥味"
     assert a.choose_theme_pack(13, True, names, [-5]*5, 5)[1]
     assert a.choose_theme_pack(15, True, names, [-5]*5, 5) == (0, False)

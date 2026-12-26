@@ -26,6 +26,32 @@ LEGACY_IMPORTS = {
     ("tasks/base/script_task_scheme.py", "app.windows_toast.send_toast"),
 }
 
+# Ratchet ceiling: reverse imports may only be retired, never added.
+MAX_LEGACY_IMPORTS = 14
+
+# Hard line-count watermarks on legacy monoliths (must only shrink; extract new logic into submodules).
+MONOLITH_LINE_BUDGETS: dict[str, int] = {
+    "module/expert/extreme_battle.py": 6164,
+    "tasks/mirror/in_shop.py": 6039,
+    "scripts/ops/mirror_recovery.py": 3956,
+    "tasks/mirror/mirror.py": 3578,
+    "scripts/ops/run_mirror_cycle.py": 2080,
+    "tasks/event/event_handling.py": 1995,
+    "scripts/ops/mirror_loop.py": 1690,
+}
+
+# Default upper bound for non-grandfathered files in core domain and ops layers.
+DEFAULT_LAYER_FILE_BUDGET = 1500
+STRICT_NEW_MODULE_BUDGET = 850
+STRICT_NEW_PREFIXES = (
+    "module/navigation/",
+    "module/perception/",
+    "module/state_store.py",
+    "module/ops_notify.py",
+    "scripts/ops/aalcctl.py",
+    "scripts/ops/web_console.py",
+)
+
 
 def _absolute_imports(path: Path) -> Iterator[str]:
     # The application packages are separate top-level packages. Include local and aliased imports.
@@ -56,8 +82,40 @@ def test_dependency_direction() -> None:
                 if target.partition(".")[0] in forbidden:
                     found.add((rel, target))
 
+    assert len(LEGACY_IMPORTS) <= MAX_LEGACY_IMPORTS, (
+        f"LEGACY_IMPORTS grew ({len(LEGACY_IMPORTS)} > {MAX_LEGACY_IMPORTS}); retire imports instead of adding exceptions"
+    )
     assert not found - LEGACY_IMPORTS, f"Move these imports to the caller: {sorted(found - LEGACY_IMPORTS)}"
     assert not LEGACY_IMPORTS - found, f"Remove obsolete exceptions: {sorted(LEGACY_IMPORTS - found)}"
+
+
+def test_monolith_watermarks_and_layer_file_budgets() -> None:
+    violations: list[str] = []
+    for rel, limit in MONOLITH_LINE_BUDGETS.items():
+        path = ROOT / rel
+        lines = len(path.read_text(encoding="utf-8").splitlines())
+        if lines > limit:
+            violations.append(f"{rel}: {lines} lines > monolith watermark {limit} (extract a submodule)")
+
+    for layer in ("module", "scripts/ops"):
+        for path in sorted((ROOT / layer).rglob("*.py")):
+            rel = path.relative_to(ROOT).as_posix()
+            if rel in MONOLITH_LINE_BUDGETS:
+                continue
+            limit = STRICT_NEW_MODULE_BUDGET if rel.startswith(STRICT_NEW_PREFIXES) else DEFAULT_LAYER_FILE_BUDGET
+            lines = len(path.read_text(encoding="utf-8").splitlines())
+            if lines > limit:
+                violations.append(f"{rel}: {lines} lines > budget {limit}")
+
+    assert not violations, "File size budget exceeded:\n  " + "\n  ".join(violations)
+
+
+def test_ops_log_dir_has_no_stray_python_scripts() -> None:
+    ops_dir = ROOT / "logs" / "ops"
+    if not ops_dir.is_dir():
+        return
+    stray = sorted(p.name for p in ops_dir.glob("*.py"))
+    assert not stray, f"Move one-off debug scripts out of logs/ops/ into scratch/: {stray}"
 
 
 def test_watchdog_import_without_native_engine() -> None:

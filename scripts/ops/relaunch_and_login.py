@@ -21,7 +21,11 @@ EXIT_MAINTENANCE_OR_OLD_CLIENT = 2
 EXIT_BROKEN_CUSTOM_LANG = 3
 EXIT_LOGIN_TIMEOUT = 4
 
-UNSAFE_DIALOG_WORDS = ("放弃", "购买", "消耗狂气", "退出游戏", "是否清除", "是否删除", "迷宫进度")
+from module.navigation.page_graph import DANGER_KEYWORDS as _PAGE_DANGER_KEYWORDS  # noqa: E402
+
+UNSAFE_DIALOG_WORDS = tuple(
+    dict.fromkeys((*tuple(k for k in _PAGE_DANGER_KEYWORDS if k != "ABANDON"), "迷宫进度"))
+)
 MODAL_WORDS_CN = ("确认", "关闭", "今日不再显示", "领取", "下载", "更新", "资源", "签到", "获得奖励")
 MODAL_WORDS_LOW = ("download", "confirm", "attendance check")
 POPUP_TRIGGER_CN = ("公告", "今日不再显示", "签到奖励", "登录奖励", "维护补偿", "签到", "获得奖励")

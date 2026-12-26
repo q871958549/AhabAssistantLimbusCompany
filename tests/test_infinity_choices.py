@@ -154,9 +154,11 @@ def test_infinity_title_ignores_chain_badges_and_keeps_railway_number():
 
 def test_floor13_prefers_recognized_pack_over_neutral_tie_and_refreshes_last_offer(monkeypatch, tmp_path):
     advisor = _advisor(monkeypatch, tmp_path)
-    third = ["血腥味", "即刻处刑时间", "去海边激蟹", "1号线：疯狂", "无法成为血魔的人们"]
+    assert advisor._lookup_pack_base_danger("未收录测试包甲") is None
+    assert advisor._lookup_pack_base_danger("未收录测试包乙") is None
+    third = ["血腥味", "未收录测试包甲", "去海边激蟹", "1号线：疯狂", "无法成为血魔的人们"]
     assert advisor.choose_theme_pack(13, True, third, [-5, -5, 0, -5, -5], 3) == (2, False)
-    last = ["1号线：疯狂", "N公司新九人会", "仲春夜之梦2", "5号线", "3号线"]
+    last = ["1号线：疯狂", "未收录测试包乙", "仲春夜之梦2", "5号线", "3号线"]
     assert advisor.choose_theme_pack(13, True, last, [-5] * 5, 2)[1]
     index, refresh = advisor.choose_theme_pack(13, True, last, [-5] * 5, 0)
     assert not refresh and index in (1, 2)
@@ -508,12 +510,14 @@ def test_early_floor_reads_same_frame_only_for_enabled_charge_route(monkeypatch,
 
 def test_reward_priority_uses_only_unowned_systems_without_weakening_pack_safety(monkeypatch, tmp_path):
     advisor = _advisor(monkeypatch, tmp_path)
+    assert advisor._lookup_pack_base_danger("未收录测试包甲") is None
+    assert advisor._lookup_pack_base_danger("仲春夜之梦2") is None
     saved = []
     advisor.record_stage = lambda _, meta, **kw: saved.append(meta)
     bleed = {"system": "bleed", "owned": False}
     slash = {"system": "slash", "owned": False}
     unknown = {"system": "bleed"}
-    names = ["N公司新九人会", "仲春夜之梦2", "1号线：疯狂"]
+    names = ["未收录测试包甲", "仲春夜之梦2", "1号线：疯狂"]
     offers = [[{**bleed, "owned": True}, unknown], [slash], [bleed] * 4]
     args = (13, True, names, [-5] * 3, 0)
     assert advisor.choose_theme_pack(*args, pack_rewards=offers) == (0, False)

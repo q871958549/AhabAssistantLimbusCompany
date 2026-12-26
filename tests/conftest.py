@@ -17,10 +17,12 @@ def _block_real_side_effects(monkeypatch, tmp_path_factory):
 
     # Never inherit an installed coordinator's display or a preceding
     # screen probe's destination. Individual tests can opt in explicitly.
+    sandbox_root = tmp_path_factory.mktemp("state-sandbox")
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path_factory.getbasetemp() / "test-config"))
+    monkeypatch.setenv("AALC_STATE_ROOT", str(sandbox_root))
     monkeypatch.setenv("AALC_ISOLATED_DISPLAY", "")
-    monkeypatch.setattr(stamina_stockpile, "LEDGER_PATH", tmp_path_factory.mktemp("stockpile") / "stamina_ledger.json")
-    monkeypatch.setattr(stamina_stockpile, "LOCK_PATH", tmp_path_factory.mktemp("stockpile-lock") / "stockpile.lock")
+    monkeypatch.setattr(stamina_stockpile, "LEDGER_PATH", sandbox_root / "state" / "stamina_ledger.json")
+    monkeypatch.setattr(stamina_stockpile, "LOCK_PATH", sandbox_root / "ops" / "stockpile.lock")
 
     def forbidden(name):
         def _fail(*_args, **_kwargs):

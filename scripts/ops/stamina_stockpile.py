@@ -22,14 +22,18 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+from module.perception.lobby import parse_stamina_ratio as _parse_stamina_ratio
+from module.state_store import get_state_store
 from scripts.ops import daily_refill, daily_schedule, managed_display
 from scripts.ops.mirror_state import read_json, write_json
 
 ROOT = Path(__file__).resolve().parents[2]
 OPS = ROOT / "logs" / "ops"
 STATE_DIR = daily_refill.STATE.parent
-LEDGER_PATH = STATE_DIR / "stamina_ledger.json"
-LOCK_PATH = OPS / "stockpile.lock"
+_DEFAULT_LEDGER_PATH = STATE_DIR / "stamina_ledger.json"
+_DEFAULT_LOCK_PATH = OPS / "stockpile.lock"
+LEDGER_PATH = _DEFAULT_LEDGER_PATH
+LOCK_PATH = _DEFAULT_LOCK_PATH
 PAGE_NAV_EVENTS_PATH = OPS / "page_nav_events.jsonl"
 NAVIGABLE_PAGES: tuple[str, ...] = (
     "sinners",
@@ -61,13 +65,33 @@ def _iso(ts: float | None) -> str | None:
     return datetime.fromtimestamp(float(ts)).astimezone().isoformat(timespec="seconds")
 
 
+def _resolve_ledger_path(path: Path | None = None) -> Path:
+    if path is not None:
+        return path
+    if LEDGER_PATH != _DEFAULT_LEDGER_PATH:
+        return LEDGER_PATH
+    if os.environ.get("AALC_STATE_ROOT", "").strip():
+        return get_state_store().stamina_ledger
+    return LEDGER_PATH
+
+
+def _resolve_lock_path(path: Path | None = None) -> Path:
+    if path is not None:
+        return path
+    if LOCK_PATH != _DEFAULT_LOCK_PATH:
+        return LOCK_PATH
+    if os.environ.get("AALC_STATE_ROOT", "").strip():
+        return get_state_store().stockpile_lock
+    return LOCK_PATH
+
+
 def load_ledger(path: Path | None = None) -> dict[str, Any]:
-    data = read_json(LEDGER_PATH if path is None else path)
+    data = read_json(_resolve_ledger_path(path))
     return data if isinstance(data, dict) else {}
 
 
 def save_ledger(data: dict[str, Any], path: Path | None = None) -> None:
-    write_json(LEDGER_PATH if path is None else path, data)
+    write_json(_resolve_ledger_path(path), data)
 
 
 def estimate_stamina(ledger: dict[str, Any], now: float | None = None) -> dict[str, Any]:
@@ -173,21 +197,6 @@ def close_managed_game(*, timeout: float = 15.0) -> bool:
             return True
         time.sleep(0.5)
     return not wd.scan_procs()[1]
-
-
-def _parse_stamina_ratio(text: Any) -> tuple[int | None, int | None]:
-    if not isinstance(text, str):
-        return None, None
-    parts = text.strip().split("/", 1)
-    if len(parts) != 2:
-        return None, None
-    try:
-        cur, cap = int(parts[0].strip()), int(parts[1].strip())
-    except ValueError:
-        return None, None
-    if cur < 0 or cap <= 0:
-        return None, None
-    return cur, cap
 
 
 def _pause_mirror_loop(
@@ -438,8 +447,8 @@ def cmd_tick(
     from scripts.ops.run_daily_once import run_daily
     from scripts.ops.run_mirror_cycle import read_lobby_resources
 
-    ledger_path = LEDGER_PATH if ledger_path is None else ledger_path
-    lock_path = LOCK_PATH if lock_path is None else lock_path
+    ledger_path = _resolve_ledger_path(ledger_path)
+    lock_path = _resolve_lock_path(lock_path)
     ledger = load_ledger(ledger_path)
     plan = daily_schedule.DailyPlan()
     wake, reason = should_wake(ledger, plan.status(), force=bool(args.force))

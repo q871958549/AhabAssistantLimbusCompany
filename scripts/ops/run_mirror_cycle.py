@@ -770,6 +770,14 @@ def read_lobby_resources(shot_override: Any = None) -> tuple[int | None, int | N
     """Read (modules, stamina_cur, stamina_max, last_shot) from Lobby bottom bar."""
     from PIL import ImageOps
 
+    from module.perception.lobby import (
+        is_ambiguous_g_token,
+        resolve_ambiguous_g_candidate,
+    )
+    from module.perception.lobby import (
+        parse_module_token as _parse_mod_token,
+    )
+
     rt = _load_runtime()
     auto = rt["auto"]
     ScreenShot = rt["ScreenShot"]
@@ -780,7 +788,6 @@ def read_lobby_resources(shot_override: Any = None) -> tuple[int | None, int | N
     stamina_cur: int | None = None
     stamina_max: int | None = None
     last_shot = None
-    digit_trans = str.maketrans({"G": "6", "O": "0", "o": "0", "I": "1", "l": "1", "S": "5", "B": "8"})
 
     def _run_ocr_items(shot_img: Any, crop_coords_1440: tuple[int, int, int, int], *,
                        upscale: bool = False, threshold: int | None = None):
@@ -829,18 +836,6 @@ def read_lobby_resources(shot_override: Any = None) -> tuple[int | None, int | N
             items.append((cx_1440, cy_1440, txt))
         return items
 
-    def _parse_mod_token(raw_txt: str) -> int | None:
-        for part in re.split(r"[^0-9A-Za-z]+", raw_txt.strip()):
-            if not part:
-                continue
-            if re.fullmatch(r"[0-9GOoIlSB]{1,4}", part):
-                cleaned = part.translate(digit_trans)
-                if cleaned.isdigit():
-                    val = int(cleaned)
-                    if 0 <= val <= 9999:
-                        return val
-        return None
-
     attempts = 1 if shot_override is not None else 3
     for attempt in range(attempts):
         if attempt > 0:
@@ -886,7 +881,7 @@ def read_lobby_resources(shot_override: Any = None) -> tuple[int | None, int | N
             digits = [int(txt) for _, _, txt in isolated if re.fullmatch(r"[0-9]{1,4}", txt)]
             if len(digits) == 1:
                 votes.append(digits[0])
-            elif not digits and len(isolated) == 1 and re.fullmatch(r"(?=.*G)[1-9G][0-9G]{0,3}", isolated[0][2]):
+            elif not digits and len(isolated) == 1 and is_ambiguous_g_token(isolated[0][2]):
                 ambiguous.add(isolated[0][2].replace("G", "6"))
             if len(votes) == 2 and votes[0] == votes[1] and stamina_cur is not None:
                 break
@@ -936,22 +931,9 @@ def read_lobby_resources(shot_override: Any = None) -> tuple[int | None, int | N
             except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
                 pass
         if not winners and not ambiguous and len(set(votes)) <= 1:
-            g_hits = [
-                (tok.replace("G", "6"), score)
-                for tok, _, _, score in balance_tokens
-                if score >= 0.80 and re.fullmatch(r"(?=.*G)[1-9G][0-9G]{0,3}", tok)
-            ]
-            g_vals = {val for val, _ in g_hits}
-            if len(g_hits) >= 2 and len(g_vals) == 1 and max(s for _, s in g_hits) >= 0.86:
-                cand_g = next(iter(g_vals))
-                conflicts = any(
-                    score >= 0.75
-                    and re.fullmatch(r"[0-9G]{1,4}", tok)
-                    and tok.replace("G", "6") != cand_g
-                    for tok, _, _, score in balance_tokens
-                )
-                if not conflicts:
-                    ambiguous.add(cand_g)
+            cand_g = resolve_ambiguous_g_candidate(balance_tokens)
+            if cand_g is not None:
+                ambiguous.add(cand_g)
         if not winners and len(ambiguous) == 1 and len(set(votes)) <= 1:
             # A dim trailing 6 can read as G (106 after compression). The
             # letter is not a vote. Require two clean, differently cropped
