@@ -12,13 +12,15 @@ def _block_real_side_effects(monkeypatch, tmp_path_factory):
     A test that legitimately needs one of these primitives must monkeypatch the
     same name itself; its own patch is applied after this gate and wins.
     """
-    from scripts.ops import autoheal
+    from scripts.ops import autoheal, stamina_stockpile
     from scripts.ops import mirror_loop as loop
 
     # Never inherit an installed coordinator's display or a preceding
     # screen probe's destination. Individual tests can opt in explicitly.
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path_factory.getbasetemp() / "test-config"))
     monkeypatch.setenv("AALC_ISOLATED_DISPLAY", "")
+    monkeypatch.setattr(stamina_stockpile, "LEDGER_PATH", tmp_path_factory.mktemp("stockpile") / "stamina_ledger.json")
+    monkeypatch.setattr(stamina_stockpile, "LOCK_PATH", tmp_path_factory.mktemp("stockpile-lock") / "stockpile.lock")
 
     def forbidden(name):
         def _fail(*_args, **_kwargs):
@@ -30,6 +32,8 @@ def _block_real_side_effects(monkeypatch, tmp_path_factory):
         (loop, "kill_game_chain"),
         (loop.wd, "relaunch_game"),  # alias mirror_loop imports and farm_chain drives
         (autoheal, "close_game"),
+        (stamina_stockpile, "_systemctl_user"),
+        (stamina_stockpile, "close_managed_game"),
     ):
         monkeypatch.setattr(module, name, forbidden(f"{module.__name__}.{name}"))
 

@@ -726,3 +726,59 @@ def test_mirror_module_stop_floor_is_20_and_report_accepts_legacy_and_new() -> N
     pat = re.compile(m.group(1), re.M)
     assert pat.findall("[PRE_CHECK] modules=15 stamina=10/136 min_modules=10")
     assert pat.findall("[PRE_CHECK] modules=25 stamina=10/136 min_modules=20")
+
+
+def test_tick_relaunch_failed_closes_orphan_game_unless_keep_open(monkeypatch, tmp_path: Path) -> None:
+    events, ledger_path, lock_path = _setup_tick_mocks(
+        monkeypatch,
+        tmp_path,
+        daily_status="complete",
+        games=[],
+        scene="lobby",
+        stamina_before=125,
+        stamina_after=5,
+    )
+    import scripts.ops.watchdog_mirror as wd_mod
+
+    monkeypatch.setattr(wd_mod, "relaunch_game", lambda: False)
+    args = SimpleNamespace(force=False, keep_open=False, force_close=False, no_page_nav=False)
+    rc = stamina_stockpile.cmd_tick(args, ledger_path=ledger_path, lock_path=lock_path)
+    assert rc == 2
+    assert ("close_game", True) in events
+
+    events.clear()
+    args_keep = SimpleNamespace(force=True, keep_open=True, force_close=False, no_page_nav=False)
+    rc_keep = stamina_stockpile.cmd_tick(args_keep, ledger_path=ledger_path, lock_path=lock_path)
+    assert rc_keep == 2
+    assert ("close_game", True) not in events
+
+
+def test_relaunch_dismiss_event_popup_x_uses_verified_template() -> None:
+    calls: list[tuple] = []
+
+    class _FakeAuto:
+        screenshot = None
+
+        def find_element(self, target, find_type="image", threshold=0.9, take_screenshot=True):
+            calls.append(("find", target, find_type, threshold, take_screenshot))
+            return (2313, 328)
+
+        def mouse_click(self, x, y):
+            calls.append(("click", x, y))
+
+    fake = _FakeAuto()
+    ok = relaunch_and_login._dismiss_event_popup_x(fake, object())
+    assert ok is True
+    assert ("find", "home/event_close_x_assets.png", "image", 0.80, False) in calls
+    assert ("click", 2313, 328) in calls
+
+    class _MissAuto:
+        screenshot = None
+
+        def find_element(self, *a, **kw):
+            return None
+
+        def mouse_click(self, x, y):
+            raise AssertionError("must not click when template misses")
+
+    assert relaunch_and_login._dismiss_event_popup_x(_MissAuto(), object()) is False

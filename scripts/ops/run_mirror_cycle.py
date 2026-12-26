@@ -886,8 +886,8 @@ def read_lobby_resources(shot_override: Any = None) -> tuple[int | None, int | N
             digits = [int(txt) for _, _, txt in isolated if re.fullmatch(r"[0-9]{1,4}", txt)]
             if len(digits) == 1:
                 votes.append(digits[0])
-            elif not digits and len(isolated) == 1 and re.fullmatch(r"[1-9][0-9]{0,2}G", isolated[0][2]):
-                ambiguous.add(isolated[0][2][:-1])
+            elif not digits and len(isolated) == 1 and re.fullmatch(r"(?=.*G)[1-9G][0-9G]{0,3}", isolated[0][2]):
+                ambiguous.add(isolated[0][2].replace("G", "6"))
             if len(votes) == 2 and votes[0] == votes[1] and stamina_cur is not None:
                 break
 
@@ -935,11 +935,27 @@ def read_lobby_resources(shot_override: Any = None) -> tuple[int | None, int | N
                     winners.add(votes[0])
             except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
                 pass
+        if not winners and not ambiguous and len(set(votes)) <= 1:
+            g_hits = [
+                tok.replace("G", "6")
+                for tok, _, _, score in balance_tokens
+                if score >= 0.85 and re.fullmatch(r"(?=.*G)[1-9G][0-9G]{0,3}", tok)
+            ]
+            if len(g_hits) >= 2 and len(set(g_hits)) == 1:
+                cand_g = g_hits[0]
+                conflicts = any(
+                    score >= 0.75
+                    and re.fullmatch(r"[0-9G]{1,4}", tok)
+                    and tok.replace("G", "6") != cand_g
+                    for tok, _, _, score in balance_tokens
+                )
+                if not conflicts:
+                    ambiguous.add(cand_g)
         if not winners and len(ambiguous) == 1 and len(set(votes)) <= 1:
             # A dim trailing 6 can read as G (106 after compression). The
             # letter is not a vote. Require two clean, differently cropped
             # binary reads, with no conflicting number or change of prefix.
-            candidate = ambiguous.pop() + "6"
+            candidate = ambiguous.pop()
             if not votes or votes[0] == int(candidate):
                 for bounds, cutoff in (((840, 1240, 1020, 1325), 90), ((854, 1245, 976, 1315), 135)):
                     try:

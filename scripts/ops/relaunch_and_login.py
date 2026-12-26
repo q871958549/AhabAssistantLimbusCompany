@@ -29,6 +29,26 @@ POPUP_TRIGGER_LOW = ("attendance check",)
 POPUP_BUTTON_TARGETS = ["关闭", "领取", "确认", "确定", "Close", "Confirm", "OK"]
 
 
+EVENT_CLOSE_TEMPLATE = "home/event_close_x_assets.png"
+
+
+def _dismiss_event_popup_x(auto_obj: Any, img: Any) -> bool:
+    """Close an attendance/event overlay via the verified yellow-X template."""
+    tpl_path = ROOT / "assets" / "images" / "default" / "share" / EVENT_CLOSE_TEMPLATE
+    if not tpl_path.is_file():
+        return False
+    try:
+        if img is not None:
+            auto_obj.screenshot = img
+        pos = auto_obj.find_element(EVENT_CLOSE_TEMPLATE, "image", 0.80, take_screenshot=False)
+        if not pos or len(pos) < 2:
+            return False
+        auto_obj.mouse_click(int(pos[0]), int(pos[1]))
+        return True
+    except Exception:
+        return False
+
+
 def classify_login_modal(
     pairs: list[tuple[str, int, int]],
     w: int,
@@ -268,6 +288,19 @@ def main() -> int:
             continue
 
         # 2. Notice / event / attendance popup (with Lobby possibly visible underneath)
+        try:
+            from module.navigation import classify_page
+
+            is_event_popup = classify_page(txts).name == "event_popup"
+        except Exception:
+            is_event_popup = False
+        if is_event_popup and can_click and _dismiss_event_popup_x(auto, img):
+            _emit("t={:.0f}s Dismissing event_popup via {}".format(elapsed, EVENT_CLOSE_TEMPLATE))
+            last_click_ts = time.monotonic()
+            last_action = "popup:event_x"
+            time.sleep(3)
+            continue
+
         modal_action = classify_login_modal(pairs, w, h)
         if modal_action is not None:
             kind, btn = modal_action

@@ -6315,6 +6315,48 @@ def test_letter_like_module_digit_requires_two_independent_binary_reads(monkeypa
         assert verified == [392, 276]
 
 
+@pytest.mark.parametrize("raw,expected,mode", [
+    ("G1", 61, "ok"),
+    ("GG", 66, "ok"),
+    ("1G0", 160, "ok"),
+    ("G1", None, "disagree"),
+    ("G1", None, "weak"),
+    ("G1", None, "split"),
+])
+def test_leading_and_interior_g_module_recovery_requires_two_binary_reads(monkeypatch, raw, expected, mode):
+    import numpy as np
+    from PIL import Image
+
+    from scripts.ops import run_mirror_cycle as runner
+
+    digits_target = raw.replace("G", "6")
+    verified = []
+
+    def detect(patch):
+        width = patch.shape[1]
+        if width in (370, 772):
+            x, y = (564, 110) if width == 772 else (274, 47)
+            return SimpleNamespace(txts=(raw, "135/136"), boxes=([(x, y)], [(x, 275)]), scores=(0.82, 0.97))
+        if width == 180:
+            return SimpleNamespace(txts=(raw,), boxes=(), scores=(0.93,))
+        if patch.max() == 100:
+            return SimpleNamespace(txts=(raw,), boxes=(), scores=(0.92,))
+        verified.append(width)
+        assert width in (392, 276)
+        if mode == "split":
+            return SimpleNamespace(txts=(digits_target[:1], digits_target[1:]), boxes=(), scores=(0.99, 0.99))
+        val = "68" if (mode == "disagree" and width == 276) else digits_target
+        score = 0.80 if mode == "weak" else 0.99
+        return SimpleNamespace(txts=(val,), boxes=(), scores=(score,))
+
+    rt = dict(auto=None, ScreenShot=None, np=np, ocr=SimpleNamespace(run=detect))
+    monkeypatch.setattr(runner, "_load_runtime", lambda: rt)
+    got = runner.read_lobby_resources(Image.new("RGB", (2560, 1440), (100, 100, 100)))
+    assert got[0] == expected
+    if mode == "ok":
+        assert verified == [392, 276]
+
+
 @pytest.mark.parametrize("readings,expected,takes", [
     ([113, 113], 113, 2), ([9, 9], 9, 2), ([9, 19, 9], None, 3), ([19, 9, 9], 9, 3),
     ([None, 85, 85], 85, 3), ([None, 85, None], None, 3), ([85, None, 85], 85, 3),

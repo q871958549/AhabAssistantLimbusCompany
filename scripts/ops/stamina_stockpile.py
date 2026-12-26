@@ -61,13 +61,13 @@ def _iso(ts: float | None) -> str | None:
     return datetime.fromtimestamp(float(ts)).astimezone().isoformat(timespec="seconds")
 
 
-def load_ledger(path: Path = LEDGER_PATH) -> dict[str, Any]:
-    data = read_json(path)
+def load_ledger(path: Path | None = None) -> dict[str, Any]:
+    data = read_json(LEDGER_PATH if path is None else path)
     return data if isinstance(data, dict) else {}
 
 
-def save_ledger(data: dict[str, Any], path: Path = LEDGER_PATH) -> None:
-    write_json(path, data)
+def save_ledger(data: dict[str, Any], path: Path | None = None) -> None:
+    write_json(LEDGER_PATH if path is None else path, data)
 
 
 def estimate_stamina(ledger: dict[str, Any], now: float | None = None) -> dict[str, Any]:
@@ -224,18 +224,19 @@ def _pause_mirror_loop(
 def handoff_to_mirror_loop(
     ledger: dict[str, Any],
     *,
-    ledger_path: Path = LEDGER_PATH,
+    ledger_path: Path | None = None,
     loop_state_path: Path | None = None,
     loop_lock_path: Path | None = None,
 ) -> dict[str, Any]:
     """Disable stockpile guardian and resume mirror_loop when target modules are reached."""
+    resolved_ledger = LEDGER_PATH if ledger_path is None else ledger_path
     now_ts = time.time()
     ledger["enabled"] = False
     ledger["disabled_at"] = now_ts
     ledger["disabled_iso"] = _iso(now_ts)
     ledger["last_handoff"] = "to_mirror_loop"
     ledger["last_handoff_iso"] = _iso(now_ts)
-    save_ledger(ledger, ledger_path)
+    save_ledger(ledger, resolved_ledger)
 
     _systemctl_user("disable", "--now", TIMER_UNIT)
     restored_daily = bool(ledger.get("prev_daily_timer_enabled"))
@@ -270,14 +271,15 @@ def enter_stockpile_from_low_modules(
     modules: int | None = None,
     stamina_text: Any = None,
     reason: str = "stopped_low_modules",
-    ledger_path: Path = LEDGER_PATH,
+    ledger_path: Path | None = None,
     loop_state_path: Path | None = None,
     loop_lock_path: Path | None = None,
     update_loop_state: bool = True,
     close_game: bool = True,
 ) -> dict[str, Any]:
     """Re-enable stockpile guardian when Mirror Dungeon stops below MIN_MODULES_STOP_FLOOR."""
-    ledger = load_ledger(ledger_path)
+    resolved_ledger = LEDGER_PATH if ledger_path is None else ledger_path
+    ledger = load_ledger(resolved_ledger)
     if not ledger.get("auto_resume_mirror"):
         return {"switched": False, "reason": "auto_cycle_disabled"}
 
@@ -306,7 +308,7 @@ def enter_stockpile_from_low_modules(
             observed_at=now_ts,
             observed_iso=_iso(now_ts),
         )
-    save_ledger(ledger, ledger_path)
+    save_ledger(ledger, resolved_ledger)
     _systemctl_user("enable", "--now", TIMER_UNIT)
 
     target = ledger.get("target_modules")
@@ -331,12 +333,13 @@ def enter_stockpile_from_low_modules(
     }
 
 
-def _record_failure(ledger: dict[str, Any], reason: str, ledger_path: Path = LEDGER_PATH) -> None:
+def _record_failure(ledger: dict[str, Any], reason: str, ledger_path: Path | None = None) -> None:
+    resolved_ledger = LEDGER_PATH if ledger_path is None else ledger_path
     ledger["consecutive_failures"] = int(ledger.get("consecutive_failures", 0)) + 1
     ledger["last_failure_at"] = time.time()
     ledger["last_failure_iso"] = _iso(ledger["last_failure_at"])
     ledger["last_error"] = reason
-    save_ledger(ledger, ledger_path)
+    save_ledger(ledger, resolved_ledger)
 
 
 def _append_nav_event(
@@ -427,14 +430,16 @@ def cmd_disable(args: argparse.Namespace) -> int:
 def cmd_tick(
     args: argparse.Namespace,
     *,
-    ledger_path: Path = LEDGER_PATH,
-    lock_path: Path = LOCK_PATH,
+    ledger_path: Path | None = None,
+    lock_path: Path | None = None,
 ) -> int:
     from scripts.ops import watchdog_mirror as wd
     from scripts.ops.inspect_screen import collect_processes, inspect_screen
     from scripts.ops.run_daily_once import run_daily
     from scripts.ops.run_mirror_cycle import read_lobby_resources
 
+    ledger_path = LEDGER_PATH if ledger_path is None else ledger_path
+    lock_path = LOCK_PATH if lock_path is None else lock_path
     ledger = load_ledger(ledger_path)
     plan = daily_schedule.DailyPlan()
     wake, reason = should_wake(ledger, plan.status(), force=bool(args.force))
@@ -464,6 +469,8 @@ def cmd_tick(
                 return DEFER
             if not wd.relaunch_game():
                 _record_failure(ledger, "relaunch_failed", ledger_path)
+                if not args.keep_open:
+                    close_managed_game()
                 _emit("STOCKPILE_FAIL reason=relaunch_failed")
                 return 2
             launched_by_us = True
