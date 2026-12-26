@@ -236,7 +236,8 @@ def retry(*, battle_frame=None):
             return False
         if is_windows and candidate is not None and _clean_turn(candidate):
             return
-        if auto.take_screenshot() is None:
+        shot = auto.take_screenshot()
+        if shot is None:
             continue
         if auto.find_element("base/connecting_assets.png", threshold=0.74):
             continue
@@ -251,7 +252,16 @@ def retry(*, battle_frame=None):
                 continue
             click_title_screen_safely()
             continue
-        if auto.click_element("base/only_option_assets.png", model="clam"):
+        if auto.find_element("base/only_option_assets.png", model="clam"):
+            from module.perception.mirror_gate import MirrorMaintenanceError, detect_maintenance_modal_on_frame
+
+            maint_msg = detect_maintenance_modal_on_frame(
+                shot if shot is not None else getattr(auto, "screenshot", None)
+            )
+            auto.click_element("base/only_option_assets.png", model="clam")
+            if maint_msg:
+                log.warning(f"[Maintenance] 检测到维护弹窗（{maint_msg}），立即中止重试并交由调度层挂起")
+                raise MirrorMaintenanceError(f"镜牢入口维护中：{maint_msg}")
             auto.sleep(5)
             if not check_game_running():
                 log.debug("检测到游戏未运行，调用 init_game() 重新初始化")

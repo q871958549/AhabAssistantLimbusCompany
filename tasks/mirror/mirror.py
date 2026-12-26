@@ -1114,32 +1114,70 @@ class Mirror:
                 if auto.click_element("mirror/road_in_mir/setting_assets.png"):
                     continue
 
+            # The optional extension prompt leaves the map visible behind it.
+            # Resolve extension / Parallel Superposition modals BEFORE checking reward-claim
+            # templates so <15F endless runs never prematurely click claim_rewards.
+            if getattr(self, "decline_extension", None) and self.decline_extension():
+                log.info("已对五层加层提示点一次取消，等待结算画面")
+                continue
+
+            has_infinity_modal = bool(auto.find_element("mirror/infinity_mirror_assets.png"))
+            if has_infinity_modal:
+                if getattr(self, "endless_mode", False):
+                    if self._confirm_endless_modal_if_present(confirmed_present=True):
+                        continue
+                elif getattr(self, "decline_extension", None):
+                    raise cannotOperateGameError("五层加层提示未核实，保留现场")
+                else:
+                    auto.click_element("mirror/infinity_mirror_close_assets.png")
+                    continue
+            elif getattr(self, "endless_mode", False) and self._confirm_endless_modal_if_present():
+                continue
+
             # 镜牢结束领取奖励
             # 注意：battle_statistics 图标在单场战斗胜利页也会出现，不能单靠它判整轮结束；
-            # 只有同时满足「领取奖励」或「100% 完成」标记，才视为镜牢通关结算。
-            has_statistics = auto.find_element("mirror/claim_reward/battle_statistics_assets.png")
-            if has_statistics and (
-                auto.find_element("mirror/claim_reward/claim_rewards_assets.png")
-                or auto.find_element("mirror/claim_reward/complete_mirror_100%_assets.png")
+            # 无尽 15 牢未满 15 层（且非主动止损放弃）时，严禁单凭局部模板跳入领奖结算。
+            from module.perception.mirror_gate import should_allow_reward_settlement
+
+            has_statistics = bool(auto.find_element("mirror/claim_reward/battle_statistics_assets.png"))
+            has_claim_rewards = bool(auto.find_element("mirror/claim_reward/claim_rewards_assets.png"))
+            has_complete_100 = bool(auto.find_element("mirror/claim_reward/complete_mirror_100%_assets.png"))
+            has_use_enk = bool(
+                auto.find_element("mirror/claim_reward/use_enkephalin_assets.png", threshold=0.9, model="clam")
+            )
+            if should_allow_reward_settlement(
+                endless_mode=bool(getattr(self, "endless_mode", False)),
+                current_floor=self.floor,
+                forfeit_requested=bool(getattr(self, "_request_forfeit_settle", False)),
+                endless_modal_present=has_infinity_modal,
+                has_statistics=has_statistics,
+                has_claim_rewards=has_claim_rewards,
+                has_complete_100=has_complete_100,
+                has_use_enkephalin=has_use_enk,
             ):
-                if auto.click_element("mirror/claim_reward/claim_rewards_assets.png") is False:
-                    claim_rewards_bbox = ImageUtils.get_bbox(
-                        ImageUtils.load_image("mirror/claim_reward/claim_rewards_assets.png")
-                    )
-                    auto.mouse_click(
-                        (claim_rewards_bbox[0] + claim_rewards_bbox[2]) / 2,
-                        (claim_rewards_bbox[1] + claim_rewards_bbox[3]) / 2,
-                    )
-                break
-            if auto.find_element("mirror/claim_reward/claim_rewards_assets.png") and auto.find_element(
-                "mirror/claim_reward/complete_mirror_100%_assets.png"
-            ):
-                break
-            if auto.find_element(
-                "mirror/claim_reward/use_enkephalin_assets.png",
-                threshold=0.9,
-                model="clam",
-            ):
+                if (
+                    getattr(self, "endless_mode", False)
+                    and not getattr(self, "_request_forfeit_settle", False)
+                    and (self.floor or 0) < 15
+                    and not has_use_enk
+                ):
+                    # Re-check on a fresh frame so a post-boss F14 transition never mis-triggers claim.
+                    if auto.take_screenshot() is not None and (
+                        self._confirm_endless_modal_if_present()
+                        or auto.find_element("mirror/road_in_mir/select_encounter_reward_card_assets.png")
+                        or auto.find_element("mirror/road_in_mir/acquire_ego_gift_card.png")
+                        or auto.find_element("mirror/theme_pack/feature_theme_pack_assets.png")
+                    ):
+                        continue
+                if has_statistics and (has_claim_rewards or has_complete_100) and not has_use_enk:
+                    if auto.click_element("mirror/claim_reward/claim_rewards_assets.png") is False:
+                        claim_rewards_bbox = ImageUtils.get_bbox(
+                            ImageUtils.load_image("mirror/claim_reward/claim_rewards_assets.png")
+                        )
+                        auto.mouse_click(
+                            (claim_rewards_bbox[0] + claim_rewards_bbox[2]) / 2,
+                            (claim_rewards_bbox[1] + claim_rewards_bbox[3]) / 2,
+                        )
                 break
 
             if has_statistics and self._dismiss_battle_victory():
@@ -1181,7 +1219,7 @@ class Mirror:
                 )
                 tp_dt = time.time() - t0
                 if self._record_scene_dispatch("theme_pack", tp_dt, detail=f"floor {self.floor}"):
-                    break
+                    return False
                 if self.re_formation_each_floor:
                     self.first_battle = True
                 if new_floor:
@@ -1203,25 +1241,6 @@ class Mirror:
             # 遇到选择增益事件（少见）
             if auto.click_element("mirror/road_in_mir/event_effect_button.png", threshold=0.75):
                 auto.click_element("mirror/road_in_mir/select_event_effect_confirm.png")
-                continue
-
-            # The optional extension prompt leaves the map visible behind it.
-            # Resolve only a verified five-floor stop before dispatching routes.
-            if getattr(self, "decline_extension", None) and self.decline_extension():
-                log.info("已对五层加层提示点一次取消，等待结算画面")
-                continue
-
-            # 无尽模式 / 取消十层弹窗须优先于地图寻路检测，避免半透明遮罩下误点地图节点触发「取消」
-            if auto.find_element("mirror/infinity_mirror_assets.png"):
-                if getattr(self, "endless_mode", False):
-                    if self._confirm_endless_modal_if_present(confirmed_present=True):
-                        continue
-                elif getattr(self, "decline_extension", None):
-                    raise cannotOperateGameError("五层加层提示未核实，保留现场")
-                else:
-                    auto.click_element("mirror/infinity_mirror_close_assets.png")
-                    continue
-            elif getattr(self, "endless_mode", False) and self._confirm_endless_modal_if_present():
                 continue
 
             # 在镜牢中寻路
@@ -1315,7 +1334,7 @@ class Mirror:
                     tf_dt = time.time() - t0
                     self.first_battle = False
                     if self._record_scene_dispatch("team_formation", tf_dt, detail=f"floor {self.floor}"):
-                        break
+                        return False
                     continue
                 # 战斗配队失败的情况
                 if auto.click_element("teams/none_sinner_assets.png", model="clam"):
@@ -1363,28 +1382,28 @@ class Mirror:
                 "battle/in_mirror_assets.png"
             ):
                 if self._dispatch_fight():
-                    break
+                    return False
                 continue
             elif battle.identify_keyword_turn and self.LOOP_COUNT - main_loop_count < 5:
                 if auto.find_element("battle/turn_assets.png") or auto.find_element("battle/in_mirror_assets.png"):
                     if self._dispatch_fight():
-                        break
+                        return False
                     continue
             else:
                 turn_bbox = ImageUtils.get_bbox(ImageUtils.load_image("battle/turn_assets.png"))
                 turn_ocr_result = auto.find_text_element("turn", turn_bbox)
                 if turn_ocr_result is not False:
                     if self._dispatch_fight():
-                        break
+                        return False
                     continue
             if auto.find_element("battle/win_rate_card.png") and auto.find_element("battle/gear_right.png"):
                 if self._dispatch_fight():
-                    break
+                    return False
                 continue
             # 如果遇到选择ego饰品的情况（置于战斗接管前，避免战后选词条/饰品被误判为战斗阶段）
             if auto.find_element("mirror/road_in_mir/acquire_ego_gift_card.png"):
                 if self._dispatch_acquire_ego_gift(type=1):
-                    break
+                    return False
                 continue
             if (
                 main_loop_count < 50
@@ -1395,11 +1414,11 @@ class Mirror:
                 )
             ):
                 if self._dispatch_acquire_ego_gift(type=2):
-                    break
+                    return False
                 continue
             if main_loop_count < 30 and auto.find_language_text("拒绝饰品", "refuse"):
                 if self._dispatch_acquire_ego_gift(type=2):
-                    break
+                    return False
                 continue
 
             # Keep the pre-click panel. The next frame can already be the encounter reward selection.
@@ -1416,7 +1435,7 @@ class Mirror:
                 self.get_reward_card()
                 rc_dt = time.time() - t0
                 if self._record_scene_dispatch("reward_card", rc_dt, detail=f"floor {self.floor}"):
-                    break
+                    return False
                 continue
 
             # 镜牢星光
@@ -1447,7 +1466,7 @@ class Mirror:
                 # its screen intact and reach the same handler as a direct match.
                 if selecting:
                     if self._dispatch_fight():
-                        break
+                        return False
                     continue
 
             # 遇到事件
@@ -1458,7 +1477,7 @@ class Mirror:
                 self.event_handling()
                 ev_dt = time.time() - t0
                 if self._record_scene_dispatch("event", ev_dt, detail=f"floor {self.floor}"):
-                    break
+                    return False
                 continue
             if (
                 auto.find_element("event/choices_assets.png")
@@ -1470,7 +1489,7 @@ class Mirror:
                 self.event_handling()
                 ev_dt = time.time() - t0
                 if self._record_scene_dispatch("event", ev_dt, detail=f"floor {self.floor}"):
-                    break
+                    return False
                 continue
 
             # 挑战制约配置（高层进入特殊节点/挑战关卡时的制约面板）
@@ -1487,7 +1506,7 @@ class Mirror:
                 _, elapsed = self._time_call(self.in_shop)
                 self.shop_total_time += elapsed
                 if self._record_scene_dispatch("shop", elapsed, detail=f"floor {self.floor}"):
-                    break
+                    return False
                 continue
 
             # 在主界面时，开始进入镜牢
@@ -1628,30 +1647,7 @@ class Mirror:
                     if getattr(self, "_receipt_submitted", False):
                         self._receipt_exit_attempted = True
                         continue
-                    if cfg.no_weekly_bonuses:
-                        bonuses = auto.find_element(
-                            "mirror/claim_reward/weekly_bonuses.png",
-                            find_type="image_with_multiple_targets",
-                            take_screenshot=True,
-                        )
-                        if len(bonuses) >= 1:
-                            for _ in range(len(bonuses)):
-                                position = bonuses.pop(-1)
-                                auto.mouse_click(position[0], position[1])
-                    if cfg.hard_mirror_single_bonuses:
-                        log.debug("开启了困牢单次领取奖励，如果存在多次奖励，则将单次领取")
-                        auto.sleep(1)
-                        bonuses = auto.find_element(
-                            "mirror/claim_reward/weekly_bonuses.png",
-                            find_type="image_with_multiple_targets",
-                            take_screenshot=True,
-                        )
-                        bonuses = sorted(bonuses, key=lambda x: x[0])
-                        if len(bonuses) > 1:
-                            for _ in range(len(bonuses) - 1):
-                                position = bonuses.pop(-1)
-                                auto.mouse_click(position[0], position[1])
-
+                    self._apply_weekly_bonus_preferences(sleep_before_single=True)
                     self._remember_pass_offer()
                     if self._claim_with_modules(take_screenshot=True):
                         auto.sleep(1)
@@ -3494,6 +3490,30 @@ class Mirror:
         self._receipt_submitted = True
         return auto.mouse_action_with_pos(fresh, offset=False)
 
+    def _apply_weekly_bonus_preferences(self, *, sleep_before_single: bool = False) -> None:
+        if cfg.no_weekly_bonuses:
+            bonuses = auto.find_element(
+                "mirror/claim_reward/weekly_bonuses.png",
+                find_type="image_with_multiple_targets",
+                take_screenshot=True,
+            )
+            for position in reversed(bonuses):
+                auto.mouse_click(position[0], position[1])
+        if cfg.hard_mirror_single_bonuses:
+            if sleep_before_single:
+                log.debug("开启了困牢单次领取奖励，如果存在多次奖励，则将单次领取")
+                auto.sleep(1)
+            bonuses = sorted(
+                auto.find_element(
+                    "mirror/claim_reward/weekly_bonuses.png",
+                    find_type="image_with_multiple_targets",
+                    take_screenshot=True,
+                ),
+                key=lambda x: x[0],
+            )
+            for position in reversed(bonuses[1:]):
+                auto.mouse_click(position[0], position[1])
+
     def get_reward_in_road(self):
         main_loop_count = 20
         auto.model = "clam"
@@ -3501,60 +3521,27 @@ class Mirror:
             if auto.take_screenshot() is None:
                 auto.mouse_to_blank()
                 continue
-            # 如果回到主界面，退出循环
             if self._dismiss_reward_receipt():
                 return True
-            if auto.click_element(
-                "mirror/claim_reward/claim_rewards_confirm_assets.png",
-                threshold=0.75,
-                model="clam",
-            ):
+            if auto.click_element("mirror/claim_reward/claim_rewards_confirm_assets.png", threshold=0.75, model="clam"):
                 continue
             if self.hard_reward_eligible and cfg.save_rewards:
                 auto.click_element("mirror/claim_reward/claim_rewards_assets.png")
                 auto.sleep(1)
-                pos = auto.find_element(
-                    "mirror/claim_reward/use_enkephalin_assets.png",
-                    take_screenshot=True,
-                )
+                pos = auto.find_element("mirror/claim_reward/use_enkephalin_assets.png", take_screenshot=True)
                 if pos:
                     auto.mouse_click(pos[0] - 300 * (cfg.set_win_size / 1440), pos[1])
                     auto.sleep(1)
                 continue
             elif auto.click_element("mirror/claim_reward/claim_rewards_assets.png"):
                 auto.sleep(1)
-                if cfg.no_weekly_bonuses:
-                    bonuses = auto.find_element(
-                        "mirror/claim_reward/weekly_bonuses.png",
-                        find_type="image_with_multiple_targets",
-                        take_screenshot=True,
-                    )
-                    if len(bonuses) >= 1:
-                        for _ in range(len(bonuses)):
-                            position = bonuses.pop(-1)
-                            auto.mouse_click(position[0], position[1])
-                if cfg.hard_mirror_single_bonuses:
-                    bonuses = auto.find_element(
-                        "mirror/claim_reward/weekly_bonuses.png",
-                        find_type="image_with_multiple_targets",
-                        take_screenshot=True,
-                    )
-                    bonuses = sorted(bonuses, key=lambda x: x[0])
-                    if len(bonuses) > 1:
-                        for _ in range(len(bonuses) - 1):
-                            position = bonuses.pop(-1)
-                            auto.mouse_click(position[0], position[1])
-                if auto.click_element(
-                    "mirror/claim_reward/use_enkephalin_assets.png",
-                    take_screenshot=True,
-                ):
+                self._apply_weekly_bonus_preferences()
+                if auto.click_element("mirror/claim_reward/use_enkephalin_assets.png", take_screenshot=True):
                     auto.sleep(1)
-                # TODO: 统计获取的coins
                 continue
-            if auto.click_element("mirror/claim_reward/use_enkephalin_assets.png", threshold=0.75):  # 降低识别阈值
+            if auto.click_element("mirror/claim_reward/use_enkephalin_assets.png", threshold=0.75):
                 auto.sleep(1)
                 continue
-            # 处理周年活动弹出的窗口
             if auto.click_element("home/close_anniversary_event_assets.png"):
                 continue
             retry()
@@ -3564,10 +3551,8 @@ class Mirror:
             if main_loop_count < 10:
                 auto.model = "normal"
                 auto.mouse_to_blank(move_back=False)
-                log.debug("识别模式切换到正常模式")
             if main_loop_count < 5:
                 auto.model = "aggressive"
-                log.debug("识别模式切换到激进模式")
             if main_loop_count < 0:
                 raise cannotOperateGameError("镜牢奖励领取出错,请手动操作重试")
 

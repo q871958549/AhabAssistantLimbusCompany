@@ -853,6 +853,11 @@ def _handle_runner_dead(state: dict, now: float, *, game_lost: bool = False) -> 
         state["previous_issue"] = key
         state["infra_strikes"] = prior + 1
         if action == "STALLED":
+            if summary.get("outcome") == "maintenance":
+                from module.perception.mirror_gate import apply_maintenance_pause
+
+                notify_executor(f"[AALC 镜牢] {apply_maintenance_pause(state, summary)}")
+                return "PAUSED"
             if summary.get("outcome") == "stopped_low_modules":
                 from scripts.ops import stamina_stockpile
 

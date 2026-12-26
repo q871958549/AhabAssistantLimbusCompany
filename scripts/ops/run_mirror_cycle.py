@@ -31,6 +31,8 @@ from module.expert.progress_watchdog import (  # noqa: E402
     build_handoff_packet,
     write_handoff_packet,
 )
+from module.perception.lobby import parse_stamina_ratio  # noqa: E402
+from module.perception.mirror_gate import MirrorMaintenanceError  # noqa: E402
 from scripts.ops import managed_display  # noqa: E402
 from scripts.ops import mirror_recovery as recovery  # noqa: E402
 from scripts.ops.mirror_credit import capture_offer, confirmed_push_clear, farm_debit_balance  # noqa: E402
@@ -868,11 +870,8 @@ def read_lobby_resources(shot_override: Any = None) -> tuple[int | None, int | N
 
             if stamina_cur is None:
                 stam_parts = [txt for cx, cy, txt in sorted(items, key=lambda it: it[0]) if cy >= 1300.0]
-                if stam_parts:
-                    sm = re.search(r"(\d+)\s*/\s*(\d+)", " ".join(stam_parts))
-                    if sm:
-                        stamina_cur = int(sm.group(1))
-                        stamina_max = int(sm.group(2))
+                if stam_ratio := parse_stamina_ratio(" ".join(stam_parts)):
+                    stamina_cur, stamina_max = stam_ratio
 
             try:
                 isolated = _run_ocr_items(shot, (840, 1240, 1020, 1325), upscale=up)
@@ -895,14 +894,8 @@ def read_lobby_resources(shot_override: Any = None) -> tuple[int | None, int | N
                         for token, x, y, score in balance_tokens)
                 and _confirmed_double_four(shot, ocr)):
             winners.add(44)
-        if (
-            len(winners) == 2
-            and len(votes) == 4
-            and votes[:2] == votes[2:]
-            and _is_rotated_module_pair(votes[0], votes[1])
-            and h >= 720
-            and abs(w / h - 16 / 9) <= .02
-        ):
+        if (len(winners) == 2 and len(votes) == 4 and votes[:2] == votes[2:]
+                and _is_rotated_module_pair(votes[0], votes[1]) and h >= 720 and abs(w / h - 16 / 9) <= .02):
             # The orientation classifier can consistently turn 99 into 66
             # in the wide bar. Only break this specific tie on two upright
             # crops confirming the isolated digits at independent bounds.
@@ -1943,6 +1936,9 @@ def _run_cycle(args: argparse.Namespace) -> int:
         error_detail = str(exc)
     except _DisplayLostError as exc:
         outcome = "display_lost"
+        error_detail = str(exc)
+    except MirrorMaintenanceError as exc:
+        outcome = "maintenance"
         error_detail = str(exc)
     except recovery.RecoveryDenied:
         # Leave the blocked opening untouched. The exclusive caller writes the stop report.

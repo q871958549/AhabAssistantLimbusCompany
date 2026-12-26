@@ -155,7 +155,7 @@ def recovery_action(summary: dict, previous_issue: str | None, prior_strikes: in
 
 def _recovery_action(summary: dict, previous_issue: str | None, prior_strikes: int, version: int) -> str:
     outcome = str(summary.get("outcome") or "missing_summary")
-    if outcome in {"recovery_denied", "stopped_low_modules"}:
+    if outcome in {"recovery_denied", "stopped_low_modules", "maintenance"}:
         return "STALLED"
     if summary.get("resume_checked") is False:
         return "STALLED"

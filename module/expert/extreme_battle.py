@@ -20,7 +20,9 @@ import numpy as np
 from module.automation import auto
 from module.automation.screenshot import ScreenShot
 from module.config import cfg
+from module.expert import battle_hooks
 from module.expert import battle_receipts as receipts
+from module.expert import ego_wheel as _ego_wheel
 from module.expert.battle_telemetry import BattleObservations
 from module.expert.progress_watchdog import (
     BATTLE_HARD_LIMIT_SEC,
@@ -84,87 +86,15 @@ class ExtremeBattleSummary:
         return asdict(self)
 
 
-_TEAM_HEAL_EGO_KEYWORDS: tuple[str, ...] = ("液囊", "水袋", "执行", "荆棘花园", "我出剪刀")
-_SELF_HEAL_EGO_KEYWORDS: tuple[str, ...] = ("提灯",)
-_HEAL_EGO_KEYWORDS: tuple[str, ...] = _TEAM_HEAL_EGO_KEYWORDS + _SELF_HEAL_EGO_KEYWORDS
-# Don's scissors need a clash win. Do not rely on a conditional heal on
-# a losing / staggered board. Keep owner checks for all other wheels.
-_DIRECT_TEAM = tuple(k for k in _TEAM_HEAL_EGO_KEYWORDS if k != "我出剪刀")
-_DIRECT_HEAL = _DIRECT_TEAM + _SELF_HEAL_EGO_KEYWORDS
-_SP_EGO_KEYWORDS: tuple[str, ...] = ("液囊", "水袋", "表象放射器", "太虚幻境", "空即是色", "盲目")
-# 表象放射器保留回理和玫瑰清花用途。不能仅因没有其他候选就把它当作破局牌。
-_CLASH_BREAK_EGO_KEYWORDS: tuple[str, ...] = (
-    "永劫",
-    "蔑视与敬畏",
-    "盲目",
-    "血肉之茧",
-    "血雾",
-    "黑檀",
-    "黑枝",
-    "狐雨",
-    "魔弹",
-    "拘束",
-    "赤瞳",
-    "第四根火柴",
-    "火柴之焰",
-    "三千大世界",
-    "障眼把戏",
-    "冰结之爪",
-    "森罗炎象",
-    "执行",
-    "覆水难收",
-    "迫近之日",
-    "渴血",
-    "太虚幻境",
-    "空即是色",
-)
-_EGO_CLASH_TIER_BONUS: dict[str, float] = {
-    "永劫": 40.0,
-    "蔑视与敬畏": 40.0,
-    "盲目": 40.0,
-    "血肉之茧": 40.0,
-    "血雾": 40.0,
-    "狐雨": 40.0,
-    "拘束": 40.0,
-    "魔弹": 32.0,
-    "黑檀": 30.0,
-    "黑枝": 30.0,
-    "赤瞳": 28.0,
-    "第四根火柴": 26.0,
-    "火柴之焰": 26.0,
-    "三千大世界": 26.0,
-    "障眼把戏": 24.0,
-    "冰结之爪": 24.0,
-    "执行": 22.0,
-    "覆水难收": 22.0,
-    "森罗炎象": 22.0,
-    "渴血": 20.0,
-    "迫近之日": 14.0,
-    "太虚幻境": 14.0,
-    "空即是色": 12.0,
-}
-_AOE_BURST_EGO_KEYWORDS: tuple[str, ...] = (
-    "水袋",
-    "液囊",
-    "障眼把戏",
-    "冰结之爪",
-    "黑檀枝干",
-    "第四根火柴",
-    "火柴之焰",
-    "三千大世界",
-    "表象放射器",
-    "太虚幻境",
-    "乌瞰刀",
-    "盲目",
-    "黑檀",
-    "黑枝",
-    "拘束",
-    "提灯",
-    "狐雨",
-    "执行",
-    "荆棘花园",
-    "覆水难收",
-)
+_TEAM_HEAL_EGO_KEYWORDS = _ego_wheel.TEAM_HEAL_EGO_KEYWORDS
+_SELF_HEAL_EGO_KEYWORDS = _ego_wheel.SELF_HEAL_EGO_KEYWORDS
+_HEAL_EGO_KEYWORDS = _ego_wheel.HEAL_EGO_KEYWORDS
+_DIRECT_TEAM = _ego_wheel.DIRECT_TEAM
+_DIRECT_HEAL = _ego_wheel.DIRECT_HEAL
+_SP_EGO_KEYWORDS = _ego_wheel.SP_EGO_KEYWORDS
+_CLASH_BREAK_EGO_KEYWORDS = _ego_wheel.CLASH_BREAK_EGO_KEYWORDS
+_EGO_CLASH_TIER_BONUS = _ego_wheel.EGO_CLASH_TIER_BONUS
+_AOE_BURST_EGO_KEYWORDS = _ego_wheel.AOE_BURST_EGO_KEYWORDS
 _ARCHETYPE_PREFERRED_SINS: dict[str, list[str]] = {
     "bleed": ["lust", "envy"],
     "burn": ["wrath", "lust"],
@@ -273,8 +203,7 @@ def slot_has_s3_glow(frame_bgr: np.ndarray | None, slot_x: int, scale: float = 1
     return int(cyan_aura.sum()) >= 220
 
 
-def _has_zero_corrosion(text: str) -> bool:
-    return bool(re.search(r"(?<!\d)0%", text or ""))
+_has_zero_corrosion = _ego_wheel.has_zero_corrosion
 
 
 # The alternating red ENEMY label can be dimmed or partially clipped.
@@ -1814,13 +1743,13 @@ def classify_slot_sins_bgr(
 
 
 def _is_ego_wheel_open(frame_bgr: np.ndarray | None, ocr_fn: Callable[[np.ndarray], Any] | None = None) -> tuple[bool, str]:
-    """轻量单次检测 E.G.O 轮盘是否处于展开态（仅扫顶部表头，避免重复整轮盘 OCR）。"""
-    if frame_bgr is None or getattr(frame_bgr, "size", 0) == 0:
-        return (False, "")
-    h, w = frame_bgr.shape[:2]
-    header_crop = frame_bgr[int(0.11 * h) : int(0.32 * h), int(0.15 * w) : int(0.85 * w)]
-    header_txt = _default_ocr_text(header_crop, ocr_fn=ocr_fn)
-    return (("侵蚀" in header_txt or "更多信息" in header_txt), header_txt)
+    """轻量单次检测 E.G.O 轮盘是否处于展开态（委托 `module.expert.ego_wheel`）。"""
+    return _ego_wheel.is_ego_wheel_open(
+        frame_bgr,
+        ocr_fn=ocr_fn,
+        ocr_runner=ocr,
+        default_ocr_text_fn=_default_ocr_text,
+    )
 
 
 def _inspect_ego_wheel_once(
@@ -1832,210 +1761,20 @@ def _inspect_ego_wheel_once(
     diag_out: dict[str, Any] | None = None,
     preview_target: tuple[int, int] | None = None,
 ) -> tuple[tuple[int, int] | None, bool, str, list[str]]:
-    """单次解析展开的 E.G.O 轮盘，返回 `(target, wheel_open, header_txt, wheel_txts)`，杜绝重复 OCR。
-    当命中多张卡片时按「阶位(WAW>HE>TETH) + 关键词顺位 + 卡面点数」综合择优，并跳过 exclude_x_centers 已试卡。
-    """
-    if frame_bgr is None or getattr(frame_bgr, "size", 0) == 0:
-        return (None, False, "", [])
-    h, w = frame_bgr.shape[:2]
-
-    wheel_open, header_txt = _is_ego_wheel_open(frame_bgr, ocr_fn=ocr_fn)
-    if not wheel_open:
-        return (None, False, header_txt, [])
-
-    card_y = int(round(0.292 * h))  # 2560x1440 下为 420
-    far_right_probe = frame_bgr[int(0.20 * h) : int(0.42 * h), int(0.72 * w) : int(0.80 * w)]
-    left_probe = frame_bgr[int(0.20 * h) : int(0.42 * h), int(0.25 * w) : int(0.38 * w)]
-    mid_left_probe = frame_bgr[int(0.20 * h) : int(0.42 * h), int(0.32 * w) : int(0.44 * w)]
-
-    far_right_mean = float(far_right_probe.mean()) if far_right_probe.size else 0.0
-    left_mean = float(left_probe.mean()) if left_probe.size else 0.0
-    mid_left_mean = float(mid_left_probe.mean()) if mid_left_probe.size else 0.0
-    wheel_txts_cache: list[str] = []
-    use_clash_tier_rank = preferred_keywords == _CLASH_BREAK_EGO_KEYWORDS
-    exclude_radius = max(70, int(round(0.06 * w)))
-
-    def _is_excluded(cx_val: int) -> bool:
-        return any(abs(cx_val - ex) <= exclude_radius for ex in exclude_x_centers)
-
-    def _candidate_score(matched_kw: str, kw_idx: int, local_power: int = 0) -> tuple[bool, float]:
-        kw_priority = float(max(0, len(preferred_keywords) - kw_idx)) * 2.0
-        tier_bonus = _EGO_CLASH_TIER_BONUS.get(matched_kw, 0.0) if use_clash_tier_rank else 0.0
-        power_bonus = float(min(max(local_power, 0), 50)) * (0.6 if use_clash_tier_rank else 0.1)
-        # A personal heal is a fallback even when it has a higher roll than a party heal.
-        personal = preferred_keywords in (_HEAL_EGO_KEYWORDS, _DIRECT_HEAL) and matched_kw in _SELF_HEAL_EGO_KEYWORDS
-        return not personal, tier_bonus + kw_priority + power_bonus
-
-    def _parse_local_power(texts_with_x: list[tuple[str, int]], target_cx: int) -> int:
-        best_base = 0
-        best_coin = 0
-        x_tol = max(110, int(round(0.075 * w)))
-        for t_val, tx in texts_with_x:
-            if abs(tx - target_cx) > x_tol:
-                continue
-            for m_plus in re.finditer(r"\+\s*(\d{1,2})\b", t_val):
-                v = int(m_plus.group(1))
-                if 2 <= v <= 25:
-                    best_coin = max(best_coin, v)
-            for m_num in re.finditer(r"\b(\d{2})\b", t_val):
-                v = int(m_num.group(1))
-                if 16 <= v <= 42:
-                    best_base = max(best_base, v)
-        return best_base + best_coin
-
-    def _pick_preferred(x_fracs: tuple[float, ...]) -> tuple[int, int] | None:
-        if not preferred_keywords:
-            return None
-        best_choice: tuple[tuple[bool, float], tuple[int, int]] | None = None
-        for frac in x_fracs:
-            cx = int(round(frac * w))
-            if _is_excluded(cx):
-                continue
-            x1 = max(0, int(round((frac - 0.09) * w)))
-            x2 = min(w, int(round((frac + 0.09) * w)))
-            banner = frame_bgr[int(0.14 * h) : int(0.26 * h), x1:x2]
-            name_crop = frame_bgr[int(0.35 * h) : int(0.47 * h), x1:x2]
-            banner_txt = _default_ocr_text(banner, ocr_fn=ocr_fn)
-            name_txt = _default_ocr_text(name_crop, ocr_fn=ocr_fn)
-            matched_pair = next(((idx, kw) for idx, kw in enumerate(preferred_keywords) if kw in name_txt), None)
-            if matched_pair is not None:
-                # 避免高侵蚀度过载风险卡（除非是 ZAYIN / 0% 侵蚀）
-                pct_m = re.search(r"(\d+)\s*%", banner_txt)
-                if pct_m and int(pct_m.group(1)) >= 40:
-                    continue
-                kw_idx, kw = matched_pair
-                local_pwr = _parse_local_power([(name_txt, cx), (banner_txt, cx)], cx)
-                score = _candidate_score(kw, kw_idx, local_pwr)
-                if best_choice is None or score > best_choice[0]:
-                    best_choice = (score, (cx, card_y))
-        return best_choice[1] if best_choice is not None else None
-
-    def _scan_full_wheel_preferred() -> tuple[int, int] | None:
-        nonlocal wheel_txts_cache
-        if not preferred_keywords or ocr_fn is not None:
-            return None
-        # One pass over titles and power values, independent of the display scale.
-        # Sharpen small labels for OCR only. Brightness is read from the original.
-        sx, sy = w / 2560, h / 1440
-        wheel_crop = frame_bgr[round(550*sy):round(850*sy), round(240*sx):round(2320*sx)]
-        if wheel_crop.size == 0:
-            return None
-        if wheel_crop.shape[:2] != (300, 2080):
-            wheel_crop = cv2.resize(wheel_crop, (2080, 300), interpolation=cv2.INTER_CUBIC)
-            blur = cv2.GaussianBlur(wheel_crop, (5, 5), 1.4)
-            wheel_crop = cv2.addWeighted(wheel_crop, 2, blur, -1, 0)
-        try:
-            res = ocr.run(wheel_crop)
-        except Exception:
-            return None
-        txts_raw = getattr(res, "txts", None)
-        boxes_raw = getattr(res, "boxes", None)
-        if txts_raw is None or boxes_raw is None:
-            return None
-        txts_list = [str(t).strip() for t in list(txts_raw)]
-        boxes_list = list(boxes_raw)
-        scores = getattr(res, "scores", None)
-        texts_with_x: list[tuple[str, int]] = []
-        titles: list[tuple[str, int, int]] = []
-        for i, (text, box) in enumerate(zip(txts_list, boxes_list)):
-            try:
-                x = round((240 + sum(float(p[0]) for p in box) / len(box)) * sx)
-                y = round((550 + sum(float(p[1]) for p in box) / len(box)) * sy)
-                score = 1. if scores is None else float(scores[i])
-            except (TypeError, ValueError, IndexError, ZeroDivisionError, OverflowError):
-                continue
-            texts_with_x.append((text, x))
-            # The 1440p wheel places titles around y=695 (712 windowed).
-            # Ignore background enemies, effect descriptions and price digits.
-            if (.80 <= score <= 1 and 320 <= x * 2560 / w <= 2240 and 580 <= y * 1440 / h <= 825
-                    and re.search(r"[一-鿿]", text) and "攻击容量" not in text):
-                titles.append((receipts.wheel_title(text), x, y))
-        wheel_txts_cache = [name for name, _, _ in titles]
-        names = set(wheel_txts_cache)
-        support = preferred_keywords in (_TEAM_HEAL_EGO_KEYWORDS, _HEAL_EGO_KEYWORDS, _SP_EGO_KEYWORDS,
-                                         _DIRECT_HEAL, _DIRECT_TEAM)
-        choices = preferred_keywords
-        if (diag_out or {}).get("personal_lantern") and not receipts.personal_lantern(wheel_txts_cache):
-            # An incomplete or changed wheel can still show a verified party heal.
-            choices = _DIRECT_TEAM
-        if preferred_keywords in (_TEAM_HEAL_EGO_KEYWORDS, _DIRECT_TEAM) and receipts.group_lantern(names):
-            choices += _SELF_HEAL_EGO_KEYWORDS
-
-        best_choice: tuple[tuple[bool, float], tuple[int, int]] | None = None
-        eligible: list[int] = []
-        for title, abs_cx, cy in titles:
-            if use_clash_tier_rank and title in (diag_out or {}).get("avoid_titles", ()):
-                continue
-            if _is_excluded(abs_cx) or (support and not receipts.support_card(title, names)):
-                continue
-            matched_pair = next(((idx, kw) for idx, kw in enumerate(choices)
-                                 if kw in title and (kw not in {"执行", "提灯", "液囊", "水袋", "盲目"} or title == kw)), None)
-            if matched_pair is None or not receipts.lit_title(frame_bgr, abs_cx, cy):
-                continue
-            bx1 = max(0, abs_cx - int(round(0.08 * w)))
-            bx2 = min(w, abs_cx + int(round(0.08 * w)))
-            # Include the whole percentage line even on the windowed wheel.
-            banner = frame_bgr[cy-round(493*h/1440):cy-round(278*h/1440), bx1:bx2]
-            banner_txt = _default_ocr_text(banner)
-            pcts = re.findall(r"(\d+)\s*[%％]", banner_txt)
-            zero_field = None
-            if (preview_target and diag_out is not None and preview_target[1] == card_y
-                    and abs(preview_target[0] - abs_cx) <= 4 and banner_txt.count("侵蚀概率") == 1
-                    and re.fullmatch(r"[^%％]*侵蚀概率\s+D%", banner_txt.strip())):
-                zero_field = receipts.preview_zero_field(frame_bgr, abs_cx, cy, getattr(ocr, "engine", None))
-            if zero_field is None and (len(pcts) != 1 or int(pcts[0]) >= 40 or re.search(r"\d\s+\d+\s*[%％]", banner_txt)
-                    or banner_txt.count("%") + banner_txt.count("％") != 1):
-                continue
-            kw_idx, kw = matched_pair
-            eligible.append(abs_cx)
-            local_pwr = _parse_local_power(texts_with_x, abs_cx)
-            score = _candidate_score(kw, kw_idx, local_pwr)
-            if best_choice is None or score > best_choice[0]:
-                best_choice = (score, (abs_cx, card_y))
-                if diag_out is not None:
-                    diag_out["selected_title"] = title
-                    if preview_target:
-                        diag_out["zero_field"] = zero_field
-        # This only warrants a new scan. Never reuse a previous target as input.
-        if diag_out is not None and use_clash_tier_rank and best_choice:
-            diag_out["clash_alternative"] = any(abs(x - best_choice[1][0]) > exclude_radius for x in eligible)
-        return best_choice[1] if best_choice is not None else None
-
-    # 实跑单次整轮盘扫描优先（1 次 OCR 替代 6 次逐卡 OCR）；有自定义 ocr_fn（单测）时走逐卡路径
-    if preferred_keywords:
-        if ocr_fn is None:
-            pref = _scan_full_wheel_preferred()
-            if pref is not None:
-                return (pref, True, header_txt, wheel_txts_cache)
-            if require_preferred_match:
-                return (None, True, header_txt, wheel_txts_cache)
-        else:
-            x_fracs = (0.285, 0.500, 0.715) if far_right_mean > 38.0 else ((0.385, 0.615) if (left_mean > 38.0 or mid_left_mean > 38.0) else (0.500,))
-            if pref := _pick_preferred(x_fracs):
-                return (pref, True, header_txt, wheel_txts_cache)
-            if require_preferred_match:
-                return (None, True, header_txt, wheel_txts_cache)
-    elif require_preferred_match:
-        return (None, True, header_txt, wheel_txts_cache)
-
-    # 3 卡轮盘（良秀/李箱）
-    if far_right_mean > 38.0:
-        right_banner_crop = frame_bgr[int(0.14 * h) : int(0.26 * h), int(0.62 * w) : int(0.82 * w)]
-        right_banner_txt = _default_ocr_text(right_banner_crop, ocr_fn=ocr_fn)
-        if _has_zero_corrosion(right_banner_txt):
-            return ((int(round(0.715 * w)), card_y), True, header_txt, wheel_txts_cache)
-        mid_name_crop = frame_bgr[int(0.36 * h) : int(0.46 * h), int(0.40 * w) : int(0.60 * w)]
-        mid_txt = _default_ocr_text(mid_name_crop, ocr_fn=ocr_fn)
-        if "第四根火柴" in mid_txt or "火柴之焰" in mid_txt:
-            return ((int(round(0.500 * w)), card_y), True, header_txt, wheel_txts_cache)
-        return ((int(round(0.285 * w)), card_y), True, header_txt, wheel_txts_cache)
-
-    # 2 卡轮盘（浮士德表象放射器 / 辛克莱提灯 / 奥提斯空即是色）
-    if left_mean > 38.0 or mid_left_mean > 38.0:
-        return ((int(round(0.385 * w)), card_y), True, header_txt, wheel_txts_cache)
-
-    # 1 卡轮盘
-    return ((int(round(0.500 * w)), card_y), True, header_txt, wheel_txts_cache)
+    """单次解析展开的 E.G.O 轮盘（保留模块级钩子兼容离线单测 monkeypatch）。"""
+    return _ego_wheel.inspect_ego_wheel_once(
+        frame_bgr,
+        ocr_fn=ocr_fn,
+        preferred_keywords=preferred_keywords,
+        require_preferred_match=require_preferred_match,
+        exclude_x_centers=exclude_x_centers,
+        diag_out=diag_out,
+        preview_target=preview_target,
+        is_wheel_open_fn=_is_ego_wheel_open,
+        ocr_runner=ocr,
+        default_ocr_text_fn=_default_ocr_text,
+        receipts_mod=receipts,
+    )
 
 
 def detect_ego_wheel_card_target(
@@ -2045,7 +1784,7 @@ def detect_ego_wheel_card_target(
     require_preferred_match: bool = False,
     exclude_x_centers: tuple[int, ...] = (),
 ) -> tuple[int, int] | None:
-    """动态识别当前开启的 E.G.O 轮盘张数与安全点击坐标 `(card_x, card_y)`；可选严格关键词匹配与排除已试卡。"""
+    """动态识别当前开启的 E.G.O 轮盘张数与安全点击坐标 `(card_x, card_y)`。"""
     target, _, _, _ = _inspect_ego_wheel_once(
         frame_bgr,
         ocr_fn=ocr_fn,
@@ -2349,101 +2088,12 @@ def _dismiss_ego_wheel_if_open(frame: Any, scale: float, *, known_open: bool = F
     return None
 
 
-def _portrait_samples(frame: np.ndarray, cols: list[dict[str, Any]]) -> dict[float, np.ndarray]:
-    """Read only the face inside each portrait, above the changing HP/SP labels."""
-    if not isinstance(frame, np.ndarray) or frame.ndim != 3 or frame.shape[2] != 3:
-        return {}
-    h, w = frame.shape[:2]
-    if h < 720 or abs(w / h - 16 / 9) > .02:
-        return {}
-    scale = h / 1440
-    samples = {}
-    for col in cols:
-        if not col.get("is_portrait"):
-            continue
-        x = float(col["cx"])
-        left, right = round((x - 34) * scale), round((x + 34) * scale)
-        if not 0 <= left < right <= w:
-            continue
-        face = frame[round(1285 * scale):round(1354 * scale), left:right]
-        gray = cv2.resize(cv2.cvtColor(face, cv2.COLOR_BGR2GRAY), (68, 69))
-        if gray[3:-3, 3:-3].std() >= 15:
-            samples[x] = gray
-    return samples
-
-
-def _portrait_moves(previous: dict[float, np.ndarray], current: dict[float, np.ndarray]) -> dict[float, float]:
-    """Require an unambiguous match in both directions, even for the same screen position."""
-    if not previous or not current:
-        return {}
-    old, new = list(previous), list(current)
-    scores = np.array([
-        [cv2.matchTemplate(previous[x], current[y][3:-3, 3:-3], cv2.TM_CCOEFF_NORMED).max() for y in new]
-        for x in old
-    ])
-    plausible = scores >= .85
-    return {old[i]: new[j] for i, j in zip(*np.where(scores >= .93))
-            if plausible[i].sum() == 1 and plausible[:, j].sum() == 1}
-
-
-def _remember_liquid_sac(cache: dict[float, np.ndarray], faces: dict[float, np.ndarray],
-                         x: float, names: list[str]) -> bool:
-    """Keep one local portrait hint. Never retain a slot number without its image."""
-    titles = {name.strip() for name in names}
-    if x in faces and titles.intersection({"液囊", "水袋"}) and receipts.support_card("液囊", titles):
-        cache.clear()
-        cache[x] = faces[x].copy()
-        return True
-    return False
-
-
-def _remember_group_lantern(cache: dict, faces: dict, x: float, names: list[str]) -> None:
-    """Sinclair and Gregor share a title but only one wheel can heal another ally."""
-    if x in faces and "提灯" in names and receipts.group_lantern(set(names)):
-        cache.clear()
-        cache[x] = faces[x].copy()
-
-
-def _support_wheel_order(cache: dict[float, np.ndarray], faces: dict[float, np.ndarray],
-                         keywords: tuple[str, ...], candidates: list[float],
-                         deferred: dict[float, np.ndarray] | None = None, *,
-                         lantern: dict[float, np.ndarray] | None = None,
-                         loaded_turn: tuple[int, int, int] | None = None,
-                         current_turn: tuple[int, int, int] | None = None) -> list[float]:
-    """Hints affect probe order only. Always verify the live wheel before targeting any card."""
-    if keywords not in (_SP_EGO_KEYWORDS, _TEAM_HEAL_EGO_KEYWORDS, _HEAL_EGO_KEYWORDS):
-        return candidates
-    owner = next(iter(_portrait_moves(cache, faces).values()), None)
-    failed = next(iter(_portrait_moves(deferred, faces).values()), None) if deferred else None
-    backup = (next(iter(_portrait_moves(lantern, faces).values()), None)
-              if lantern and keywords != _SP_EGO_KEYWORDS else None)
-    # F15 WAVE 2/3 T8–11: a blocked chain demoted a confirmed Liquid Sac behind
-    # every unknown portrait. Keep a known alternative first, then recheck the caster.
-    if (keywords != _SP_EGO_KEYWORDS and owner is not None and owner == failed and owner in candidates
-            and loaded_turn and current_turn and len(loaded_turn) == len(current_turn) == 3
-            and all(type(n) is int and n > 0 for n in (*loaded_turn, *current_turn))
-            and loaded_turn[0] <= loaded_turn[1] and loaded_turn[:2] == current_turn[:2]
-            and current_turn[2] == loaded_turn[2] + 1):
-        return sorted(candidates, key=lambda x: (x != backup, x != owner))
-    return sorted(candidates, key=lambda x: (x == failed, x != owner, x != backup))
-
-
-def deployment_portraits(shot: Any) -> dict[int, np.ndarray]:
-    """Read the one-based sinner strip on the confirmed deployment screen, independent of turn order."""
-    try:
-        if shot is None or shot.height < 720 or abs(shot.width / shot.height - 16 / 9) > .02:
-            return {}
-        gray = shot if shot.mode == "L" else shot.convert("L")
-        strip = np.asarray(gray if gray.size == (2560, 1440) else gray.resize((2560, 1440)))
-        references = {}
-        for slot in range(1, 13):
-            x = round(211.5 + (slot - 1) * 154.54)
-            patch = cv2.resize(strip[1289:1355, x-33:x+33], (68, 69))
-            if patch[3:-3, 3:-3].std() >= 15:
-                references[slot] = patch
-        return references
-    except (AttributeError, RuntimeError, TypeError, ValueError, OSError, cv2.error):
-        return {}
+_portrait_samples = _ego_wheel.portrait_samples
+_portrait_moves = _ego_wheel.portrait_moves
+_remember_liquid_sac = _ego_wheel.remember_liquid_sac
+_remember_group_lantern = _ego_wheel.remember_group_lantern
+_support_wheel_order = _ego_wheel.support_wheel_order
+deployment_portraits = _ego_wheel.deployment_portraits
 
 
 def paired_opening_order(references: dict[int, np.ndarray], before: np.ndarray,
@@ -2713,6 +2363,8 @@ def _equip_ego_on_slot(
     if diag_out is not None:
         diag_out["confirmed"] = False
     before = _safe_color_screenshot(retries=1)
+    if before is not None and _dismiss_battle_detail_drawer_if_present(before, scale):
+        before = _safe_color_screenshot(retries=1)
     replacing = bool(exclude_x_centers)
     if before is None or receipts.ego_badge(before, slot_x_1440, scale) != replacing:
         return False
@@ -4312,17 +3964,16 @@ def _handle_mid_battle_event_if_present() -> bool:
     if not callable(find_fn) or not callable(click_fn):
         return False
     sleep_fn = getattr(auto, "sleep", time.sleep)
-    from tasks.event import event_handling
 
     if find_fn("event/perform_the_check_feature_assets.png"):
-        event_handling.decision_event_handling()
+        battle_hooks.run_decision_event()
         for btn in ("event/commence_assets.png", "event/proceed_assets.png", "event/continue_assets.png"):
             if click_fn(btn):
                 break
         sleep_fn(0.5)
         return True
     if find_fn("event/choices_assets.png") or find_fn("event/select_first_option_assets.png"):
-        if not event_handling.click_option_avoiding_unknown():
+        if not battle_hooks.run_choice_event():
             (
                 click_fn("event/select_first_option_assets.png")
                 or click_fn("event/continue_assets.png")
@@ -4571,10 +4222,8 @@ def run_extreme_battle(
                 if previous_losses and not retry_allowed:
                     log.info("十五层未核实新波次或连续两回合在场人数改善，或重试已达上限，不再申请重试")
                 if turn_budget is not None and summary.floor >= 11 and not retry_sent and retry_allowed:
-                    from tasks.base.back_init_menu import defeat_retry_controls
-
-                    buttons = defeat_retry_controls(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
-                    if not buttons or defeat_retry_controls(cv2.cvtColor(fresh, cv2.COLOR_BGR2RGB)) != buttons:
+                    buttons = battle_hooks.find_defeat_retry_controls(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+                    if not buttons or battle_hooks.find_defeat_retry_controls(cv2.cvtColor(fresh, cv2.COLOR_BGR2RGB)) != buttons:
                         continue
                     if hasattr(advisor, "record_stage"):
                         from PIL import Image
@@ -4587,7 +4236,7 @@ def run_extreme_battle(
                     auto.mouse_click(*buttons[0])
                     time.sleep(.45)
                     confirm = _safe_color_screenshot(retries=1)
-                    if confirm is not None and defeat_retry_controls(cv2.cvtColor(confirm, cv2.COLOR_BGR2RGB)) == buttons:
+                    if confirm is not None and battle_hooks.find_defeat_retry_controls(cv2.cvtColor(confirm, cv2.COLOR_BGR2RGB)) == buttons:
                         check_deadline()
                         auto.mouse_click(*buttons[1])
                         retry_confirmed = True
@@ -4713,9 +4362,7 @@ def run_extreme_battle(
         if phase == "defeat":
             observed_turns.defeat_confirmed = True
             summary.outcome = "defeat"
-            from tasks.battle import battle as _battle_mod
-
-            _battle_mod.fail_times = int(getattr(_battle_mod, "fail_times", 0)) + 1
+            battle_hooks.notify_battle_defeat()
             log.warning(f"第 {summary.floor} 层极难战斗检测到 DEFEAT（不放弃镜牢，交由外层重试判定）")
             ended_cleanly = True
             break

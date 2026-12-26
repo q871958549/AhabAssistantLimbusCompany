@@ -12,9 +12,6 @@ ROOT = Path(__file__).resolve().parents[1]
 LEGACY_IMPORTS = {
     ("module/automation/automation.py", "tasks.base.script_task_scheme.init_game"),
     ("module/automation/screenshot.py", "tasks.base.script_task_scheme.init_game"),
-    ("module/expert/extreme_battle.py", "tasks.base.back_init_menu.defeat_retry_controls"),
-    ("module/expert/extreme_battle.py", "tasks.battle.battle"),
-    ("module/expert/extreme_battle.py", "tasks.event.event_handling"),
     ("module/game_and_screen/game.py", "tasks.base.retry.kill_game"),
     ("module/game_and_screen/screen.py", "app.mediator"),
     ("module/update/check_update.py", "app.mediator"),
@@ -27,14 +24,14 @@ LEGACY_IMPORTS = {
 }
 
 # Ratchet ceiling: reverse imports may only be retired, never added.
-MAX_LEGACY_IMPORTS = 14
+MAX_LEGACY_IMPORTS = 11
 
 # Hard line-count watermarks on legacy monoliths (must only shrink; extract new logic into submodules).
 MONOLITH_LINE_BUDGETS: dict[str, int] = {
-    "module/expert/extreme_battle.py": 6164,
+    "module/expert/extreme_battle.py": 5840,
     "tasks/mirror/in_shop.py": 6039,
     "scripts/ops/mirror_recovery.py": 3956,
-    "tasks/mirror/mirror.py": 3578,
+    "tasks/mirror/mirror.py": 3565,
     "scripts/ops/run_mirror_cycle.py": 2080,
     "tasks/event/event_handling.py": 1995,
     "scripts/ops/mirror_loop.py": 1690,
@@ -48,6 +45,8 @@ STRICT_NEW_PREFIXES = (
     "module/perception/",
     "module/state_store.py",
     "module/ops_notify.py",
+    "module/expert/ego_wheel.py",
+    "module/expert/battle_hooks.py",
     "scripts/ops/aalcctl.py",
     "scripts/ops/web_console.py",
 )

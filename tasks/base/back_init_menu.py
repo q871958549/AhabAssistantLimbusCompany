@@ -168,44 +168,14 @@ def dismiss_battle_defeat_modal() -> bool:
 
 def defeat_retry_controls(shot):
     """Only accept the labelled retry option and the single matching confirm."""
-    from module.expert.progress_watchdog import has_defeat_markers
+    from module.perception.mirror_gate import defeat_retry_controls as _defeat_retry_controls
 
-    if shot is None:
-        return None
-    rgb_img = shot.convert("RGB") if hasattr(shot, "convert") else shot
-    arr = np.array(rgb_img)
-    if arr.ndim < 2 or arr.size == 0:
-        return None
-    h, w = arr.shape[:2]
-    res = ocr.run(arr)
-    txts_raw = getattr(res, "txts", None)
-    boxes_raw = getattr(res, "boxes", None)
-    scores = getattr(res, "scores", None)
-    txts = ["".join(str(t).split()) for t in txts_raw] if txts_raw is not None else []
-    boxes = list(boxes_raw) if boxes_raw is not None else []
-    joined = " ".join(txts)
-    if (not has_defeat_markers(joined) or "前往关卡入场界面" not in joined or len(txts) != len(boxes)
-            or scores is None or len(scores) != len(txts)
-            or any(k in joined for k in ("取消", "是否", "确定", "领取", "花费", "支付", "脑啡肽"))):
-        return None
-    points = []
-    for name, low, high in (("重试关卡", .40, .52), ("确认", .66, .80)):
-        if txts.count(name) != 1:
-            return None
-        idx = txts.index(name)
-        try:
-            if not .90 <= float(scores[idx]) <= 1:
-                return None
-            box = np.asarray(boxes[idx], dtype=float)
-            if box.shape != (4, 2) or not np.isfinite(box).all():
-                return None
-            x, y = box.mean(axis=0)
-        except (TypeError, ValueError, IndexError):
-            return None
-        if not (.35*w <= x <= .65*w and low*h <= y <= high*h):
-            return None
-        points.append((round(float(x)), round(float(y))))
-    return tuple(points)
+    return _defeat_retry_controls(shot, ocr_runner=ocr)
+
+
+from module.expert.battle_hooks import register_battle_hooks as _register_battle_hooks  # noqa: E402
+
+_register_battle_hooks(on_defeat_retry_controls=lambda shot: defeat_retry_controls(shot))
 
 def _handle_patch_or_download_overlay_ocr(
     p_txts: list[str],
