@@ -64,6 +64,7 @@ def main(argv: list[str] | None = None) -> int:
                 deployment_order=saved["deployment_order"],
                 egos=saved["egos"],
                 stats_dir=args.stats_dir,
+                roster_path=args.roster,
                 kb=kb,
             )
             sys.stdout.write(json.dumps({"team": saved, "audit": audit}, ensure_ascii=False, indent=2) + "\n")
@@ -93,6 +94,7 @@ def main(argv: list[str] | None = None) -> int:
                 deployment_order=order,
                 egos=egos,
                 stats_dir=args.stats_dir,
+                roster_path=args.roster,
                 kb=kb,
                 field_size=args.field_size,
             )

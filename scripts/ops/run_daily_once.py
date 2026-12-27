@@ -253,6 +253,9 @@ def run_daily(args) -> int:
         _save_lobby_shot(auto, out_png)
         if plan and ok_end:
             plan.finish(modules, stamina)
+        if ok_end and not args.refill_only:
+            from scripts.ops.box_sync import enqueue_after
+            enqueue_after("daily")
         status = "REFILL_DONE" if args.refill_only else "DAILY_DONE"
         _emit(f"STATUS={status} ok_end={ok_end} elapsed={time.monotonic() - t0:.1f}s")
         return 0 if ok_end else 4

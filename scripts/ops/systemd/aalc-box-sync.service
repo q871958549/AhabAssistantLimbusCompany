@@ -1,0 +1,14 @@
+[Unit]
+Description=AALC read-only BOX scan in the idle isolated game
+ConditionPathExists=%h/.local/state/aalc/box_evidence/controls.npz
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/Projects/AALC
+ExecStart=%h/Projects/AALC/.venv/bin/python -B -m scripts.ops.box_sync
+UMask=0077
+Environment=OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+Nice=10
+NoNewPrivileges=yes
+TimeoutStartSec=16min
+SuccessExitStatus=75

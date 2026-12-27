@@ -765,6 +765,10 @@ def cmd_tick(
         closed = False
         kept_open = True
         if (not args.keep_open) and (args.force_close or (launched_by_us and not will_handoff)):
+            # The timer cannot acquire our three locks before this client exits.
+            if launched_by_us:
+                from scripts.ops.box_sync import before_idle_close
+                before_idle_close()
             closed = close_managed_game()
             kept_open = not closed
 

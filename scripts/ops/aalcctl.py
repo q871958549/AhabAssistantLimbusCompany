@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from module import box_sync  # noqa: E402
 from module.expert.policy_gate import PolicyGate  # noqa: E402
 from module.expert.run_metrics import RunMetricsLedger, compute_period_summary  # noqa: E402
 from module.expert.team_data import SINNER_NAMES_ZH, load_roster, set_identity_notes  # noqa: E402
@@ -54,14 +55,14 @@ def _query_timer_state(unit: str) -> str:
         return "unknown"
 
 
-def _load_identity_names_from_kb(kb_sqlite: Path) -> dict[str, str]:
+def _load_identity_names_from_kb(kb_sqlite: Path, kind: str = "identity") -> dict[str, str]:
     if not kb_sqlite.is_file():
         return {}
     names: dict[str, str] = {}
     try:
         conn = sqlite3.connect(f"file:{kb_sqlite}?mode=ro", uri=True)
         try:
-            for row_id, name in conn.execute("SELECT id, name FROM records WHERE kind = 'identity'"):
+            for row_id, name in conn.execute("SELECT id, name FROM records WHERE kind = ?", (kind,)):
                 if row_id and name:
                     names[str(row_id)] = str(name)
         finally:
@@ -73,7 +74,7 @@ def _load_identity_names_from_kb(kb_sqlite: Path) -> dict[str, str]:
 
 def _sinner_name_for_identity(identity_id: str) -> str:
     s = str(identity_id).strip()
-    if len(s) >= 5 and s.startswith("1") and s[1:3].isdigit():
+    if len(s) >= 5 and s.startswith(("1", "2")) and s[1:3].isdigit():
         idx = int(s[1:3]) - 1
         if 0 <= idx < len(SINNER_NAMES_ZH):
             return SINNER_NAMES_ZH[idx]
@@ -361,6 +362,20 @@ def list_box_entries(store: StateStore | None = None) -> list[dict[str, Any]]:
     return rows
 
 
+def box_snapshot(store: StateStore) -> dict[str, Any]:
+    roster = load_roster(store.account_roster)
+    names = _load_identity_names_from_kb(store.game_kb, "ego")
+    notes = roster.get("ego_notes") or {}
+    egos = [{"id": k, "name": names.get(k, notes.get(k, {}).get("name") or k), "sinner": _sinner_name_for_identity(k),
+             "uptie": notes.get(k, {}).get("uptie")} for k in roster["owned_egos"]]
+    return {"ok": True, "items": list_box_entries(store), "egos": egos, "sync": box_sync.status(store)}
+
+
+def request_box_sync(store: StateStore, full: bool = False) -> dict[str, Any]:
+    state = box_sync.queue_scan(store, "manual", full=full)
+    return {"ok": True, "sync": state, "calibrated": (store.box_evidence / "controls.npz").is_file()}
+
+
 def update_box_entry(
     identity_id: str,
     *,
@@ -507,6 +522,9 @@ def main(argv: list[str] | None = None) -> int:
     bx_sub = p_bx.add_subparsers(dest="box_cmd", required=True)
     p_bxl = bx_sub.add_parser("list", help="列出已拥有与已备注的人格")
     p_bxl.add_argument("--json", action="store_true", dest="as_json")
+    p_sync = bx_sub.add_parser("sync", help="排队等待独立游戏窗口空闲")
+    p_sync.add_argument("--full", action="store_true", help="逐卡复核全部人格")
+    bx_sub.add_parser("status", help="展示排队进度和最近回执")
     p_bxs = bx_sub.add_parser("set", help="更新指定人格的等级/同步阶数/备注")
     p_bxs.add_argument("identity_id", help="5位人格ID，例如 10512")
     p_bxs.add_argument("--level", type=int, default=None)
@@ -538,6 +556,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "box":
+        if args.box_cmd in {"sync", "status"}:
+            st = get_state_store()
+            data = request_box_sync(st, args.full) if args.box_cmd == "sync" else box_sync.status(st)
+            _emit(json.dumps(data, ensure_ascii=False))
+            return 0
         if args.box_cmd == "list":
             rows = list_box_entries()
             if args.as_json:

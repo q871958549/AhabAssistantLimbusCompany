@@ -80,6 +80,9 @@ def test_web_console_ephemeral_server_routes(monkeypatch, tmp_path: Path) -> Non
         code, _, raw = _http_request(f"{base}/api/mode", method="POST", payload={"mode": "pause"})
         assert code == 200 and json.loads(raw.decode("utf-8"))["mode"] == "paused"
 
+        _, _, html = _http_request(f"{base}/")
+        assert b"saveBoxRow(this.dataset.id)" in html and b"queueBox()" in html
+
         # 4. BOX update + list
         code, _, raw = _http_request(
             f"{base}/api/box",
@@ -92,6 +95,10 @@ def test_web_console_ephemeral_server_routes(monkeypatch, tmp_path: Path) -> Non
         box_items = json.loads(raw.decode("utf-8"))["items"]
         assert len(box_items) == 1 and box_items[0]["level"] == 65 and box_items[0]["uptie"] == 4
         assert box_items[0]["note"] == "Web更新核实"
+        code, _, raw = _http_request(f"{base}/api/box/sync", method="POST", payload={})
+        assert code == 200 and json.loads(raw)["sync"]["pending"]["reasons"] == ["manual"]
+        _, _, raw = _http_request(f"{base}/api/box")
+        assert json.loads(raw)["sync"]["pending"] and "egos" in json.loads(raw)
 
         # 5. Doctor check
         code, _, raw = _http_request(f"{base}/api/doctor", method="POST", payload={"clean": False})

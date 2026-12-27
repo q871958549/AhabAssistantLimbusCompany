@@ -294,6 +294,8 @@ th { color: var(--muted); font-weight: 600; font-size: 12px; }
       <span id="boxCountSub" class="sub">--</span>
     </h2>
     <div class="controls" style="margin-bottom:10px">
+      <button id="boxSync" type="button" onclick="queueBox()">同步 BOX</button>
+      <span class="sub" id="boxProgress" role="status"></span>
       <input id="boxSearch" type="search" placeholder="搜索 ID / 罪人 / 人格名称 / 备注..." oninput="renderBox()" style="min-width:260px">
       <label class="sub"><input id="boxMissingOnly" type="checkbox" onchange="renderBox()"> 仅看未登记等级或阶数</label>
     </div>
@@ -303,6 +305,12 @@ th { color: var(--muted); font-weight: 600; font-size: 12px; }
         <tbody id="boxBody"></tbody>
       </table>
     </div>
+    <details><summary id="egoCount">E.G.O 解析阶数</summary>
+      <div class="table-wrap"><table>
+        <thead><tr><th>编号</th><th>罪人</th><th>E.G.O</th><th>解析阶数</th></tr></thead>
+        <tbody id="egoRows"></tbody>
+      </table></div>
+    </details>
   </section>
 </main>
 
@@ -422,8 +430,32 @@ async function refreshStatus() {
   }
 }
 
+function boxProgress(s) {
+  const last = s.last || {};
+  const text = s.running ? '正在核对游戏名册' : s.pending ? '已排队，等待空闲大厅' :
+    last.state === 'stopped' ? '已停止 · ' + last.error :
+    last.state ? '最近一次更新 ' + last.changed + ' 项，待核实 ' + last.missing.length + ' 项' : '空闲时自动同步';
+  document.getElementById('boxProgress').textContent = text;
+  document.getElementById('boxSync').disabled = !!(s.pending || s.running);
+}
+
+async function queueBox() {
+  const btn = document.getElementById('boxSync');
+  btn.disabled = true;
+  try {
+    const result = await apiJson('/api/box/sync', {method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+    boxProgress(result.sync);
+    showToast(result.calibrated ? '已排队，镜牢和日常结束后自动检查' : '已排队，等待本机校准');
+  } catch (e) { btn.disabled = false; showToast(e.message, true); }
+}
+
 async function refreshBox() {
   const data = await apiJson('/api/box');
+  boxProgress(data.sync || {});
+  const egos = data.egos || [];
+  document.getElementById('egoCount').textContent = 'E.G.O 解析阶数 · ' + egos.filter(e => e.uptie).length + ' / ' + egos.length;
+  document.getElementById('egoRows').innerHTML = egos.map(e =>
+    '<tr>' + [e.id,e.sinner,e.name,e.uptie ?? '待核实'].map(x => '<td>' + esc(x) + '</td>').join('') + '</tr>').join('');
   boxItems = data.items || [];
   renderBox();
 }
@@ -445,7 +477,7 @@ function renderBox() {
     + '<td><input id="lv_' + esc(it.id) + '" class="box-input" type="number" min="1" max="100" value="' + esc(it.level ?? '') + '" placeholder="-"></td>'
     + '<td><input id="up_' + esc(it.id) + '" class="box-input" type="number" min="1" max="4" value="' + esc(it.uptie ?? '') + '" placeholder="-"></td>'
     + '<td><input id="nt_' + esc(it.id) + '" class="note-input" type="text" value="' + esc(it.note || '') + '" placeholder="备注..."></td>'
-    + '<td><button type="button" onclick="saveBoxRow(\'' + esc(it.id) + '\')">保存</button></td>'
+    + '<td><button type="button" data-id="' + esc(it.id) + '" onclick="saveBoxRow(this.dataset.id)">保存</button></td>'
     + '</tr>'
   ).join('') || '<tr><td colspan="7" class="sub">无匹配人格</td></tr>';
 }
@@ -514,6 +546,9 @@ async function refreshAll() {
 setInterval(() => {
   if (document.getElementById('autoRefresh').checked) {
     refreshStatus().catch(() => {});
+    if (document.getElementById('boxSync').disabled && !document.activeElement.closest('#boxBody')) {
+      refreshBox().catch(() => {});
+    }
   }
 }, 15000);
 
@@ -594,8 +629,7 @@ class ConsoleRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/box":
-            items = aalcctl.list_box_entries(st)
-            self._send_json(HTTPStatus.OK, {"ok": True, "items": items})
+            self._send_json(HTTPStatus.OK, aalcctl.box_snapshot(st))
             return
 
         if path == "/api/trend.svg":
@@ -643,6 +677,9 @@ class ConsoleRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, res)
                 return
 
+            if path == "/api/box/sync":
+                self._send_json(HTTPStatus.OK, aalcctl.request_box_sync(st))
+                return
             if path == "/api/box":
                 identity_id = str(body.get("id") or "").strip()
                 lv_raw = body.get("level")

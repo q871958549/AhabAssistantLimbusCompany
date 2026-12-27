@@ -1,0 +1,10 @@
+[Unit]
+Description=Check the AALC BOX queue without starting a game
+
+[Timer]
+OnStartupSec=1min
+OnUnitInactiveSec=45s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

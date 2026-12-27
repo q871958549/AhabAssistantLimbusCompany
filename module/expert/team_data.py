@@ -324,10 +324,12 @@ def summarize_identity_stats(
     identity_id: str,
     meta: dict[str, Any],
     detail: dict[str, Any] | None = None,
+    *, uptie: int = 4,
 ) -> dict[str, Any]:
     """Compile structured combat stats for one identity from summary + detail JSON."""
     speed_list = meta.get("speedList") or []
     speed_u4 = list(speed_list[-1]) if isinstance(speed_list, list) and speed_list else []
+    speed = list(speed_list[min(uptie, len(speed_list))-1]) if speed_u4 else []
     hp = meta.get("hp") if isinstance(meta.get("hp"), dict) else {}
     resists = meta.get("resists") if isinstance(meta.get("resists"), dict) else {}
 
@@ -342,7 +344,7 @@ def summarize_identity_stats(
         sid = str(entry.get("id") or "")
         num = int(entry.get("num", 0) or 0)
         stype = entry.get("type") if isinstance(entry.get("type"), dict) else {}
-        compiled = _compile_uptie_skill(skills_detail.get(sid))
+        compiled = _compile_uptie_skill(skills_detail.get(sid), uptie)
         affinity = str(compiled.get("affinity") or stype.get("affinity") or "")
         atk_type = str(compiled.get("atkType") or stype.get("type") or "")
         tier = int(stype.get("tier", 0) or 0)
@@ -379,7 +381,7 @@ def summarize_identity_stats(
         d0 = def_entries[0]
         did = str(d0.get("id") or "")
         dtype = d0.get("type") if isinstance(d0.get("type"), dict) else {}
-        d_compiled = _compile_uptie_skill(skills_detail.get(did))
+        d_compiled = _compile_uptie_skill(skills_detail.get(did), uptie)
         d_coins = d_compiled.get("coins")
         defense_out = {
             "id": did,
@@ -403,6 +405,7 @@ def summarize_identity_stats(
         "def_correction": meta.get("defCorrection"),
         "stagger_thresholds": list(meta.get("breakSection") or []),
         "speed_uptie4": speed_u4,
+        "speed": speed,
         "resists": {k: resists.get(k) for k in ("slash", "pierce", "blunt") if k in resists},
         "keywords": list(meta.get("skillKeywordList") or []),
         "tags": list(meta.get("tags") or []),
@@ -411,8 +414,8 @@ def summarize_identity_stats(
         "dmg_deck": dmg_deck,
         "skills": skills_out,
         "defense": defense_out,
-        "combat_passive_conditions": _extract_passive_conditions(detail, "combatPassives"),
-        "support_passive_conditions": _extract_passive_conditions(detail, "supportPassives"),
+        "combat_passive_conditions": _extract_passive_conditions(detail, "combatPassives", uptie),
+        "support_passive_conditions": _extract_passive_conditions(detail, "supportPassives", uptie),
     }
 
 
@@ -538,7 +541,7 @@ def format_ego_stats_text(stats: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def load_community_stats(stats_dir: Path | str = DEFAULT_COMMUNITY_STATS_DIR) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+def load_community_stats(stats_dir: Path | str = DEFAULT_COMMUNITY_STATS_DIR, *, tiers: dict[str, int] | None = None) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
     """Load and compile identity and E.G.O combat stats from a local stats directory."""
     root = Path(stats_dir).expanduser()
     ident_raw = _read_json(root / "identities.json")
@@ -551,7 +554,9 @@ def load_community_stats(stats_dir: Path | str = DEFAULT_COMMUNITY_STATS_DIR) ->
             if not isinstance(meta, dict):
                 continue
             detail = _read_json(details_dir / f"{iid}.json") if details_dir.is_dir() else None
-            identities[str(iid)] = summarize_identity_stats(str(iid), meta, detail if isinstance(detail, dict) else None)
+            identities[str(iid)] = summarize_identity_stats(
+                str(iid), meta, detail if isinstance(detail, dict) else None, uptie=(tiers or {}).get(str(iid), 4)
+            )
 
     egos: dict[str, dict[str, Any]] = {}
     if isinstance(ego_raw, dict):
@@ -748,9 +753,37 @@ def analyze_team(
     stats_dir: Path | str = DEFAULT_COMMUNITY_STATS_DIR,
     kb: Any = None,
     field_size: int = 6,
+    roster_path: Path | str | None = None,
 ) -> dict[str, Any]:
     """Run a deterministic Mirror Dungeon synergy, sin economy, and vulnerability audit."""
-    ident_stats_map, ego_stats_map = load_community_stats(stats_dir)
+    from module.state_store import get_state_store
+
+    roster = load_roster(roster_path or get_state_store().account_roster)
+    notes = roster["identity_notes"]
+    tiers = {k: n["uptie"] for k, n in notes.items() if type(n.get("uptie")) is int and 1 <= n["uptie"] <= 4}
+    ego_notes = roster.get("ego_notes") or {}
+    ident_stats_map, ego_stats_map = load_community_stats(stats_dir, tiers=tiers)
+
+    local_ids = set(ident_stats_map)
+
+    def training(iid: str, idx: int) -> dict[str, Any]:
+        tier = tiers.get(iid)
+        equipped = egos[idx] if egos and idx < len(egos) else []
+        entry = notes.get(iid, {})
+        level = entry.get("level")
+        actual = ident_stats_map.get(iid, {})
+
+        def adjusted(correction: Any) -> int | None:
+            return level + correction if type(level) is int and type(correction) is int else None
+
+        return {
+            "level": level, "uptie": tier, "verified_at": entry.get("verified_at"),
+            "defense_level": adjusted(actual.get("def_correction")),
+            "offense_levels": {skill["id"]: adjusted(skill.get("offense_level")) for skill in actual.get("skills", [])
+                               if tier and skill.get("id")} if iid in local_ids else {},
+            "ego_upties": {str(e): ego_notes.get(str(e), {}).get("uptie") for e in equipped if e},
+        }
+
     if kb is not None:
         for iid in identities:
             if iid and str(iid) not in ident_stats_map and hasattr(kb, "get_stats"):
@@ -793,7 +826,7 @@ def analyze_team(
         for dmg, mult in (st.get("resists") or {}).items():
             if isinstance(mult, (int, float)) and float(mult) >= 2.0:
                 weakness_counts[dmg] = weakness_counts.get(dmg, 0) + 1
-        spd = st.get("speed_uptie4") or []
+        spd = (st.get("speed") or []) if iid in tiers and iid in local_ids else []
         if len(spd) == 2:
             speeds_min.append(int(spd[0]))
             speeds_max.append(int(spd[1]))
@@ -815,7 +848,9 @@ def analyze_team(
                 "identity_id": iid,
                 "name": name,
                 "keywords": list(st.get("keywords") or ()),
-                "speed_uptie4": spd,
+                "speed_uptie4": st.get("speed_uptie4") or [],
+                "speed": spd,
+                **training(iid, idx),
             }
         )
 
@@ -828,7 +863,8 @@ def analyze_team(
         iid = str(identities[idx]) if idx < len(identities) else ""
         st = ident_stats_map.get(iid, {})
         name = _resolve_kb_name(kb, "identity", iid, st.get("name_en"))
-        bench_details.append({"sinner_id": sinner_id, "sinner": SINNER_NAMES_ZH[idx], "identity_id": iid, "name": name})
+        bench_details.append({"sinner_id": sinner_id, "sinner": SINNER_NAMES_ZH[idx], "identity_id": iid,
+                              "name": name, **training(iid, idx)})
         for cond in st.get("support_passive_conditions") or ():
             missing = [r["sin"] for r in (cond.get("requirement") or ()) if sin_deck.get(r["sin"], 0) == 0]
             if missing:
@@ -846,6 +882,9 @@ def analyze_team(
     weakness_overlaps = {dmg: cnt for dmg, cnt in weakness_counts.items() if cnt >= 3}
 
     warnings: list[str] = []
+    missing = [row["sinner"] for row in frontline_details + bench_details if not row["level"] or not row["uptie"]]
+    if missing:
+        warnings.append("练度缺失，技能仅供参考：" + "、".join(missing))
     if unassigned_sinners:
         missing_names = [SINNER_NAMES_ZH[s - 1] for s in unassigned_sinners]
         warnings.append(f"未满12人编制：空缺 {len(unassigned_sinners)} 个后备支援位（{'、'.join(missing_names)}）")

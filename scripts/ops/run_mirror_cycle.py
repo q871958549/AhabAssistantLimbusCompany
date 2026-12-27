@@ -438,7 +438,7 @@ def _try_capture_and_audit_team_code(
                 deployment_order=saved["deployment_order"],
                 egos=saved["egos"],
                 field_size=7 if required_order else 6,
-                stats_dir=stats_dir or DEFAULT_COMMUNITY_STATS_DIR,
+                stats_dir=stats_dir or DEFAULT_COMMUNITY_STATS_DIR, roster_path=roster_path,
                 kb=kb,
             )
         finally:
@@ -2049,6 +2049,9 @@ def _run_cycle(args: argparse.Namespace) -> int:
     _emit(f"[CYCLE_SUMMARY] {json.dumps(summary, ensure_ascii=False)}")
 
     review_cycle(out_dir, summary)
+    if outcome in {"completed", "hopeless_settled"} and modules_after is not None:
+        from scripts.ops.box_sync import enqueue_after
+        enqueue_after("mirror")
     handoff_pkt = build_handoff_packet(
         mode=args.mode,
         outcome=outcome,
@@ -2057,11 +2060,8 @@ def _run_cycle(args: argparse.Namespace) -> int:
         elapsed_sec=summary["elapsed_sec"],
         battle_total_time=summary["battle_total_time"],
         telemetry=t_metrics,
-        health_gate=(
-            health_report
-            if isinstance(health_report, dict)
-            else (health_report.to_dict() if hasattr(health_report, "to_dict") else {})
-        ),
+        health_gate=health_report if isinstance(health_report, dict) else (
+            health_report.to_dict() if hasattr(health_report, "to_dict") else {}),
         last_progress=m.progress_heartbeat.snapshot() if m.progress_heartbeat else {},
         last_battle=battle_events[-1] if battle_events else None,
         transitions=list(m.progress_heartbeat.transitions) if m.progress_heartbeat else [],

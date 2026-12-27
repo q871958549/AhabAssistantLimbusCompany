@@ -1,0 +1,180 @@
+"""Read-only card inspection on an exclusively owned idle client. No loadout edits."""
+
+from __future__ import annotations
+
+import time
+from typing import Protocol
+
+import numpy as np
+
+from module.box_sync import Json, Reading, needs_detail, same_pair
+from module.perception.box_reader import Reader, face, resize, same_face
+
+
+class UI(Protocol):
+    def capture(self) -> np.ndarray: ...
+    def click(self, x: int, y: int, button: int) -> None: ...
+
+
+class ScanStopped(RuntimeError):
+    pass
+
+
+class Scanner:
+    def __init__(
+        self, io: UI, reader: Reader, notes: Json, full: bool, cache: dict[str, np.ndarray], budget: float = 720
+    ):
+        self.io = io
+        self.reader = reader
+        self.notes = notes
+        self.full = full
+        self.cache = cache
+        self.deadline = time.monotonic() + budget
+        self.rows: list[Reading] = []
+        self.missed: list[str] = []
+        self.seen: set[str] = set()
+        self.faces: dict[str, np.ndarray] = {}
+        self.last = None
+        self.phase = "准备"
+        self.entered = False
+
+    def snap(self) -> tuple[str, np.ndarray]:
+        img = self.io.capture()
+        self.last = img
+        return self.reader.page(img), img
+
+    def check(self, page: str) -> np.ndarray:
+        actual, img = self.snap()
+        if actual != page:
+            raise ScanStopped(f"{self.phase} 预期 {page}，实际 {actual}")
+        return img
+
+    def wait(self, page: str, role: int = 0) -> np.ndarray:
+        # Account for slide-in animations. A timeout never retries input.
+        stop = time.monotonic() + 4
+        while time.monotonic() < stop:
+            time.sleep(0.16)
+            actual, img = self.snap()
+            if actual == page and (not role or self.reader.slots(img, role, page == "ego_list")):
+                return img
+        raise ScanStopped(f"{self.phase} 等待 {page} 超时")
+
+    def jump(self, source: str, target: str, x: int, y: int, role: int = 0) -> np.ndarray:
+        self.check(source)
+        self.io.click(x, y, 1)
+        return self.wait(target, role)
+
+    def select(self, page: str, role: int) -> tuple[np.ndarray, int]:
+        self.phase = f"{page} 罪人 {role}"
+        if time.monotonic() > self.deadline:
+            raise ScanStopped("超过本次扫描时间预算")
+        if not 1 <= role <= 12:
+            raise ScanStopped("无效罪人")
+        ego = page == "ego_list"
+        first = self.check(page)
+        if not self.reader.slots(first, role, ego):
+            # Fixed left sidebar, outside both card grids. 1280×720.
+            first = self.jump(page, page, 68 + 68 * ((role - 1) % 2), 192 + 76 * ((role - 1) // 2), role)
+        time.sleep(0.12)
+        second = self.check(page)
+        n = self.reader.slots(first, role, ego)
+        if not n or self.reader.slots(second, role, ego) != n:
+            raise ScanStopped(self.phase + " 卡位不稳定")
+        return second, n
+
+    def open_detail(self, role: int, index: int, n: int) -> Reading | None:
+        self.phase = f"人格 {role} 第{index + 1}张"
+        img = self.check("identity_list")
+        if not 0 <= index < n <= 18 or self.reader.slots(img, role) != n:
+            raise ScanStopped("人格列表已变化")
+        if time.monotonic() > self.deadline:
+            raise ScanStopped("超过本次扫描时间预算")
+        # Only the right button may touch a card. Never click either progression control.
+        self.io.click(250 + 137 * (index % 6), 183 + 192 * (index // 6), 3)
+        self.wait("identity_detail")
+        time.sleep(0.14)
+        a = self.reader.detail(self.check("identity_detail"))
+        time.sleep(0.09)
+        b = self.reader.detail(self.check("identity_detail"))
+        self.jump("identity_detail", "identity_list", 83, 47, role)
+        if same_pair(a, b) and a and a.item_id.startswith(f"1{role:02d}"):
+            return a
+        return None
+
+    def identities(self, role: int) -> None:
+        page, n = self.select("identity_list", role)
+        large = resize(page, (2560, 1440))
+        for idx in range(n):
+            art = face(large, idx)
+            prefix = f"1{role:02d}"
+            matches = [k for k, v in self.cache.items() if k.startswith(prefix) and same_face(v, art)]
+            if not self.full and len(matches) == 1 and matches[0] not in self.seen:
+                cached = matches[0]
+                if not needs_detail(self.notes.get(cached, {}), self.reader.card_level(large, idx), False, time.time()):
+                    self.seen.add(cached)
+                    self.faces[cached] = art
+                    continue
+            entry = self.open_detail(role, idx, n)
+            if not entry or entry.item_id in self.seen:
+                self.missed.append(f"人格 {role}-{idx + 1}")
+                continue
+            self.rows.append(entry)
+            self.seen.add(entry.item_id)
+            self.faces[entry.item_id] = art
+        if f"1{role:02d}01" not in self.seen:
+            self.missed.append(f"基础人格 {role}")
+
+    def egos(self, role: int) -> None:
+        first, n = self.select("ego_list", role)
+        a = self.reader.egos(first, role, n)
+        second = self.check("ego_list")
+        if self.reader.slots(second, role, True) != n:
+            raise ScanStopped("E.G.O 列表已变化")
+        b = self.reader.egos(second, role, n)
+        for idx, (left, right) in enumerate(zip(a, b, strict=True)):
+            if not same_pair(left, right) or not left or left.item_id in self.seen:
+                self.missed.append(f"E.G.O {role}-{idx + 1}")
+                continue
+            self.rows.append(left)
+            self.seen.add(left.item_id)
+        if f"2{role:02d}01" not in self.seen:
+            self.missed.append(f"基础 E.G.O {role}")
+
+    def restore(self) -> None:
+        # Explicit page-specific controls only. Never dismiss an unrecognized dialog.
+        for _ in range(4):
+            page, _ = self.snap()
+            if page == "lobby":
+                self.check("lobby")
+                self.entered = False
+                return
+            if page == "identity_detail":
+                self.jump(page, "identity_list", 83, 47)
+            elif page in ("identity_list", "ego_list"):
+                self.jump(page, "sinners", 66, 59)
+            elif page == "sinners":
+                self.jump(page, "lobby", 823, 643)
+            else:
+                break
+        raise ScanStopped(f"{self.phase} 未确认回厅，已停止输入")
+
+    def run(self) -> None:
+        self.check("lobby")
+        self.entered = True
+        try:
+            self.jump("lobby", "sinners", 901, 643)
+            self.jump("sinners", "identity_list", 1198, 183)
+            self.identities(5)
+            # Do not use a hard-coded progression value to infer the answer.
+            if "10512" in self.notes and not self.notes["10512"].get("visual_at"):
+                if not any(r.item_id == "10512" and r.uptie == 4 for r in self.rows):
+                    raise ScanStopped("首轮默尔索四阶未核实，保留原名册")
+            self.jump("identity_list", "ego_list", 539, 59)
+            for role in range(1, 13):
+                self.egos(role)
+            self.jump("ego_list", "identity_list", 440, 59)
+            for role in range(1, 13):
+                if role != 5:
+                    self.identities(role)
+        finally:
+            self.restore()

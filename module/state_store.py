@@ -69,6 +69,14 @@ class StateStore:
         return self.data_dir / "account_roster.json"
 
     @property
+    def box_queue(self) -> Path:
+        return self.state_dir / "box_sync.json"
+
+    @property
+    def box_evidence(self) -> Path:
+        return self.state_dir / "box_evidence"
+
+    @property
     def game_kb(self) -> Path:
         return self.data_dir / "game_kb.sqlite"
 
