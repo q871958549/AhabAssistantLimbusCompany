@@ -15,6 +15,8 @@ from module.config import TeamSetting, cfg
 from module.logger import log
 from module.my_error.my_error import InputAttributeError
 from module.ocr import ocr
+from module.perception.shop_shelf import keyword_card_center, reserve_price
+from module.perception.shop_shelf import shelf_has_more_below as _shop_shelf_has_more_below
 from module.perception.upgrade import exact_number, overlapping_quote, token_over_arrow
 from tasks import all_sinners_name, all_sinners_name_zh, all_systems, system_cn_zh
 from tasks.base.back_init_menu import back_init_menu
@@ -211,29 +213,6 @@ def detect_revivable_sinner_slots(frame_bgr: np.ndarray) -> list[tuple[int, int,
         if red_hex >= min_red and chroma >= 14.5:
             matches.append((idx, cx, cy))
     return matches
-
-
-def _shop_shelf_has_more_below(screenshot) -> bool:
-    """Detect the beige down-arrow indicator showing hidden shop shelf rows below."""
-    if screenshot is None:
-        return False
-    width, height = screenshot.size
-    if not width or not height:
-        return False
-    roi = (
-        int(round(0.650 * width)),
-        int(round(0.690 * height)),
-        int(round(0.686 * width)),
-        int(round(0.732 * height)),
-    )
-    arr = np.asarray(screenshot.crop(roi).convert("RGB"))
-    if arr.size == 0:
-        return False
-    red = arr[:, :, 0].astype(np.int16)
-    green = arr[:, :, 1].astype(np.int16)
-    blue = arr[:, :, 2].astype(np.int16)
-    mask = (red >= 190) & (green >= 165) & (blue >= 120) & (red >= blue + 30)
-    return float(np.mean(mask)) >= 0.10
 
 
 def _list_changed(before, after, roi) -> bool:
@@ -2477,8 +2456,17 @@ class Shop:
                         ledger.record(self._decision_floor, "missing_panel", before=budget["cost"],
                                       source=source, candidate=candidate, shelf=shelf, first=first, second=auto.screenshot)
                     budget.update(cost=-1, broke=True)
-                    log.warning("两帧未确认购买页，停止本轮购买和刷新")
+                    log.warning(f"两帧未确认购买页，停止本轮购买和刷新：{source} {system} {candidate}，余额 {budget['cost']}")
                     return False
+
+            def decline(reason: str, *, sync=False) -> bool:
+                log.info(f"饰品未提交：{reason}，{exact_name or candidate}，来源 {source}，余额 {budget['cost']}，预留 {reserve}")
+                auto.mouse_click_blank(times=1)
+                auto.sleep(.25 if sync else .3)
+                if sync:
+                    _sync_budget()
+                return False
+
             if system is None and (self.system == "bleed" or (self.second_system and self.second_system_select == "bleed")):
                 system = "bleed"
             # Never turn an optional high-tier purchase into a blind buy. The last
@@ -2490,9 +2478,7 @@ class Shop:
 
                 exact_name = _purchase_title(auto.screenshot, purchase_pos, minimum_score=.97)
                 if not final_purchase(exact_name, source, system, noir=self._noir()):
-                    auto.mouse_click_blank(times=1)
-                    auto.sleep(.3)
-                    return False
+                    return decline("末层用途筛选" if exact_name else "末层名称未核实")
                 if not self.do_not_enhance and source != "priority":
                     reserve = max(reserve, MIN_BUY_AFTER_REFRESH)
             if optional:
@@ -2500,24 +2486,30 @@ class Shop:
 
                 exact_name = _purchase_title(auto.screenshot, purchase_pos, minimum_score=.97)
                 if not optional_purchase(exact_name, source, system):
-                    auto.mouse_click_blank(times=1)
-                    auto.sleep(.3)
-                    return False
+                    return decline("困五用途筛选" if exact_name else "困五名称未核实")
                 if not self.do_not_enhance:
                     reserve = max(reserve, MIN_BUY_AFTER_REFRESH)
             quote = _recipe_price(purchase_pos, scale) if exact_name else None
             if exact_name and (quote is None or (optional and quote < MIN_GIFT_PURCHASE_COST)
                                or (not optional and not _same_recipe_offer(auto.screenshot, purchase_pos, exact_name))):
                 # The purchase panel is known. Never buy a different item from a shifted shelf.
-                auto.mouse_click_blank(times=1)
-                auto.sleep(.3)
-                return False
+                return decline("品名或报价未通过复核")
             if not exact_name and _blocked_purchase(system, button=purchase_pos):
-                auto.mouse_click_blank(times=1)
-                auto.sleep(0.3)
-                return False
+                return decline("禁购饰品")
             if saved_for_route and not exact_name and source != "priority":
                 reserve = max(reserve, saved_for_route)
+            # In a rich shop the button can say only "购买". Reconcile the shelf
+            # with the preview instead of treating every ambiguous item as 999.
+            preview = (not exact_name and source in ("keyword", "tier") and not farm and not self.shopping_strategy
+                       and self.endless_rich_shop and self._noir() and getattr(advisor, "noir_push", False) is True
+                       and self._decision_floor in range(10, 15) and scale == 1 and reserve == INFINITY_UPGRADE_RESERVE
+                       and reserve < budget["cost"] < reserve + 999 and _recipe_price(purchase_pos, scale) is None)
+            if preview:
+                exact_name = _purchase_title(auto.screenshot, purchase_pos, minimum_score=.97)
+                quote = reserve_price(ocr, shelf, auto.screenshot, candidate, source, purchase_pos,
+                                      budget["cost"], reserve, exact_name)
+                if quote is None:
+                    return decline("未核实货架单价、预算及结余", sync=True)
             if _is_button_unaffordable(
                 auto.screenshot,
                 purchase_pos,
@@ -2529,14 +2521,20 @@ class Shop:
                 quoted_cost=quote,
                 protect_reserve=bool(exact_name or ((farm or saved_for_route) and reserve)),
             ):
-                auto.mouse_click_blank(times=1)
-                auto.sleep(0.25)
-                _sync_budget()
-                return False
+                return decline("预算或购买按钮未通过复核", sync=True)
             if exact_name:
+                panel = auto.screenshot
                 fresh = auto.find_element("mirror/shop/purchase_assets.png", take_screenshot=True)
-                if (fresh != purchase_pos or _recipe_price(fresh, scale) != quote
-                        or not _same_recipe_offer(auto.screenshot, fresh, exact_name)):
+                valid = (fresh == purchase_pos and _same_recipe_offer(auto.screenshot, fresh, exact_name))
+                if valid and preview:
+                    valid = (auto.screenshot is not panel
+                             and reserve_price(ocr, shelf, auto.screenshot, candidate, source, fresh,
+                                               budget["cost"], reserve, exact_name) == quote
+                             and not _is_button_unaffordable(auto.screenshot, fresh, scale, budget["cost"],
+                                                             reserve_after=reserve, quoted_cost=quote))
+                elif valid:
+                    valid = _recipe_price(fresh, scale) == quote
+                if not valid:
                     budget.update(cost=-1, broke=True)
                     log.warning("饰品报价或画面发生变化，未提交购买")
                     return False
@@ -2635,7 +2633,9 @@ class Shop:
                 if exact:
                     final_reserve = MIN_BUY_AFTER_REFRESH if final_shop and not self.do_not_enhance else 0
                     reserve = max(reserve, saved_for_route, final_reserve)
-                auto.mouse_action_with_pos((gift[0], gift[1]), offset=not exact)
+                center = (keyword_card_center(auto.screenshot, gift)
+                          if self.endless_rich_shop and self._noir() and not exact and self._decision_floor else None)
+                auto.mouse_action_with_pos(center or (gift[0], gift[1]), offset=not (center or exact))
                 auto.sleep(0.55)
                 _attempt_purchase_selected(gift, "keyword", system=system_name, reserve=reserve, exact_name=exact)
 
