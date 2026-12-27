@@ -88,7 +88,7 @@ def test_complete_route_never_left_clicks_cards_and_refreshes_only_needed(monkey
             }
             if x in (68, 136):
                 assert self.page_name in ("ego_list", "identity_list")
-                self.role = (y - 192) // 76 * 2 + (x // 68)
+                self.role = (y - 192) // 61 * 2 + (x // 68)
             else:
                 self.page_name = dest[(self.page_name, x)]
 
@@ -105,3 +105,49 @@ def test_complete_route_never_left_clicks_cards_and_refreshes_only_needed(monkey
     incremental.run()
     assert world.page_name == "lobby" and world.inspections == 15
     assert len(incremental.seen) == 25
+
+
+def test_sidebar_row_pitch_and_failed_frame_preserved(monkeypatch):
+    from module.automation.box_display import LEFT
+
+    # All 12 left-sidebar portrait centers use 61px vertical pitch (192..497).
+    for role in range(1, 13):
+        x = 68 + 68 * ((role - 1) % 2)
+        y = 192 + 61 * ((role - 1) // 2)
+        assert (x, y) in LEFT
+        assert 166 <= y <= 523
+
+    lobby_img = np.zeros((720, 1280, 3), np.uint8)
+    list_img = np.full((720, 1280, 3), 77, np.uint8)
+    state = {"page": "lobby"}
+
+    def capture():
+        return list_img if state["page"] == "identity_list" else lobby_img
+
+    def click(x, y, button):
+        assert button == 1 and (x, y) in LEFT
+        if state["page"] == "lobby" and x == 901:
+            state["page"] = "sinners"
+        elif state["page"] == "sinners" and x == 1198:
+            state["page"] = "identity_list"
+        elif state["page"] == "identity_list" and x == 66:
+            state["page"] = "sinners"
+        elif state["page"] == "sinners" and x == 823:
+            state["page"] = "lobby"
+
+    io = SimpleNamespace(capture=capture, click=click)
+    reader = SimpleNamespace(page=lambda f: state["page"], slots=lambda *args: 0)
+    clock = [0.0]
+
+    def monotonic():
+        clock[0] += 2.5
+        return clock[0]
+
+    monkeypatch.setattr("tasks.box_sync.time.sleep", lambda *_: None)
+    monkeypatch.setattr("tasks.box_sync.time.monotonic", monotonic)
+    scan = Scanner(io, reader, {}, True, {}, budget=60)
+    with pytest.raises(ScanStopped):
+        scan.run()
+    assert state["page"] == "lobby"
+    assert scan.last is lobby_img
+    assert scan.failed_frame is list_img

@@ -35,6 +35,7 @@ class Scanner:
         self.seen: set[str] = set()
         self.faces: dict[str, np.ndarray] = {}
         self.last = None
+        self.failed_frame = None
         self.phase = "准备"
         self.entered = False
 
@@ -74,7 +75,7 @@ class Scanner:
         first = self.check(page)
         if not self.reader.slots(first, role, ego):
             # Fixed left sidebar, outside both card grids. 1280×720.
-            first = self.jump(page, page, 68 + 68 * ((role - 1) % 2), 192 + 76 * ((role - 1) // 2), role)
+            first = self.jump(page, page, 68 + 68 * ((role - 1) % 2), 192 + 61 * ((role - 1) // 2), role)
         time.sleep(0.12)
         second = self.check(page)
         n = self.reader.slots(first, role, ego)
@@ -176,5 +177,8 @@ class Scanner:
             for role in range(1, 13):
                 if role != 5:
                     self.identities(role)
+        except Exception:
+            self.failed_frame = self.last
+            raise
         finally:
             self.restore()

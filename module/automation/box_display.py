@@ -12,7 +12,7 @@ from module.automation.input_handlers.isolated_x11 import get_isolated_x11_backe
 
 # Coordinates are in the same 1280x720 reference as the scanner.
 LEFT = {(901, 643), (823, 643), (1198, 183), (539, 59), (440, 59), (83, 47), (66, 59)}
-LEFT.update((x, 192 + 76 * y) for x in (68, 136) for y in range(6))
+LEFT.update((x, 192 + 61 * y) for x in (68, 136) for y in range(6))
 RIGHT = {(250 + 137 * x, 183 + 192 * y) for x in range(6) for y in range(3)}
 
 

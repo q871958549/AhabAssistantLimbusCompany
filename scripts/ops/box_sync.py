@@ -111,8 +111,10 @@ def run_idle(store: StateStore) -> int:
                 result["sample"] = {"level": row.level, "uptie": row.uptie}
     except Exception as exc:
         result = {"state": "stopped", "error": str(exc)[:170] if isinstance(exc, ScanStopped) else type(exc).__name__}
-        if scanner is not None and scanner.last is not None:
-            reader.save_diagnostic(scanner.last, store.box_evidence / "last_failure.png")
+        if scanner is not None:
+            diag = scanner.failed_frame if scanner.failed_frame is not None else scanner.last
+            if diag is not None:
+                reader.save_diagnostic(diag, store.box_evidence / "last_failure.png")
     finish(store, task, result)
     sys.stdout.write(json.dumps(result, ensure_ascii=False) + "\n")
     return 1 if result["state"] == "stopped" else 0
