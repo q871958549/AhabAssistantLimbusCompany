@@ -1103,6 +1103,36 @@ def test_printed_result_needs_two_matching_complete_stories(monkeypatch, page, f
     assert bool(first and second and Events.roll_advanced(first, second)) == (fault == "ok")
 
 
+@pytest.mark.parametrize("issue", ["ok", "different", "shifted", "strong", "weak", "other", "missing"])
+def test_moving_hug_clock_needs_both_clean_timestamp_reads(monkeypatch, issue):
+    from module.ocr import ocr
+
+    frame = np.full((1440, 2560), 100, np.uint8)
+    observed = []
+    for stamp, noise, positions in [
+        ("00:00:03:95", "140", [(22, 26, 212, 56), (236, 58, 261, 76)]),
+        ("00:00:04:27", "0号", [(15, 22, 205, 53), (195, 55, 212, 69)]),
+    ]:
+        boxes = np.array([[(x, y), (u, y), (u, v), (x, v)] for x, y, u, v in positions])
+        if issue == "shifted":
+            boxes[1] -= 14
+
+        def read(image):
+            if image.shape[1] == 271:
+                return SimpleNamespace(txts=(stamp, "141" if issue == "other" else noise), boxes=boxes,
+                                       scores=(.97, .93 if issue == "strong" else .71))
+            if image.shape[1] == 229:
+                text = "00:00:03:00" if issue == "different" else stamp
+                return SimpleNamespace(txts=() if issue == "missing" else (text,),
+                                       scores=(.94 if issue == "weak" else .97,))
+            assert image.shape[1] == 251
+            return SimpleNamespace(txts=(stamp,), scores=(.97,))
+
+        monkeypatch.setattr(ocr, "run", read)
+        observed.append(Events._hug_clock(frame))
+    assert observed == ([395, 427] if issue == "ok" else [None, None])
+
+
 @pytest.mark.parametrize("fault", [
     "ok", "different", "unknown", "digit", "strong", "shift", "bad_box", "weak", "missing",
     "extra", "weak_again", "other_title", "no_rec", "busy", "frozen", "reset",

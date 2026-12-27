@@ -5803,6 +5803,49 @@ def test_only_stable_preselection_can_recover_compact_upgrade(monkeypatch, issue
     assert not clicks and not actions
 
 
+@pytest.mark.parametrize("issue", [
+    "ok", "single", "different", "ledger", "strong", "no_overlap", "no_arrow", "low_preview",
+    "left", "right", "incomplete", "weak", "unknown", "invalid", "other_cost", "minus", "width",
+])
+def test_first_upgrade_excludes_a_weak_box_spanning_the_price_arrow(monkeypatch, issue):
+    mod, _, auto, clicks, actions, _ = _load_in_shop(monkeypatch)
+    from PIL import ImageDraw
+
+    first = Image.new("L", (2560, 1440), 15)
+    pen = ImageDraw.Draw(first)
+    pen.polygon([(2084, 195), (2084, 215), (2103, 205)], fill=180)
+    last = first if issue == "single" else first.copy()
+    if issue == "different":
+        first.putpixel((2025, 213), 200)
+    first_box = 231 if issue == "no_overlap" else 291
+    boxes = np.array([[[145, 11], [first_box, 11], [first_box, 98], [145, 98]],
+                      [[277, 15], [358, 15], [358, 92], [277, 92]]])
+    if issue == "no_arrow":
+        last = Image.new("L", (2560, 1440))
+    fields = ([(193, 49, 23, 53), (222, 49, 14, 53), (244, 49, 23, 53)],
+              [(320, 49, 23, 53), (350, 49, 24, 53)])
+    if issue == "width":
+        fields[0][0] = (177, 49, 23, 53)
+    monkeypatch.setattr(mod, "_positive_upgrade_fields", lambda *_: None if issue == "minus" else fields)
+    tokens = ["52", "94" if issue == "other_cost" else "95"]
+    if issue == "invalid":
+        tokens[0] = "216"
+    monkeypatch.setattr(auto, "get_text_from_screenshot", lambda box: tokens if box[0] == 1830 else [])
+    reads = iter(["214" if issue == "left" else "215", "95", "215", "96" if issue == "right" else "95"])
+
+    def read(crop):
+        if crop.size == (418, 106):
+            return SimpleNamespace(txts=tokens, boxes=boxes, scores=[.96 if issue == "strong" else .62,
+                                                                     .85 if issue == "low_preview" else .999])
+        return SimpleNamespace(txts=[] if issue == "incomplete" else [next(reads)],
+                               scores=[.979 if issue == "weak" else .999])
+
+    monkeypatch.setattr(mod.ocr, "run", read)
+    initial = None if issue == "unknown" else (first, 216 if issue == "ledger" else 215)
+    assert mod._upgrade_header(last, initial=initial) == ((215, 120) if issue == "ok" else (-1, None))
+    assert not clicks and not actions
+
+
 @pytest.mark.parametrize("case", ["ok","panel","unverified","closed","no_quote","modal","missing"])
 def test_unsubmitted_upgrade_diagnostic_is_not_a_debit(monkeypatch, tmp_path, case):
     from scripts.ops.mirror_decisions import compact_decisions

@@ -9,6 +9,7 @@ from PIL import Image
 from module.automation import auto
 from module.config import cfg
 from module.logger import log
+from module.perception.event_clock import hug_clock
 from tasks.event.needle import dance_story
 from utils.image_utils import ImageUtils
 
@@ -1697,34 +1698,7 @@ class EventHandling:
         return (len(starts) == 6 and np.all(np.abs(starts - np.arange(3, 49, 9)) <= 2)
                 and np.all((ends - starts >= 2) & (ends - starts <= 5)))
 
-    @staticmethod
-    def _hug_clock(frame: np.ndarray) -> int | None:
-        """A faint 号 below the clock must disappear on a separate full timestamp read."""
-        from module.ocr import ocr
-
-        timer = frame[242:322, 153:424]
-        if timer.max() < 80:
-            return None
-        if timer.ndim == 2:
-            timer = cv2.cvtColor(timer, cv2.COLOR_GRAY2RGB)
-        result = ocr.run(timer)
-        boxes = np.asarray(getattr(result, "boxes", None), dtype=float)
-        if (len(result.txts or ()) != 2 or result.txts[1] != "号" or len(result.scores or ()) != 2
-                or not .95 <= float(result.scores[0]) <= 1 or not 0 < float(result.scores[1]) <= .75
-                or boxes.shape != (2, 4, 2) or not np.isfinite(boxes).all()):
-            return None
-        bounds = np.column_stack((boxes.min(axis=1), boxes.max(axis=1)))
-        if np.max(np.abs(bounds - [[27, 25, 218, 56], [243, 62, 259, 75]])) > 6:
-            return None
-        stamp = re.fullmatch(r"00:00:([0-5][0-9]):([0-9]{2})", result.txts[0])
-        if not stamp:
-            return None
-        strip = frame[219:324, 140:391]
-        clean = ocr.run(cv2.cvtColor(strip, cv2.COLOR_GRAY2RGB) if strip.ndim == 2 else strip)
-        if (tuple(clean.txts or ()) != (stamp[0],) or len(clean.scores or ()) != 1
-                or not .95 <= float(clean.scores[0]) <= 1):
-            return None
-        return int(stamp[1]) * 100 + int(stamp[2])
+    _hug_clock = staticmethod(hug_clock)
 
     @staticmethod
     def _gift_clock(frame: np.ndarray, scale: float, *, heading: object | None = None) -> int | None:

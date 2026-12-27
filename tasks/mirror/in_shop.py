@@ -15,7 +15,7 @@ from module.config import TeamSetting, cfg
 from module.logger import log
 from module.my_error.my_error import InputAttributeError
 from module.ocr import ocr
-from module.perception.upgrade import exact_number
+from module.perception.upgrade import exact_number, overlapping_quote, token_over_arrow
 from tasks import all_sinners_name, all_sinners_name_zh, all_systems, system_cn_zh
 from tasks.base.back_init_menu import back_init_menu
 from tasks.base.retry import retry
@@ -558,20 +558,7 @@ def _is_shop_slot_purchased(screenshot, pos, scale: float) -> bool:
 
 
 def _token_over_upgrade_arrow(shot, amounts, left, right):
-    """Confirm the trailing OCR token covers the detected separator, not a digit."""
-    scale = shot.height / 1440
-    box = tuple(round(v * scale) for v in (1830, 151, 2248, 257))
-    result = ocr.run(shot.crop(box))
-    if [str(t).strip().replace(",", "") for t in (result.txts or ())] != amounts:
-        return False
-    boxes = np.asarray(getattr(result, "boxes", None))
-    if boxes.shape != (len(amounts), 4, 2) or not np.issubdtype(boxes.dtype, np.number):
-        return False
-    points = (boxes[-1] + box[:2]) / scale
-    x, y = points.mean(axis=0)
-    return (abs(x - (left + right) / 2) <= 5 and abs(y - 205) <= 9
-            and left - 16 <= points[:, 0].min() <= left
-            and right <= points[:, 0].max() <= right + 16)
+    return token_over_arrow(ocr, shot, amounts, left, right)
 
 
 def _upgrade_header(shot, *, initial: tuple[Image.Image, int] | None = None) -> tuple[int, int | None]:
@@ -618,6 +605,9 @@ def _upgrade_header(shot, *, initial: tuple[Image.Image, int] | None = None) -> 
         return -1, None
     left, right = arrows[0]
     amounts = read(1830, 2248)
+    if (initial and len(amounts) == 2 and all(re.fullmatch(r"[1-9][0-9]", t) for t in amounts)
+            and type(initial[1]) is int and 130 <= initial[1] <= 219):
+        return overlapping_quote(ocr, initial[0], shot, initial[1], amounts, left, right, _positive_upgrade_fields)
     if (initial and type(initial[1]) is int and initial[1] >= 1000 and len(amounts) == 1
             and re.fullmatch(r"[1-9][0-9]{3}", amounts[0])):
         return _compact_first_quote(initial[0], shot, initial[1], amounts, left, right)
