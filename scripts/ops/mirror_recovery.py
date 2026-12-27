@@ -42,11 +42,11 @@ def owned_starlight(screen, *, opening: Path | None = None, expected: int | None
     if len(values) != 1 or (values[0].get("score") or 0) < 0.85:
         from scripts.ops.mirror_credit import matched_push_opening
 
-        if (opening is None or type(expected) is not int or len(values) != 1
-                or values[0]["text"] != str(expected) or not matched_push_opening(opening, screen, expected)):
+        if (opening is None or type(expected) is not int or len(values) > 1 or (values and values[0]["text"] != str(expected))
+                or not matched_push_opening(opening, screen, expected)):
             raise RecoveryDenied("星芒余额不明确")
         logging.info("已核实两帧拥有星芒数额，四次局部读数与入口一致")
-    return int(values[0]["text"])
+    return int(values[0]["text"]) if values else expected
 
 
 def record_opening(summary, value, out_dir, display, *, resuming):

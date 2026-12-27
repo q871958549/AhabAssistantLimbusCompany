@@ -1679,6 +1679,78 @@ def test_push_opening_weak_four_digits_need_two_real_readings(tmp_path, monkeypa
         recovery.owned_starlight(screen)
 
 
+@pytest.mark.parametrize("issue", [
+    "ok", "zero", "low_crop", "last_digit", "different", "masked", "weak", "changed", "duplicate",
+    "other_label", "conflict", "first_conflict", "normal", "unavailable", "low_balance", "weak_header", "missing_done",
+])
+def test_final_six_in_star_balance_requires_two_matching_fields_and_four_reads(tmp_path, monkeypatch, issue):
+    from PIL import ImageDraw
+
+    from module import ocr as ocr_module
+    from scripts.ops import mirror_recovery as recovery
+
+    first, second = tmp_path/"starlight_entry.png", tmp_path/"verified_opening.png"
+    image = Image.new("L", (2560, 1440))
+    pen = ImageDraw.Draw(image)
+    pen.rectangle((1604, 80, 1639, 114), outline=200, width=3)
+    for x, width in ((1649, 9), (1663, 15), (1684, 14), (1704, 14)):
+        pen.rectangle((x, 79, x+width-1, 112), fill=200)
+    pen.rectangle((1709, 87, 1717 if issue != "zero" else 1713, 94), fill=0)
+    pen.rectangle((1709, 100, 1712, 107), fill=0)
+    image.save(first)
+    if issue == "changed":
+        image.putpixel((1650, 85), 100)
+    image.save(second)
+    os.utime(first, (100, 100))
+    os.utime(second, (101, 101))
+    text = {"different": "12GG", "conflict": "121G", "other_label": "120C"}.get(issue, "120G")
+    items = _screen([("西西弗的星之恩惠", 495, 89), ("拥有", 1488, 95), ("可用", 1885, 96),
+                     ("完成", 2392, 1343), (text, 1663, 98)])[0]
+    items[-1]["score"] = .49 if issue == "weak" else .8699
+    if issue == "duplicate":
+        items.append(items[-1].copy())
+    if issue == "masked":
+        items.append(dict(cx=1000, cy=400, text="是否购买", score=.97))
+    if issue == "missing_done":
+        items.pop(3)
+    if issue == "weak_header":
+        items[1]["score"] = .6
+    screen = dict(source="live_display", display=":2", display_alive=True, processes=dict(ops_runners=[], limbus=[1]),
+                  image_size=list(image.size), ocr_items=items, saved_path=str(second))
+    monkeypatch.setattr(recovery, "inspect_screen", lambda **_: (screen, 0))
+    prior = items[:-1] + [dict(items[-1], text="1200")] if issue == "first_conflict" else items
+    monkeypatch.setattr(credit, "_ocr", lambda _: (prior, image.size))
+    reads = []
+
+    def engine(pixels, *, use_cls):
+        assert not use_cls
+        reads.append(pixels.shape[:2])
+        return SimpleNamespace(txts=["1200" if issue == "last_digit" and len(reads) == 3 else "1206"],
+                               scores=[.979 if issue == "low_crop" and len(reads) == 4 else .99])
+
+    monkeypatch.setattr(ocr_module, "ocr", SimpleNamespace(engine=engine))
+    summary = dict(mode="endless_15f", team=3, formation_number=3, starlight_preset="full_3", opening_cost=930,
+                   start_floor=0, entry_starlight=None, modules_before=64, outcome="running", gift_systems=["charge", "tremor"])
+    if issue == "normal":
+        summary["team"] = 2
+    if issue == "unavailable":
+        first.unlink()
+
+    def run():
+        recovery.record_opening(summary, 1096 if issue == "low_balance" else 1206, tmp_path, ":2", resuming=False)
+
+    if issue == "ok":
+        run()
+        assert summary["entry_starlight"] == 1206 and len(reads) == 4 and len(set(reads)) == 2
+        assert credit._report_opening(second, (items, image.size), 1206)
+    else:
+        with pytest.raises(recovery.RecoveryDenied):
+            run()
+        assert summary["entry_starlight"] is None
+    with pytest.raises(recovery.RecoveryDenied):
+        recovery.owned_starlight(screen)
+
+
 @pytest.mark.parametrize("issue", ["ok", "hidden_confirm", "overflow", "another_amount"])
 def test_push_opening_keeps_bottom_actions_and_checks_entire_page(tmp_path, monkeypatch, issue):
     from scripts.ops import mirror_recovery as recovery
