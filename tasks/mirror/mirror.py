@@ -1147,7 +1147,7 @@ class Mirror:
             )
             if should_allow_reward_settlement(
                 endless_mode=bool(getattr(self, "endless_mode", False)),
-                current_floor=self.floor,
+                current_floor=getattr(self, "floor", 0),
                 forfeit_requested=bool(getattr(self, "_request_forfeit_settle", False)),
                 endless_modal_present=has_infinity_modal,
                 has_statistics=has_statistics,
@@ -1158,7 +1158,7 @@ class Mirror:
                 if (
                     getattr(self, "endless_mode", False)
                     and not getattr(self, "_request_forfeit_settle", False)
-                    and (self.floor or 0) < 15
+                    and (getattr(self, "floor", 0) or 0) < 15
                     and not has_use_enk
                 ):
                     # Re-check on a fresh frame so a post-boss F14 transition never mis-triggers claim.
