@@ -9,6 +9,7 @@ from module.perception.lobby import (
     parse_module_token,
     parse_stamina_ratio,
     resolve_ambiguous_g_candidate,
+    resolve_subthreshold_module_candidate,
 )
 from module.state_store import REPO_ROOT, StateStore, get_state_store
 
@@ -71,3 +72,51 @@ def test_lobby_perception_tokens_and_ambiguous_g_resolution() -> None:
 
     conflicting = [("G1", 930.0, 1282.0, 0.88), ("G1", 930.0, 1282.0, 0.87), ("68", 930.0, 1282.0, 0.91)]
     assert resolve_ambiguous_g_candidate(conflicting) is None
+
+
+def test_subthreshold_module_candidate_requires_unanimous_digits_and_no_noise() -> None:
+    real_050044 = [
+        ("6G", 930.0, 1282.0, 0.775),
+        ("66", 930.0, 1282.0, 0.709),
+        ("66", 930.0, 1282.0, 0.842),
+        ("6G", 930.0, 1282.0, 0.697),
+    ]
+    assert resolve_subthreshold_module_candidate(real_050044) == "66"
+
+    real_105003 = [
+        ("66", 930.0, 1282.0, 0.880),
+        ("66", 930.0, 1282.0, 0.763),
+        ("66", 930.0, 1282.0, 0.838),
+        ("6G", 930.0, 1282.0, 0.696),
+    ]
+    assert resolve_subthreshold_module_candidate(real_105003) == "66"
+
+    real_084642 = [
+        ("6G", 930.0, 1282.0, 0.7759),
+        ("6G", 930.0, 1282.0, 0.7062),
+        ("66", 930.0, 1282.0, 0.8384),
+        ("6G", 930.0, 1282.0, 0.6958),
+    ]
+    assert resolve_subthreshold_module_candidate(real_084642) == "66"
+
+    assert resolve_subthreshold_module_candidate([("88", 930.0, 1282.0, 0.85), ("88", 930.0, 1282.0, 0.78)]) == "88"
+    assert resolve_subthreshold_module_candidate([("66", 930.0, 1282.0, 0.85)]) is None
+    assert resolve_subthreshold_module_candidate([("66", 930.0, 1282.0, 0.80), ("66", 930.0, 1282.0, 0.79)]) is None
+    assert (
+        resolve_subthreshold_module_candidate(
+            [("66", 930.0, 1282.0, 0.88), ("66", 930.0, 1282.0, 0.84), ("99", 930.0, 1282.0, 0.70)]
+        )
+        is None
+    )
+    assert (
+        resolve_subthreshold_module_candidate(
+            [("66", 930.0, 1282.0, 0.88), ("66", 930.0, 1282.0, 0.84), ("LG", 930.0, 1282.0, 0.70)]
+        )
+        is None
+    )
+    assert (
+        resolve_subthreshold_module_candidate(
+            [("106", 930.0, 1282.0, 0.83), ("106", 930.0, 1282.0, 0.83), ("10G", 930.0, 1282.0, 0.82), ("10G", 930.0, 1282.0, 0.85)]
+        )
+        is None
+    )

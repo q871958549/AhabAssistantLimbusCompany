@@ -775,6 +775,7 @@ def read_lobby_resources(shot_override: Any = None) -> tuple[int | None, int | N
     from module.perception.lobby import (
         is_ambiguous_g_token,
         resolve_ambiguous_g_candidate,
+        resolve_subthreshold_module_candidate,
     )
     from module.perception.lobby import (
         parse_module_token as _parse_mod_token,
@@ -925,6 +926,8 @@ def read_lobby_resources(shot_override: Any = None) -> tuple[int | None, int | N
                 pass
         if not winners and not ambiguous and len(set(votes)) <= 1:
             cand_g = resolve_ambiguous_g_candidate(balance_tokens)
+            if cand_g is None and stamina_cur is not None:
+                cand_g = resolve_subthreshold_module_candidate(balance_tokens)
             if cand_g is not None:
                 ambiguous.add(cand_g)
         if not winners and len(ambiguous) == 1 and len(set(votes)) <= 1:

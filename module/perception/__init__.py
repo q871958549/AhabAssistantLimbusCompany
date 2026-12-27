@@ -5,6 +5,7 @@ from module.perception.lobby import (
     parse_module_token,
     parse_stamina_ratio,
     resolve_ambiguous_g_candidate,
+    resolve_subthreshold_module_candidate,
 )
 from module.perception.mirror_gate import (
     MAINTENANCE_KEYWORDS,
@@ -25,5 +26,6 @@ __all__ = [
     "parse_module_token",
     "parse_stamina_ratio",
     "resolve_ambiguous_g_candidate",
+    "resolve_subthreshold_module_candidate",
     "should_allow_reward_settlement",
 ]

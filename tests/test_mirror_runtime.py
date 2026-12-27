@@ -6383,6 +6383,49 @@ def test_three_pass_low_conf_g1_recovers_only_with_two_binary_reads(monkeypatch)
     assert verified == [392, 276]
 
 
+@pytest.mark.parametrize("mode,expected", [
+    ("ok", 66),
+    ("disagree", None),
+    ("weak", None),
+    ("no_stamina", None),
+])
+def test_subthreshold_unanimous_66_recovers_only_with_two_binary_reads(monkeypatch, mode, expected):
+    import numpy as np
+    from PIL import Image
+
+    from scripts.ops import run_mirror_cycle as runner
+
+    pass_seq = iter([("66", 0.880), ("66", 0.763), ("66", 0.838), ("6G", 0.696)])
+    verified = []
+
+    def detect(patch):
+        width = patch.shape[1]
+        if width in (370, 772):
+            tok, score = next(pass_seq)
+            x, y = (564, 110) if width == 772 else (274, 47)
+            if mode == "no_stamina":
+                return SimpleNamespace(txts=(tok,), boxes=([(x, y)],), scores=(score,))
+            return SimpleNamespace(txts=(tok, "72 / 136"), boxes=([(x, y)], [(x, 275)]), scores=(score, 0.94))
+        if width == 180 or patch.max() == 100:
+            tok, score = next(pass_seq)
+            return SimpleNamespace(txts=(tok,), boxes=(), scores=(score,))
+        verified.append(width)
+        assert width in (392, 276)
+        val = "99" if (mode == "disagree" and width == 276) else "66"
+        score = 0.85 if mode == "weak" else 0.998
+        return SimpleNamespace(txts=(val,), boxes=(), scores=(score,))
+
+    rt = dict(auto=None, ScreenShot=None, np=np, ocr=SimpleNamespace(run=detect))
+    monkeypatch.setattr(runner, "_load_runtime", lambda: rt)
+    got = runner.read_lobby_resources(Image.new("RGB", (2560, 1440), (100, 100, 100)))
+    assert got[0] == expected
+    if mode == "ok":
+        assert got[:3] == (66, 72, 136)
+        assert verified == [392, 276]
+    elif mode == "no_stamina":
+        assert verified == []
+
+
 @pytest.mark.parametrize("readings,expected,takes", [
     ([113, 113], 113, 2), ([9, 9], 9, 2), ([9, 19, 9], None, 3), ([19, 9, 9], 9, 3),
     ([None, 85, 85], 85, 3), ([None, 85, None], None, 3), ([85, None, 85], 85, 3),
