@@ -1022,17 +1022,20 @@ def _delayed_upgrade_receipt(samples: list[tuple[str, Image.Image | None]], befo
         # Two or three narrow 1s occupy 66 or 55 px instead of ~76 px.
         # Choose both crops by geometry before OCR. Never retry a weak read.
         crops = ((7, 24, 18), (7, 18, 24))
+        narrow = 100 <= balance <= 999 and 63 <= right-left <= 65 and 10 <= -shortfall <= 99
         if 100 <= balance <= 999 and 53 <= right - left <= 58:
             crops = ((12, 33, 15), (12, 26, 10))
+        elif narrow:
+            # The 65px 119 scored .955 with the shorter second crop. Both
+            # margins scored above .998 on the 113, 119 and 121 receipts.
+            crops = ((8, 30, 12), (6, 35, 16))
         elif 100 <= balance <= 999 and 63 <= right - left <= 68:
             crops = ((8, 30, 12), (5, 37, 14))
         elif 100 <= balance <= 999 and 73 <= right - left <= 78 and 10 <= -shortfall <= 99:
             crops = ((5, 31, 13), (12, 26, 10))
         for shot, (side, margin, pad) in zip((first, second), crops, strict=True):
             current = shot.crop((left-side, margin, right+side, 150-margin))
-            # For the 65 px 113 and 121 strips, stretch contrast before
-            # adding a dark border. Do not retry a conflicting or weak OCR.
-            if 100 <= balance <= 999 and 63 <= right-left <= 65 and 10 <= -shortfall <= 99:
+            if narrow:
                 current = ImageOps.autocontrast(current)
             if not exact(ImageOps.expand(current, border=pad, fill=0), balance):
                 return None

@@ -5229,8 +5229,9 @@ def test_centered_upgrade_reconciles_the_deduction_not_the_next_price(monkeypatc
 
 @pytest.mark.parametrize("balance,cost,dimensions", [
     (111, 35, [(109, 114), (99, 118)]),
-    (113, 42, [(105, 114), (103, 104)]),
+    (113, 42, [(105, 114), (109, 112)]),
     (114, 50, [(106, 114), (104, 104)]),
+    (119, 50, [(105, 114), (109, 112)]),
     (122, 60, [(126, 138), (138, 162)]),
     (127, 60, [(123, 138), (135, 162)]),
     (137, 60, [(110, 114), (118, 118)]),
@@ -5263,6 +5264,7 @@ def test_narrow_upgrade_receipt_requires_both_independent_readings(monkeypatch, 
         111: (119, [(206, 15), (226, 15), (246, 15)], 278, [(314, 25), (343, 16)]),
         113: (109, [(196, 15), (217, 14), (239, 22)], 278, [(314, 25), (345, 24)]),
         114: (114, [(201, 15), (221, 15), (244, 23)], 283, [(318, 15), (340, 24)]),
+        119: (114, [(201, 15), (222, 14), (244, 22)], 283, [(318, 15), (340, 24)]),
         122: (119, [(206, 15), (228, 24), (259, 23)], 298, [(335, 24)]),
         127: (123, [(211, 14), (233, 23), (261, 23)], 298, [(333, 24)]),
         137: (113, [(200, 15), (222, 23), (251, 23)], 288, [(323, 15), (343, 24)]),
@@ -5289,8 +5291,11 @@ def test_narrow_upgrade_receipt_requires_both_independent_readings(monkeypatch, 
         reads.append(crop.size)
         # The narrow 113 needs contrast before padding. The wider 114 is
         # already reliable on the original crop and must not be normalized.
-        if balance in (113, 114):
-            assert crop.getextrema()[1] == (255 if balance == 113 else 113)
+        if balance in (113, 114, 119):
+            assert crop.getextrema()[1] == (113 if balance == 114 else 255)
+        # Recorded 169 -> 119, the tight second crop returned 119 with only .955 confidence.
+        if balance == 119 and len(reads) == 2 and crop.size == (103, 104):
+            return SimpleNamespace(txts=("119",), scores=(.955,))
         text = str(balance+1 if issue == "conflict" and len(reads) == 2 else balance)
         return SimpleNamespace(txts=(text,), scores=(.979 if issue == "weak" else .995,))
 
