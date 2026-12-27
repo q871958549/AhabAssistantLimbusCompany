@@ -320,3 +320,57 @@ def test_pass_menu_ignores_static_promo_copy_while_real_purchase_stays_danger() 
         d_plan = plan_return_action(dialog)
         assert d_plan.page == "danger"
         assert d_plan.allow_back_template is False
+
+
+def test_drive_menu_is_not_misclassified_as_lobby_and_returns_via_window() -> None:
+    drive_114355 = [
+        "0124合包肉",
+        "Cultivation",
+        "活动开启",
+        "切球馨",
+        "折射轨道",
+        "REWARD EXCHANGE",
+        "玻璃窗",
+        "驾驶席",
+        "放映室",
+        "提取",
+        "自动贩卖机",
+    ]
+    match = classify_page(drive_114355)
+    assert match.name == "drive_menu"
+    step = next_return_step("drive_menu")
+    assert step is not None and step.kind == "click_text" and step.target == "玻璃窗"
+    plan = plan_return_action(drive_114355)
+    assert plan.page == "drive_menu"
+    assert plan.allow_window is True
+    assert plan.allow_to_window is False
+    assert plan.allow_back_template is False
+    assert plan.stop_reason is None
+
+    clean_lobby = ["SEASON8LIMBUSPASS", "玻璃窗", "驾驶席", "罪人", "自动贩卖机"]
+    assert classify_page(clean_lobby).name == "lobby"
+
+
+def test_back_init_menu_clicks_window_on_drive_menu_instead_of_returning_early(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from tasks.base import back_init_menu as bim
+
+    plans = iter([plan_return_action(["折射轨道", "REWARD EXCHANGE", "玻璃窗", "驾驶席"]), plan_return_action(["SEASON8LIMBUSPASS", "玻璃窗", "驾驶席", "罪人", "自动贩卖机"])])
+    clicked: list[str] = []
+
+    monkeypatch.setattr(bim, "ensure_simulator_game_started", lambda: False)
+    monkeypatch.setattr(bim, "retry", lambda: True)
+    monkeypatch.setattr(bim, "handle_mirror_save_prompt", lambda *_a, **_kw: None)
+    monkeypatch.setattr(bim, "_observe_page_plan", lambda *_a, **_kw: next(plans))
+    monkeypatch.setattr(bim, "auto", SimpleNamespace(
+        model="clam",
+        check_stop=lambda: None,
+        find_element=lambda asset, **_kw: asset == "home/window_assets.png",
+        click_element=lambda asset, **_kw: (clicked.append(asset) or True) if asset == "home/window_assets.png" else False,
+        sleep=lambda _s: None,
+        screenshot=None,
+    ))
+
+    assert bim.back_init_menu(allow_restart=False) is True
+    assert clicked == ["home/window_assets.png"]

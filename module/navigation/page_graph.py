@@ -127,6 +127,13 @@ _SINNERS_TO_LOBBY_STEP = NavStep(
     reason="罪人编队页点击底栏玻璃窗返回大厅",
 )
 
+_DRIVE_TO_LOBBY_STEP = NavStep(
+    kind="click_text",
+    target="玻璃窗",
+    region=_BOTTOM_RIGHT_REGION,
+    reason="驾驶席页面点击底栏玻璃窗返回大厅",
+)
+
 # Priority order: safety stops first, then most specific sub-pages before lobby.
 PAGES: dict[str, PageSpec] = {
     "identity_detail": PageSpec(
@@ -243,10 +250,34 @@ PAGES: dict[str, PageSpec] = {
         back_step=None,
         expected_next=(),
     ),
+    "drive_menu": PageSpec(
+        name="drive_menu",
+        require_groups=(
+            ("玻璃窗",),
+            ("驾驶席",),
+            ("折射轨道", "镜像迷宫", "镜像迷", "经验采光", "纺锤采光", "采光", "映射战斗", "REWARDEXCHANGE", "切磋琢春"),
+        ),
+        forbid_any=("全人格", "SINICOST", "已拥有", "理智值", "SEASON", "LIMBUSPASS"),
+        back_step=_DRIVE_TO_LOBBY_STEP,
+        expected_next=("lobby",),
+    ),
     "lobby": PageSpec(
         name="lobby",
         require_groups=(("玻璃窗",), ("驾驶席",)),
-        forbid_any=("全人格", "SINICOST", "已拥有", "理智值"),
+        forbid_any=(
+            "全人格",
+            "SINICOST",
+            "已拥有",
+            "理智值",
+            "折射轨道",
+            "镜像迷宫",
+            "镜像迷",
+            "经验采光",
+            "纺锤采光",
+            "采光",
+            "映射战斗",
+            "REWARDEXCHANGE",
+        ),
         back_step=None,
         expected_next=(),
     ),
@@ -267,6 +298,7 @@ _MATCH_ORDER: tuple[str, ...] = (
     "mirror_map",
     "loading",
     "title_screen",
+    "drive_menu",
     "lobby",
 )
 
@@ -277,7 +309,7 @@ _WINDOW_BLOCKED: frozenset[str] = frozenset(
     {"danger", "battle", "event_popup", "event_choice", "mirror_map", "mirror_result", "mirror_reward"}
 )
 _TO_WINDOW_BLOCKED: frozenset[str] = frozenset(
-    {"lobby", "sinners", "identity_list", "identity_detail", "danger", "event_popup"}
+    {"lobby", "sinners", "drive_menu", "identity_list", "identity_detail", "danger", "event_popup"}
 )
 _ESC_ALLOWED: frozenset[str] = frozenset({"battle_detail_drawer"})
 _RETURN_ACTION_NAMES: frozenset[str] = frozenset(

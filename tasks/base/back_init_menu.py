@@ -344,11 +344,11 @@ def back_init_menu(*, allow_restart: bool = True, preserve_mirror_checks: bool =
                     continue
                 log.warning("[PageNavGuard] 检测到活动签到弹窗但未命中右上角X，停止以免误点")
                 return False
-            if page_plan.page == "sinners":
+            if page_plan.page in ("sinners", "drive_menu"):
                 if auto.find_element("home/window_assets.png") and auto.click_element("home/window_assets.png"):
                     auto.sleep(0.6)
                     continue
-                log.warning("[PageNavGuard] 罪人页未找到底栏玻璃窗，跳过误点与ESC")
+                log.warning(f"[PageNavGuard] {page_plan.page} 页未找到底栏玻璃窗，跳过误点与ESC")
                 continue
             if page_plan.page == "identity_list":
                 if _click_template_in_region("home/back_list_assets.png", (0.0, 0.0, 0.25, 0.2)):
