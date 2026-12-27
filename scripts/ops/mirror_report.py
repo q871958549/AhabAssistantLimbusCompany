@@ -1371,11 +1371,12 @@ def capture_receipt(mirror, run_dir, shot) -> bool:
                     shot.save(run_dir / "unverified_receipt.png")
                 return False
             shot.save(run_dir / "reward_pending_total.png")
-            # In a farm the star counter may still read zero. The next
-            # ordinary screenshot can contain the finished total behind the
-            # pass level-up panel. Never request another click or screenshot.
+            # Even a nonzero counter can still be animating. Keep the next
+            # ordinary frame for diagnosis below the boost threshold too.
+            # No extra input, balance credit or retry is authorized here.
             if (getattr(mirror, "observe_offer", None) and type(mirror.entry_starlight) is int
-                    and 850 <= mirror.entry_starlight < 1100):
+                    and 30 <= mirror.entry_starlight < 1100
+                    and (mirror.entry_starlight >= 850 or getattr(mirror, "floor", None) == 5)):
                 mirror._awaiting_farm_total = True
             return True
         existing = getattr(mirror, "confirmed_starlight", None)

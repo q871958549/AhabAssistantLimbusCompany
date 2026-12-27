@@ -1108,6 +1108,24 @@ def test_full_boost_candidate_accepts_weak_mixed_opening_with_matching_crops(
     assert credit.check_full_boost_candidate(run, summary, 50) is match_crop
 
 
+@pytest.mark.parametrize("floor,expected", [(5, True), (15, False)])
+def test_low_entry_animated_farm_award_keeps_next_frame_without_booking_credit(tmp_path, monkeypatch, floor, expected):
+    from scripts.ops import inspect_screen
+    from scripts.ops.mirror_report import capture_delayed_total, capture_receipt
+
+    items, size = _screen([
+        ("探索完成", 474, 257), ("获得奖励", 1280, 503), ("确认", 1311, 944),
+        ("总进度", 474, 974), ("100%", 470, 1075), ("星芒奖励", 2175, 357), ("113", 2175, 659),
+    ])
+    monkeypatch.setattr(inspect_screen, "_run_ocr_on_image", lambda *a, **kw: items)
+    mirror = SimpleNamespace(entry_starlight=654, floor=floor, observe_offer=lambda _: pytest.fail("no new claim"))
+    assert capture_receipt(mirror, tmp_path, Image.new("L", size, 10))
+    capture_delayed_total(mirror, tmp_path, Image.new("L", size, 20))
+    assert (tmp_path / "reward_after_receipt.png").exists() is expected
+    assert not hasattr(mirror, "confirmed_starlight")
+    assert not (tmp_path / "verified_reward.png").exists()
+
+
 def test_followup_saves_only_one_existing_frame_after_an_eligible_receipt(pair, monkeypatch):
     from scripts.ops import inspect_screen
     from scripts.ops.mirror_report import capture_delayed_total, capture_receipt, receipt_balance
