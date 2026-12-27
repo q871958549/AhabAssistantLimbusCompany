@@ -361,7 +361,7 @@ class SelfAuditWatchdog:
         hint = min(6.0, max(weights, default=0.0) / 10)
         return raw, min(hint, max(0.0, threat) * .2)
 
-    def extra_pack_danger(self, pack_name: str) -> float:
+    def extra_pack_danger(self, pack_name: str, *, paired_time: bool = False) -> float:
         """读取战损后自动加权的主题卡包危险惩罚（含 CJK 单字 OCR 误差容错）。"""
         overrides = self.memory.get("pack_danger_overrides") or {}
         if not overrides or not pack_name:
@@ -372,6 +372,9 @@ class SelfAuditWatchdog:
         for kw, val in overrides.items():
             kw_clean = str(kw).strip().lower()
             if not kw_clean:
+                continue
+            # Only the exact rerun penalty is edition-specific. Keep partial or generic warnings.
+            if paired_time and lower == "时间杀人时间" and kw_clean.replace(" ", "") == "时间杀人时间复刻":
                 continue
             matched = kw_clean in lower or lower in kw_clean
             if not matched and len(cjk_name) >= 3:

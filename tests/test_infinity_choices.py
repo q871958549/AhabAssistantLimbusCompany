@@ -913,3 +913,123 @@ def test_warp_verified_spelling_still_requires_the_existing_noir_route(monkeypat
     assert page.get("noir_checks",{}).get(warp)==gate
     assert page.get("noir_goal")==("永动伺服电机" if gate=="keep" else None)
     assert actor.confirmed_pack is None
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "red",
+        "noir",
+        "reverse",
+        "missing_badge",
+        "contradiction",
+        "no_logo",
+        "partial",
+        "extra",
+        "duplicate",
+        "custom",
+        "generic_penalty",
+        "original_penalty",
+        "hollow",
+        "push",
+        "other_floor",
+        "partial_logo",
+    ],
+)
+def test_time_pair_does_not_charge_rerun_history_to_the_original(monkeypatch, tmp_path, case):
+    from scripts.ops.mirror_decisions import DecisionLedger
+
+    adv = _advisor(monkeypatch, tmp_path)
+    adv.dual_farm = case != "push"
+    adv.hollow_farm = case == "hollow"
+    adv.archetype, adv.secondary_archetype = ("charge", "tremor") if case == "noir" else ("bleed", "charge")
+    adv.decision_ledger = DecisionLedger(tmp_path)
+    names = ["琢春", "时间杀人", "号线", "时间杀人", "解放的"]
+    lines = [
+        [names[0]],
+        ["TIMKKILING", "TIZE", "时间杀人时间"],
+        [names[2]],
+        ["BokGak", "TIMKKILLING", "TIZE", "时间杀人时间复刻"],
+        [names[4]],
+    ]
+    if case == "missing_badge":
+        lines[3].pop(0)
+    if case == "contradiction":
+        lines[1].insert(0, "BokGak")
+    if case == "partial_logo":
+        lines[1].insert(0, "BokG")
+    if case == "no_logo":
+        lines[1] = ["时间杀人时间"]
+    if case == "partial":
+        lines[3][-1] = "时间杀人"
+    if case == "extra":
+        lines[1].append("时间杀人时间复刻")
+    if case == "duplicate":
+        lines[4] = lines[1]
+    if case == "reverse":
+        lines[1], lines[3] = lines[3], lines[1]
+    row = [(538 + 421 * i, 451) for i in range(5)]
+    weights = {"琢春": -4, "时间杀人": -9 if case == "custom" else -5, "号线": -5, "解放的": -5}
+    learned = {"时间杀人时间 复刻": 24}
+    if case == "generic_penalty":
+        learned["时间杀人"] = 16
+    if case == "original_penalty":
+        learned["时间杀人时间"] = 22
+    adv.watchdog.memory["pack_danger_overrides"] = learned.copy()
+    floor = 4 if case == "other_floor" else 5
+    reads, clicks = [], []
+
+    def read(_, *, my_crop, only_text):
+        reads.append(my_crop)
+        return lines[len(reads) - 1]
+
+    def find(name, **kw):
+        if name.endswith("/theme_pack_features.png"):
+            return list(row)
+        if name.endswith("/refresh_assets.png"):
+            return (2048, 94)
+        return False
+
+    monkeypatch.setattr(packs.path_manager, "current_language", "zh_cn")
+    monkeypatch.setattr(packs.cfg, "set_win_size", 1440)
+    monkeypatch.setattr(packs.cfg, "skip_event_pack", False)
+    monkeypatch.setattr(packs.cfg, "select_event_pack", False)
+    monkeypatch.setattr(packs.theme_list, "get_effective_theme_pack_list", lambda *a: weights)
+    monkeypatch.setattr(packs.theme_list, "preferred_thresholds", 0)
+    monkeypatch.setattr(packs, "read_pack_rewards", lambda *a: [[] for _ in row])
+    monkeypatch.setattr(packs, "_is_refresh_button_active", lambda *a: True)
+    monkeypatch.setattr(
+        packs,
+        "auto",
+        SimpleNamespace(
+            check_stop=lambda: None,
+            take_screenshot=lambda: True,
+            screenshot=Image.new("L", (2560, 1440)),
+            sleep=lambda t: None,
+            find_text_element=read,
+            find_element=find,
+            mouse_drag_down=lambda *a: clicks.append(a),
+            click_element=lambda *a: pytest.fail("unexpected input"),
+        ),
+    )
+    # Stop after recording the first plan, before issuing any further refresh.
+    saved = adv.choose_theme_pack
+    decisions = []
+
+    def inspect(**kwargs):
+        decisions.append(saved(**kwargs))
+        return (decisions[-1][0], False)
+
+    monkeypatch.setattr(adv, "choose_theme_pack", inspect)
+    packs.select_theme_pack(True, floor, 2, expert_advisor=adv, secondary_reward_system=adv.secondary_archetype)
+    assert len(reads) == 5 and len(decisions) == 1 and len(clicks) == 1
+    (page,) = adv.decision_ledger.floors[floor]["packs"]
+    if case in ("red", "noir", "reverse"):
+        idx = 3 if case == "reverse" else 1
+        assert decisions == [(idx, False)]
+        assert page["alternatives"][idx] == "时间杀人时间"
+        assert page["alternatives"][4 - idx] == "时间杀人时间复刻"
+    else:
+        assert decisions[0][1] is True
+    assert adv.watchdog.memory["pack_danger_overrides"] == learned
+    assert adv.watchdog.extra_pack_danger("时间杀人时间") == 24

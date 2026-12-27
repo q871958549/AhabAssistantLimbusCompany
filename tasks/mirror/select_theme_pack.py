@@ -61,12 +61,33 @@ def _farm_warp_title(lines: list[str]) -> str | None:
     return titles[0]
 
 
-def _read_zh_farm_pack(pack, crop, weights, unknown_weight, keep_edition: bool = False):
+def _time_edition(lines: list[str]) -> str | None:
+    """The original and rerun share a keyword. Require both the title and logo from one card."""
+    parts = [line.replace(" ", "") for line in lines]
+    titles = [s for s in parts if re.search(r"[一-鿿]", s)]
+    if len(titles) != 1 or titles[0] not in ("时间杀人时间", "时间杀人时间复刻"):
+        return None
+    # These two observed logos split TIME KILLING TIME into two OCR lines.
+    logo = parts[:-1]
+    if titles[0].endswith("复刻") and logo[:1] == ["BokGak"]:
+        logo = logo[1:]
+    elif titles[0].endswith("复刻"):
+        return None
+    if len(logo) != 2 or not re.fullmatch(r"TIM[EK]KIL{1,2}INGTI[ZM]E", "".join(logo)):
+        return None
+    return titles[0]
+
+
+def _read_zh_farm_pack(pack, crop, weights, unknown_weight, keep_edition: bool = False,
+                       time_titles: dict[int, str] | None = None, index: int = 0):
     """Retry an unmatched card on its title band, keeping logo clues if both reads miss."""
     lines = auto.find_text_element("", my_crop=crop, only_text=True) or []
     if match := _pack_keyword(lines, weights) or _spring_pack(lines, weights):
         if keep_edition and match[0] == "谋杀" and (title := _farm_warp_title(lines)):
             return title, match[1]
+        if (keep_edition and time_titles is not None and match == ("时间杀人", -5)
+                and (title := _time_edition(lines))):
+            time_titles[index] = title
         return match
     try:
         # Two WARNING logos can push the last glyph past the raw 24-character fallback.
@@ -408,6 +429,7 @@ def select_theme_pack(
                 all_theme_pack.sort(key=lambda pos: (pos[0], pos[1]))
                 if floor == 5 and cfg.skip_event_pack:
                     all_theme_pack.pop(0)  # 删除最左边的卡包
+                time_titles = {}
                 for pack in all_theme_pack:
                     if infinity:
                         name, weight = _read_infinity_pack(pack, theme_pack_list_zh, theme_pack_list_en, unknown_weight)
@@ -426,7 +448,8 @@ def select_theme_pack(
                     if hard_mode and 1 <= (floor or 0) <= 5 and path_manager.current_language == "zh_cn":
                         keep_edition = (floor == 5 and getattr(expert_advisor, "dual_farm", False) is True
                                         and not getattr(expert_advisor, "hollow_farm", False))
-                        name, weight = _read_zh_farm_pack(pack, crop, theme_pack_list_zh, unknown_weight, keep_edition)
+                        name, weight = _read_zh_farm_pack(pack, crop, theme_pack_list_zh, unknown_weight,
+                                                         keep_edition, time_titles, len(pack_name))
                         pack_name.append(name)
                         weight_list.append(weight)
                         continue
@@ -487,6 +510,12 @@ def select_theme_pack(
                             rewards = read_pack_rewards(auto.screenshot, all_theme_pack)
                         except Exception as exc:
                             log.debug(f"卡包奖励栏不可读，保留原有排序: {exc}")
+                    paired_time = (len(time_titles) == 2 and len(pack_name) == 5
+                                   and set(time_titles.values()) == {"时间杀人时间", "时间杀人时间复刻"}
+                                   and sum("时间杀人" in n for n in pack_name) == 2)
+                    if paired_time:
+                        for idx, title in time_titles.items():
+                            pack_name[idx] = title
                     expert_choice = expert_advisor.choose_theme_pack(
                         floor=floor or 1,
                         hard_mode=bool(hard_mode),
@@ -497,6 +526,7 @@ def select_theme_pack(
                         screenshot=auto.screenshot,
                         pack_rewards=rewards,
                         secondary_reward_system=secondary_reward_system,
+                        **({"paired_time": True} if paired_time else {}),
                     )
                     if expert_choice is not None:
                         best_idx, should_refresh = expert_choice

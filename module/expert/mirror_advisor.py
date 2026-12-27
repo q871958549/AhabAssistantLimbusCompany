@@ -561,6 +561,7 @@ class MirrorExpertAdvisor:
         *,
         pack_rewards: list[list[dict[str, Any]]] | None = None,
         secondary_reward_system: str | None = None,
+        paired_time: bool = False,
     ) -> tuple[int, bool] | None:
         engine = self._get_engine()
         if engine is None or not pack_names:
@@ -625,7 +626,13 @@ class MirrorExpertAdvisor:
                 legacy_delta = float(legacy_w + 5) * legacy_scale
             else:
                 legacy_delta = float(legacy_w) * legacy_scale
-            learned_danger = self.watchdog.extra_pack_danger(pack_names[idx])
+            if (paired_time and hard_mode and resolved_floor == 5 and self.dual_farm and self._dual_route()
+                    and not self.hollow_farm and legacy_w == -5 and pack_names[idx] == "时间杀人时间"
+                    and len(pack_names) == 5 and pack_names.count(pack_names[idx]) == 1
+                    and pack_names.count("时间杀人时间复刻") == 1):
+                learned_danger = self.watchdog.extra_pack_danger(pack_names[idx], paired_time=True)
+            else:
+                learned_danger = self.watchdog.extra_pack_danger(pack_names[idx])
             raw_name = str(pack_names[idx] or "").strip().lower()
             unknown_penalty = 10.0 if (hard_mode and resolved_floor >= 6 and raw_name in {"", "unknown"}) else 0.0
             early_bonus = 0.0
