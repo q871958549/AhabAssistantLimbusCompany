@@ -78,6 +78,46 @@ def test_noir_policy():
     assert core_progress(["震荡手环"], noir=True)["暴雨"]["unseen"] == ["黏性淤浆"]
 
 
+def test_mao_faust_is_specific_to_the_verified_dyehouse_line(tmp_path, monkeypatch):
+    from module.expert import team_data as td
+    from scripts.ops import mirror_teams as teams
+    from scripts.ops import run_mirror_cycle as cycle
+    from scripts.ops.mirror_report import analyze
+
+    ids = "10117 10212 10315 10416 10501 10617 10717 10817 10917 11001 11101 11201".split()
+    egos = [[None]*5 for _ in ids]
+    egos[1][2] = "20202"
+    line = list(teams.NOIR_DYEHOUSE)
+    code = td.construct_team_code(ids, egos, line)
+    saved = td.parse_team_code(code)
+    monkeypatch.setattr(td, "load_roster", lambda *_: {"teams": {"team3": saved}})
+    assert teams.dyehouse_faust(None) == "10212"
+    assert teams.dyehouse_faust({"noir_dyehouse": True}) == "10216"
+    assert teams.dyehouse_faust({}) is None
+    current = push() | {"noir_dyehouse": True, "noir_faust": "10212"}
+    assert teams.dyehouse_faust(current) == "10212"
+    assert analyze(current, [])["noir_faust"] == "10212"
+    assert "noir_faust" not in analyze(push(), [])
+    with pytest.raises(ValueError):
+        teams.dyehouse_faust(current | {"noir_faust": "10215"})
+    assert teams.noir_frontline(saved, line)
+    assert teams.reorder_noir(code, saved, None) == code
+    assert not cycle._try_capture_and_audit_team_code(
+        3, display=":2", out_dir=tmp_path, required_order=line, required_faust="10216",
+        migrate_noir=True, capturer=lambda **_: code)
+    assert not list(tmp_path.iterdir())
+    for patch in ({1: "10216"}, {1: "10215"}, {7: "10816"}, {6: "10701"}, {4: "10502"}):
+        test_ids = [patch.get(i, x) for i, x in enumerate(ids)]
+        other = td.construct_team_code(test_ids, egos, line)
+        assert teams.reorder_noir(other, saved, lambda _: pytest.fail("must not write")) is None
+    for index, changes in ((1, "10215"), (7, "10816")):
+        changed = list(ids)
+        changed[index] = changes
+        assert not teams.noir_frontline(saved | {"identities": changed}, line)
+    assert not teams.noir_frontline(saved | {"egos": [[None]*5 for _ in ids]}, line)
+    assert not teams.noir_frontline(saved | {"deployment_order": list(teams.NOIR_LINE)}, list(teams.NOIR_LINE))
+
+
 @pytest.mark.parametrize("case", [
     "farm", "full", "peer", "retry", "danger", "unread", "duplicate", "material", "mismatch",
     "preferred", "mixed", "old", "later", "threshold", "empty", "spent", "unknown",

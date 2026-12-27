@@ -376,6 +376,7 @@ def _try_capture_and_audit_team_code(
     kb_path: Path | None = None,
     capturer: Any = None,
     required_order: list[int] | None = None,
+    required_faust: str | None = None,
     migrate_noir: bool = False,
 ) -> bool:
     """Read the selected loadout. A managed run must match its verified roster before updating it."""
@@ -406,7 +407,8 @@ def _try_capture_and_audit_team_code(
             if not decoded or not known:
                 return False
             if team_number == 3:
-                if not mirror_teams.noir_frontline(decoded, required_order):
+                if (not mirror_teams.noir_frontline(decoded, required_order)
+                        or (required_faust is not None and decoded["identities"][1] != required_faust)):
                     _emit("[TEAM_AUDIT] 黑派首发、顺位或水袋不符，保留当前三队")
                     return False
                 apply = None
@@ -1567,7 +1569,8 @@ def _run_cycle(args: argparse.Namespace) -> int:
     if (getattr(args, "hollow", False) or (saved or {}).get("farm_profile") == "hollow") and (
             not hollow or not managed_display.matches(args.display) or cfg.set_win_size != 1440):
         raise recovery.RecoveryDenied("无法关联第九编队与本局，保留现场")
-    dyehouse = not hollow and team_num in (1, 3) and mirror_teams.use_dyehouse(saved)
+    faust = mirror_teams.dyehouse_faust(saved) if not hollow and team_num in (1, 3) else None
+    dyehouse = faust is not None
     team_setting = _configure_mirror_team(base_team, team_num, args.mode, hollow=hollow, dyehouse=dyehouse)
 
     opening_bonus = list(_STARLIGHT_PRESETS[args.starlight_preset])
@@ -1604,7 +1607,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
     if dyehouse:
         m.shop.noir_dyehouse = True
         m.expert_advisor.noir_dyehouse = True
-        profile["noir_dyehouse"] = True
+        profile.update(noir_dyehouse=True, noir_faust=faust)
     if args.mode == "endless_15f":
         from module.expert.policy_gate import PolicyGate
 
@@ -1824,7 +1827,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
         if ok and not hollow and (getattr(args, "capture_team_code", True) or args.mode in ("farm_hard", "endless_15f")):
             order = [team_setting.sinner_order.index(rank) + 1 for rank in range(1, 13)]
             if int(num) != team_setting.team_number or not _try_capture_and_audit_team_code(
-                    int(num), display=args.display, out_dir=out_dir, required_order=order,
+                    int(num), display=args.display, out_dir=out_dir, required_order=order, required_faust=faust,
                     migrate_noir=(num == 3 and not (resume or args.resume_in_place or args.start_floor))):
                 raise recovery.RecoveryDenied("未核实原编队、出战顺序或 E.G.O，未提交队伍")
         return ok

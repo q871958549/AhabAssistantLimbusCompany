@@ -30,6 +30,8 @@ def push_matches(summary: dict, *, exact: bool = False) -> bool:
 NOIR_PREVIOUS = (4, 3, 6, 1, 9, 7, 2, 12, 8, 10, 5, 11)
 NOIR_LINE = (3, 1, 4, 6, 9, 7, 2, *NOIR_PREVIOUS[7:])
 NOIR_DYEHOUSE = (3, 1, 4, 6, 9, 8, 2, 7, 10, 5, 11, 12)
+DAWN_FAUST = "10216"
+MAO_FAUST = "10212"
 
 
 def noir_frontline(decoded: dict, order: list[int]) -> bool:
@@ -38,22 +40,32 @@ def noir_frontline(decoded: dict, order: list[int]) -> bool:
     egos = decoded.get("egos", [])
     if len(identities) != 12 or len(egos) != 12 or "20202" not in egos[1]:
         return False
-    if ([identities[i] for i in (3, 2, 5, 0, 8, 6, 1)]
-            != ["10416", "10315", "10617", "10117", "10917", "10717", "10216"]):
+    if ([identities[i] for i in (3, 2, 5, 0, 8, 6)]
+            != ["10416", "10315", "10617", "10117", "10917", "10717"]):
         return False
     if order == list(NOIR_DYEHOUSE):
-        return identities[7] == "10817" and decoded.get("deployment_order") == order
-    return order == list(NOIR_LINE) and identities[7] != "10817"
+        return (identities[7] == "10817" and identities[1] in (DAWN_FAUST, MAO_FAUST)
+                and decoded.get("deployment_order") == order)
+    return order == list(NOIR_LINE) and identities[7] != "10817" and identities[1] == DAWN_FAUST
 
 
-def use_dyehouse(previous: dict | None) -> bool:
-    """A resumed battle must keep its original starters even after the saved team changes."""
+def dyehouse_faust(previous: dict | None) -> str | None:
+    """Only Dawn was supported before Dyehouse runs started recording the Faust variant."""
     if previous is not None:
-        return previous.get("noir_dyehouse") is True
+        if previous.get("noir_dyehouse") is not True:
+            return None
+        faust = previous.get("noir_faust", DAWN_FAUST)
+        if faust not in (DAWN_FAUST, MAO_FAUST):
+            raise ValueError("三队存档中的浮士德人格不明")
+        return faust
     from module.expert.team_data import load_roster
 
     team = load_roster().get("teams", {}).get("team3") or {}
-    return noir_frontline(team, list(NOIR_DYEHOUSE))
+    return team["identities"][1] if noir_frontline(team, list(NOIR_DYEHOUSE)) else None
+
+
+def use_dyehouse(previous: dict | None) -> bool:
+    return dyehouse_faust(previous) is not None
 
 
 def reorder_noir(code: str, saved: dict, apply: Callable[[str], str | None] | None) -> str | None:

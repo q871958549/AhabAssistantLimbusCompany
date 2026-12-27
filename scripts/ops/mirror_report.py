@@ -534,6 +534,7 @@ def analyze(summary: dict, decisions: list[dict], *, settlement: dict | None = N
         **({"core_gifts": cores} if cores else {}),
         **({"trial_hp": trial_hp} if trial_hp else {}),
         **({"farm_trial": trial} if trial else {}),
+        **({"noir_faust": summary["noir_faust"]} if summary.get("noir_dyehouse") and summary.get("noir_faust") else {}),
         **({"gift_systems": summary["gift_systems"]} if summary.get("gift_systems") else {}),
         "outcome": summary.get("outcome"),
         "mode": summary.get("mode"),
