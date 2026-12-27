@@ -12,6 +12,52 @@ def _read(text):
     return SimpleNamespace(txts=(text,), scores=(.99,))
 
 
+@pytest.mark.parametrize("fault", [
+    "ok", "modal", "weak", "malformed", "moved", "icon", "different", "weak_pair", "unknown",
+    "no_rec", "missing", "frozen", "reverse", "printed", "dim", "option", "margin", "strong_icon",
+])
+def test_three_affinity_speaker_requires_exact_rechecks_and_progress(monkeypatch, fault):
+    from module.ocr import ocr
+
+    title, trio = "让哪位罪人发言？", "怠情/暴食/傲慢有利"
+    frame = np.zeros((1440, 2560), np.uint8)
+    if fault != "dim":
+        frame[338:378, 1532:2242] = 172
+    if fault == "option":
+        frame[600:900, 1460:2270] = 115
+    if fault == "margin":
+        frame[302:321, 35:58] = 165
+    boxes = np.array([[[x, y], [u, y], [u, v], [x, v]] for x, y, u, v in (
+        (194, 64, 329, 117), (324, 69, 731, 114), (278, 160, 565, 203),
+    )], dtype=float)
+    if fault == "moved":
+        boxes[0] += 24
+    if fault == "malformed":
+        boxes[1, 0, 1] = np.nan
+    stamp = {"frozen": "00:00:22:58", "reverse": "00:00:21:58", "missing": ""}.get(fault, "00:00:22:75")
+
+    def read(image):
+        width = image.shape[1]
+        if width == 860:
+            noise = {"modal": "确认", "icon": "沙"}.get(fault, "沙业")
+            return SimpleNamespace(txts=[noise, "傲慢有利" if fault == "unknown" else trio, title],
+                                   scores=[.97 if fault == "strong_icon" else .576, .93,
+                                           .81 if fault == "weak" else .99], boxes=boxes)
+        if width == 478 and fault == "weak_pair":
+            return SimpleNamespace(txts=(trio,), scores=(.939,))
+        return _read({88: "RE" if fault == "no_rec" else "REC", 271: stamp,
+                      520: "让哪位罪人传话？" if fault == "printed" else title,
+                      478: "傲慢有利" if fault == "different" else trio}.get(width, ""))
+
+    monkeypatch.setattr(ocr, "run", read)
+    current = Events.check_question(Image.fromarray(frame))
+    if fault not in ("ok", "frozen", "reverse"):
+        assert current is None
+    else:
+        assert current and current[:2] == (title, trio)
+        assert Events.question_advanced((title, trio, 2258), current) is (fault == "ok")
+
+
 @pytest.mark.parametrize("case", [
     "ok", "period", "wrong_header", "weak", "extra", "moved", "dim", "panel", "wrong_title", "wrong_sin",
     "no_rec", "partial", "different", "low_story", "modal", "no_time", "same", "reverse", "other_ending",

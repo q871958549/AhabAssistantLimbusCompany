@@ -79,6 +79,7 @@ class EventHandling:
     PAIRED_ICON_QUESTIONS = ("让哪位罪人追击？", "让谁来拥抱呢？", "应该让谁来安慰它？", "应该让谁阅读？", "让哪位罪人传话？")
     # The localized Sloth glyph reads as 怠情 on both independent strips.
     TRIPLE_QUESTION = ("应该让谁完成？", "怠情/色欲/傲慢有利")
+    SPEAKER_QUESTION = ("让哪位罪人发言？", "怠情/暴食/傲慢有利")
     FAIRY_CHOICE = ("该如何抉择？", "暴食/忧郁有利")
     STEP_QUESTION = ("让哪位罪人上前？", "暴怒/色欲有利")
     SLOTH_ENVY_QUESTION = ("让哪位罪人上前？", "怠惰/嫉妒有利")
@@ -207,6 +208,23 @@ class EventHandling:
                 return (*cls.KNIGHT_QUESTION, clock) if clock is not None else None
             if question == cls.PERMIT_QUESTION:
                 return cls._permit_question(result, frame, affinity)
+            if question == cls.SPEAKER_QUESTION[0]:
+                # Two badges are read as 沙业 to the left of the printed affinities.
+                # Verify all three boxes, then reread the labels without the icons.
+                if (frame.shape[:2] != (1440, 2560) or (question, affinity) != cls.SPEAKER_QUESTION
+                        or len(words) != 3 or words[0] != "沙业" or not .50 <= float(scores[0]) <= .70
+                        or not .92 <= float(scores[1]) <= 1 or not .98 <= float(scores[2]) <= 1):
+                    return None
+                boxes = np.asarray(getattr(result, "boxes", None), dtype=float)
+                if boxes.shape != (3, 4, 2) or not np.isfinite(boxes).all():
+                    return None
+                bounds = np.column_stack((boxes.min(axis=1), boxes.max(axis=1)))
+                layout = [[194, 64, 329, 117], [324, 69, 731, 114], [278, 160, 565, 203]]
+                if (np.max(np.abs(bounds - layout)) > 7
+                        or cls._sinner_intro_pair(frame, scale, question, affinity) != affinity):
+                    return None
+                clock = cls.intro_clock(screenshot)
+                return (question, affinity, clock) if clock is not None else None
             if question == cls.POLE_QUESTION[0]:
                 return cls._pole_question(result, frame, scale)
             if question == cls.STONE_QUESTION[0] and affinity in ("怠惰/忧郁有利", "怠情/忧郁有利"):
@@ -1202,7 +1220,7 @@ class EventHandling:
                 return ""
             return str(result.txts[0]).strip().replace("?", "？")
 
-        triple = (question, affinity) == cls.TRIPLE_QUESTION
+        triple = (question, affinity) in (cls.TRIPLE_QUESTION, cls.SPEAKER_QUESTION)
         paired_icons = question in cls.PAIRED_ICON_QUESTIONS or question == cls.STEP_QUESTION[0]
         # The flashing dot on this page can read as an extra O.
         rec_box = (1176, 235, 1264, 324) if paired_icons or triple else (1160, 244, 1270, 319)
