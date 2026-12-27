@@ -5139,7 +5139,7 @@ def test_poise_reward_requires_the_full_status_effect(monkeypatch, fault):
 
 
 @pytest.mark.parametrize("before,cost", [
-    (102, 35), (109, 42), (117, 42), (108, 50), (160, 60), (126, 75), (140, 50), (154, 60), (117, 75), (114, 50),
+    (131, 60), (102, 35), (109, 42), (117, 42), (108, 50), (160, 60), (126, 75), (140, 50), (154, 60), (117, 75), (114, 50),
 ])
 @pytest.mark.parametrize("fault", ["ok", "weak", "missing_sign", "arrow", "shifted", "no_price", "moving",
                                     "extra", "magnitude", "new_balance", "bright", "stale", "modal",
@@ -5151,6 +5151,7 @@ def test_centered_upgrade_reconciles_the_deduction_not_the_next_price(monkeypatc
     # F8: the balance moves right to make room for a narrow 1 in the preview.
     coin, current, arrow, minus, remaining = {
         (117, 75): (91, [(181, 25), (212, 24)], 252, 289, [(310, 13), (331, 22), (362, 22)]),
+        131: (109, [(196, 25), (223, 16)], 254, 292, [(314, 23), (344, 22)]),
         154: (102, [(191, 24), (221, 25)], 261, 299, [(321, 23), (351, 23)]),
         114: (102, [(191, 24), (221, 25)], 261, 299, [(321, 23), (351, 23)]),
         102: (119, [(208, 25), (237, 25)], 274, 312, [(334, 23)]),
@@ -5204,8 +5205,25 @@ def test_centered_upgrade_reconciles_the_deduction_not_the_next_price(monkeypatc
                 or before == 114 and len(crops) == 3 and roi.size != (88, 112)
                 or before in (114, 154) and len(crops) == 5 and roi.size != (91, 110))
         return SimpleNamespace(txts=(str(value),), scores=(.92 if weak else .999,))
+    upright = []
+
+    class Engine:
+        use_cls = True
+
+        def __call__(self, pixels, *, use_cls):
+            self.use_cls = use_cls
+            assert use_cls is False
+            upright.append(pixels.shape)
+            return read(Image.fromarray(pixels))
+
+    if before == 131:
+        monkeypatch.setattr(mod.ocr, "engine", Engine(), raising=False)
     monkeypatch.setattr(mod.ocr, "run", read)
     assert mod._delayed_upgrade_receipt(samples, before, cost) == (balance if fault == "ok" else None)
+    if before == 131:
+        assert mod.ocr.engine.use_cls is True
+        if fault == "ok":
+            assert upright == [(110, 92, 3), (124, 100, 3)]
     assert not clicks and not actions
 
 

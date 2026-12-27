@@ -4,7 +4,7 @@ import re
 import sqlite3
 import time
 from collections.abc import Iterator
-from functools import cache, cached_property
+from functools import cache, cached_property, partial
 from typing import NamedTuple
 
 import numpy as np
@@ -15,6 +15,7 @@ from module.config import TeamSetting, cfg
 from module.logger import log
 from module.my_error.my_error import InputAttributeError
 from module.ocr import ocr
+from module.perception.upgrade import exact_number
 from tasks import all_sinners_name, all_sinners_name_zh, all_systems, system_cn_zh
 from tasks.base.back_init_menu import back_init_menu
 from tasks.base.retry import retry
@@ -942,9 +943,9 @@ def _shortfall_fields(strip: np.ndarray, digits: int, magnitude_digits: int = 2,
         if not 17 <= arrow.shape[0] <= 22:
             return None
         end = parts[-1][0] + parts[-1][2]
-        # The three-digit negative preview moves the arrow left. Keep
-        # the original range for the one- and two-digit layouts.
-        anchor = 250 <= ax <= 254 if magnitude_digits == 3 else 255 <= ax <= 283
+        # With a narrow trailing 1 the two-digit arrow can also start at x=254.
+        narrow = digits == magnitude_digits == 2 and current[-1][2] <= 16 and ax == 254
+        anchor = 250 <= ax <= 254 if magnitude_digits == 3 else narrow or 255 <= ax <= 283
         if (not 474 <= ring[0] + end <= 480 or not 12 <= current[0][0] - start <= 17
                 or not anchor or not 15 <= mx - (ax + aw) <= 19):
             return None
@@ -992,13 +993,7 @@ def _delayed_upgrade_receipt(samples: list[tuple[str, Image.Image | None]], befo
     if not np.array_equal(strip, np.asarray(second)):
         return None
 
-    def exact(crop: Image.Image, expected: int) -> bool:
-        try:
-            result = ocr.run(crop)
-            return (tuple(result.txts or ()) == (str(expected),) and len(result.scores or ()) == 1
-                    and .98 <= float(result.scores[0]) <= 1)
-        except (AttributeError, OSError, TypeError, ValueError, RuntimeError):
-            return False
+    exact = partial(exact_number, ocr)
 
     if shortfall <= 0:
         moved = _moved_upgrade_digits(quote, first, before, balance, -shortfall)
@@ -1085,7 +1080,8 @@ def _delayed_upgrade_receipt(samples: list[tuple[str, Image.Image | None]], befo
             else:
                 posted = ImageOps.expand(current, border=pad, fill=0)
             if (not exact(posted, balance)
-                    or not exact(ImageOps.expand(preview, border=pad, fill=0), expected)):
+                    or not exact(ImageOps.expand(preview, border=pad, fill=0), expected,
+                                 upright=arrow == 254 and 10 <= shortfall <= 99)):
                 return None
         return balance
 
