@@ -752,3 +752,106 @@ def test_prior_noir_final_never_uses_only_a_memory_victory(tmp_path, monkeypatch
     monkeypatch.setattr(credit, "archived_push_clear", lambda *a: case!="no_proof")
     result = DecisionLedger(target).prior_noir_final(name)
     assert result == ((source.name, _last_noir_win(), 48) if case=="ok" else None)
+
+
+@pytest.mark.parametrize("case", [
+    "ok", "stale", "skipped", "first_seen", "reordered", "false_title", "missing", "retry", "risk",
+    "timeout", "death", "bad_route", "revive", "weak", "preference", "farm", "other_team", "exit",
+    "defeat", "incomplete", "bonus", "different_score", "invalid", "no_rewards", "unreadable",
+])
+def test_final_noir_last_roll_only_keeps_a_verified_repeat(tmp_path, monkeypatch, case):
+    from module.expert import policy_gate
+
+    a = _noir_map(tmp_path, monkeypatch, 14, alive=11 if case == "death" else 12)
+    a.noir_push = case != "other_team"
+    a.dual_farm = case == "farm"
+    a.owned_gifts += ["震颤耦合", "中指规矩"]
+    title = "紫色编码"
+    monkeypatch.setattr(policy_gate, "_load_known_pack_names",
+                        lambda: (set() if case == "false_title" else {title}, set()))
+    a.watchdog.memory["pack_danger_overrides"] = {"精灵童话": 15, "可蛮的顾客": 15, "习蛮的顾客": 15}
+    if case == "weak":
+        a.owned_gifts.remove("第一类永动机")
+    if case == "revive":
+        a.watchdog.memory["needs_shop_revive"] = True
+    if case == "retry":
+        a.pack_retries[15, title] = 1
+    if case == "timeout":
+        a.final_event_timeouts.add(title)
+    if case == "defeat":
+        a.watchdog.memory["extreme_battles"] = [
+            dict(floor=15, pack_name=title, archetype="charge", outcome="defeat")
+        ]
+    pages = [["身负重担者们", "3号线", "4号线", "5号线", "6号线"],
+             ["永劫的咖锁", "4号线", "身负重担者们", "5号线", "6号线"],
+             ["身负重担者们", "4号线", "2号线", "3号线", "6号线"],
+             ["3号线！终点站", "6号线！染污", "精灵童话", title, "可蛮的顾客"]]
+    for left, names in zip(range(5, 1, -1), pages):
+        assert a.choose_theme_pack(15, True, names, [-5]*5, left, secondary_reward_system="tremor")[1]
+    row = a.decision_ledger.floors[15]
+    history = row["packs"]
+    assert history[-1]["candidate"] == title
+    names = [title, '6号线"回想', "Spiders The of The Ring Spiders:", "1号线：疯狂", "习蛮的顾客"]
+    if case == "stale":
+        history[-1]["left"] = 1
+    if case == "skipped":
+        history[1]["refresh"] = False
+    if case == "first_seen":
+        history[-1]["candidate"] = "精灵童话"
+    if case == "reordered":
+        names = list(reversed(pages[-1]))
+    if case == "missing":
+        history[0].pop("noir_scores")
+    if case == "different_score":
+        history[0]["noir_scores"][0]["total"] = -35.
+    if case == "invalid":
+        history[1]["noir_scores"] = [None]*5
+    if case == "incomplete":
+        history.pop(1)
+    if case == "risk":
+        a.watchdog.memory["pack_danger_overrides"][title] = 15
+    if case == "exit":
+        row["pack_exit"] = dict(left_screen=True)
+    if case == "bad_route":
+        a.decision_ledger.floors[14]["routes"][-1]["enter_clicked"] = False
+    if case == "unreadable":
+        names[0] = "长线战斗"
+    weights = [-5]*5
+    if case == "preference":
+        weights[-1] = -8
+    offers = [[] for _ in names]
+    if case == "bonus":
+        offers[2] = [dict(system="charge", owned=False)]
+    choice = a.choose_theme_pack(15, True, names, weights, 1, secondary_reward_system="tremor",
+                                 pack_rewards=None if case == "no_rewards" else offers)
+    assert choice[1] is (case != "ok")
+    assert bool(row["packs"][-1].get("held_repeat")) == (case == "ok")
+    if case == "ok":
+        assert choice[0] == 0 and a.current_pack_name == title
+
+
+@pytest.mark.parametrize("title,avoid", [
+    ("aasu Spiders Spiders: The lndex", True), ("The House of Spiders: The Index", True),
+    ("Spiders The House of7 Spiders: The Index", True), ("Spiders The House of Spiders: The Ring", False),
+    ("Spiders: The Middle", False), ("The Index", False), ("Spiders: The Index 2", False),
+    ("Spiders: The Thumb Spiders: The Index", False),
+])
+def test_index_wipe_cost_is_bounded_and_preserves_raw_evidence(tmp_path, monkeypatch, title, avoid):
+    a = _noir_map(tmp_path, monkeypatch, 14)
+    a.noir_push = True
+    a.watchdog.memory["pack_danger_overrides"] = {"精灵童话": 15}
+    names = ["精灵童话", title, "拉曼却领之主", "无法成为血魔的人们", "5号线"]
+    assert a.choose_theme_pack(15, True, names, [-5]*5, 0) == (0 if avoid else 1, False)
+    last = a.decision_ledger.floors[15]["packs"][-1]
+    assert last["alternatives"][1] == title
+    score = last["noir_scores"][1]
+    assert score.get("wipe_cost", 0) == (24 if avoid else 0)
+    assert score["timeout_cost"] == 0 and score["history"] == 0
+    assert a.choose_theme_pack(14, True, names, [-5]*5, 0) == (1, False)
+    assert a.choose_theme_pack(15, True, names, [-5, 10, -5, -5, -5], 0) == (1, False)
+    a.watchdog.memory["pack_danger_overrides"][title] = 32
+    a.choose_theme_pack(15, True, names, [-5]*5, 0)
+    assert a.decision_ledger.floors[15]["packs"][-1]["noir_scores"][1]["total"] == -103
+    a.watchdog.memory["pack_danger_overrides"].pop(title)
+    a.watchdog.memory["extreme_battles"] = [dict(floor=15, pack_name=title, archetype="charge", outcome="victory")]
+    assert a.choose_theme_pack(15, True, names, [-5]*5, 0) == (1, False)

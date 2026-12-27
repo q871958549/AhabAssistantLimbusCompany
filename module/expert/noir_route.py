@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 from module.expert.gift_routes import RERUN_TARGETS, special_keyword
 
 # A rerun can take several purchases. Use the rich-shop boundary for routing only.
@@ -169,6 +171,66 @@ def final_victory_tie(
 
 # The three-wave clear had four principal charge/tremor gifts and the F11 drop.
 FOREST_CORES = frozenset({"暴雨", "第一类永动机", "震颤耦合", "第五类永动机", "中指规矩"})
+
+
+def index_wipe_cost(name: str, history: float, timeout: float, recent: dict[str, str]) -> float:
+    """Neutral, unrated Noir F15 only. Never canonicalize a save or attach the result to a sibling pack."""
+    def index_offer(text):
+        flat = re.sub(r"\s+", "", str(text)).casefold().replace("：", ":")
+        return (flat.endswith(("spiders:theindex", "spiders:thelndex"))
+                and flat.count("spiders:") == 1
+                and not any(s in flat for s in ("thumb", "middle", "ring", "pinky")))
+
+    if not index_offer(name) or any(result == "victory" and index_offer(key) for key, result in recent.items()):
+        return 0.
+    # Eleven losses at the last boss. Cap one observation at three casualty
+    # increments and never add it on top of a larger learned or timeout cost.
+    return max(0., 3 * 8. - history - timeout)
+
+
+def advanced_final_page(ledger, names: list[str], left: int) -> bool:
+    floors = getattr(ledger, "floors", {})
+    routes = floors.get(14, {}).get("routes") or []
+    row = floors.get(15, {})
+    packs = row.get("packs", [])
+    if not packs or row.get("pack_exit") or not routes or not all(isinstance(p, dict) for p in packs):
+        return False
+    last, prior = routes[-1], packs[-1]
+    shown = prior.get("alternatives")
+    return (last.get("path") == ["boss"] and last.get("enter_clicked") is True
+            and last.get("map_alive") == 12 and last.get("post_alive", 12) == 12
+            and last.get("confirmed_alive") in (None, 12)
+            and prior.get("refresh") is True and prior.get("left") == left + 1
+            and isinstance(shown, list) and len(shown) == 5 and shown != names
+            and prior.get("candidate") in shown and "绽放的绿林" not in shown)
+
+
+def repeated_final_offer(ledger, names: list[str], best: int, score: float) -> bool:
+    """One roll left. Verify four real changes with the same best risk, not four reads of one page."""
+    from module.expert.policy_gate import _load_known_pack_names
+
+    title = names[best]
+    if (not advanced_final_page(ledger, names, 1) or not all(isinstance(n, str) and n.strip() for n in names)
+            or len(set(names)) != 5 or "绽放的绿林" in names
+            or costly_final_pack(15, title) or title in _DEEP):
+        return False
+    pages = ledger.floors[15]["packs"]
+    if len(pages) != 4 or pages[-1].get("candidate") != title:
+        return False
+    seen = {frozenset(names)}
+    for left, page in zip(range(5, 1, -1), pages):
+        offers, scores = page.get("alternatives"), page.get("noir_scores")
+        if (page.get("refresh") is not True or page.get("left") != left
+                or not isinstance(offers, list) or len(offers) != 5 or not all(isinstance(n, str) for n in offers)
+                or len(set(offers)) != 5 or frozenset(offers) in seen or page.get("candidate") not in offers
+                or not isinstance(scores, list) or len(scores) != 5 or not all(isinstance(s, dict) for s in scores)):
+            return False
+        highest = scores[offers.index(page["candidate"])]
+        if highest.get("base") != score or highest.get("total") != score or highest.get("history") != 0:
+            return False
+        seen.add(frozenset(offers))
+    official, _ = _load_known_pack_names()
+    return title in official
 
 
 def comparable_final(ledger: dict, previous: dict) -> bool:

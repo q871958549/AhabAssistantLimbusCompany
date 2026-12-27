@@ -4021,6 +4021,12 @@ def run_extreme_battle(
     observer = BattleObservations(observed_turns.clash_observations, _portrait_moves) if (
         summary.floor >= 11 and isinstance(observed_turns, BattleTimeBudget)) else None
 
+    from module.expert.ego_playback import reassigned_titles, submitted_titles, try_playback
+    from module.platform_compat import get_isolated_x11_display
+
+    playback_titles: set[str] = set()
+    playback_display = None
+
     def check_deadline() -> None:
         if turn_budget is not None:
             turn_budget.check(turn_budget.started, BATTLE_HARD_LIMIT_SEC, evidence_clock())
@@ -4204,6 +4210,20 @@ def run_extreme_battle(
                 phase = _detect_screen_phase(frame, scale, check_victory_ocr=(miss_count % 4 == 0))
             else:
                 phase = _detect_screen_phase(frame, scale)
+            if phase != "animating":
+                playback_titles.clear()
+            elif (playback_titles and not awaiting_retry_board and not wheel_hold and not aim_unresolved
+                  and playback_display and get_isolated_x11_display() == playback_display):
+                receipt = try_playback(
+                    frame, playback_titles, ocr, lambda: _safe_color_screenshot(retries=1),
+                    lambda shot: _playback_without_bar(shot, scale) and not trial_status_layout(shot),
+                    getattr(auto, "mouse_hold_playback", None), playback_display, check_deadline,
+                )
+                if receipt:
+                    summary.turn_logs[-1].setdefault("playback_holds", []).append(receipt)
+                    log.info(f"[ExtremeBattle F{summary.floor}] 核实{receipt[0]}演出，已按住并松开 {receipt[1]:.2f} 秒")
+                    check_deadline()
+                    continue
             if phase == "defeat":
                 # Never let one OCR match arm the outer dungeon settlement.
                 # A DEFEAT banner can also precede a playable retry prompt.
@@ -4719,6 +4739,10 @@ def run_extreme_battle(
                 rebuilt["submit_departed"] = rebuilt.get("submit_key_attempted") is True and submitted_fast is True
                 if observer is not None:
                     observer.reassigned(observed_turns.restarts, rebuilt, submitted_fast)
+                    if observer.rows and rebuilt["submit_departed"] and scale == 1. and turn_budget is not None:
+                        playback_display = get_isolated_x11_display()
+                        if playback_display:
+                            playback_titles = reassigned_titles(observer.rows[-1], rebuilt, observed_turns.restarts)
             if submitted_fast is False:
                 submit_failed_streak += 1
                 _log_unfinished_chain(summary, turn, submit_failed_streak, game_turn_str)
@@ -5712,6 +5736,9 @@ def run_extreme_battle(
         )
         if observer is not None:
             observer.finish(observation, summary.turn_logs[-1], submitted, toggled_slots)
+            if submitted is True and ego_equipped and scale == 1. and turn_budget is not None:
+                playback_display = get_isolated_x11_display()
+                playback_titles = submitted_titles(observation, summary.turn_logs[-1]) if playback_display else set()
             care = observation.get("support") or {}
             if care.get("healing") and care.get("loaded"):
                 confirmed = bool(observation["departed"] and care["retained"])

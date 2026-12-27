@@ -192,7 +192,7 @@ def test_mirror_winrate_never_reuses_last_round_or_chains_a_click_and_enter(monk
             return (1830, 1096)
 
     auto = SimpleNamespace(take_screenshot=shot, screenshot=np.zeros((1440, 2560, 3), dtype=np.uint8),
-                           find_element=find, mouse_click_blank=lambda: None, key_press=keys.append,
+                           find_element=find, mouse_click_blank=lambda: pytest.fail("left rail"), key_press=keys.append,
                            mouse_click=lambda x, y: clicks.append((x, y)))
     monkeypatch.setattr(battle_mod, "auto", auto)
     monkeypatch.setattr(battle_mod, "sleep", lambda _: None)

@@ -88,6 +88,10 @@ class AbstractInput:
         """Optional reversible preview. Unsupported backends never start a drag."""
         return False
 
+    def mouse_hold_playback(self, display, confirm, still_playing) -> float:
+        """Unsupported platforms cannot hold the physical desktop pointer."""
+        return 0.
+
     def mouse_click_settled(self, x: int, y: int) -> bool:
         """移至目标，等待悬停生效后短按一次。默认沿用已有点击方式。"""
         return self.mouse_click(x, y)

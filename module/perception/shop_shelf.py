@@ -48,11 +48,40 @@ def shelf_has_more_below(screenshot) -> bool:
     return float(np.mean(mask)) >= 0.10
 
 
+def region_enabled_bright(
+    screenshot,
+    center: tuple[float, float] | list[float],
+    half_w: float,
+    half_h: float,
+    p95_threshold: float = 150.0,
+) -> bool:
+    """Return True when the button crop has bright enabled foreground pixels."""
+    if screenshot is None or not center:
+        return True
+    width, height = screenshot.size
+    if not width or not height:
+        return True
+    cx, cy = float(center[0]), float(center[1])
+    x1 = max(0, int(round(cx - half_w)))
+    y1 = max(0, int(round(cy - half_h)))
+    x2 = min(width, int(round(cx + half_w)))
+    y2 = min(height, int(round(cy + half_h)))
+    if x2 <= x1 or y2 <= y1:
+        return True
+    arr = np.asarray(screenshot.crop((x1, y1, x2, y2)).convert("RGB"))
+    if arr.size == 0:
+        return True
+    max_rgb = np.max(arr, axis=2)
+    return float(np.percentile(max_rgb, 95)) >= p95_threshold
+
+
 def reserve_price(reader, shelf: Image.Image, panel: Image.Image, point, source: str, button,
                   before: int, reserve: int, name: str) -> int | None:
-    """Verify a three-digit shelf cost against the four-digit debit preview. No input."""
-    if (not name or source not in ("keyword", "tier") or not point or not button
-            or type(before) is not int or type(reserve) is not int or not 1000 <= reserve < before <= 9999
+    """Reconcile a fully visible card, the approved title and the four-digit debit preview."""
+    pack = source == "priority" and name == "采血包"
+    if (not name or (not pack and source not in ("keyword", "tier")) or not point or not button
+            or type(before) is not int or type(reserve) is not int or not 1000 <= before <= 9999
+            or not (0 if pack else 1000) <= reserve < before
             or not isinstance(shelf, Image.Image) or not isinstance(panel, Image.Image)
             or shelf is panel or shelf.size != (2560, 1440) or panel.size != shelf.size
             or abs(button[0] - 1507) > 6 or abs(button[1] - 968) > 6):
@@ -60,11 +89,27 @@ def reserve_price(reader, shelf: Image.Image, panel: Image.Image, point, source:
     x, y = map(round, point)
     if source == "tier":
         x, y = x + 84, y + 80
-    if min(abs(x - col) for col in (1295, 1602, 1909, 2216)) > 6 or not 420 <= y <= 939:
+    if pack:
+        # The priority template is the icon, not its lower-right keyword.
+        # On a partial row the price is visible but the name is still hidden.
+        if min(abs(x - col) for col in (1253, 1560, 1867, 2174)) > 6 or not 420 <= y <= 850:
+            return None
+        price_box = x-35, y+86, x+36, y+146
+        title_box = x-146, y+132, x+138, y+201
+    else:
+        if min(abs(x - col) for col in (1295, 1602, 1909, 2216)) > 6 or not 420 <= y <= 939:
+            return None
+        price_box = x-72, y+34, x+10, y+92
+        title_box = x-183, y+74, x+97, y+147
+    # The arrow can move five pixels with the coin header during its entrance.
+    strip = np.asarray(panel.crop((1711, 321, 1744, 352)).convert("L")) > 144
+    left_edge = np.flatnonzero(strip.sum(axis=0) >= 13)
+    if not len(left_edge) or not 2 <= left_edge[0] <= 14:
         return None
-    arrow = np.asarray(panel.crop((1715, 321, 1738, 352)).convert("L")) > 144
-    if (arrow[:4].any() or arrow[-2:].any() or not 13 <= arrow.sum(axis=1).max() <= 22
-            or arrow[:, 4:8].sum() <= arrow[:, 14:18].sum()):
+    start = int(left_edge[0])
+    arrow = strip[:, start:start+20]
+    if (arrow[:4].any() or arrow[-2:].any() or not 13 <= arrow.sum(axis=1).max() <= 20
+            or arrow[:, :4].sum() <= arrow[:, 10:14].sum() or strip[:, :start].sum() > 10):
         return None
 
     def read(image, box):
@@ -75,11 +120,22 @@ def reserve_price(reader, shelf: Image.Image, panel: Image.Image, point, source:
         return str(value.txts[0]).strip()
 
     try:
-        price = read(shelf, (x-72, y+34, x+10, y+92))
-        if not (len(price) == 3 and price.isascii() and price.isdecimal() and price[0] != "0"):
+        price = read(shelf, price_box)
+        if not price and not pack:
+            # A cropped coin can make the digits ambiguous. Require the whole
+            # plate and a separate digits-only read to agree before using it.
+            pair = reader.run(shelf.crop((x-154, y+32, x+56, y+143)).convert("L"))
+            if (pair.txts is None or pair.scores is None or len(pair.txts) != 2 or len(pair.scores) != 2
+                    or not all(.98 <= float(n) <= 1 for n in pair.scores) or pair.txts[1] != name):
+                return None
+            price = read(shelf, (x-65, y+32, x+6, y+91))
+            if price != pair.txts[0]:
+                return None
+        if not (price.isascii() and price.isdecimal() and price[0] != "0"
+                and (len(price) == 3 or (pack and len(price) == 2 and int(price) >= 50))):
             return None
         left = before - int(price)
-        if (left >= reserve and read(shelf, (x-183, y+74, x+97, y+147)) == name
+        if (left >= max(1000, reserve) and read(shelf, title_box) == name
                 and read(panel, (906, 295, 1302, 401)) == "购买E.G.O饰品"
                 and read(panel, (1367, 923, 1647, 1043)) == "购买"
                 and read(panel, (1622, 282, 1738, 384)) == str(before)

@@ -7792,6 +7792,8 @@ def test_shop_reserve_requires_price_and_both_balances(monkeypatch, case):
     }
 
     def read(crop):
+        if crop.size == (210, 111):
+            return SimpleNamespace(txts=None, scores=None)
         text = reads[crop.size]
         if text == price:
             if case == "extra":
@@ -7872,3 +7874,108 @@ def test_protected_item_rechecks_preview_before_single_purchase(monkeypatch, tmp
         assert quotes[0] is first and quotes[1] is second
     if case == "partial_debit":
         assert visit["unconfirmed"] == 1
+
+
+@pytest.mark.parametrize("case", ["price", "wrong", "unreadable", "dup", "late", "clipped", "weak", "moved",
+                                  "sale", "disabled", "different", "small", "protected"])
+def test_final_blood_pack_needs_complete_matching_plate_and_totals(case):
+    from module.perception.shop_shelf import reserve_price
+
+    shelf = Image.new("L", (2560, 1440))
+    panel = shelf.copy()
+    dx = 5 if case == "late" else 0
+    ImageDraw.Draw(panel).polygon([(1716+dx, 327), (1735+dx, 337), (1716+dx, 346)], fill=204)
+    readings = {(71, 60): "99", (284, 69): "采血包", (396, 106): "购买E.G.O饰品",
+                (116, 102): "3139", (109, 102): "3040", (280, 120): "购买"}
+    if case == "wrong":
+        readings[71, 60] = "89"
+    if case == "different":
+        readings[284, 69] = "履历"
+    if case == "sale":
+        readings[109, 102] = "3041"
+    if case == "disabled":
+        readings[280, 120] = "无法购买"
+
+    def read(patch):
+        t = readings[patch.size]
+        if t == "99" and case == "dup":
+            return SimpleNamespace(txts=["99", "9"], scores=[.999, .999])
+        return SimpleNamespace(txts=[t], scores=[.965 if t == "99" and case == "weak" else .995])
+
+    result = reserve_price(SimpleNamespace(run=read), shelf, panel, (1602 if case == "moved" else 1560,
+                           934 if case == "clipped" else 834), "priority", (1507, 968),
+                           3139 if case != "small" else 139, 3041 if case == "protected" else 0,
+                           "标准负载电池" if case == "unreadable" else "采血包")
+    assert result == (99 if case in ("price", "late") else None)
+
+
+@pytest.mark.parametrize("case", ["ok", "second", "changed", "not_target", "no_quote", "unknown", "moved", "stale"])
+def test_final_first_aid_with_button_only_buys_once(monkeypatch, tmp_path, case):
+    mod, shop, auto, clicks, buttons, _ = _load_in_shop(monkeypatch)
+    book = _track_shop(shop, auto, tmp_path, 3139)
+    book.record(15, "shop_open", amount=3139)
+    shop._decision_floor = 15
+    shop.system, shop.second_system_select, shop.second_system_setting = "charge", "tremor", 1
+    shop.endless_rich_shop = True
+    shop.expert_advisor.noir_push = True
+    shop.expert_advisor.owned_gifts = []
+    payment = "mirror/shop/purchase_assets.png"
+    auto.find_map[payment] = [(1507, 968), (1470, 902) if case == "moved" else (1507, 968)]
+    auto.find_map["mirror/shop/must_buy_1.png"] = [(1560, 834)]
+    auto.ocr_texts = ["购买"]
+    shelf = Image.new("L", (2560, 1440))
+    first, last = shelf.copy(), shelf.copy()
+    read = []
+    def take(**kw):
+        if len(clicks) == 1:
+            auto.screenshot = first if not read or case == "stale" else last
+            read.append(1)
+        else:
+            auto.screenshot = shelf
+        return auto.screenshot
+
+    def name(shot, *args, **kw):
+        if case == "changed" and shot is last:
+            return "神谕"
+        return {"not_target": "剧毒外皮", "unknown": ""}.get(case, "采血包")
+
+    def cost(reader, original, panel, candidate, source, button, before, reserve, title):
+        assert original is shelf and title == "采血包" and source == "priority" and before == 3139
+        if case == "no_quote" or (case == "second" and panel is last):
+            return None
+        return 99
+
+    monkeypatch.setattr(mod, "_purchase_title", name)
+    monkeypatch.setattr(mod, "reserve_price", cost)
+    monkeypatch.setattr(auto, "take_screenshot", take)
+    monkeypatch.setattr(shop, "_get_cost", lambda **kw: 3139 if len(clicks) < 2 else 3040)
+    shop.buy_gifts()
+    assert clicks == [(1560, 834)] + ([(1507, 968)] if case == "ok" else [])
+    assert payment not in buttons
+    visit = book.floors[15]["shops"][0]
+    assert [p["cost"] for p in visit["debits"]] == ([99] if case == "ok" else [])
+
+
+@pytest.mark.parametrize("read_back,count", [("标准负载电池", 1), ("", 2), ("紧握的雕像", 2)])
+def test_final_reject_skips_only_the_same_named_tier_after_scroll(monkeypatch, tmp_path, read_back, count):
+    mod, shop, auto, clicks, buttons, _ = _load_in_shop(monkeypatch)
+    book = _track_shop(shop, auto, tmp_path, 3139)
+    book.record(15, "shop_open", amount=3139)
+    shop._decision_floor = 15
+    shop.system, shop.second_system_select, shop.second_system_setting = "charge", "tremor", 1
+    shop.endless_rich_shop = True
+    shop.expert_advisor.noir_push = True
+    shop.expert_advisor.owned_gifts = []
+    auto.screenshot = Image.new("RGB", (2560, 1440))
+    auto.find_map["mirror/shop/level_III_to_buy.png"] = [[(1518, 802)], [(1518, 596)]]
+    auto.find_map["mirror/shop/purchase_assets.png"] = [(1507, 968)]
+    arrows = iter([True, False])
+    monkeypatch.setattr(mod, "_shop_shelf_has_more_below", lambda s: next(arrows, False))
+    monkeypatch.setattr(mod, "_scroll_shop_shelf_down", lambda *a: True)
+    monkeypatch.setattr(mod, "_purchase_title", lambda *a, **kw: "标准负载电池")
+    monkeypatch.setattr(mod, "_shelf_recipe_name",
+                        lambda s, point, scale, wanted: read_back if read_back in wanted else "")
+    monkeypatch.setattr(shop, "_get_cost", lambda **kw: 3139)
+    shop.buy_gifts()
+    assert clicks == [(1518, 802), (1518, 596)][:count]
+    assert "mirror/shop/purchase_assets.png" not in buttons

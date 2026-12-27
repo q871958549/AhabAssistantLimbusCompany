@@ -344,7 +344,9 @@ class Battle:
         mirror_turn: bool = False,
         mirror_marker: tuple[str, str] | None = None,
     ) -> bool:
-        auto.mouse_click_blank()
+        # The default margin overlaps the second battle sidebar icon.
+        if not mirror_turn:
+            auto.mouse_click_blank()
         use_limited_defense = (
             defense_for_solo_state is not None
             and defense_for_solo_state.remaining_turns > 0

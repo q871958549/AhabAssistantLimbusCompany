@@ -368,3 +368,62 @@ def test_drag_only_releases_over_enemy_after_verified_preview(monkeypatch, mode)
         assert h.mouse_drag_verified((882,1145), (1740,443), lambda: True, preview) == (mode == "ready")
     assert releases == ([] if mode in ("desktop", "window") else
                         [(1740,443)] if mode == "ready" else [(882,1145)])
+
+
+@pytest.mark.parametrize("case", ["valid", "lost", "popup", "stale", "shift", "stop", "failed", "closed",
+                                  "moved", "desktop", "busy", "pause"])
+def test_playback_releases_on_original_display_and_never_clicks(monkeypatch, case):
+    import threading
+
+    from module.automation.input_handlers import AbstractInput, isolated_x11
+    from module.my_error.my_error import ScriptStopInterrupt
+
+    h = object.__new__(linux_input.LinuxInput)
+    AbstractInput.__init__(h)
+    stop = threading.Event()
+    h.bind_stop_event(stop)
+    display = [None if case == "desktop" else ":7"]
+    clock = [0.]
+    events = []
+    backend = SimpleNamespace(moveTo=lambda x, y: events.append(("move", x, y)),
+                              position=lambda: (2100, 36) if case != "moved" else (101, 55),
+                              mouseDown=lambda: events.append("down"), mouseUp=lambda: events.append("up"))
+    monkeypatch.setattr(linux_input, "get_isolated_x11_display", lambda: display[0])
+    monkeypatch.setattr(isolated_x11, "get_isolated_x11_backend", lambda d: backend if d == ":7" else pytest.fail(d))
+    monkeypatch.setattr(h, "_window_is_ready", lambda: case != "closed")
+    monkeypatch.setattr(h, "pos_offset", lambda x, y: (x, y))
+    monkeypatch.setattr(h, "_clamp_to_active_monitor", lambda *p: p)
+    monkeypatch.setattr(linux_input.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(h, "mouse_click", lambda *p: pytest.fail("ordinary click"))
+    if case == "busy":
+        h.is_pause = True
+
+    def wait(dt):
+        clock[0] += dt
+        if case == "shift":
+            display[0] = ":3"
+        if case == "stop":
+            stop.set()
+        if case == "pause":
+            h.is_pause = True
+        if case == "failed":
+            raise RuntimeError("lost frame")
+        return stop.is_set()
+
+    def check():
+        return case != "popup" and (case != "lost" or "down" not in events)
+
+    monkeypatch.setattr(stop, "wait", wait)
+    if case == "pause":
+        monkeypatch.setattr(h, "wait_pause", lambda: events.append("pause"))
+    if case in ("failed", "stop"):
+        with pytest.raises(RuntimeError if case == "failed" else ScriptStopInterrupt):
+            h.mouse_hold_playback(":7", lambda: True, check)
+    else:
+        duration = h.mouse_hold_playback(":7", lambda: case != "stale", check)
+        if case == "valid":
+            assert 2.3 < duration < 2.51
+    if case in ("valid", "lost", "stop", "failed", "shift", "pause"):
+        assert events == [("move", 2100, 36), "down", "up"] + (["pause"] if case == "pause" else [])
+    else:
+        assert "down" not in events and "up" not in events

@@ -16,6 +16,7 @@ from module.logger import log
 from module.my_error.my_error import InputAttributeError
 from module.ocr import ocr
 from module.perception.shop_shelf import keyword_card_center, reserve_price
+from module.perception.shop_shelf import region_enabled_bright as _is_region_enabled_bright
 from module.perception.shop_shelf import shelf_has_more_below as _shop_shelf_has_more_below
 from module.perception.upgrade import exact_number, overlapping_quote, token_over_arrow
 from tasks import all_sinners_name, all_sinners_name_zh, all_systems, system_cn_zh
@@ -294,33 +295,6 @@ def _scroll_shop_shelf_down(scale: float) -> bool:
     return _list_changed(before_img, after_img, shelf_roi) and bool(
         auto.find_element("mirror/shop/shop_coins_assets.png", model="clam")
     )
-
-
-def _is_region_enabled_bright(
-    screenshot,
-    center: tuple[float, float] | list[float],
-    half_w: float,
-    half_h: float,
-    p95_threshold: float = 150.0,
-) -> bool:
-    """Return True when the button crop has bright enabled foreground pixels."""
-    if screenshot is None or not center:
-        return True
-    width, height = screenshot.size
-    if not width or not height:
-        return True
-    cx, cy = float(center[0]), float(center[1])
-    x1 = max(0, int(round(cx - half_w)))
-    y1 = max(0, int(round(cy - half_h)))
-    x2 = min(width, int(round(cx + half_w)))
-    y2 = min(height, int(round(cy + half_h)))
-    if x2 <= x1 or y2 <= y1:
-        return True
-    arr = np.asarray(screenshot.crop((x1, y1, x2, y2)).convert("RGB"))
-    if arr.size == 0:
-        return True
-    max_rgb = np.max(arr, axis=2)
-    return float(np.percentile(max_rgb, 95)) >= p95_threshold
 
 
 MIN_GIFT_PURCHASE_COST = 100
@@ -2327,6 +2301,7 @@ class Shop:
             min_refresh_reserve = max(min_refresh_reserve, saved_for_route)
 
         visited_slots: list[tuple[float, float]] = []
+        declined_tiers: set[str] = set()
         budget = {"cost": -1, "broke": False}
 
         def _sync_budget(*, after_purchase=False) -> int:
@@ -2469,8 +2444,7 @@ class Shop:
 
             if system is None and (self.system == "bleed" or (self.second_system and self.second_system_select == "bleed")):
                 system = "bleed"
-            # Never turn an optional high-tier purchase into a blind buy. The last
-            # required ingredient was independently verified on the shelf above.
+            # Require the named ingredient or apply the optional purchase filter.
             optional = farm and not exact_name and (source == "tier" or (
                 self._decision_floor >= 4 and source == "keyword"))
             if final_shop and not exact_name:
@@ -2478,6 +2452,8 @@ class Shop:
 
                 exact_name = _purchase_title(auto.screenshot, purchase_pos, minimum_score=.97)
                 if not final_purchase(exact_name, source, system, noir=self._noir()):
+                    if exact_name and source == "tier":
+                        declined_tiers.add(exact_name)
                     return decline("末层用途筛选" if exact_name else "末层名称未核实")
                 if not self.do_not_enhance and source != "priority":
                     reserve = max(reserve, MIN_BUY_AFTER_REFRESH)
@@ -2490,6 +2466,11 @@ class Shop:
                 if not self.do_not_enhance:
                     reserve = max(reserve, MIN_BUY_AFTER_REFRESH)
             quote = _recipe_price(purchase_pos, scale) if exact_name else None
+            aid = (final_shop and source == "priority" and exact_name == "采血包" and quote is None
+                   and self._noir() and getattr(advisor, "noir_push", False) is True and scale == 1)
+            if aid:
+                quote = reserve_price(ocr, shelf, auto.screenshot, candidate, source, purchase_pos,
+                                      budget["cost"], reserve, exact_name)
             if exact_name and (quote is None or (optional and quote < MIN_GIFT_PURCHASE_COST)
                                or (not optional and not _same_recipe_offer(auto.screenshot, purchase_pos, exact_name))):
                 # The purchase panel is known. Never buy a different item from a shifted shelf.
@@ -2526,7 +2507,7 @@ class Shop:
                 panel = auto.screenshot
                 fresh = auto.find_element("mirror/shop/purchase_assets.png", take_screenshot=True)
                 valid = (fresh == purchase_pos and _same_recipe_offer(auto.screenshot, fresh, exact_name))
-                if valid and preview:
+                if valid and (preview or aid):
                     valid = (auto.screenshot is not panel
                              and reserve_price(ocr, shelf, auto.screenshot, candidate, source, fresh,
                                                budget["cost"], reserve, exact_name) == quote
@@ -2751,6 +2732,9 @@ class Shop:
                                 _mark_visited(t_pos)
                                 continue
                             _mark_visited(t_pos)
+                            badge = t_pos[0] + 84, t_pos[1] + 80
+                            if declined_tiers and _shelf_recipe_name(auto.screenshot, badge, scale, declined_tiers):
+                                continue
                             auto.mouse_click(t_pos[0], t_pos[1])
                             auto.sleep(0.55)
                             _attempt_purchase_selected(t_pos, "tier", need_retry=True, reserve=reserve)

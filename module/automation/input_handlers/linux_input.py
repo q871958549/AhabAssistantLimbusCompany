@@ -180,6 +180,42 @@ class LinuxInput(AbstractInput, metaclass=SingletonMeta):
         self.wait_pause()
         return True
 
+    def mouse_hold_playback(self, display, confirm, still_playing) -> float:
+        """Use only the original isolated server. Release before any other input."""
+        from .isolated_x11 import get_isolated_x11_backend
+
+        if not display or display != get_isolated_x11_display() or self.is_pause or not self._window_is_ready():
+            return 0.
+        backend = get_isolated_x11_backend(display)
+        origin = (2100, 36)
+        target = self.pos_offset(*origin)
+
+        def safe():
+            return (not self.is_pause and not (self._stop_event and self._stop_event.is_set())
+                    and display == get_isolated_x11_display() and self._window_is_ready()
+                    and target == self.pos_offset(*origin) == self._clamp_to_active_monitor(*target))
+
+        if not safe() or not confirm() or not safe():
+            return 0.
+        backend.moveTo(*target)
+        if backend.position() != target or not safe() or not still_playing() or not safe():
+            return 0.
+        start = time.monotonic()
+        try:
+            backend.mouseDown()
+            while time.monotonic() - start < 2.4 and safe() and backend.position() == target:
+                if self._stop_event is None:
+                    time.sleep(.08)
+                elif self._stop_event.wait(.08):
+                    break
+                if not safe() or not still_playing():
+                    break
+        finally:
+            backend.mouseUp()
+        duration = time.monotonic() - start
+        self.wait_pause()
+        return duration
+
     def mouse_click_settled(self, x: int, y: int) -> bool:
         """A short single click for a hover-sensitive card on the isolated server."""
         from module.my_error.my_error import ScriptStopInterrupt

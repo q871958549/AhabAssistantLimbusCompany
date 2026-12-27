@@ -611,9 +611,13 @@ class MirrorExpertAdvisor:
         rust_reasons = {int(item["index"]): str(item.get("reason") or "") for item in ranked}
         combined: list[tuple[float, int]] = []
         noir = hard_mode and self.archetype == "charge" and self.secondary_archetype == "tremor"
-        from module.expert.noir_route import dyehouse_opening, final_cost, final_victory_tie, recipe_credit
+        from module.expert import noir_route
 
         noir_scores = []
+        recent = self._recent_pack_results(resolved_floor) if hard_mode and (resolved_floor >= 11 or noir) else {}
+        neutral_final = (noir and self.noir_push and not self.dual_farm and not self.hollow_farm
+                         and resolved_floor == 15 and len(pack_names) == len(legacy_weights) == 5
+                         and preferred_threshold == 0 and all(w == -5 for w in legacy_weights))
         # The -5 fallback is neutral while deciding whether to refresh. On
         # a forced all-negative page that would penalize -3 more than -5.
         # Compare risk first, then use the actual weights to break ties.
@@ -651,17 +655,19 @@ class MirrorExpertAdvisor:
                     if any(tok in raw_name for tok in early_synergy_tokens):
                         early_bonus = 4.0
             total = legacy_delta + rust_scores.get(idx, 0.0) + early_bonus - learned_danger - unknown_penalty
-            late_cost = 0.
+            late_cost = wipe_cost = 0.
             if noir and resolved_floor == 15 and legacy_w == -5 and max(legacy_weights) <= 0:
-                late_cost = final_cost(pack_names[idx], self.pack_retries, self.long_pack_floors,
-                                       learned_danger, rust_scores.get(idx, -999))
-                total -= late_cost
+                late_cost = noir_route.final_cost(pack_names[idx], self.pack_retries, self.long_pack_floors,
+                                                  learned_danger, rust_scores.get(idx, -999))
+                if neutral_final and self._lookup_pack_rule(pack_names[idx]) is None:
+                    wipe_cost = noir_route.index_wipe_cost(pack_names[idx], learned_danger, late_cost, recent)
+                total -= late_cost + wipe_cost
             combined.append((total, idx))
             if noir and resolved_floor >= 14 and idx < 5:
                 # Preserve the displayed order and the pre-review risk. Subsequent
                 # postmortems can change the learned cost for the very same page.
                 noir_scores.append(dict(base=rust_scores.get(idx), history=learned_danger, total=total,
-                                        timeout_cost=late_cost,
+                                        timeout_cost=late_cost, wipe_cost=wipe_cost,
                                         costly=costly_final_pack(resolved_floor, pack_names[idx])))
         # An emblem is not a named gift or evidence of a recipe ingredient.
         # Keep it outside the Rust name lookup. It can only resolve a tie,
@@ -675,10 +681,6 @@ class MirrorExpertAdvisor:
                 priority[idx] = (primary, secondary)
         # Break score ties only. A defeat on another floor or another
         # archetype, or a controller timeout, says nothing about this offer.
-        recent: dict[str, str] = {}
-        if hard_mode and (resolved_floor >= 11 or noir):
-            recent = self._recent_pack_results(resolved_floor)
-
         def safety_key(pair):
             score, idx = pair
             known = hard_mode and resolved_floor >= 6 and self._lookup_pack_base_danger(pack_names[idx]) is not None
@@ -787,8 +789,10 @@ class MirrorExpertAdvisor:
             baseline = safety_key((best_score, best_idx))
             peers = [idx for score, idx in combined if safety_key((score, idx)) == baseline
                      and rust_scores.get(idx) == rust_scores.get(best_idx) and _readable_pack_offer(pack_names[idx])]
-            best_idx = final_victory_tie(pack_names, best_idx, peers, ranked, recent, self.final_event_timeouts,
-                                         self.long_pack_floors, self.pack_retries, self.mass_revives)
+            best_idx = noir_route.final_victory_tie(
+                pack_names, best_idx, peers, ranked, recent, self.final_event_timeouts,
+                self.long_pack_floors, self.pack_retries, self.mass_revives,
+            )
         if (hard_mode and self._dual_route()
                 and 12 <= resolved_floor <= 14 and not request["refreshes_left"] and not should_refresh
                 and legacy_weights[best_idx] == -5 and best_idx == retry_choice == original
@@ -821,7 +825,9 @@ class MirrorExpertAdvisor:
                      and rust_scores.get(idx) == rust_scores.get(original)
                      and not self.pack_retries.get((1, pack_names[idx])) and (1, pack_names[idx]) not in self.mass_revives]
             full = opening_roll and not self._opening_roll_requested and refreshes_left == (3 if self.dual_farm else 5)
-            best_idx, should_refresh = dyehouse_opening(pack_names, legacy_weights, original, pack_rewards, peers, full)
+            best_idx, should_refresh = noir_route.dyehouse_opening(
+                pack_names, legacy_weights, original, pack_rewards, peers, full,
+            )
             if should_refresh or best_idx != original:
                 target["dyehouse_opening"] = "refresh" if should_refresh else "blunt_tie"
                 self._opening_roll_requested |= should_refresh
@@ -863,7 +869,7 @@ class MirrorExpertAdvisor:
                 # Prior penalties are shared by all teams. Apply a bounded part only
                 # to a funded recipe opportunity, without changing stored history.
                 adjusted = score + learned - min(6, learned / 10)
-                credit = recipe_credit(name, self.owned_gifts, proven)
+                credit = noir_route.recipe_credit(name, self.owned_gifts, proven)
                 if credit and legacy_weights[best_idx] == -5:
                     adjusted += credit
                 if adjusted < best_score or (not should_refresh and adjusted == best_score and idx != best_idx):
@@ -876,31 +882,38 @@ class MirrorExpertAdvisor:
         # F15: a tied Forest was discarded with two rolls left. Every card
         # on the following page cost 220.7. A recorded victory alone is insufficient.
         forest = "绽放的绿林"
-        if (should_refresh and noir and self.noir_push and not self.dual_farm and not self.hollow_farm
-                and resolved_floor == 15 and 1 <= request["refreshes_left"] <= 4
-                and preferred_threshold == 0 and not revive_cost and not retry_risk and not any(materials)
-                and secondary_reward_system == "tremor" and not self.watchdog.memory.get("needs_shop_revive")
-                and len(pack_names) == len(legacy_weights) == 5 and all(w == -5 for w in legacy_weights)
-                and pack_names.count(forest) == 1 and recent.get(forest) == "victory"
+        can_hold = (should_refresh and neutral_final and 1 <= request["refreshes_left"] <= 4
+                    and not revive_cost and not retry_risk and not any(materials)
+                    and secondary_reward_system == "tremor" and not self.watchdog.memory.get("needs_shop_revive")
+                    and all(pair == (0, 0) for pair in priority))
+        if (can_hold and pack_names.count(forest) == 1 and recent.get(forest) == "victory"
                 and (15, forest) not in self.mass_revives and not self.pack_retries.get((15, forest))
                 and (15, forest) not in self.long_pack_floors and not self.watchdog.extra_pack_danger(forest)):
-            from module.expert.noir_route import FOREST_CORES, comparable_final
-
             idx = pack_names.index(forest)
             prior = getattr(self.decision_ledger, "prior_noir_final", None)
-            if (callable(prior) and FOREST_CORES.issubset(self.owned_gifts)
+            if (callable(prior) and noir_route.FOREST_CORES.issubset(self.owned_gifts)
                     and self._lookup_pack_rule(forest) is None and self._lookup_pack_rule(pack_names[best_idx]) is None
                     and rust_scores.get(idx) == best_score == rust_scores.get(best_idx)
                     and sum(score == best_score for score, _ in combined) >= 2
-                    and all(pair == (0, 0) for pair in priority)
-                    and self._noir_page_advanced(pack_names, request["refreshes_left"])):
+                    and noir_route.advanced_final_page(self.decision_ledger, pack_names, request["refreshes_left"])):
                 levels = level_total(list(self.decision_ledger.floors.values()))
                 ref = prior(forest) if levels is not None else None
                 if (ref and len(ref) == 3 and type(ref[2]) is int and levels <= ref[2] <= 56
-                        and comparable_final(self.trial_ledger, ref[1])):
+                        and noir_route.comparable_final(self.trial_ledger, ref[1])):
                     target.update(final_reference=ref[0], final_levels=[levels, ref[2]])
                     best_idx, should_refresh = idx, False
                     log.info("第 15 层绿林与首选风险同分，核实上次三波通关及本局苦难后保留当前页")
+        name = pack_names[best_idx]
+        if (can_hold and should_refresh and request["refreshes_left"] == 1 and len(materials) == 5
+                and noir_route.FOREST_CORES.issubset(self.owned_gifts) and best_idx == original
+                and _readable_pack_offer(name) and self._lookup_pack_rule(name) is None
+                and rust_scores.get(best_idx) == best_score and recent.get(_battle_pack_title(name)) != "defeat"
+                and (15, name) not in self.long_pack_floors and not self.pack_retries.get((15, name))
+                and name not in self.final_event_timeouts
+                and noir_route.repeated_final_offer(self.decision_ledger, pack_names, best_idx, best_score)):
+            should_refresh = False
+            target["held_repeat"] = name
+            log.info(f"第 15 层四次刷新风险未改善，保留连续两页同分首选「{name}」")
         if checks:
             target.update(noir_checks=checks, pack_funds=funds)
         if noir_scores:
@@ -1090,22 +1103,6 @@ class MirrorExpertAdvisor:
             screenshot=screenshot,
         )
         return decision
-
-    def _noir_page_advanced(self, names: list[str], left: int) -> bool:
-        floors = getattr(self.decision_ledger, "floors", {})
-        routes = floors.get(14, {}).get("routes") or []
-        row = floors.get(15, {})
-        packs = row.get("packs", [])
-        if not packs or row.get("pack_exit") or not routes:
-            return False
-        last, prior = routes[-1], packs[-1]
-        shown = prior.get("alternatives")
-        return (last.get("path") == ["boss"] and last.get("enter_clicked") is True
-                and last.get("map_alive") == 12 and last.get("post_alive", 12) == 12
-                and last.get("confirmed_alive") in (None, 12)
-                and prior.get("refresh") is True and prior.get("left") == left + 1
-                and isinstance(shown, list) and len(shown) == 5 and shown != names
-                and prior.get("candidate") in shown and "绽放的绿林" not in shown)
 
     def _back_in_pack_range(self, floor: int, names: list[str], best: int, left: int) -> bool:
         """A recommendation alone does not prove the page was refreshed."""
