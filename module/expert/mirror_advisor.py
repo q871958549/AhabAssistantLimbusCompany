@@ -169,6 +169,7 @@ class MirrorExpertAdvisor:
         self.dual_farm = False
         self.noir_push = False
         self.proven_reruns: set[tuple[int, str]] = set()
+        self.final_event_timeouts: set[str] = set()
         self._recorder = recorder
         self.decision_ledger = None
         self.mass_revives: dict[tuple[int, str], int] = {}
@@ -607,7 +608,7 @@ class MirrorExpertAdvisor:
         rust_reasons = {int(item["index"]): str(item.get("reason") or "") for item in ranked}
         combined: list[tuple[float, int]] = []
         noir = hard_mode and self.archetype == "charge" and self.secondary_archetype == "tremor"
-        from module.expert.noir_route import final_cost, recipe_credit
+        from module.expert.noir_route import final_cost, final_victory_tie, recipe_credit
 
         noir_scores = []
         # The -5 fallback is neutral while deciding whether to refresh. On
@@ -779,6 +780,16 @@ class MirrorExpertAdvisor:
         # Repeated full budgets on BOTH adjacent floors are a time cost, not
         # evidence of defeat. A clean clear on this floor takes precedence.
         timed_choice = best_idx
+        if (noir and self.noir_push and not self.dual_farm and not self.hollow_farm
+                and resolved_floor == 15 and not request["refreshes_left"] and not should_refresh
+                and len(pack_names) == len(legacy_weights) == 5 and all(w == -5 for w in legacy_weights)
+                and best_idx == original and not any(materials) and not any(any(p) for p in priority)
+                and self.final_event_timeouts):
+            baseline = safety_key((best_score, best_idx))
+            peers = [idx for score, idx in combined if safety_key((score, idx)) == baseline
+                     and rust_scores.get(idx) == rust_scores.get(best_idx) and _readable_pack_offer(pack_names[idx])]
+            best_idx = final_victory_tie(pack_names, best_idx, peers, ranked, recent, self.final_event_timeouts,
+                                         self.long_pack_floors, self.pack_retries, self.mass_revives)
         if (hard_mode and self._dual_route()
                 and 12 <= resolved_floor <= 14 and not request["refreshes_left"] and not should_refresh
                 and legacy_weights[best_idx] == -5 and best_idx == retry_choice == original

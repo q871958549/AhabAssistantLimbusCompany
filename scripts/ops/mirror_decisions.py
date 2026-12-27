@@ -508,6 +508,7 @@ def _record_pack_retries(history, run, summary, rows, *, long_pack_floors=None):
 def recent_pack_history(
     run_dir: Path, team: int, *, long_pack_floors: set[tuple[int, str]] | None = None,
     proven_reruns: set[tuple[int, str]] | None = None,
+    final_event_timeouts: set[str] | None = None,
 ) -> tuple[dict[tuple[int, str], int], dict[tuple[int, str], int]]:
     """Collect verified shop costs and battle retries in the same pass over recent runs."""
     if run_dir.parent.name != "mirror_loop" or type(team) is not int or team not in (1, 2, 3):
@@ -531,6 +532,22 @@ def recent_pack_history(
                              long_pack_floors=long_pack_floors)
         if prior not in recent:
             continue
+        if final_event_timeouts is not None and team == 3 and rows and rows[-1].get("floor") == 15:
+            from module.expert.noir_route import pack_key
+            from scripts.ops.mirror_endurance import exhausted_final_events
+
+            row = rows[-1]
+            route, title = row.get("last_route") or {}, _picked_title(row)
+            if title and route.get("path") == ["boss"] and route.get("enter_clicked") is True:
+                key_name = pack_key(title)
+                final_event_timeouts.discard(key_name)
+                events = summary.get("battle_events")
+                if (summary.get("outcome") == "stuck_battle_timeout" and summary.get("max_floor") == 15
+                        and isinstance(events, list) and events and all(isinstance(e, dict) for e in events)
+                        and events[-1].get("floor") == 15):
+                    start = next(i for i, e in enumerate(events) if e.get("floor") == 15)
+                    if exhausted_final_events(events[start:]):
+                        final_event_timeouts.add(key_name)
         if proven_reruns is not None and team == 3:
             for row in rows:
                 floor, title = row["floor"], _picked_title(row)

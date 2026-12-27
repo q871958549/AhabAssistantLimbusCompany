@@ -48,9 +48,37 @@ def continues_after_event(before: dict, after: dict) -> bool:
         return False
     left, end = before.get("hard_limit_remaining_sec"), after.get("hard_limit_remaining_sec")
     prior, duration = before.get("elapsed_sec"), after.get("elapsed_sec")
+    # The last expired F15 HUD sample arrived 0.81s after the clock hit zero.
+    # Only join the retrospective record. Never extend a live battle or a recovery.
+    expired = (floor == 15 and end == 0 and after.get("deadline_kind") == "hard_limit"
+               and after.get("stalled") is True and after.get("deadline_reached") is True
+               and not after.get("interrupted_by") and not after.get("exit_scene"))
     return (all(type(n) in (int, float) and 0 < n <= BATTLE_HARD_LIMIT_SEC for n in (left, prior, duration))
             and type(end) in (int, float) and 0 <= end < left
-            and prior + left <= BATTLE_HARD_LIMIT_SEC + .1 and duration + end <= left + .1)
+            and prior + left <= BATTLE_HARD_LIMIT_SEC + .1 and duration + end <= left + (1 if expired else .1))
+
+
+def exhausted_final_events(fights: list[dict]) -> bool:
+    """An uninterrupted F15 boss can span several segments without a single retry."""
+    if (len(fights) < 2 or fights[0].get("after_battle_event")
+            or any(e.get("floor") != 15 or e.get("battle_restarts") != 0 or e.get("map_replay")
+                   or e.get("exit_scene") or e.get("interrupted_by") or e.get("loss_requested")
+                   or e.get("outcome") or not valid_battle_budget(e) or not e.get("verified_advances")
+                   for e in fights)):
+        return False
+    last = fights[-1]
+    if (last.get("deadline_kind") != "hard_limit" or last.get("deadline_reached") is not True
+            or last.get("stalled") is not True or last.get("hard_limit_remaining_sec") != 0
+            or not all(continues_after_event(a, b) for a, b in zip(fights, fights[1:]))):
+        return False
+    # Dispatch setup is charged to the clock but excluded from elapsed_sec
+    # (3.76s and 3.74s on the first two segments of the observed F15).
+    left = BATTLE_HARD_LIMIT_SEC
+    for fight in fights:
+        if left - fight["elapsed_sec"] - fight["hard_limit_remaining_sec"] > 5:
+            return False
+        left = fight["hard_limit_remaining_sec"]
+    return True
 
 
 def boss_cutoff_budget(summary: dict) -> float | None:

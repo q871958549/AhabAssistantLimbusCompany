@@ -117,7 +117,29 @@ def offer_priority(title: str) -> int:
 
 def pack_key(name: str) -> str:
     """Reconcile observed card readings for routing costs only, never saves or win/loss identity."""
+    if name in {"永劫的咖锁", "永劫的锁"}:
+        return "永劫的枷锁"
     return "刁蛮的顾客" if name in {"寸蛮的顾客", "习蛮的顾客", "可蛮的顾客"} else name
+
+
+def final_victory_tie(
+    names: list[str], best: int, peers: list[int], ranked: list[dict], results: dict[str, str],
+    timeouts: set[str], stalls: set[tuple[int, str]], retries: dict, revivals: dict,
+) -> int:
+    """Among equal-risk forced choices, prefer a recorded victory to a timed-out event chain."""
+    if pack_key(names[best]) not in timeouts or results.get(names[best]) == "victory":
+        return best
+    danger = {int(row["index"]): row.get("danger_penalty") for row in ranked}
+    if danger.get(best) is None:
+        return best
+    for idx in peers:
+        name = names[idx]
+        key = 15, name
+        if (danger.get(idx) == danger[best] and names.count(name) == 1 and results.get(name) == "victory"
+                and pack_key(name) not in timeouts and key not in stalls
+                and key not in revivals and not retries.get(key)):
+            return idx
+    return best
 
 
 # The three-wave clear had four principal charge/tremor gifts and the F11 drop.

@@ -1731,6 +1731,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
         m.expert_advisor.mass_revives, m.expert_advisor.pack_retries = recent_pack_history(
             out_dir, args.team, long_pack_floors=m.expert_advisor.long_pack_floors if team_num in (2, 3) else None,
             proven_reruns=getattr(m.expert_advisor, "proven_reruns", None),
+            final_event_timeouts=getattr(m.expert_advisor, "final_event_timeouts", None),
         )
 
     gift_systems = [m.shop.system] + ([m.shop.second_system_select] if m.shop.second_system else [])
