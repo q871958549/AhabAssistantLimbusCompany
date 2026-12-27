@@ -374,3 +374,49 @@ def test_back_init_menu_clicks_window_on_drive_menu_instead_of_returning_early(m
 
     assert bim.back_init_menu(allow_restart=False) is True
     assert clicked == ["home/window_assets.png"]
+
+
+def test_mail_modal_is_classified_and_returns_via_close_button(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from tasks.base import back_init_menu as bim
+
+    mail_115054 = [
+        "邮箱",
+        "暂无邮件",
+        "保管中的邮件",
+        "0/100",
+        "领取记录",
+        "关闭",
+        "全部领取",
+        "玻璃窗",
+        "驾驶席",
+    ]
+    match = classify_page(mail_115054)
+    assert match.name == "mail_modal"
+    step = next_return_step("mail_modal")
+    assert step is not None and step.kind == "click_text" and step.target == "关闭"
+    plan = plan_return_action(mail_115054)
+    assert plan.page == "mail_modal"
+    assert plan.allow_window is False
+    assert plan.allow_to_window is False
+    assert plan.stop_reason is None
+
+    plans = iter([plan, plan_return_action(["SEASON8LIMBUSPASS", "玻璃窗", "驾驶席", "罪人", "自动贩卖机"])])
+    closed: list[str] = []
+    monkeypatch.setattr(bim, "ensure_simulator_game_started", lambda: False)
+    monkeypatch.setattr(bim, "retry", lambda: True)
+    monkeypatch.setattr(bim, "handle_mirror_save_prompt", lambda *_a, **_kw: None)
+    monkeypatch.setattr(bim, "_observe_page_plan", lambda *_a, **_kw: next(plans))
+    monkeypatch.setattr(bim, "_click_ocr_text_in_region", lambda txt, _reg: (closed.append(f"ocr:{txt}") or True))
+    monkeypatch.setattr(bim, "auto", SimpleNamespace(
+        model="clam",
+        check_stop=lambda: None,
+        find_element=lambda *_a, **_kw: False,
+        click_element=lambda *_a, **_kw: False,
+        sleep=lambda _s: None,
+        screenshot=None,
+    ))
+
+    assert bim.back_init_menu(allow_restart=False) is True
+    assert closed == ["ocr:关闭"]

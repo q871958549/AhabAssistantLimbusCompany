@@ -134,6 +134,13 @@ _DRIVE_TO_LOBBY_STEP = NavStep(
     reason="驾驶席页面点击底栏玻璃窗返回大厅",
 )
 
+_MAIL_CLOSE_STEP = NavStep(
+    kind="click_text",
+    target="关闭",
+    region=(0.50, 0.68, 0.72, 0.85),
+    reason="关闭邮箱弹窗返回大厅",
+)
+
 # Priority order: safety stops first, then most specific sub-pages before lobby.
 PAGES: dict[str, PageSpec] = {
     "identity_detail": PageSpec(
@@ -250,6 +257,13 @@ PAGES: dict[str, PageSpec] = {
         back_step=None,
         expected_next=(),
     ),
+    "mail_modal": PageSpec(
+        name="mail_modal",
+        require_groups=(("邮箱",), ("保管中的邮件", "暂无邮件", "领取记录", "全部领取")),
+        forbid_any=(),
+        back_step=_MAIL_CLOSE_STEP,
+        expected_next=("lobby",),
+    ),
     "drive_menu": PageSpec(
         name="drive_menu",
         require_groups=(
@@ -277,6 +291,9 @@ PAGES: dict[str, PageSpec] = {
             "采光",
             "映射战斗",
             "REWARDEXCHANGE",
+            "保管中的邮件",
+            "暂无邮件",
+            "领取记录",
         ),
         back_step=None,
         expected_next=(),
@@ -298,6 +315,7 @@ _MATCH_ORDER: tuple[str, ...] = (
     "mirror_map",
     "loading",
     "title_screen",
+    "mail_modal",
     "drive_menu",
     "lobby",
 )
@@ -306,10 +324,10 @@ _BACK_TEMPLATE_ALLOWED: frozenset[str] = frozenset(
     {"identity_detail", "identity_list", "reflectrial_menu", "pass_menu", "mirror_menu", "unknown"}
 )
 _WINDOW_BLOCKED: frozenset[str] = frozenset(
-    {"danger", "battle", "event_popup", "event_choice", "mirror_map", "mirror_result", "mirror_reward"}
+    {"danger", "battle", "event_popup", "event_choice", "mirror_map", "mirror_result", "mirror_reward", "mail_modal"}
 )
 _TO_WINDOW_BLOCKED: frozenset[str] = frozenset(
-    {"lobby", "sinners", "drive_menu", "identity_list", "identity_detail", "danger", "event_popup"}
+    {"lobby", "sinners", "drive_menu", "mail_modal", "identity_list", "identity_detail", "danger", "event_popup"}
 )
 _ESC_ALLOWED: frozenset[str] = frozenset({"battle_detail_drawer"})
 _RETURN_ACTION_NAMES: frozenset[str] = frozenset(

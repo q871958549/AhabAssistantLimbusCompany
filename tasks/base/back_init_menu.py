@@ -264,6 +264,37 @@ def _dismiss_settings_menu_ocr(shot) -> bool:
 
 
 @begin_and_finish_time_log(task_name="返回主界面")
+def _click_ocr_text_in_region(target_text: str, region: tuple[float, float, float, float]) -> bool:
+    shot = getattr(auto, "screenshot", None)
+    if shot is None:
+        return False
+    arr = np.asarray(shot.convert("RGB")) if hasattr(shot, "convert") else np.asarray(shot)
+    if arr.ndim < 2 or arr.size == 0:
+        return False
+    h, w = arr.shape[:2]
+    x0 = max(0, int(round(region[0] * w)))
+    y0 = max(0, int(round(region[1] * h)))
+    x1 = min(w, int(round(region[2] * w)))
+    y1 = min(h, int(round(region[3] * h)))
+    if x1 <= x0 or y1 <= y0:
+        return False
+    res = ocr.run(arr[y0:y1, x0:x1])
+    txts_raw = getattr(res, "txts", None)
+    boxes_raw = getattr(res, "boxes", None)
+    if txts_raw is None or boxes_raw is None:
+        return False
+    for txt, box in zip(list(txts_raw), list(boxes_raw)):
+        if target_text not in str(txt).replace(" ", ""):
+            continue
+        pts = np.asarray(box, dtype=float)
+        if pts.ndim != 2 or pts.shape[1] != 2 or not np.isfinite(pts).all():
+            continue
+        mx, my = pts.mean(axis=0)
+        auto.mouse_click(int(round(x0 + mx)), int(round(y0 + my)))
+        return True
+    return False
+
+
 def back_init_menu(*, allow_restart: bool = True, preserve_mirror_checks: bool = False):
     loop_count = LOOP_COUNT
     recovery_started_at = monotonic()
@@ -349,6 +380,14 @@ def back_init_menu(*, allow_restart: bool = True, preserve_mirror_checks: bool =
                     auto.sleep(0.6)
                     continue
                 log.warning(f"[PageNavGuard] {page_plan.page} 页未找到底栏玻璃窗，跳过误点与ESC")
+                continue
+            if page_plan.page == "mail_modal":
+                if auto.click_element("mail/close_assets.png", model="normal") or _click_ocr_text_in_region(
+                    "关闭", (0.50, 0.68, 0.72, 0.85)
+                ):
+                    auto.sleep(0.6)
+                    continue
+                log.warning("[PageNavGuard] 邮箱弹窗未找到关闭按钮，跳过误点与ESC")
                 continue
             if page_plan.page == "identity_list":
                 if _click_template_in_region("home/back_list_assets.png", (0.0, 0.0, 0.25, 0.2)):

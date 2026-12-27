@@ -212,6 +212,14 @@ def get_pass_prize(*, claim_missions=True, claim_rewards=True):
     return True
 
 
+def _close_mail_modal() -> bool:
+    if auto.click_element("mail/close_assets.png", model="normal", take_screenshot=True):
+        return True
+    from tasks.base.back_init_menu import _click_ocr_text_in_region
+
+    return _click_ocr_text_in_region("关闭", (0.50, 0.68, 0.72, 0.85))
+
+
 @begin_and_finish_time_log(task_name="收取邮件奖励", calculate_time=False)
 def get_mail_prize():
     auto.model = "clam"
@@ -227,13 +235,13 @@ def get_mail_prize():
         if retry() is False:
             return False
         if auto.click_element("mail/get_mail_prize_confirm.png"):
-            auto.click_element("mail/close_assets.png")
+            _close_mail_modal()
             break
         if auto.click_element("mail/claim_all_assets.png"):
             auto.sleep(3)
             if retry():
                 continue
-            auto.click_element("mail/close_assets.png")
+            _close_mail_modal()
             break
         if auto.click_element("home/mail_assets.png"):
             continue
