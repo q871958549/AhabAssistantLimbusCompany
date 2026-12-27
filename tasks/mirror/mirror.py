@@ -31,6 +31,7 @@ from tasks.base.retry import retry
 from tasks.battle import battle
 from tasks.battle.battle import DefenseForSoloState
 from tasks.event import event_handling
+from tasks.event.needle import NeedleReceipt, dance_story
 from tasks.mirror.get_floor import get_floor
 from tasks.mirror.in_shop import Shop
 from tasks.mirror.node_entry import NodeHeld, deep_route, enter_node, intercept
@@ -2365,7 +2366,7 @@ class Mirror:
             return True
 
     def _wait_for_event_transition(self, clock: int, scale: float, *, result: bool,
-                                   allow_hint: bool = True, story=None) -> tuple[str, str, int] | None:
+                                   allow_hint: bool = True, story=None, needle_after: int | None = None) -> tuple | None:
         """Return a page hint on a moving intro. This passive wait never sends input."""
         # One bounded wait per stage. The slowest observed REC advanced about
         # 0.14 seconds per real second. Leave early when the panel changes.
@@ -2408,7 +2409,9 @@ class Mirror:
                 if (allow_hint and not result and step in (2, 11, 23)
                         and not auto.find_element("event/choices_assets.png", model="clam")):
                     page = event_handling.check_question(auto.screenshot)
-                    if page and type(page[2]) is int and page[2] == new_clock:
+                    if (page and type(page[2]) is int and page[2] == new_clock and
+                            (needle_after is None or (new_clock > needle_after and
+                             page[:2] == ("".join(event_handling.NEEDLE_LINES), "narration")))):
                         return page
                 clock = new_clock
 
@@ -2509,7 +2512,7 @@ class Mirror:
         gift_probe = None
         # The chicken receipt re-entered as an intro 130s after its story.
         # Only the next dispatch may use this hint. It never supplies a frame.
-        needle_award = getattr(self, "_pending_needle_award", None)
+        needle_award = NeedleReceipt(getattr(self, "_pending_needle_award", None))
         self._pending_needle_award = None
         followup_iteration = None
         advanced_page = None
@@ -2695,15 +2698,12 @@ class Mirror:
             if idle_panel and loop_count in (6, 5) and hasattr(auto.screenshot, "save"):
                 intro_samples.append((iteration, auto.screenshot))
             # Any intervening action consumes an iteration without spending an idle tick.
-            if (needle_award and loop_count == 5 and iteration == 30 - loop_count
-                    and len(intro_samples) == 2 and not check_selected
-                    and advanced_page is None and event_chance == 15 and needle_award[0] == self.floor
-                    and 0 <= time.monotonic() - needle_award[2] <= 180
-                    and event_handling.needle_award_advanced(intro_samples[0][1], intro_samples[1][1], needle_award[1])
+            if (idle_panel and not check_selected and advanced_page is None and event_chance == 15
+                    and needle_award.ready((receipt_frame := auto.screenshot), self.floor, iteration, 30 - loop_count, time.monotonic(),
+                                           event_handling.completed_roll, event_handling.needle_award_advanced)
                     and not event_handling.pending_sinner_check(auto) and not event_handling.check_continue_visible(auto)
                     and auto.find_element("event/skip_assets.png", threshold=.81, model="clam")
-                    and auto.screenshot is intro_samples[1][1]):
-                needle_award = None
+                    and auto.screenshot is receipt_frame):
                 intro_samples.clear()
                 auto.mouse_click_blank(coordinate=(round(35 * scale), round(315 * scale)), times=1)
                 log.info("核实针线饰品已获得，推进一次并重新识别")
@@ -2769,7 +2769,7 @@ class Mirror:
             if followup_iteration is not None:
                 expected_check = (event_handling.KNIGHT_QUESTION if advanced_page[0] == event_handling.KNIGHT_STORY
                                   else event_handling.ROSE_QUESTION)
-            early_probe = intro_hint is not None and advanced_page is None and loop_count in (14, 13)
+            early_probe = intro_hint is not None and (advanced_page is None or followup) and loop_count in (14, 13)
             # Snow can obscure one timestamp. Use up to two subsequent
             # ordinary frames, without extra waits or carrying a read across an input.
             if gift_probe and (not idle_panel or gift_probe[0] != iteration - 1 or advanced_page is not None):
@@ -2834,11 +2834,12 @@ class Mirror:
                     loop_count = 15
                     auto.model = "clam"
                     log.info("事件计时仍在前进，等待判定面板出现")
-                    # Only a first page can use an early hint. A repeated line
-                    # after advancing must not cut the next animation short.
+                    # Only the exact new needle page can shorten a follow-up wait.
                     if story_roll:
                         self._wait_for_event_transition(clock, scale, result=True, allow_hint=False,
                                                         story=(story_before, story_roll[0], last_result[1]))
+                    elif followup and page_budget and not check_selected and dance_story(advanced_page[0]):
+                        intro_hint = self._wait_for_event_transition(clock, scale, result=False, needle_after=advanced_page[2])
                     else:
                         intro_hint = self._wait_for_event_transition(
                             clock, scale, result=check_selected,

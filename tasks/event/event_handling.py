@@ -9,6 +9,7 @@ from PIL import Image
 from module.automation import auto
 from module.config import cfg
 from module.logger import log
+from tasks.event.needle import dance_story
 from utils.image_utils import ImageUtils
 
 
@@ -1436,11 +1437,7 @@ class EventHandling:
             motion = cls._teaching_motion(frame, scale, story=True)
             return (compact, "teaching_story", motion, triangle) if motion is not None else None
         if ellipsis:
-            if (len(words) != 6 or min(map(float, scores)) < .95
-                    or not re.fullmatch(
-                        r"闪耀的灯光照射着一片嘈杂的地方。似乎正在举办一场鸡群的舞会这是探戈啊。"
-                        r"看着它们那像是跳舞又像是摔跤?的动作，注意到其中一只鸡身上流出了酱汁。它似乎并没有注意到这一点",
-                        text)):
+            if len(words) != 6 or min(map(float, scores)) < .95 or not dance_story(text):
                 return None
         elif not triangle:
             if lines != cls.NEEDLE_LINES or min(map(float, scores)) < .95:
