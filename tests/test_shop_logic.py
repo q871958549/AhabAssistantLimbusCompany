@@ -4483,6 +4483,27 @@ def test_upgrade_matches_old_preview_to_new_balance_without_authorizing_a_retry(
     assert not clicks and not buttons
 
 
+@pytest.mark.parametrize("farm", [False, True])
+def test_dyehouse_skill_is_frontline_only_and_keeps_support_skills(monkeypatch, farm):
+    _, shop, *_ = _load_in_shop(monkeypatch)
+    _early_dual_shop(shop)
+    shop.sinner_team = [2, 7, 1, 3, 10, 4, 8, 6, 5, 9, 11, 12]
+    shop.skill_replacement_select = 2
+    shop.skill_replacement_mode = 0
+    shop.system, shop.second_system_select = "charge", "tremor"
+    shop.second_system = True
+    shop.farm_hard, shop.endless_rich_shop = farm, not farm
+    assert shop._skill_sinner_indices() == [2, 0, 3, 5]
+    shop.noir_dyehouse = True
+    assert shop._skill_sinner_indices() == [2, 0, 3, 5, 7]
+    shop.expert_advisor.exhausted_s1 = {7}
+    if not farm:
+        assert shop._skill_sinner_indices() == [2, 0, 3, 5]
+    shop.expert_advisor.exhausted_s1 = set()
+    shop.sinner_team[6:8] = [6, 8]
+    assert shop._skill_sinner_indices() == [2, 0, 3, 5]
+
+
 def test_noir_keeps_support_skills_and_both_keyword_materials(monkeypatch):
     from scripts.ops.run_mirror_cycle import DEDICATED_CHARGE_TREMOR_ORDER
 

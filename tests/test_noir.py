@@ -26,6 +26,51 @@ def test_noir_managed_rotation():
         assert plan.skill_replacement_mode == 0
 
 
+def test_dyehouse_noir_uses_verified_row_without_migrating_any_loadout(tmp_path, monkeypatch):
+    from module.expert import team_data as td
+    from scripts.ops import mirror_teams as teams
+    from scripts.ops import run_mirror_cycle as cycle
+
+    line = [3, 1, 4, 6, 9, 8, 2, 7, 10, 5, 11, 12]
+    ids = "10117 10216 10315 10416 10501 10617 10717 10817 10917 11001 11101 11201".split()
+    egos = [[None] * 5 for _ in ids]
+    egos[1][2] = "20202"
+    code = td.construct_team_code(ids, egos, line)
+    selected = td.parse_team_code(code)
+    monkeypatch.setattr(td, "load_roster", lambda *_: {"teams": {"team3": selected}})
+    assert teams.use_dyehouse(None)
+    assert not teams.use_dyehouse({"mode": "farm_hard"})
+    assert teams.use_dyehouse({"noir_dyehouse": True})
+    assert not teams.use_dyehouse({"noir_dyehouse": 1})
+    base = SimpleNamespace(model_copy=lambda deep: SimpleNamespace())
+    for n, mode in ((1, "farm_hard"), (3, "endless_15f")):
+        plan = cycle._configure_mirror_team(base, n, mode, dyehouse=True)
+        assert plan.team_number == 3
+        assert [plan.sinner_order.index(i)+1 for i in range(1, 13)] == line
+    assert cycle._configure_mirror_team(base, 2, "farm_hard", dyehouse=True).team_number == 2
+
+    def reject_write(_):
+        pytest.fail("never rewrite any Dyehouse loadout")
+
+    assert teams.reorder_noir(code, selected, reject_write) == code
+    assert teams.noir_frontline(selected, line)
+    assert not teams.noir_frontline(selected, list(teams.NOIR_LINE))
+    other = [*ids]
+    other[7] = "10816"
+    missing = [[None] * 5 for _ in ids]
+    for raw in (td.construct_team_code(other, egos, line), td.construct_team_code(ids, missing, line),
+                td.construct_team_code(ids, egos, teams.NOIR_PREVIOUS),
+                td.construct_team_code(ids, egos, teams.NOIR_LINE)):
+        assert teams.reorder_noir(raw, selected, reject_write) is None
+        assert not cycle._try_capture_and_audit_team_code(
+            3, display=":2", out_dir=tmp_path, required_order=line, migrate_noir=True,
+            capturer=lambda **_: raw,
+        )
+    assert not list(tmp_path.iterdir())
+    selected["identities"] = other
+    assert not teams.use_dyehouse(None)
+
+
 def test_noir_policy():
     from module.expert.gift_routes import core_progress, keyword_order
     assert keyword_order(["震荡手环"], noir=True) == ("tremor", "charge")

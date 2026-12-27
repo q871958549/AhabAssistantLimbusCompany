@@ -5525,8 +5525,9 @@ class Shop:
             empty = getattr(getattr(self, "expert_advisor", None), "exhausted_s1", set())
             eligible = [index for index in eligible if index not in empty]
         if self._noir():
-            # Follow the verified deployment order, keeping support and reserve skills.
-            return [idx for idx in eligible if idx in (3, 2, 0, 5) and ranks[idx] <= 7]
+            dyehouse = getattr(self, "noir_dyehouse", False) is True and len(ranks) == 12 and ranks[7] == 6
+            targets = (2, 0, 3, 5, 7) if dyehouse else (2, 0, 3, 5)
+            return [idx for idx in eligible if idx in targets and ranks[idx] <= 7]
         return eligible
 
     def _hold_farm_skill(self, balance: int | None) -> bool:

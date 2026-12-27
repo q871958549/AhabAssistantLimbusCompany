@@ -33,13 +33,12 @@ from module.expert.progress_watchdog import (  # noqa: E402
 )
 from module.perception.lobby import parse_stamina_ratio  # noqa: E402
 from module.perception.mirror_gate import MirrorMaintenanceError  # noqa: E402
-from scripts.ops import managed_display  # noqa: E402
+from scripts.ops import managed_display, mirror_teams  # noqa: E402
 from scripts.ops import mirror_recovery as recovery  # noqa: E402
 from scripts.ops.mirror_credit import capture_offer, confirmed_push_clear, farm_debit_balance  # noqa: E402
 from scripts.ops.mirror_decisions import DecisionLedger, compact_decisions, recent_pack_history  # noqa: E402
 from scripts.ops.mirror_report import capture_delayed_total, capture_receipt, review_cycle  # noqa: E402
 from scripts.ops.mirror_state import read_json, write_json  # noqa: E402
-from scripts.ops.mirror_teams import NOIR_LINE, farm_after, reorder_noir  # noqa: E402
 
 _STARLIGHT_BONUS_COSTS = (10, 10, 20, 20, 30, 30, 40, 40, 50, 60)
 _STARLIGHT_PRESETS: dict[str, list[int]] = {
@@ -367,15 +366,6 @@ def _finalize_policy_and_postmortem(out_dir: Path, args: argparse.Namespace, m: 
         _spawn_postmortem(out_dir)
 
 
-def noir_frontline(decoded: dict) -> bool:
-    """The managed Noir strategy needs its five double-keyword starters, plus Liquid Sac support."""
-    identities = decoded.get("identities", [])
-    egos = decoded.get("egos", [])
-    return (len(identities) == len(egos) == 12 and "20202" in egos[1]
-            and [identities[i] for i in (3, 2, 5, 0, 8, 6, 1)]
-            == ["10416", "10315", "10617", "10117", "10917", "10717", "10216"])
-
-
 def _try_capture_and_audit_team_code(
     team_number: int,
     *,
@@ -416,7 +406,8 @@ def _try_capture_and_audit_team_code(
             if not decoded or not known:
                 return False
             if team_number == 3:
-                if required_order != list(NOIR_LINE) or not noir_frontline(decoded):
+                if not mirror_teams.noir_frontline(decoded, required_order):
+                    _emit("[TEAM_AUDIT] 黑派首发、顺位或水袋不符，保留当前三队")
                     return False
                 apply = None
                 if migrate_noir:
@@ -424,7 +415,7 @@ def _try_capture_and_audit_team_code(
 
                     from tasks.teams.team_formation import change_noir_order
                     apply = partial(change_noir_order, display=display)
-                code = reorder_noir(code, known, apply)
+                code = mirror_teams.reorder_noir(code, known, apply)
                 if not code:
                     return False
                 if decoded["deployment_order"] != required_order:
@@ -1037,10 +1028,12 @@ def _display_socket_path(display: str) -> Path:
 DEDICATED_BLEED_CHARGE_FORMATION = 2
 DEDICATED_CHARGE_TREMOR_FORMATION = 3
 DEDICATED_BLEED_CHARGE_ORDER = [6, 5, 8, 9, 11, 4, 1, 7, 12, 2, 10, 3]
-DEDICATED_CHARGE_TREMOR_ORDER = [NOIR_LINE.index(i) + 1 for i in range(1, 13)]
+DEDICATED_CHARGE_TREMOR_ORDER = [mirror_teams.NOIR_LINE.index(i) + 1 for i in range(1, 13)]
 
 
-def _configure_mirror_team(base_team: Any, team_num: int, mode: str, *, hollow: bool = False) -> Any:
+def _configure_mirror_team(
+    base_team: Any, team_num: int, mode: str, *, hollow: bool = False, dyehouse: bool = False,
+) -> Any:
     """Apply Mirror-only overrides to a private copy, never touching Formation #1."""
     team = base_team.model_copy(deep=True)
     if hollow:
@@ -1086,7 +1079,8 @@ def _configure_mirror_team(base_team: Any, team_num: int, mode: str, *, hollow: 
         team.only_aggressive_fuse = team.do_not_system_fuse = False
         team.sinners_be_select = 12
         team.chosen_sinners = [1] * 12
-        team.sinner_order = list(DEDICATED_CHARGE_TREMOR_ORDER)
+        team.sinner_order = ([mirror_teams.NOIR_DYEHOUSE.index(i) + 1 for i in range(1, 13)]
+                             if dyehouse else list(DEDICATED_CHARGE_TREMOR_ORDER))
         team.skill_replacement_mode = 0  # S1 -> S3 only. Preserve S2.
         team.skill_replacement_select = 2
         team.defense_for_solo = False
@@ -1267,7 +1261,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
         else:
             previous = recovery.recheck_exit_balance(previous_dir, previous)
             valid = recovery.loss_candidate(previous)
-        if not valid or args.team != farm_after(previous["team"]):
+        if not valid or args.team != mirror_teams.farm_after(previous["team"]):
             raise recovery.RecoveryDenied("上一局记录不支持换队")
         initial, rc = recovery.inspect_screen(display=args.display, no_save=True, quiet=False)
         if rc or initial["scene"] != "lobby":
@@ -1573,7 +1567,8 @@ def _run_cycle(args: argparse.Namespace) -> int:
     if (getattr(args, "hollow", False) or (saved or {}).get("farm_profile") == "hollow") and (
             not hollow or not managed_display.matches(args.display) or cfg.set_win_size != 1440):
         raise recovery.RecoveryDenied("无法关联第九编队与本局，保留现场")
-    team_setting = _configure_mirror_team(base_team, team_num, args.mode, hollow=hollow)
+    dyehouse = not hollow and team_num in (1, 3) and mirror_teams.use_dyehouse(saved)
+    team_setting = _configure_mirror_team(base_team, team_num, args.mode, hollow=hollow, dyehouse=dyehouse)
 
     opening_bonus = list(_STARLIGHT_PRESETS[args.starlight_preset])
     opening_cost = 0 if resume or args.resume_in_place else sum(_STARLIGHT_BONUS_COSTS[i] * int(opening_bonus[i]) for i in range(10))
@@ -1606,6 +1601,9 @@ def _run_cycle(args: argparse.Namespace) -> int:
         team_setting.max_normal_refresh = team_setting.max_keyword_refresh = 0
         profile = dict(farm_profile="hollow", formation_number=FORMATION_NUMBER, lineup_actions=[])
     m = Mirror(team_setting, team_num=team_setting.team_number)
+    if dyehouse:
+        m.shop.noir_dyehouse = True
+        profile["noir_dyehouse"] = True
     if args.mode == "endless_15f":
         from module.expert.policy_gate import PolicyGate
 
