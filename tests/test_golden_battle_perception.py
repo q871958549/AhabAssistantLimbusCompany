@@ -601,7 +601,9 @@ def test_card_uses_newest_capture_without_clicking_again(monkeypatch, last_captu
     monkeypatch.setattr(eb, "_dismiss_battle_detail_drawer_if_present", lambda frame, _: checked.append(frame) or frame == "drawer")
     assert eb._equip_ego_on_slot(900, 1, eb.ExtremeBattleConfig()) is False
     assert clicks == [(1500, 900)]
-    assert checked == ([last_capture] if last_capture else [])
+    # The pre-press check is mandatory too. After selection only the newest
+    # capture may authorize dismissing a drawer, never a cached wheel frame.
+    assert checked == (["before", last_capture] if last_capture else ["before"])
 
 
 @pytest.mark.parametrize("filename", ["f8_boss_trial_gift_select.jpg", "f9_boss_trial_gift_12pts_trap.jpg"])
