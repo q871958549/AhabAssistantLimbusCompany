@@ -10,6 +10,31 @@ _MIN_ROUTE_COST = 1000
 _DEEP = {"即刻处刑时间": "中指规矩", "仲春夜之梦2": "全队续航", "精灵童话": "充能循环"}
 
 
+def dyehouse_opening(names: list[str], weights: list[int], selected: int, rewards: list[list[dict]] | None,
+                     peers: list[int], full_counter: bool) -> tuple[int, bool]:
+    """The verified Dyehouse starters have 30 blunt cards, 12 slash and no pierce.
+
+    Keep useful ingredients, including pierce-tagged 黏性淤浆. Never promote a
+    lower-rated pack. Only an isolated neutral pick can use a free first roll.
+    """
+    if (not rewards or not len(names) == len(weights) == len(rewards) == 5
+            or names[selected] not in ("当贯", "当贯之物") or len(set(names)) != 5
+            or any(not isinstance(n, str) or not n.strip() or n.strip().lower() == "unknown" for n in names)
+            or weights[selected] != 0 or max(weights) != 0):
+        return selected, False
+    visible = rewards[selected]
+    if not visible or not all(
+        item.get("system") == "pierce" and item.get("owned") is False and not item.get("ingredient")
+        and type(item.get("confidence")) in (float, int) and .90 <= item["confidence"] <= 1
+        for item in visible
+    ):
+        return selected, False
+    for name in ("钉与锤", "信仰", "工坊", "宅邸"):
+        if name in names and names.index(name) in peers:
+            return names.index(name), False
+    return selected, full_counter is True and weights.count(0) == 1
+
+
 def preboss_funds(ledger, floor: int) -> int | None:
     routes = getattr(ledger, "floors", {}).get(floor - 1, {}).get("routes") or []
     if not routes:

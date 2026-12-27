@@ -78,6 +78,63 @@ def test_noir_policy():
     assert core_progress(["震荡手环"], noir=True)["暴雨"]["unseen"] == ["黏性淤浆"]
 
 
+@pytest.mark.parametrize("case", [
+    "farm", "full", "peer", "retry", "danger", "unread", "duplicate", "material", "mismatch",
+    "preferred", "mixed", "old", "later", "threshold", "empty", "spent", "unknown",
+])
+def test_dyehouse_opening_avoids_pierce_only_when_verified(tmp_path, monkeypatch, case):
+    from module.expert.mirror_advisor import MirrorExpertAdvisor
+    from scripts.ops.mirror_decisions import DecisionLedger
+
+    monkeypatch.setattr("module.expert.mirror_advisor.cfg.experimental_rust_expert", True, raising=False)
+    monkeypatch.setattr("module.expert.mirror_advisor.cfg.experimental_record_keyframes", False, raising=False)
+    a = MirrorExpertAdvisor("charge", True, memory_path=tmp_path/"memo")
+    a.noir_dyehouse = case != "old"
+    a.secondary_archetype = "tremor"
+    a.noir_push = case in ("peer", "retry", "danger", "full")
+    a.dual_farm = not a.noir_push
+    a.decision_ledger = DecisionLedger(tmp_path)
+    names, weights = ["当贯", "当碎", "无法去爱", "自动", "无归属"], [0, -1, -5, -2, -1]
+    left = 5 if a.noir_push else 3
+    rewards = [[dict(slot=0, system="pierce", confidence=.945, owned=False)], [], [], [], []]
+    if case in ("peer", "retry", "danger"):
+        names, weights = ["当贯", "无归属", "无法去爱", "信仰", "自动"], [0, -1, -5, 0, -2]
+    if case == "retry":
+        a.pack_retries[1, "信仰"] = 1
+    if case == "danger":
+        a.watchdog.memory["pack_danger_overrides"] = {"信仰": 5}
+    if case == "duplicate":
+        names[1] = "当贯"
+    if case == "material":
+        rewards[0][0]["ingredient"] = "黏性淤浆"
+    if case == "mixed":
+        rewards[0].append(dict(slot=1, system="charge", confidence=.99, owned=False))
+    if case == "preferred":
+        weights[0] = 1
+    if case == "empty":
+        rewards = []
+    if case == "spent":
+        left = 2
+    if case == "unknown":
+        names[-1] = "unknown"
+
+    def choose():
+        return a.choose_theme_pack(
+            2 if case == "later" else 1, True, names, weights, left,
+            preferred_threshold=-1 if case == "threshold" else 0, pack_rewards=rewards,
+            secondary_reward_system="burn" if case == "mismatch" else "tremor", opening_roll=case != "unread",
+        )
+
+    if case == "peer":
+        assert choose() == (3, False)
+    elif case in ("farm", "full"):
+        assert choose() == (0, True)
+        assert not a.current_pack_name and not a.confirmed_pack
+        assert choose() == (0, False)
+    else:
+        assert choose() == (0, False)
+
+
 def test_noir_receipts_and_refresh():
     from module.expert.gift_routes import refresh_order
     from scripts.ops.mirror_report import analyze

@@ -238,7 +238,7 @@ def _refresh_count(lines) -> int | None:
     return None
 
 
-def _early_refresh_count(screenshot, pos) -> int | None:
+def _early_refresh_count(screenshot, pos, *, full_farm=False) -> int | None:
     """Read only the counter beside the matched refresh icon on this offer page."""
     if screenshot is None or not pos:
         return None
@@ -254,6 +254,8 @@ def _early_refresh_count(screenshot, pos) -> int | None:
         result = ocr.run(screenshot.crop(box))
         if (len(result.txts) == len(result.scores) == 2 and all(.98 <= s <= 1 for s in result.scores)
                 and result.txts[0] == "刷新" and re.fullmatch(r"[0-5]/[35]", result.txts[1])):
+            if full_farm and result.txts[1] != "3/3":
+                return None
             return _refresh_count(result.txts)
     except Exception as exc:
         log.debug(f"前五层卡包刷新次数不可读: {exc}")
@@ -516,6 +518,13 @@ def select_theme_pack(
                     if paired_time:
                         for idx, title in time_titles.items():
                             pack_name[idx] = title
+                    opening_roll = (
+                        floor == 1 and hard_mode and getattr(expert_advisor, "noir_dyehouse", False) is True
+                        and any(name in ("当贯", "当贯之物") for name in pack_name)
+                        and ((early and refresh_checked and effective_refreshes == 5)
+                             or (getattr(expert_advisor, "dual_farm", False) is True and effective_refreshes == 3
+                                 and _early_refresh_count(auto.screenshot, refresh_pos, full_farm=True) == 3))
+                    )
                     expert_choice = expert_advisor.choose_theme_pack(
                         floor=floor or 1,
                         hard_mode=bool(hard_mode),
@@ -526,6 +535,7 @@ def select_theme_pack(
                         screenshot=auto.screenshot,
                         pack_rewards=rewards,
                         secondary_reward_system=secondary_reward_system,
+                        **({"opening_roll": True} if opening_roll else {}),
                         **({"paired_time": True} if paired_time else {}),
                     )
                     if expert_choice is not None:

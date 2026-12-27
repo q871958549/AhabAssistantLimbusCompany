@@ -1603,6 +1603,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
     m = Mirror(team_setting, team_num=team_setting.team_number)
     if dyehouse:
         m.shop.noir_dyehouse = True
+        m.expert_advisor.noir_dyehouse = True
         profile["noir_dyehouse"] = True
     if args.mode == "endless_15f":
         from module.expert.policy_gate import PolicyGate

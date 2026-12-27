@@ -27,6 +27,15 @@ def test_early_pack_header(monkeypatch, labels, confidence, expected):
     assert packs._early_refresh_count(shot, None) is None
 
 
+@pytest.mark.parametrize("fraction,expected", [("3/3", 3), ("3/5", None), ("2/3", None), ("5/5", None)])
+def test_first_farm_roll_requires_full_three_budget(monkeypatch, fraction, expected):
+    from module.ocr import ocr
+
+    monkeypatch.setattr(ocr, "run", lambda _: SimpleNamespace(txts=("刷新", fraction), scores=(.99, .99)))
+    shot = Image.new("L", (2560, 1440))
+    assert packs._early_refresh_count(shot, (2048, 94), full_farm=True) == expected
+
+
 def _play(monkeypatch, counts, *, managed=True, floor=5, route=("charge", "tremor"), farm=False,
           pick_at=0, active=True, partial=False, expert=True):
     observed, clicked, picked = [], [], []

@@ -168,6 +168,7 @@ class MirrorExpertAdvisor:
         self._engine_failed = False
         self.dual_farm = False
         self.noir_push = False
+        self.noir_dyehouse = self._opening_roll_requested = False
         self.proven_reruns: set[tuple[int, str]] = set()
         self.final_event_timeouts: set[str] = set()
         self._recorder = recorder
@@ -562,6 +563,7 @@ class MirrorExpertAdvisor:
         pack_rewards: list[list[dict[str, Any]]] | None = None,
         secondary_reward_system: str | None = None,
         paired_time: bool = False,
+        opening_roll: bool = False,
     ) -> tuple[int, bool] | None:
         engine = self._get_engine()
         if engine is None or not pack_names:
@@ -609,7 +611,7 @@ class MirrorExpertAdvisor:
         rust_reasons = {int(item["index"]): str(item.get("reason") or "") for item in ranked}
         combined: list[tuple[float, int]] = []
         noir = hard_mode and self.archetype == "charge" and self.secondary_archetype == "tremor"
-        from module.expert.noir_route import final_cost, final_victory_tie, recipe_credit
+        from module.expert.noir_route import dyehouse_opening, final_cost, final_victory_tie, recipe_credit
 
         noir_scores = []
         # The -5 fallback is neutral while deciding whether to refresh. On
@@ -644,18 +646,8 @@ class MirrorExpertAdvisor:
                 if hard_mode and base_danger is not None and base_danger <= 10.0:
                     learned_danger = min(learned_danger, max(0.0, 18.0 - base_danger))
                 if base_danger is None or base_danger <= 10.0:
-                    early_synergy_tokens = (
-                        "地狱鸡",
-                        "当斩",
-                        "渗出的",
-                        "凤皇",
-                        "地震",
-                        "电闪雷鸣",
-                        "经验",
-                        "动力",
-                        "工坊",
-                        "情感",
-                    )
+                    early_synergy_tokens = ("地狱鸡", "当斩", "渗出的", "凤皇", "地震",
+                                            "电闪雷鸣", "经验", "动力", "工坊", "情感")
                     if any(tok in raw_name for tok in early_synergy_tokens):
                         early_bonus = 4.0
             total = legacy_delta + rust_scores.get(idx, 0.0) + early_bonus - learned_danger - unknown_penalty
@@ -822,6 +814,17 @@ class MirrorExpertAdvisor:
         # A free reroll also discards the whole offer. A verified route can keep
         # a neutral page, but cannot undo a more specific existing safety decision.
         target = {}
+        if (noir and self.noir_dyehouse and resolved_floor == 1 and not self.hollow_farm
+                and self.dual_farm != self.noir_push and secondary_reward_system == "tremor"
+                and not should_refresh and not revive_cost and preferred_threshold == 0 and original == best_idx):
+            peers = [idx for score, idx in combined if safety_key((score, idx)) == safety_key(combined[0])
+                     and rust_scores.get(idx) == rust_scores.get(original)
+                     and not self.pack_retries.get((1, pack_names[idx])) and (1, pack_names[idx]) not in self.mass_revives]
+            full = opening_roll and not self._opening_roll_requested and refreshes_left == (3 if self.dual_farm else 5)
+            best_idx, should_refresh = dyehouse_opening(pack_names, legacy_weights, original, pack_rewards, peers, full)
+            if should_refresh or best_idx != original:
+                target["dyehouse_opening"] = "refresh" if should_refresh else "blunt_tie"
+                self._opening_roll_requested |= should_refresh
         if (hard_mode and self.dual_farm and not self.hollow_farm and self._dual_route()
                 and resolved_floor == 4 and preferred_threshold == 0 and not should_refresh):
             from module.expert.hard_farm import refresh_amber
@@ -903,7 +906,7 @@ class MirrorExpertAdvisor:
         if noir_scores:
             target["noir_scores"] = noir_scores
         duration_note = {}
-        if timed_choice != best_idx and "noir_goal" not in target and "final_reference" not in target:
+        if timed_choice != best_idx and not target.keys() & {"noir_goal", "final_reference", "dyehouse_opening"}:
             duration_note["duration_tiebreak"] = pack_names[timed_choice]
         if self.decision_ledger is not None:
             self.decision_ledger.record(
