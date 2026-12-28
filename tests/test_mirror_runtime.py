@@ -6632,3 +6632,79 @@ def test_surviving_second_turn_uses_matching_independent_reads_without_retry(mon
     if case == "ok":
         assert len(set(captures)) == 2 and info["verified_hud"] == ["WAVE 1/1", 2]
         assert "pending_retry" not in info and info["last_wave_turn"] == [1, 1, 2]
+
+
+@pytest.mark.parametrize("fault", ["ok", "pack", "other", "wrong_game", "stale", "missing", "changed", "turn",
+                                    "retry", "advanced", "submitted", "unrelated", "newer", "same", "modal"])
+def test_solo_second_action_needs_two_stalled_frames_and_two_live_boards(tmp_path, monkeypatch, fault):
+    import os
+    import time
+
+    import cv2
+    import numpy as np
+
+    from scripts.ops import mirror_stalled_board as board
+
+    now = time.time()
+    source, target = (tmp_path / name for name in ("run_20261228_140419", "run_20261228_145500"))
+    source.mkdir()
+    target.mkdir()
+    base = now - (3000 if fault == "stale" else 500)
+    frames = [source / f"stuck_oscillation_f13_{int(base+t)}.jpg" for t in (300, 490)]
+    for n, path in enumerate(frames):
+        cv2.imwrite(str(path), np.full((8, 8, 3), n, np.uint8))
+        os.utime(path, (base+300+n*190,)*2)
+    if fault == "missing":
+        frames[0].unlink()
+    if fault == "newer":
+        (tmp_path / "run_20261228_145000").mkdir()
+    marker = [1, 1, 8]
+    obs = dict(marker=marker, wheel_hold="unresolved", departed=False, key=False, slots=1)
+    first = dict(floor=13, stalled=True, last_wave_turn=marker, verified_advances=6, battle_restarts=0,
+                 deadline_reached=False, clash_observations=[obs])
+    second = dict(first, verified_advances=int(fault == "advanced"), progress_updates=0,
+                  last_wave_turn=[1, 1, 7] if fault == "turn" else marker,
+                  clash_observations=[dict(obs, key=fault == "submitted")])
+    h = dict(scene="extreme_battle", started_at=base+110, last_progress_at=base+320, floor=13, progress_seq=68,
+             modules_before=63)
+    s = dict(mode="endless_15f", team=3, formation_number=3, starlight_preset="full_3", outcome="stuck_repeated_battle",
+             gift_systems=["charge", "tremor"], noir_dyehouse=True, noir_faust="10212", modules_before=63,
+             entry_starlight=1146, telemetry=dict(defeats=0, hopeless_aborts=0), max_floor=13,
+             battle_events=[first, dict(second, recent_wave_turns=[marker])], recovery=dict(floor=13 if fault=="retry" else 10))
+    packet = dict(outcome=s["outcome"], max_floor=13, timestamp=base+495, last_progress=h,
+                  forensic_image_path=str(frames[1]), last_battle=second)
+    write_json(source / "handoff_packet.json", packet)
+    write_json(source / "cycle_summary.json", s)
+    write_json(source / "last_progress.json", h)
+    monkeypatch.setattr(recovery, "current_game_start", lambda: base+ (120 if fault == "wrong_game" else 10))
+    monkeypatch.setattr(recovery, "_selected_pack", lambda *a: "其他" if fault == "pack" else "Spiders: The Index")
+    monkeypatch.setattr(recovery.managed_display, "matches", lambda display: display == ":2")
+    reads = []
+    def capture(*, save_path, **kw):
+        reads.append(save_path)
+        cv2.imwrite(str(save_path), np.full((8, 8, 3), 3 if fault == "same" else 2+len(reads), np.uint8))
+        return dict(_live("battle", "胜率", "伤害"), floor_hint=None, saved_path=str(save_path),
+                    danger_flags=["other"] if fault=="modal" else []), 0
+
+    def counters(frame):
+        n = int(frame[0, 0, 0])
+        if fault == "other":
+            return None
+        change = fault == "changed" and n == 1 or fault == "unrelated" and n == 4
+        return (8, 43690 + int(change))
+
+    monkeypatch.setattr(board, "solo_board", counters)
+    monkeypatch.setattr(recovery, "inspect_screen", capture)
+    if fault not in ("ok", "unrelated", "modal", "newer", "same"):
+        with pytest.raises(recovery.RecoveryDenied):
+            recovery.checkpoint(source, "endless_15f", 3, "full_3")
+        return
+    info = recovery.checkpoint(source, "endless_15f", 3, "full_3")
+    assert info["solo_stop"] and info["last_wave_turn"] == marker and info["solo_hp"] == 43690
+    if fault == "modal":
+        with pytest.raises(recovery.RecoveryDenied):
+            recovery.verify_short_board(source, target, info, ":2")
+    else:
+        assert recovery.verify_short_board(source, target, info, ":2") == (fault == "ok")
+        if fault == "ok":
+            assert len(set(reads)) == 2

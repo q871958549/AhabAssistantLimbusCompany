@@ -15,6 +15,7 @@ import psutil
 
 from scripts.ops import managed_display
 from scripts.ops.inspect_screen import inspect_screen
+from scripts.ops.mirror_stalled_board import crab_board as _crab_board
 from scripts.ops.mirror_state import read_json, write_json
 from scripts.ops.mirror_teams import push_matches  # noqa: E402
 
@@ -198,29 +199,6 @@ def _watchdog_interruption(source, s, h, *, scene):
     return dict(s, interrupted_at=stop), origin
 
 
-def _crab_board(frame, *, targeting):
-    """Read the turn and boss HP on either side of the targeting overlay."""
-    from module.expert import extreme_battle as battle
-
-    if frame is None or frame.ndim != 3 or frame.shape[0] < 720 or abs(frame.shape[1] / frame.shape[0] - 16/9) > .02:
-        return None
-    scale = frame.shape[0] / 1440
-    if targeting:
-        if not battle._lowered_controls(frame, scale):
-            return None
-    elif (battle._lowered_controls(frame, scale) or battle._fielded_bar(frame) != (1, 5)
-          or battle._detect_screen_phase(frame, scale, check_victory_ocr=False) != "select"):
-        return None
-    wave, turn = battle._read_wave_turn(frame, scale)
-    if wave not in (("", "1/1") if targeting else ("1/1",)) or not re.fullmatch("[1-9][0-9]{0,2}", turn):
-        return None
-    panel = frame[round(897 * scale):round(1040 * scale), round(879 * scale):round(1436 * scale)]
-    label = battle._default_ocr_text(panel)
-    hp = re.match(r"([1-9][0-9]{1,5})\s", label)
-    if hp and "帝王废料蟹" in label:
-        return int(turn), int(hp[1])
-
-
 def matches_retry_page(screen, floor, display):
     """Permit only the unspent, three-option wipe panel, never a generic confirmation."""
     fields = {
@@ -317,7 +295,7 @@ def _stalled_battle_interruption(source, s, h):
     stats = s.get("telemetry")
     floor = s.get("max_floor")
     if (not game or not push_matches(s) or s.get("starlight_preset") != "full_3"
-            or floor not in (11, 15) or h.get("floor") != floor or h.get("scene") != "extreme_battle"
+            or floor not in (11, 13, 15) or h.get("floor") != floor or h.get("scene") != "extreme_battle"
             or s.get("modules_after") is not None or s.get("starlight_after") is not None
             or type(s.get("modules_before")) is not int or s["modules_before"] < 10
             or type(s.get("entry_starlight")) is not int or s["entry_starlight"] < 1100
@@ -341,6 +319,10 @@ def _stalled_battle_interruption(source, s, h):
     prior = s.get("recovery") or {}
     first, second = events[-2:]
     marker = first.get("last_wave_turn")
+    if floor == 13:
+        from scripts.ops.mirror_stalled_board import solo_stop
+
+        return solo_stop(source, s, h, packet, shot, frame, _selected_pack(source, floor))
     if floor == 11:
         captures = sorted(source.glob("stuck_oscillation_f11_*.jpg"))
         if (prior.get("floor") == floor or _selected_pack(source, floor) != "去海边激蟹"
@@ -832,6 +814,8 @@ def _checkpoint_from(source, mode, team, preset, s, h):
         pack = _resumed_event_pack(source, s, h, prior)
     if panel == "aim_stop":
         pack = prior["confirmed_pack"]
+    if panel == "solo_stop":
+        shop["solo_hp"] = s["solo_hp"]
     if panel == "hollow_restart":
         pack = frozen["confirmed_pack"]
         shop.update(original_farm=frozen["original_farm"], frozen_hashes=frozen["frozen_hashes"])
@@ -1486,6 +1470,14 @@ def pending_sapling_ready(info, display, *, initial=None):
                     or abs(matches[0]["cy"] * 1440 / h - y) > 30 or (matches[0].get("score") or 0) < .80):
                 return False
     return current_game_start() == start
+
+
+def verify_short_board(source, out_dir, info, display):
+    if info.get("solo_stop"):
+        from scripts.ops.mirror_stalled_board import verify_solo
+
+        return verify_solo(source, out_dir, info, display)
+    return verify_crab_board(source, out_dir, info, display)
 
 
 def verify_crab_board(source, out_dir, info, display):

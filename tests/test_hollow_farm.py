@@ -2124,3 +2124,21 @@ def test_missing_wave_is_never_fabricated_or_reused(monkeypatch, state):
     assert ("opening_turn_only" in notes) is accepted
     assert "hold_attempt" not in notes
     assert prior == budget.evidence(1.0)
+
+
+def test_solo_second_action_is_not_a_two_person_opening():
+    from module.expert import extreme_battle as eb
+
+    board = _opening_frame(2)
+    board[1364:1405, 1288-67:1288-40] = 38
+    assert eb._fielded_layout(board) == [True, False]
+    assert eb._compact_lit_gear(board, 1.) == (1458, 1121)
+    assert eb._compact_lit_gear(board, 1., opening_slots=2) is None
+    for x1, y1, x2, y2 in [(1425, 1090, 1491, 1152), (1583, 1060, 1685, 1118),
+                           (1583, 1142, 1685, 1198), (1386, 1240, 1400, 1404)]:
+        hidden = board.copy()
+        hidden[y1:y2, x1:x2] = 0
+        assert eb._compact_lit_gear(hidden, 1.) is None
+    board[1364:1405, 1288-67:1288-40] = 170
+    board[1364:1405, 1125-67:1125-40] = 38
+    assert eb._compact_lit_gear(board, 1.) is None

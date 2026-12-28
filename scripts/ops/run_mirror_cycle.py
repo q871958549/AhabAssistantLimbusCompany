@@ -1346,12 +1346,12 @@ def _run_cycle(args: argparse.Namespace) -> int:
             recovery.verify_retry_page(args.recover_from, out_dir, resume, initial, args.display)
             args.resume_in_place = True
             modules_before = resume["modules_before"]
-        elif resume.get("crab_stop"):
+        elif resume.get("crab_stop") or resume.get("solo_stop"):
             recovery.check_screen(initial)
-            if initial["scene"] != "battle" or not recovery.verify_crab_board(
+            if initial["scene"] != "battle" or not recovery.verify_short_board(
                 args.recover_from, out_dir, resume, args.display
             ):
-                raise recovery.RecoveryDenied("未核实十一层原战斗与五个行动槽，保留现场")
+                raise recovery.RecoveryDenied("未核实原战斗与行动槽，保留现场")
             args.resume_in_place = True
             modules_before = resume["modules_before"]
             recovery.record_resume(resume, out_dir, "battle")
@@ -1674,7 +1674,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
         elif recovery.restore_advisor(m.expert_advisor, args.recover_from, out_dir, resume):
             advisor_source = resume["source"]
             _emit(f"[RECOVERY] restored advisor history from {advisor_source}")
-        elif (resume.get("fusion_stop") or resume.get("hollow_restart") or resume.get("defeat_retry")
+        elif (resume.get("fusion_stop") or resume.get("hollow_restart") or resume.get("defeat_retry") or resume.get("solo_stop")
               or resume.get("final_victory") or "pack_left" in resume):
             raise recovery.RecoveryDenied("中断后无法恢复原局账本，停止操作")
         if resume.get("hollow_controls"):

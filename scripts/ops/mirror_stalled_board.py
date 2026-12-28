@@ -1,0 +1,124 @@
+"""Read-only checks for stalled boss battles with a short action bar."""
+from __future__ import annotations
+
+import re
+import time
+
+from scripts.ops.mirror_teams import push_matches
+
+
+def crab_board(frame, *, targeting):
+    """Read the turn and boss HP on either side of the targeting overlay."""
+    from module.expert import extreme_battle as battle
+
+    if frame is None or frame.ndim != 3 or frame.shape[0] < 720 or abs(frame.shape[1] / frame.shape[0] - 16/9) > .02:
+        return None
+    scale = frame.shape[0] / 1440
+    if targeting:
+        if not battle._lowered_controls(frame, scale):
+            return None
+    elif (battle._lowered_controls(frame, scale) or battle._fielded_bar(frame) != (1, 5)
+          or battle._detect_screen_phase(frame, scale, check_victory_ocr=False) != "select"):
+        return None
+    wave, turn = battle._read_wave_turn(frame, scale)
+    if wave not in (("", "1/1") if targeting else ("1/1",)) or not re.fullmatch("[1-9][0-9]{0,2}", turn):
+        return None
+    panel = frame[round(897 * scale):round(1040 * scale), round(879 * scale):round(1436 * scale)]
+    label = battle._default_ocr_text(panel)
+    hp = re.match(r"([1-9][0-9]{1,5})\s", label)
+    if hp and "帝王废料蟹" in label:
+        return int(turn), int(hp[1])
+
+
+def solo_board(frame):
+    """Read the live Index board. A second action must never imply a second survivor."""
+    from PIL import Image
+
+    from module.expert import extreme_battle as battle
+    from scripts.ops.inspect_screen import _run_ocr_on_image
+
+    if (frame is None or frame.shape != (1440, 2560, 3) or battle._fielded_layout(frame) != [True, False]
+            or battle._is_ego_wheel_open(frame)[0] or not battle._wheel_board_visible(frame, 1.)
+            or battle._compact_lit_gear(frame, 1.) != (1458, 1121)):
+        return None
+    wave, turn = battle._read_wave_turn(frame, 1.)
+    if wave != "1/1" or not re.fullmatch(r"[1-9][0-9]?", turn):
+        return None
+    cols = battle.detect_battle_columns_bgr(frame)
+    if len(cols) != 2 or not all(col.get("solo_chain") for col in cols):
+        return None
+    shot = Image.fromarray(frame[:, :, ::-1])
+    values = []
+    for box in ((1556, 674, 1725, 729), (1552, 687, 1728, 720)):
+        tokens = _run_ocr_on_image(shot.crop(box), quiet=True)
+        if (len(tokens) != 1 or not .98 <= tokens[0]["score"] <= 1
+                or not re.fullmatch(r"[1-9][0-9]{4}", tokens[0]["text"])):
+            return None
+        values.append(int(tokens[0]["text"]))
+    if values[0] == values[1]:
+        return int(turn), values[0]
+
+
+def solo_stop(source, saved, beat, packet, shot, frame, pack):
+    """Only the original two unsubmitted stops, with the same boss, health and turn."""
+    import cv2
+
+    from scripts.ops.mirror_recovery import RecoveryDenied
+
+    first, last = saved["battle_events"][-2:]
+    marker = first.get("last_wave_turn")
+    paths = sorted(source.glob("stuck_oscillation_f13_*.jpg"))
+    stamp = packet["timestamp"]
+    if (not push_matches(saved, exact=True) or saved["team"] != 3 or saved.get("noir_dyehouse") is not True
+            or saved.get("noir_faust") != "10212" or saved["modules_before"] < 20 or saved.get("modules_consumed") is not None
+            or (saved.get("recovery") or {}).get("floor") == 13 or not re.search(r"The [Il]ndex$", pack or "")
+            or not isinstance(marker, list) or len(marker) != 3 or marker[:2] != [1, 1]
+            or type(marker[2]) is not int or marker[2] < 2 or last.get("last_wave_turn") != marker
+            or first.get("verified_advances", 0) < 2 or last.get("progress_updates") != 0
+            or last.get("recent_wave_turns") != [marker]
+            or packet.get("last_battle") != {k: v for k, v in last.items() if k != "recent_wave_turns"}
+            or source.is_symlink() or len(paths) != 2 or paths[1] != shot or paths[0].is_symlink()
+            or not re.fullmatch(r"stuck_oscillation_f13_\d+\.jpg", paths[0].name)
+            or not paths[0].is_file() or not beat["started_at"] <= paths[0].stat().st_mtime <= beat["last_progress_at"]
+            or not 0 <= time.time() - stamp <= 1800):
+        raise RecoveryDenied("未核实十三层同一回合的两次停滞")
+    for event in (first, last):
+        rows = event.get("clash_observations")
+        row = rows[-1] if rows else {}
+        if (event.get("exit_scene") or row.get("marker") != marker or row.get("wheel_hold") != "unresolved"
+                or row.get("key") is not False or row.get("departed") is not False or row.get("slots") != 1):
+            raise RecoveryDenied("未确认原回合未提交")
+    board = solo_board(frame)
+    if not board or board[0] != marker[2] or solo_board(cv2.imread(str(paths[0]))) != board:
+        raise RecoveryDenied("十三层单人行动槽、回合或首领血量不符")
+    return dict(saved, interrupted_at=stamp, solo_hp=board[1]), "solo_stop", marker
+
+
+def verify_solo(source, out_dir, info, display):
+    """Recheck both controls on two independent captures before returning control to combat."""
+    import cv2
+    import numpy as np
+
+    from scripts.ops import mirror_recovery as r
+
+    game = r.current_game_start()
+    if (not game or game > info["started_at"] or not r.managed_display.matches(display)
+            or r._previous_run(out_dir) != source or info["source"] != source.name or info.get("solo_stop") is not True
+            or info.get("floor") != 13 or info.get("attempt") != 1 or not 0 <= time.time()-info["interrupted_at"] <= 1800):
+        return False
+    expected = info["last_wave_turn"][2], info["solo_hp"]
+    previous = None
+    for i in (1, 2):
+        path = out_dir / f"recover_battle_{i}.png"
+        screen, rc = r.inspect_screen(display=display, save_path=path, quiet=False)
+        if rc or screen.get("saved_path") != str(path) or screen.get("scene") != "battle" or path.is_symlink():
+            return False
+        r.check_screen(screen)
+        if (screen.get("floor_hint") not in (None, 13) or screen.get("wave_hint") not in (None, "WAVE 1/1")
+                or not {"胜率", "伤害"} <= set(r._words(screen))):
+            return False
+        frame = cv2.imread(str(path))
+        if solo_board(frame) != expected or (previous is not None and np.array_equal(previous, frame)):
+            return False
+        previous = frame
+    return r.current_game_start() == game and r.managed_display.matches(display)

@@ -1370,7 +1370,7 @@ def detect_battle_columns_bgr(frame_bgr: np.ndarray | None, scale: float = 1.0) 
     if len(sp_indices) == 1 and (bar := _fielded_bar(frame_bgr)) and bar[0] == 1:
         width = bar[1]
         first = _LATTICE_CENTER_1440 - (width - 1) * _LATTICE_PITCH_1440 / 2
-        if width >= 3 and abs(first - selected[0][0]) < 1:
+        if width >= 2 and abs(first - selected[0][0]) < 1:
             centers = [first + i * _LATTICE_PITCH_1440 for i in range(width)]
             if all(frame_bgr[round(1110 * scale):round(1185 * scale),
                              round((x - 40) * scale):round((x + 40) * scale)].std() >= 38
@@ -3027,7 +3027,7 @@ def _unlit_battle_gear(frame: np.ndarray, scale: float) -> tuple[int, int] | Non
 def _compact_lit_gear(
     frame: np.ndarray | None, scale: float, *, opening_slots: int | None = None,
 ) -> tuple[int, int] | None:
-    """Locate a lit short bar. One/two slots require an explicit first-turn lineup."""
+    """Locate a short bar. A duo opening and a solo repeat occupy the same width."""
     if (frame is None or frame.ndim != 3 or scale < .5 or frame.shape[0] < 1408 * scale
             or frame.shape[1] < 2076 * scale or frame.shape[2] != 3):
         return None
@@ -3043,12 +3043,14 @@ def _compact_lit_gear(
     # both posts, a lit hub inside its orange ring and two separate labels.
     # The card's left edge on the archived two-action board is x=1558,
     # 77 px left of the three-action board. Never treat extra actions as owners.
-    for width in ((opening_slots,) if opening_slots is not None else (3, 4, 5)):
+    for width in ((opening_slots,) if opening_slots is not None else (3, 4, 5, 2)):
         x = 1534 + (width - 3) * 76
         if not .45 <= ink(x-31, 1091, x+31, 1151) <= .85:
             continue
         if (not .23 <= ink(x-86, 1028, x+94, 1208, orange=True) <= .52
                 or not all(.10 <= ink(x+127, y-26, x+225, y+26) <= .38 for y in (1090, 1170))):
+            continue
+        if width == 2 and opening_slots is None and _fielded_layout(frame) != [True, False]:
             continue
         bar = _fielded_bar(frame)
         if bar and bar[1] == width and (opening_slots is None or bar[0] == opening_slots):
