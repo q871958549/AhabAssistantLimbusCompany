@@ -6591,3 +6591,44 @@ def test_reload_exhaustion_and_retry_memory_end_with_one_dungeon(tmp_path, monke
     advisor.last_floor_retries = [[1,2,12]]
     advisor.reset()
     assert not advisor.exhausted_s1 and not advisor.last_floor_retries
+
+
+@pytest.mark.parametrize("case", ["ok", "title", "other", "crop", "conflict", "second", "wrong_wave",
+                                  "wrong_marker", "early", "not_extreme", "new_game", "modal"])
+def test_surviving_second_turn_uses_matching_independent_reads_without_retry(monkeypatch, tmp_path, case):
+    from PIL import Image
+
+    from module.expert import extreme_battle
+    from scripts.ops import inspect_screen
+
+    info = dict(mode="endless_15f", floor=9 if case == "early" else 10, started_at=100, modules_before=63,
+                last_scene="battle" if case == "not_extreme" else "extreme_battle",
+                last_wave_turn=[1, 1, 1 if case == "wrong_marker" else 2])
+    initial = dict(_live("battle"), wave_hint=None, floor_hint=None)
+    starts = iter((90, 91 if case == "new_game" else 90))
+    monkeypatch.setattr(recovery, "current_game_start", lambda: next(starts))
+    captures = []
+
+    def inspect(*, save_path, **kwargs):
+        Image.new("RGB", (2560, 1440)).save(save_path)
+        captures.append(save_path)
+        return dict(initial, saved_path=str(save_path), danger_flags=["modal"] if case == "modal" else [],
+                    ocr_items=[dict(text="3" if case == "conflict" else "2", cx=142, cy=146, score=.92)]), 0
+
+    def read(*args, **kwargs):
+        labels = ["ENEMY" if case == "title" else "WAVE", "1/2" if case == "wrong_wave" else "1/1", "TURN",
+                  "3" if case == "other" else "2"]
+        return [dict(text=w, score=.99 if i < 3 else .74) for i, w in enumerate(labels)]
+
+    monkeypatch.setattr(recovery, "inspect_screen", inspect)
+    monkeypatch.setattr(inspect_screen, "_run_ocr_on_image", read)
+    monkeypatch.setattr(extreme_battle, "_read_turn_digits", lambda crop:
+                        "3" if case == "crop" or (case == "second" and len(captures) > 1) else "2")
+    if case == "modal":
+        with pytest.raises(recovery.RecoveryDenied):
+            recovery.verify_surviving_battle(info, initial, tmp_path, ":2")
+        return
+    assert recovery.verify_surviving_battle(info, initial, tmp_path, ":2") == (case == "ok")
+    if case == "ok":
+        assert len(set(captures)) == 2 and info["verified_hud"] == ["WAVE 1/1", 2]
+        assert "pending_retry" not in info and info["last_wave_turn"] == [1, 1, 2]

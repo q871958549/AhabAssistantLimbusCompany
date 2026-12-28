@@ -3572,7 +3572,7 @@ def same_battle(info, screen, game_start):
     return screen.get("wave_hint") == f"WAVE {marker[0]}/{marker[1]}"
 
 
-def _battle_hud(path, *, pending_retry=False, allow_slide=False):
+def _battle_hud(path, *, pending_retry=False, allow_slide=False, same_turn_two=False):
     """The full-screen OCR can keep WAVE and TURN but drop the fraction between them."""
     from PIL import Image
 
@@ -3591,10 +3591,10 @@ def _battle_hud(path, *, pending_retry=False, allow_slide=False):
                     and re.fullmatch(r"[1-9][0-9]{0,2}", items[1].get("text", ""))
                     and all(.90 <= (item.get("score") or 0) <= 1 for item in items)):
                 return "SLIDE", int(items[1]["text"])
-            # On the F13 retry the full header recognized "2" at only 76%.
+            # F13 retry and F10 continuing turn read "2" at only 70-76%.
             # Require both upright digit crops to agree with the original
             # token. Never repair an unlabeled, competing or ENEMY reading.
-            if (pending_retry and len(items) == 4
+            if ((pending_retry or same_turn_two) and len(items) == 4
                     and [r.get("text") for r in items[:3]] == ["WAVE", "1/1", "TURN"]
                     and all(.90 <= (r.get("score") or 0) <= 1 for r in items[:3])
                     and items[3].get("text") == "2" and .70 <= (items[3].get("score") or 0) < .90):
@@ -3878,6 +3878,9 @@ def verify_surviving_battle(info, initial, out_dir, display):
         return False
     previous = seen_turn = None
     confirm_last = False
+    # A known second turn can use digit verification, never the retry's turn rollback.
+    same_two = (not pending and partial is None and marker == [1, 1, 2] and info.get("mode") == "endless_15f"
+                and info["last_scene"] == "extreme_battle" and 10 <= info["floor"] <= 15)
     for i in range(1, 8):
         # A full ENEMY animation can take five captures. One more read may
         # confirm an exact final-wave pair, never supply the first WAVE.
@@ -3889,11 +3892,17 @@ def verify_surviving_battle(info, initial, out_dir, display):
             return False
         check_screen(screen)
         options = {"pending_retry": True} if pending else ({"allow_slide": True} if partial is not None else {})
+        if same_two:
+            options["same_turn_two"] = True
         hud = _battle_hud(path, **options)
         if (not hud or screen["scene"] != "battle" or screen.get("floor_hint") not in (None, info["floor"])
                 or (seen_turn is not None and hud[1] != seen_turn)):
             return False
         seen_turn = hud[1]
+        if same_two and hud == ("WAVE 1/1", 2) and any(
+                t["text"] != "2" for view in (initial, screen) for t in _corner_items(view)
+                if t["cy"] >= 110 and t["cx"] >= 100):
+            return False
         if hud[0] == "SLIDE":
             if (partial is None or hud[1] != partial + 1 or screen.get("wave_hint") is not None
                     or not _matches_split_header(screen, hud)):
