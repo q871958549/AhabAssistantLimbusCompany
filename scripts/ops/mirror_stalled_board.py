@@ -49,7 +49,8 @@ def solo_board(frame):
         return None
     shot = Image.fromarray(frame[:, :, ::-1])
     values = []
-    for box in ((1556, 674, 1725, 729), (1552, 687, 1728, 720)):
+    # Keep the baseline inside both crops. A 33px strip dropped the leading digit at .996.
+    for box in ((1556, 674, 1725, 729), (1565, 678, 1709, 730)):
         tokens = _run_ocr_on_image(shot.crop(box), quiet=True)
         if (len(tokens) != 1 or not .98 <= tokens[0]["score"] <= 1
                 or not re.fullmatch(r"[1-9][0-9]{4}", tokens[0]["text"])):

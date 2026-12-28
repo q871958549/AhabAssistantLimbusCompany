@@ -6708,3 +6708,34 @@ def test_solo_second_action_needs_two_stalled_frames_and_two_live_boards(tmp_pat
         assert recovery.verify_short_board(source, target, info, ":2") == (fault == "ok")
         if fault == "ok":
             assert len(set(reads)) == 2
+
+
+@pytest.mark.parametrize("fault", ["ok", "short", "other", "weak", "extra"])
+def test_index_hp_needs_two_independent_views_with_baseline_margin(monkeypatch, fault):
+    import numpy as np
+
+    from module.expert import extreme_battle as battle
+    from scripts.ops import inspect_screen, mirror_stalled_board
+
+    monkeypatch.setattr(battle, "_fielded_layout", lambda f: [True, False])
+    monkeypatch.setattr(battle, "_is_ego_wheel_open", lambda f: (False, ""))
+    monkeypatch.setattr(battle, "_wheel_board_visible", lambda *a: True)
+    monkeypatch.setattr(battle, "_compact_lit_gear", lambda *a: (1458, 1121))
+    monkeypatch.setattr(battle, "_read_wave_turn", lambda *a: ("1/1", "8"))
+    monkeypatch.setattr(battle, "detect_battle_columns_bgr", lambda f: [dict(solo_chain=True)]*2)
+    sizes = []
+
+    def read(crop, quiet):
+        sizes.append(crop.size)
+        # With the baseline too close to the edge, the leading 4 was lost at .996.
+        if crop.height < 48:
+            return [dict(text="3690", score=.996)]
+        if len(sizes) == 1:
+            return [dict(text="43690", score=.997)]
+        number = {"short": "3690", "other": "43699"}.get(fault, "43690")
+        return [dict(text=number, score=.91 if fault == "weak" else .996)] * (2 if fault == "extra" else 1)
+
+    monkeypatch.setattr(inspect_screen, "_run_ocr_on_image", read)
+    result = mirror_stalled_board.solo_board(np.zeros((1440, 2560, 3), np.uint8))
+    assert result == ((8, 43690) if fault == "ok" else None)
+    assert len(set(sizes)) == 2
