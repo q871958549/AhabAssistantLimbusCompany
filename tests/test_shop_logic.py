@@ -8077,3 +8077,46 @@ def test_six_person_battle_order_keeps_dyehouse_skills_without_changing_roster(m
     assert shop._skill_sinner_indices() == [2, 7, 0, 3, 5]
     shop.sinner_team[7] = 0
     assert 7 not in shop._skill_sinner_indices()
+
+
+@pytest.mark.parametrize("fault", [
+    "clean", "weak_current", "weak_preview", "mismatch", "missing", "shift", "alias", "no_ledger",
+    "wrong_balance", "wrong_cost", "negative", "extra", "partial", "arrow", "narrow", "clipped", "weak_last",
+])
+def test_fifty_cost_upgrade_needs_stable_unpadded_fields(monkeypatch, fault):
+    """F1 115 → 65. The separator joined the balance. Black padding depressed both OCR scores."""
+    mod, _, _, clicks, actions, _ = _load_in_shop(monkeypatch)
+    first = Image.new("L", (2560, 1440), 15)
+    last = first if fault == "alias" else first.copy()
+    if fault == "shift":
+        last.putpixel((2040, 196), 85)
+    fields = ([(196, 49, 15, 53), (217, 49, 14, 53), (239, 49, 23, 53)],
+              [(314, 49, 25, 53), (345, 49, 24, 53)])
+    if fault == "narrow":
+        fields[0][0] = (202, 49, 15, 53)
+    if fault == "clipped":
+        fields[1][1] = (345, 49, 15, 53)
+    monkeypatch.setattr(mod, "_positive_upgrade_fields", lambda *args: None if fault == "partial" else fields)
+    monkeypatch.setattr(mod, "_token_over_upgrade_arrow", lambda *args: True)
+    tokens = {"negative": ["?", "115-", "-65"], "extra": ["?", "115-", "65", "1"],
+              "wrong_cost": ["?", "115-", "66"], "arrow": ["?", "115", "65", "1"]}.get(fault, ["?", "115-", "65"])
+    balance = {"wrong_balance": 116, "no_ledger": None}.get(fault, 115)
+    reads = []
+
+    def read(crop):
+        index = len(reads)
+        reads.append(crop.size)
+        if fault == "missing":
+            return SimpleNamespace(txts=None, scores=None)
+        expected = ("115", "65", "115", "65")[index]
+        if fault == "mismatch" and index == 2:
+            expected = "116"
+        weak = {"weak_current": 0, "weak_preview": 1, "weak_last": 3}.get(fault) == index
+        return SimpleNamespace(txts=[expected], scores=[.979 if weak else .999])
+
+    monkeypatch.setattr(mod.ocr, "run", read)
+    result = mod._compact_first_quote(first, last, balance, tokens, 2079, 2098)
+    assert result == ((115, 50) if fault == "clean" else (-1, None))
+    if fault == "clean":
+        assert reads == [(86, 90), (91, 114), (90, 94), (99, 118)]
+    assert not clicks and not actions

@@ -742,7 +742,7 @@ def _compact_first_quote(first: Image.Image, last: Image.Image, balance: int, am
     else:
         # A dash may be attached to the balance or a trailing 1 may cover the arrow.
         preview = amounts[2]
-        if not re.fullmatch(r"[1-9][0-9]", preview) or balance - int(preview) not in (70, 84, 100):
+        if not re.fullmatch(r"[1-9][0-9]", preview) or balance - int(preview) not in (50, 70, 84, 100):
             return reject
         if amounts != ["?", f"{balance}-", preview] and not (
                 amounts == ["?", str(balance), preview, "1"] and _token_over_upgrade_arrow(last, amounts, left, right)):
@@ -780,6 +780,12 @@ def _compact_first_quote(first: Image.Image, last: Image.Image, balance: int, am
         if not (80 <= end - start <= 84 and 63 <= span <= 68):
             return reject
         layout = ((5, 31, 13), (12, 26, 10))
+    elif cost == 50:
+        # F1 115 → 65. Keep the native backdrop around the dim, narrow pair of ones.
+        span = result[-1][0] + result[-1][2] - result[0][0]
+        if amounts != ["?", f"{balance}-", preview] or not (63 <= end - start <= 68 and 51 <= span <= 57):
+            return reject
+        layout = ((10, 30, 0), (12, 28, 0))
     elif 53 <= end - start <= 58:
         layout = ((12, 33, 15), (12, 26, 10))
     elif 63 <= end - start <= 68:
