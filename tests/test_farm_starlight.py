@@ -328,3 +328,51 @@ def test_farm_never_relaunches_after_losing_the_inspected_player(monkeypatch, tm
     monkeypatch.setattr(autoheal, "close_game", lambda _, *, expected: False)
     assert not farm.start_for_starlight(dict(phase="RUNNING"), DENIED)
     assert not calls
+
+
+@pytest.mark.parametrize("case", [
+    "verified", "enemy", "different_wave", "old_game", "owner", "danger", "stale", "wrong_floor",
+    "missing_anchor", "popup", "moved", "different_turn", "stopped", "missing_game", "low_modules",
+])
+def test_farm_missing_wave_requires_current_live_hud_pair(monkeypatch, case):
+    # F3: the full pass dropped 1/1 and merged TURN 3 with an animation.
+    # Only independent live header reads can establish the saved battle again.
+    now = time.time()
+    info = dict(mode="farm_hard", preset="value", team=2, floor=3, last_scene="battle",
+                last_wave_turn=[1, 1, 3], started_at=now-3000, interrupted_at=now-180, modules_before=64)
+    screen = dict(source="live_display", display=":2", display_alive=True, scene="battle", wave_hint=None,
+                  processes=dict(ops_runners=[], limbus=[{}]), danger_flags=[],
+                  ocr_items=[dict(text=k) for k in ("WAVE", "TURN", "32", "胜率", "伤害")])
+    if case == "different_wave":
+        screen["wave_hint"] = "WAVE 1/2"
+    if case == "owner":
+        screen["processes"]["ops_runners"].append({"pid": 123})
+    if case == "danger":
+        screen["danger_flags"].append("unknown")
+    if case == "wrong_floor":
+        screen["floor_hint"] = 4
+    if case == "popup":
+        screen["ocr_items"].append(dict(text="是否确认"))
+    if case == "missing_anchor":
+        info["last_wave_turn"] = None
+    if case == "stale":
+        info["interrupted_at"] = now-1900
+    if case == "low_modules":
+        info["modules_before"] = 19
+    start = None if case == "missing_game" else now-3500
+    monkeypatch.setattr(farm.recovery, "current_game_start", lambda: now-5 if case == "old_game" else start)
+    monkeypatch.setattr(farm, "still_authorized", lambda stamp: stamp == 111 and case != "stopped")
+    monkeypatch.setattr(farm.managed_display, "active", lambda: ":2")
+    def verify(candidate, initial, out_dir, display):
+        assert candidate is not info and initial is screen and display == ":2" and out_dir.is_dir()
+        candidate["verified_hud"] = ["WAVE 1/1", 4 if case == "different_turn" else 3]
+        return case != "enemy"
+    monkeypatch.setattr(farm.recovery, "verify_surviving_battle", verify)
+    if case == "moved":
+        monkeypatch.setattr(farm.managed_display, "active", lambda: ":3")
+    try:
+        ready = farm._farm_battle_ready(info, screen, 111)
+    except farm.recovery.RecoveryDenied:
+        ready = False
+    assert ready is (case == "verified")
+    assert "verified_hud" not in info
