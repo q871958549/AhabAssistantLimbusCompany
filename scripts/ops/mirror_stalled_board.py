@@ -50,14 +50,18 @@ def solo_board(frame):
     shot = Image.fromarray(frame[:, :, ::-1])
     values = []
     # Keep the baseline inside both crops. A 33px strip dropped the leading digit at .996.
-    for box in ((1556, 674, 1725, 729), (1565, 678, 1709, 730)):
+    for box in ((1556, 674, 1725, 729), (1565, 678, 1709, 730), (1580, 678, 1670, 728)):
         tokens = _run_ocr_on_image(shot.crop(box), quiet=True)
+        # Only a missing detection may use a third view. Never outvote a conflicting token.
+        if not tokens:
+            continue
         if (len(tokens) != 1 or not .98 <= tokens[0]["score"] <= 1
                 or not re.fullmatch(r"[1-9][0-9]{4}", tokens[0]["text"])):
             return None
         values.append(int(tokens[0]["text"]))
-    if values[0] == values[1]:
-        return int(turn), values[0]
+        if len(values) == 2:
+            return (int(turn), values[0]) if values[0] == values[1] else None
+    return None
 
 
 def solo_stop(source, saved, beat, packet, shot, frame, pack):
@@ -95,6 +99,32 @@ def solo_stop(source, saved, beat, packet, shot, frame, pack):
     return dict(saved, interrupted_at=stamp, solo_hp=board[1]), "solo_stop", marker
 
 
+def solo_source(source, out_dir, info):
+    """One denied read with the same original board may separate the two runs."""
+    import cv2
+
+    from scripts.ops.mirror_recovery import _previous_run
+    from scripts.ops.mirror_state import read_json
+
+    prior = _previous_run(out_dir)
+    if (source.is_symlink() or source.parent != out_dir.parent or source.name != info["source"]
+            or not prior or prior.is_symlink()):
+        return False
+    if prior == source:
+        return True
+    files = {"recover_battle_1.png", "cycle_summary.json", "cycle_review.json", "review-case.json"}
+    if _previous_run(prior) != source or any(p.is_symlink() or p.name not in files for p in prior.iterdir()):
+        return False
+    page, record = prior / "recover_battle_1.png", prior / "cycle_summary.json"
+    denied = read_json(record)
+    return (set(denied) == {"mode", "team", "outcome", "timestamp", "error_detail"}
+            and denied["outcome"] == "recovery_denied" and denied["team"] == info["team"] == 3
+            and denied["mode"] == info["mode"] == "endless_15f"
+            and denied["error_detail"] == "未核实原战斗与行动槽，保留现场"
+            and page.is_file() and info["interrupted_at"] < page.stat().st_mtime <= record.stat().st_mtime <= time.time()
+            and solo_board(cv2.imread(str(page))) == (info["last_wave_turn"][2], info["solo_hp"]))
+
+
 def verify_solo(source, out_dir, info, display):
     """Recheck both controls on two independent captures before returning control to combat."""
     import cv2
@@ -104,8 +134,8 @@ def verify_solo(source, out_dir, info, display):
 
     game = r.current_game_start()
     if (not game or game > info["started_at"] or not r.managed_display.matches(display)
-            or r._previous_run(out_dir) != source or info["source"] != source.name or info.get("solo_stop") is not True
-            or info.get("floor") != 13 or info.get("attempt") != 1 or not 0 <= time.time()-info["interrupted_at"] <= 1800):
+            or info.get("solo_stop") is not True or info.get("floor") != 13 or info.get("attempt") != 1
+            or not 0 <= time.time()-info["interrupted_at"] <= 1800 or not solo_source(source, out_dir, info)):
         return False
     expected = info["last_wave_turn"][2], info["solo_hp"]
     previous = None

@@ -6710,7 +6710,7 @@ def test_solo_second_action_needs_two_stalled_frames_and_two_live_boards(tmp_pat
             assert len(set(reads)) == 2
 
 
-@pytest.mark.parametrize("fault", ["ok", "short", "other", "weak", "extra"])
+@pytest.mark.parametrize("fault", ["ok", "short", "other", "weak", "extra", "empty", "twice"])
 def test_index_hp_needs_two_independent_views_with_baseline_margin(monkeypatch, fault):
     import numpy as np
 
@@ -6728,6 +6728,8 @@ def test_index_hp_needs_two_independent_views_with_baseline_margin(monkeypatch, 
     def read(crop, quiet):
         sizes.append(crop.size)
         # With the baseline too close to the edge, the leading 4 was lost at .996.
+        if (fault == "empty" and len(sizes) == 1) or fault == "twice":
+            return []
         if crop.height < 48:
             return [dict(text="3690", score=.996)]
         if len(sizes) == 1:
@@ -6737,5 +6739,37 @@ def test_index_hp_needs_two_independent_views_with_baseline_margin(monkeypatch, 
 
     monkeypatch.setattr(inspect_screen, "_run_ocr_on_image", read)
     result = mirror_stalled_board.solo_board(np.zeros((1440, 2560, 3), np.uint8))
-    assert result == ((8, 43690) if fault == "ok" else None)
-    assert len(set(sizes)) == 2
+    assert result == ((8, 43690) if fault in ("ok", "empty") else None)
+    assert len(set(sizes)) == (3 if fault in ("empty", "twice") else 2)
+
+
+@pytest.mark.parametrize("fault", ["ok", "extra", "payment", "other", "earlier", "wrong_hp", "interloper"])
+def test_solo_can_only_cross_a_single_unacted_read_failure(monkeypatch, tmp_path, fault):
+    import os
+    import time
+
+    import cv2
+    import numpy as np
+
+    from scripts.ops import mirror_stalled_board as board
+
+    source, prior, target = [tmp_path / ("run_20261228_" + s) for s in ("140419", "150331", "150833")]
+    for folder in (source, prior, target):
+        folder.mkdir()
+    now = time.time()
+    info = dict(source=source.name, team=3, mode="endless_15f", floor=13, solo_hp=43690,
+                last_wave_turn=[1, 1, 8], interrupted_at=now-360)
+    shot = prior / "recover_battle_1.png"
+    cv2.imwrite(str(shot), np.zeros((8, 8, 3), np.uint8))
+    os.utime(shot, (now-400,)*2 if fault == "earlier" else (now-10,)*2)
+    summary = dict(mode="endless_15f", team=3, outcome="recovery_denied", timestamp="2026-12-28 15:03:39",
+                   error_detail="other" if fault == "other" else "未核实原战斗与行动槽，保留现场")
+    if fault == "payment":
+        summary["modules_after"] = 58
+    write_json(prior / "cycle_summary.json", summary)
+    if fault == "extra":
+        write_json(prior / "recovery.json", info)
+    if fault == "interloper":
+        (tmp_path / "run_20261228_150101").mkdir()
+    monkeypatch.setattr(board, "solo_board", lambda f: (8, 43691 if fault == "wrong_hp" else 43690))
+    assert board.solo_source(source, target, info) == (fault == "ok")
