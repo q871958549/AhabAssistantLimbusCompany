@@ -32,6 +32,7 @@ def crab_board(frame, *, targeting):
 
 def solo_board(frame):
     """Read the live Index board. A second action must never imply a second survivor."""
+    import cv2
     from PIL import Image
 
     from module.expert import extreme_battle as battle
@@ -47,11 +48,13 @@ def solo_board(frame):
     cols = battle.detect_battle_columns_bgr(frame)
     if len(cols) != 2 or not all(col.get("solo_chain") for col in cols):
         return None
-    shot = Image.fromarray(frame[:, :, ::-1])
     values = []
     # Keep the baseline inside both crops. A 33px strip dropped the leading digit at .996.
-    for box in ((1556, 674, 1725, 729), (1565, 678, 1709, 730), (1580, 678, 1670, 728)):
-        tokens = _run_ocr_on_image(shot.crop(box), quiet=True)
+    for x, y, right, bottom in ((1585, 690, 1666, 730), (1590, 691, 1662, 731), (1565, 678, 1709, 730)):
+        # The small red digits blur into the animated bar in an RGB detection pass.
+        red = frame[y:bottom, x:right, 2]
+        enlarged = cv2.resize(red, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
+        tokens = _run_ocr_on_image(Image.fromarray(enlarged).convert("RGB"), quiet=True)
         # Only a missing detection may use a third view. Never outvote a conflicting token.
         if not tokens:
             continue

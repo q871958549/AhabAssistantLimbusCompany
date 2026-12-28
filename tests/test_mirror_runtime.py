@@ -6732,13 +6732,16 @@ def test_index_hp_needs_two_independent_views_with_baseline_margin(monkeypatch, 
             return []
         if crop.height < 48:
             return [dict(text="3690", score=.996)]
+        if crop.height < 3*40 or crop.convert("RGB").getpixel((5, 5)) != (184, 184, 184):
+            return [dict(text="06955", score=.56)]
         if len(sizes) == 1:
             return [dict(text="43690", score=.997)]
         number = {"short": "3690", "other": "43699"}.get(fault, "43690")
         return [dict(text=number, score=.91 if fault == "weak" else .996)] * (2 if fault == "extra" else 1)
 
     monkeypatch.setattr(inspect_screen, "_run_ocr_on_image", read)
-    result = mirror_stalled_board.solo_board(np.zeros((1440, 2560, 3), np.uint8))
+    frame = np.full((1440, 2560, 3), (52, 74, 184), np.uint8)
+    result = mirror_stalled_board.solo_board(frame)
     assert result == ((8, 43690) if fault in ("ok", "empty") else None)
     assert len(set(sizes)) == (3 if fault in ("empty", "twice") else 2)
 
