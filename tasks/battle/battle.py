@@ -39,6 +39,7 @@ class Battle:
         self.identify_keyword_turn = True
         self.mouse_click_rate = False
         self._mirror_gear_sent = False
+        self._mirror_winrate_attempted = False
         self.INIT_CHANCE = 16
         self.running = True  # 用于外部打断战斗逻辑执行
         self.defense_all_time = False
@@ -305,7 +306,7 @@ class Battle:
 
     def _retry_mirror_winrate(self, original, *, marker: tuple[str, str] | None = None):
         """A mouse fallback belongs to this assignment only, not to the next turn."""
-        if not original or auto.take_screenshot(gray=False) is None:
+        if self._mirror_gear_sent or not original or auto.take_screenshot(gray=False) is None:
             return
         scale = cfg.set_win_size / 1440
 
@@ -323,7 +324,8 @@ class Battle:
         if not (pos := current_card()):
             return
         lit = self._mirror_gear_lit(pos)
-        if lit is False:
+        if lit is False and not self._mirror_winrate_attempted:
+            self._mirror_winrate_attempted = True
             auto.mouse_click(round(pos[0] + 50 * scale), round(pos[1] - 50 * scale))
             sleep(.25)
             if auto.take_screenshot(gray=False) is None or not (pos := current_card()):
@@ -451,6 +453,7 @@ class Battle:
         guard_selection = turn_budget is not None and not infinite_battle and opening_action is None
         submitted_marker = None
         checked_doll = False
+        rechecked_winrate = False
         submitted_number = ""
         repeats = 0
         repeat_since = None
@@ -808,21 +811,27 @@ class Battle:
                         # Bound a continuously visible selection with the normal
                         # recovery deadline. Never extend it by sending more keys.
                         turn_budget.check(max(repeat_since, start_time), 60, now)
-                        if (repeats >= 3 and not self._mirror_gear_sent and marker
+                        # A delayed check may see a newly lit gear. Checking alone does not submit it.
+                        if (repeats >= 3 and not rechecked_winrate and not self._mirror_gear_sent and marker
                                 and marker == submitted_marker and (card := self._mirror_winrate_card())):
-                            self._mirror_gear_sent = True
+                            rechecked_winrate = True
                             self._retry_mirror_winrate(card, marker=marker)
-                        if (repeats >= 4 and not checked_doll and marker == submitted_marker == ("1/1", "3")
-                                and cfg.set_win_size == 1440):
+                        elif (repeats >= 4 and not checked_doll and not self._mirror_gear_sent
+                                and marker == submitted_marker == ("1/1", "3") and cfg.set_win_size == 1440):
                             from tasks.battle.stalled_doll import try_doll_turn
 
                             checked_doll = True
-                            if try_doll_turn(marker):
+                            proof = getattr(turn_budget, "damage_fallback", {})
+                            if try_doll_turn(marker, evidence=proof):
                                 self._mirror_gear_sent = True
-                                log.info("木偶三回合已确认亮起并提交，等待新回合")
+                                log.info("木偶三回合已检测到亮起并发送启动输入，等待回合核验")
+                            if proof.get("damage_input") in ("sent", "unconfirmed"):
+                                rechecked_winrate = True
                         sleep(.4)
                         continue
                 if is_new_turn:
+                    rechecked_winrate = False
+                    self._mirror_winrate_attempted = False
                     battle_turn += 1
                     animation_frames = 0
                     submitted_marker = marker

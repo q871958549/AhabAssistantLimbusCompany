@@ -15,6 +15,7 @@ import logging
 import os
 import time
 from collections import deque
+from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -197,6 +198,7 @@ class BattleTimeBudget:
     _event_clock: tuple[tuple[int, int, int], float] | None = None
     after_battle_event: tuple[int, int, int] | None = None
     event_first_turn: tuple[int, int, int] | None = None
+    damage_fallback: dict[str, Any] = field(default_factory=dict)
 
     def expect_event_return(self, previous: BattleTimeBudget, finished: float) -> None:
         """Keep an untrusted clock hint until this dispatch reads its first HUD."""
@@ -256,6 +258,7 @@ class BattleTimeBudget:
         raw = self.recent_markers[-1] if self.recent_markers else None
         return {
             "last_wave_turn": self.last_marker,
+            **({"damage_fallback": deepcopy(self.damage_fallback)} if self.damage_fallback else {}),
             **({"after_battle_event": list(self.after_battle_event), "event_first_turn": list(self.event_first_turn)}
                if self.after_battle_event and self.event_first_turn else {}),
             **({"unconfirmed_wave_turn": raw} if raw and raw != self.last_marker else {}),

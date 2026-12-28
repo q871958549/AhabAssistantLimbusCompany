@@ -73,6 +73,36 @@ def turn_evidence(path: Path) -> dict[int, dict]:
     return counts
 
 
+def _damage_fallback_note(event: dict) -> str:
+    """Describe a stalled assignment only while the same marker is still on screen."""
+    proof = event.get("damage_fallback")
+    marker = event.get("last_wave_turn")
+    if (not isinstance(proof, dict) or event.get("stalled") is not True or event.get("exit_scene")
+            or event.get("battle_restarts") != 0 or event.get("deadline_reached") is not True
+            or not valid_marker(marker) or list(marker) != [1, 1, 3] or event.get("unconfirmed_wave_turn")
+            or not valid_marker(proof.get("marker")) or list(proof["marker"]) != list(marker)
+            or proof.get("before") != ["empty", "empty"] or type(event.get("floor")) is not int
+            or not 1 <= event["floor"] <= 15):
+        return ""
+    damage, start = proof.get("damage_input"), proof.get("start_input")
+    ready, after = proof.get("ready"), proof.get("after")
+    prefix = f"第 {event['floor']} 层第 3 回合伤害选牌，"
+    if ready is False and start == "not_attempted":
+        if damage == "unconfirmed" and after == []:
+            return prefix + "伤害输入未确认，未尝试启动。"
+        if damage == "sent" and after in (["hover_empty"], ["lit", "hover_empty"]):
+            return prefix + "伤害按钮高亮，复核帧齿轮未亮，未尝试启动。"
+        if (damage == "sent" and isinstance(after, list) and 1 <= len(after) <= 2
+                and all(s in ("missing", "unknown", "empty", "lit") for s in after)):
+            return prefix + "已发送伤害输入，未确认启动齿轮亮起且盘面一致，未尝试启动。"
+    if ready is True and after == ["lit", "lit"] and damage == "sent":
+        if start == "sent":
+            return prefix + "两帧确认齿轮亮起，已发送启动输入，未确认回合推进。"
+        if start == "unconfirmed":
+            return prefix + "两帧确认齿轮亮起，启动输入未确认。"
+    return ""
+
+
 def _slow_battle(event: dict, notes: list[str]) -> dict:
     result = {k: event.get(k) for k in ("floor", "elapsed_sec", "verified_advances", "interrupted_by")}
     # Older summaries called the heartbeat delta "turn_advances".
@@ -302,6 +332,8 @@ def analyze(summary: dict, decisions: list[dict], *, settlement: dict | None = N
         notes.append(
             f"核查战斗停滞和重试，先检查第 {slow.get('floor') or summary.get('max_floor')} 层的末次回合及选牌。"
         )
+    if events and (assignment := _damage_fallback_note(events[-1])):
+        notes.append(assignment)
     if failed_packs:
         floors = "、".join(map(str, failed_packs))
         notes.append(f"第 {floors} 层选包后未确认离开，复核落点，避免重复刷新。")

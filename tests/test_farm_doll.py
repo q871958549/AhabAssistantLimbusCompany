@@ -131,3 +131,128 @@ def test_doll_turn_keeps_all_seven_portraits_and_speed_values():
     changed = frame.copy()
     changed[1290:1340, 1022:1080] = 0
     assert not same_board(frame, changed, assigned=True)
+
+
+@pytest.mark.parametrize("case", ["lit", "empty", "unknown", "lost", "blocked", "changed", "no_start", "stale"])
+def test_alternate_input_evidence_never_advances_the_clock(case):
+    from module.expert.progress_watchdog import BattleTimeBudget
+    from tasks.battle.stalled_doll import select_damage
+
+    budget = BattleTimeBudget(100.)
+    budget.observe("1/1", "3", 101., visible=7)
+    before = budget.evidence(103.)
+    assert "damage_fallback" not in before
+    frames = iter(np.full((3, 3), i) for i in range(4))
+    states = ["empty", "empty", "lit", "lit"]
+    if case in ("empty", "unknown"):
+        states[2] = case
+    if case == "lost":
+        states[3] = "empty"
+    if case == "stale":
+        states[0] = "unknown"
+
+    def match(a, b, *, assigned):
+        return not (case == "changed" and a[0, 0] == 1 and assigned)
+
+    def click(x, y):
+        return not ((x == 2021 and case == "blocked") or (x == 1834 and case == "no_start"))
+
+    sent = select_damage(lambda: next(frames), lambda f: states[int(f[0, 0])], match, click,
+                         marker=("1/1", "3"), evidence=budget.damage_fallback)
+    assert sent is (case == "lit")
+    after = budget.evidence(103.)
+    proof = after.pop("damage_fallback")
+    assert after == before
+    assert proof["damage_input"] == ("not_attempted" if case == "stale" else
+                                     "unconfirmed" if case == "blocked" else "sent")
+    assert proof["start_input"] == ("sent" if case == "lit" else
+                                    "unconfirmed" if case == "no_start" else "not_attempted")
+    assert proof["ready"] is (case in ("lit", "no_start"))
+    assert proof["marker"] == [1, 1, 3]
+    if case in ("empty", "unknown", "lost"):
+        assert proof["after"] == (["lit", "empty"] if case == "lost" else [case])
+    budget.damage_fallback.clear()
+    assert proof["marker"] == [1, 1, 3]
+
+
+@pytest.mark.parametrize(("case", "message"), [
+    ("no_receipt", ""), ("advanced", ""), ("changed", ""), ("mismatch", ""), ("not_stalled", ""),
+    ("unconfirmed", ""), ("tuple", "已发送启动输入，未确认回合推进"),
+    ("hover", "伤害按钮高亮，复核帧齿轮未亮"), ("uncertain", "伤害输入未确认"), ("unlit", "未确认启动齿轮亮起"), ("missing", "未确认启动齿轮亮起"),
+    ("not_sent", "启动输入未确认"), ("sent", "已发送启动输入，未确认回合推进"),
+])
+def test_report_only_describes_confirmed_alternate_stages(case, message):
+    from scripts.ops.mirror_report import analyze
+
+    trace = dict(marker=[1, 1, 3], before=["empty", "empty"], damage_input="sent",
+                 after=["lit", "lit"], ready=True, start_input="sent")
+    event = dict(floor=3, stalled=True, last_wave_turn=[1, 1, 3], deadline_reached=True, elapsed_sec=65.,
+                 battle_restarts=0, damage_fallback=trace)
+    if case == "unconfirmed":
+        event["unconfirmed_wave_turn"] = [1, 1, 4]
+    if case == "tuple":
+        event["last_wave_turn"] = (1, 1, 3)
+    if case == "no_receipt":
+        event.pop("damage_fallback")
+    if case == "advanced":
+        event["last_wave_turn"] = [1, 1, 4]
+    if case == "changed":
+        trace["before"] = ["empty", "unknown"]
+    if case == "mismatch":
+        trace["after"] = ["lit", "unknown"]
+    if case == "not_stalled":
+        event["stalled"] = False
+    if case == "uncertain":
+        trace.update(damage_input="unconfirmed", after=[], ready=False, start_input="not_attempted")
+    if case in ("missing", "unlit"):
+        trace.update(after=["missing" if case == "missing" else "empty"], ready=False, start_input="not_attempted")
+    if case == "hover":
+        trace.update(after=["hover_empty"], ready=False, start_input="not_attempted")
+    if case == "not_sent":
+        trace.update(start_input="unconfirmed")
+    review = analyze(dict(mode="farm_hard", max_floor=3, battle_events=[event]), [])["review"]
+    specific = [line for line in review if "伤害选牌" in line]
+    if message:
+        assert len(specific) == 1 and message in specific[0]
+    else:
+        assert not specific
+
+
+@pytest.mark.parametrize(("case", "expected"), [
+    ("hover", "hover_empty"), ("normal", "empty"), ("extra", "unknown"), ("inverted", "unknown"),
+    ("no_triangle", "unknown"), ("no_red", "unknown"), ("shifted", "unknown"), ("hover_lit", "lit"),
+    ("no_hub", "unknown"), ("lit_text_only", "unknown"), ("wrong_name", "unknown"),
+])
+def test_doll_damage_arrow_needs_matching_hover_and_independent_hub(monkeypatch, case, expected):
+    from module.expert import extreme_battle as battle
+    from module.expert import screen_state
+    from tasks.battle.stalled_doll import controls
+
+    frame = np.zeros((1440, 2560, 3), dtype=np.uint8)
+    red = (20, 28, 210)
+    if case not in ("normal", "no_red", "lit_text_only"):
+        frame[1140:1190, 2020:2100] = red
+    if case not in ("normal", "no_triangle", "lit_text_only"):
+        frame[1161:1170, 2062:2098] = (180, 225, 253)
+    if case in ("hover_lit", "lit_text_only"):
+        frame[1028:1087, 1745:1923] = (36, 112, 223)
+        frame[1092:1127, 1809:1859] = (96, 176, 237)
+    elif case != "no_hub":
+        frame[1092:1117, 1809:1859] = (120, 120, 250)
+    label = {"normal": "伤害", "inverted": "伤害 ▽", "extra": "伤害 △ 1"}.get(case, "伤害 △")
+    labels = iter(["胜率", label, "未知" if case == "wrong_name" else "因而无人哭泣"])
+    monkeypatch.setattr(battle, "count_fielded_portraits", lambda _: 7)
+    monkeypatch.setattr(battle, "_read_wave_turn", lambda _: ("1/1", "3"))
+    monkeypatch.setattr(battle, "_default_ocr_text", lambda _: next(labels))
+    gear = (1812, 1096) if case == "shifted" else (1830, 1096)
+    monkeypatch.setattr(screen_state, "_match_template_presence", lambda *a, **k: (True, .98, gear))
+    assert controls(frame) == expected
+
+
+def test_doll_damage_hover_on_arrival_is_not_a_fresh_empty_board():
+    from tasks.battle.stalled_doll import select_damage
+
+    proof = {}
+    assert not select_damage(lambda: np.zeros((2, 2)), lambda _: "hover_empty", lambda *a, **kw: True,
+                             lambda *a: pytest.fail("repeat input"), marker=("1/1", "3"), evidence=proof)
+    assert proof["before"] == ["hover_empty"] and proof["damage_input"] == "not_attempted"

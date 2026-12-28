@@ -1036,12 +1036,28 @@ def test_inactive_bar_verifies_both_gold_posts_when_portraits_look_like_four_slo
     assert eb.count_fielded_portraits(f) is None
 
 
-@pytest.mark.parametrize("case", ["delay", "flicker", "lost_key", "no_card", "daily", "next", "new_wave", "retry", "gear_sent", "fast", "timeout", "no_turn"])
+@pytest.mark.parametrize("case", ["delay", "flicker", "lost_key", "no_card", "daily", "next", "new_wave", "retry", "gear_sent", "fast", "timeout", "no_turn",
+                                  "doll", "doll_sent", "doll_delayed", "doll_next"])
 def test_ordinary_mirror_pending_board_is_not_another_keyboard_assignment(monkeypatch, case):
     from module.expert.progress_watchdog import BattleTimeBudget
 
-    board = ("1/2", "3")
+    board = ("1/1", "3") if case.startswith("doll") else ("1/2", "3")
     views = [board, board, board]
+    alternatives = []
+    if case.startswith("doll"):
+        from tasks.battle import stalled_doll
+
+        def choose(marker, **kwargs):
+            alternatives.append(marker)
+            if "evidence" in kwargs:
+                kwargs["evidence"].update(damage_input="sent", start_input="not_attempted")
+            return False
+
+        monkeypatch.setattr(battle_mod.cfg, "set_win_size", 1440)
+        monkeypatch.setattr(stalled_doll, "try_doll_turn", choose)
+        views += [board] * 4
+        if case == "doll_next":
+            views += [("1/1", "4")] * 5
     if case == "flicker":
         views = [board, None, board, board]
     if case in {"lost_key", "no_card", "gear_sent"}:
@@ -1090,12 +1106,17 @@ def test_ordinary_mirror_pending_board_is_not_another_keyboard_assignment(monkey
     def submit(**kwargs):
         assert kwargs.get("mirror_marker") == (None if case in {"daily", "no_turn"} else views[position])
         operations.append(position)
-        if case == "gear_sent":
+        if case in {"gear_sent", "doll_sent"}:
             ctrl._mirror_gear_sent = True
 
     monkeypatch.setattr(ctrl, "_battle_operation", submit)
     monkeypatch.setattr(ctrl, "_mirror_winrate_card", lambda: None if case == "no_card" else (1953, 1127))
-    monkeypatch.setattr(ctrl, "_retry_mirror_winrate", lambda *a, **kw: repairs.append(position))
+    def repair(*a, **kw):
+        repairs.append(position)
+        if case == "doll_delayed":
+            ctrl._mirror_gear_sent = True
+
+    monkeypatch.setattr(ctrl, "_retry_mirror_winrate", repair)
     monkeypatch.setattr(eb, "_read_wave_turn", lambda *_: views[position])
     if case == "timeout":
         from module.expert.progress_watchdog import BattleDeadlineReached
@@ -1106,6 +1127,14 @@ def test_ordinary_mirror_pending_board_is_not_another_keyboard_assignment(monkey
         assert budget.expired and operations == [0] and callbacks == [1] and repairs == [3]
         return
     ctrl.fight(turn_budget=None if case == "daily" else budget, on_turn_progress=lambda n, *_: callbacks.append(n))
+    if case.startswith("doll"):
+        assert operations == ([0, 7] if case == "doll_next" else [0])
+        assert callbacks == ([1, 2] if case == "doll_next" else [1])
+        assert repairs == ([] if case == "doll_sent" else [3, 10] if case == "doll_next" else [3])
+        assert alternatives == ([board] if case in ("doll", "doll_next") else [])
+        assert budget.advances == int(case == "doll_next")
+        assert bool(budget.evidence(budget.started).get("damage_fallback")) == bool(alternatives)
+        return
     expected = {"daily": [0, 1, 2], "next": [0, 4], "new_wave": [0, 4], "retry": [0, 2], "fast": [0, 3]}
     assert operations == expected.get(case, [0])
     assert repairs == ([3] if case == "lost_key" else [])
@@ -1207,3 +1236,26 @@ def test_mirror_enemy_overlay_only_vetoes_duplicates(monkeypatch, views, expecte
     assert inputs == callbacks == expected
     assert not repairs and budget.advances == advances
     assert all(v[0] and v[1] for v in budget.recent_markers)
+
+
+@pytest.mark.parametrize("second", [True, False, None])
+def test_winrate_recheck_only_starts_a_newly_lit_gear(monkeypatch, second):
+    clicks = []
+    marker = ("1/1", "3")
+    card = (1953, 1127)
+    ctrl = Battle()
+    fake = SimpleNamespace(screenshot=np.zeros((90, 160, 3), dtype=np.uint8),
+                           take_screenshot=lambda **kw: True, mouse_click=lambda *pos: clicks.append(pos))
+    monkeypatch.setattr(battle_mod, "auto", fake)
+    monkeypatch.setattr(battle_mod, "sleep", lambda *_: None)
+    monkeypatch.setattr(battle_mod.cfg, "set_win_size", 1440)
+    monkeypatch.setattr(eb, "_read_wave_turn", lambda *_: marker)
+    monkeypatch.setattr(ctrl, "_mirror_winrate_card", lambda: card)
+    monkeypatch.setattr(ctrl, "_mirror_gear_lit", lambda _: False)
+    ctrl._retry_mirror_winrate(card, marker=marker)
+    assert not ctrl._mirror_gear_sent
+    monkeypatch.setattr(ctrl, "_mirror_gear_lit", lambda _: second)
+    ctrl._retry_mirror_winrate(card, marker=marker)
+    ctrl._retry_mirror_winrate(card, marker=marker)
+    assert clicks == [(2003, 1077)] + ([(1834, 1117)] if second is True else [])
+    assert ctrl._mirror_gear_sent is (second is True)
