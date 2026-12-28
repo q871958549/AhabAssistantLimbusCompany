@@ -127,6 +127,10 @@ def boss_cutoff_budget(summary: dict) -> float | None:
 
 def carried_budget(resume, saved):
     """Only after the normal same-game, same-fight verification. A map landing is a new fight."""
+    if (resume and saved and resume.get("crab_six") is True and resume.get("resumed_scene") == "battle"
+            and resume.get("floor") == saved.get("max_floor") == 15 and saved.get("outcome") == "stuck_repeated_battle"
+            and resume.get("last_wave_turn") == saved["battle_events"][-1]["last_wave_turn"]):
+        return saved["battle_events"][-1]["hard_limit_remaining_sec"]
     if (not resume or not saved or resume.get("resumed_scene") != "battle"
             or resume.get("last_scene") != "extreme_battle" or resume.get("cycle_playback") is not True
             or not resume.get("floor") == saved.get("max_floor") in (14, 15)

@@ -319,6 +319,9 @@ def _stalled_battle_interruption(source, s, h):
     prior = s.get("recovery") or {}
     first, second = events[-2:]
     marker = first.get("last_wave_turn")
+    if floor == 15 and prior.get("boss_map"):
+        from scripts.ops.mirror_stalled_board import final_crab_stop
+        return final_crab_stop(source, s, h, packet, shot, frame)
     if floor == 13:
         from scripts.ops.mirror_stalled_board import solo_stop
 
@@ -812,7 +815,7 @@ def _checkpoint_from(source, mode, team, preset, s, h):
         raise RecoveryDenied("原店与接续卡包不符")
     if not pack and event_stop and floor == 2 and mode == "endless_15f" and count == 1:
         pack = _resumed_event_pack(source, s, h, prior)
-    if panel == "aim_stop":
+    if panel in ("aim_stop", "crab_six"):
         pack = prior["confirmed_pack"]
     if panel == "solo_stop":
         shop["solo_hp"] = s["solo_hp"]
@@ -1473,9 +1476,10 @@ def pending_sapling_ready(info, display, *, initial=None):
 
 
 def verify_short_board(source, out_dir, info, display):
+    from scripts.ops.mirror_stalled_board import verify_final_crab, verify_solo
+    if info.get("crab_six"):
+        return verify_final_crab(source, out_dir, info, display)
     if info.get("solo_stop"):
-        from scripts.ops.mirror_stalled_board import verify_solo
-
         return verify_solo(source, out_dir, info, display)
     return verify_crab_board(source, out_dir, info, display)
 

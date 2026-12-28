@@ -3041,9 +3041,8 @@ def _compact_lit_gear(
 
     # The stack shifts by 76 px per action, including repeat slots. Require
     # both posts, a lit hub inside its orange ring and two separate labels.
-    # The card's left edge on the archived two-action board is x=1558,
-    # 77 px left of the three-action board. Never treat extra actions as owners.
-    for width in ((opening_slots,) if opening_slots is not None else (3, 4, 5, 2)):
+    # A four-person six-action row moves the gear to 1762. Keep other six-slot layouts unchanged.
+    for width in ((opening_slots,) if opening_slots is not None else (3, 4, 5, 2, 6)):
         x = 1534 + (width - 3) * 76
         if not .45 <= ink(x-31, 1091, x+31, 1151) <= .85:
             continue
@@ -3053,7 +3052,8 @@ def _compact_lit_gear(
         if width == 2 and opening_slots is None and _fielded_layout(frame) != [True, False]:
             continue
         bar = _fielded_bar(frame)
-        if bar and bar[1] == width and (opening_slots is None or bar[0] == opening_slots):
+        if (bar and bar[1] == width and (opening_slots is None or bar[0] == opening_slots)
+                and (width != 6 or bar[0] == 4)):
             return round(x * scale), round(1121 * scale)
     return None
 

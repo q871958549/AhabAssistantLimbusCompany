@@ -156,3 +156,120 @@ def verify_solo(source, out_dir, info, display):
             return False
         previous = frame
     return r.current_game_start() == game and r.managed_display.matches(display)
+
+
+def crab_six(frame, turn, *, require_wave=True):
+    """The right-hand controls move left as the active team shrinks."""
+    from module.expert import extreme_battle as battle
+
+    if (frame is None or frame.shape != (1440, 2560, 3)
+            or battle._fielded_layout(frame) != [True, False, True, True, False, True]
+            or battle._compact_lit_gear(frame, 1.) != (1762, 1121)
+            or battle._is_ego_wheel_open(frame)[0] or not battle._wheel_board_visible(frame, 1.)):
+        return False
+    wave, number = battle._read_wave_turn(frame, 1.)
+    return number == str(turn) and wave in (("1/1",) if require_wave else ("", "1/1"))
+
+
+def matches_six(reference, current):
+    import cv2
+
+    # The health digits and title move with the idle boss, independently of the action bar.
+    offset = None
+    for x, y, right, bottom in ((1676, 620, 1833, 652), (1675, 570, 1745, 610)):
+        template = cv2.cvtColor(reference[y:bottom, x:right], cv2.COLOR_BGR2GRAY)
+        window = cv2.cvtColor(current[y-12:bottom+12, x-24:right+24], cv2.COLOR_BGR2GRAY)
+        _, score, _, at = cv2.minMaxLoc(cv2.matchTemplate(window, template, cv2.TM_CCOEFF_NORMED))
+        if template.std() < 10 or score < .9 or (offset and max(abs(a-b) for a, b in zip(offset, at)) > 1):
+            return False
+        offset = at
+    boxes = [(2440, 267, 2522, 723)]
+    boxes.extend((x-63, 1264, x+63, 1404) for x in (801, 963, 1125, 1288, 1450, 1612))
+    for x, y, right, bottom in boxes:
+        a, b = (cv2.cvtColor(f[y:bottom, x:right], cv2.COLOR_BGR2GRAY) for f in (reference, current))
+        if a.std() < 10 or cv2.absdiff(a, b).mean() > 10:
+            return False
+    return True
+
+
+def final_crab_stop(source, saved, beat, packet, shot, frame):
+    """Join a single unsubmitted six-slot turn after a verified final-map recovery."""
+    import cv2
+
+    from scripts.ops.mirror_recovery import RecoveryDenied
+    from scripts.ops.mirror_state import read_json
+
+    first, second = saved["battle_events"][-2:]
+    prior = saved["recovery"]
+    marker = first.get("last_wave_turn")
+    stamp = packet["timestamp"]
+    paths = sorted(source.glob("stuck_oscillation_f15_*.jpg"))
+    if (source.is_symlink() or (source / "recovery.json").is_symlink() or not push_matches(saved, exact=True)
+            or saved["team"] != 3 or saved.get("start_floor") != 15 or saved.get("opening_cost") != 0
+            or saved.get("modules_consumed") is not None or saved["modules_before"] < 20
+            or prior != read_json(source / "recovery.json") or prior.get("attempt") != 1
+            or prior.get("floor") != 15 or prior.get("resumed_scene") != "mirror_map" or prior.get("boss_map") is not True
+            or prior.get("cycle_playback") is not True or prior.get("confirmed_pack") != "去海边激蟹"
+            or prior.get("source") != saved.get("advisor_source")
+            or any(saved.get(k) != prior.get(k) for k in ("team", "modules_before", "entry_starlight"))
+            or not isinstance(marker, list) or len(marker) != 3 or marker[:2] != [1, 1]
+            or type(marker[2]) is not int or marker[2] < 2 or second.get("last_wave_turn") != marker
+            or first.get("verified_advances", 0) < 2 or second.get("progress_updates") != 0
+            or second.get("recent_wave_turns") != [marker] or not 0 < second.get("hard_limit_remaining_sec", 0) <= 1800
+            or packet.get("last_battle") != {k: v for k, v in second.items() if k != "recent_wave_turns"}
+            or len(paths) != 2 or paths[1] != shot or paths[0].is_symlink() or not paths[0].is_file()
+            or not beat["started_at"] <= paths[0].stat().st_mtime <= beat["last_progress_at"]
+            or not 0 <= time.time()-stamp <= 7200):
+        raise RecoveryDenied("末层废料蟹战斗或原局存档不一致")
+    for event in (first, second):
+        rows = event.get("clash_observations")
+        row = rows[-1] if rows else {}
+        if (event.get("exit_scene") or row.get("marker") != marker or row.get("wheel_hold") != "unresolved"
+                or row.get("key") is not False or row.get("departed") is not False
+                or row.get("slots") != 6 or row.get("fielded") != 4):
+            raise RecoveryDenied("末层回合已发送或行动槽不符")
+    old = cv2.imread(str(paths[0]))
+    if (not crab_six(old, marker[2], require_wave=False) or not crab_six(frame, marker[2])
+            or not matches_six(old, frame)):
+        raise RecoveryDenied("两次停滞的行动栏、队伍或首领不符")
+    return dict(saved, interrupted_at=stamp), "crab_six", marker
+
+
+def verify_final_crab(source, out_dir, info, display):
+    """Require the original game and stable controls. ENEMY cannot prove WAVE."""
+    import cv2
+    import numpy as np
+
+    from scripts.ops import mirror_recovery as r
+
+    game = r.current_game_start()
+    if (not game or game > info["started_at"] or not r.managed_display.matches(display)
+            or r._previous_run(out_dir) != source or info["source"] != source.name or info.get("attempt") != 2
+            or info.get("floor") != 15 or info.get("confirmed_pack") != "去海边激蟹"):
+        return False
+    files = sorted(source.glob("stuck_oscillation_f15_*.jpg"))
+    if len(files) != 2 or any(p.is_symlink() or not p.is_file() for p in files):
+        return False
+    ref = cv2.imread(str(files[1]))
+    previous = None
+    for i in range(1, 8):
+        path = out_dir / f"recover_battle_{i}.png"
+        screen, rc = r.inspect_screen(display=display, save_path=path, quiet=False)
+        if rc or screen.get("saved_path") != str(path) or screen.get("scene") != "battle":
+            return False
+        r.check_screen(screen)
+        if (screen.get("display") != display or r.current_game_start(candidates=screen["processes"]["limbus"]) != game
+                or screen.get("floor_hint") not in (None, 15) or screen.get("wave_hint") not in (None, "WAVE 1/1")
+                or not {"胜率", "伤害", "START"} <= set(r._words(screen))):
+            return False
+        frame = cv2.imread(str(path))
+        turn = info["last_wave_turn"][2]
+        if ref is None or not crab_six(frame, turn, require_wave=False) or not matches_six(ref, frame):
+            return False
+        if not crab_six(frame, turn):
+            continue
+        if previous is not None:
+            return (not np.array_equal(previous, frame) and r.current_game_start() == game
+                    and r.managed_display.matches(display) and r._previous_run(out_dir) == source)
+        previous = frame
+    return False
