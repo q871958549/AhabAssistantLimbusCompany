@@ -855,3 +855,83 @@ def test_index_wipe_cost_is_bounded_and_preserves_raw_evidence(tmp_path, monkeyp
     a.watchdog.memory["pack_danger_overrides"].pop(title)
     a.watchdog.memory["extreme_battles"] = [dict(floor=15, pack_name=title, archetype="charge", outcome="victory")]
     assert a.choose_theme_pack(15, True, names, [-5]*5, 0) == (1, False)
+
+
+@pytest.mark.parametrize("case", ["ready", "farm", "revive", "defeat", "repeat", "unsafe", "missing"])
+def test_dyehouse_midgame_fairy_checks_actual_gifts_and_recent_failures(tmp_path, monkeypatch, case):
+    a = _noir_map(tmp_path, monkeypatch, 11)
+    a.noir_push = a.noir_dyehouse = True
+    a.dual_farm = case == "farm"
+    a.owned_gifts = ["第五类永动机", "震颤耦合", "暴雨", "中指规矩"]
+    cards = ["精灵童话", "可蛮的顾客", "插翅虎", "6号线！回想", "充满祝福的嘉年华"]
+    a.watchdog.memory.update(pack_danger_overrides={cards[0]: 16 if case == "unsafe" else 15},
+                             needs_shop_revive=case == "revive")
+    if case == "defeat":
+        a.watchdog.memory["extreme_battles"] = [dict(archetype="charge", floor=12, pack_name=cards[0], outcome="defeat")]
+    if case == "repeat":
+        a.owned_gifts.append("再来一杯！")
+    if case == "missing":
+        a.owned_gifts.remove("暴雨")
+    pick = a.choose_theme_pack(12, True, cards, [-5]*5, 3, secondary_reward_system="tremor")
+    page = a.decision_ledger.floors[12]["packs"][-1]
+    assert (page.get("noir_goal") == "再来一杯！") == (case == "ready")
+    if case == "ready":
+        assert pick == (0, False)
+
+
+@pytest.mark.parametrize("case", ["ready", "risk", "loss", "farm", "revive", "duplicate", "typo", "timeout"])
+def test_stop_spending_rolls_on_verified_final_candidate(tmp_path, monkeypatch, case):
+    a = _noir_map(tmp_path, monkeypatch, 14)
+    a.noir_push = a.noir_dyehouse = True
+    a.dual_farm = case == "farm"
+    a.owned_gifts = ["第五类永动机", "震颤耦合", "暴雨", "中指规矩"]
+    cards = ["号线-第4区段", "身负重担者们", "仲春夜之梦2", "充满祝福的嘉年华", "3号线！终点站"]
+    a.watchdog.memory.update(pack_danger_overrides={cards[2]: 15, cards[1]: int(case == "risk")},
+                             needs_shop_revive=case == "revive")
+    if case == "loss":
+        a.watchdog.memory["extreme_battles"] = [dict(archetype="charge", floor=15, pack_name=cards[1], outcome="defeat")]
+    if case == "timeout":
+        a.long_pack_floors.add((15, cards[1]))
+    if case == "duplicate":
+        cards[0] = cards[1]
+    if case == "typo":
+        cards[1] = "·血味"
+    pick = a.choose_theme_pack(15, True, cards, [-5]*5, 3, secondary_reward_system="tremor")
+    page = a.decision_ledger.floors[15]["packs"][-1]
+    assert (page.get("held_safe") == cards[1]) == (case == "ready")
+    if case == "ready":
+        assert pick == (1, False)
+
+
+def test_watch_budget_keeps_a_missing_charge_part_separate():
+    from module.expert.noir_route import assess_offer, route_reserve
+    gifts = ["暴雨", "震颤耦合", "第五类永动机", "物理屏蔽力场", "1B型八角螺栓"]
+    rule = dict(min_safe_floor=1, max_safe_floor=11, lethal_unbreakable=False)
+    def goal(v):
+        return assess_offer(9, "时间杀人时间复刻", gifts, v, rule, 0, proven=False)
+    assert route_reserve(8, (8, "异常地震带"), gifts) == 780
+    assert goal(None)[1] == "funds_unknown" and goal(779)[1] == "funds_low"
+    assert goal(780) == ("怀表：Type E", "eligible")
+    gifts.remove("震颤耦合")
+    assert goal(875)[1] == "funds_low"
+
+
+@pytest.mark.parametrize("issue", ["ready", "missing_health", "unsafe", "short", "loss", "reserves", "held"])
+def test_noir_watch_opportunity_before_fifth_engine(tmp_path, monkeypatch, issue):
+    cards = ["自以为是的傲慢", "时间杀人时间复刻", "重新开园的拉·曼却领", "解放的暴怒", "漫溢的暴食"]
+    a = _noir_map(tmp_path, monkeypatch, 5, funds=779 if issue == "short" else 875,
+                  alive=11 if issue == "reserves" else 12)
+    a.noir_push = a.noir_dyehouse = True
+    a.owned_gifts = ["暴雨", "震颤耦合", "物理屏蔽力场", "1B型八角螺栓"]
+    if issue != "missing_health":
+        a.owned_gifts.append("解除限制的除颤仪")
+    if issue == "held":
+        a.owned_gifts.append("怀表：Type E")
+    a.watchdog.memory["pack_danger_overrides"] = {cards[1]: 25 if issue == "unsafe" else 24}
+    if issue == "loss":
+        a.watchdog.memory["extreme_battles"] = [dict(archetype="charge", floor=6, pack_name=cards[1], outcome="defeat")]
+    result = a.choose_theme_pack(6, True, cards, [-5]*5, 5, secondary_reward_system="tremor")
+    page = a.decision_ledger.floors[6]["packs"][-1]
+    assert (page.get("noir_goal") == "怀表：Type E") == (issue == "ready")
+    if issue == "ready":
+        assert result == (1, False)

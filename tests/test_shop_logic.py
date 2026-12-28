@@ -7999,3 +7999,81 @@ def test_rebate_receipt_needs_the_exact_two_line_effect(monkeypatch, fault):
     monkeypatch.setattr(mod.ocr, "run", read)
     assert mod._verified_bonus_card(Image.new("L", (2560, 1440)), "返利礼券") == (fault == "ok")
     assert not clicks and not actions
+
+
+@pytest.mark.parametrize("case", ["good", "changed", "balance", "false_name", "reserve", "unknown", "tier", "low"])
+def test_wristband_preview_uses_named_shelf_and_both_balances(case):
+    from module.perception.shop_shelf import reserve_price
+    shell = Image.new("L", (2560, 1440))
+    panel = shell.copy()
+    ImageDraw.Draw(panel).polygon([(1716, 327), (1735, 337), (1716, 346)], fill=204)
+    reads = {(82, 58): "84", (280, 73): "宝石振子" if case == "false_name" else "护腕",
+             (396, 106): "购买E.G.O饰品", (116, 102): "1995" if case == "balance" else "1996",
+             (109, 102): "1902" if case == "changed" else "1912", (280, 120): "购买"}
+    def read(crop):
+        return SimpleNamespace(txts=[reads.get(crop.size, "")], scores=[.958 if case == "low" else .998])
+    value = reserve_price(SimpleNamespace(run=read), shell, panel, (1295, 585),
+                          "tier" if case == "tier" else "keyword", (1507, 968), 1996,
+                          1913 if case == "reserve" else 0, "蓝星碎片" if case == "unknown" else "护腕")
+    assert value == (84 if case == "good" else None)
+
+
+@pytest.mark.parametrize("case", ["paid", "mismatch", "wrong", "unreadable", "changed", "stale"])
+def test_noir_wristband_no_numeric_button_requires_independent_quote(monkeypatch, tmp_path, case):
+    mod, shop, auto, clicks, actions, _ = _load_in_shop(monkeypatch)
+    book = _track_shop(shop, auto, tmp_path, 1996)
+    book.record(15, "shop_open", amount=1996)
+    _managed_farm(shop, 15, ["暴雨", "第五类永动机", "1B型八角螺栓", "物理屏蔽力场"])
+    shop.farm_hard, shop.endless_rich_shop = False, True
+    advisor = shop.expert_advisor
+    advisor.decision_ledger = book
+    advisor.noir_push = True
+    received = []
+    advisor.record_acquired_gift = lambda name, **kw: received.append(name)
+    shop.system, shop.second_system_select = "charge", "tremor"
+    shop.skill_replacement = False
+    shop.max_normal_refresh = shop.max_keyword_refresh = int(case in ("unreadable", "wrong"))
+    if shop.max_keyword_refresh:
+        auto.find_map["mirror/shop/refresh_keyword_assets.png"] = [(800, 100)]
+        monkeypatch.setattr(mod, "_refresh_quote", lambda *args: pytest.fail("unverified part was refreshed"))
+    shelf = Image.new("L", (2560, 1440), 150)
+    first, second = shelf.copy(), shelf.copy()
+    badge, button = (1295, 880), (1507, 968)
+    auto.screenshot = shelf
+    auto.find_map["mirror/shop/enhance_gifts/shop_charge.png"] = [[badge]]
+    auto.find_map["mirror/shop/purchase_assets.png"] = [button, button]
+    monkeypatch.setattr(mod, "_shelf_recipe_name", lambda *a: "护腕" if "护腕" in a[-1] else "")
+    monkeypatch.setattr(mod, "_purchase_title", lambda *a, **kw: "宝石振子" if case == "wrong" else "护腕")
+    monkeypatch.setattr(mod, "_recipe_price", lambda *a: None)
+    def take(**kw):
+        if clicks == [badge]:
+            auto.screenshot = first if auto.screenshot is shelf or case == "stale" else second
+        else:
+            auto.screenshot = shelf
+        return auto.screenshot
+    monkeypatch.setattr(auto, "take_screenshot", take)
+    def quote(reader, original, panel, point, source, pos, balance, reserve, name):
+        assert original is shelf and name == "护腕" and tuple(point) == badge
+        if case == "unreadable":
+            return None
+        return 85 if case == "changed" and panel is second else 84
+    monkeypatch.setattr(mod, "reserve_price", quote)
+    monkeypatch.setattr(shop, "_get_cost", lambda **kw: (1913 if case == "mismatch" else 1912)
+                        if button in clicks else 1996)
+    shop.buy_gifts()
+    assert clicks.count(button) == int(case in ("paid", "mismatch"))
+    assert received == (["护腕"] if case == "paid" else [])
+    assert len(book.floors[15]["shops"][0]["debits"]) == int(case == "paid")
+
+
+def test_six_person_battle_order_keeps_dyehouse_skills_without_changing_roster(monkeypatch):
+    _, shop, *_ = _load_in_shop(monkeypatch)
+    shop.sinner_team = [3, 0, 1, 4, 0, 5, 0, 2, 6, 0, 0, 0]
+    shop.skill_replacement_select = 2
+    shop.skill_replacement_mode = 0
+    shop.noir_dyehouse = shop.endless_rich_shop = True
+    shop.system, shop.second_system_select = "charge", "tremor"
+    shop.second_system, shop.second_system_setting = True, 1
+    assert shop._skill_sinner_indices() == [2, 7, 0, 3, 5]
+    shop.sinner_team[7] = 0
+    assert 7 not in shop._skill_sinner_indices()

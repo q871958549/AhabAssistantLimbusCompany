@@ -9,6 +9,8 @@ from module.expert.gift_routes import RERUN_TARGETS, special_keyword
 # A rerun can take several purchases. Use the rich-shop boundary for routing only.
 # Every purchase must still check the current shelf price and balance.
 _MIN_ROUTE_COST = 1000
+# Portrait-indexed ranks for the temporary, battle-only Don/Ishmael opening.
+SIX_RANKS = (3, 0, 1, 4, 0, 5, 0, 2, 6, 0, 0, 0)
 _DEEP = {"即刻处刑时间": "中指规矩", "仲春夜之梦2": "全队续航", "精灵童话": "充能循环"}
 
 
@@ -57,12 +59,15 @@ def preboss_funds(ledger, floor: int) -> int | None:
 
 
 def assess_offer(
-    floor: int, title: str, inventory: list[str], funds: int | None, rule: dict | None, learned: float, *, proven: bool
+    floor: int, title: str, inventory: list[str], funds: int | None, rule: dict | None, learned: float, *,
+    proven: bool, dyehouse_push: bool = False,
 ) -> tuple[str | None, str]:
     """Report the first gate on the special-route bonus, not a verdict on the underlying pack."""
     if rule and not (rule.get("min_safe_floor", 99) <= floor <= rule.get("max_safe_floor", 0)):
         return None, "unsafe_floor"
     if title == "精灵童话" and floor != 15:
+        if dyehouse_push and fairy_opportunity(floor, inventory, learned, rule):
+            return "再来一杯！", "eligible"
         return None, "final_only"
     if 11 <= floor <= 15 and title in _DEEP:
         if learned:
@@ -80,7 +85,8 @@ def assess_offer(
         return None, "rule_unknown"
     if funds is None:
         return None, "funds_unknown"
-    if funds < (_PAIR_BUDGET if title == "时间杀人时间复刻" and _mature(inventory) else _MIN_ROUTE_COST):
+    budget = watch_budget(inventory) if title == "时间杀人时间复刻" else 0
+    if funds < (budget or _MIN_ROUTE_COST):
         return None, "funds_low"
     if learned > 24:
         return None, "history_risk"
@@ -126,11 +132,13 @@ def special_materials(floor: int, pack: tuple[int, str] | None, inventory: list[
 
 
 def route_reserve(floor: int | None, pack: tuple[int, str] | None, inventory: list[str]) -> int:
-    """Save for the next opportunity only after both universal cores are observed."""
+    """Reserve for a reachable watch without consuming the last charge part's budget."""
     if (type(floor) is not int or not 5 <= floor <= 9 or not pack or pack[0] != floor
-            or pack[1] in RERUN_TARGETS or not _mature(inventory)):
+            or pack[1] in RERUN_TARGETS):
         return 0
-    return _PAIR_BUDGET if any(special_keyword(title, inventory) for title in RERUN_TARGETS) else 0
+    if special_keyword("时间杀人时间复刻", inventory):
+        return watch_budget(inventory)
+    return _PAIR_BUDGET if _mature(inventory) and special_keyword("WARP快车谋杀案复刻", inventory) else 0
 
 def track_offer(title: str) -> bool:
     return title in _DEEP or title in RERUN_TARGETS
@@ -262,6 +270,8 @@ def final_cost(name: str, retries: dict, stalls: set, history: float, tier_risk:
 
 def recipe_credit(name: str, inventory: list[str], proven: bool) -> float:
     """Opportunity value after goal_for checked route, reserves, survival and acquisition."""
+    if name == "时间杀人时间复刻" and watch_budget(inventory):
+        return 15.
     if name not in RERUN_TARGETS or "第一类永动机" not in inventory:
         return 0.
     if name == "WARP快车谋杀案复刻":
@@ -284,3 +294,52 @@ def final_purchase(name: str, source: str, system: str | None, *, noir: bool) ->
     archetype = _catalogue().get(name)
     team = ("charge", "tremor") if noir else ("bleed", "charge")
     return archetype in team and (source == "tier" or (source == "keyword" and system == archetype))
+
+
+def watch_budget(inventory: list[str]) -> int:
+    """Two 180 watch parts and 240 emergency funds. Leave 180 for the missing wristband."""
+    if _mature(inventory):
+        return _PAIR_BUDGET
+    if ({"暴雨", "震颤耦合", "物理屏蔽力场", "1B型八角螺栓"}.issubset(inventory)
+            and {"第五类永动机", "解除限制的除颤仪"}.intersection(inventory)
+            and "护腕" not in inventory):
+        return _PAIR_BUDGET + 180
+    return 0
+
+
+def fairy_opportunity(floor: int, inventory: list[str], history: float, rule: dict | None) -> bool:
+    """A known mid-run reward only. Do not transfer this benefit to a final boss."""
+    return (11 <= floor <= 14 and 0 <= history <= 15
+            and {"暴雨", "震颤耦合", "中指规矩"}.issubset(inventory)
+            and bool({"第一类永动机", "第五类永动机"}.intersection(inventory))
+            and not {"再来一杯！", "再来一杯", "充能循环"}.intersection(inventory)
+            and (not rule or (rule.get("lethal_unbreakable") is False
+                              and rule.get("min_safe_floor", 99) <= floor <= rule.get("max_safe_floor", 0))))
+
+
+def hold_final(name: str, names: list[str], inventory: list[str], result: str | None,
+               learned: float, rule: dict | None) -> bool:
+    """Only stop a roll for the existing top pick. No spelling aliases or score changes."""
+    return (name in {"身负重担者们", "血腥味", "N公司新九人会"} and names.count(name) == 1
+            and not learned and result != "defeat"
+            and (not rule or (rule.get("lethal_unbreakable") is False
+                              and rule.get("min_safe_floor", 99) <= 15 <= rule.get("max_safe_floor", 0)))
+            and {"暴雨", "震颤耦合", "中指规矩"}.issubset(inventory)
+            and bool({"第一类永动机", "第五类永动机"}.intersection(inventory)))
+
+
+def upgrade_budget(floor: int, pack: tuple[int, str] | None, inventory: list[str], row: dict,
+                   rule: dict | None, learned: float) -> int:
+    """Retain the watch budget only on a verified current shop route."""
+    reserve = route_reserve(floor, pack, inventory)
+    if not reserve or not pack:
+        return 0
+    routes, shops = row.get("routes"), row.get("shops")
+    exit_info = row.get("pack_exit") or {}
+    if (exit_info.get("left_screen") is not True or exit_info.get("title") != pack[1]
+            or not routes or routes[-1].get("path") != ["shop"] or routes[-1].get("enter_clicked") is not True
+            or routes[-1].get("map_alive") != 12 or routes[-1].get("confirmed_alive") not in (None, 12)
+            or not shops or shops[-1].get("returned") is not False):
+        return 0
+    goal, _ = assess_offer(floor + 1, "时间杀人时间复刻", inventory, reserve, rule, learned, proven=False)
+    return reserve if goal else 0

@@ -98,3 +98,24 @@ def reorder_noir(code: str, saved: dict, apply: Callable[[str], str | None] | No
         return None
     actual = apply(plan)
     return actual if actual and parse_team_code(actual) == expected else None
+
+
+def configure_noir(mirror: object, profile: dict, faust: str, *, push: bool, fresh: bool,
+                   managed: bool, saved: dict | None) -> None:
+    """Keep the verified twelve-person roster separate from the temporary battle order."""
+    mirror.shop.noir_dyehouse = True
+    mirror.expert_advisor.noir_dyehouse = True
+    profile.update(noir_dyehouse=True, noir_faust=faust)
+    if not (push and managed and faust == MAO_FAUST and profile["formation_number"] == 3
+            and list(mirror.sinner_team) == [NOIR_DYEHOUSE.index(i) + 1 for i in range(1, 13)]):
+        return
+    from tasks.mirror.noir_lineup import NoirLineup
+
+    evidence = (saved or {}).get("noir_six")
+    if fresh and saved is None:
+        evidence = {"state": "pending"}
+    if not isinstance(evidence, dict) or evidence.get("state") not in ("pending", "verified", "reserves"):
+        return
+    profile["noir_six"] = dict(evidence)
+    if evidence["state"] != "reserves":
+        mirror.noir_lineup = NoirLineup(mirror, profile["noir_six"])

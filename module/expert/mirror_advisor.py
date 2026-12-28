@@ -522,33 +522,20 @@ class MirrorExpertAdvisor:
 
     def upgrade_route_reserve(self, floor: int) -> int:
         """Keep the watch budget only while a healthy next-floor route is still possible."""
-        from module.expert.noir_route import route_reserve
+        from module.expert.noir_route import upgrade_budget
 
         if (not self.noir_push or not self.hard_mode or self.dual_farm or self.hollow_farm
                 or (self.archetype, self.secondary_archetype) != ("charge", "tremor")
                 or self.watchdog.memory.get("needs_shop_revive")):
             return 0
-        pack = self.confirmed_pack
-        reserve = route_reserve(floor, pack, self.owned_gifts)
-        if not reserve or not pack:
-            return 0
-        row = getattr(self.decision_ledger, "floors", {}).get(floor, {})
-        routes, shops = row.get("routes"), row.get("shops")
-        exit_info = row.get("pack_exit") or {}
-        if (exit_info.get("left_screen") is not True or exit_info.get("title") != pack[1]
-                or not routes or routes[-1].get("path") != ["shop"] or routes[-1].get("enter_clicked") is not True
-                or routes[-1].get("map_alive") != 12 or routes[-1].get("confirmed_alive") not in (None, 12)
-                or not shops or shops[-1].get("returned") is not False):
-            return 0
-        # This reserve covers Type E. It cannot qualify a WARP offer on its own.
         name = "时间杀人时间复刻"
         key = floor + 1, name
         if (self.mass_revives.get(key) or self.pack_retries.get(key) or key in self.long_pack_floors
                 or self._recent_pack_results(floor + 1).get(name) == "defeat"):
             return 0
-        goal, _ = assess_offer(floor + 1, name, self.owned_gifts, reserve, self._lookup_pack_rule(name),
-                               self.watchdog.extra_pack_danger(name), proven=False)
-        return reserve if goal else 0
+        return upgrade_budget(floor, self.confirmed_pack, self.owned_gifts,
+                              getattr(self.decision_ledger, "floors", {}).get(floor, {}),
+                              self._lookup_pack_rule(name), self.watchdog.extra_pack_danger(name))
 
     def choose_theme_pack(
         self,
@@ -615,6 +602,9 @@ class MirrorExpertAdvisor:
 
         noir_scores = []
         recent = self._recent_pack_results(resolved_floor) if hard_mode and (resolved_floor >= 11 or noir) else {}
+        dyehouse_push = (noir and self.noir_push and self.noir_dyehouse and not self.dual_farm
+                         and not self.hollow_farm and secondary_reward_system == "tremor"
+                         and not self.watchdog.memory.get("needs_shop_revive"))
         neutral_final = (noir and self.noir_push and not self.dual_farm and not self.hollow_farm
                          and resolved_floor == 15 and len(pack_names) == len(legacy_weights) == 5
                          and preferred_threshold == 0 and all(w == -5 for w in legacy_weights))
@@ -859,7 +849,8 @@ class MirrorExpertAdvisor:
                 learned = self.watchdog.extra_pack_danger(name)
                 proven = past == "victory" or (past is None and key in self.proven_reruns)
                 goal, reason = assess_offer(resolved_floor, name, self.owned_gifts, funds,
-                                            self._lookup_pack_rule(name), learned, proven=proven)
+                                            self._lookup_pack_rule(name), learned, proven=proven,
+                                            dyehouse_push=dyehouse_push)
                 if not goal:
                     checks[name] = reason
                     continue
@@ -869,7 +860,8 @@ class MirrorExpertAdvisor:
                 # Prior penalties are shared by all teams. Apply a bounded part only
                 # to a funded recipe opportunity, without changing stored history.
                 adjusted = score + learned - min(6, learned / 10)
-                credit = noir_route.recipe_credit(name, self.owned_gifts, proven)
+                # Cap this missing combat gift at the existing watch opportunity value.
+                credit = 15. if goal == "再来一杯！" else noir_route.recipe_credit(name, self.owned_gifts, proven)
                 if credit and legacy_weights[best_idx] == -5:
                     adjusted += credit
                 if adjusted < best_score or (not should_refresh and adjusted == best_score and idx != best_idx):
@@ -914,6 +906,15 @@ class MirrorExpertAdvisor:
             should_refresh = False
             target["held_repeat"] = name
             log.info(f"第 15 层四次刷新风险未改善，保留连续两页同分首选「{name}」")
+        if (can_hold and should_refresh and dyehouse_push and best_idx == original == timed_choice == retry_choice
+                and rust_scores.get(best_idx) == best_score and name not in self.final_event_timeouts
+                and (15, name) not in self.long_pack_floors and (15, name) not in self.mass_revives
+                and not self.pack_retries.get((15, name)) and _readable_pack_offer(name)
+                and noir_route.hold_final(name, pack_names, self.owned_gifts, recent.get(_battle_pack_title(name)),
+                                          self.watchdog.extra_pack_danger(name), self._lookup_pack_rule(name))):
+            should_refresh = False
+            target["held_safe"] = name
+            log.info(f"第 15 层保留当前首选「{name}」，停止刷新")
         if checks:
             target.update(noir_checks=checks, pack_funds=funds)
         if noir_scores:

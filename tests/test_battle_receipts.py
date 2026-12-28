@@ -955,3 +955,66 @@ def test_wheel_hold_survives_unconfirmed_input_and_preview(monkeypatch, case):
                                       "missing_wheel": "unseen", "missing_after": "unseen"}.get(case, "unresolved")
     assert len(clicks) == int(case not in ("empty", "missing_wheel"))
     assert len(exits) == int(case in ("closed", "pending", "empty"))
+
+
+@pytest.mark.parametrize("case", ["wheel", "turn", "first_mask", "refused", "masked", "bad_turn", "other_wave", "stale",
+                                  "changed", "no_anchor", "overclock", "conflict", "timeout"])
+def test_crab_waits_for_wave_to_return_without_pressing_twice(monkeypatch, case):
+    wheel = _wheel_image()
+    before, first, current, next1, next2, live = (wheel.copy() for _ in range(6))
+    clean = ("1/1", "8")
+    readings = {id(f): clean for f in [before, wheel, first, current, next1, next2, live]}
+    readings[id(current)] = ("", "8")
+    if case == "wheel":
+        readings[id(wheel)] = ("", "8")
+    if case == "first_mask":
+        readings[id(wheel)] = readings[id(first)] = ("", "8")
+        readings[id(current)] = clean
+    if case == "no_anchor":
+        readings[id(before)] = ("", "8")
+    if case == "other_wave":
+        readings[id(next1)] = ("1/2", "8")
+    if case == "conflict":
+        readings[id(first)] = ("1/1", "9")
+    if case == "timeout":
+        readings[id(next1)] = readings[id(next2)] = readings[id(live)] = ("", "8")
+    if case == "changed":
+        next1[1110:1205, 427:506] = 0
+    images = iter([current if case == "stale" else next1, next2, live])
+    clicks = []
+    raw = {"bad_turn": "ENEMY 6/12 TURN 7", "masked": "6/12 TURN 8"}.get(case, "ENEMY 6/12 TURN 8")
+    monkeypatch.setattr(eb, "_default_ocr_text", lambda *_: raw)
+    monkeypatch.setattr(eb, "_read_wave_turn", lambda f, s: readings[id(f)])
+    monkeypatch.setattr(eb, "_safe_color_screenshot", lambda **kw: next(images, None))
+    monkeypatch.setattr(eb, "_is_ego_wheel_open", lambda f: (True, "侵蚀概率 0%" if case != "overclock" else "超频"))
+    monkeypatch.setattr(eb.time, "sleep", lambda _: None)
+    monkeypatch.setattr(eb.auto, "check_stop", lambda: None)
+    monkeypatch.setattr(eb.auto, "mouse_click_settled", lambda *xy: clicks.append(xy) or case != "refused")
+    target = (1572, 420)
+    def inspect(frame, **kw):
+        kw["diag_out"]["selected_title"] = "空即是色"
+        return target, True, "侵蚀概率 0%", ["空即是色"]
+    monkeypatch.setattr(eb, "_inspect_ego_wheel_once", inspect)
+    diag = dict(selected_title="空即是色")
+    confirmed = eb._confirm_visible_preview(wheel, first, current, target, 1., eb._CLASH_BREAK_EGO_KEYWORDS,
+                                            (), False, diag, before)
+    ok = case in {"wheel", "turn", "first_mask"}
+    assert confirmed is ok
+    assert clicks == ([target] if ok or case == "refused" else [])
+    if case == "refused":
+        assert diag["preview_check"] == "not_pressed"
+    assert not diag.get("confirmed")
+
+
+@pytest.mark.parametrize("raw,valid", [
+    ("9/12 NEM TURN 7", True), ("9/12 ENEM TURN 7", True), ("ENEMY 9/12 TURN 7", True),
+    ("NEM 9/12 TURN 7", True), ("TURN 7", False), ("9/12 TURN 7", False),
+    ("9/12 NEM TURN 8", False), ("9/12 ENEM WAVE 1/1 TURN 7", False),
+    ("9/12 ENEM 3/4 TURN 7", False), ("13/12 NEM TURN 7", False), ("9/12 WAVE TURN 7", False),
+])
+def test_crab_counter_ocr_reading_order_is_not_a_wave(raw, valid):
+    from module.expert.ego_preview import enemy_label
+    assert enemy_label(raw, "7") is valid
+    if valid:
+        assert not eb._wave_fraction(raw)
+    assert not eb._wave_fraction("6/7 ENEM TURN 7")

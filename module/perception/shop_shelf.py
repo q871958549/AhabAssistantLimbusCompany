@@ -79,9 +79,12 @@ def reserve_price(reader, shelf: Image.Image, panel: Image.Image, point, source:
                   before: int, reserve: int, name: str) -> int | None:
     """Reconcile a fully visible card, the approved title and the four-digit debit preview."""
     pack = source == "priority" and name == "采血包"
+    # A named Noir ingredient can be discounted below 100. Both balances must
+    # still fit the verified four-digit fields and agree with the same shelf slot.
+    part = source == "keyword" and name in {"护腕", "宝石振子", "锈蚀的指针", "银色的表壳"}
     if (not name or (not pack and source not in ("keyword", "tier")) or not point or not button
             or type(before) is not int or type(reserve) is not int or not 1000 <= before <= 9999
-            or not (0 if pack else 1000) <= reserve < before
+            or not (0 if pack or part else 1000) <= reserve < before
             or not isinstance(shelf, Image.Image) or not isinstance(panel, Image.Image)
             or shelf is panel or shelf.size != (2560, 1440) or panel.size != shelf.size
             or abs(button[0] - 1507) > 6 or abs(button[1] - 968) > 6):
@@ -132,7 +135,7 @@ def reserve_price(reader, shelf: Image.Image, panel: Image.Image, point, source:
             if price != pair.txts[0]:
                 return None
         if not (price.isascii() and price.isdecimal() and price[0] != "0"
-                and (len(price) == 3 or (pack and len(price) == 2 and int(price) >= 50))):
+                and (len(price) == 3 or ((pack or part) and len(price) == 2 and int(price) >= 50))):
             return None
         left = before - int(price)
         if (left >= max(1000, reserve) and read(shelf, title_box) == name

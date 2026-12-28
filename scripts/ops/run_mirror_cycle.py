@@ -1594,20 +1594,19 @@ def _run_cycle(args: argparse.Namespace) -> int:
     team_setting.max_normal_refresh = 2
 
     profile = dict(formation_number=team_setting.team_number)
-    if not hollow:
-        cfg.unsaved_set_value("select_team_by_order", True)
+    # Slot names and physical row numbers can diverge when a roster was deleted.
+    cfg.unsaved_set_value("select_team_by_order", not hollow)
     if hollow:
-        # Slot names and physical row numbers can diverge when a roster was deleted.
-        cfg.unsaved_set_value("select_team_by_order", False)
         cfg.unsaved_set_value("fight_to_last_man", True)
         team_setting.skill_replacement = False
         team_setting.max_normal_refresh = team_setting.max_keyword_refresh = 0
         profile = dict(farm_profile="hollow", formation_number=FORMATION_NUMBER, lineup_actions=[])
     m = Mirror(team_setting, team_num=team_setting.team_number)
     if dyehouse:
-        m.shop.noir_dyehouse = True
-        m.expert_advisor.noir_dyehouse = True
-        profile.update(noir_dyehouse=True, noir_faust=faust)
+        mirror_teams.configure_noir(m, profile, faust, push=team_num == 3 and args.mode == "endless_15f",
+                                    fresh=not (resume or args.resume_in_place or args.start_floor),
+                                    managed=cfg.set_win_size == 1440 and managed_display.matches(args.display),
+                                    saved=saved)
     if args.mode == "endless_15f":
         from module.expert.policy_gate import PolicyGate
 

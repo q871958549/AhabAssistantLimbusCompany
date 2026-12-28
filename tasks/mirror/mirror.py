@@ -1323,8 +1323,7 @@ class Mirror:
 
             # 战斗配队的情况
             if auto.find_element("teams/identify_assets.png"):
-                # 如果第一次启动脚本，还没进行编队，就先编队
-                trial = getattr(self, "farm_strategy", None)
+                trial = getattr(self, "farm_strategy", None) or getattr(self, "noir_lineup", None)
                 if trial:
                     routes = self.expert_advisor.decision_ledger.floors.get(self.floor, {}).get("routes", [])
                     trial.prepare(self.floor, routes[-1] if routes else None)

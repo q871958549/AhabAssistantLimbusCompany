@@ -208,7 +208,7 @@ _has_zero_corrosion = _ego_wheel.has_zero_corrosion
 
 # The alternating red ENEMY label can be dimmed or partially clipped.
 # Padding that same frame cannot reveal the hidden wave.
-_ENEMY_COUNTER = re.compile(r"ENEMY|\b(?:AWENE|NEM)\b", re.IGNORECASE)
+_ENEMY_COUNTER = re.compile(r"ENEMY|\b(?:AWENE|NEM|ENEM)\b", re.IGNORECASE)
 
 
 def _wave_fraction(text: str) -> str:
@@ -2176,27 +2176,34 @@ def _heal_probes(candidates: list[float], injured: float | None, personal: float
     return ((_TEAM_HEAL_EGO_KEYWORDS, candidates), (_SELF_HEAL_EGO_KEYWORDS, [injured]))
 
 
-def _wheel_counter_bracket(
-    before: np.ndarray | None, original: np.ndarray, previous: np.ndarray, current: np.ndarray,
-    turn: str, scale: float, title: str | None, keywords: tuple[str, ...],
-) -> tuple[str, str] | None:
-    """F14 T23 alternated NEM 9/12 and WAVE 3/3. Only accept WAVE reads around the counter."""
-    if (scale != 1. or not title or not re.fullmatch(r"[1-9]\d{0,2}", turn)
-            or not isinstance(before, np.ndarray) or before.shape != original.shape
-            or before.dtype != np.uint8 or any(np.shares_memory(before, f) for f in (original, previous, current))
-            or not (keywords == _CLASH_BREAK_EGO_KEYWORDS and any(k in title for k in keywords)
-                    or title == "液囊" and keywords in (_TEAM_HEAL_EGO_KEYWORDS, _HEAL_EGO_KEYWORDS,
-                                                      _DIRECT_TEAM, _DIRECT_HEAL))):
-        return None
-    text = _default_ocr_text(original[15:195, 15:235]).strip()
-    counter = re.fullmatch(r"(?:ENEMY|NEM)\s+([1-9]\d?)/([1-9]\d?)\s+TURN\s+([1-9]\d{0,2})", text, re.I)
-    if not counter or counter[3] != turn or int(counter[1]) > int(counter[2]):
-        return None
-    anchor = _read_wave_turn(before, scale)
-    if (not anchor[0] or anchor[1] != turn or _read_wave_turn(previous, scale) != anchor
-            or _read_wave_turn(current, scale) != anchor):
-        return None
-    return anchor
+def _confirm_visible_preview(
+    original: np.ndarray, previous: np.ndarray | None, current: np.ndarray, target: tuple[int, int],
+    scale: float, keywords: tuple[str, ...], excluded: tuple[int, ...], personal: bool,
+    selection: dict[str, Any] | None, before: np.ndarray | None,
+) -> bool:
+    """Only a pre-input counter veto can retry the observation, never the press."""
+    from module.expert.ego_preview import wave_pair
+
+    if _confirm_card_preview(original, previous, current, target, scale, keywords, excluded,
+                             personal, selection, before):
+        return True
+    if (scale != 1. or before is None or previous is None or not selection
+            or not selection.get("selected_title") or selection.get("preview_check") not in {"turn", "unverified_counter"}
+            or keywords not in (_CLASH_BREAK_EGO_KEYWORDS, _DIRECT_HEAL, _DIRECT_TEAM,
+                                _HEAL_EGO_KEYWORDS, _TEAM_HEAL_EGO_KEYWORDS, _SELF_HEAL_EGO_KEYWORDS)):
+        return False
+
+    def capture() -> np.ndarray | None:
+        auto.check_stop()
+        time.sleep(.18)
+        return _safe_color_screenshot(retries=1)
+
+    pair = wave_pair(before, original, previous, current, target, _read_wave_turn, _default_ocr_text,
+                     capture, _is_ego_wheel_open, time.monotonic)
+    if pair is None:
+        return False
+    log.info("[ExtremeBattle EGO] 敌方计数结束，同回合同卡两帧已核实，重新检查预览")
+    return _confirm_card_preview(original, *pair, target, scale, keywords, excluded, personal, selection, before)
 
 
 def _confirm_card_preview(
@@ -2204,69 +2211,19 @@ def _confirm_card_preview(
     scale: float, keywords: tuple[str, ...], excluded: tuple[int, ...], personal: bool = False,
     selection: dict[str, Any] | None = None, before: np.ndarray | None = None,
 ) -> bool:
-    """Only the exact live selection may be confirmed. Record a press separately from an equip."""
-    def reject(reason: str) -> bool:
-        if selection is not None:
-            selection["preview_check"] = reason
-        return False
+    from module.expert.ego_preview import ready_to_confirm
 
-    if not receipts.same_card_preview(original, previous, current, target):
-        return reject("card_or_owner")
-    marker = _read_wave_turn(original, scale)
-    title = (selection or {}).get("selected_title")
-    avoid = (selection or {}).get("avoid_titles", ())
-    if title and title in avoid:
-        return reject("avoided")
-    counter = not marker[0]
-    if counter:
-        marker = _wheel_counter_bracket(before, original, previous, current, marker[1], scale, title, keywords)
-        if marker is None:
-            return reject("unverified_counter")
-    elif not marker[1] or _read_wave_turn(current, scale) != marker:
-        return reject("turn")
-    diagnostics = {"avoid_titles": avoid}
-    if personal:
-        diagnostics["personal_lantern"] = True
-    checked, opened, header, _ = _inspect_ego_wheel_once(
-        current, preferred_keywords=keywords, require_preferred_match=True, exclude_x_centers=excluded,
-        diag_out=diagnostics, preview_target=target,
-    )
-    unsafe = ("确认", "超频", "取消", "放弃")
-    if not opened or "侵蚀" not in header or any(k in header for k in unsafe):
-        block = "header"
-    elif not checked:
-        block = "no_candidate"
-    elif (checked[1] != target[1] or abs(checked[0]-target[0]) > 4
-          or (title and diagnostics.get("selected_title") != title)):
-        block = "changed_card"
-    else:
-        block = None
-    if block:
-        if selection is not None:
-            selection["preview_block"] = block
-        return reject("target_or_risk")
-    # Reacquire after OCR. Never confirm from a saved picture, a closing
-    # wheel, another turn, or a changed banner (including overclock).
-    started = time.monotonic()
-    fresh = _safe_color_screenshot(retries=1)
-    if (not receipts.same_card_preview(original, current, fresh, target) or np.shares_memory(previous, fresh)
-            or (counter and np.shares_memory(before, fresh)) or _read_wave_turn(fresh, scale) != marker):
-        return reject("live_frame")
-    opened, live_header = _is_ego_wheel_open(fresh)
-    if not opened or any(k in live_header for k in unsafe) or (counter and "侵蚀" not in live_header):
-        return reject("live_header")
-    x = target[0]
-    zero = diagnostics.get("zero_field")
-    if zero is not None and any(cv2.absdiff(f[zero], current[zero]).max() > 3 for f in (previous, fresh)):
-        return reject("changed_percent")
-    for box in (np.s_[260:380, x-165:x+165], np.s_[669:720, x-132:x+132]):
-        if cv2.absdiff(fresh[box], current[box]).mean() > 4:
-            return reject("changed_banner")
-    if time.monotonic() - started > 2.5:
-        return reject("expired")
+    if not ready_to_confirm(original, previous, current, target, scale, keywords, excluded, personal,
+                            selection, before, _read_wave_turn=_read_wave_turn, _default_ocr_text=_default_ocr_text,
+                            _inspect_ego_wheel_once=_inspect_ego_wheel_once, _is_ego_wheel_open=_is_ego_wheel_open,
+                            _safe_color_screenshot=_safe_color_screenshot):
+        return False
+    counter = selection.pop("_counter_ok", False) if selection is not None else False
     auto.check_stop()
     if auto.mouse_click_settled(*target) is not True:
-        return reject("not_pressed")
+        if selection is not None:
+            selection["preview_check"] = "not_pressed"
+        return False
     if selection is not None:
         selection["preview_check"] = "pressed_after_counter" if counter else "pressed"
     return True
@@ -2438,7 +2395,7 @@ def _equip_ego_on_slot(
         if _is_ego_wheel_open(board)[0]:
             stable = 0
             if (attempt == 2 and require_preferred_match and preferred_keywords
-                    and _confirm_card_preview(frame, preview, board, target, scale,
+                    and _confirm_visible_preview(frame, preview, board, target, scale,
                                               preferred_keywords, exclude_x_centers,
                                               bool((diag_out or {}).get("personal_lantern")),
                                               diag_out, before)):

@@ -2305,6 +2305,7 @@ class Shop:
 
         visited_slots: list[tuple[float, float]] = []
         declined_tiers: set[str] = set()
+        unresolved_parts: set[str] = set()
         budget = {"cost": -1, "broke": False}
 
         def _sync_budget(*, after_purchase=False) -> int:
@@ -2469,15 +2470,23 @@ class Shop:
                 if not self.do_not_enhance:
                     reserve = max(reserve, MIN_BUY_AFTER_REFRESH)
             quote = _recipe_price(purchase_pos, scale) if exact_name else None
+            part = (source == "keyword" and exact_name in {"护腕", "宝石振子", "锈蚀的指针", "银色的表壳"}
+                    and endless_rich and self._noir() and not farm and scale == 1
+                    and getattr(advisor, "noir_push", False) is True)
             aid = (final_shop and source == "priority" and exact_name == "采血包" and quote is None
                    and self._noir() and getattr(advisor, "noir_push", False) is True and scale == 1)
-            if aid:
+            part_preview = part and quote is None
+            if aid or part_preview:
                 quote = reserve_price(ocr, shelf, auto.screenshot, candidate, source, purchase_pos,
                                       budget["cost"], reserve, exact_name)
-            if exact_name and (quote is None or (optional and quote < MIN_GIFT_PURCHASE_COST)
-                               or (not optional and not _same_recipe_offer(auto.screenshot, purchase_pos, exact_name))):
-                # The purchase panel is known. Never buy a different item from a shifted shelf.
-                return decline("品名或报价未通过复核")
+            if exact_name and not optional and not _same_recipe_offer(auto.screenshot, purchase_pos, exact_name):
+                if part:
+                    unresolved_parts.add(exact_name)
+                return decline("弹窗品名与目标不符或置信度不足")
+            if exact_name and (quote is None or (optional and quote < MIN_GIFT_PURCHASE_COST)):
+                if part:
+                    unresolved_parts.add(exact_name)
+                return decline("报价未核实或低于购买下限")
             if not exact_name and _blocked_purchase(system, button=purchase_pos):
                 return decline("禁购饰品")
             if saved_for_route and not exact_name and source != "priority":
@@ -2510,7 +2519,7 @@ class Shop:
                 panel = auto.screenshot
                 fresh = auto.find_element("mirror/shop/purchase_assets.png", take_screenshot=True)
                 valid = (fresh == purchase_pos and _same_recipe_offer(auto.screenshot, fresh, exact_name))
-                if valid and (preview or aid):
+                if valid and (preview or aid or part_preview):
                     valid = (auto.screenshot is not panel
                              and reserve_price(ocr, shelf, auto.screenshot, candidate, source, fresh,
                                                budget["cost"], reserve, exact_name) == quote
@@ -2555,6 +2564,7 @@ class Shop:
                         frames = (submitted_frame, receipt_frame)
                 self._record_debit("purchase", before, after, selected_name, purchase_frames=frames)
                 if 0 <= after < before:
+                    unresolved_parts.discard(selected_name)
                     paid_shelf = auto.screenshot
                     log.info(f"饰品购买已扣款 {before - after}，剩余 {after}，饰品={selected_name or '未识别'}")
                     if selected_name and advisor is not None and hasattr(advisor, "record_acquired_gift"):
@@ -2873,6 +2883,9 @@ class Shop:
             if retry() is False:
                 raise self.RestartGame()
 
+            if unresolved_parts:
+                log.info(f"关键材料报价或名称未核实，保留货架停止刷新：{sorted(unresolved_parts)}")
+                break
             # Purchases already verify their own debits. This final balance
             # is used only to price a refresh. Keep the connection check above.
             if hollow and self.max_keyword_refresh == self.max_normal_refresh == 0:
@@ -5503,7 +5516,10 @@ class Shop:
             empty = getattr(getattr(self, "expert_advisor", None), "exhausted_s1", set())
             eligible = [index for index in eligible if index not in empty]
         if self._noir():
-            dyehouse = getattr(self, "noir_dyehouse", False) is True and len(ranks) == 12 and ranks[7] == 6
+            from module.expert.noir_route import SIX_RANKS
+
+            dyehouse = (getattr(self, "noir_dyehouse", False) is True and len(ranks) == 12
+                        and (ranks[7] == 6 or tuple(ranks) == SIX_RANKS))
             targets = (2, 0, 3, 5, 7) if dyehouse else (2, 0, 3, 5)
             return [idx for idx in eligible if idx in targets and ranks[idx] <= 7]
         return eligible
