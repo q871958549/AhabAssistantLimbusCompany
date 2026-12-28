@@ -1394,8 +1394,8 @@ def _run_cycle(args: argparse.Namespace) -> int:
             modules_before = resume["modules_before"]
             recovery.record_resume(resume, out_dir, "mirror_map")
         elif initial["scene"] == "mirror_map":
-            recovery.verify_in_place_menu(args.recover_from, out_dir, resume, initial,
-                                          read_resources=read_lobby_resources)
+            args.resume_in_place = recovery.verify_in_place_menu(args.recover_from, out_dir, resume, initial,
+                                                                 read_resources=read_lobby_resources, display=args.display)
             modules_before = resume["landing_modules"]
             if modules_before < args.min_modules:
                 raise recovery.RecoveryDenied("无限镜牢入口模块不足")
@@ -1675,7 +1675,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
             advisor_source = resume["source"]
             _emit(f"[RECOVERY] restored advisor history from {advisor_source}")
         elif (resume.get("fusion_stop") or resume.get("hollow_restart") or resume.get("defeat_retry") or resume.get("solo_stop")
-              or resume.get("final_victory") or "pack_left" in resume):
+              or resume.get("final_victory") or resume.get("boss_map") or "pack_left" in resume):
             raise recovery.RecoveryDenied("中断后无法恢复原局账本，停止操作")
         if resume.get("hollow_controls"):
             if not advisor_source:

@@ -3378,12 +3378,18 @@ def shop_map_origin(source, out_dir, info, initial, display, *, read_resources):
     return prior, modules, when
 
 
-def verify_in_place_menu(source, out_dir, info, initial, *, read_resources):
-    """A previous build could stop at the Infinity entrance before opening the dialog."""
+def verify_in_place_menu(source, out_dir, info, initial, *, read_resources, display=None):
+    """An in-dungeon map is already past the save entrance. Do not click Enter there."""
+    if initial.get("floor_hint") == 15 and "正在探索第15层" in _words(initial):
+        from scripts.ops import mirror_boss_map
+
+        mirror_boss_map.verify(source, out_dir, info, initial, display)
+        return True
     check_save(info, initial, dialog=False)
     if not _infinity_save(info, initial):
         raise RecoveryDenied("未核实无限镜牢当前主题")
     _verify_prior_menu(source, out_dir, info, read_resources)
+    return False
 
 
 def _verify_prior_menu(source, out_dir, info, read_resources):

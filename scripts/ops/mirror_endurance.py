@@ -190,9 +190,14 @@ def previous_segment(run: Path, summary: dict, *, review_conversion=None) -> Pat
                     <= saved["interrupted_at"] + 7200):
                 return prior
             return None
+        boss_map = (receipt.get("boss_map") is True and receipt.get("cycle_playback") is True
+                    and receipt.get("resumed_scene") == "mirror_map" and saved["outcome"] == "timeout"
+                    and floor == 15 and receipt.get("map_starlight") == saved.get("last_map_starlight")
+                    and all((run / name).is_file() and not (run / name).is_symlink()
+                            for name in ("recover_boss_map_1.png", "recover_boss_map_2.png")))
         if (receipt != read_json(run / "recovery.json") or receipt["source"] != source
                 or receipt["floor"] != floor or receipt["preset"] != "full_3"
-                or (not playback and receipt["resumed_scene"] not in ("battle", "settlement_check"))
+                or (not playback and not boss_map and receipt["resumed_scene"] not in ("battle", "settlement_check"))
                 or any(receipt[k] != saved[k] for k in ("team", "mode", "entry_starlight", "interrupted_at", "modules_before"))
                 or (receipt.get("landing_modules", receipt["modules_before"]) != summary["modules_before"]
                     and not (playback and review_conversion and review_conversion(run, prior, summary, saved)))
@@ -278,7 +283,8 @@ def final_fights(segments):
     for segment in segments:
         rows = [e for e in segment.get("battle_events") or [] if isinstance(e, dict) and e.get("floor") == 15]
         receipt = segment.get("recovery") or {}
-        if (rows and fights and receipt.get("cycle_playback") is True and receipt.get("infinity_menu") is True
+        if (rows and fights and receipt.get("cycle_playback") is True
+                and (receipt.get("infinity_menu") is True or receipt.get("boss_map") is True)
                 and receipt.get("resumed_scene") == "mirror_map" and segment.get("start_floor") == 15
                 and receipt.get("floor") == 15 and segment.get("opening_cost") == 0
                 and segment.get("advisor_source") and segment["advisor_source"] == receipt.get("source")
@@ -286,7 +292,9 @@ def final_fights(segments):
             prior = receipt.get("last_wave_turn")
             first = next((row for e in rows for row in e.get("clash_observations") or [] if row.get("marker")), {})
             if (isinstance(prior, list) and len(prior) == 3 and prior == fights[-1].get("last_wave_turn")
-                    and all(type(n) is int and n >= 1 for n in prior) and 1 < prior[0] <= prior[1]
+                    and all(type(n) is int and n >= 1 for n in prior)
+                    and (1 < prior[0] <= prior[1]
+                         or (receipt.get("boss_map") is True and prior[:2] == [1, 1] and prior[2] > 1))
                     and first.get("attempt") == 0 and first.get("marker") == [1, prior[1], 1]):
                 rows[0] = dict(rows[0], map_replay=True)
         fights.extend(rows)
