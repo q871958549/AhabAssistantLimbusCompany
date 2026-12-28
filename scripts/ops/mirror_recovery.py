@@ -13,7 +13,7 @@ from pathlib import Path
 
 import psutil
 
-from scripts.ops import managed_display
+from scripts.ops import farm_doll, managed_display
 from scripts.ops.inspect_screen import inspect_screen
 from scripts.ops.mirror_stalled_board import crab_board as _crab_board
 from scripts.ops.mirror_state import read_json, write_json
@@ -23,7 +23,6 @@ SKILL_REFUSAL = "exception:SkillQuoteRejected"
 FUSION_STOP = "exception:FusionDialogBlocked"
 INTERRUPTED = {"timeout", "display_lost", "game_lost", "stuck_battle_timeout", SKILL_REFUSAL, FUSION_STOP}
 MAX_SAME_FLOOR = 2
-
 
 class RecoveryDenied(RuntimeError):
     pass
@@ -785,7 +784,8 @@ def _checkpoint_from(source, mode, team, preset, s, h):
         raise RecoveryDenied("模块不足或已扣除结算费用")
     prior = s.get("recovery") or {}
     count = prior.get("attempt", 0) if prior.get("floor") == floor else 0
-    if count >= MAX_SAME_FLOOR or (skip_skill and count):
+    if ((skip_skill and count) or (count >= MAX_SAME_FLOOR and not
+            farm_doll.approved_extra(source, s, h, current_game_start(), time.time()))):
         raise RecoveryDenied("同一层续局次数已达上限")
     pack = _selected_pack(source, floor) if floor > 5 or (event_stop and floor == 2 and mode == "endless_15f") else None
     shop = {}

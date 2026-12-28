@@ -450,6 +450,7 @@ class Battle:
         # captures. The Hollow opener has its own E.G.O transition protocol.
         guard_selection = turn_budget is not None and not infinite_battle and opening_action is None
         submitted_marker = None
+        checked_doll = False
         submitted_number = ""
         repeats = 0
         repeat_since = None
@@ -811,6 +812,14 @@ class Battle:
                                 and marker == submitted_marker and (card := self._mirror_winrate_card())):
                             self._mirror_gear_sent = True
                             self._retry_mirror_winrate(card, marker=marker)
+                        if (repeats >= 4 and not checked_doll and marker == submitted_marker == ("1/1", "3")
+                                and cfg.set_win_size == 1440):
+                            from tasks.battle.stalled_doll import try_doll_turn
+
+                            checked_doll = True
+                            if try_doll_turn(marker):
+                                self._mirror_gear_sent = True
+                                log.info("木偶三回合已确认亮起并提交，等待新回合")
                         sleep(.4)
                         continue
                 if is_new_turn:
