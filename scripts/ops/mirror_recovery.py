@@ -162,7 +162,10 @@ def _reload_origin(source: Path, s, h, *, watchdog=False):
 def checkpoint(source: Path, mode: str, team: int, preset: str) -> dict:
     s = read_json(source / "cycle_summary.json")
     h = read_json(source / "last_progress.json")
-    return _checkpoint_from(source, mode, team, preset, s, h)
+    info = _describe_interruption(source, mode, team, preset, s, h)
+    if not 1 <= info["attempt"] <= MAX_SAME_FLOOR:
+        raise RecoveryDenied("同一层续局次数已达上限")
+    return info
 
 
 def _watchdog_interruption(source, s, h, *, scene):
@@ -720,7 +723,7 @@ def _last_unlabelled_turn(source, saved, heartbeat, event, marker):
     return None
 
 
-def _checkpoint_from(source, mode, team, preset, s, h):
+def _describe_interruption(source, mode, team, preset, s, h):
     floor = h.get("floor")
     pack_left = None
     if floor == 14 and s.get("max_floor") == 15 and s.get("outcome") == "timeout":
@@ -784,8 +787,7 @@ def _checkpoint_from(source, mode, team, preset, s, h):
         raise RecoveryDenied("模块不足或已扣除结算费用")
     prior = s.get("recovery") or {}
     count = prior.get("attempt", 0) if prior.get("floor") == floor else 0
-    if ((skip_skill and count) or (count >= MAX_SAME_FLOOR and not
-            farm_doll.approved_extra(source, s, h, current_game_start(), time.time()))):
+    if type(count) is not int or count < 0 or (skip_skill and count):
         raise RecoveryDenied("同一层续局次数已达上限")
     pack = _selected_pack(source, floor) if floor > 5 or (event_stop and floor == 2 and mode == "endless_15f") else None
     shop = {}
@@ -822,8 +824,7 @@ def _checkpoint_from(source, mode, team, preset, s, h):
     if panel == "hollow_restart":
         pack = frozen["confirmed_pack"]
         shop.update(original_farm=frozen["original_farm"], frozen_hashes=frozen["frozen_hashes"])
-    # A cycle cutoff can land during playback, after the last recorded
-    # selection. Only the interrupted battle itself may support a new wave.
+    # Only a battle interrupted during playback may support a new wave.
     events = s.get("battle_events")
     last = events[-1] if isinstance(events, list) and events and isinstance(events[-1], dict) else {}
     partial = _last_unlabelled_turn(source, s, h, last, marker) if mode == "endless_15f" and preset == "full_3" else None
@@ -925,15 +926,15 @@ def restore_advisor(advisor, source: Path, out_dir: Path, info: dict) -> bool:
             or not times[0] <= times[1] <= times[2]
             or read_json(out_dir / "recovery.json") != info):
         return False
-    # The checkpoint must still describe the same interruption, not a later
-    # settlement or a different launch that happened to use the same floor.
+    # Verify a recorded landing without requesting another attempt.
     saved = read_json(source / "cycle_summary.json")
     heartbeat = read_json(source / "last_progress.json")
     try:
-        expected = _checkpoint_from(source, info["mode"], info["team"], info["preset"], saved, heartbeat)
+        expected = _describe_interruption(source, info["mode"], info["team"], info["preset"], saved, heartbeat)
     except (RecoveryDenied, KeyError, TypeError, AttributeError):
         return False
-    if (("pack_left" in expected) != (info.get("resumed_scene") == "theme_pack")
+    if ((expected["attempt"] > MAX_SAME_FLOOR and not farm_doll.confirmed_history(source, saved, heartbeat, info))
+            or ("pack_left" in expected) != (info.get("resumed_scene") == "theme_pack")
             or ("pack_left" in info) != ("pack_left" in expected)
             or any(info.get(key) != value for key, value in expected.items())):
         return False
@@ -998,8 +999,7 @@ def _restore_history(advisor, saved):
             or not isinstance(gifts, list) or not all(isinstance(g, str) for g in gifts)
             or any(advisor.trial_ledger.values()) or advisor.owned_gifts):
         return False
-    # Replace, never add the earlier segment twice. Do not import pending
-    # inputs, purchase attempts, health warnings, or a previous floor's HUD.
+    # Replace once. Never import pending inputs, attempts, warnings or an old HUD.
     advisor.trial_ledger.update(ledger)
     for gift in gifts:
         advisor.record_acquired_gift(gift, source="resume")

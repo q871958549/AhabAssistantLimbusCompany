@@ -1039,3 +1039,49 @@ def test_durability_trial_keywords_capped_at_25() -> None:
     assert res_legacy is not None
     assert res_legacy["trial_keyword_overrides"]["体力上限"] == 25.0
 
+
+
+@pytest.mark.parametrize("case", ["lost", "intact", "other_source", "advanced", "changed", "retry", "ordinary"])
+def test_stalled_battle_rejoin_cannot_teach_pack_or_trial_weights(tmp_path, case):
+    run = tmp_path / "farm_20261228_225042"
+    run.mkdir()
+    resume = dict(source="prior", resumed_scene="battle", floor=3, last_wave_turn=[1, 1, 3])
+    event = dict(floor=3, deadline_reached=True, stalled=True, verified_advances=0,
+                 battle_restarts=0, last_wave_turn=[1, 1, 3], recent_wave_turns=[[1, 1, 3]])
+    summary = dict(mode="farm_hard", outcome="stuck_battle_timeout", max_floor=3, team=2, recovery=resume,
+                   advisor_source="prior", owned_gifts=["采血包"], trial_ledger={"offense_level": 3},
+                   battle_events=[event])
+    if case == "lost":
+        summary.update(advisor_source=None, owned_gifts=[], trial_ledger={"offense_level": 0})
+    if case == "other_source":
+        summary["advisor_source"] = "other"
+    if case == "advanced":
+        event["verified_advances"] = 1
+    if case == "changed":
+        event["last_wave_turn"] = [1, 1, 4]
+    if case == "retry":
+        event["battle_restarts"] = 1
+    if case == "ordinary":
+        summary.pop("recovery")
+    (run / "cycle_summary.json").write_text(json.dumps(summary))
+    missing = case in ("lost", "other_source")
+    claim = "0饰品硬打导致超时" if missing else "本段计时触发上限"
+    client = _FakeClient(json.dumps(dict(diagnosis=claim, pack_danger_overrides={"木偶": 5},
+                                        trial_keyword_overrides={"攻击等级": 5})))
+    result = LocalCoach(client=client, memory_dir=tmp_path / "kpi", kb=False).postmortem(run, dry_run=True)
+    prompt = client.calls[0]["messages"][1]["content"]
+    evidence = json.loads(prompt.split("Run summary:\n")[1].split("\n\n")[0])
+    if missing or case == "intact":
+        assert result["pack_danger_overrides"] == result["trial_keyword_overrides"] == {}
+        assert "第3回合" in str(result["verified_notes"])
+        assert "第3回合" in evidence["续局核验"]
+    else:
+        assert "续局核验" not in evidence and result["pack_danger_overrides"]
+    if missing:
+        assert "owned_gifts_count" not in evidence and "owned_gifts_sample" not in evidence
+        assert "enemy_trial_modifiers" not in evidence
+        assert result["rejected_analysis"]["diagnosis"] == claim
+        assert claim not in LocalCoach._render_postmortem_md(result, run, None)
+        assert "攻击等级" not in str(result["verified_notes"])
+    else:
+        assert evidence["owned_gifts_count"] == 1 and result["diagnosis"] == claim

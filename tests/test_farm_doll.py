@@ -1,54 +1,86 @@
 """A stalled, unassigned doll turn. Never use an enemy count as a wave or a click as a receipt."""
-import json
 
 import numpy as np
 import pytest
 
 
-@pytest.mark.parametrize("case", ["ok", "missing", "later", "owner", "stale", "other", "tamper", "lower",
-                                  "count", "marker", "partial", "moved", "settled", "unrelated"])
-def test_operator_farm_retry_can_only_consume_the_reviewed_stop_once(tmp_path, monkeypatch, case):
-    from scripts.ops import farm_doll as f
-    folder = tmp_path/"farm_20261228_223556"
-    folder.mkdir()
-    h = dict(floor=3, modules_before=64, scene="battle", battle=dict(last_wave_turn=[1,1,3], verified_advances=0))
-    s = dict(mode="farm_hard", team=2, formation_number=2, starlight_preset="value", max_floor=3,
-             outcome="stuck_battle_timeout", modules_before=64, modules_after=None, interrupted_at=1300.,
-             entry_starlight=620, recovery=dict(attempt=2, floor=3, last_wave_turn=[1,1,3], confirmed_at=1210.),
-             battle_events=[dict(floor=3, last_wave_turn=[1,1,3], stalled=True, verified_advances=0,
-                                 deadline_reached=True, deadline_kind="stage_timeout")])
-    if case=="lower":
-        s["modules_before"]=h["modules_before"]=19
-    if case=="count":
-        s["recovery"]["attempt"]=3
-    if case=="marker":
-        h["battle"]["last_wave_turn"]=[1,1,4]
-    if case=="partial":
-        s["battle_events"][0]["verified_advances"]=1
-    if case=="settled":
-        s["modules_after"]=59
-    if case=="unrelated":
-        s["team"]=1
-    grant = tmp_path/"review.json"
-    payload = dict(source=str(folder), game_start=1000., interrupted_at=1300., attempt=3, floor=3,
-                   modules_before=64, entry_starlight=620, team=2, marker=[1,1,3], approved_at=1310.)
-    if case=="other":
-        payload["source"]=str(tmp_path)
-    if case=="tamper":
-        payload["interrupted_at"]=1301.
-    grant.write_text(json.dumps(payload))
-    grant.chmod(0o644 if case=="owner" else 0o600)
+@pytest.mark.parametrize("case", [
+    "ok", "missing", "wrong_source", "changed_prior", "unverified", "late", "time_mismatch", "wrong_floor",
+    "count", "marker", "partial", "settled", "other_team", "resource", "no_ledger", "wrong_hud", "no_inventory",
+    "negative_count", "fractional_count",
+])
+def test_confirmed_farm_history_does_not_grant_another_attempt(tmp_path, monkeypatch, case):
+    from module.expert.mirror_advisor import MirrorExpertAdvisor
+    from scripts.ops import mirror_recovery as recovery
+    from scripts.ops.mirror_state import write_json
+
+    advisor = MirrorExpertAdvisor(memory_path=tmp_path / "memory.json")
+    source, current = tmp_path / "source", tmp_path / "current"
+    common = dict(mode="farm_hard", team=2, preset="value", floor=3, entry_starlight=620, modules_before=64,
+                  last_scene="battle", skip_skill_floor=None, last_wave_turn=[1, 1, 3], resumed_scene="battle",
+                  verified_hud=["WAVE 1/1", 3])
+    prior = dict(common, source="first", attempt=2, confirmed_at=1210.)
+    receipt = dict(common, source=source.name, attempt=3, interrupted_at=1300., confirmed_at=1320.,
+                   started_at=1212., last_progress_at=1220., gap_sec=100., recovery_sec=20.)
+    beat = dict(floor=3, started_at=1212., last_progress_at=1220., modules_before=64, scene="battle",
+                battle=dict(last_wave_turn=[1, 1, 3], verified_advances=0))
+    event = dict(floor=3, last_wave_turn=[1, 1, 3], stalled=True, verified_advances=0,
+                 deadline_reached=True, deadline_kind="stage_timeout")
+    summary = dict(mode="farm_hard", team=2, formation_number=2, starlight_preset="value", max_floor=3,
+                   outcome="stuck_battle_timeout", modules_before=64, modules_after=None, interrupted_at=1300.,
+                   entry_starlight=620, recovery=prior, battle_events=[event], advisor_source="first",
+                   owned_gifts=["红染棉花", "采血包"], trial_ledger=dict(advisor.trial_ledger, offense_level=3))
+    write_json(source / "recovery.json", prior)
+    if case == "changed_prior":
+        prior["source"] = "mismatch"
+    if case == "wrong_source":
+        receipt["source"] = "elsewhere"
+    if case == "unverified":
+        receipt.pop("verified_hud")
+    if case == "late":
+        receipt.update(confirmed_at=3101., gap_sec=1881., recovery_sec=1801.)
+    if case == "time_mismatch":
+        receipt["recovery_sec"] = 7.
+    if case == "wrong_floor":
+        event["floor"] = 4
+    if case in ("negative_count", "fractional_count"):
+        prior["attempt"] = -1 if case == "negative_count" else 0.5
+    if case == "count":
+        prior["attempt"] = 3
+        receipt["attempt"] = 4
+        write_json(source / "recovery.json", prior)
+    if case == "marker":
+        beat["battle"]["last_wave_turn"] = [1, 1, 4]
+    if case == "partial":
+        event["verified_advances"] = 1
+    if case == "settled":
+        summary["modules_after"] = 64
+    if case == "other_team":
+        summary["team"] = receipt["team"] = 1
+    if case == "resource":
+        beat["modules_before"] = 60
+    if case == "no_ledger":
+        summary.pop("trial_ledger")
+    if case == "wrong_hud":
+        receipt["verified_hud"] = ["WAVE 1/1", 4]
+    if case == "no_inventory":
+        summary["owned_gifts"] = []
+    write_json(source / "cycle_summary.json", summary)
+    write_json(source / "last_progress.json", beat)
     if case != "missing":
-        monkeypatch.setenv("AALC_DOLL_REVIEW_ONCE", str(grant))
-    monkeypatch.setattr(f, "latest_farm", lambda p: case!="later")
-    monkeypatch.setattr(f, "verified_doll", lambda *a: True)
-    def consume():
-        return f.approved_extra(folder, s, h, 1001. if case=="moved" else 1000., 2011. if case=="stale" else 1320.)
-    assert consume() is (case=="ok")
-    if case=="ok":
-        assert not grant.exists()
-        monkeypatch.setenv("AALC_DOLL_REVIEW_ONCE", str(grant))
-        assert not consume()
+        write_json(current / "recovery.json", receipt)
+    monkeypatch.setenv("AALC_DOLL_REVIEW_ONCE", str(current / "recovery.json"))
+    assert recovery.MAX_SAME_FLOOR == 2
+    with pytest.raises(recovery.RecoveryDenied, match="同一层续局次数已达上限"):
+        recovery.checkpoint(source, "farm_hard", summary["team"], "value")
+    assert recovery.restore_advisor(advisor, source, current, receipt) is (case == "ok")
+    if case == "ok":
+        assert advisor.owned_gifts == summary["owned_gifts"]
+        assert advisor.trial_ledger == summary["trial_ledger"]
+        assert not recovery.restore_advisor(advisor, source, current, receipt)
+        assert advisor.trial_ledger["offense_level"] == 3
+    else:
+        assert not advisor.owned_gifts and not any(advisor.trial_ledger.values())
 
 
 @pytest.mark.parametrize("case", ["ok", "lit", "unknown", "changed", "same", "other_target", "early",

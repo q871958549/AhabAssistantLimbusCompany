@@ -370,6 +370,29 @@ def _wave_facts(review: dict) -> dict:
     return result
 
 
+def _stalled_rejoin(summary: dict) -> tuple[str, bool]:
+    """A single unchanged turn after rejoining gives no new evidence for strategy weights."""
+    receipt, battles = summary.get("recovery"), summary.get("battle_events")
+    if (summary.get("outcome") != "stuck_battle_timeout" or not isinstance(receipt, dict)
+            or receipt.get("resumed_scene") != "battle" or not isinstance(battles, list) or len(battles) != 1):
+        return "", False
+    battle, marker, floor = battles[0], receipt.get("last_wave_turn"), receipt.get("floor")
+    if (not isinstance(battle, dict) or not isinstance(marker, list) or len(marker) != 3
+            or not all(type(n) is int and n > 0 for n in marker) or marker[0] > marker[1]
+            or type(floor) is not int or not 1 <= floor <= 15 or floor != summary.get("max_floor")
+            or battle.get("floor") != floor or battle.get("last_wave_turn") != marker
+            or battle.get("recent_wave_turns") != [marker] or battle.get("stalled") is not True
+            or battle.get("deadline_reached") is not True or battle.get("exit_scene")
+            or battle.get("verified_advances") != 0 or battle.get("battle_restarts") != 0):
+        return "", False
+    source = receipt.get("source")
+    missing = not isinstance(source, str) or not source or source != summary.get("advisor_source")
+    note = f"第{floor}层第{marker[2]}回合接回后未确认推进，本段不调整卡包和苦难。"
+    if missing:
+        note += "未核实续局前的饰品和苦难，不能据此断定缺少饰品或输出不足。"
+    return note, missing
+
+
 def _settlement_only(summary: dict) -> bool:
     receipt = summary.get("recovery")
     if summary.get("mode") != "endless_15f" or not isinstance(receipt, dict) or summary.get("battle_events"):
@@ -916,7 +939,15 @@ class LocalCoach:
         if "health_gate" in trimmed_summary:
             trimmed_summary["run_warnings"] = trimmed_summary.pop("health_gate")
         effects = _enemy_modifiers(summary)
-        trimmed_summary["enemy_trial_modifiers"] = effects
+        stalled, missing = _stalled_rejoin(summary)
+        if stalled:
+            trimmed_summary["续局核验"] = stalled
+        if missing:
+            trimmed_summary.pop("owned_gifts_count", None)
+            trimmed_summary.pop("owned_gifts_sample", None)
+            effects = {}
+        else:
+            trimmed_summary["enemy_trial_modifiers"] = effects
         if summary.get("confirmed_shop_debits"):
             trimmed_summary["confirmed_shop_debits"] = summary["confirmed_shop_debits"]
         cur_overrides = {
@@ -1131,7 +1162,8 @@ class LocalCoach:
             log.warning("本地教练 JSON 未通过字段校验")
             return None
 
-        effects = _enemy_modifiers(summary)
+        stalled, missing = _stalled_rejoin(summary)
+        effects = {} if missing else _enemy_modifiers(summary)
         requested = validated["trial_keyword_overrides"]
         validated["trial_keyword_overrides"] = {k: v for k, v in requested.items() if k in effects}
         if len(requested) != len(validated["trial_keyword_overrides"]):
@@ -1185,13 +1217,18 @@ class LocalCoach:
             verified.append(f"- 在场人数读数覆盖 {samples}/{total} 段，波次首尾最多同时可见 {peak} 人。")
         if coverage := _casualty_coverage(summary):
             verified.append(f"- 战损观测覆盖 {coverage} 段，无法确认全局阵亡人数。")
-        if _unverified_claim(summary, validated):
+        if stalled:
+            verified.append(f"- {stalled}")
+            validated["pack_danger_overrides"] = {}
+            validated["trial_keyword_overrides"] = {}
+        if missing or _unverified_claim(summary, validated):
             # Retain the model text for audit, not in the fields read by a later reviewer.
             validated["rejected_analysis"] = {k: validated[k] for k in ("diagnosis", "root_causes", "notes")}
             validated.update(diagnosis="", root_causes=[], notes=[])
             validated["trial_keyword_overrides"] = {}
             validated["pack_danger_overrides"] = {}
-            verified.append("- 模型判断包含记录不支持的结论，已拦截本轮调权。")
+            if not missing:
+                verified.append("- 模型判断包含记录不支持的结论，已拦截本轮调权。")
         if not _settlement_only(summary) and (deadlines := _battle_deadlines(summary)) is not None:
             verified.append(f"- 共 {len(summary['battle_events'])} 段战斗计时，触发战斗时限 {deadlines} 次。")
         if effects:
