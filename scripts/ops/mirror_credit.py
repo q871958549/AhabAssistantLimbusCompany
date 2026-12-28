@@ -176,7 +176,12 @@ def _archived_opening(path, screen, balance):
 
 
 def _final_six(token, balance):
-    """Only the last glyph may be ambiguous. The numeric prefix is independent evidence."""
+    """Only the last glyph may be ambiguous. Never discard a competing digit."""
+    if re.fullmatch(r"11[02-9]6", str(balance)):
+        # Two leading ones shift the star and the first digits. In this layout
+        # OCR split the last 6 into G6. Require *all* four digits to agree.
+        return (token["text"] == str(balance)[:3] + "G6" and .80 <= (token.get("score") or 0) <= 1
+                and abs(token["cx"] - 1666) <= 3 and abs(token["cy"] - 97) <= 3)
     return (re.fullmatch(r"1[02-9]{2}6", str(balance)) is not None
             and token["text"] == str(balance)[:3] + "G" and .80 <= (token.get("score") or 0) <= 1
             and abs(token["cx"] - 1663) <= 3 and abs(token["cy"] - 98) <= 3)
@@ -215,10 +220,14 @@ def _narrow_owned(path: Path, screen: tuple, balance: int) -> bool:
         parts = sorted((x,y,w,h) for x,y,w,h,area in cv2.connectedComponentsWithStats(ink)[2][1:] if area > 80)
         if len(parts) != 5:
             return False
-        star = (14, 20, 36, 35) if six else (28, 18, 35, 36)
+        if six and str(balance).startswith("11"):
+            star, starts = (21, 18, 35, 36), (65, 79, 94, 114)
+        elif six:
+            star, starts = (14, 20, 36, 35), (59, 73, 94, 114)
+        else:
+            star, starts = (28, 18, 35, 36), (72, 86, 99, 114)
         if any(abs(a-b) > 2 for a, b in zip(parts[0], star, strict=True)):
             return False
-        starts = (59,73,94,114) if six else (72,86,99,114)
         for (x,y,w,h), start, digit in zip(parts[1:], starts, str(balance), strict=True):
             if (abs(x-start) > 2 or abs(y-19) > 2 or abs(h-34) > 2
                     or abs(w - (9 if digit=="1" else 14)) > 1):

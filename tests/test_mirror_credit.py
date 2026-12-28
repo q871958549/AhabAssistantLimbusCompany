@@ -1679,11 +1679,13 @@ def test_push_opening_weak_four_digits_need_two_real_readings(tmp_path, monkeypa
         recovery.owned_starlight(screen)
 
 
+@pytest.mark.parametrize("split", [False, True], ids=["final_G", "split_G6"])
 @pytest.mark.parametrize("issue", [
     "ok", "zero", "low_crop", "last_digit", "different", "masked", "weak", "changed", "duplicate",
     "other_label", "conflict", "first_conflict", "normal", "unavailable", "low_balance", "weak_header", "missing_done",
+    "wrong_layout", "extra_digit",
 ])
-def test_final_six_in_star_balance_requires_two_matching_fields_and_four_reads(tmp_path, monkeypatch, issue):
+def test_final_six_in_star_balance_requires_two_matching_fields_and_four_reads(tmp_path, monkeypatch, issue, split):
     from PIL import ImageDraw
 
     from module import ocr as ocr_module
@@ -1692,8 +1694,13 @@ def test_final_six_in_star_balance_requires_two_matching_fields_and_four_reads(t
     first, second = tmp_path/"starlight_entry.png", tmp_path/"verified_opening.png"
     image = Image.new("L", (2560, 1440))
     pen = ImageDraw.Draw(image)
-    pen.rectangle((1604, 80, 1639, 114), outline=200, width=3)
-    for x, width in ((1649, 9), (1663, 15), (1684, 14), (1704, 14)):
+    amount = 1146 if split else 1206
+    star = (1611, 78, 1645, 113) if split != (issue == "wrong_layout") else (1604, 80, 1639, 114)
+    pen.rectangle(star, outline=200, width=3)
+    if issue == "extra_digit":
+        pen.rectangle((1721, 79, 1734, 112), fill=200)
+    digits = ((1655, 9), (1669, 9)) if split else ((1649, 9), (1663, 15))
+    for x, width in (*digits, (1684, 14), (1704, 14)):
         pen.rectangle((x, 79, x+width-1, 112), fill=200)
     pen.rectangle((1709, 87, 1717 if issue != "zero" else 1713, 94), fill=0)
     pen.rectangle((1709, 100, 1712, 107), fill=0)
@@ -1704,9 +1711,11 @@ def test_final_six_in_star_balance_requires_two_matching_fields_and_four_reads(t
     os.utime(first, (100, 100))
     os.utime(second, (101, 101))
     text = {"different": "12GG", "conflict": "121G", "other_label": "120C"}.get(issue, "120G")
+    if split:
+        text = {"different": "11GG6", "conflict": "114G0", "other_label": "114C6"}.get(issue, "114G6")
     items = _screen([("西西弗的星之恩惠", 495, 89), ("拥有", 1488, 95), ("可用", 1885, 96),
-                     ("完成", 2392, 1343), (text, 1663, 98)])[0]
-    items[-1]["score"] = .49 if issue == "weak" else .8699
+                     ("完成", 2392, 1343), (text, 1666 if split else 1663, 98)])[0]
+    items[-1]["score"] = .49 if issue == "weak" else (.8004 if split else .8699)
     if issue == "duplicate":
         items.append(items[-1].copy())
     if issue == "masked":
@@ -1725,7 +1734,7 @@ def test_final_six_in_star_balance_requires_two_matching_fields_and_four_reads(t
     def engine(pixels, *, use_cls):
         assert not use_cls
         reads.append(pixels.shape[:2])
-        return SimpleNamespace(txts=["1200" if issue == "last_digit" and len(reads) == 3 else "1206"],
+        return SimpleNamespace(txts=["1200" if issue == "last_digit" and len(reads) == 3 else str(amount)],
                                scores=[.979 if issue == "low_crop" and len(reads) == 4 else .99])
 
     monkeypatch.setattr(ocr_module, "ocr", SimpleNamespace(engine=engine))
@@ -1737,12 +1746,12 @@ def test_final_six_in_star_balance_requires_two_matching_fields_and_four_reads(t
         first.unlink()
 
     def run():
-        recovery.record_opening(summary, 1096 if issue == "low_balance" else 1206, tmp_path, ":2", resuming=False)
+        recovery.record_opening(summary, 1096 if issue == "low_balance" else amount, tmp_path, ":2", resuming=False)
 
     if issue == "ok":
         run()
-        assert summary["entry_starlight"] == 1206 and len(reads) == 4 and len(set(reads)) == 2
-        assert credit._report_opening(second, (items, image.size), 1206)
+        assert summary["entry_starlight"] == amount and len(reads) == 4 and len(set(reads)) == 2
+        assert credit._report_opening(second, (items, image.size), amount)
     else:
         with pytest.raises(recovery.RecoveryDenied):
             run()
