@@ -84,3 +84,83 @@ def mist_panel(screen: dict, stars: int) -> bool:
                 or not (.92 if text == "烟霾与铁丝网" else .94) <= (item.get("score") or 0) <= 1):
             return False
     return not expected
+
+
+def insulator_stop(source: Path, saved: dict, beat: dict, shop: dict, last: dict, balance: int, stamp: float) -> dict:
+    """Prove the early full opening, completed recipe and every paid action before an award check."""
+    from scripts.ops.mirror_credit import _ocr, _opening
+    from scripts.ops.mirror_recovery import RecoveryDenied
+
+    rebate = beat["floor"] == 5
+    bonus = "返利礼券" if rebate else "天使所私"
+
+    gifts = saved["owned_gifts"]
+    stars = saved["last_map_starlight"]
+    pages = [source / name for name in ("starlight_entry.png", "verified_opening.png")]
+    sales = [d for d in shop["debits"] if d["kind"] == "purchase"]
+    if (saved["team"] != 3 or saved["start_floor"] != 0 or saved["opening_cost"] != 930
+            or saved.get("recovery") or saved.get("advisor_source") or saved.get("trial_sources")
+            or saved.get("modules_consumed") is not None or type(stars) is not int or stars < 0
+            or type(balance) is not int or balance < 0 or not 0 <= stamp - saved["interrupted_at"] <= 10
+            or not isinstance(gifts, list) or gifts[-1] != "绝缘子" or bonus in gifts
+            or not {"不间断电源装置", "微型电线杆"} <= set(gifts) or last["last_route"].get("map_alive") != 12
+            or shop.get("fusion_prompts") != [dict(method="system", recipe="charge_1.png", gift="绝缘子")]
+            or shop["unconfirmed"] != 0 or shop.get("unconfirmed_actions")
+            or any(d["kind"] not in ("skill_replacement", "party_heal", "purchase")
+                   or type(d["before"]) is not int or type(d["after"]) is not int for d in shop["debits"])
+            or not sales or any(d["gift"] not in gifts for d in sales if d.get("gift"))
+            or (not rebate and any(not d.get("gift") for d in sales))
+            or last["shops"][0]["purchase"] != dict(count=len(sales), spent=sum(d["cost"] for d in sales))
+            or source.is_symlink() or any(path.is_symlink() for path in pages)
+            or not beat["started_at"] <= pages[0].stat().st_mtime < pages[1].stat().st_mtime <= beat["last_progress_at"]
+            or (not rebate and not all(_opening(_ocr(path), saved["entry_starlight"]) for path in pages))):
+        raise RecoveryDenied("未核实原局开局、扣款或绝缘子回执")
+    if rebate:
+        if (saved.get("noir_dyehouse") is not True or saved.get("noir_faust") != "10212"
+                or saved["modules_before"] < 20 or saved["owned_gifts"].count("绝缘子") != 1
+                or not _rebate_debits(source, shop, beat)
+                or not _rebate_opening(source, pages[1], saved["entry_starlight"])):
+            raise RecoveryDenied("未核实五层赠品的开局或付款凭据")
+        return dict(fusion_stop=True, rebate_bonus=True, paid_shop_balance=balance, pause_at=stamp,
+                    bonus_stars=stars, first_started_at=beat["started_at"])
+    return dict(fusion_stop=True, poise_bonus=True, paid_shop_balance=balance, pause_at=stamp, bonus_stars=stars)
+
+
+def _rebate_opening(source, page, balance):
+    from scripts.ops.mirror_credit import _ocr, matched_push_opening
+
+    items, size = _ocr(page)
+    return matched_push_opening(source, dict(saved_path=str(page), ocr_items=items, image_size=size), balance)
+
+
+def _rebate_debits(source, shop, beat):
+    """Match the cropped offer and receipt of the one unnamed purchase without crediting an inferred gift."""
+    from PIL import Image
+
+    from scripts.ops.inspect_screen import _run_ocr_on_image
+
+    skill, heal, item, *rest = shop["debits"]
+    docs = {"offer": "item_f5_visit1_1_offer.png", "receipt": "item_f5_visit1_1_receipt.png"}
+    if (skill["kind"] != "skill_replacement" or skill["cost"] != 120
+            or skill.get("selection") != dict(sinner="以实玛利", source="shelf")
+            or heal["kind"] != "party_heal" or heal["cost"] != 100
+            or item["kind"] != "purchase" or item.get("gift") != "" or item["cost"] != 200
+            or shop.get("unnamed_purchases") != [dict(before=item["before"], after=item["after"], cost=200, images=docs)]
+            or [d["gift"] for d in rest] != ["宝石振子", "微型电线杆", "酸味的酒香"]
+            or any(d["kind"] != "purchase" for d in rest)):
+        return False
+    last = beat["last_progress_at"]
+    for name, size in zip(docs.values(), ((347, 164), (388, 124)), strict=True):
+        path = source / name
+        if path.is_symlink() or not path.is_file() or not last < path.stat().st_mtime <= beat["last_touch_at"]:
+            return False
+        last = path.stat().st_mtime
+        with Image.open(path) as shot:
+            if shot.size != size or shot.mode != "L" or shot.format != "PNG":
+                return False
+            x, y = shot.width // 2, shot.height // 2
+            crop = shot.crop((x - 70, y - 36, x + 70, y + 36))
+            title, = _run_ocr_on_image(crop.convert("RGB"), quiet=True)
+            if title["text"] != "膏血" or not .97 <= title["score"] <= 1:
+                return False
+    return True

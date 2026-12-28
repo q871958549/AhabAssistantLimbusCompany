@@ -419,8 +419,8 @@ def test_tremor_bonus_only_reconciles_the_original_paid_shop(tmp_path, issue):
 
 
 @pytest.mark.parametrize("issue", ["ok", "duplicate", "payment", "stars", "confidence", "position", "danger", "scene"])
-@pytest.mark.parametrize("poise", [False, True])
-def test_check_bonus_screen_is_unique_and_free(issue, poise):
+@pytest.mark.parametrize("poise,rebate", [(False, False), (True, False), (False, True)])
+def test_check_bonus_screen_is_unique_and_free(issue, poise, rebate):
     from scripts.ops.mirror_recovery import _bonus_panel
 
     fields = [("合成E.G.O饰品", 1282, 212), ("本342", 2039, 211), ("合成指南", 1921, 323),
@@ -430,23 +430,31 @@ def test_check_bonus_screen_is_unique_and_free(issue, poise):
     if poise:
         fields[5:7] = [("回合结束时，8呼吸法强度高于20级的友方单", 1465, 526),
                        ("位消耗1级%呼吸法强度并获得1层呼吸法", 1435, 577), ("天使所私", 822, 894)]
+    if rebate:
+        fields[5:7] = [("在商店进行强化时，以20%的概率返还消耗的经", 1475, 527),
+                       ("费。", 1107, 578), ("返利礼券", 822, 894)]
+        fields.extend([("CUSTOM LANGUAGE", 2468, 1421), ("Sh 05e5h E52", 872, 1345)])
     items = [dict(text=text, cx=x, cy=y, score=.99) for text, x, y in fields]
+    if rebate:
+        items[1]["score"] = .8016
+        items.extend([dict(text="开", cx=2268, cy=1304, score=.55), dict(text="Sh记", cx=1714, cy=1345, score=.61)])
+    confirm = next(i for i in items if i["text"] == "确认")
     if poise:
         items[1]["score"] = .7333
     if issue == "duplicate":
-        items.append(items[-1])
+        items.append(confirm)
     if issue == "payment":
         items.append(dict(text="消耗", cx=1366, cy=1358, score=.98))
     if issue == "position":
-        items[-1]["cx"] += 120
+        confirm["cx"] += 120
     if issue == "confidence":
-        items[-1]["score"] = .76
+        confirm["score"] = .76
     scene = "battle" if poise else "shop"
     screen = dict(image_size=[2560, 1440], scene=scene if issue != "scene" else "unknown",
                   danger_flags=["has_abandon_button"] if issue == "danger" else [], ocr_items=items)
-    assert _bonus_panel(screen, 343 if issue == "stars" else 342, poise=poise) == (issue == "ok")
+    assert _bonus_panel(screen, 343 if issue == "stars" else 342, poise=poise, rebate=rebate) == (issue == "ok")
     assert not _bonus_panel(screen, 342, poise=not poise)
-    assert not _bonus_panel(dict(screen, wave_hint="WAVE 1/1"), 342, poise=poise)
+    assert not _bonus_panel(dict(screen, wave_hint="WAVE 1/1"), 342, poise=poise, rebate=rebate)
 
 
 @pytest.mark.parametrize("fault", [
@@ -717,3 +725,67 @@ def test_inventory_and_fusion_restore_have_separate_sources(tmp_path, monkeypatc
     monkeypatch.setattr(inventory, "previous_hourglass", lambda *args: fault == "ok")
     rec._restore_fusion_history(advisor, tmp_path, 4 if fault == "wrong_visit" else 6)
     assert gained == ([("第一类永动机", "inventory_resume")] if fault in ("ok", "closed") else [])
+
+
+@pytest.mark.parametrize("fault", ["ok", "wrong_pack", "wrong_team", "opening", "gift", "duplicate", "receipt",
+                                    "history", "clock", "spent", "other", "low", "missing", "stale", "unconfirmed"])
+def test_rebate_stop_requires_original_fifth_shop_and_matching_debits(tmp_path, monkeypatch, fault):
+    from PIL import Image
+
+    from scripts.ops import inspect_screen, mirror_credit
+    from scripts.ops import mirror_recovery as rec
+
+    run = tmp_path / "mirror_loop/run_20261228_111658"
+    beat = dict(scene="shop", floor=5, progress_seq=15, started_at=100, last_progress_at=412,
+                last_touch_at=490, detail="in_shop step", modules_before=63)
+    write_json(run / "last_progress.json", beat)
+    stamp(run / "unverified_after.png", 500)
+    stamp(run / "starlight_entry.png", 101)
+    stamp(run / "verified_opening.png", 103)
+    monkeypatch.setattr(mirror_credit, "_ocr", lambda p: ([], (2560, 1440)))
+    monkeypatch.setattr(mirror_credit, "matched_push_opening", lambda *args: fault != "opening")
+    monkeypatch.setattr(inspect_screen, "_run_ocr_on_image", lambda im, quiet: [
+        dict(text="其他" if fault == "other" else "膏血", score=.87 if fault == "low" else .98, cx=70, cy=36)])
+    book = DecisionLedger(run)
+    title = "其他" if fault == "wrong_pack" else "区的奇"
+    book.record(5, "pack", refresh=False, candidate=title)
+    book.record(5, "pack_exit", left_screen=True, title=title)
+    book.record(5, "route", path=["shop"], direction="M", enter_clicked=True, map_alive=12)
+    book.record(5, "shop_open", amount=1155)
+    book.record(5, "skill_replacement", before=1155, after=1035, selection=dict(sinner="以实玛利", source="shelf"))
+    book.record(5, "party_heal", before=1035, after=935, quote=100)
+    shot = Image.new("L", (2560, 1440))
+    book.record(5, "purchase", before=935, after=735, gift="", purchase_frames=(shot, shot.copy()))
+    for label in ("offer", "receipt"):
+        path = run / f"item_f5_visit1_1_{label}.png"
+        os.utime(path, (449, 449) if label == "offer" else (450, 450))
+    if fault == "missing":
+        path.unlink()
+    if fault == "stale":
+        os.utime(path, (99, 99))
+    book.record(5, "purchase", before=734 if fault == "spent" else 735, after=582, gift="宝石振子")
+    book.record(5, "purchase", before=582, after=377, gift="微型电线杆")
+    book.record(5, "purchase", before=377, after=192, gift="酸味的酒香")
+    if fault == "unconfirmed":
+        book.record(5, "party_heal", before=192, after=None, quote=100)
+    book.record(5, "fusion_prompt", method="system", recipe="charge_1.png", gift=None if fault == "receipt" else "绝缘子")
+    gifts = ["不间断电源装置", "宝石振子", "微型电线杆", "酸味的酒香", "绝缘子"]
+    if fault == "duplicate":
+        gifts.insert(0, "返利礼券")
+    if fault == "gift":
+        gifts.pop(1)
+    saved = dict(mode="endless_15f", team=3, formation_number=3, starlight_preset="full_3", entry_starlight=1146,
+                 noir_dyehouse=True, noir_faust="10216" if fault == "wrong_team" else "10212", modules_before=63,
+                 modules_after=None, opening_cost=930, last_map_starlight=300, gift_systems=["charge", "tremor"],
+                 start_floor=0, max_floor=5, outcome=rec.FUSION_STOP, interrupted_at=450 if fault == "clock" else 499,
+                 owned_gifts=gifts, floor_decisions=compact_decisions(run), advisor_source="older" if fault == "history" else None,
+                 error_detail="未核实残影奖励或返回合成页，保留画面，停止后续合成")
+    write_json(run / "cycle_summary.json", saved)
+    if fault == "ok":
+        result = rec.checkpoint(run, "endless_15f", 3, "full_3")
+        assert result["rebate_bonus"] and result["fusion_stop"] and result["skip_skill_floor"] == 5
+        assert result["paid_shop_balance"] == 192 and result["bonus_stars"] == 300
+        assert result["first_started_at"] == 100 and "pending_charge" not in result
+    else:
+        with pytest.raises(rec.RecoveryDenied):
+            rec.checkpoint(run, "endless_15f", 3, "full_3")

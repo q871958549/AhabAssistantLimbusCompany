@@ -999,9 +999,9 @@ def _retry_reviewed_stop(state: dict, summary: dict, games: list[int], *, pack: 
     from scripts.ops.inspect_screen import _managed_probe_display
 
     source = Path(state.get("run_dir") or "")
-    mist = (summary.get("outcome") == recovery.FUSION_STOP
-            and summary.get("max_floor") == 4 and summary.get("team") == 3)
-    if ((not pack and not mist and summary.get("outcome") != recovery.SKILL_REFUSAL) or source.parent != LOOP_DIR or source.is_symlink()
+    receipt = ({4: "mist_receipt", 5: "rebate_bonus"}.get(summary.get("max_floor"))
+               if summary.get("outcome") == recovery.FUSION_STOP and summary.get("team") == 3 else None)
+    if ((not pack and not receipt and summary.get("outcome") != recovery.SKILL_REFUSAL) or source.parent != LOOP_DIR or source.is_symlink()
             or not re.fullmatch(r"run_[0-9]{8}_[0-9]{6}", source.name) or state.get("recover_from")
             or len(games) != 1 or not game_in_loop_scope(games)):
         return False
@@ -1047,10 +1047,10 @@ def _retry_reviewed_stop(state: dict, summary: dict, games: list[int], *, pack: 
                 screen, rc = recovery.inspect_screen(display=display, save_path=Path(folder) / "pack.png")
                 if rc or not mirror_pack_cutoff.verify(source, info, screen, display):
                     return False
-        elif mist:
-            if (info.get("mist_receipt") is not True or info.get("fusion_stop") is not True
+        elif receipt:
+            if (info.get(receipt) is not True or info.get("fusion_stop") is not True
                     or not 0 <= time.time() - info["pause_at"] <= 1800
-                    or not recovery.pending_mist_ready(source, info, display)):
+                    or not recovery.pending_receipt_ready(source, info, display)):
                 return False
         else:
             if type(info.get("skill_balance")) is not int or info["skill_balance"] < 0:

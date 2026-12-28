@@ -5050,7 +5050,7 @@ def test_skill_quote_ending_in_one_requires_complete_aligned_fields(monkeypatch,
     "ok", "price", "changed", "other", "prior", "other_title", "dialog", "no_owner", "second_discount",
     "wrong_button", "other_effect", "absent", "no_recognition", "fresh_stars", "old_stars", "other_recipe",
 ])
-@pytest.mark.parametrize("previous,bonus", [("震颤耦合", "翻新的商品"), ("绝缘子", "天使所私")])
+@pytest.mark.parametrize("previous,bonus", [("震颤耦合", "翻新的商品"), ("绝缘子", "天使所私"), ("绝缘子", "返利礼券")])
 def test_acknowledge_only_the_exact_unpaid_bonus(monkeypatch, issue, previous, bonus):
     mod, shop, auto, clicks, other, _ = _load_in_shop(monkeypatch)
     first = Image.new("L", (2560, 1440), 2)
@@ -5134,7 +5134,7 @@ def test_shop_discount_requires_the_full_effect_not_a_currency_substring(monkeyp
     "ok", "passive", "wrong_floor", "other_team", "spend", "duplicate", "missing", "mismatch", "stale",
     "lost_control", "new_dialog", "missing_frame",
 ])
-@pytest.mark.parametrize("floor,previous,bonus", [(9, "震颤耦合", "翻新的商品"), (2, "绝缘子", "天使所私")])
+@pytest.mark.parametrize("floor,previous,bonus", [(9, "震颤耦合", "翻新的商品"), (2, "绝缘子", "天使所私"), (5, "绝缘子", "返利礼券")])
 def test_recover_bonus_requires_exit_only_and_two_shelf_balances(monkeypatch, case, floor, previous, bonus):
     mod, shop, auto, clicks, other, _ = _load_in_shop(monkeypatch)
     shop.endless_rich_shop = True
@@ -7979,3 +7979,23 @@ def test_final_reject_skips_only_the_same_named_tier_after_scroll(monkeypatch, t
     shop.buy_gifts()
     assert clicks == [(1518, 802), (1518, 596)][:count]
     assert "mirror/shop/purchase_assets.png" not in buttons
+
+
+@pytest.mark.parametrize("fault", ["ok", "extra", "price", "percent", "reverse", "missing", "confirm", "weak"])
+def test_rebate_receipt_needs_the_exact_two_line_effect(monkeypatch, fault):
+    mod, _, _, clicks, actions, _ = _load_in_shop(monkeypatch)
+    effect = ("在商店进行强化时，以20%的概率返还消耗的经", "费。")
+
+    def read(crop):
+        words = {560: ("获得E.G.O饰品！",), 372: ("返利礼券",), 440: ("确认",), 877: effect}[crop.shape[1]]
+        if words == effect:
+            words = {"extra": words + ("购买",), "price": ("是否消耗100经", "费。"),
+                     "percent": (words[0].replace("20%", "2%"), "费。"),
+                     "reverse": words[::-1], "missing": words[:1]}.get(fault, words)
+        if fault == "confirm" and words == ("确认",):
+            words = ("购买",)
+        return SimpleNamespace(txts=words, scores=(.91 if fault == "weak" else .99,)*len(words))
+
+    monkeypatch.setattr(mod.ocr, "run", read)
+    assert mod._verified_bonus_card(Image.new("L", (2560, 1440)), "返利礼券") == (fault == "ok")
+    assert not clicks and not actions

@@ -89,7 +89,7 @@ def test_daily_overdue_alert_respects_reset_window(monkeypatch):
     "wait_reason", "skipped", "fusion", "newer", "wrong_run", "different_report", "stale_source",
     "replaced_case", "no_case", "retired", "exhausted", "cooldown", "farm", "missing_summary",
     "late_farm", "late_unit", "menu", "danger", "late_pause", "late_runner", "late_summary", "unknown_panel",
-    "mist", "mist_changed", "mist_expired", "mist_race", "mist_unrelated",
+    "mist", "mist_changed", "mist_expired", "mist_race", "mist_unrelated", "rebate", "rebate_unrelated", "rebate_changed",
 ])
 def test_stalled_shop_can_only_return_to_its_original_save(tmp_path, monkeypatch, case):
     from scripts.ops import inspect_screen
@@ -99,9 +99,9 @@ def test_stalled_shop_can_only_return_to_its_original_save(tmp_path, monkeypatch
 
     now = 1_800_000_000.
     run = tmp_path / "run_20261220_072556"
-    mist = case.startswith("mist")
-    floor, team = (4, 3) if mist else (3, 2)
-    outcome = recovery.FUSION_STOP if case == "fusion" or mist else recovery.SKILL_REFUSAL
+    receipt = case.startswith(("mist", "rebate"))
+    floor, team = (5, 3) if case.startswith("rebate") else (4, 3) if receipt else (3, 2)
+    outcome = recovery.FUSION_STOP if case == "fusion" or receipt else recovery.SKILL_REFUSAL
     issue = f"{outcome}:F{floor}"
     summary = dict(outcome=outcome, mode="endless_15f", team=team, starlight_preset="full_3",
                    max_floor=floor, battle_events=[], error_detail="quote")
@@ -154,11 +154,12 @@ def test_stalled_shop_can_only_return_to_its_original_save(tmp_path, monkeypatch
     monkeypatch.setattr(autoheal, "probe", probe)
 
     def check(source, mode, team, preset):
-        assert (source, mode, team, preset) == (run, "endless_15f", 3 if mist else 2, "full_3")
+        assert (source, mode, team, preset) == (run, "endless_15f", 3 if receipt else 2, "full_3")
         checks.append(source)
-        if mist:
+        if receipt:
             return dict(source=source.name, floor=floor, attempt=1, last_scene="shop", skip_skill_floor=floor,
-                        fusion_stop=True, mist_receipt=case != "mist_unrelated", paid_shop_balance=19,
+                        fusion_stop=True, mist_receipt=case.startswith("mist") and case != "mist_unrelated",
+                        rebate_bonus=case.startswith("rebate") and case != "rebate_unrelated", paid_shop_balance=19,
                         pause_at=now-1600 if case == "mist_expired" else now)
         if case == "spent":
             raise recovery.RecoveryDenied("balance decreased")
@@ -174,20 +175,20 @@ def test_stalled_shop_can_only_return_to_its_original_save(tmp_path, monkeypatch
                     attempt=2 if case == "duplicate" else 1, skip_skill_floor=None if case == "skipped" else 3,
                     skill_balance=1287, modules_before=91, entry_starlight=1311, paused_quote=case == "unknown_panel")
 
-    if mist:
+    if receipt:
         def ready(source, info, display):
             probes.append(display)
             if case == "mist_race":
                 runners.append(80)
-            return case != "mist_changed"
+            return case not in ("mist_changed", "rebate_changed")
 
-        monkeypatch.setattr(recovery, "pending_mist_ready", ready)
+        monkeypatch.setattr(recovery, "pending_receipt_ready", ready)
     monkeypatch.setattr(recovery, "checkpoint", check)
     monkeypatch.setattr(loop, "ensure_game_and_start", lambda s: launches.append(s.get("recover_from")) or True)
     monkeypatch.setattr(loop.time, "time", lambda: now + (60 if case == "waiting" else 301))
     assert loop.tick() == 0
     after = loop.load_state()
-    ready_case = case in ("safe", "mist")
+    ready_case = case in ("safe", "mist", "rebate")
     assert launches == ([str(run)] if ready_case else [])
     assert after["phase"] == ("RUNNING" if ready_case else "PAUSED" if case in {"paused", "late_pause"} else "STALLED")
     assert after["autoheal"]["attempts"] == (1 if ready_case else 3 if case == "cooldown" else 0)
