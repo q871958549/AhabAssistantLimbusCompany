@@ -1207,6 +1207,8 @@ def main() -> int:
 
 
 def _run_cycle(args: argparse.Namespace) -> int:
+    from scripts.ops import mirror_noir_opening
+
     os.environ["AALC_ISOLATED_DISPLAY"] = args.display
     socket_path = _display_socket_path(args.display)
 
@@ -1309,11 +1311,12 @@ def _run_cycle(args: argparse.Namespace) -> int:
                     or resume["modules_before"] < args.min_modules
                     or not mirror_pack_cutoff.verify(args.recover_from, resume, initial, args.display)):
                 raise recovery.RecoveryDenied("十五层选包与中断时不一致，保留现场")
-            args.resume_in_place = True
-            modules_before = resume["modules_before"]
+            args.resume_in_place, modules_before = True, resume["modules_before"]
+        elif resume.get("noir_opening"):
+            mirror_noir_opening.verify(args.recover_from, resume, initial, out_dir, args.display, auto=auto)
+            args.resume_in_place, modules_before = True, resume["modules_before"]
         elif mirror_victory.matches(args.recover_from, resume, initial, args.display, time.time()):
-            args.resume_in_place = True
-            modules_before = resume["modules_before"]
+            args.resume_in_place, modules_before = True, resume["modules_before"]
             resume["final_victory"] = True
             recovery.record_resume(resume, out_dir, "battle")
         elif resume.get("hollow_restart"):
@@ -1324,13 +1327,11 @@ def _run_cycle(args: argparse.Namespace) -> int:
         elif resume.get("hollow_controls"):
             if not recovery.verify_hollow_controls(args.recover_from, resume, initial, out_dir, args.display):
                 raise recovery.RecoveryDenied("九队首领战操作栏与中断时不一致，保留现场")
-            args.resume_in_place = True
-            modules_before = resume["modules_before"]
+            args.resume_in_place, modules_before = True, resume["modules_before"]
             recovery.record_resume(resume, out_dir, "battle")
         elif resume.get("fusion_stop"):
             pending_charge = recovery.resume_paid_fusion(auto, args.recover_from, out_dir, resume, initial, args.display)
-            args.resume_in_place = True
-            modules_before = resume["modules_before"]
+            args.resume_in_place, modules_before = True, resume["modules_before"]
         elif resume.get("timeout_shop_slots") and (initial["scene"] != "lobby" or not managed_display.matches(args.display)):
             recovery.verify_in_place_shop_map(args.recover_from, out_dir, resume, initial, args.display,
                                               read_resources=read_lobby_resources)
@@ -1340,20 +1341,17 @@ def _run_cycle(args: argparse.Namespace) -> int:
             args.resume_in_place = True
         elif resume.get("paused_quote"):
             recovery.return_from_paused_skill(auto, args.recover_from, out_dir, resume, initial, args.display)
-            args.resume_in_place = True
-            modules_before = resume["modules_before"]
+            args.resume_in_place, modules_before = True, resume["modules_before"]
         elif resume.get("defeat_retry"):
             recovery.verify_retry_page(args.recover_from, out_dir, resume, initial, args.display)
-            args.resume_in_place = True
-            modules_before = resume["modules_before"]
+            args.resume_in_place, modules_before = True, resume["modules_before"]
         elif resume.get("crab_stop") or resume.get("solo_stop") or resume.get("crab_six"):
             recovery.check_screen(initial)
             if initial["scene"] != "battle" or not recovery.verify_short_board(
                 args.recover_from, out_dir, resume, args.display
             ):
                 raise recovery.RecoveryDenied("未核实原战斗与行动槽，保留现场")
-            args.resume_in_place = True
-            modules_before = resume["modules_before"]
+            args.resume_in_place, modules_before = True, resume["modules_before"]
             recovery.record_resume(resume, out_dir, "battle")
         elif resume.get("aim_stop"):
             recovery.check_screen(initial)
@@ -1443,6 +1441,8 @@ def _run_cycle(args: argparse.Namespace) -> int:
                 raise recovery.RecoveryDenied("接回前主题卡包、游戏或存档已变化")
             recovery.record_resume(resume, out_dir, "theme_pack")
             _emit(f"[RECOVERY] 核实十五层原选包页面，剩余刷新 {resume['pack_left']}/5")
+        elif resume and resume.get("noir_opening"):
+            mirror_noir_opening.recheck(args.recover_from, out_dir, resume, args.display)
         elif resume and resume.get("final_victory"):
             _emit("[RECOVERY] 末波超时后出现战斗胜利，跳过暂停菜单，需再次核验")
         elif resume and resume.get("defeat_retry"):
@@ -1674,7 +1674,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
         elif recovery.restore_advisor(m.expert_advisor, args.recover_from, out_dir, resume):
             advisor_source = resume["source"]
             _emit(f"[RECOVERY] restored advisor history from {advisor_source}")
-        elif (resume.get("repair") or resume.get("fusion_stop") or resume.get("hollow_restart") or resume.get("defeat_retry") or resume.get("solo_stop")
+        elif (resume.get("noir_opening") or resume.get("repair") or resume.get("fusion_stop") or resume.get("hollow_restart") or resume.get("defeat_retry") or resume.get("solo_stop")
               or resume.get("final_victory") or resume.get("boss_map") or resume.get("crab_six") or "pack_left" in resume):
             raise recovery.RecoveryDenied("中断后无法恢复原局账本，停止操作")
         if resume.get("hollow_controls"):

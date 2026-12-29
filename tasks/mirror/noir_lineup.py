@@ -16,11 +16,26 @@ class NoirLineup:
         self.mirror = mirror
         self.evidence = evidence
         self._last_frame = None
+        self._recorded = set()
 
     def __bool__(self) -> bool:
         return self.evidence["state"] != "reserves"
 
     def read(self) -> Selection | None:
+        """Allow one settling frame. A full reserve roster needs two matching reads."""
+        from module.automation import auto
+
+        reading = self._read_frame()
+        if reading is None:
+            auto.sleep(.2)
+            reading = self._read_frame()
+        if reading is not None and len(reading[0]) == 7 and reading[1] == 12:
+            if self._read_frame() != reading:
+                return None
+            log.info("备战两次核实七个首发标记、十二人含后备")
+        return reading
+
+    def _read_frame(self) -> Selection | None:
         from module.automation import auto
         from tasks.teams.team_formation import (
             _find_selected_badges,
@@ -38,8 +53,19 @@ class NoirLineup:
             return None
         matches = _find_selected_badges(1.)
         slots = _map_selected_matches_to_slots(matches, anchor, 1.)
-        count, _ = read_battle_sinner_counts(1.)
-        if len(slots) != len(matches) or (count is not None and count != len(slots)):
+        count, limit = read_battle_sinner_counts(1.)
+        record = getattr(self.mirror.expert_advisor, "record_stage", None)
+        key = (tuple(sorted(slots)), len(matches), count, limit)
+        if record and self.evidence["state"] == "pending" and key not in self._recorded and len(self._recorded) < 3:
+            self._recorded.add(key)
+            record("noir_deployment", dict(slots=sorted(slots), matches=len(matches), count=count, limit=limit),
+                   screenshot=frame)
+        # Selected ribbons can cover the seven starters while the footer
+        # includes the five reserves. Never count this as the desired six.
+        front = {i for i, rank in enumerate(self.mirror.sinner_team) if 1 <= rank <= 7}
+        reserves = len(slots) == 7 and slots == front and count == limit == 12
+        if len(slots) != len(matches) or (count is not None and count != len(slots) and not reserves):
+            log.warning("黑派备战读数不符：标记=%d 位置=%s 总人数=%s 上限=%s", len(matches), sorted(slots), count, limit)
             return None
         return slots, count
 

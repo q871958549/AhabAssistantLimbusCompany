@@ -160,8 +160,7 @@ def _reload_origin(source: Path, s, h, *, watchdog=False):
 
 
 def checkpoint(source: Path, mode: str, team: int, preset: str) -> dict:
-    s = read_json(source / "cycle_summary.json")
-    h = read_json(source / "last_progress.json")
+    s, h = read_json(source / "cycle_summary.json"), read_json(source / "last_progress.json")
     if mirror_dawn_finish.stopped(s):
         return mirror_dawn_finish.checkpoint(source, s, h, mode, team, preset)
     info = _describe_interruption(source, mode, team, preset, s, h)
@@ -724,8 +723,11 @@ def _last_unlabelled_turn(source, saved, heartbeat, event, marker):
 
 
 def _describe_interruption(source, mode, team, preset, s, h):
-    floor = h.get("floor")
-    pack_left = None
+    from scripts.ops import mirror_noir_opening
+
+    if mirror_noir_opening.stopped(s):
+        return mirror_noir_opening.describe(source, s, h, mode, team, preset)
+    floor, pack_left = h.get("floor"), None
     if floor == 14 and s.get("max_floor") == 15 and s.get("outcome") == "timeout":
         from scripts.ops.mirror_pack_cutoff import pending
 
@@ -873,9 +875,7 @@ def _describe_interruption(source, mode, team, preset, s, h):
         **({"opening_source": origin["opening_source"]} if origin else {}),
         **({"skill_balance": s["floor_decisions"][-1]["shops"][-1]["skill_refusal"]["before"]}
            if skip_skill and mode == "endless_15f" else {}),
-        mode=mode,
-        team=team,
-        preset=preset,
+        mode=mode, team=team, preset=preset,
         floor=floor,
         attempt=count + 1,
         entry_starlight=s.get("entry_starlight"),

@@ -69,3 +69,68 @@ def test_noir_six_reads_formation_before_submitting_or_returning_to_reserves(cas
     else:
         assert actions == ([ranks] if case == "new" else [])
         assert info["state"] == "verified" and m.shop.sinner_team == ranks
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "reserve",
+        "six",
+        "bad_count",
+        "other_slot",
+        "shift",
+        "anchor",
+        "early",
+        "inconsistent",
+        "duplicate",
+        "wrong_size",
+        "stale",
+    ],
+)
+def test_frontline_badges_and_total_reserves_are_separate_readings(monkeypatch, case):
+    from module import automation
+    from tasks.mirror.noir_lineup import NoirLineup
+    from tasks.teams import team_formation as teams
+
+    m = state()
+    slots = {0, 1, 2, 3, 5, 7, 8}
+    if case == "other_slot":
+        slots.remove(1)
+        slots.add(6)
+    if case == "six":
+        slots.remove(1)
+    calls = []
+    first = SimpleNamespace(size=(2560, 1440))
+
+    def capture():
+        calls.append(1)
+        if case == "stale":
+            return first
+        return SimpleNamespace(size=(1280, 720) if case == "wrong_size" else (2560, 1440))
+
+    fake = SimpleNamespace(
+        check_stop=lambda: None,
+        take_screenshot=capture,
+        sleep=lambda _: None,
+        find_element=lambda p: None if case == "anchor" or (case == "early" and len(calls) == 1) else (2200, 180),
+    )
+    monkeypatch.setattr(automation, "auto", fake)
+    monkeypatch.setattr(teams, "_find_selected_badges", lambda _: [*slots, *([1] if case == "duplicate" else [])])
+    monkeypatch.setattr(teams, "_map_selected_matches_to_slots", lambda *a: slots)
+
+    def count(_):
+        if case == "inconsistent" and len(calls) > 1:
+            return 11, 12
+        if case == "shift":
+            return 12, 13
+        return (6 if case == "six" else 9 if case == "bad_count" else 12), 12
+
+    monkeypatch.setattr(teams, "read_battle_sinner_counts", count)
+    trial = NoirLineup(m, dict(state="pending"))
+    result = trial.read()
+    if case in ("reserve", "early", "six"):
+        assert result == (slots, 6 if case == "six" else 12)
+        if case != "six":
+            assert len(calls) >= 2
+    else:
+        assert result is None

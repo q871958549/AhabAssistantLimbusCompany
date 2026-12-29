@@ -826,11 +826,12 @@ def _handle_runner_dead(state: dict, now: float, *, game_lost: bool = False) -> 
             if hb.get("elapsed_sec") is not None:
                 summary["elapsed_sec"] = hb["elapsed_sec"]
             review.write_json(run_dir / "cycle_summary.json", summary)
-    previous = state.pop("previous_issue", None)
-    prior = int(state.get("infra_strikes", 0))
+    previous, prior = state.pop("previous_issue", None), int(state.get("infra_strikes", 0))
+    from scripts.ops import mirror_noir_opening
     from scripts.ops.mirror_recovery import INTERRUPTED, RecoveryDenied, checkpoint
 
-    if run_dir and summary.get("mode") == "endless_15f" and summary.get("outcome") in INTERRUPTED:
+    if (run_dir and summary.get("mode") == "endless_15f"
+            and (summary.get("outcome") in INTERRUPTED or mirror_noir_opening.stopped(summary))):
         try:
             verified = checkpoint(run_dir, "endless_15f", summary.get("team"), "full_3")
         except RecoveryDenied as exc:
