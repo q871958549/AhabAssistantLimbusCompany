@@ -431,6 +431,42 @@ def _return_to_push(summary, stamp, *, verified_by_child=False, clear_balance=No
     return loop.proceed()
 
 
+def _repair_failed_assignment(source, stamp):
+    """Do not touch a player owned by another runner or a different pause."""
+    from scripts.ops import mirror_repair
+
+    runners,games=loop.wd.scan_procs()
+    display=managed_display.active()
+    if (runners or len(games)!=1 or not display or not managed_display.enabled()
+            or not still_authorized(stamp) or not loop._runner_slot_available()):
+        return False
+    game=recovery.current_game_start()
+
+    def ours():
+        return (still_authorized(stamp) and loop.load_state().get("paused_phase")=="WAIT_RESOURCES"
+                and loop.wd.scan_procs()==([],games) and managed_display.matches(display)
+                and loop.game_in_loop_scope(games) and game and game==recovery.current_game_start()
+                and daily_schedule.enabled() and daily_schedule.DailyPlan().status()=="complete")
+
+    def stable():
+        return ours() and mirror_repair.same_idle_board(source,display) and ours()
+
+    def close():
+        return ours() and autoheal.close_game(_emit,expected=games[0])
+
+    with daily_schedule.LOOP.open("a") as gate,daily_schedule.RUNNER.open("a") as lock:
+        try:
+            for handle in (gate,lock):
+                fcntl.flock(handle,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        if not mirror_repair.reserve_restart(source,stable,close):
+            return False
+        _emit("同一木偶选牌连续无进展，仅重登隔离游戏一次，重新核对原存档")
+        return (still_authorized(stamp) and not loop.wd.scan_procs()[0]
+                and loop.wd.relaunch_game() and still_authorized(stamp))
+
+
 def follow(run_dir, stamp):
     while True:
         original = read_json(run_dir / "cycle_summary.json")
@@ -485,11 +521,18 @@ def follow(run_dir, stamp):
             try:
                 info = recovery.checkpoint(run_dir, "farm_hard", summary.get("team"), "value")
             except recovery.RecoveryDenied as exc:
-                _emit(f"续局停止 {exc}")
-                return 0
+                if (summary.get("outcome") != "stuck_battle_timeout" or summary.get("max_floor") != 3
+                        or not _repair_failed_assignment(run_dir,stamp)):
+                    _emit(f"续局停止 {exc}")
+                    return 0
+                try:
+                    info = recovery.checkpoint(run_dir,"farm_hard",summary["team"],"value")
+                except recovery.RecoveryDenied as denied:
+                    _emit(f"重登后无法核实存档 {denied}")
+                    return 0
             plan = ("farm_hard", info["team"])
             resume_args = ["--recover-from", str(run_dir)]
-            if not (controls or frozen or info.get("farm_quote_hashes")) and not recover_game_if_lost(stamp):
+            if not (controls or frozen or info.get("repair") or info.get("farm_quote_hashes")) and not recover_game_if_lost(stamp):
                 _emit("已暂停、游戏未就绪或已有其他控制程序")
                 return 0
         # A verified loss also leads to a new run. Never convert stamina
@@ -497,7 +540,14 @@ def follow(run_dir, stamp):
         fresh = "--recover-from" not in resume_args
         with (loop.LOOP_DIR / "loop.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            if controls:
+            if not fresh and info.get("repair"):
+                # The exclusive runner verifies both live frames and the single-use reservation.
+                if (not still_authorized(stamp) or not loop._runner_slot_available() or loop.wd.scan_procs()[0]
+                        or recovery.current_game_start() != info["repair"]["game"]
+                        or not managed_display.active() or daily_schedule.DailyPlan().status() != "complete"):
+                    _emit("修复接回的控制权、游戏或日常状态发生变化")
+                    return 0
+            elif controls:
                 # No lobby, inputs or relaunch. The locked child must match
                 # two fresh frames to the original unassigned battle.
                 game = recovery.current_game_start()

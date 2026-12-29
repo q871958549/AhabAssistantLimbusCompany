@@ -832,12 +832,13 @@ def _handle_runner_dead(state: dict, now: float, *, game_lost: bool = False) -> 
 
     if run_dir and summary.get("mode") == "endless_15f" and summary.get("outcome") in INTERRUPTED:
         try:
-            checkpoint(run_dir, "endless_15f", summary.get("team"), "full_3")
+            verified = checkpoint(run_dir, "endless_15f", summary.get("team"), "full_3")
         except RecoveryDenied as exc:
             summary["resume_checked"] = False
             state["wait_reason"] = str(exc)
         else:
             summary["resume_checked"] = True
+            summary["recovery_change"] = (verified or {}).get("repair")
             state["recover_from"] = str(run_dir)
     action = review.recovery_action(summary, previous, prior)
     key = review.issue_key(summary)

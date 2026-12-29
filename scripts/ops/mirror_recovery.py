@@ -13,7 +13,7 @@ from pathlib import Path
 
 import psutil
 
-from scripts.ops import farm_doll, managed_display
+from scripts.ops import farm_doll, managed_display, mirror_repair
 from scripts.ops.inspect_screen import inspect_screen
 from scripts.ops.mirror_stalled_board import crab_board as _crab_board
 from scripts.ops.mirror_state import read_json, write_json
@@ -163,9 +163,7 @@ def checkpoint(source: Path, mode: str, team: int, preset: str) -> dict:
     s = read_json(source / "cycle_summary.json")
     h = read_json(source / "last_progress.json")
     info = _describe_interruption(source, mode, team, preset, s, h)
-    if not 1 <= info["attempt"] <= MAX_SAME_FLOOR:
-        raise RecoveryDenied("同一层续局次数已达上限")
-    return info
+    return mirror_repair.consider(source, s, h, info, MAX_SAME_FLOOR)
 
 
 def _watchdog_interruption(source, s, h, *, scene):
@@ -926,6 +924,8 @@ def restore_advisor(advisor, source: Path, out_dir: Path, info: dict) -> bool:
             or not times[0] <= times[1] <= times[2]
             or read_json(out_dir / "recovery.json") != info):
         return False
+    if info.get("repair"):
+        return mirror_repair.restore(advisor, source, out_dir, info)
     # Verify a recorded landing without requesting another attempt.
     saved = read_json(source / "cycle_summary.json")
     heartbeat = read_json(source / "last_progress.json")

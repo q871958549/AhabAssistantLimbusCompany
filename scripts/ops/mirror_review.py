@@ -9,6 +9,7 @@ import subprocess
 from pathlib import Path
 
 from module.expert.battle_evidence import valid_battle_budget as _valid_battle_budget
+from scripts.ops.mirror_repair import changed_turn
 from scripts.ops.mirror_report import review_cycle
 from scripts.ops.mirror_state import read_json, write_json
 from scripts.ops.run_mirror_cycle import repeated_stall
@@ -174,6 +175,9 @@ def _recovery_action(summary: dict, previous_issue: str | None, prior_strikes: i
         # Allow one fresh preflight, then let the independent timer catch up
         # during the coordinator's normal cooldown instead of relaunching in a loop.
         return "COOLDOWN" if previous_issue == issue_key(summary) or prior_strikes else "STARTING"
+    if (outcome == "stuck_battle_timeout" and summary.get("resume_checked") is True
+            and prior_strikes + 1 == MAX_CONSECUTIVE and changed_turn(summary)):
+        return "STARTING"
     if summary.get("resume_checked") is True and outcome in {"game_lost","display_lost","timeout","stuck_battle_timeout"}:
         return "STARTING" if prior_strikes + 1 < MAX_CONSECUTIVE else "STALLED"
     if outcome in {"completed", "timeout", "hopeless_settled", "hopeless_forfeit_failed", "forfeited"}:
@@ -194,6 +198,7 @@ def save_case(run_dir: Path, summary: dict, commit: str | None, previous_issue: 
         "commit": commit,
         "issue": issue_key(summary),
         "resume_checked": summary.get("resume_checked"),
+        **({"recovery_change": summary["recovery_change"]} if summary.get("recovery_change") else {}),
         "previous_issue": previous_issue,
         "prior_strikes": prior_strikes,
         "outcome": summary.get("outcome"),

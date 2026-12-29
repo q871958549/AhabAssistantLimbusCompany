@@ -33,7 +33,7 @@ from module.expert.progress_watchdog import (  # noqa: E402
 )
 from module.perception.lobby import parse_stamina_ratio  # noqa: E402
 from module.perception.mirror_gate import MirrorMaintenanceError  # noqa: E402
-from scripts.ops import managed_display, mirror_teams  # noqa: E402
+from scripts.ops import managed_display, mirror_repair, mirror_teams, mirror_victory  # noqa: E402
 from scripts.ops import mirror_recovery as recovery  # noqa: E402
 from scripts.ops.mirror_credit import capture_offer, confirmed_push_clear, farm_debit_balance  # noqa: E402
 from scripts.ops.mirror_decisions import DecisionLedger, compact_decisions, recent_pack_history  # noqa: E402
@@ -1300,9 +1300,10 @@ def _run_cycle(args: argparse.Namespace) -> int:
                                               save_path=out_dir / "recover_initial.png" if map_check else None)
         if rc:
             raise recovery.RecoveryDenied("续局前无法读取画面")
-        from scripts.ops import mirror_victory
-
-        if pack_stop:
+        if resume.get("repair"):
+            args.resume_in_place, modules_before = mirror_repair.land(
+                args.recover_from, out_dir, resume, initial, args.display, auto, read_lobby_resources, args.min_modules)
+        elif pack_stop:
             from scripts.ops import mirror_pack_cutoff
 
             if (recovery._previous_run(out_dir) != args.recover_from
@@ -1673,7 +1674,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
         elif recovery.restore_advisor(m.expert_advisor, args.recover_from, out_dir, resume):
             advisor_source = resume["source"]
             _emit(f"[RECOVERY] restored advisor history from {advisor_source}")
-        elif (resume.get("fusion_stop") or resume.get("hollow_restart") or resume.get("defeat_retry") or resume.get("solo_stop")
+        elif (resume.get("repair") or resume.get("fusion_stop") or resume.get("hollow_restart") or resume.get("defeat_retry") or resume.get("solo_stop")
               or resume.get("final_victory") or resume.get("boss_map") or resume.get("crab_six") or "pack_left" in resume):
             raise recovery.RecoveryDenied("中断后无法恢复原局账本，停止操作")
         if resume.get("hollow_controls"):
