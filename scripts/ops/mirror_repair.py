@@ -292,8 +292,11 @@ def consider(source, saved, heartbeat, info, maximum):
             proposal = dict(info, repair=plan)
             # The coordinator must not start a child on an unrelated screen.
             # The child independently checks two new frames under its own lock.
-            if _files(source, False)[-1:] == [source]:
+            paths = _files(source, False)
+            if paths[-1:] == [source]:
                 _require(mirror_dawn_handoff.preflight(proposal), "未核实同局黎明再战第二回合")
+            elif paths[-2:-1] == [source] and (paths[-1] / "cycle_summary.json").is_file():
+                _require(mirror_dawn_handoff.preflight(proposal, paths[-1]), "上次读数与当前黎明盘面不符")
             return proposal
         return info
     try:
@@ -315,6 +318,10 @@ def preflight_balance(source, target, info):
 
     paths = _files(source, info["mode"] == "endless_15f")
     if paths[-2:] == [source, target]:
+        return None
+    if info["repair"]["kind"] == "dawn_retry":
+        _require(len(paths) >= 3 and paths[-3] == source and paths[-1] == target
+                 and mirror_dawn_handoff.refused(paths[-2], info), "上次黎明检查不是无输入停止")
         return None
     _require(
         len(paths) >= 3
@@ -706,7 +713,9 @@ def land(source, out, info, initial, display, auto, read_resources, minimum):
             return _battle(source, out, info, initial, display)
         if info["repair"]["kind"] == "dawn_retry":
             _require(info["modules_before"] >= max(minimum, 20))
-            _require(mirror_dawn_handoff.verify(info, display, out, initial), "黎明再战现场已变化")
+            prior = _files(source, False)[-2]
+            _require(mirror_dawn_handoff.verify(info, display, out, initial, None if prior == source else prior),
+                     "黎明再战现场已变化")
             _reserve(source, out, info, display)
             info["verified_hud"] = list(mirror_dawn_handoff.HUD)
             rc.record_resume(info, out, "battle")

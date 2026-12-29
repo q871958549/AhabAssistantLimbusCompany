@@ -185,20 +185,36 @@ def _panel(screen: dict, display: str) -> bool:
         or not rc._matches_split_header(screen, HUD)
     ):
         return False
-    # Full frame, 1440p. Philip's label varied from .84 to .99 during idle animation.
+    # Only a location hint. Both names must also pass exact independent
+    # recognition in _board, including when the full frame reads 菲利管.
     for name, x, y, confidence in (
         ("菲利普", 848, 717, 0.80),
         ("萨尔瓦多", 1038, 806, 0.90),
         ("胜率", 2016, 1091, 0.95),
         ("伤害", 2016, 1169, 0.95),
     ):
-        matches = [i for i in screen["ocr_items"] if i["text"] == name]
+        matches = [i for i in screen["ocr_items"] if i["text"] == name or (name == "菲利普" and i["text"] == "菲利管")]
         if (
             len(matches) != 1
             or matches[0]["score"] < confidence
             or abs(matches[0]["cx"] - x) > 35
             or abs(matches[0]["cy"] - y) > 24
         ):
+            return False
+    return True
+
+
+def _names(frame) -> bool:
+    from PIL import Image
+
+    from scripts.ops.inspect_screen import _run_ocr_on_image
+
+    # Exclude the animated damage labels. The 3x crops scored .968–1.0
+    # on ten captured 1440p frames, including the full-frame misread.
+    for name, x, y, w, h in (("菲利普", 784, 702, 126, 32), ("萨尔瓦多", 975, 788, 141, 34)):
+        crop = Image.fromarray(frame[y : y + h, x : x + w, ::-1]).resize((3 * w, 3 * h))
+        rows = _run_ocr_on_image(crop, quiet=False)
+        if len(rows) != 1 or rows[0].get("text") != name or not 0.94 <= rows[0].get("score", 0) <= 1:
             return False
     return True
 
@@ -218,6 +234,7 @@ def _board(path: Path) -> tuple | None:
         or not battle._selection_buttons(frame, 1.0)
         or battle._read_wave_turn(frame) != ("1/3", "2")
         or battle._read_turn_digits(cv2.cvtColor(frame[15:195, 15:235], cv2.COLOR_BGR2GRAY)) != "2"
+        or not _names(frame)
     ):
         return None
     # Independent digit crop resolves TURN 2 (corner OCR .768), only alongside
@@ -255,11 +272,45 @@ def _stable(a: tuple, b: tuple) -> bool:
     return True
 
 
-def verify(info: dict, display: str, out: Path, initial: dict | None = None) -> bool:
+def refused(folder: Path, info: dict) -> bool:
+    """Only the pre-input stop with both images; never skip a claimed or played segment."""
+    from scripts.ops import mirror_repair as rr
+
+    paths = [folder / name for name in ("recover_dawn_1.png", "recover_dawn_2.png", "cycle_summary.json")]
+    try:
+        if (
+            folder.is_symlink()
+            or set(folder.iterdir()) != set(paths)
+            or any(p.is_symlink() or not p.is_file() or not p.stat().st_size for p in paths)
+        ):
+            return False
+        a, b, c = (p.stat().st_mtime for p in paths)
+        result = read_json(paths[-1])
+        return (
+            info["interrupted_at"] < a < b <= c <= rr.now()
+            and c - a <= 45
+            and set(result) == {"mode", "team", "outcome", "error_detail", "timestamp"}
+            and result["mode"] == info["mode"] == "farm_hard"
+            and result["team"] == info["team"] == 2
+            and result["outcome"] == "recovery_denied"
+            and result["error_detail"] == "黎明再战现场已变化"
+        )
+    except rr.ERRORS:
+        return False
+
+
+def verify(info: dict, display: str, out: Path, initial: dict | None = None, prior: Path | None = None) -> bool:
     from scripts.ops import mirror_repair as rr
 
     if not rr._owned(info, display) or (initial is not None and not _panel(initial, display)):
         return False
+    old = []
+    if prior is not None:
+        if not refused(prior, info):
+            return False
+        old = [_board(prior / f"recover_dawn_{i}.png") for i in (1, 2)]
+        if not all(old) or not _stable(*old):
+            return False
     frames = []
     for tag in ("dawn_1", "dawn_2"):
         if not _panel(rr._sample(out, tag, display), display):
@@ -268,14 +319,14 @@ def verify(info: dict, display: str, out: Path, initial: dict | None = None) -> 
         if not board:
             return False
         frames.append(board)
-    return _stable(*frames) and rr._owned(info, display)
+    return _stable(*frames) and (not old or _stable(old[1], frames[0])) and rr._owned(info, display)
 
 
-def preflight(info: dict) -> bool:
+def preflight(info: dict, prior: Path | None = None) -> bool:
     from scripts.ops import managed_display
 
     display = managed_display.active()
     if not display:
         return False
     with tempfile.TemporaryDirectory(prefix="aalc-dawn-") as folder:
-        return verify(info, display, Path(folder))
+        return verify(info, display, Path(folder), prior=prior)

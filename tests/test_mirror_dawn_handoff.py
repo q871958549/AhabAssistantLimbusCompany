@@ -326,3 +326,96 @@ def test_unverified_board_never_consumes_receipt(tmp_path, monkeypatch):
     with pytest.raises(rc.RecoveryDenied):
         rr.land(source, out, proposal, {"display": ":2"}, ":2", None, None, 20)
     assert not rr.STATE.exists() and not (out / "recovery.json").exists()
+
+
+@pytest.mark.parametrize("case", ["ok", "other", "weak", "multiple", "missing"])
+def test_animated_names_need_independent_local_read(monkeypatch, case):
+    import numpy as np
+
+    from scripts.ops import inspect_screen
+    from scripts.ops import mirror_dawn_handoff as dawn
+
+    first = [dict(text="菲利管" if case == "other" else "菲利普", score=0.72 if case == "weak" else 0.996)]
+    names = iter(
+        [first * 2 if case == "multiple" else first, [] if case == "missing" else [dict(text="萨尔瓦多", score=0.99)]]
+    )
+    monkeypatch.setattr(inspect_screen, "_run_ocr_on_image", lambda *a, **kw: next(names))
+    frame = np.zeros((1440, 2560, 3), dtype=np.uint8)
+    assert dawn._names(frame) is (case == "ok")
+
+
+@pytest.mark.parametrize(
+    "case", ["ok", "marker", "foreign", "wrong", "advanced", "one", "stale", "unrelated", "symlink", "empty"]
+)
+def test_only_two_matching_passive_refusal_images_can_bridge(tmp_path, monkeypatch, case):
+    import os
+
+    from scripts.ops import mirror_recovery as rc
+
+    dawn, source, s, h, info = archive(tmp_path, monkeypatch)
+    info.update(repair=dawn.evidence(source, s, h, info))
+    prior = tmp_path / "farm_20261229_191040"
+    prior.mkdir()
+    out = tmp_path / "farm_20261229_192020"
+    out.mkdir()
+    saved = dict(
+        mode="farm_hard",
+        team=2,
+        outcome="recovery_denied",
+        error_detail="黎明再战现场已变化",
+        timestamp="2026-12-29 19:10:42",
+    )
+    if case == "wrong":
+        saved["error_detail"] = "unrelated"
+    if case == "foreign":
+        saved["team"] = 1
+    if case == "marker":
+        saved["recovery"] = {"attempt": 1}
+    for i in (1, 2):
+        p = prior / f"recover_dawn_{i}.png"
+        p.write_bytes(bytes([i]))
+        t = 3310 if case == "stale" else 3490 + i
+        os.utime(p, (t, t))
+    write_json(prior / "cycle_summary.json", saved)
+    os.utime(prior / "cycle_summary.json", (3493, 3493))
+    if case == "advanced":
+        (prior / "last_progress.json").touch()
+    if case == "one":
+        p.unlink()
+    if case == "symlink":
+        p.unlink()
+        p.symlink_to(prior / "recover_dawn_1.png")
+    if case == "unrelated":
+        (tmp_path / "farm_20261229_191055").mkdir()
+    if case == "empty":
+        p.write_bytes(b"")
+    if case == "ok":
+        assert rr.preflight_balance(source, out, info) is None
+    else:
+        with pytest.raises(rc.RecoveryDenied):
+            rr.preflight_balance(source, out, info)
+
+
+@pytest.mark.parametrize("case", ["ok", "changed", "unreadable", "move", "claimed"])
+def test_archived_and_live_pairs_need_same_cards_and_health(tmp_path, monkeypatch, case):
+    from scripts.ops import mirror_dawn_handoff as dawn
+
+    old = tmp_path / "prior"
+    out = tmp_path / "current"
+    monkeypatch.setattr(rr, "_owned", lambda *a: True)
+    monkeypatch.setattr(dawn, "refused", lambda *a: case != "claimed")
+    monkeypatch.setattr(rr, "_sample", lambda *a: {})
+    monkeypatch.setattr(dawn, "_panel", lambda *a: True)
+    monkeypatch.setattr(dawn, "_stable", lambda a, b: a == b)
+
+    def board(path):
+        if path.parent == old:
+            if case == "unreadable":
+                return None
+            return "A"
+        if case == "move" and path.name.endswith("1.png"):
+            return "B"
+        return "B" if case == "changed" else "A"
+
+    monkeypatch.setattr(dawn, "_board", board)
+    assert dawn.verify({}, ":2", out, {}, old) is (case == "ok")
