@@ -78,6 +78,15 @@ def _time_edition(lines: list[str]) -> str | None:
     return titles[0]
 
 
+def _farm_history_title(lines: list[str], match: tuple[str, int], keep_edition: bool) -> tuple[str, int]:
+    """Avoid charging 漫溢的暴食 for the separate 暴食重临 wipe history."""
+    if keep_edition and match == ("暴食", -3):
+        titles = [s.strip() for s in lines if re.search(r"[一-鿿]", s)]
+        if len(titles) == 1 and titles[0] in ("漫溢的暴食", "暴食重临"):
+            return titles[0], match[1]
+    return match
+
+
 def _read_zh_farm_pack(pack, crop, weights, unknown_weight, keep_edition: bool = False,
                        time_titles: dict[int, str] | None = None, index: int = 0):
     """Retry an unmatched card on its title band, keeping logo clues if both reads miss."""
@@ -88,19 +97,19 @@ def _read_zh_farm_pack(pack, crop, weights, unknown_weight, keep_edition: bool =
         if (keep_edition and time_titles is not None and match == ("时间杀人", -5)
                 and (title := _time_edition(lines))):
             time_titles[index] = title
-        return match
+        return _farm_history_title(lines, match, keep_edition)
     try:
         # Two WARNING logos can push the last glyph past the raw 24-character fallback.
         # Reuse the existing title read before truncation. A direct match takes priority.
         band = []
         blade = _blade_card(lines)
         box = _pack_title_box(pack, cfg.set_win_size)
-        if blade:
+        if blade or (keep_edition and weights.get("暴食") == -3):
             result = auto.find_language_text(weights, {}, box, lines_out=band)
         else:
             result = auto.find_language_text(weights, {}, box)
         if isinstance(result, TextMatchResult):
-            return result.text, result.value
+            return _farm_history_title(band, (result.text, result.value), keep_edition)
         if blade and _blade_card(band):
             for key, weight in weights.items():
                 if key in ("刀与作", "刀与作品"):
