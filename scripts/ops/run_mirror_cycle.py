@@ -1245,9 +1245,8 @@ def _run_cycle(args: argparse.Namespace) -> int:
     stam_max: int | None = None
     shot_before = None
 
-    resume = None
+    resume = farm_prompt = None
     pending_charge = None
-    farm_prompt = None
     reload_requested = args.resume_in_place and not args.recover_from
     check_clear = getattr(args, "check_after_clear", None)
     check_debit = getattr(args, "check_after_debit", None)
@@ -1293,6 +1292,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
         recovery.record_resume(resume, out_dir, "settlement_check")
     elif args.recover_from:
         resume = recovery.checkpoint(args.recover_from, args.mode, args.team, args.starlight_preset)
+        farm_prompt = tuple(resume.get("verified_extension", ())) or None
         args.start_floor = resume["floor"]
         pack_stop = "pack_left" in resume
         map_check = resume.get("timeout_shop_slots") or resume.get("farm_quote_hashes") or pack_stop

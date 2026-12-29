@@ -13,7 +13,7 @@ from pathlib import Path
 
 import psutil
 
-from scripts.ops import farm_doll, managed_display, mirror_repair
+from scripts.ops import farm_doll, managed_display, mirror_dawn_finish, mirror_repair
 from scripts.ops.inspect_screen import inspect_screen
 from scripts.ops.mirror_stalled_board import crab_board as _crab_board
 from scripts.ops.mirror_state import read_json, write_json
@@ -162,6 +162,8 @@ def _reload_origin(source: Path, s, h, *, watchdog=False):
 def checkpoint(source: Path, mode: str, team: int, preset: str) -> dict:
     s = read_json(source / "cycle_summary.json")
     h = read_json(source / "last_progress.json")
+    if mirror_dawn_finish.stopped(s):
+        return mirror_dawn_finish.checkpoint(source, s, h, mode, team, preset)
     info = _describe_interruption(source, mode, team, preset, s, h)
     return mirror_repair.consider(source, s, h, info, MAX_SAME_FLOOR)
 
@@ -1721,11 +1723,9 @@ def decline_farm_extension(mirror, auto, *, expected=None):
     required = expected and not getattr(mirror, "_extension_declined", False)
     if not required and not _extension_controls(auto.screenshot):
         return False
-    start = current_game_start()
-    first = None
+    start, first = current_game_start(), None
     for _ in range(2):
-        screen, rc = inspect_screen(display=managed_display.required(), no_save=True, quiet=False)
-        prompt = None if rc else _farm_extension(screen)
+        screen, prompt = mirror_dawn_finish.read_prompt(managed_display.required())
         if not prompt:
             if required or first or any("平行叠加" in word for word in _words(screen)):
                 raise RecoveryDenied("五层加层提示未通过复核，保留现场")

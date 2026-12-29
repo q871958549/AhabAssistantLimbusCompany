@@ -13,7 +13,14 @@ import time
 from pathlib import Path
 
 from module.expert.battle_evidence import valid_battle_budget, valid_marker
-from scripts.ops import farm_doll, game_runtime, managed_display, mirror_dawn_handoff, mirror_reward_handoff
+from scripts.ops import (
+    farm_doll,
+    game_runtime,
+    managed_display,
+    mirror_dawn_finish,
+    mirror_dawn_handoff,
+    mirror_reward_handoff,
+)
 from scripts.ops.mirror_state import read_json
 
 OPS = Path(__file__).resolve().parents[2] / "logs" / "ops"
@@ -50,6 +57,8 @@ def _files(source, push):
 
 def _path(plan):
     suffix = "-reward" if plan.get("kind") == "encounter_reward" else ""
+    if plan.get("kind") == mirror_dawn_finish.KIND:
+        suffix = "-extension"
     return STATE / f"{plan['origin']}-f{plan['floor']}{suffix}.json"
 
 
@@ -703,6 +712,8 @@ def land(source, out, info, initial, display, auto, read_resources, minimum):
             and not (out / "last_progress.json").exists()
         )
         previous = preflight_balance(source, out, info)
+        if info["repair"]["kind"] == mirror_dawn_finish.KIND:
+            return mirror_dawn_finish.land(source, out, info, initial, display, minimum)
         if info["repair"]["kind"] == "encounter_reward":
             return mirror_reward_handoff.land(source,out,info,initial,display,minimum)
         rc.check_screen(initial)
@@ -745,6 +756,8 @@ def restore(advisor, source, out, info):
         ):
             return False
         s, h = (read_json(source / f) for f in ("cycle_summary.json", "last_progress.json"))
+        if plan["kind"] == mirror_dawn_finish.KIND:
+            return mirror_dawn_finish.restore(advisor, source, s, h, info, original)
         expected = rc._describe_interruption(source, info["mode"], info["team"], info["preset"], s, h)
         if original != dict(expected, repair=plan):
             return False

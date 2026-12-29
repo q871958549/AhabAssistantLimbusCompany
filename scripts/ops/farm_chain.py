@@ -13,7 +13,7 @@ from pathlib import Path
 
 import psutil
 
-from scripts.ops import autoheal, daily_schedule, managed_display
+from scripts.ops import autoheal, daily_schedule, managed_display, mirror_dawn_finish
 from scripts.ops import mirror_loop as loop
 from scripts.ops import mirror_recovery as recovery
 from scripts.ops.daily_refill import due, game_day
@@ -485,7 +485,8 @@ def follow(run_dir, stamp):
             if sw.get("switched"):
                 _emit(f"[STOCKPILE_SWITCH] {sw['wait_reason']}")
                 return 0
-        if (summary.get("outcome") in {"stopped_low_modules", "lobby_ocr_failed", "recovery_denied"}
+        extension_stop = mirror_dawn_finish.stopped(summary)
+        if ((summary.get("outcome") in {"stopped_low_modules", "lobby_ocr_failed", "recovery_denied"} and not extension_stop)
                 or (summary.get("outcome") == "hollow_unverified" and not (controls or frozen))):
             _emit(f"保留现场 {run_dir.name} {summary.get('outcome')} {summary.get('error_detail') or ''}")
             return 0
@@ -517,7 +518,7 @@ def follow(run_dir, stamp):
             # entrance twice before initiating a different team.
             plan = ("farm_hard", farm_after(summary["team"]))
             resume_args = ["--check-after-clear" if after_clear else "--check-after-loss", str(run_dir)]
-        if controls or frozen or summary.get("outcome") in recovery.INTERRUPTED or recovery.skipped_skill_quote(summary):
+        if extension_stop or controls or frozen or summary.get("outcome") in recovery.INTERRUPTED or recovery.skipped_skill_quote(summary):
             try:
                 info = recovery.checkpoint(run_dir, "farm_hard", summary.get("team"), "value")
             except recovery.RecoveryDenied as exc:
