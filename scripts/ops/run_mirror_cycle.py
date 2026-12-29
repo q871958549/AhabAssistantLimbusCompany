@@ -1297,7 +1297,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
         map_check = resume.get("timeout_shop_slots") or resume.get("farm_quote_hashes") or pack_stop
         initial, rc = recovery.inspect_screen(display=args.display, no_save=not map_check, quiet=False,
                                               save_path=out_dir / "recover_initial.png" if map_check else None)
-        if rc:
+        if rc or ("farm_stage" in resume and initial.get("scene") != "battle"):
             raise recovery.RecoveryDenied("续局前无法读取画面")
         if resume.get("repair"):
             args.resume_in_place, modules_before = mirror_repair.land(

@@ -13,7 +13,7 @@ from pathlib import Path
 
 import psutil
 
-from scripts.ops import farm_doll, managed_display, mirror_dawn_finish, mirror_repair
+from scripts.ops import farm_doll, managed_display, mirror_dawn_finish, mirror_farm_stage, mirror_repair
 from scripts.ops.inspect_screen import inspect_screen
 from scripts.ops.mirror_stalled_board import crab_board as _crab_board
 from scripts.ops.mirror_state import read_json, write_json
@@ -886,7 +886,7 @@ def _describe_interruption(source, mode, team, preset, s, h):
         skip_skill_floor=floor if skip_skill or shop_stop or shop.get("fusion_stop")
         or prior.get("skip_skill_floor") == floor else None,
         modules_before=before,
-        last_wave_turn=marker,
+        **mirror_farm_stage.marker_fields(source, s, h, marker),
     )
 
 
@@ -3848,9 +3848,9 @@ def _matches_split_header(screen, hud):
 
 def verify_surviving_battle(info, initial, out_dir, display):
     """Confirm missing HUD fields or a single adjacent wave after a cycle cutoff."""
-    start = current_game_start()
-    pending = info.get("pending_retry") is True
-    partial = info.get("submitted_turn_only")
+    if "farm_stage" in info:
+        return mirror_farm_stage.verify(info, initial, out_dir, display)
+    start, pending, partial = current_game_start(), info.get("pending_retry") is True, info.get("submitted_turn_only")
     matched = same_battle(info, initial, start)
     if matched and not pending and partial is None:
         return True
