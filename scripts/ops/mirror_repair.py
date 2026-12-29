@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 
 from module.expert.battle_evidence import valid_battle_budget, valid_marker
-from scripts.ops import farm_doll, game_runtime, managed_display, mirror_reward_handoff
+from scripts.ops import farm_doll, game_runtime, managed_display, mirror_dawn_handoff, mirror_reward_handoff
 from scripts.ops.mirror_state import read_json
 
 OPS = Path(__file__).resolve().parents[2] / "logs" / "ops"
@@ -286,6 +286,15 @@ def consider(source, saved, heartbeat, info, maximum):
     from scripts.ops.mirror_recovery import RecoveryDenied
 
     if 1 <= info["attempt"] <= maximum:
+        plan = mirror_dawn_handoff.evidence(source, saved, heartbeat, info)
+        if plan:
+            _require(not _path(plan).exists() and not _path(plan).is_symlink(), "本局五层再战已接回")
+            proposal = dict(info, repair=plan)
+            # The coordinator must not start a child on an unrelated screen.
+            # The child independently checks two new frames under its own lock.
+            if _files(source, False)[-1:] == [source]:
+                _require(mirror_dawn_handoff.preflight(proposal), "未核实同局黎明再战第二回合")
+            return proposal
         return info
     try:
         plan = _plan(source, saved, heartbeat, info)
@@ -695,6 +704,13 @@ def land(source, out, info, initial, display, auto, read_resources, minimum):
         if info["repair"]["kind"] == "turn_advanced":
             _require(info["modules_before"] >= max(minimum, 20))
             return _battle(source, out, info, initial, display)
+        if info["repair"]["kind"] == "dawn_retry":
+            _require(info["modules_before"] >= max(minimum, 20))
+            _require(mirror_dawn_handoff.verify(info, display, out, initial), "黎明再战现场已变化")
+            _reserve(source, out, info, display)
+            info["verified_hud"] = list(mirror_dawn_handoff.HUD)
+            rc.record_resume(info, out, "battle")
+            return True, info["modules_before"]
         _require(info["repair"]["kind"] == "relogged_doll")
         return _resume_save(source, out, info, initial, display, auto, read_resources, minimum)
     except ERRORS as exc:
@@ -723,6 +739,15 @@ def restore(advisor, source, out, info):
         expected = rc._describe_interruption(source, info["mode"], info["team"], info["preset"], s, h)
         if original != dict(expected, repair=plan):
             return False
+        if plan["kind"] == "dawn_retry":
+            if (info["resumed_scene"] != "battle" or info["verified_hud"] != list(mirror_dawn_handoff.HUD)
+                    or mirror_dawn_handoff.evidence(source, s, h, expected) != plan
+                    or not rc._restore_history(advisor, s)):
+                return False
+            rc._restore_fusion_history(advisor, source, info["floor"])
+            advisor.current_pack_name = plan["pack"]
+            advisor.confirmed_pack = (info["floor"], plan["pack"])
+            return True
         if plan["kind"] == "encounter_reward":
             if (info.get("reward_only_landing") is not True or info["resumed_scene"] != "mirror_map"
                     or mirror_reward_handoff.evidence(source,s,h,expected)!=plan
