@@ -36,6 +36,76 @@ POPUP_BUTTON_TARGETS = ["关闭", "领取", "确认", "确定", "Close", "Confir
 EVENT_CLOSE_TEMPLATE = "home/event_close_x_assets.png"
 
 
+def _attendance_target(img, pairs):
+    """The paid make-up text belongs to the poster. Never accept any purchase dialog."""
+    import cv2
+    import numpy as np
+
+    if img is None or img.size != (2560, 1440):
+        return None
+
+    def at(text, x, y):
+        found = [(cx, cy) for t, cx, cy in pairs if t == text]
+        return len(found) == 1 and abs(found[0][0] - x) <= 20 and abs(found[0][1] - y) <= 16
+
+    if not (at("圣诞签到活动", 500, 277) and at("补签", 1465, 1165)
+            and at("第7天", 2152, 480) and at("第14天", 2152, 802)
+            and at("玻璃窗", 1648, 1323) and at("驾驶席", 1964, 1311)
+            and at("活动期间，您可以根据累计出勤天数获得相应奖励。", 1192, 370)):
+        return None
+    notice = "以130付费狂气购买已解锁的奖励。"
+    remaining = "".join(t for t, _, _ in pairs if t != notice).replace(" ", "").lower()
+    forbidden = (*UNSAFE_DIALOG_WORDS, "abandon", "取消", "消耗", "狂气", "支付", "是否", "确定", "领取",
+                 "重新连接", "服务器", "错误", "connecting", "confirm", "purchase", "lunacy")
+    if any(k.lower() in remaining for k in forbidden):
+        return None
+
+    # A dimmed X behind a reward popup also matches normalized correlation.
+    # Use the native crop and absolute luminance to discriminate the two layers.
+    path = ROOT / "assets/images/default/share" / EVENT_CLOSE_TEMPLATE
+    template = cv2.imread(str(path)) if path.is_file() else None
+    if template is None or template.shape != (1440, 2560, 3):
+        return None
+    patch = np.asarray(img.convert("RGB").crop((2259, 288, 2370, 367)))[:, :, ::-1].copy()
+    score = cv2.matchTemplate(patch, template[288:367, 2259:2370], cv2.TM_CCOEFF_NORMED)[0, 0]
+    if not score >= .97:
+        return None
+    red = patch[:, :, 2].mean()
+    if "获得奖励" in remaining or "确认" in remaining:
+        if (not any(t == notice for t, _, _ in pairs) and at("获得奖励", 1280, 502)
+                and at("确认", 1310, 944) and remaining.count("确认") == 1 and 38 <= red <= 61):
+            return "award", 1310, 944
+        return None
+    if (at(notice, 1117, 423) and at("每天05:00（CST）可进行补签，", 1096, 398)
+            and 90 <= red <= 115):
+        return "close", 2314, 327
+    return None
+
+
+def dismiss_attendance(img, pairs, fresh, click, sent, same_game):
+    """Each layer needs two matching frames and one input at most per login."""
+    target = _attendance_target(img, pairs)
+    if not target or target[0] in sent or not same_game():
+        return None
+    other, reading = fresh()
+    current = _attendance_target(other, reading)
+    if other is img or not current or current[0] in sent or not same_game():
+        return None
+    if target[0] == "close" and current[0] == "award":
+        # The free item sometimes lands one frame after the poster. Discard
+        # the X and require a second receipt frame before acknowledging it.
+        newer, rows = fresh()
+        if newer is other or newer is img or _attendance_target(newer, rows) != current or not same_game():
+            return None
+        target = current
+    if current != target:
+        return None
+    kind, x, y = target
+    sent.add(kind)
+    click(x, y)
+    return kind
+
+
 def _dismiss_event_popup_x(auto_obj: Any, img: Any) -> bool:
     """Close an attendance/event overlay via the verified yellow-X template."""
     tpl_path = ROOT / "assets" / "images" / "default" / "share" / EVENT_CLOSE_TEMPLATE
@@ -214,6 +284,7 @@ def main() -> int:
     last_action = ""
     last_click_ts = 0.0
     input_ready = False
+    attendance_sent = set()
 
     while time.monotonic() - t0 < float(args.timeout):
         elapsed = time.monotonic() - t0
@@ -241,6 +312,34 @@ def main() -> int:
 
         has_lobby_cn = "玻璃窗" in joined and "驾驶席" in joined
         has_abandon = "放弃" in joined or "abandon" in low
+        if "圣诞签到活动" in joined or "补签" in joined:
+            from scripts.ops import managed_display, watchdog_mirror
+
+            def fresh():
+                time.sleep(.5)
+                other = auto.take_screenshot(gray=False)
+                return other, ocr_pairs(ocr, other) if other is not None else []
+
+            games = watchdog_mirror.scan_procs()[1]
+
+            def same_game():
+                return (len(games) == 1 and managed_display.enabled() and managed_display.matches(args.display)
+                        and watchdog_mirror.scan_procs()[1] == games)
+
+            # A receipt can appear during the first poster animation. Wait for
+            # a stable layer before applying either of the two allowlisted actions.
+            if time.monotonic() - last_click_ts < 3:
+                time.sleep(1)
+                continue
+            action = dismiss_attendance(img, pairs, fresh, auto.mouse_click, attendance_sent, same_game)
+            if not action:
+                img.save(diag_lobby)
+                _emit("STATUS=UNVERIFIED_ATTENDANCE")
+                return EXIT_LOGIN_TIMEOUT
+            _emit(f"Verified attendance layer {action}")
+            last_click_ts = time.monotonic()
+            time.sleep(3)
+            continue
         if has_abandon or any(k in joined for k in UNSAFE_DIALOG_WORDS):
             img.save(diag_lobby)
             _emit("STATUS=UNSAFE_DIALOG")
