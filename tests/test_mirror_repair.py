@@ -538,3 +538,110 @@ def test_save_landing_never_repeats_continue_or_releases_wrong_team(tmp_path, mo
             repair.land(source, out, info, live, ":2", fake, None, 20)
         assert not (out / "recovery.json").exists()
     assert calls == ([(2217, 990), (1281, 796)] if case in ("ok", "misread", "other_floor") else [(2217, 990)])
+
+
+@pytest.mark.parametrize(
+    "issue",
+    [
+        "ok",
+        "other",
+        "no_receipt",
+        "new_session",
+        "consumed",
+        "different",
+        "target",
+        "popup",
+        "two_skips",
+        "wrong_source",
+        "paid",
+        "stale",
+        "low",
+    ],
+)
+def test_conversion_interruption_is_not_a_battle_attempt(tmp_path, monkeypatch, issue):
+    import os
+
+    source = _farm(tmp_path, monkeypatch)[-1]
+    info = rc.checkpoint(source, "farm_hard", 2, "value")
+    prior = source.parent / "farm_20260101_010003"
+    target = source.parent / "farm_20260101_010005"
+    target.mkdir()
+    write_json(
+        prior / "cycle_summary.json",
+        dict(mode="farm_hard", team=2, outcome="recovery_denied", error_detail="界面不明或已有控制程序"),
+    )
+    for name in ("save_before", "save_again", "balance_1", "balance_2", "balance_3"):
+        (prior / f"recover_{name}.png").touch()
+    for f in prior.iterdir():
+        os.utime(f, (1500.0, 1500.0))
+    if issue == "other":
+        (prior / "recover_dialog.png").touch()
+    if issue == "consumed":
+        (prior / "recovery.json").touch()
+    if issue == "two_skips":
+        (source.parent / "farm_20260101_010004").mkdir()
+    if issue == "no_receipt":
+        (prior / "recover_balance_3.png").unlink()
+    if issue == "new_session":
+        monkeypatch.setattr(repair, "game_start", lambda: 1520.0)
+    if issue == "stale":
+        monkeypatch.setattr(repair, "now", lambda: 6500.0)
+    if issue == "wrong_source":
+        info["repair"]["kind"] = "turn_advanced"
+
+    def reading(path):
+        rows = [("620", 2317, 229), ("破坏性外力[HARD]", 2102, 400), ("进入", 2217, 990)]
+        if "save" in path.name:
+            if issue == "different":
+                rows[0] = ("631", 2317, 229)
+        elif path.stem.endswith("_3"):
+            rows = [
+                ("脑啡肽模块制作完毕", 2072, 122),
+                ("拥有77", 1585, 622),
+                ("1/136", 780, 1346),
+                ("29386", 1105, 1346),
+            ]
+            if issue == "paid":
+                rows[-1] = ("29360", 1105, 1346)
+            if issue == "popup":
+                rows[0] = ("确认", 2072, 122)
+            if issue == "target":
+                rows[1] = ("拥有76", 1585, 622)
+        else:
+            rows = [("19" if issue == "low" else "76", 929, 1282), ("21/136", 782, 1346), ("29386", 1105, 1346)]
+        return _screen(rows)["ocr_items"], (2560, 1440)
+
+    monkeypatch.setattr("scripts.ops.mirror_credit._ocr", reading)
+    if issue == "ok":
+        assert repair.preflight_balance(source, target, info) == 77
+    else:
+        with pytest.raises(rc.RecoveryDenied):
+            repair.preflight_balance(source, target, info)
+
+
+@pytest.mark.parametrize("issue", ["ok", "no_conversion", "unknown", "unchanged", "other_stage"])
+def test_conversion_notification_only_allows_another_passive_read(tmp_path, monkeypatch, issue):
+    reads = []
+
+    def probe(**kw):
+        reads.append(kw["save_path"].name)
+        screen = _screen([("玻璃窗", 1647, 1322), ("驾驶席", 1964, 1311)], scene="lobby")
+        screen.update(saved_path=str(kw["save_path"]))
+        if len(reads) == 1 or issue == "unchanged":
+            screen["scene"] = "lobby_with_modal"
+            screen["ocr_items"] += _screen(
+                [("确认", 1556, 1122), ("脑啡肽模块制作完毕" if issue != "no_conversion" else "获得奖励", 2072, 122)]
+            )["ocr_items"]
+            if issue == "unknown":
+                screen["danger_flags"] = ["unsafe"]
+        return screen, 0
+
+    monkeypatch.setattr(rc, "inspect_screen", probe)
+    monkeypatch.setattr(repair.time, "sleep", lambda *_: None)
+    tag = "balance_1" if issue == "other_stage" else "balance_3"
+    if issue == "ok":
+        assert repair._sample(tmp_path, tag, ":2")["scene"] == "lobby"
+    else:
+        with pytest.raises(rc.RecoveryDenied):
+            repair._sample(tmp_path, tag, ":2")
+    assert len(reads) == (2 if issue in ("ok", "unchanged") else 1)

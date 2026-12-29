@@ -295,13 +295,91 @@ def consider(source, saved, heartbeat, info, maximum):
     raise RecoveryDenied("同一层续局次数已达上限")
 
 
+def preflight_balance(source, target, info):
+    """Cross one pre-entry stop only if the archive proves a completed free conversion."""
+    from scripts.ops.mirror_credit import _field, _ocr
+
+    paths = _files(source, info["mode"] == "endless_15f")
+    if paths[-2:] == [source, target]:
+        return None
+    _require(
+        len(paths) >= 3
+        and paths[-3] == source
+        and paths[-1] == target
+        and info["repair"]["kind"] == "relogged_doll"
+        and info["repair"]["game"] == game_start()
+    )
+    prior = paths[-2]
+    names = [
+        "cycle_summary.json",
+        "recover_save_before.png",
+        "recover_save_again.png",
+        "recover_balance_1.png",
+        "recover_balance_2.png",
+        "recover_balance_3.png",
+    ]
+    _require(not prior.is_symlink() and {f.name for f in prior.iterdir()} == set(names))
+    for name in names:
+        p = prior / name
+        _require(
+            p.is_file()
+            and not p.is_symlink()
+            and game_start() <= p.stat().st_mtime <= now()
+            and now() - p.stat().st_mtime <= 3600
+        )
+    stopped = read_json(prior / names[0])
+    _require(
+        stopped.get("mode") == "farm_hard"
+        and stopped.get("team") == 2
+        and stopped.get("outcome") == "recovery_denied"
+        and not stopped.get("recovery")
+        and not stopped.get("max_floor")
+        and stopped.get("error_detail") == "界面不明或已有控制程序"
+    )
+    for name in names[1:3]:
+        page = _ocr(prior / name)
+        _require(
+            page[1] == (2560, 1440)
+            and _field(page, 2317, 229, 50, 26) == str(info["entry_starlight"])
+            and _field(page, 2102, 400, 165, 36) == info["repair"]["pack"] + "[HARD]"
+            and _field(page, 2217, 990, 45, 36) == "进入"
+        )
+
+    def totals(page):
+        _require(page[1] == (2560, 1440))
+        return (_field(page, 929, 1282, 55, 25), _field(page, 782, 1346, 80, 27), _field(page, 1105, 1346, 85, 27))
+
+    pre = totals(_ocr(prior / names[3]))
+    _require(pre == totals(_ocr(prior / names[4])))
+    count, stamina, lunacy = pre
+    _require(
+        count
+        and stamina
+        and lunacy
+        and count.isdigit()
+        and lunacy.isdigit()
+        and int(count) >= 20
+        and re.fullmatch(r"[0-9]{1,3}/[0-9]{2,3}", stamina)
+    )
+    energy, maximum = map(int, stamina.split("/"))
+    post = int(count) + energy // 20
+    page = _ocr(prior / names[5])
+    _require(
+        energy >= 20
+        and _field(page, 2072, 122, 140, 24) == "脑啡肽模块制作完毕"
+        and _field(page, 1585, 622, 70, 22) == f"拥有{post}"
+        and totals(page)[1:] == (f"{energy % 20}/{maximum}", lunacy)
+    )
+    return post
+
+
 def claim(source, target, info):
     from scripts.ops import mirror_recovery as rc
 
     plan = info["repair"]
+    preflight_balance(source, target, info)
     _require(
-        _files(source, info["mode"] == "endless_15f")[-2:] == [source, target]
-        and not target.is_symlink()
+        not target.is_symlink()
         and not (target / "recovery.json").exists()
         and not (target / "last_progress.json").exists()
         and info == rc.checkpoint(source, info["mode"], info["team"], info["preset"])
@@ -391,6 +469,16 @@ def _sample(out, tag, display):
     shot = out / f"recover_{tag}.png"
     screen, code = rc.inspect_screen(display=display, save_path=shot, quiet=False)
     _require(not code and screen.get("display") == display and screen.get("saved_path") == str(shot))
+    if (
+        tag == "balance_3"
+        and screen.get("scene") == "lobby_with_modal"
+        and not screen.get("danger_flags")
+        and "脑啡肽模块制作完毕" in rc._words(screen)
+    ):
+        # The conversion toast can outlive the UI closing. No confirmation
+        # or cancel input is allowed on this intermediate frame.
+        time.sleep(0.8)
+        return _sample(out, "balance_settled", display)
     rc.check_screen(screen)
     return screen
 
@@ -589,12 +677,14 @@ def land(source, out, info, initial, display, auto, read_resources, minimum):
         _require(
             _owned(info, display)
             and initial["display"] == display
-            and _files(source, info["mode"] == "endless_15f")[-2:] == [source, out]
             and not out.is_symlink()
             and not (out / "recovery.json").exists()
             and not (out / "last_progress.json").exists()
         )
+        previous = preflight_balance(source, out, info)
         rc.check_screen(initial)
+        if previous is not None:
+            _require(initial["scene"] == "lobby" and read_resources()[0] == previous, "前次压饼后的模块余额不一致")
         if info["repair"]["kind"] == "turn_advanced":
             _require(info["modules_before"] >= max(minimum, 20))
             return _battle(source, out, info, initial, display)
