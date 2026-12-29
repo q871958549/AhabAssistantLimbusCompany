@@ -1207,7 +1207,7 @@ def main() -> int:
 
 
 def _run_cycle(args: argparse.Namespace) -> int:
-    from scripts.ops import mirror_noir_opening
+    from scripts.ops import mirror_noir_node, mirror_noir_opening
 
     os.environ["AALC_ISOLATED_DISPLAY"] = args.display
     socket_path = _display_socket_path(args.display)
@@ -1779,9 +1779,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
             provisional_summary, value, out_dir, args.display,
             resuming=bool(resume or args.resume_in_place or args.start_floor),
         )
-
     m.check_opening = check_opening
-
     telemetry_path = m.expert_advisor.memory_path.parent / "telemetry" / "battle_telemetry.jsonl"
     telemetry_start_offset = telemetry_path.stat().st_size if telemetry_path.is_file() else 0
 
@@ -1864,6 +1862,8 @@ def _run_cycle(args: argparse.Namespace) -> int:
         f"modules_before={modules_before} max_minutes={args.max_minutes}"
     )
     try:
+        if resume and resume.get("noir_opening"):
+            mirror_noir_node.enter(m, auto, args.recover_from, out_dir, resume, args.display)
         if resume and resume.get("final_victory"):
             mirror_victory.wait_for_registration(controller)
             mirror_victory.acknowledge(controller, m, auto)

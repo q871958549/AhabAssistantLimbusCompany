@@ -404,3 +404,143 @@ def test_animation_is_removed_only_behind_the_text(tmp_path, case):
     cv2.imwrite(str(ref), first)
     cv2.imwrite(str(img), other)
     assert gate.same_map(img, ref) is (case == "different_background")
+
+
+@pytest.mark.parametrize(
+    "issue",
+    [
+        None,
+        "applied",
+        "reorder",
+        "pack",
+        "gifts",
+        "entry",
+        "heartbeat",
+        "attempt",
+        "other",
+        "clock",
+        "next",
+        "changed",
+        "click",
+        "missing",
+        "pending",
+        "modal",
+        "same_node",
+        "age",
+        "mutate",
+    ],
+)
+def test_only_the_first_verified_return_to_an_unfinished_node(setup, issue, monkeypatch):
+    src, _, target, s, h = setup
+    original = r.checkpoint(src, "endless_15f", 3, "full_3")
+    r.record_resume(original, target, "mirror_map")
+    rejected = dict(
+        direction="U", available={"U": "normal_battle"}, path=["normal_battle"], enter_clicked=False, map_alive=12
+    )
+    row = dict(floor=1, routes=3, shops=[], last_route=rejected, last_pack=None)
+    history = dict(
+        run=target.name,
+        floors=[
+            dict(
+                floor=1,
+                packs=[],
+                shops=[],
+                routes=[dict(direction=None, map_alive=12), deepcopy(rejected), deepcopy(rejected)],
+            )
+        ],
+    )
+    out = dict(
+        s,
+        opening_cost=0,
+        start_floor=1,
+        recovery=deepcopy(original),
+        advisor_source=src.name,
+        floor_decisions=[row],
+        event_total_time=0,
+        shop_total_time=0,
+        outcome="stuck_oscillation:Same-scene no-progress repeat detected: 2 consecutive dispatches of 'search_road' within 180.0s",
+        error_detail="",
+    )
+    beat = dict(
+        h,
+        started_at=123,
+        last_progress_at=124,
+        last_touch_at=125,
+        recent_transitions=[dict(scene="start", floor=1), dict(scene="search_road", floor=1)],
+    )
+    if issue == "applied":
+        out["modules_after"] = 57
+    if issue == "reorder":
+        out["noir_six"] = {"state": "verified"}
+    if issue == "pack":
+        history["floors"][0]["packs"].append({"candidate": "宅邸"})
+    if issue == "gifts":
+        out["owned_gifts"] = []
+    if issue == "entry":
+        out["entry_starlight"] = 1241
+    if issue == "heartbeat":
+        beat["recent_transitions"][1]["scene"] = "battle"
+    if issue == "attempt":
+        out["recovery"]["attempt"] = 2
+    if issue == "other":
+        out["advisor_source"] = target.name
+    if issue == "clock":
+        beat["started_at"] = 109
+    if issue == "next":
+        out["max_floor"] = 2
+    if issue == "changed":
+        out["trial_ledger"] = {"base_power": 2}
+    if issue == "click":
+        history["floors"][0]["routes"][1]["enter_clicked"] = True
+    if issue == "pending":
+        history["floors"][0]["routes"][1].pop("enter_clicked")
+    if issue == "age":
+        beat["last_touch_at"] = 10
+    if issue == "mutate":
+        (src / "verified_opening.png").write_bytes(b"different")
+    (target / "resume_before.png").write_bytes(b"first")
+    (target / "unverified_after.png").write_bytes(b"last")
+    write_json(target / "floor_decisions.json", history)
+    write_json(target / "cycle_summary.json", out)
+    write_json(target / "last_progress.json", beat)
+    for i, name in enumerate(
+        (
+            "recovery.json",
+            "resume_before.png",
+            "floor_decisions.json",
+            "last_progress.json",
+            "unverified_after.png",
+            "cycle_summary.json",
+        )
+    ):
+        at = [120, 121, 124.9, 125, 126, 127][i]
+        os.utime(target / name, (at, at))
+    if issue == "missing":
+        (target / "recovery.json").unlink()
+    compact = gate.mirror_decisions.compact_decisions
+    monkeypatch.setattr(
+        gate.mirror_decisions, "compact_decisions", lambda path: [row] if path == target else compact(path)
+    )
+    monkeypatch.setattr(gate, "same_map", lambda a, b: issue != "modal")
+    monkeypatch.setattr(gate.mirror_noir_node, "same_node", lambda a, b: issue != "same_node")
+    if issue:
+        with pytest.raises(r.RecoveryDenied):
+            r.checkpoint(target, "endless_15f", 3, "full_3")
+        return
+    info = r.checkpoint(target, "endless_15f", 3, "full_3")
+    assert info["source"] == target.name and info["attempt"] == 2 and info["confirmed_pack"] == "宅邸"
+    assert info["started_at"] == 123 and info["interrupted_at"] == 127
+    assert info["noir_opening"]["star"] == 311 and info["modules_before"] == 62
+    next_run = target.with_name("run_20261230_005400")
+    next_run.mkdir()
+    monkeypatch.setattr(gate.time, "time", lambda: 130)
+    r.record_resume(info, next_run, "mirror_map")
+    advisor = SimpleNamespace(current_pack_name="")
+    monkeypatch.setattr(r, "_restore_history", lambda *_: True)
+    monkeypatch.setattr(r, "_restore_fusion_history", lambda *_: None)
+    monkeypatch.setattr(r, "_selected_pack", lambda *_: None)
+    assert r.restore_advisor(advisor, target, next_run, info)
+    assert advisor.confirmed_pack == (1, "宅邸")
+    assert gate.adjacent(target, next_run, info) is None
+    with pytest.raises(r.RecoveryDenied):
+        gate.adjacent(target, None, info)

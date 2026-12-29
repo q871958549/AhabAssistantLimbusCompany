@@ -949,7 +949,7 @@ def restore_advisor(advisor, source: Path, out_dir: Path, info: dict) -> bool:
         from scripts.ops.mirror_endurance import restore_decisions
 
         restore_decisions(advisor, source, info["floor"])
-    if (expected.get("pending_retry") or info.get("aim_stop") or info.get("paused_quote") or info.get("charge_bonus") or info.get("hollow_restart") or (
+    if (expected.get("noir_opening") or expected.get("pending_retry") or info.get("aim_stop") or info.get("paused_quote") or info.get("charge_bonus") or info.get("hollow_restart") or (
             info.get("event_stop") and info.get("confirmed_pack"))) and not advisor.current_pack_name:
         advisor.current_pack_name = info["confirmed_pack"]
         advisor.confirmed_pack = (info["floor"], info["confirmed_pack"])

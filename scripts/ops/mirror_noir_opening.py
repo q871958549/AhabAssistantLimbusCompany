@@ -7,7 +7,7 @@ import re
 import time
 from pathlib import Path
 
-from scripts.ops import managed_display, mirror_decisions, mirror_repair, mirror_teams
+from scripts.ops import managed_display, mirror_decisions, mirror_noir_node, mirror_repair, mirror_teams
 from scripts.ops.mirror_credit import _field, _ocr, _report_opening
 from scripts.ops.mirror_state import read_json
 
@@ -26,8 +26,25 @@ _FILES = (
 )
 
 
+_RETURN_FILES = ("recovery.json", "resume_before.png", *_FILES[4:])
+
+
+def _unentered(record):
+    prior = record.get("recovery")
+    return (
+        isinstance(prior, dict)
+        and prior.get("noir_opening")
+        and prior.get("attempt") == 1
+        and record.get("outcome")
+        == "stuck_oscillation:Same-scene no-progress repeat detected: "
+        "2 consecutive dispatches of 'search_road' within 180.0s"
+    )
+
+
 def stopped(record: dict) -> bool:
-    return record.get("outcome") == "exception:RuntimeError" and record.get("error_detail") == ERROR
+    return bool(_unentered(record)) or (
+        record.get("outcome") == "exception:RuntimeError" and record.get("error_detail") == ERROR
+    )
 
 
 def require(ok):
@@ -37,10 +54,128 @@ def require(ok):
         raise RecoveryDenied(MISMATCH)
 
 
-def signature(source: Path):
-    files = [source / name for name in _FILES]
+def signature(source: Path, names=_FILES):
+    files = [source / name for name in names]
     require(not source.is_symlink() and all(p.is_file() and not p.is_symlink() for p in files))
     return [[p.stat().st_mtime_ns, hashlib.sha256(p.read_bytes()).hexdigest()] for p in files]
+
+
+def _matches_files(source, proof):
+    if "origin" not in proof:
+        return signature(source) == proof["files"]
+    return (
+        signature(source, _RETURN_FILES) == proof["files"]
+        and signature(source.parent / proof["origin"]) == proof["original_files"]
+    )
+
+
+def _return_to_node(source, saved, beat, mode, team, preset):
+    """Bind the one unused attempt to a camera reset, never to a second deployment."""
+    prior = saved["recovery"]
+    require(
+        re.fullmatch(r"run_\d{8}_\d{6}", prior["source"])
+        and prior["source"] == saved["advisor_source"] < source.name
+        and prior == read_json(source / "recovery.json")
+        and prior["resumed_scene"] == "mirror_map"
+    )
+    original = source.parent / prior["source"]
+    old = read_json(original / "cycle_summary.json")
+    require(not old.get("recovery"))
+    first = describe(original, old, read_json(original / "last_progress.json"), mode, team, preset)
+    require(all(prior[k] == v for k, v in first.items()))
+    _check_intervening(original, source, first)
+    files = signature(source, _RETURN_FILES)
+    receipt, start, decisions, touch, after, end = [m / 1e9 for m, _ in files]
+    require(
+        all(
+            saved[k] == old[k]
+            for k in (
+                "team",
+                "mode",
+                "formation_number",
+                "noir_dyehouse",
+                "noir_faust",
+                "noir_six",
+                "starlight_preset",
+                "gift_systems",
+                "opening_bonus",
+                "entry_starlight",
+                "starlight_after",
+                "modules_before",
+                "modules_after",
+                "owned_gifts",
+                "trial_ledger",
+                "floor1_starlight",
+                "last_map_starlight",
+                "max_floor",
+                "battle_events",
+                "battle_total_time",
+            )
+        )
+        and not saved.get("error_detail")
+        and saved["start_floor"] == beat["floor"] == 1
+        and saved["opening_cost"] == saved["event_total_time"] == saved["shop_total_time"] == 0
+        and beat["modules_before"] == first["modules_before"]
+        and beat["scene"] == "search_road"
+        and [(e["scene"], e["floor"]) for e in beat["recent_transitions"]] == [("start", 1), ("search_road", 1)]
+        and 0 <= prior["confirmed_at"] - first["interrupted_at"] <= 1800
+        and 0 <= beat["started_at"] - prior["confirmed_at"] <= 30
+        and prior["confirmed_at"]
+        <= receipt
+        <= start
+        <= beat["started_at"]
+        <= beat["last_progress_at"]
+        <= decisions
+        <= touch
+        <= after
+        <= end
+        and beat["last_progress_at"] <= beat["last_touch_at"] <= touch
+        and end - beat["last_touch_at"] <= 10
+        and not any(source.glob("reward*.png"))
+    )
+    history = read_json(source / "floor_decisions.json")
+    (floor,) = history["floors"]
+    routes = floor["routes"]
+    (row,) = saved["floor_decisions"]
+    require(
+        history["run"] == source.name
+        and floor == dict(floor=1, packs=[], routes=routes, shops=[])
+        and 3 <= len(routes) <= 6
+        and routes[0] == dict(direction=None, map_alive=12)
+        and all(
+            route
+            == dict(
+                direction="U",
+                available={"U": "normal_battle"},
+                path=["normal_battle"],
+                map_alive=12,
+                enter_clicked=False,
+            )
+            for route in routes[1:]
+        )
+        and row["routes"] == len(routes)
+        and row["last_route"] == routes[-1]
+        and mirror_decisions.compact_decisions(source) == [row]
+    )
+    before, final = source / "resume_before.png", source / "unverified_after.png"
+    proof = first["noir_opening"]
+    require(
+        same_map(before, original / "unverified_after.png")
+        and all(anchors(_ocr(p), proof, False) for p in (before, final))
+        and mirror_noir_node.same_node(before, final)
+        and signature(source, _RETURN_FILES) == files
+    )
+    return dict(
+        first,
+        source=source.name,
+        attempt=2,
+        started_at=beat["started_at"],
+        last_progress_at=beat["last_progress_at"],
+        interrupted_at=end,
+        noir_opening=dict(
+            proof, origin=original.name, original_start=first["started_at"], original_files=proof["files"], files=files
+        ),
+    )
 
 
 def describe(source, s, h, mode, team, preset):
@@ -48,6 +183,8 @@ def describe(source, s, h, mode, team, preset):
     from scripts.ops import mirror_recovery as r
 
     try:
+        if _unentered(s):
+            return _return_to_node(source, s, h, mode, team, preset)
         require(
             stopped(s)
             and (mode, team, preset) == ("endless_15f", 3, "full_3")
@@ -217,12 +354,24 @@ def check_live(screen, proof, display, paused):
     )
 
 
+def _check_intervening(source, landing, info):
+    runs = mirror_repair._files(source, True)
+    require(landing in runs)
+    _intervening(source, runs[: runs.index(landing)], info)
+
+
 def adjacent(source, target, info):
-    """One explicitly refused lobby preflight can intervene before the locked runner."""
+    """An existing recovery cannot be reused after a second landing."""
     runs = mirror_repair._files(source, True)
     if target is not None:
         require(target.is_dir() and not target.is_symlink() and runs[-1:] == [target])
         runs = runs[:-1]
+    if info.get("attempt") == 2:
+        require(runs[-1:] == [source])
+    return _intervening(source, runs, info)
+
+
+def _intervening(source, runs, info):
     if runs[-1:] == [source]:
         return None
     if len(runs) >= 3 and runs[-3] == source:
@@ -285,11 +434,11 @@ def verify(source, info, initial, out, display, *, auto=None):
     def current():
         require(
             game
-            and game <= info["started_at"]
+            and game <= proof.get("original_start", info["started_at"])
             and r.current_game_start() == game
             and managed_display.active() == display
             and 0 <= time.time() - info["interrupted_at"] <= 1800
-            and signature(source) == proof["files"]
+            and _matches_files(source, proof)
         )
 
     current()
@@ -335,8 +484,8 @@ def recheck(source, out, info, display):
     require(
         info["resumed_scene"] == "mirror_map"
         and managed_display.active() == display
-        and 0 < (r.current_game_start() or 0) <= info["started_at"]
-        and signature(source) == info["noir_opening"]["files"]
+        and 0 < (r.current_game_start() or 0) <= info["noir_opening"].get("original_start", info["started_at"])
+        and _matches_files(source, info["noir_opening"])
         and anchors(_ocr(final), info["noir_opening"], False)
         and same_map(final, source / "unverified_after.png")
     )
