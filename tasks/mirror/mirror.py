@@ -3415,41 +3415,30 @@ class Mirror:
             self.observe_offer(auto.screenshot)
         return clicked
 
-    @staticmethod
-    def _is_pass_levelup_dialog(shot) -> bool:
-        """Confirm a post-receipt overlay is strictly the Pass level-up confirmation."""
-        size = getattr(shot, "size", None)
-        if shot is None or not isinstance(size, tuple) or len(size) != 2:
-            return False
-        width, height = size
-        if height < 720 or abs(width / height - 16 / 9) > 0.02:
-            return False
-        res = ocr.run(np.asarray(shot.convert("RGB")))
-        boxes = getattr(res, "boxes", None)
-        txts = getattr(res, "txts", None)
-        scores = getattr(res, "scores", None)
-        if boxes is None or txts is None or scores is None:
-            return False
-        has_title = False
-        has_body = False
-        has_confirm = False
-        danger = ("获得奖励", "探索结束奖励", "放弃", "取消", "是否", "购买")
-        for box, raw_text, raw_score in zip(boxes, txts, scores):
-            score = float(raw_score or 0)
-            text = str(raw_text or "").replace(" ", "")
-            if score >= 0.60 and any(word in text for word in danger):
-                return False
-            if score < 0.85 or not len(box):
-                continue
-            x = (sum(pt[0] for pt in box) / len(box)) * 2560 / width
-            y = (sum(pt[1] for pt in box) / len(box)) * 1440 / height
-            if text == "通行证等级提升" and 1100 <= x <= 1460 and 450 <= y <= 555:
-                has_title = True
-            elif text in ("通行证等级", "通行证经验") and 780 <= x <= 1450 and 580 <= y <= 730:
-                has_body = True
-            elif text == "确认" and 1200 <= x <= 1420 and 890 <= y <= 995:
-                has_confirm = True
-        return has_title and has_body and has_confirm
+    def _pass_confirmation(self, asset, match, pos):
+        """A moving checkmark must settle before confirming this single pass overlay."""
+        from tasks.mirror.pass_reward import levelup_dialog, settling
+
+        first = auto.screenshot
+        fresh = auto.find_element(asset, take_screenshot=True, **match)
+        if not fresh:
+            return None
+        second = auto.screenshot
+        if max(abs(int(a) - int(b)) for a, b in zip(pos, fresh)) <= 5:
+            return fresh if levelup_dialog(second, ocr.run) else None
+        if (getattr(self, "floor", None) != 5 or getattr(self, "endless_mode", False)
+                or not getattr(getattr(self, "shop", None), "farm_hard", False)
+                or getattr(getattr(self, "expert_advisor", None), "dual_farm", False) is not True
+                or not settling(pos, fresh) or first is second
+                or not all(levelup_dialog(frame, ocr.run, full_farm=True) for frame in (first, second))):
+            return None
+        # A single extra observation after recognition, never another submission.
+        final = auto.find_element(asset, take_screenshot=True, **match)
+        if (final and auto.screenshot is not second and auto.screenshot is not first
+                and max(abs(int(a) - int(b)) for a, b in zip(fresh, final)) <= 2
+                and levelup_dialog(auto.screenshot, ocr.run, full_farm=True)):
+            return final
+        return None
 
     def _dismiss_reward_receipt(self):
         asset = "mirror/claim_reward/rewards_acquired_assets.png"
@@ -3468,12 +3457,8 @@ class Mirror:
                 return False
         if getattr(self, "_receipt_submitted", False):
             if not getattr(self, "_pass_levelup_dismissed", False):
-                fresh = auto.find_element(asset, take_screenshot=True, **match)
-                if (
-                    fresh
-                    and max(abs(int(a) - int(b)) for a, b in zip(pos, fresh)) <= 5
-                    and self._is_pass_levelup_dialog(auto.screenshot)
-                ):
+                fresh = self._pass_confirmation(asset, match, pos)
+                if fresh:
                     self._pass_levelup_dismissed = True
                     log.info("识别到通行证等级提升弹窗，确认关闭")
                     return auto.mouse_action_with_pos(fresh, offset=False)

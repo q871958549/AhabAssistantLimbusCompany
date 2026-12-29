@@ -6776,3 +6776,105 @@ def test_solo_can_only_cross_a_single_unacted_read_failure(monkeypatch, tmp_path
         (tmp_path / "run_20261228_150101").mkdir()
     monkeypatch.setattr(board, "solo_board", lambda f: (8, 43691 if fault == "wrong_hp" else 43690))
     assert board.solo_source(source, target, info) == (fault == "ok")
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "ok",
+        "black",
+        "repeat",
+        "first_reward",
+        "second_purchase",
+        "third_cancel",
+        "other_floor",
+        "not_farm",
+        "unmanaged",
+        "still_moving",
+        "sideways",
+        "outside",
+        "reused",
+        "not_full",
+        "wrong_size",
+        "lost",
+        "no_body",
+    ],
+)
+def test_only_verified_farm_levelup_can_settle_after_vertical_motion(monkeypatch, case):
+    from PIL import Image
+
+    from tasks.mirror import mirror
+
+    run = object.__new__(mirror.Mirror)
+    run._receipt_submitted = True
+    run.observe_receipt = lambda shot: pytest.fail("must never claim again")
+    run.shop = SimpleNamespace(farm_hard=case != "not_farm")
+    run.expert_advisor = SimpleNamespace(dual_farm=case != "unmanaged")
+    run.floor = 4 if case == "other_floor" else 5
+    size = (1280, 720) if case == "wrong_size" else (2560, 1440)
+    frames = [Image.new("L", size, c) for c in (30, 60, 90)]
+    if case == "reused":
+        frames[-1] = frames[1]
+    points = [(1235, 931) if case == "black" else (1234, 933), (1233, 940), (1233, 940)]
+    if case == "sideways":
+        points[1] = (1245, 940)
+    if case == "outside":
+        points[0] = (1234, 914)
+    if case == "still_moving":
+        points[2] = (1233, 944)
+    if case == "lost":
+        points[2] = None
+    state = SimpleNamespace(i=0)
+    clicks = []
+
+    def find(asset, **kw):
+        assert asset.endswith("rewards_acquired_assets.png")
+        if kw.get("take_screenshot"):
+            state.i += 1
+            fake.screenshot = frames[state.i]
+        return points[state.i]
+
+    def read(pixels):
+        tick = int(pixels[0, 0, 0])
+        labels = [
+            ("通行证等级提升", 1279, 510),
+            ("通行证等级", 881, 642),
+            ("通行证经验", 1175, 658),
+            ("确认", 1310, 936),
+            ("探索完成", 474, 257),
+            ("5层[HARD]", 471, 843),
+            ("总进度", 474, 974),
+            ("100%", 470, 1075),
+        ]
+        if case == "not_full":
+            labels.pop()
+        if case == "no_body":
+            labels.pop(2)
+        for name, ts, word in [
+            ("first_reward", 30, "获得奖励"),
+            ("second_purchase", 60, "购买"),
+            ("third_cancel", 90, "取消"),
+        ]:
+            if case == name and tick == ts:
+                labels.append((word, 1205, 850))
+        return SimpleNamespace(
+            txts=[t for t, _, _ in labels],
+            scores=[0.98] * len(labels),
+            boxes=[[[x - 8, y - 8], [x + 8, y + 8]] for _, x, y in labels],
+        )
+
+    fake = SimpleNamespace(
+        screenshot=frames[0], find_element=find, mouse_action_with_pos=lambda pos, **kw: clicks.append(pos) or True
+    )
+    monkeypatch.setattr(mirror, "auto", fake)
+    monkeypatch.setattr(mirror.ocr, "run", read)
+    if case in ("ok", "black", "repeat"):
+        assert run._dismiss_reward_receipt()
+        if case == "repeat":
+            with pytest.raises(mirror.cannotOperateGameError):
+                run._dismiss_reward_receipt()
+        assert clicks == [points[2]] and state.i == 2
+    else:
+        with pytest.raises(mirror.cannotOperateGameError):
+            run._dismiss_reward_receipt()
+        assert not clicks

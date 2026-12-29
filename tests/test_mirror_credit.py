@@ -1876,3 +1876,153 @@ def test_push_opening_keeps_bottom_actions_and_checks_entire_page(tmp_path, monk
         with pytest.raises(recovery.RecoveryDenied):
             recovery.record_opening(summary,1116,tmp_path,":2",resuming=False)
         assert not (tmp_path/"cycle_summary.json").exists()
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "ok",
+        "clean",
+        "too_weak",
+        "other_digits",
+        "misplaced",
+        "second",
+        "no_sign",
+        "bad_crop",
+        "missing_digit",
+        "old_mode",
+        "edited_text",
+        "wrong_amount",
+    ],
+)
+def test_pass_total_requires_two_independent_upright_reads_if_rotated(monkeypatch, tmp_path, case):
+    frame = _screen(
+        [
+            ("探索完成", 473, 257),
+            ("通行证等级提升", 1279, 509),
+            ("通行证经验", 1174, 658),
+            ("确认", 1310, 936),
+            ("5层[HARD]", 470, 843),
+            ("总进度", 470, 974),
+            ("100%", 470, 1075),
+            ("星芒奖励", 2175, 357),
+            ("总拥有量", 2141, 886),
+            ("152", 2175, 659),
+            ("hh=", 2067, 970),
+        ]
+    )
+    token = frame[0][-1]
+    token.update(score=0.35 if case == "too_weak" else 0.788)
+    if case == "clean":
+        token.update(text="=1,044", score=0.999)
+    if case == "other_digits":
+        token["text"] = "1,043"
+    if case == "misplaced":
+        token["cx"] += 50
+    if case == "second":
+        frame[0].append(dict(token))
+    if case == "edited_text":
+        token["text"] = "价格"
+    if case == "wrong_amount":
+        frame[0][-2]["text"] = "151"
+    p = tmp_path / "pass.png"
+    shot = Image.new("L", (2560, 1440), 20)
+    if case != "no_sign":
+        for y in (953, 976):
+            shot.paste(65, (1889, y, 1952, y + 15))
+    shot.save(p)
+    asked = []
+
+    def upright(image, box):
+        asked.append(box)
+        if case == "bad_crop" and len(asked) == 2:
+            return "1,043"
+        if case == "missing_digit":
+            return "044"
+        return "1,044"
+
+    monkeypatch.setattr(credit, "_upright_region", upright, raising=False)
+    expected = "152" if case in ("ok", "clean") else None
+    assert credit._delayed_delta(frame, 892, p, debit=case != "old_mode") == expected
+    if case == "ok":
+        assert len(set(asked)) == 2
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "missing",
+        "weak",
+        "clear",
+        "conflict",
+        "wrong_digits",
+        "distant",
+        "second",
+        "prompt",
+        "weak_crops",
+        "short",
+        "long",
+        "bad_size",
+        "upside_down",
+        "empty",
+        "other_label",
+        "dim",
+    ],
+)
+def test_lobby_only_corroborates_module_debit_with_identical_digits(tmp_path, monkeypatch, case):
+    p = tmp_path / "lobby.png"
+    Image.new("L", (2560, 1440)).save(p)
+    frame = _screen([("驾驶席", 1963, 1311), ("66", 928, 1282)])
+    row = frame[0][-1]
+    row["score"] = 0.99 if case == "clear" else 0.76
+    if case == "missing":
+        frame[0].pop()
+    if case == "distant":
+        row["cx"] = 870
+    if case == "second":
+        frame[0].append(dict(row))
+    if case == "prompt":
+        frame[0].append(dict(row, text="确认", cx=1300))
+    if case == "wrong_digits":
+        row["text"] = "65"
+    if case == "other_label":
+        frame[0][0]["text"] = "购买"
+    if case == "dim":
+        row["score"] = 0.42
+    if case == "bad_size":
+        frame = (frame[0], (1920, 1080))
+    if case == "upside_down":
+        row["text"] = "99"
+    variants = {
+        "conflict": ["66", "65"],
+        "weak_crops": ["66", None],
+        "short": ["6", "6"],
+        "long": ["166", "166"],
+        "empty": [None, None],
+    }
+    it = iter(variants.get(case, ["66", "66"]))
+    monkeypatch.setattr(credit, "_upright_region", lambda im, box: next(it), raising=False)
+    assert credit._lobby_modules(p, frame, 66) is (case in ("missing", "weak", "clear"))
+
+
+@pytest.mark.parametrize(
+    "tokens,scores,expected",
+    [
+        (("66",), (0.9558,), "66"),
+        (("1,044",), (0.991,), "1,044"),
+        (("66",), (0.949,), None),
+        (("66", "66"), (0.99, 0.99), None),
+        (("66",), None, None),
+        (None, (0.99,), None),
+    ],
+)
+def test_upright_corroboration_does_not_rotate_or_discard_tokens(monkeypatch, tokens, scores, expected):
+    from module import ocr as ocr_module
+
+    def recognize(pixels, *, use_det, use_cls):
+        assert not use_det and not use_cls
+        assert pixels.shape == (40, 60, 3)
+        return SimpleNamespace(txts=tokens, scores=scores)
+
+    monkeypatch.setattr(ocr_module, "ocr", SimpleNamespace(engine=recognize))
+    assert credit._upright_region(Image.new("L", (96, 96)), (10, 10, 70, 50)) == expected

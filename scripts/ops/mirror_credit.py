@@ -497,6 +497,44 @@ def _pass_after_zero(page, award, receipt, late, after, start, delta):
             and _delayed_delta(update, start, late, debit=True) in (str(int(delta)), f"+{int(delta)}"))
 
 
+def _upright_region(image, box):
+    """Read one tightly bounded number directly, without rotation or text detection."""
+    from copy import copy
+
+    import numpy as np
+
+    from module.ocr import ocr
+
+    result = copy(ocr.engine)(np.asarray(image.crop(box).convert("RGB")), use_det=False, use_cls=False)
+    if (result.txts is not None and result.scores is not None and len(result.txts) == len(result.scores) == 1
+            and .95 <= result.scores[0] <= 1):
+        return result.txts[0]
+    return None
+
+
+def _lobby_modules(path, frame, amount):
+    """Confirm the reported module count, never replace a conflicting full-page number."""
+    items, size = frame
+    if _field(frame, 1963, 1311, 70, 35) != "驾驶席":
+        return False
+    if _field(frame, 922, 1282, 80, 36) == str(amount):
+        return True
+    if (size != (2560, 1440) or not 20 <= amount <= 99 or path.is_symlink()
+            or any(t in i["text"] for i in items for t in ("确认", "购买", "取消", "是否", "放弃", "退出游戏"))):
+        return False
+    row = [i for i in items if 842 <= i["cx"] <= 1002 and 1246 <= i["cy"] <= 1318]
+    if row and (len(row) != 1 or row[0]["text"] != str(amount) or not .75 <= (row[0].get("score") or 0) < .85
+                or abs(row[0]["cx"] - 928) > 10 or abs(row[0]["cy"] - 1282) > 6):
+        return False
+    # Reject leading digits outside the tighter crop. Both boundaries must
+    # independently reproduce the debit, including when the full page missed 71.
+    with Image.open(path) as image:
+        if image.size != size or image.crop((845, 1260, 907, 1302)).convert("L").getextrema()[1] > 162:
+            return False
+        return all(_upright_region(image, box) == str(amount)
+                   for box in ((882, 1257, 970, 1310), (892, 1258, 968, 1308)))
+
+
 def farm_debit_balance(run, summary, session_start):
     """Re-read both lobbies and the actual offer. The predicted balance is for comparison only."""
     if not session_start or not farm_debit_candidate(summary):
@@ -556,8 +594,7 @@ def farm_debit_balance(run, summary, session_start):
                 return None
         for shot, key in ((before, "modules_before"), (after, "modules_after")):
             home = _ocr(shot)
-            if (_field(home, 922, 1282, 80, 36) != str(summary[key])
-                    or _field(home, 1963, 1311, 70, 35) != "驾驶席"):
+            if not _lobby_modules(shot, home, summary[key]):
                 return None
         if (read_json(report) == summary and _debit_origin(run, summary) == (origin, extra)
                 and all(not p.is_symlink() for p in files)
@@ -1127,16 +1164,23 @@ def _push_receipt(run: Path, summary: dict, session_start: float, session_end: f
 def _detached_total(path, frame, expected, *, weak_signed=False):
     """Check the equals bars and digits separately on a dim pass overlay."""
     items, size = frame
-    in_range = 100 <= expected <= 999 if weak_signed else 1100 <= expected <= 9999
+    in_range = 100 <= expected <= 9999 if weak_signed else 1100 <= expected <= 9999
     if size != (2560, 1440) or not in_range or path.is_symlink():
         return False
     row = [i for i in items if 1860 <= i["cx"] <= 2310 and 900 <= i["cy"] <= 1040]
     number = f"{expected:,}"
-    if (len(row) != 1 or row[0]["text"] != ("=" + number if weak_signed else number)
-            or abs(row[0]["cx"] - 2059) > 12 or abs(row[0]["cy"] - 971) > 8):
+    if len(row) != 1 or abs(row[0]["cx"] - 2059) > 12 or abs(row[0]["cy"] - 971) > 8:
         return False
     confidence = row[0].get("score") or 0
-    if not (.80 <= confidence < .85 if weak_signed else .90 <= confidence <= 1):
+    text = row[0]["text"]
+    # Four digits on the dim overlay can be rotated into a nonnumeric
+    # token ending in '='. A competing digit must still stop the handoff.
+    rotated = weak_signed and expected >= 1000 and re.fullmatch("[a-zA-Z]{1,4}=", text)
+    if rotated:
+        if not .75 <= confidence < .85:
+            return False
+    elif (text != ("=" + number if weak_signed else number)
+          or not (.80 <= confidence < .85 if weak_signed else .90 <= confidence <= 1)):
         return False
     # Require two separate, aligned bars with a dark gap and border. Never
     # infer a missing sign just because the arithmetic would work.
@@ -1150,6 +1194,9 @@ def _detached_total(path, frame, expected, *, weak_signed=False):
             sign.paste(0, (11, y-1, 79, y+16))
         if sign.getextrema()[1] > 30:
             return False
+        if weak_signed and expected >= 1000:
+            return all(_upright_region(image, box) == number
+                       for box in ((2056, 900, 2284, 1040), (2068, 919, 2258, 1023)))
     return _offer_region(path, (2056, 900, 2284, 1040), strict=True) == [number]
 
 
