@@ -457,6 +457,46 @@ def _item_only_receipt(page, award, receipt):
         return image.crop(box).convert("L").getextrema()[1] <= 50
 
 
+def _pass_frame(run: Path) -> tuple[Path, ...]:
+    """Include the optional second frame in both runtime and historical fingerprints."""
+    path = run / "reward_after_receipt.png"
+    return (path,) if path.exists() or path.is_symlink() else ()
+
+
+def _zero_star_counter(path: Path, frame: tuple) -> bool:
+    """The single dim 0 can be missed by text detection. Require the entire outlined digit."""
+    items, size = frame
+    if size != (2560, 1440) or _field(frame, 2175, 357, 105, 38) != "星芒奖励":
+        return False
+    seen = [i["text"] for i in items if 2070 <= i["cx"] <= 2280 and 589 <= i["cy"] <= 729]
+    if seen not in ([], ["0"]):
+        return False
+    with Image.open(path) as image:
+        if image.size != size:
+            return False
+        mask = image.crop((2080, 600, 2270, 719)).convert("L").point(lambda v: 255 if v > 65 else 0)
+    # A second glyph, partial digit or filled centre must never count as a zero.
+    bars = ((81, 32, 88, 84), (100, 32, 107, 84), (88, 25, 100, 32), (88, 84, 100, 91))
+    return (mask.getbbox() == (79, 23, 109, 93) and mask.crop((91, 36, 97, 80)).getbbox() is None
+            and all(mask.crop(box).getextrema()[0] == 255 for box in bars))
+
+
+def _pass_after_zero(page, award, receipt, late, after, start, delta):
+    """Match the paid item and a distinct level-up frame before probing the next entrance."""
+    token = _field(page, 1936, 728, 60, 32)
+    stamp = receipt.stat().st_mtime
+    if (not stamp < late.stat().st_mtime <= stamp + 5 or late.stat().st_mtime >= after.stat().st_mtime
+            or not re.fullmatch(r"[1-9][0-9]{1,2}", token or "")
+            or _field(award, 1310, 749, 72, 38) != token or not _zero_star_counter(receipt, award)
+            or _offer_region(receipt.with_name("reward_offer.png"), (1870, 683, 2010, 775), strict=True) != [token]
+            or _offer_region(receipt, (1210, 705, 1410, 800), strict=True) != [token]):
+        return False
+    update = _ocr(late)
+    return (update[1] == award[1] and _field(update, 1019, 886, 90, 32) == "已拥有量"
+            and _field(update, 1030, 971, 90, 42) == str(start)
+            and _delayed_delta(update, start, late, debit=True) in (str(int(delta)), f"+{int(delta)}"))
+
+
 def farm_debit_balance(run, summary, session_start):
     """Re-read both lobbies and the actual offer. The predicted balance is for comparison only."""
     if not session_start or not farm_debit_candidate(summary):
@@ -470,7 +510,8 @@ def farm_debit_balance(run, summary, session_start):
         receipt = run / "reward_pending_total.png"
         lingering = summary["error_detail"] == _LINGERING_RECEIPT
         if lingering:
-            files = (*files, receipt)
+            late = _pass_frame(run)
+            files = (*files, receipt, *late)
         if (run.is_symlink() or any(p.is_symlink() or not p.is_file() for p in files)
                 or (not lingering and (receipt.exists() or receipt.is_symlink()))
                 or (run / "verified_reward.png").exists() or (origin / "resume_before.png").exists()):
@@ -507,8 +548,11 @@ def farm_debit_balance(run, summary, session_start):
             stars = (_field(award, 2175, 357, 105, 38) == "星芒奖励"
                      and _field(award, 2175, 659, 105, 70) in (str(int(delta)), f"+{int(delta)}"))
             if (not _receipt_dialog(*award, pending_total=True)
-                    or _field(award, 471, 843, 98, 32) != "5层[HARD]"
-                    or not (stars or (extra and _item_only_receipt(page, award, receipt)))):
+                    or _field(award, 471, 843, 98, 32) != "5层[HARD]"):
+                return None
+            if not (stars or (extra and _item_only_receipt(page, award, receipt))
+                    or (not extra and late and _pass_after_zero(
+                        page, award, receipt, late[0], after, summary["entry_starlight"], delta))):
                 return None
         for shot, key in ((before, "modules_before"), (after, "modules_after")):
             home = _ocr(shot)
@@ -574,7 +618,7 @@ def verified_debit_interval(run, following, window, state, *, save=False, refuse
         files = (origin / "starlight_entry.png", run / "reward_offer.png", origin / "lobby_before.png",
                  run / "lobby_after.png", run / "last_progress.json", *extra, run / "cycle_summary.json")
         if prior["error_detail"] == _LINGERING_RECEIPT:
-            files = (*files[:-1], run / "reward_pending_total.png", files[-1])
+            files = (*files[:-1], run / "reward_pending_total.png", *_pass_frame(run), files[-1])
         menu, empty, opening = (following / f for f in ("recover_menu.png", "recover_empty.png", "starlight_entry.png"))
         menus = (menu, empty)
         drive = ()
@@ -1080,15 +1124,19 @@ def _push_receipt(run: Path, summary: dict, session_start: float, session_end: f
         return False
 
 
-def _detached_total(path, frame, expected):
-    """On the dim pass overlay the star icon can separate '=' from the total."""
+def _detached_total(path, frame, expected, *, weak_signed=False):
+    """Check the equals bars and digits separately on a dim pass overlay."""
     items, size = frame
-    if size != (2560, 1440) or not 1100 <= expected <= 9999 or path.is_symlink():
+    in_range = 100 <= expected <= 999 if weak_signed else 1100 <= expected <= 9999
+    if size != (2560, 1440) or not in_range or path.is_symlink():
         return False
     row = [i for i in items if 1860 <= i["cx"] <= 2310 and 900 <= i["cy"] <= 1040]
     number = f"{expected:,}"
-    if (len(row) != 1 or row[0]["text"] != number or not .90 <= (row[0].get("score") or 0) <= 1
+    if (len(row) != 1 or row[0]["text"] != ("=" + number if weak_signed else number)
             or abs(row[0]["cx"] - 2059) > 12 or abs(row[0]["cy"] - 971) > 8):
+        return False
+    confidence = row[0].get("score") or 0
+    if not (.80 <= confidence < .85 if weak_signed else .90 <= confidence <= 1):
         return False
     # Require two separate, aligned bars with a dark gap and border. Never
     # infer a missing sign just because the arithmetic would work.
@@ -1105,7 +1153,7 @@ def _detached_total(path, frame, expected):
     return _offer_region(path, (2056, 900, 2284, 1040), strict=True) == [number]
 
 
-def _delayed_delta(frame, start, path):
+def _delayed_delta(frame, start, path, *, debit=False):
     """This pass overlay can corroborate a receipt, never authorize a payment."""
     if any(token in item["text"] for item in frame[0] for token in ("取消", "放弃", "是否", "狂气", "购买")):
         return None
@@ -1121,6 +1169,8 @@ def _delayed_delta(frame, start, path):
     if not re.fullmatch(r"[+]?[1-9][0-9]{0,2}", amount):
         return None
     expected = start + int(amount)
+    if debit and total is None and _detached_total(path, frame, expected, weak_signed=True):
+        return amount
     if (total not in (f"={expected}", f"={expected:,}")
             and (total != f"{expected:,}" or not _detached_total(path, frame, expected))):
         return None
