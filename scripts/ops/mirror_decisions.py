@@ -662,3 +662,77 @@ def _compact(floors: list[dict], *, all_floors: bool = False) -> list[dict]:
         except (KeyError, AttributeError, ValueError, TypeError, IndexError):
             continue
     return result
+
+
+def recent_farm_boss_costs(run_dir: Path, team: int) -> set[tuple[int, str]]:
+    """A timed-out replay with one confirmed boss restart costs time, not a defeat.
+
+    Only observe the matching full formation. A later first-pass, paid clear
+    of this same pack retires the hint. Recovery tails cannot invent a title.
+    """
+    if type(team) is not int or team not in (1, 2) or not re.fullmatch(r"farm_\d{8}_\d{6}", run_dir.name):
+        return set()
+    formation, systems = (3, ["charge", "tremor"]) if team == 1 else (2, ["bleed", "charge"])
+    costs = set()
+    try:
+        prior = sorted(
+            p
+            for p in run_dir.parent.glob("farm_*")
+            if p.name < run_dir.name and re.fullmatch(r"farm_\d{8}_\d{6}", p.name) and not p.is_symlink() and p.is_dir()
+        )
+    except OSError:
+        return costs
+    for folder in prior[-48:]:
+        path = folder / "cycle_summary.json"
+        s = read_json(path) if not path.is_symlink() else {}
+        if (
+            s.get("mode") != "farm_hard"
+            or s.get("starlight_preset") != "value"
+            or s.get("team") != team
+            or s.get("farm_policy") not in ("dual-v3", "dual-v4")
+            or s.get("formation_number") != formation
+            or s.get("gift_systems") != systems
+            or s.get("max_floor") != 5
+            or s.get("outcome") not in ("stuck_battle_timeout", "completed")
+        ):
+            continue
+        try:
+            row, event = s["floor_decisions"][-1], s["battle_events"][-1]
+            title = _picked_title(row)
+            if (
+                not title
+                or row["floor"] != 5
+                or row["last_route"].get("path") != ["boss"]
+                or row["last_route"].get("enter_clicked") is not True
+                or event["floor"] != 5
+                or not valid_battle_budget(event)
+                or event.get("interrupted_by")
+                or type(event["verified_advances"]) is not int
+                or event["verified_advances"] <= 0
+                or type(event["battle_restarts"]) is not int
+                or type(event["elapsed_sec"]) not in (int, float)
+            ):
+                continue
+            if (
+                s["outcome"] == "stuck_battle_timeout"
+                and event["deadline_kind"] == "hard_limit"
+                and event["battle_restarts"] > 0
+                and not event.get("exit_scene")
+                and 1800 <= event["elapsed_sec"] < float("inf")
+            ):
+                costs.add((5, title))
+            elif (
+                s["outcome"] == "completed"
+                and event["battle_restarts"] == 0
+                and event["deadline_reached"] is False
+                and event["stalled"] is False
+                and event["exit_scene"] in ("mirror_map", "reward_card", "gift_card")
+                and 0 < event["elapsed_sec"] < 1800
+                and type(s["modules_before"]) is int
+                and type(s["modules_after"]) is int
+                and 0 <= s["modules_after"] < s["modules_before"]
+            ):
+                costs.discard((5, title))
+        except (AttributeError, KeyError, IndexError, TypeError, ValueError):
+            continue
+    return costs

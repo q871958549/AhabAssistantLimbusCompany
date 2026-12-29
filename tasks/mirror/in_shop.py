@@ -5577,8 +5577,8 @@ class Shop:
     def _skip_extra_skill_search(self, balance: int | None) -> bool:
         """Leave room for healing, a gift and a keyword roll after a paid shelf skill."""
         if self._managed_farm():
-            # Only search after accounting for a core gift and an upgrade.
-            return type(balance) is not int or balance < SEARCH_ALLOWANCE + MIN_GIFT_PURCHASE_COST + MIN_BUY_AFTER_REFRESH
+            from module.expert.hard_farm import skip_extra_search
+            return skip_extra_search(self, balance, SEARCH_ALLOWANCE + MIN_BUY_AFTER_REFRESH, MIN_GIFT_PURCHASE_COST)
         if self.do_not_buy or not self.max_keyword_refresh or not self._reserve_for_frontline():
             return False
         row = self.expert_advisor.decision_ledger.floors[self._decision_floor]

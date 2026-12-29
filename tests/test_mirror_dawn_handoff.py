@@ -457,3 +457,11 @@ def test_independent_wave_crop_never_accepts_a_competing_read(monkeypatch, words
 
     monkeypatch.setattr(inspect_screen, "_run_ocr_on_image", scan)
     assert dawn._wave(np.zeros((1440, 2560, 3), dtype=np.uint8)) is ok
+
+
+def test_new_farm_policy_keeps_dawn_recovery_compatible(tmp_path, monkeypatch):
+    dawn, source, s, h, info = archive(tmp_path, monkeypatch)
+    s["farm_policy"] = "dual-v4"
+    assert dawn.evidence(source, s, h, info)["observed"] == [1, 3, 2]
+    s["farm_policy"] = "unrelated"
+    assert dawn.evidence(source, s, h, info) is None

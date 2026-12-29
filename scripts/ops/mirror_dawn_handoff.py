@@ -114,7 +114,7 @@ def evidence(source: Path, s: dict, h: dict, info: dict) -> dict | None:
             or info["source"] != source.name
             or s["outcome"] != "stuck_battle_timeout"
             or s["mode"] != "farm_hard"
-            or s["farm_policy"] != "dual-v3"
+            or s["farm_policy"] not in ("dual-v3", "dual-v4")
             or s["gift_systems"] != ["bleed", "charge"]
             or s["team"] != 2
             or s["formation_number"] != 2

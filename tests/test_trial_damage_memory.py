@@ -107,7 +107,14 @@ def test_trial_memory_replays_both_choices_without_rewriting_the_ledger(monkeypa
     if case == "power":
         assert 2 not in order
     if case == "farm":
-        assert "exposure_costs" not in result
+        # The farm prices bulk as well, but cannot buy a shorter fight
+        # by stacking another three offense levels on this board.
+        costs = {(i, j): cost for i, j, cost in result["exposure_costs"]}
+        assert len(costs) == 6 and costs[1, 3] == 12 and costs[2, 3] == 0
+        assert order == [3, 1] and result["farm_pressure_guard"] == 5
+        assert result["pair_net_score"] == pytest.approx(
+            sum(row["net_score"] for row in result["ranked"][:2]) - costs[1, 3]
+        )
 
 
 def test_trial_damage_memory_caps_and_ignores_invalid_hints(tmp_path):

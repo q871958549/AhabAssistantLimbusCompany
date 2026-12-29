@@ -33,10 +33,9 @@ from module.expert.progress_watchdog import (  # noqa: E402
 )
 from module.perception.lobby import parse_stamina_ratio  # noqa: E402
 from module.perception.mirror_gate import MirrorMaintenanceError  # noqa: E402
-from scripts.ops import managed_display, mirror_repair, mirror_teams, mirror_victory  # noqa: E402
+from scripts.ops import managed_display, mirror_decisions, mirror_repair, mirror_teams, mirror_victory  # noqa: E402
 from scripts.ops import mirror_recovery as recovery  # noqa: E402
 from scripts.ops.mirror_credit import capture_offer, confirmed_push_clear, farm_debit_balance  # noqa: E402
-from scripts.ops.mirror_decisions import DecisionLedger, compact_decisions, recent_pack_history  # noqa: E402
 from scripts.ops.mirror_report import capture_delayed_total, capture_receipt, review_cycle  # noqa: E402
 from scripts.ops.mirror_state import read_json, write_json  # noqa: E402
 
@@ -704,7 +703,7 @@ def _hold_boss_at_cutoff(profile: dict, events: list, run: Path, floor: int,
         return False
     snapshot = dict(profile, outcome=outcome, max_floor=floor, entry_starlight=entry, battle_events=events)
     if floor == 14:
-        snapshot["floor_decisions"] = compact_decisions(run)
+        snapshot["floor_decisions"] = mirror_decisions.compact_decisions(run)
     return boss_cutoff_budget(snapshot) is not None
 
 
@@ -1629,7 +1628,8 @@ def _run_cycle(args: argparse.Namespace) -> int:
     m.shop.hollow_farm = hollow
     if m.shop.farm_hard and not hollow:
         m.expert_advisor.dual_farm = True
-        profile["farm_policy"] = "dual-v3"
+        profile["farm_policy"] = "dual-v4"
+        m.expert_advisor.long_pack_floors = mirror_decisions.recent_farm_boss_costs(out_dir, team_num)
     m.expert_advisor.hollow_farm = hollow
     m.expert_advisor.noir_push = team_num == 3 and m.endless_mode and not hollow
     m.managed_formation = not hollow
@@ -1684,7 +1684,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
         elif resume.get("hollow_restart") and resume.get("resumed_scene") == "mirror_map":
             from tasks.mirror.hollow_farm import TrialStopped
 
-            rows = compact_decisions(args.recover_from.parent / resume["original_farm"])
+            rows = mirror_decisions.compact_decisions(args.recover_from.parent / resume["original_farm"])
             try:
                 m.farm_strategy.restore_first_boss(resume, rows[-1].get("last_route") if rows else None)
             except TrialStopped as exc:
@@ -1728,9 +1728,9 @@ def _run_cycle(args: argparse.Namespace) -> int:
     )
     m.progress_heartbeat.mark_progress("start", floor=m.floor, detail="Cycle started")
     battle_events: list[dict[str, Any]] = []
-    m.expert_advisor.decision_ledger = DecisionLedger(out_dir)
+    m.expert_advisor.decision_ledger = mirror_decisions.DecisionLedger(out_dir)
     if args.mode == "endless_15f" and args.starlight_preset == "full_3":
-        m.expert_advisor.mass_revives, m.expert_advisor.pack_retries = recent_pack_history(
+        m.expert_advisor.mass_revives, m.expert_advisor.pack_retries = mirror_decisions.recent_pack_history(
             out_dir, args.team, long_pack_floors=m.expert_advisor.long_pack_floors if team_num in (2, 3) else None,
             proven_reruns=getattr(m.expert_advisor, "proven_reruns", None),
             final_event_timeouts=getattr(m.expert_advisor, "final_event_timeouts", None),
@@ -2042,7 +2042,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
         "health_gate": health_report,
         "telemetry": t_metrics,
         "battle_events": battle_events,
-        "floor_decisions": compact_decisions(out_dir),
+        "floor_decisions": mirror_decisions.compact_decisions(out_dir),
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
     write_json(out_dir / "cycle_summary.json", summary)

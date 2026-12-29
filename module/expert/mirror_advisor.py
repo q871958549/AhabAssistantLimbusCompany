@@ -399,20 +399,14 @@ class MirrorExpertAdvisor:
                     # Incomplete native perception retains the original pair ranking.
                     pass
             _best_trial_pair(result)
-        if self.dual_farm and self._dual_route() and 1 <= floor <= 4 and ranked_items:
-            from module.expert.hard_farm import prefer_material, prefer_pair
+        if calibrated and self.dual_farm and not self.hollow_farm and 1 <= floor <= 4 and ranked_items:
+            from module.expert import hard_farm
 
-            noir_team = self.archetype == "charge"
-            if pick_count == 2:
-                option = prefer_pair(result["ranked"], result.get("pair_costs"), self.owned_gifts, noir=noir_team)
-                if option:
-                    pair, net = option
-                    result.update(ranked=pair, recommended_index=pair[0]["index"], pair_net_score=net,
-                                  farm_choice="recipe_pair")
-            elif pick_count == 1:
-                adjusted = prefer_material(ranked_items, self.owned_gifts, noir=noir_team)
-                if adjusted[0] != ranked_items[0]:
-                    result.update(ranked=adjusted, recommended_index=adjusted[0]["index"], farm_choice="recipe_material")
+            noir = self.archetype == "charge"
+            hard_farm.apply_recipe_priority(result, self.owned_gifts, pick_count, noir=noir)
+            if pick_count == 2 and hard_farm.complete_pair_page(floor, choices, effects):
+                hard_farm.compare_farm_pairs(result, choices, effects, self.trial_ledger, self.owned_gifts,
+                                             floor, noir=noir, pressure=noir_trial_penalty)
 
         if calibrated and not self.dual_farm and not self.hollow_farm and pick_count == 1:
             from module.expert.gift_routes import free_gift_tie
@@ -445,12 +439,13 @@ class MirrorExpertAdvisor:
         )
         # Bind each confirmation to the raw card, including an independently
         # repaired header. Recommendations never count as selections.
-        if (self.decision_ledger is not None and calibrated and not self.dual_farm and not self.hollow_farm
-                and pick_count == 2 and len(cards) == 4 and 1 <= floor <= 14):
+        farm_page = self.dual_farm and not self.noir_push and "farm_pressure_guard" in result
+        if (self.decision_ledger is not None and calibrated and not self.hollow_farm and pick_count == 2
+                and (farm_page or (not self.dual_farm and len(cards) == 4 and 1 <= floor <= 14))):
             repaired = {r["index"] for r in header_reads}
             levels = {str(card.get("trial_text") or ""): (enemy_level(choices[i]["trial_text"]), i in repaired)
                       for i, card in enumerate(cards)}
-            if len(levels) == 4 and all(v for v, _ in levels.values()):
+            if len(levels) == len(cards) and all(v for v, _ in levels.values()):
                 self._level_page = floor, levels, []
         return ordered_indices[: max(1, int(pick_count))]
 
@@ -600,7 +595,7 @@ class MirrorExpertAdvisor:
         noir = hard_mode and self.archetype == "charge" and self.secondary_archetype == "tremor"
         from module.expert import noir_route
 
-        noir_scores = []
+        noir_scores, farm_costs = [], []
         recent = self._recent_pack_results(resolved_floor) if hard_mode and (resolved_floor >= 11 or noir) else {}
         dyehouse_push = (noir and self.noir_push and self.noir_dyehouse and not self.dual_farm
                          and not self.hollow_farm and secondary_reward_system == "tremor"
@@ -645,6 +640,11 @@ class MirrorExpertAdvisor:
                     if any(tok in raw_name for tok in early_synergy_tokens):
                         early_bonus = 4.0
             total = legacy_delta + rust_scores.get(idx, 0.0) + early_bonus - learned_danger - unknown_penalty
+            if (self.dual_farm and hard_mode and not self.hollow_farm and self._dual_route()
+                    and resolved_floor == 5 and legacy_w in (-5, 0) and len(pack_names) == 5
+                    and pack_names.count(pack_names[idx]) == 1 and (5, pack_names[idx]) in self.long_pack_floors):
+                total -= 7  # One gift tier for a real full-budget boss retry; no inferred defeat.
+                farm_costs.append(dict(index=idx, cost=7))
             late_cost = wipe_cost = 0.
             if noir and resolved_floor == 15 and legacy_w == -5 and max(legacy_weights) <= 0:
                 late_cost = noir_route.final_cost(pack_names[idx], self.pack_retries, self.long_pack_floors,
@@ -919,7 +919,7 @@ class MirrorExpertAdvisor:
             target.update(noir_checks=checks, pack_funds=funds)
         if noir_scores:
             target["noir_scores"] = noir_scores
-        duration_note = {}
+        duration_note = {"farm_boss_costs": farm_costs} if farm_costs else {}
         if timed_choice != best_idx and not target.keys() & {"noir_goal", "final_reference", "dyehouse_opening"}:
             duration_note["duration_tiebreak"] = pack_names[timed_choice]
         if self.decision_ledger is not None:
