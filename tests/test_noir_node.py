@@ -147,3 +147,79 @@ def test_two_reads_each_before_bus_and_ordinary_door(tmp_path, monkeypatch, issu
             assert calls == [(938, 528)]
         else:
             assert not calls
+
+
+@pytest.mark.parametrize(
+    "issue",
+    [
+        None,
+        "changed_title",
+        "missing_reward",
+        "twin",
+        "wrong_floor",
+        "bad_star",
+        "wrong_cost",
+        "shop",
+        "modal",
+        "hidden",
+        "wrong_door",
+        "incomplete",
+        "weak",
+        "changed_bus",
+        "single_enter",
+        "mixed",
+        "reward_moved",
+        "wrong_pack",
+        "stale",
+    ],
+)
+def test_title_only_entry_requires_recorded_map_and_fixed_labels(monkeypatch, issue):
+    proof = dict(star=311, title="宅邸的副产物", funds="1150")
+    frame = Image.new("L", (2560, 1440))
+    rows = [
+        ("正在探索第1层", 273, 209),
+        ("宅邸的副产物", 172, 269),
+        ("★311", 2065, 93),
+        ("1150", 2238, 94),
+        ("宅邸的副产物", 1866, 609),
+        ("通关奖励", 1499, 1015),
+        ("进入", 2310, 1084),
+    ]
+    if issue == "changed_title":
+        rows[4] = ("别的副本", 1866, 609)
+    if issue == "missing_reward":
+        rows.pop(5)
+    if issue == "twin":
+        rows.append(("进入", 2060, 1084))
+    if issue == "wrong_floor":
+        rows[0] = ("正在探索第2层", 273, 209)
+    if issue == "wrong_cost":
+        rows[3] = ("1160", 2238, 94)
+    if issue == "shop":
+        rows.append(("商店", 1780, 388))
+    if issue == "modal":
+        rows.append(("确定", 600, 1088))
+    if issue == "hidden":
+        rows.append(("次元反转", 1420, 998))
+    if issue == "incomplete":
+        rows.pop()
+    if issue == "single_enter":
+        rows = rows[-1:]
+    if issue == "reward_moved":
+        rows[5] = ("通关奖励", 1610, 1020)
+    if issue == "mixed":
+        rows[2] = ("★812", 2065, 93)
+    if issue == "wrong_pack":
+        rows[1] = ("地震", 172, 269)
+    if issue == "stale":
+        rows.append(("退出游戏", 555, 1141))
+
+    def read(image, **kw):
+        if image.size == (99, 95):
+            return [dict(text="301" if issue == "bad_star" else "311", cx=58, cy=52, score=0.99)]
+        return [dict(text=t, cx=x, cy=y, score=0.65 if issue == "weak" and t == "进入" else 0.99) for t, x, y in rows]
+
+    monkeypatch.setattr(inspect_screen, "_run_ocr_on_image", read)
+    monkeypatch.setattr(n, "_same_occupied", lambda *_: issue != "changed_bus")
+    auto = Record(find_element=lambda *a, **kw: (2100, 1084) if issue == "wrong_door" else (2206, 1084))
+    assert n._door(auto, frame, proof, np.zeros((1440, 2560), np.uint8)) == ((2206, 1084) if issue is None else None)

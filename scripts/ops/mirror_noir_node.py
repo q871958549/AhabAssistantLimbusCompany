@@ -12,10 +12,10 @@ _BUS = Path(__file__).resolve().parents[2] / "assets/images/default/share/mirror
 _ENTER = "mirror/road_in_mir/enter_assets.png"
 
 
-def _bus(image):
+def _bus(image, *, panel=False):
     import cv2
 
-    if image is None or image.shape != (1440, 2560) or image[39:119, 1940:2290].max() < 175:
+    if image is None or image.shape != (1440, 2560) or (not panel and image[39:119, 1940:2290].max() < 175):
         return None
     template = cv2.imread(str(_BUS), cv2.IMREAD_GRAYSCALE)
     matches = []
@@ -50,17 +50,22 @@ def _agree(a, b):
     return min(a.std(), b.std()) > 8 and cv2.matchTemplate(a, b, cv2.TM_CCOEFF_NORMED)[0, 0] >= 0.95
 
 
-def _matching_bus(a, b):
-    one, two = _bus(a), _bus(b)
+def _matching_bus(a, b, *, panel=False):
+    one, two = _bus(a), _bus(b, panel=panel)
     if not one or not two:
         return None
+    # The door darkens the right half. Still require the visible portraits,
+    # the enlarged bus, both icons and the identical balance.
+    if panel and (two[2] != 1.8 or not 440 <= two[0] <= 930):
+        return None
+    right = 1070 if panel else 2183
     # A map reload can change zoom. Require both the chassis and the two
     # resource icons below the occupied node, independently of the HUD.
     old, new = _tile(a, one), _tile(b, two)
     if not (
         _agree(old, new)
         and _agree(old[197:], new[197:])
-        and _agree(a[1248:1411, 337:2183], b[1248:1411, 337:2183])
+        and _agree(a[1248:1411, 337:right], b[1248:1411, 337:right])
         and _agree(a[33:136, 1931:2315], b[33:136, 1931:2315])
     ):
         return None
@@ -73,12 +78,17 @@ def same_node(before, after):
     return bool(_matching_bus(*(cv2.imread(str(p), cv2.IMREAD_GRAYSCALE) for p in (before, after))))
 
 
-def _ordinary(items):
+def _unsafe(items):
     words = "".join(str(i["text"]).replace(" ", "").upper() for i in items)
-    if any(
+    return any(
         t in words
         for t in (
             "确认",
+            "确定",
+            "是否",
+            "退出游戏",
+            "继续",
+            "游戏设置",
             "取消",
             "放弃",
             "购买",
@@ -98,8 +108,10 @@ def _ordinary(items):
             "CONFIRM",
             "CANCEL",
         )
-    ):
-        return False
+    )
+
+
+def _ordinary(items):
     return any(
         any(
             t in i["text"].replace(" ", "").upper()
@@ -120,13 +132,58 @@ def _ordinary(items):
     )
 
 
-def _door(auto, frame):
+def _same_occupied(reference, frame):
+    import numpy as np
+
+    return bool(_matching_bus(reference, np.asarray(frame.convert("L")), panel=True))
+
+
+def titled_panel(frame, proof, reference, items):
+    """Some normal encounters show only the pack title, reward and a door."""
+    from scripts.ops.inspect_screen import _run_ocr_on_image
+    from scripts.ops.mirror_credit import _field
+
+    if frame.size != (2560, 1440) or not proof.get("title") or _unsafe(items):
+        return False
+    labels = (
+        ("正在探索第1层", 273, 209),
+        (proof["title"], 172, 269),
+        (proof["funds"], 2238, 94),
+        (proof["title"], 1866, 609),
+        ("通关奖励", 1499, 1015),
+        ("进入", 2310, 1084),
+    )
+    words = [str(i["text"]).replace(" ", "") for i in items]
+    if (
+        words.count("进入") != 1
+        or words.count("通关奖励") != 1
+        or words.count(proof["title"]) != 2
+        or not all(_field((items, frame.size), x, y, 50, 26) == label for label, x, y in labels)
+    ):
+        return False
+    # The star symbol often joins the digits in the full view. Do not lower
+    # the OCR threshold. Read the isolated number and reject any contradiction.
+    star = str(proof["star"])
+    totals = [
+        str(i["text"]).replace(" ", "").lstrip("★") for i in items if 2025 <= i["cx"] <= 2125 and 65 <= i["cy"] <= 120
+    ]
+    if totals != [star] or not _same_occupied(reference, frame):
+        return False
+    digits = frame.crop((2022, 41, 2121, 136))
+    rows = _run_ocr_on_image(digits, quiet=False)
+    return len(rows) == 1 and rows[0]["score"] >= 0.85 and rows[0]["text"] == star
+
+
+def _door(auto, frame, proof, reference):
     from scripts.ops.inspect_screen import _run_ocr_on_image
 
     button = auto.find_element(_ENTER, model="clam", threshold=0.90)
     if not button or abs(button[0] - 2200) > 30 or abs(button[1] - 1084) > 30:
         return None
-    if _ordinary(_run_ocr_on_image(frame.crop((1280, 200, 2560, 1220)), quiet=False)):
+    items = _run_ocr_on_image(frame, quiet=False)
+    if _unsafe(items):
+        return None
+    if _ordinary(items) or titled_panel(frame, proof, reference, items):
         return tuple(map(int, button))
     return None
 
@@ -201,6 +258,6 @@ def enter(mirror, auto, source, out, info, display):
 
     pair("bus", current)
     auto.sleep(1.2)
-    pair("door", lambda frame: _door(auto, frame))
+    pair("door", lambda frame: _door(auto, frame, info["noir_opening"], reference))
     ledger.record(1, "route", direction="current", path=["normal_battle"], map_alive=12)
     ledger.record(1, "route_click", clicked=True)
