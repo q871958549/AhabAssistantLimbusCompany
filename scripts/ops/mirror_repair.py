@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 
 from module.expert.battle_evidence import valid_battle_budget, valid_marker
-from scripts.ops import farm_doll, game_runtime, managed_display
+from scripts.ops import farm_doll, game_runtime, managed_display, mirror_reward_handoff
 from scripts.ops.mirror_state import read_json
 
 OPS = Path(__file__).resolve().parents[2] / "logs" / "ops"
@@ -49,7 +49,8 @@ def _files(source, push):
 
 
 def _path(plan):
-    return STATE / f"{plan['origin']}-f{plan['floor']}.json"
+    suffix = "-reward" if plan.get("kind") == "encounter_reward" else ""
+    return STATE / f"{plan['origin']}-f{plan['floor']}{suffix}.json"
 
 
 def _signature(s):
@@ -288,6 +289,10 @@ def consider(source, saved, heartbeat, info, maximum):
         return info
     try:
         plan = _plan(source, saved, heartbeat, info)
+        if not plan and (saved.get("recovery") or {}).get("repair"):
+            plan = mirror_reward_handoff.evidence(source, saved, heartbeat, info)
+            if plan and not mirror_reward_handoff.current_panel(plan):
+                _require(False, "首领战尚未到达奖励页，不重复续接")
         if plan and not _path(plan).exists() and not _path(plan).is_symlink():
             return dict(info, repair=plan)
     except ERRORS:
@@ -682,6 +687,8 @@ def land(source, out, info, initial, display, auto, read_resources, minimum):
             and not (out / "last_progress.json").exists()
         )
         previous = preflight_balance(source, out, info)
+        if info["repair"]["kind"] == "encounter_reward":
+            return mirror_reward_handoff.land(source,out,info,initial,display,minimum)
         rc.check_screen(initial)
         if previous is not None:
             _require(initial["scene"] == "lobby" and read_resources()[0] == previous, "前次压饼后的模块余额不一致")
@@ -716,6 +723,14 @@ def restore(advisor, source, out, info):
         expected = rc._describe_interruption(source, info["mode"], info["team"], info["preset"], s, h)
         if original != dict(expected, repair=plan):
             return False
+        if plan["kind"] == "encounter_reward":
+            if (info.get("reward_only_landing") is not True or info["resumed_scene"] != "mirror_map"
+                    or mirror_reward_handoff.evidence(source,s,h,expected)!=plan
+                    or not rc._restore_history(advisor,s)):
+                return False
+            advisor.current_pack_name = plan["pack"]
+            advisor.confirmed_pack = (info["floor"],plan["pack"])
+            return True
         history = _history(source, s, h, info["attempt"] - 1)
         if not history:
             return False
