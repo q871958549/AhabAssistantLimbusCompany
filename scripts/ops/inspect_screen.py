@@ -10,7 +10,9 @@ import re
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
+from threading import get_ident
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -280,35 +282,50 @@ def query_vram_mib() -> dict[str, int] | None:
         return None
 
 
+@contextmanager
+def _probe_logging(quiet: bool):
+    """An embedded HUD crop must never mute the rest of its battle or another thread."""
+    from module.logger import log as aalc_log
+
+    thread = get_ident()
+    rapid = logging.getLogger("RapidOCR")
+    minimum = logging.ERROR if quiet else logging.WARNING
+
+    def visible(record):
+        return record.thread != thread or record.levelno >= minimum
+
+    rapid.addFilter(visible)
+    if quiet:
+        aalc_log.addFilter(visible)
+    try:
+        yield
+    finally:
+        if quiet:
+            aalc_log.removeFilter(visible)
+        rapid.removeFilter(visible)
+
+
 def _run_ocr_on_image(img: Any, *, quiet: bool = True) -> list[dict[str, Any]]:
     import numpy as np
 
-    logging.getLogger("RapidOCR").setLevel(logging.ERROR if quiet else logging.WARNING)
-    from module.logger import log as aalc_log
-    from module.ocr import ocr
+    with _probe_logging(quiet):
+        from module.ocr import ocr
 
-    if quiet:
-        aalc_log.setLevel(logging.ERROR)
-    res = ocr.run(np.asarray(img.convert("RGB")))
-    return extract_ocr_items(res)
+        return extract_ocr_items(ocr.run(np.asarray(img.convert("RGB"))))
 
 
 def _capture_live_image(display: str, *, quiet: bool = True) -> tuple[Any | None, str | None]:
     os.environ["AALC_ISOLATED_DISPLAY"] = display
-    logging.getLogger("RapidOCR").setLevel(logging.ERROR if quiet else logging.WARNING)
-    from module.automation.screenshot import ScreenShot
-    from module.game_and_screen import screen
-    from module.logger import log as aalc_log
+    with _probe_logging(quiet):
+        from module.automation.screenshot import ScreenShot
+        from module.game_and_screen import screen
 
-    if quiet:
-        aalc_log.setLevel(logging.ERROR)
-
-    if not screen.init_handle():
-        return None, "window_handle_not_found"
-    img = ScreenShot.take_screenshot(gray=False)
-    if img is None:
-        return None, "screenshot_returned_none"
-    return img, None
+        if not screen.init_handle():
+            return None, "window_handle_not_found"
+        img = ScreenShot.take_screenshot(gray=False)
+        if img is None:
+            return None, "screenshot_returned_none"
+        return img, None
 
 
 def _battle_wave(image: Any, items: list[dict]) -> str | None:
