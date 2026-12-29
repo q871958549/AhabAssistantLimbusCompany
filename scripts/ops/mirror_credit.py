@@ -155,7 +155,8 @@ def _archived_opening(path, screen, balance):
     if _opening(screen, balance):
         return True
     if not _owned_field_visible(path, screen, balance):
-        return False
+        return (type(balance) is int and 1000 <= balance < 1100
+                and _narrow_owned(path, screen, balance, farm_archive=True))
     width, height = screen[1]
 
     # Full-page OCR read the upright 784 as h82. Use
@@ -187,10 +188,11 @@ def _final_six(token, balance):
             and abs(token["cx"] - 1663) <= 3 and abs(token["cy"] - 98) <= 3)
 
 
-def _narrow_owned(path: Path, screen: tuple, balance: int) -> bool:
+def _narrow_owned(path: Path, screen: tuple, balance: int, *, farm_archive=False) -> bool:
     """Check the exact glyph layout and two crops. Never replace a conflicting digit."""
     items, size = screen
-    if (type(balance) is not int or not 1100 <= balance <= 9999 or size != (2560, 1440)
+    if (type(balance) is not int or not (1000 <= balance < 1100 if farm_archive else 1100 <= balance <= 9999)
+            or size != (2560, 1440)
             or not path.is_file() or path.is_symlink()
             or _field(screen, 495, 89, 175, 35) != "西西弗的星之恩惠"
             or _field(screen, 1488, 95, 62, 30) != "拥有" or _field(screen, 1885, 96, 62, 30) != "可用"
@@ -198,13 +200,22 @@ def _narrow_owned(path: Path, screen: tuple, balance: int) -> bool:
             or any(word in i["text"] for i in items for word in ("确认", "取消", "是否", "放弃", "购买", "确定"))):
         return False
     tokens = [i for i in items if 1560 <= i["cx"] <= 1775 and 60 <= i["cy"] <= 125]
-    if len(tokens) != 1:
-        return False
-    six = _final_six(tokens[0], balance)
-    if not six and (tokens[0]["text"] != str(balance)
-            or not .80 <= (tokens[0].get("score") or 0) < .85
-            or abs(tokens[0]["cx"] - 1670) > 4 or abs(tokens[0]["cy"] - 97) > 4):
-        return False
+    if farm_archive:
+        # The top border can be decoded as a faint C above a completely
+        # missed number. No token inside the field can be discarded.
+        border = [i for i in items if 1560 <= i["cx"] <= 1775 and 53 <= i["cy"] < 60]
+        if tokens or (border and (len(border) != 1 or border[0]["text"] != "C"
+                or abs(border[0]["cx"] - 1650) > 4 or not 0 < (border[0].get("score") or 0) < .75)):
+            return False
+        six = False
+    else:
+        if len(tokens) != 1:
+            return False
+        six = _final_six(tokens[0], balance)
+        if not six and (tokens[0]["text"] != str(balance)
+                or not .80 <= (tokens[0].get("score") or 0) < .85
+                or abs(tokens[0]["cx"] - 1670) > 4 or abs(tokens[0]["cy"] - 97) > 4):
+            return False
     from copy import copy
 
     import cv2
@@ -222,7 +233,7 @@ def _narrow_owned(path: Path, screen: tuple, balance: int) -> bool:
             return False
         if six and str(balance).startswith("11"):
             star, starts = (21, 18, 35, 36), (65, 79, 94, 114)
-        elif six:
+        elif six or farm_archive:
             star, starts = (14, 20, 36, 35), (59, 73, 94, 114)
         else:
             star, starts = (28, 18, 35, 36), (72, 86, 99, 114)
@@ -240,6 +251,8 @@ def _narrow_owned(path: Path, screen: tuple, balance: int) -> bool:
                 return False
         crops = (((1648,63,1736,127), (1650,63,1731,126)) if six
                  else ((1656,69,1725,122), (1654,66,1727,125)))
+        if farm_archive:
+            crops = _OWNED_CROPS
         for box in crops:
             read = copy(ocr.engine)(np.asarray(im.crop(box).convert("RGB")), use_cls=False)
             if (tuple(read.txts or ()) != (str(balance),) or len(read.scores or ()) != 1

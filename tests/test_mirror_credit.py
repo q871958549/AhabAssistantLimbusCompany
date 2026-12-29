@@ -2026,3 +2026,82 @@ def test_upright_corroboration_does_not_rotate_or_discard_tokens(monkeypatch, to
 
     monkeypatch.setattr(ocr_module, "ocr", SimpleNamespace(engine=recognize))
     assert credit._upright_region(Image.new("L", (96, 96)), (10, 10, 70, 50)) == expected
+
+
+@pytest.mark.parametrize(
+    "issue",
+    [
+        "ok",
+        "clean",
+        "contradiction",
+        "weak_numeric",
+        "hidden",
+        "header",
+        "overlay",
+        "wrong_art",
+        "fifth_digit",
+        "wrong_digit",
+        "misread",
+        "unsure",
+        "multiple",
+        "symlink",
+        "threshold",
+        "wrong_size",
+        "inside",
+        "drift",
+    ],
+)
+def test_archived_farm_opening_can_recover_only_a_missing_four_digit_field(tmp_path, monkeypatch, issue):
+    from PIL import ImageDraw
+
+    from module import ocr as ocr_module
+
+    path = tmp_path / "starlight_entry.png"
+    frame = Image.new("L", (2560, 1440))
+    draw = ImageDraw.Draw(frame)
+    if issue != "wrong_art":
+        draw.rectangle((1604, 80, 1639, 113), fill=195)
+    for i, x in enumerate((1649, 1663, 1684, 1704)):
+        width = 9 if i == 0 else 14
+        if issue == "wrong_digit" and i == 3:
+            width = 6
+        draw.rectangle((x, 79, x + width - 1, 112), fill=187)
+    if issue == "fifth_digit":
+        draw.rectangle((1721, 79, 1731, 112), fill=187)
+    frame.save(path)
+    if issue == "symlink":
+        path.symlink_to(path.rename(tmp_path / "other.png"))
+    items, size = _screen([("西西弗的星之恩惠", 495, 89), ("拥有", 1488, 95), ("可用", 1885, 96), ("完成", 2392, 1343)])
+    if issue == "header":
+        items.pop()
+    if issue == "overlay":
+        items.append(dict(text="是否购买", cx=1260, cy=710, score=0.98))
+    if issue != "clean":
+        items.append(dict(text="C", cx=1650, cy=59, score=0.6668))
+    if issue == "contradiction":
+        items.append(dict(text="1045", cx=1667, cy=96, score=0.97))
+    if issue == "weak_numeric":
+        items[-1].update(text="1", score=0.5)
+    if issue == "hidden":
+        items.append(dict(text="hZh", cx=1650, cy=96, score=0.48))
+    if issue == "inside":
+        items[-1].update(cy=72)
+    if issue == "drift":
+        items[-1].update(cx=1749)
+    if issue == "multiple":
+        items.append(dict(items[-1]))
+    target = 1100 if issue == "threshold" else 1044
+    calls = []
+
+    def read(pixels, *, use_cls):
+        assert not use_cls
+        calls.append(pixels.shape)
+        bad = issue == "misread" and len(calls) == 2
+        return SimpleNamespace(txts=("1043" if bad else str(target),), scores=(0.979 if issue == "unsure" else 0.991,))
+
+    monkeypatch.setattr(ocr_module, "ocr", SimpleNamespace(engine=read))
+    screen = (items, (1280, 720) if issue == "wrong_size" else size)
+    assert not credit._narrow_owned(path, screen, target)
+    assert credit._archived_opening(path, screen, target) is (issue in ("ok", "clean"))
+    if issue in ("ok", "clean", "misread"):
+        assert len(set(calls)) == 2
