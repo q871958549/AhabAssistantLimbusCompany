@@ -12,6 +12,7 @@ from scripts.ops.mirror_credit import _field, _ocr, _report_opening
 from scripts.ops.mirror_state import read_json
 
 DECLINED = "没有确认回到大厅，保留当前画面"
+MISMATCH = "黑派首战备战记录、入口或当前地图不符，保留原局"
 ERROR = "无法核对黑派备战界面，未提交战斗"
 _FILES = (
     "lobby_before.png",
@@ -33,7 +34,7 @@ def require(ok):
     if not ok:
         from scripts.ops.mirror_recovery import RecoveryDenied
 
-        raise RecoveryDenied("黑派首战备战记录、入口或当前地图不符，保留原局")
+        raise RecoveryDenied(MISMATCH)
 
 
 def signature(source: Path):
@@ -188,7 +189,14 @@ def same_map(path, reference):
         (520, 307, 669, 619),
     ):
         lhs, rhs = a[y:v, x:u], b[y:v, x:u]
-        if min(lhs.std(), rhs.std()) < 8 or not cv2.matchTemplate(lhs, rhs, cv2.TM_CCOEFF_NORMED)[0, 0] >= 0.965:
+        if min(lhs.std(), rhs.std()) < 8:
+            return False
+        if (x, y) == (85, 164):
+            # The map glow moves behind the two title rows. Compare the
+            # foreground strokes here only, in addition to exact OCR.
+            kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (15, 15))
+            lhs, rhs = (cv2.morphologyEx(z, cv2.MORPH_TOPHAT, kernel) for z in (lhs, rhs))
+        if min(lhs.std(), rhs.std()) < 5 or not cv2.matchTemplate(lhs, rhs, cv2.TM_CCOEFF_NORMED)[0, 0] >= 0.965:
             return False
     return True
 
@@ -217,6 +225,30 @@ def adjacent(source, target, info):
         runs = runs[:-1]
     if runs[-1:] == [source]:
         return None
+    if len(runs) >= 3 and runs[-3] == source:
+        # An earlier verifier could have rejected the animated title before
+        # acquiring the required second frame. No second frame means no input.
+        rejected = runs.pop()
+        screen, report = rejected / "recover_progress_1.png", rejected / "cycle_summary.json"
+        data = read_json(report)
+        require(
+            not rejected.is_symlink()
+            and all(p.is_file() and not p.is_symlink() for p in (screen, report))
+            and all(
+                p.name in (screen.name, report.name, "cycle_review.json", "review-case.json")
+                for p in rejected.iterdir()
+            )
+            and data.get("mode") == "endless_15f"
+            and data.get("team") == 3
+            and data.get("outcome") == "recovery_denied"
+            and data.get("error_detail") == MISMATCH
+            and not data.get("recovery")
+            and not data.get("modules_after")
+            and (runs[-1] / report.name).is_file()
+            and (runs[-1] / report.name).stat().st_mtime < screen.stat().st_mtime <= report.stat().st_mtime
+            and anchors(_ocr(screen), info["noir_opening"], True)
+            and same_map(screen, source / "unverified_after.png")
+        )
     require(len(runs) >= 2 and runs[-2] == source)
     denied = runs[-1]
     report = read_json(denied / "cycle_summary.json")
@@ -261,6 +293,7 @@ def verify(source, info, initial, out, display, *, auto=None):
         )
 
     current()
+    directories = mirror_repair._files(source, True)
     pause = adjacent(source, out if auto is not None else None, info)
     paused = pause is not None
     check_live(initial, proof, display, paused)
@@ -283,7 +316,7 @@ def verify(source, info, initial, out, display, *, auto=None):
     if auto is None:
         return True
     if paused:
-        require(mirror_repair._files(source, True)[-3:] == [source, pause.parent, out])
+        require(mirror_repair._files(source, True) == directories and directories[-1:] == [out])
         current()
         (point,) = (i for i in frame["ocr_items"] if i["text"] == "继续")
         auto.check_stop()

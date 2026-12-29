@@ -313,3 +313,94 @@ def test_exactly_one_continue_only_with_a_matching_recorded_pause(setup, issue, 
             gate.verify(src, info, panel(pause), out, ":2", auto=auto)
         assert not (out / "recovery.json").exists()
     assert inputs == ([((1281, 928), {"isolated": ":2"})] if issue in ("ok", "second_pause", "no_feedback") else [])
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "first_only",
+        "two",
+        "other",
+        "report",
+        "unrelated",
+        "progress",
+        "symlink",
+        "late",
+        "stale",
+        "second_stop",
+        "no_image",
+    ],
+)
+def test_only_one_failed_first_observation_can_precede_the_full_live_check(setup, case, monkeypatch):
+    src, denied, target, _, _ = setup
+    seen = src.parent / "run_20261230_003100"
+    seen.mkdir()
+    p = seen / "recover_progress_1.png"
+    p.write_bytes(b"paused")
+    os.utime(p, (109 if case == "stale" else 113,) * 2)
+    q = seen / "cycle_summary.json"
+    write_json(
+        q,
+        dict(
+            mode="endless_15f",
+            team=3,
+            outcome="recovery_denied",
+            error_detail="黑派首战备战记录、入口或当前地图不符，保留原局" if case != "report" else "other",
+        ),
+    )
+    os.utime(q, (112 if case == "late" else 114,) * 2)
+    if case == "two":
+        (seen / "recover_progress_2.png").touch()
+    if case == "other":
+        (seen / "resume_before.png").touch()
+    if case == "symlink":
+        p.symlink_to(p.rename(src.parent / "other"))
+    if case == "progress":
+        (seen / "last_progress.json").touch()
+    if case == "second_stop":
+        (src.parent / "run_20261230_003115").mkdir()
+    if case == "no_image":
+        p.unlink()
+    old = gate._ocr
+
+    def read(path):
+        if path != p:
+            return old(path)
+        data = panel(True)
+        if case == "unrelated":
+            data["ocr_items"][1]["text"] = "其他主题"
+        return data["ocr_items"], (2560, 1440)
+
+    monkeypatch.setattr(gate, "_ocr", read)
+    info = r.checkpoint(src, "endless_15f", 3, "full_3")
+    if case == "first_only":
+        assert gate.adjacent(src, target, info) == denied / "unverified_before.png"
+    else:
+        with pytest.raises(r.RecoveryDenied):
+            gate.adjacent(src, target, info)
+
+
+@pytest.mark.parametrize("case", ["different_background", "lost_title", "different_funds", "roster_changed"])
+def test_animation_is_removed_only_behind_the_text(tmp_path, case):
+    import cv2
+    import numpy as np
+
+    first = np.random.default_rng(74).integers(12, 175, (1440, 2560), dtype=np.uint8)
+    text = first[164:290, 85:496]
+    text[:] = 20
+    for x in range(20, 370, 41):
+        text[25:81, x : x + 8] = 155
+        text[39:48, x : x + 27] = 155
+    other = first.copy()
+    region = other[164:290, 85:496]
+    region += np.linspace(0, 72, region.shape[1], dtype=np.uint8)
+    if case == "lost_title":
+        region[:] = 40
+    if case == "different_funds":
+        other[33:136, 1931:2315] = 0
+    if case == "roster_changed":
+        other[1248:1411, 337:2183] = 0
+    ref, img = tmp_path / "ref.png", tmp_path / "fresh.png"
+    cv2.imwrite(str(ref), first)
+    cv2.imwrite(str(img), other)
+    assert gate.same_map(img, ref) is (case == "different_background")
