@@ -545,6 +545,18 @@ def _classify_ribbon_at_cx_bgr(
 
     if expected_row is not None:
         top_active = bool(expected_row)
+    # An upper skill is raised towards the centre. On the left the ordinary
+    # crop can miss most of the warning even while the lower row is empty.
+    if (top_active and not unopposed_only and scale == 1. and ocr_fn is None
+            and abs(ribbon_cx_1440 - _perspective_ribbon_x_1440(col_x_1440)) <= .1
+            and any(abs(col_x_1440 - _LATTICE_CENTER_1440 + i * _LATTICE_PITCH_1440) <= 1 for i in (1, 2, 3))
+            and _bright_upper_skill(frame_bgr, col_x_1440, scale)
+            and not receipts.ego_badge(frame_bgr, col_x_1440, scale)
+            and _fielded_bar(frame_bgr) == (7, 7)):
+        from module.expert.upper_clash import projected_warning
+
+        if projected_warning(frame_bgr, col_x_1440, _default_ocr_text):
+            return "绝对劣势"
     if strict:
         # The fast scan treats "not red" as safe. A post-action receipt
         # requires a legible label on the active row, not the other tile.
