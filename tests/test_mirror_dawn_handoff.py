@@ -419,3 +419,41 @@ def test_archived_and_live_pairs_need_same_cards_and_health(tmp_path, monkeypatc
 
     monkeypatch.setattr(dawn, "_board", board)
     assert dawn.verify({}, ":2", out, {}, old) is (case == "ok")
+
+
+@pytest.mark.parametrize(
+    "fraction,score,ok", [("1/3", 0.8341, True), ("1/3", 0.51, False), ("2/3", 0.999, False), ("1/1", 0.98, False)]
+)
+def test_full_frame_fraction_is_a_candidate_only(fraction, score, ok):
+    from scripts.ops import mirror_dawn_handoff as dawn
+
+    rows = [("WAVE", 57, 75, 0.994), (fraction, 143, 74, score), ("TURN", 57, 147, 0.993), ("2", 142, 146, 0.91)]
+    screen = dict(image_size=[2560, 1440], ocr_items=[dict(text=t, cx=x, cy=y, score=c) for t, x, y, c in rows])
+    assert dawn._header(screen) is ok
+    screen["ocr_items"][0]["text"] = "ENEMY"
+    assert not dawn._header(screen)
+
+
+@pytest.mark.parametrize(
+    "words,score,ok",
+    [
+        (["WAVE", "1/3"], 0.998, True),
+        (["WAVE", "1/3"], 0.907, False),
+        (["ENEMY", "1/3"], 0.99, False),
+        (["WAVE", "3/3"], 0.998, False),
+        (["1/3"], 0.999, False),
+        (["WAVE", "1/3", "2/3"], 0.999, False),
+    ],
+)
+def test_independent_wave_crop_never_accepts_a_competing_read(monkeypatch, words, score, ok):
+    import numpy as np
+
+    from scripts.ops import inspect_screen
+    from scripts.ops import mirror_dawn_handoff as dawn
+
+    def scan(img, **kw):
+        assert img.size == (412, 168)
+        return [dict(text=t, score=score) for t in words]
+
+    monkeypatch.setattr(inspect_screen, "_run_ocr_on_image", scan)
+    assert dawn._wave(np.zeros((1440, 2560, 3), dtype=np.uint8)) is ok

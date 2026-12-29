@@ -173,6 +173,41 @@ def evidence(source: Path, s: dict, h: dict, info: dict) -> dict | None:
     return None
 
 
+def _header(screen: dict) -> bool:
+    """A full-frame candidate only. Both saved frames must also pass _wave."""
+    from scripts.ops import mirror_recovery as rc
+
+    if rc._matches_split_header(screen, HUD):
+        return True
+    # In the animated arena full-frame '1/3' had confidence .834 while
+    # the separate WAVE strip read .998. Never substitute a different token.
+    header = rc._corner_items(screen)
+    expected = (("WAVE", 58, 74, 0.90), ("1/3", 143, 74, 0.80), ("TURN", 58, 147, 0.90), ("2", 143, 147, 0.90))
+    return (
+        screen.get("image_size") == [2560, 1440]
+        and len(header) == 4
+        and all(
+            row["text"] == label
+            and minimum <= row["score"] <= 1
+            and abs(row["cx"] - x) <= 20
+            and abs(row["cy"] - y) <= 15
+            for row, (label, x, y, minimum) in zip(header, expected, strict=True)
+        )
+    )
+
+
+def _wave(frame) -> bool:
+    from PIL import Image
+
+    from scripts.ops.inspect_screen import _run_ocr_on_image
+
+    crop = Image.fromarray(frame[25:109, 14:220, ::-1]).resize((412, 168))
+    rows = _run_ocr_on_image(crop, quiet=False)
+    return [row.get("text") for row in rows] == ["WAVE", "1/3"] and all(
+        0.97 <= row.get("score", 0) <= 1 for row in rows
+    )
+
+
 def _panel(screen: dict, display: str) -> bool:
     from scripts.ops import mirror_recovery as rc
 
@@ -182,7 +217,7 @@ def _panel(screen: dict, display: str) -> bool:
         or screen["scene"] != "battle"
         or screen.get("floor_hint") not in (None, 5)
         or screen.get("wave_hint") not in (None, HUD[0])
-        or not rc._matches_split_header(screen, HUD)
+        or not _header(screen)
     ):
         return False
     # Only a location hint. Both names must also pass exact independent
@@ -234,6 +269,7 @@ def _board(path: Path) -> tuple | None:
         or not battle._selection_buttons(frame, 1.0)
         or battle._read_wave_turn(frame) != ("1/3", "2")
         or battle._read_turn_digits(cv2.cvtColor(frame[15:195, 15:235], cv2.COLOR_BGR2GRAY)) != "2"
+        or not _wave(frame)
         or not _names(frame)
     ):
         return None
