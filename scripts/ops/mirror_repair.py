@@ -789,7 +789,7 @@ def _unchanged_failure(folder, *, last):
         and event["last_wave_turn"] == event["recent_wave_turns"][-1] == proof["marker"] == [1, 1, 3]
         and proof["ready"] is False
         and proof["start_input"] == "not_attempted"
-        and (sent or hovered)
+        and "targeting" not in proof and (sent or hovered)
     )
 
 

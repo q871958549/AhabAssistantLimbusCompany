@@ -87,6 +87,20 @@ def _damage_fallback_note(event: dict) -> str:
     damage, start = proof.get("damage_input"), proof.get("start_input")
     ready, after = proof.get("ready"), proof.get("after")
     prefix = f"第 {event['floor']} 层第 3 回合伤害选牌，"
+    if "targeting" in proof:
+        target = proof["targeting"]
+        cards = target.get("confirmed") if isinstance(target, dict) else None
+        if (damage != "sent" or not isinstance(cards, list) or len(cards) > 7
+                or not all(isinstance(c, str) and c for c in cards) or len(set(cards)) != len(cards)):
+            return ""
+        if ready is False and start == "not_attempted":
+            return prefix + f"逐槽核验通过 {len(cards)}/7，未尝试启动。"
+        if ready is True and len(cards) == 7 and target.get("stage") == "start":
+            if start == "sent":
+                return prefix + "逐槽核验通过 7/7，已发送启动输入，未确认回合推进。"
+            if start == "unconfirmed":
+                return prefix + "逐槽核验通过 7/7，启动输入未确认。"
+        return ""
     if ready is False and start == "not_attempted":
         if damage == "unconfirmed" and after == []:
             return prefix + "伤害输入未确认，未尝试启动。"

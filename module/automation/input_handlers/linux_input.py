@@ -216,11 +216,16 @@ class LinuxInput(AbstractInput, metaclass=SingletonMeta):
         self.wait_pause()
         return duration
 
-    def mouse_click_settled(self, x: int, y: int) -> bool:
+    def mouse_click_settled(self, x: int, y: int, *, isolated: str | None = None,
+                            expires: float | None = None) -> bool:
         """A short single click for a hover-sensitive card on the isolated server."""
         from module.my_error.my_error import ScriptStopInterrupt
 
         display = get_isolated_x11_display()
+        if expires is not None and (not isolated or time.monotonic() >= expires):
+            return False
+        if isolated is not None and (not isolated or display != isolated):
+            return False
         if not display:
             return super().mouse_click_settled(x, y)
         if self.is_pause or not self._window_is_ready():
@@ -242,6 +247,7 @@ class LinuxInput(AbstractInput, metaclass=SingletonMeta):
         # click can finish while the wheel is still highlighting the card.
         delay(.18)
         if (self.is_pause or display != get_isolated_x11_display() or not self._window_is_ready()
+                or (expires is not None and time.monotonic() >= expires)
                 or point != self.pos_offset(x, y) or backend.position() != point):
             return False
         try:
@@ -288,6 +294,64 @@ class LinuxInput(AbstractInput, metaclass=SingletonMeta):
             finally:
                 backend.mouseUp()
         return commit
+
+    def mouse_drag_tracked(self, display: str, start: tuple[int, int], lift: tuple[int, int],
+                           park: tuple[int, int], source, locate, preview) -> bool:
+        """Hover before grabbing. Resolve the destination only after camera motion settles."""
+        from .isolated_x11 import get_isolated_x11_backend
+
+        def safe() -> bool:
+            return bool(display and display == get_isolated_x11_display() and not self.is_pause
+                        and not (self._stop_event and self._stop_event.is_set()) and self._window_is_ready())
+
+        if not safe():
+            return False
+        backend = get_isolated_x11_backend(display)
+        origin = self.pos_offset(*start)
+
+        def valid(point: tuple[int, int]) -> bool:
+            dest = self.pos_offset(*point)
+            return (safe() and origin == self.pos_offset(*start) == self._clamp_to_active_monitor(*origin)
+                    and dest == self._clamp_to_active_monitor(*dest))
+
+        def settled(point: tuple[int, int], seconds: float) -> bool:
+            if seconds:
+                if self._stop_event is None:
+                    time.sleep(seconds)
+                elif self._stop_event.wait(seconds):
+                    return False
+            return valid(point) and backend.position() == self.pos_offset(*point)
+
+        if not all(valid(p) for p in (start, lift, park)):
+            return False
+        backend.moveTo(*origin)
+        if not settled(start, .45) or source() is not True or not settled(start, 0):
+            return False
+        commit = False
+        try:
+            backend.mouseDown()
+            # Moving in the press frame pans the camera instead of lifting the card.
+            if not settled(start, .14):
+                return False
+            backend.moveTo(*self.pos_offset(*lift), duration=.16)
+            if not settled(lift, .55):
+                return False
+            target = locate()
+            if target is None or not settled(lift, 0) or not valid(target):
+                return False
+            backend.moveTo(*self.pos_offset(*target), duration=.20)
+            commit = settled(target, .50) and preview() is True and settled(target, 0)
+        finally:
+            try:
+                if not commit:
+                    backend.moveTo(*origin, duration=.22)
+                    time.sleep(.12)
+            finally:
+                backend.mouseUp()
+        if commit and valid(park):
+            backend.moveTo(*self.pos_offset(*park))
+            return settled(park, .70)
+        return False
 
     def _drag_path(self, plan, settle_duration=0, move_back=True) -> None:
         """移到起点后再按下；途中失败也释放已按下的按钮。"""

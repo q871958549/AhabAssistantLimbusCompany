@@ -88,12 +88,20 @@ class AbstractInput:
         """Optional reversible preview. Unsupported backends never start a drag."""
         return False
 
+    def mouse_drag_tracked(self, display: str, start: tuple[int, int], lift: tuple[int, int],
+                           park: tuple[int, int], source, locate, preview) -> bool:
+        """A drag with a camera-dependent endpoint requires isolated input."""
+        return False
+
     def mouse_hold_playback(self, display, confirm, still_playing) -> float:
         """Unsupported platforms cannot hold the physical desktop pointer."""
         return 0.
 
-    def mouse_click_settled(self, x: int, y: int) -> bool:
+    def mouse_click_settled(self, x: int, y: int, *, isolated: str | None = None,
+                            expires: float | None = None) -> bool:
         """移至目标，等待悬停生效后短按一次。默认沿用已有点击方式。"""
+        if isolated is not None or expires is not None:
+            return False
         return self.mouse_click(x, y)
 
     def mouse_click_blank(self, coordinate=(1, 1), times=1, move_back=False) -> bool:

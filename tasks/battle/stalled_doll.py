@@ -67,9 +67,10 @@ def same_board(first: np.ndarray, second: np.ndarray, *, assigned: bool) -> bool
 
 
 def select_damage(capture: Callable, classify: Callable, match: Callable, click: Callable, *,
-                  marker: tuple[str, str] | None, evidence: dict | None = None) -> bool:
+                  marker: tuple[str, str] | None, evidence: dict | None = None,
+                  assist: Callable | None = None) -> bool:
     """Record input and visual confirmation separately. Neither advances the battle clock."""
-    if marker != ("1/1", "3"):
+    if marker != ("1/1", "3") or (evidence and "targeting" in evidence):
         return False
     proof = evidence if evidence is not None else {}
     proof.update(marker=[1, 1, 3], before=[], after=[], ready=False,
@@ -87,9 +88,12 @@ def select_damage(capture: Callable, classify: Callable, match: Callable, click:
         proof[key] = "sent"
         return True
 
+    original = None
     for stage in ("empty", "lit"):
         first = capture()
         if not observe(first, stage):
+            if (stage == "lit" and assist and proof["after"] in (["empty"], ["hover_empty"], ["unknown"])):
+                return assist(original)
             return False
         started = time.monotonic()
         last = capture()
@@ -111,9 +115,22 @@ def select_damage(capture: Callable, classify: Callable, match: Callable, click:
 def try_doll_turn(marker: tuple[str, str] | None, *, evidence: dict | None = None) -> bool:
     from module.automation import auto
     from module.expert.extreme_battle import _safe_color_screenshot
+    from module.platform_compat import get_isolated_x11_display
+
+    proof = evidence if evidence is not None else {}
+    display = get_isolated_x11_display()
 
     def capture() -> np.ndarray | None:
         auto.check_stop()
         return _safe_color_screenshot(retries=1)
 
-    return select_damage(capture, controls, same_board, auto.mouse_click_settled, marker=marker, evidence=evidence)
+    def assist(original: np.ndarray) -> bool:
+        from tasks.battle.doll_assignment import assign
+
+        if not display or display != get_isolated_x11_display():
+            return False
+        return assign(original, proof, capture, auto.sleep, auto.mouse_drag_tracked,
+                      auto.mouse_click_settled, display)
+
+    return select_damage(capture, controls, same_board, auto.mouse_click_settled, marker=marker,
+                         evidence=proof, assist=assist)
