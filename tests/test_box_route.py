@@ -20,26 +20,33 @@ def test_block_popup_and_list_mismatch():
     assert not calls
 
 
-def test_card_has_right_click_only(monkeypatch):
+def test_card_uses_verified_hold(monkeypatch):
     calls = []
     image = np.ones((720, 1280, 3), np.uint8)
-    io = SimpleNamespace(capture=lambda: image, click=lambda *args: calls.append(args))
+
+    def hold(x, y, ready):
+        calls.append((x, y, "hold"))
+        return ready()
+
+    io = SimpleNamespace(capture=lambda: image, click=lambda *args: calls.append(args), hold_card=hold)
     reader = SimpleNamespace(
         page=lambda f: "identity_list" if len(calls) != 1 else "identity_detail",
         slots=lambda *args: 1,
         detail=lambda frame: Reading("10512", 65, 4),
+        selected_first=lambda frame: True,
+        team_matches=lambda *args: True,
     )
     scan = Scanner(io, reader, {}, True, {}, budget=10)
     monkeypatch.setattr("tasks.box_sync.time.sleep", lambda *_: None)
     assert scan.open_detail(5, 0, 1) == Reading("10512", 65, 4)
-    assert [c[2] for c in calls] == [3, 1]
+    assert [c[2] for c in calls] == ["hold", 1]
     assert calls[-1][0] < 100 and calls[-1][1] < 100
 
 
 def test_complete_route_never_left_clicks_cards_and_refreshes_only_needed(monkeypatch):
     import time
 
-    from module.automation.box_display import LEFT, RIGHT
+    from module.automation.box_display import CARDS, LEFT
     from module.box_sync import needs_detail
 
     image = np.ones((720, 1280, 3), np.uint8)
@@ -69,13 +76,22 @@ def test_complete_route_never_left_clicks_cards_and_refreshes_only_needed(monkey
         def card_level(self, frame, index):
             return 65
 
+        def selected_first(self, frame):
+            return True
+
+        def team_matches(self, previous, current):
+            return True
+
+        def hold_card(self, x, y, ready):
+            assert self.page_name == "identity_list" and (x, y) in CARDS
+            if self.inspections == 0:
+                assert self.role == 5 and x == 250
+            self.detail_slot = (x - 250) // 137
+            self.inspections += 1
+            self.page_name = "identity_detail"
+            return ready()
+
         def click(self, x, y, button):
-            if button == 3:
-                assert self.page_name == "identity_list" and (x, y) in RIGHT
-                self.detail_slot = (x - 250) // 137
-                self.inspections += 1
-                self.page_name = "identity_detail"
-                return
             assert button == 1 and (x, y) in LEFT
             dest = {
                 ("lobby", 901): "sinners",
@@ -151,3 +167,76 @@ def test_sidebar_row_pitch_and_failed_frame_preserved(monkeypatch):
     assert state["page"] == "lobby"
     assert scan.last is lobby_img
     assert scan.failed_frame is list_img
+
+
+def test_hold_moves_off_card_before_release_even_on_failure(monkeypatch):
+    from module.automation.box_display import BoxDisplay
+
+    calls = []
+
+    class Pointer:
+        def moveTo(self, x, y):
+            self.pos = (x, y)
+            calls.append(("move", x, y))
+
+        def position(self):
+            return self.pos
+
+        def mouseDown(self, button):
+            calls.append(("down", button))
+
+        def mouseUp(self, button):
+            calls.append(("up", button))
+
+    ui = object.__new__(BoxDisplay)
+    ui.backend = Pointer()
+    ui.rect = (0, 0, 2560, 1440)
+    ui.check = lambda: None
+    monkeypatch.setattr("module.automation.box_display.time.sleep", lambda secs: None)
+    with pytest.raises(ValueError):
+        ui.click(250, 155, 1)
+    with pytest.raises(ValueError):
+        ui.hold_card(850, 201, lambda: True)
+
+    def error():
+        raise RuntimeError("capture lost")
+
+    with pytest.raises(RuntimeError, match="capture lost"):
+        ui.hold_card(250, 155, error)
+    assert calls == [("move", 500, 310), ("down", 1), ("move", 2068, 1160), ("up", 1)]
+    calls.clear()
+    assert not ui.hold_card(250, 155, lambda: False)
+    assert calls.count(("down", 1)) == 1 and calls[-2:] == [("move", 2068, 1160), ("up", 1)]
+
+
+def test_no_hold_before_selected_meursault_and_stop_on_mismatch(monkeypatch):
+    calls = []
+    img = np.ones((720, 1280, 3), np.uint8)
+    page = ["identity_list"]
+
+    def hold(x, y, ready):
+        calls.append("hold")
+        page[0] = "identity_detail"
+        return ready()
+
+    def click(*args):
+        page[0] = "identity_list"
+
+    io = SimpleNamespace(capture=lambda: img, hold_card=hold, click=click)
+    reader = SimpleNamespace(
+        page=lambda f: page[0],
+        slots=lambda *args: 2,
+        selected_first=lambda f: False,
+        team_matches=lambda a, b: False,
+        detail=lambda f: Reading("10512", 65, 4),
+    )
+    s = Scanner(io, reader, {}, True, {})
+    monkeypatch.setattr("tasks.box_sync.time.sleep", lambda *_: None)
+    for role, idx in [(1, 0), (5, 1), (5, 0)]:
+        with pytest.raises(ScanStopped):
+            s.open_detail(role, idx, 2)
+    assert not calls
+    reader.selected_first = lambda f: True
+    with pytest.raises(ScanStopped, match="编队"):
+        s.open_detail(5, 0, 2)
+    assert calls == ["hold"]

@@ -41,10 +41,17 @@ def test_box_history(tmp_path: Path) -> None:
         assert reader.page(img) == "identity_detail"
         row = reader.detail(img)
         assert row and [row.item_id, row.level, row.uptie] == expected
+    baseline = load(golden["sinners"][4]["identity_frame"])
     for role, entry in enumerate(golden["sinners"], start=1):
         img = load(entry["identity_frame"])
         assert reader.page(img) == "identity_list"
         assert reader.slots(img, role) == entry["count"]
+        assert reader.selected_first(img)
+        assert reader.team_matches(baseline, img)
+        changed = img.copy()
+        h, w = changed.shape[:2]
+        changed[int(h * 0.41) : int(h * 0.46), int(w * 0.035) : int(w * 0.07)] = 0
+        assert not reader.team_matches(img, changed)
         image = load(entry["ego_frame"])
         assert reader.page(image) == "ego_list"
         n = reader.slots(image, role, True)

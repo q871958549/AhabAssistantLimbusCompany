@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 from typing import Protocol
 
 import numpy as np
@@ -13,6 +14,7 @@ from module.perception.box_reader import Reader, face, resize, same_face
 
 class UI(Protocol):
     def capture(self) -> np.ndarray: ...
+    def hold_card(self, x: int, y: int, opened: Callable[[], bool]) -> bool: ...
     def click(self, x: int, y: int, button: int) -> None: ...
 
 
@@ -34,6 +36,8 @@ class Scanner:
         self.missed: list[str] = []
         self.seen: set[str] = set()
         self.faces: dict[str, np.ndarray] = {}
+        self.hold_verified = False
+        self.baseline: np.ndarray | None = None
         self.last = None
         self.failed_frame = None
         self.phase = "准备"
@@ -90,26 +94,45 @@ class Scanner:
             raise ScanStopped("人格列表已变化")
         if time.monotonic() > self.deadline:
             raise ScanStopped("超过本次扫描时间预算")
-        # Only the right button may touch a card. Never click either progression control.
-        self.io.click(250 + 137 * (index % 6), 183 + 192 * (index // 6), 3)
-        self.wait("identity_detail")
+        if not self.hold_verified and (role != 5 or index != 0 or not self.reader.selected_first(img)):
+            raise ScanStopped("需先核实已选中的默尔索，未长按")
+        if self.baseline is not None and not self.reader.team_matches(self.baseline, img):
+            raise ScanStopped("编队栏与初始记录不符，已停止")
+
+        def opened() -> bool:
+            page, _ = self.snap()
+            if page not in ("identity_list", "identity_detail", "unknown"):
+                raise ScanStopped("长按时页面变化")
+            return page == "identity_detail"
+
+        if not self.io.hold_card(250 + 137 * (index % 6), 155 + 192 * (index // 6), opened):
+            raise ScanStopped(f"{self.phase} 长按未打开详情，已移开松键")
         time.sleep(0.14)
         a = self.reader.detail(self.check("identity_detail"))
         time.sleep(0.09)
         b = self.reader.detail(self.check("identity_detail"))
-        self.jump("identity_detail", "identity_list", 83, 47, role)
+        after = self.jump("identity_detail", "identity_list", 83, 47, role)
+        if not self.reader.team_matches(img, after) or not self.reader.selected_first(after):
+            raise ScanStopped("详情返回后编队未通过核对")
         if same_pair(a, b) and a and a.item_id.startswith(f"1{role:02d}"):
+            self.hold_verified = True
             return a
+        if not self.hold_verified:
+            raise ScanStopped("已选默尔索详情未通过双帧核对")
         return None
 
     def identities(self, role: int) -> None:
         page, n = self.select("identity_list", role)
+        if self.baseline is None:
+            self.baseline = page
+        elif not self.reader.team_matches(self.baseline, page):
+            raise ScanStopped("切换罪人后编队未通过核对")
         large = resize(page, (2560, 1440))
         for idx in range(n):
             art = face(large, idx)
             prefix = f"1{role:02d}"
             matches = [k for k, v in self.cache.items() if k.startswith(prefix) and same_face(v, art)]
-            if not self.full and len(matches) == 1 and matches[0] not in self.seen:
+            if self.hold_verified and not self.full and len(matches) == 1 and matches[0] not in self.seen:
                 cached = matches[0]
                 if not needs_detail(self.notes.get(cached, {}), self.reader.card_level(large, idx), False, time.time()):
                     self.seen.add(cached)
@@ -127,6 +150,8 @@ class Scanner:
 
     def egos(self, role: int) -> None:
         first, n = self.select("ego_list", role)
+        if self.baseline is not None and not self.reader.team_matches(self.baseline, first):
+            raise ScanStopped("切换 E.G.O 后编队未通过核对")
         a = self.reader.egos(first, role, n)
         second = self.check("ego_list")
         if self.reader.slots(second, role, True) != n:

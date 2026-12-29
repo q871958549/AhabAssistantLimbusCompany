@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import time
 from collections.abc import Callable
 
 import cv2
@@ -13,7 +14,7 @@ from module.automation.input_handlers.isolated_x11 import get_isolated_x11_backe
 # Coordinates are in the same 1280x720 reference as the scanner.
 LEFT = {(901, 643), (823, 643), (1198, 183), (539, 59), (440, 59), (83, 47), (66, 59)}
 LEFT.update((x, 192 + 61 * y) for x in (68, 136) for y in range(6))
-RIGHT = {(250 + 137 * x, 183 + 192 * y) for x in range(6) for y in range(3)}
+CARDS = {(250 + 137 * x, 155 + 192 * y) for x in range(6) for y in range(3)}
 
 
 class BoxDisplay:
@@ -50,7 +51,36 @@ class BoxDisplay:
         return cv2.cvtColor(np.asarray(image.convert("RGB")), cv2.COLOR_RGB2BGR)
 
     def click(self, x: int, y: int, button: int) -> None:
-        if (x, y) not in {1: LEFT, 3: RIGHT}.get(button, set()):
+        if button != 1 or (x, y) not in LEFT:
             raise ValueError("非导航操作")
         self.check()
         self.backend.click(round(x * self.rect[2] / 1280), round(y * self.rect[3] / 720), button=button)
+
+    def hold_card(self, x: int, y: int, opened: Callable[[], bool]) -> bool:
+        """Only hold over art. The gap at x=1034 is outside both the list and the detail controls."""
+        if (x, y) not in CARDS:
+            raise ValueError("仅允许长按已定位的人格图像")
+        _, _, width, height = self.rect
+        pos = (round(x * width / 1280), round(y * height / 720))
+        self.check()
+        self.backend.moveTo(*pos)
+        time.sleep(0.1)
+        self.check()
+        if self.backend.position() != pos:
+            raise RuntimeError("独立窗口光标已变化")
+        try:
+            self.backend.mouseDown(button=1)
+            time.sleep(0.75)
+            for _ in range(5):
+                self.check()
+                if opened():
+                    return True
+                time.sleep(0.16)
+            return False
+        finally:
+            # Move before releasing even if capture failed. Never use click() for this.
+            try:
+                self.backend.moveTo(round(1034 * width / 1280), round(580 * height / 720))
+                time.sleep(0.12)
+            finally:
+                self.backend.mouseUp(button=1)

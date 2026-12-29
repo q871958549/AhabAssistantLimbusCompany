@@ -194,6 +194,27 @@ class Reader:
                 return "lobby"
         return "unknown"
 
+    def selected_first(self, frame: np.ndarray) -> bool:
+        """The first card must show the red SELECTED bar, not just a highlighted border."""
+        img = resize(frame)
+        strip = img[188:216, 196:306]
+        red = (strip[:, :, 2] > 140) & (strip[:, :, 0] < 95)
+        # Some historical captures are monochrome; require a legible, high-contrast label there too.
+        gray = np.array_equal(strip[:, :, 0], strip[:, :, 2]) and strip.std() > 48
+        return bool((red.mean() > 0.56 or gray) and clean(self.read(img[186:217, 189:316], 2, 3)) == "selected")
+
+    @staticmethod
+    def team_matches(before: np.ndarray, after: np.ndarray) -> bool:
+        """Compare the 12 sidebar portraits, excluding borders, levels and rank glyphs."""
+        a, b = (cv2.cvtColor(resize(f), cv2.COLOR_BGR2GRAY) for f in (before, after))
+        for y in range(192, 498, 61):
+            for x in (68, 136):
+                left = a[y - 13 : y + 9, x - 17 : x + 17]
+                right = b[y - 15 : y + 11, x - 19 : x + 19]
+                if left.std() < 6 or corr(right, left) < 0.86:
+                    return False
+        return True
+
     def slots(self, frame: np.ndarray, role: int, ego: bool = False) -> int:
         img = cv2.cvtColor(resize(frame), cv2.COLOR_BGR2GRAY)
         if not 1 <= role <= 12:
