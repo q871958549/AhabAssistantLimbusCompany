@@ -73,13 +73,16 @@ def _farm_battle_ready(info: dict, screen: dict, stamp: int) -> bool:
     marker = info.get("last_wave_turn")
     display = managed_display.active()
     stopped = info.get("interrupted_at")
+    # A fully matched, live seven-person board requires the original labelled
+    # screenshot and game process. The short missing-HUD fallback remains separate.
+    labelled = (info.get("farm_stage") or {}).get("kind") == "labelled_seven"
     if (not display or display != screen.get("display") or not still_authorized(stamp)
             or info.get("mode") != "farm_hard" or info.get("preset") != "value" or info.get("team") not in (1, 2)
             or info.get("last_scene") != "battle" or screen["scene"] != "battle"
             or (screen.get("wave_hint") is not None and "farm_stage" not in info)
             or not start or start > (info.get("started_at") or 0) or (info.get("modules_before") or 0) < 20
             or screen.get("floor_hint") not in (None, info["floor"])
-            or type(stopped) not in (float, int) or not 0 <= time.time() - stopped <= 1800
+            or type(stopped) not in (float, int) or (not labelled and not 0 <= time.time() - stopped <= 1800)
             or not isinstance(marker, (list, tuple)) or len(marker) != 3
             or not all(type(n) is int and n > 0 for n in marker) or marker[0] > marker[1]):
         return False

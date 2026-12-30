@@ -127,6 +127,18 @@ def boss_cutoff_budget(summary: dict) -> float | None:
 
 def carried_budget(resume, saved):
     """Only after the normal same-game, same-fight verification. A map landing is a new fight."""
+    if resume and (resume.get("farm_stage") or {}).get("kind") == "labelled_seven":
+        from scripts.ops.mirror_recovery import RecoveryDenied
+
+        proof = resume["farm_stage"]
+        last = ((saved or {}).get("battle_events") or [{}])[-1]
+        if (resume.get("resumed_scene") != "battle" or resume.get("attempt") != 1
+                or resume.get("mode") != "farm_hard" or resume.get("floor") != last.get("floor") or not valid_battle_budget(last)
+                or not valid_marker(last.get("last_wave_turn")) or last["last_wave_turn"] != resume.get("last_wave_turn")
+                or resume.get("verified_hud") != ["WAVE 1/1", last["last_wave_turn"][2]]
+                or not last.get("hard_limit_remaining_sec") or last["hard_limit_remaining_sec"] != proof.get("remaining")):
+            raise RecoveryDenied("困五同局时限或核验回合不符")
+        return proof["remaining"]
     if resume and resume.get("calendar_six"):
         from scripts.ops import mirror_calendar as calendar
 

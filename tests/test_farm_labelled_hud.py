@@ -1,0 +1,183 @@
+"""An intact, live seven-person farm board must prove its own WAVE and TURN."""
+
+import numpy as np
+import pytest
+
+from scripts.ops import mirror_farm_stage as stage
+
+
+def test_same_slots_do_not_require_the_same_mouse_hover():
+    ref = np.random.default_rng(32).integers(0, 255, (1440, 2560, 3), dtype=np.uint8)
+    frame = ref.copy()
+    frame[1050:1130, 1960:2110] = 0
+    assert stage.same_seven(ref, frame)
+    for x, y in [(19, 40), (690, 1260), (1310, 1090), (2430, 302), (1770, 1040)]:
+        replaced = frame.copy()
+        replaced[y : y + 133, x : x + 191] = 0
+        assert not stage.same_seven(ref, replaced)
+    assert not stage.same_seven(ref, ref)
+
+
+@pytest.mark.parametrize(
+    "issue", ["ok", "other", "weak", "extra", "changed", "held", "wrong_size", "no_label", "no_screen"]
+)
+def test_corner_evidence_must_not_supply_a_missing_label(monkeypatch, issue):
+    from scripts.ops import mirror_recovery as r
+
+    screen = dict(
+        scene="battle",
+        display=":2",
+        image_size=[2560, 1440],
+        source="live_display",
+        display_alive=True,
+        processes=dict(limbus=[1], ops_runners=[]),
+        ocr_items=[dict(text="WAVE", cx=57, cy=74, score=0.99), dict(text="TURN", cx=57, cy=147, score=0.99)],
+    )
+    if issue == "extra":
+        screen["ocr_items"].append(dict(text="5", cx=138, cy=141, score=0.99))
+    if issue == "no_label":
+        screen["ocr_items"].pop()
+    if issue == "other":
+        screen["ocr_items"][0]["text"] = "ENEMY"
+    if issue == "weak":
+        screen["ocr_items"][1]["score"] = 0.85
+    if issue == "changed":
+        screen["wave_hint"] = "WAVE 1/2"
+    if issue == "held":
+        screen["processes"]["ops_runners"] = [1]
+    if issue == "wrong_size":
+        screen["image_size"] = [1920, 1080]
+    if issue == "no_screen":
+        screen["source"] = "file"
+    try:
+        result = stage.labelled_header(screen, ":2")
+    except r.RecoveryDenied:
+        result = False
+    assert result is (issue == "ok")
+
+
+@pytest.mark.parametrize("case", ["ok", "wave", "turn", "counts", "stale", "missing", "time", "wrong_floor", "scene"])
+def test_restore_only_the_existing_clock(case):
+    from scripts.ops import mirror_endurance as budget
+    from scripts.ops.mirror_recovery import RecoveryDenied
+
+    info = dict(
+        mode="farm_hard",
+        floor=3,
+        resumed_scene="battle",
+        attempt=1,
+        last_wave_turn=[1, 1, 4],
+        verified_hud=["WAVE 1/1", 4],
+        farm_stage={"kind": "labelled_seven", "remaining": 1470.11},
+    )
+    event = dict(
+        floor=3,
+        last_wave_turn=[1, 1, 4],
+        verified_advances=3,
+        attempt_advances=3,
+        battle_restarts=0,
+        deadline_kind="progress_window",
+        deadline_reached=True,
+        stalled=True,
+        last_advance_age_sec=180.83,
+        last_restart_from=None,
+        hard_limit_remaining_sec=1470.11,
+    )
+    if case == "wave":
+        info["verified_hud"][0] = "WAVE 1/2"
+    if case == "turn":
+        info["verified_hud"][1] = 3
+    if case == "counts":
+        info["attempt"] = 2
+    if case == "stale":
+        event["last_wave_turn"] = [1, 1, 3]
+    if case == "missing":
+        event.pop("deadline_kind")
+    if case == "time":
+        event["hard_limit_remaining_sec"] = 1800
+    if case == "wrong_floor":
+        info["floor"] = 4
+    if case == "scene":
+        info["resumed_scene"] = "mirror_map"
+    if case == "ok":
+        assert budget.carried_budget(info, dict(battle_events=[event])) == 1470.11
+    else:
+        with pytest.raises(RecoveryDenied):
+            budget.carried_budget(info, dict(battle_events=[event]))
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "ok",
+        "overlay",
+        "stale",
+        "still",
+        "conflict",
+        "pressed",
+        "other_game",
+        "different",
+        "duplicate",
+        "replaced",
+        "later",
+        "before",
+        "stolen",
+    ],
+)
+def test_live_turn_evidence_is_required_in_both_processes(monkeypatch, tmp_path, case):
+    import time
+
+    import cv2
+
+    from scripts.ops import mirror_input_guard as guard
+    from scripts.ops import mirror_recovery as rc
+
+    src = tmp_path / "farm_20261230_173813"
+    out = tmp_path / "farm_20261230_194156"
+    src.mkdir()
+    out.mkdir()
+    ref = np.zeros((4, 4, 3), np.uint8)
+    cv2.imwrite(str(src / "old.png"), ref)
+    monkeypatch.setattr(stage.mirror_repair, "OPS", tmp_path)
+    monkeypatch.setattr(stage.managed_display, "active", lambda: ":2")
+    monkeypatch.setattr(guard, "idle", lambda d: case != "pressed")
+    monkeypatch.setattr(rc, "current_game_start", lambda **kw: 1 if case != "other_game" else 2)
+    monkeypatch.setattr(stage, "labelled_board", lambda img, m: case != "conflict")
+    monkeypatch.setattr(stage, "same_seven", lambda a, b: case != "different")
+    monkeypatch.setattr(stage, "labelled_header", lambda s, d: s.get("scene") == "battle")
+    info = dict(
+        farm_stage=dict(kind="labelled_seven", image="old.png", game=1),
+        attempt=1,
+        source=src.name,
+        interrupted_at=time.time() - (172800 if case == "stale" else 3900),
+        last_wave_turn=[1, 1, 4],
+    )
+    if case == "before":
+        info["interrupted_at"] = time.time() + 300
+    if case == "duplicate":
+        info["attempt"] = 2
+    monkeypatch.setattr(rc, "checkpoint", lambda *a: dict(info))
+    calls = []
+
+    def capture(*, save_path, **kw):
+        calls.append(1)
+        cv2.imwrite(str(save_path), ref + (1 if case == "still" else len(calls)))
+        if len(calls) == 2:
+            if case == "stolen":
+                monkeypatch.setattr(guard, "idle", lambda d: False)
+            if case == "later":
+                (tmp_path / "farm_20261230_203052").mkdir()
+            if case == "replaced":
+                monkeypatch.setattr(rc, "checkpoint", lambda *a: {})
+        return dict(
+            scene="other" if case == "overlay" and len(calls) == 2 else "battle",
+            saved_path=str(save_path),
+            processes=dict(limbus=[]),
+        ), 0
+
+    monkeypatch.setattr(rc, "inspect_screen", capture)
+    assert stage.verify(info, {"scene": "battle"}, out, ":2") is (case == "ok")
+    if case == "ok":
+        assert len(calls) == 2 and info["verified_hud"] == ["WAVE 1/1", 4]
+    else:
+        assert "verified_hud" not in info

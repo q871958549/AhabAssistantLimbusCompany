@@ -132,6 +132,12 @@ def marker_fields(source: Path, s: dict, h: dict, marker) -> dict:
                 return dict(last_wave_turn=list(_MARKER), farm_stage=board)
         except _INVALID:
             pass
+    if marker and s.get("mode") == "farm_hard" and s.get("team") == 1 and s.get("max_floor") == 3:
+        try:
+            if board := _labelled_stop(source, s, h, marker):
+                return dict(last_wave_turn=marker, farm_stage=board)
+        except _INVALID:
+            pass
     return dict(last_wave_turn=marker)
 
 
@@ -190,6 +196,8 @@ def verify(info, initial, out_dir, display):
     from scripts.ops import mirror_recovery as recovery
 
     try:
+        if (info.get("farm_stage") or {}).get("kind") == "labelled_seven":
+            return _verify_labelled(info, initial, out_dir, display)
         game = recovery.current_game_start()
         if (
             not game
@@ -245,3 +253,224 @@ def verify(info, initial, out_dir, display):
     except _INVALID:
         pass
     return False
+
+
+def labelled_header(screen, display):
+    from scripts.ops import mirror_recovery as rc
+
+    rc.check_screen(screen)
+    rows = rc._corner_items(screen)
+    return (
+        screen.get("display") == display
+        and screen.get("scene") == "battle"
+        and screen.get("floor_hint") in (None, 3)
+        and screen.get("wave_hint") in (None, "WAVE 1/1")
+        and tuple(screen.get("image_size", ())) == (2560, 1440)
+        and [row["text"] for row in rows] == ["WAVE", "TURN"]
+        and all(0.90 <= row.get("score", 0) <= 1 and 28 <= row["cx"] <= 79 for row in rows)
+        and 53 <= rows[0]["cy"] <= 95
+        and 123 <= rows[1]["cy"] <= 166
+    )
+
+
+def same_seven(ref, live):
+    """The unassigned row, seven portraits and HUD must match. Hover can light the win-rate label."""
+    import cv2
+    import numpy as np
+
+    if any(
+        not isinstance(f, np.ndarray) or f.shape != (1440, 2560, 3) or f.dtype != np.uint8 for f in (ref, live)
+    ) or np.shares_memory(ref, live):
+        return False
+    for x, y, right, bottom in (
+        (21, 30, 207, 186),
+        (665, 1255, 1820, 1421),
+        (655, 1045, 1765, 1253),
+        (2431, 256, 2538, 732),
+        (1775, 1028, 1936, 1215),
+    ):
+        a, b = (cv2.cvtColor(f[y:bottom, x:right], cv2.COLOR_BGR2GRAY) for f in (ref, live))
+        if min(a.std(), b.std()) < 12 or not cv2.matchTemplate(a, b, cv2.TM_CCOEFF_NORMED)[0, 0] >= 0.98:
+            return False
+    return True
+
+
+def labelled_board(frame, marker):
+    from module.expert import extreme_battle as battle
+    from module.expert.screen_state import detect_battle_detail_drawer_bgr, trial_status_layout
+
+    return (
+        frame is not None
+        and frame.shape == (1440, 2560, 3)
+        and not trial_status_layout(frame)
+        and not detect_battle_detail_drawer_bgr(frame)[0]
+        and not battle._is_ego_wheel_open(frame)[0]
+        and battle._fielded_bar(frame) == (7, 7)
+        and battle._fielded_layout(frame) == [True] * 7
+        and battle._unlit_battle_gear(frame, 1.0) == (1830, 1096)
+        and battle._wheel_board_visible(frame, 1.0)
+        and battle._read_wave_turn(frame, 1.0) == ("1/1", str(marker[2]))
+        and battle._read_turn_digits(frame[15:195, 15:235]) == str(marker[2])
+    )
+
+
+def _labelled_stop(source, s, h, marker):
+    """Require the actual last turn in all three records, rather than using a submit count."""
+    import cv2
+
+    from scripts.ops import mirror_recovery as rc
+
+    if (
+        s.get("outcome") != "stuck_battle_timeout"
+        or s.get("mode") != "farm_hard"
+        or s.get("team") != 1
+        or s.get("formation_number") != 3
+        or s.get("starlight_preset") != "value"
+        or s.get("start_floor") != 0
+        or s.get("opening_cost") != 30
+        or s.get("recovery")
+        or s.get("gift_systems") != ["charge", "tremor"]
+        or s.get("farm_policy") != "dual-v4"
+        or s.get("max_floor") != 3
+        or h.get("floor") != 3
+        or h.get("scene") != "battle"
+        or not isinstance(marker, list)
+        or marker[:2] != [1, 1]
+        or len(marker) != 3
+        or type(marker[2]) is not int
+        or marker[2] < 3
+        or s["modules_before"] != h["modules_before"]
+        or s["modules_before"] < 20
+        or s["entry_starlight"] < 30
+        or s["modules_after"] is not None
+        or s.get("starlight_after") is not None
+        or not s["owned_gifts"]
+        or not s["trial_ledger"]
+        or s["telemetry"]["defeats"] != 0
+    ):
+        return None
+    (shot,) = source.glob("stuck_oscillation_f3_*.jpg")
+    report, beat, packet, decisions = (
+        source / name
+        for name in ("cycle_summary.json", "last_progress.json", "handoff_packet.json", "floor_decisions.json")
+    )
+    if source.is_symlink() or any(p.is_symlink() or not p.is_file() for p in (report, beat, packet, decisions, shot)):
+        return None
+    event = s["battle_events"][-1]
+    (roster,) = event["wave_rosters"]
+    handoff = read_json(packet)
+    stop = s["interrupted_at"]
+    row = s["floor_decisions"][-1]
+    game = rc.current_game_start()
+    if (
+        not game
+        or not game
+        <= h["started_at"]
+        < h["last_progress_at"]
+        <= beat.stat().st_mtime
+        <= shot.stat().st_mtime
+        <= stop
+        <= report.stat().st_mtime
+        or shot.name != f"stuck_oscillation_f3_{int(stop)}.jpg"
+        or not 0 <= stop - shot.stat().st_mtime <= 2
+        or read_json(report) != s
+        or read_json(beat) != h
+        or (source / "recovery.json").exists()
+        or handoff.get("forensic_image_path") != str(shot)
+        or handoff.get("outcome") != s["outcome"]
+        or handoff["last_battle"] != {k: v for k, v in event.items() if k != "recent_wave_turns"}
+        or any(handoff["last_progress"][k] != h[k] for k in ("floor", "started_at", "last_progress_at", "progress_seq"))
+        or event["floor"] != 3
+        or not valid_battle_budget(event)
+        or event["last_wave_turn"] != marker
+        or event["recent_wave_turns"][-1] != marker
+        or event.get("unconfirmed_wave_turn")
+        or event["verified_advances"] != h["battle"]["verified_advances"]
+        or event["verified_advances"] < 2
+        or event["battle_restarts"] != 0
+        or h["battle"]["battle_restarts"] != 0
+        or event["deadline_kind"] != "progress_window"
+        or event.get("exit_scene")
+        or event.get("interrupted_by")
+        or not 0 < event["hard_limit_remaining_sec"] < 1800
+        or abs(event["hard_limit_remaining_sec"] + event["elapsed_sec"] - 1800) > 6
+        or roster != dict(attempt=1, wave=1, first_turn=1, first_visible=7, last_turn=marker[2], last_visible=7)
+        or row["floor"] != 3
+        or row["last_route"]["path"] != ["boss"]
+        or row["last_route"]["enter_clicked"] is not True
+        or row["last_route"]["map_alive"] != 12
+        or mirror_decisions.compact_decisions(source)[-1] != row
+        or not mirror_decisions._picked_title(row)
+        or not labelled_board(cv2.imread(str(shot)), marker)
+    ):
+        return None
+    return dict(
+        kind="labelled_seven",
+        game=game,
+        pack=mirror_decisions._picked_title(row),
+        image=shot.name,
+        digest=hashlib.sha256(shot.read_bytes()).hexdigest(),
+        remaining=event["hard_limit_remaining_sec"],
+    )
+
+
+def _verify_labelled(info, initial, out, display):
+    """Match a fully visible live board, including both HUD numbers, to the archived timeout."""
+    from datetime import datetime, timezone
+
+    import cv2
+    import numpy as np
+
+    from scripts.ops import daily_refill, mirror_input_guard
+    from scripts.ops import mirror_recovery as rc
+
+    source = mirror_repair.OPS / info["source"]
+    proof = info["farm_stage"]
+    marker = info["last_wave_turn"]
+    if (
+        not re.fullmatch(r"farm_\d{8}_\d{6}", source.name)
+        or info["attempt"] != 1
+        or info.get("repair")
+        or not labelled_header(initial, display)
+        or not mirror_input_guard.idle(display)
+    ):
+        return False
+
+    def owned():
+        paths = mirror_repair._files(source, False)
+        return (
+            (paths[-1:] == [source] or paths[-2:] == [source, out])
+            and not out.is_symlink()
+            and managed_display.active() == display
+            and rc.current_game_start() == proof["game"]
+            and info["interrupted_at"] <= time.time()
+            and daily_refill.game_day(datetime.fromtimestamp(info["interrupted_at"], timezone.utc))
+            == daily_refill.game_day()
+        )
+
+    if not owned() or rc.checkpoint(source, "farm_hard", 1, "value") != info:
+        return False
+    ref = cv2.imread(str(source / proof["image"]))
+    previous = None
+    for i in (1, 2):
+        path = out / f"recover_battle_{i}.png"
+        if path.is_symlink() or path.exists():
+            return False
+        screen, code = rc.inspect_screen(display=display, save_path=path, quiet=False)
+        if (
+            code
+            or screen.get("saved_path") != str(path)
+            or not labelled_header(screen, display)
+            or rc.current_game_start(candidates=screen["processes"]["limbus"]) != proof["game"]
+        ):
+            return False
+        live = cv2.imread(str(path))
+        if not labelled_board(live, marker) or not same_seven(ref, live) or not owned():
+            return False
+        if previous is not None and (np.array_equal(previous, live) or not same_seven(previous, live)):
+            return False
+        previous = live
+    if not mirror_input_guard.idle(display) or not owned() or rc.checkpoint(source, "farm_hard", 1, "value") != info:
+        return False
+    info["verified_hud"] = ["WAVE 1/1", marker[2]]
+    return True
