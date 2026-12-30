@@ -14,6 +14,7 @@ from pathlib import Path
 import psutil
 
 from scripts.ops import farm_doll, managed_display, mirror_dawn_finish, mirror_farm_stage, mirror_repair
+from scripts.ops import mirror_calendar as calendar_board
 from scripts.ops.inspect_screen import inspect_screen
 from scripts.ops.mirror_stalled_board import crab_board as _crab_board
 from scripts.ops.mirror_state import read_json, write_json
@@ -320,12 +321,12 @@ def _stalled_battle_interruption(source, s, h):
     prior = s.get("recovery") or {}
     first, second = events[-2:]
     marker = first.get("last_wave_turn")
+    from scripts.ops.mirror_stalled_board import final_crab_stop, solo_stop
+    if floor == 15 and marker == [1, 3, 1] == second.get("last_wave_turn") and prior.get("noir_deployment"):
+        return calendar_board.stopped(source, s, h, packet, shot, frame)
     if floor == 15 and prior.get("boss_map"):
-        from scripts.ops.mirror_stalled_board import final_crab_stop
         return final_crab_stop(source, s, h, packet, shot, frame)
     if floor == 13:
-        from scripts.ops.mirror_stalled_board import solo_stop
-
         return solo_stop(source, s, h, packet, shot, frame, _selected_pack(source, floor))
     if floor == 11:
         captures = sorted(source.glob("stuck_oscillation_f11_*.jpg"))
@@ -347,8 +348,7 @@ def _stalled_battle_interruption(source, s, h):
             and prior.get("floor") != 15 and _selected_pack(source, 15)
             and battle.disabled_sapling_cancel(frame)):
         return dict(s, interrupted_at=stop), "sapling_stop", marker
-    # A targeting arrow can stall a later turn after a successful sapling
-    # recovery. It may only be rejoined on the same, already relinked board.
+    # A later targeting stall after a sapling recovery requires the same relinked board.
     if (not isinstance(marker, list) or len(marker) != 3 or marker[:2] != [1, 3]
             or type(marker[2]) is not int or marker[2] < 3 or marker != second.get("last_wave_turn")
             or type(first.get("verified_advances")) is not int or first["verified_advances"] < 2
@@ -1479,11 +1479,11 @@ def pending_sapling_ready(info, display, *, initial=None):
 
 def verify_short_board(source, out_dir, info, display):
     from scripts.ops.mirror_stalled_board import verify_final_crab, verify_solo
+    if info.get("calendar_six"):
+        return calendar_board.verify(source, out_dir, info, display)
     if info.get("crab_six"):
         return verify_final_crab(source, out_dir, info, display)
-    if info.get("solo_stop"):
-        return verify_solo(source, out_dir, info, display)
-    return verify_crab_board(source, out_dir, info, display)
+    return (verify_solo if info.get("solo_stop") else verify_crab_board)(source, out_dir, info, display)
 
 
 def verify_crab_board(source, out_dir, info, display):

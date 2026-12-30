@@ -2791,8 +2791,23 @@ def _selection_buttons(frame: np.ndarray, scale: float) -> bool:
     if not crop.size:
         return False
     text = _default_ocr_text(crop)
-    return ("胜率" in text or any(k in text.upper() for k in ("START", "WIN RATE", "WINRATE"))
-            or ("伤害" in text and _fielded_bar(frame) is not None))
+    if ("胜率" in text or any(k in text.upper() for k in ("START", "WIN RATE", "WINRATE"))
+            or ("伤害" in text and _fielded_bar(frame) is not None)):
+        return True
+    # The right rim, not the hub, can anchor the default crop on a six-person
+    # opening. Read the full labels without moving any input target.
+    return full_six_controls(frame, scale, gear)
+
+
+def full_six_controls(frame: np.ndarray, scale: float, gear: tuple[int, int] | None) -> bool:
+    if (scale != 1. or frame.shape != (1440, 2560, 3) or not gear
+            or not 1805 <= gear[0] <= 1850 or not 1080 <= gear[1] <= 1165
+            or _fielded_bar(frame) != (6, 6)
+            or _compact_lit_gear(frame, scale, inspect_six=True) != (1762, 1121)
+            or _is_ego_wheel_open(frame)[0]):
+        return False
+    controls = _default_ocr_text(frame[970:1260, 1642:2080]).upper().split()
+    return controls == ["START", "胜率", "伤害"]
 
 
 def _detect_screen_phase(frame: np.ndarray | None, scale: float, *, check_victory_ocr: bool = True) -> str:
@@ -2995,6 +3010,7 @@ def _unlit_battle_gear(frame: np.ndarray, scale: float) -> tuple[int, int] | Non
 
 def _compact_lit_gear(
     frame: np.ndarray | None, scale: float, *, opening_slots: int | None = None,
+    inspect_six: bool = False,
 ) -> tuple[int, int] | None:
     """Locate a short bar. A duo opening and a solo repeat occupy the same width."""
     if (frame is None or frame.ndim != 3 or scale < .5 or frame.shape[0] < 1408 * scale
@@ -3011,7 +3027,7 @@ def _compact_lit_gear(
     # The stack shifts by 76 px per action, including repeat slots. Require
     # both posts, a lit hub inside its orange ring and two separate labels.
     # A four-person six-action row moves the gear to 1762. Keep other six-slot layouts unchanged.
-    for width in ((opening_slots,) if opening_slots is not None else (3, 4, 5, 2, 6)):
+    for width in ((6,) if inspect_six else (opening_slots,) if opening_slots is not None else (3, 4, 5, 2, 6)):
         x = 1534 + (width - 3) * 76
         if not .45 <= ink(x-31, 1091, x+31, 1151) <= .85:
             continue
@@ -3022,7 +3038,7 @@ def _compact_lit_gear(
             continue
         bar = _fielded_bar(frame)
         if (bar and bar[1] == width and (opening_slots is None or bar[0] == opening_slots)
-                and (width != 6 or bar[0] == 4)):
+                and (width != 6 or bar[0] == (6 if inspect_six else 4))):
             return round(x * scale), round(1121 * scale)
     return None
 

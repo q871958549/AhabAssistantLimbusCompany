@@ -1346,11 +1346,9 @@ def _run_cycle(args: argparse.Namespace) -> int:
         elif resume.get("defeat_retry"):
             recovery.verify_retry_page(args.recover_from, out_dir, resume, initial, args.display)
             args.resume_in_place, modules_before = True, resume["modules_before"]
-        elif resume.get("crab_stop") or resume.get("solo_stop") or resume.get("crab_six"):
+        elif resume.get("crab_stop") or resume.get("solo_stop") or resume.get("crab_six") or resume.get("calendar_six"):
             recovery.check_screen(initial)
-            if initial["scene"] != "battle" or not recovery.verify_short_board(
-                args.recover_from, out_dir, resume, args.display
-            ):
+            if initial["scene"] != "battle" or not recovery.verify_short_board(args.recover_from, out_dir, resume, args.display):
                 raise recovery.RecoveryDenied("未核实原战斗与行动槽，保留现场")
             args.resume_in_place, modules_before = True, resume["modules_before"]
             recovery.record_resume(resume, out_dir, "battle")
@@ -1443,6 +1441,8 @@ def _run_cycle(args: argparse.Namespace) -> int:
             _emit(f"[RECOVERY] 核实十五层原选包页面，剩余刷新 {resume['pack_left']}/5")
         elif resume and (resume.get("noir_opening") or resume.get("noir_deployment")):
             noir.recheck(args.recover_from, out_dir, resume, args.display)
+        elif resume and resume.get("calendar_six"):
+            recovery.calendar_board.recheck(args.recover_from, out_dir, resume, args.display)
         elif resume and resume.get("final_victory"):
             _emit("[RECOVERY] 末波超时后出现战斗胜利，跳过暂停菜单，需再次核验")
         elif resume and resume.get("defeat_retry"):
@@ -1675,7 +1675,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
             advisor_source = resume["source"]
             _emit(f"[RECOVERY] restored advisor history from {advisor_source}")
         elif (resume.get("noir_deployment") or resume.get("noir_opening") or resume.get("repair") or resume.get("fusion_stop") or resume.get("hollow_restart") or resume.get("defeat_retry") or resume.get("solo_stop")
-              or resume.get("final_victory") or resume.get("boss_map") or resume.get("crab_six") or "pack_left" in resume):
+              or resume.get("final_victory") or resume.get("boss_map") or resume.get("crab_six") or resume.get("calendar_six") or "pack_left" in resume):
             raise recovery.RecoveryDenied("中断后无法恢复原局账本，停止操作")
         if resume.get("hollow_controls"):
             if not advisor_source:

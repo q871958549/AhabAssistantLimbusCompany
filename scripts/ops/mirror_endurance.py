@@ -127,6 +127,14 @@ def boss_cutoff_budget(summary: dict) -> float | None:
 
 def carried_budget(resume, saved):
     """Only after the normal same-game, same-fight verification. A map landing is a new fight."""
+    if resume and resume.get("calendar_six"):
+        from scripts.ops import mirror_calendar as calendar
+
+        calendar.require(saved and resume.get("resumed_scene") == "battle" and resume.get("last_wave_turn") == calendar.MARKER
+                         and resume.get("confirmed_pack") == calendar.PACK and resume.get("attempt") == 1
+                         and resume.get("floor") == saved.get("max_floor") == 15 and resume.get("team") == saved.get("team") == 3
+                         and saved.get("outcome") == "stuck_repeated_battle" and saved.get("modules_after") is None)
+        return calendar.remaining(saved.get("battle_events"))
     if (resume and saved and resume.get("crab_six") is True and resume.get("resumed_scene") == "battle"
             and resume.get("floor") == saved.get("max_floor") == 15 and saved.get("outcome") == "stuck_repeated_battle"
             and resume.get("last_wave_turn") == saved["battle_events"][-1]["last_wave_turn"]):
