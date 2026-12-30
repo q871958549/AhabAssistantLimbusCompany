@@ -183,6 +183,10 @@ def describe(source, s, h, mode, team, preset):
     from scripts.ops import mirror_recovery as r
 
     try:
+        if (s.get("noir_six") or {}).get("state") == "verified" and s.get("error_detail") == ERROR:
+            from scripts.ops import mirror_noir_deployment
+
+            return mirror_noir_deployment.describe(source, s, h, mode, team, preset)
         if _unentered(s):
             return _return_to_node(source, s, h, mode, team, preset)
         require(

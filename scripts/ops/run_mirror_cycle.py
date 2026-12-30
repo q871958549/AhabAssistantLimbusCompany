@@ -1207,7 +1207,7 @@ def main() -> int:
 
 
 def _run_cycle(args: argparse.Namespace) -> int:
-    from scripts.ops import mirror_noir_node, mirror_noir_opening
+    from scripts.ops import mirror_noir_deployment, mirror_noir_node, mirror_noir_opening
 
     os.environ["AALC_ISOLATED_DISPLAY"] = args.display
     socket_path = _display_socket_path(args.display)
@@ -1312,8 +1312,9 @@ def _run_cycle(args: argparse.Namespace) -> int:
                     or not mirror_pack_cutoff.verify(args.recover_from, resume, initial, args.display)):
                 raise recovery.RecoveryDenied("十五层选包与中断时不一致，保留现场")
             args.resume_in_place, modules_before = True, resume["modules_before"]
-        elif resume.get("noir_opening"):
-            mirror_noir_opening.verify(args.recover_from, resume, initial, out_dir, args.display, auto=auto)
+        elif resume.get("noir_opening") or resume.get("noir_deployment"):
+            noir = mirror_noir_deployment if resume.get("noir_deployment") else mirror_noir_opening
+            noir.verify(args.recover_from, resume, initial, out_dir, args.display, auto=auto)
             args.resume_in_place, modules_before = True, resume["modules_before"]
         elif mirror_victory.matches(args.recover_from, resume, initial, args.display, time.time()):
             args.resume_in_place, modules_before = True, resume["modules_before"]
@@ -1430,8 +1431,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
         if shot_resume is None:
             raise recovery.RecoveryDenied("续局前未取得新画面，保留现场")
         shot_resume.save(out_dir / "resume_before.png")
-        # 主题卡包页（选择N层主题卡包）：游戏停在选包界面，直接交由 Mirror.run() 主循环接管，
-        # 不走 _ensure_in_lobby()，避免把副本进度踢回大厅。
+        # Leave a verified in-place page to Mirror.run() without returning to the lobby.
         if stop_only:
             _emit("[HopelessSettle] 仅核验原局止损条件，不启用常规续局")
         elif resume and "pack_left" in resume:
@@ -1441,8 +1441,8 @@ def _run_cycle(args: argparse.Namespace) -> int:
                 raise recovery.RecoveryDenied("接回前主题卡包、游戏或存档已变化")
             recovery.record_resume(resume, out_dir, "theme_pack")
             _emit(f"[RECOVERY] 核实十五层原选包页面，剩余刷新 {resume['pack_left']}/5")
-        elif resume and resume.get("noir_opening"):
-            mirror_noir_opening.recheck(args.recover_from, out_dir, resume, args.display)
+        elif resume and (resume.get("noir_opening") or resume.get("noir_deployment")):
+            noir.recheck(args.recover_from, out_dir, resume, args.display)
         elif resume and resume.get("final_victory"):
             _emit("[RECOVERY] 末波超时后出现战斗胜利，跳过暂停菜单，需再次核验")
         elif resume and resume.get("defeat_retry"):
@@ -1674,7 +1674,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
         elif recovery.restore_advisor(m.expert_advisor, args.recover_from, out_dir, resume):
             advisor_source = resume["source"]
             _emit(f"[RECOVERY] restored advisor history from {advisor_source}")
-        elif (resume.get("noir_opening") or resume.get("repair") or resume.get("fusion_stop") or resume.get("hollow_restart") or resume.get("defeat_retry") or resume.get("solo_stop")
+        elif (resume.get("noir_deployment") or resume.get("noir_opening") or resume.get("repair") or resume.get("fusion_stop") or resume.get("hollow_restart") or resume.get("defeat_retry") or resume.get("solo_stop")
               or resume.get("final_victory") or resume.get("boss_map") or resume.get("crab_six") or "pack_left" in resume):
             raise recovery.RecoveryDenied("中断后无法恢复原局账本，停止操作")
         if resume.get("hollow_controls"):
@@ -1862,7 +1862,9 @@ def _run_cycle(args: argparse.Namespace) -> int:
         f"modules_before={modules_before} max_minutes={args.max_minutes}"
     )
     try:
-        if resume and resume.get("noir_opening"):
+        if resume and resume.get("noir_deployment"):
+            mirror_noir_deployment.retain(m, resume)
+        elif resume and resume.get("noir_opening"):
             mirror_noir_node.enter(m, auto, args.recover_from, out_dir, resume, args.display)
         if resume and resume.get("final_victory"):
             mirror_victory.wait_for_registration(controller)
@@ -1960,8 +1962,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
         if restore_event_advisor is not None:
             restore_event_advisor()
 
-    # A perception fallback can catch exceptions. Do not send any lobby
-    # or settlement input after a terminal capture failure.
+    # Never send lobby or settlement input after a terminal capture failure.
     if capture_frame.failure:
         outcome, error_detail = "display_lost", capture_frame.failure
     interrupted_at = time.time() if outcome in recovery.INTERRUPTED else None
@@ -1975,11 +1976,10 @@ def _run_cycle(args: argparse.Namespace) -> int:
             raise recovery.RecoveryDenied("已有止损回执，大厅余额待核实，禁止重复扣款")
     elif _hold_boss_at_cutoff(provisional_summary, battle_events, out_dir, max_floor_seen,
                               getattr(m, "entry_starlight", None), outcome):
-        # The lobby routine exits a live boss and resets all its waves. Stop this runner in place.
-        # Only the regular checkpoint and HUD verification can resume it.
+        # Lobby navigation would reset every wave of the live boss.
         modules_after, stam_after_cur, stam_after_max = None, None, None
         _emit(f"[TIMEOUT] 第{max_floor_seen}层战斗仍推进，本段到时原地停止，等待核验同一战斗")
-    elif (outcome == recovery.FUSION_STOP or blocked_road) and socket_path.exists():
+    elif (outcome == recovery.FUSION_STOP or blocked_road or mirror_noir_deployment.hold(profile, outcome, error_detail)) and socket_path.exists():
         # An unresolved map or fusion may still have a modal. Do not let the
         # return-to-lobby routine press Escape or dismiss it.
         shot = auto.take_screenshot(gray=False)

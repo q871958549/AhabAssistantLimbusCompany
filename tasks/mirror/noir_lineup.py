@@ -17,6 +17,7 @@ class NoirLineup:
         self.evidence = evidence
         self._last_frame = None
         self._recorded = set()
+        self.resuming_selection = False
 
     def __bool__(self) -> bool:
         return self.evidence["state"] != "reserves"
@@ -54,6 +55,13 @@ class NoirLineup:
         matches = _find_selected_badges(1.)
         slots = _map_selected_matches_to_slots(matches, anchor, 1.)
         count, limit = read_battle_sinner_counts(1.)
+        if (count, limit) in ((0, 12), (None, None)) and slots == _SIX and len(matches) == 6:
+            # A missing numerator is interpreted as zero by the generic reset
+            # helper. Accept only a real six glyph and an independent full page.
+            from module.perception.noir_selection import verified
+
+            if verified(frame):
+                count, limit = 6, 12
         record = getattr(self.mirror.expert_advisor, "record_stage", None)
         key = (tuple(sorted(slots)), len(matches), count, limit)
         if record and self.evidence["state"] == "pending" and key not in self._recorded and len(self._recorded) < 3:
@@ -80,6 +88,13 @@ class NoirLineup:
         current = self.read()
         if current is None:
             raise RuntimeError("无法核对黑派备战界面，未提交战斗")
+        if self.resuming_selection:
+            if current != (_SIX, 6) or self.read() != current:
+                raise RuntimeError("黑派原备战选择已变化，未重排或提交")
+            self.mirror.shop.sinner_team = list(SIX_RANKS)
+            self.resuming_selection = False
+            log.info("已核实两帧六人原备战，保留原顺序")
+            return
         route = route or {}
         depleted = any(type(route.get(k)) is int and 0 < route[k] < 12
                        for k in ("confirmed_alive", "map_alive", "post_alive"))

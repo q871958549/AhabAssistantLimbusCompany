@@ -920,7 +920,7 @@ def restore_advisor(advisor, source: Path, out_dir: Path, info: dict) -> bool:
     """Carry the advisor's observations only after an independently verified save landing."""
     times = [info.get(k) for k in ("started_at", "last_progress_at", "confirmed_at")]
     if (source == out_dir or source.parent != out_dir.parent or source.name != info.get("source")
-            or info.get("resumed_scene") not in {"shop", "battle", "mirror_map", "event", "theme_pack"}
+            or info.get("resumed_scene") not in ({"deployment"} if info.get("noir_deployment") else {"shop", "battle", "mirror_map", "event", "theme_pack"})
             or type(info.get("entry_starlight")) is not int or info["entry_starlight"] < 0
             or not all(type(t) in (int, float) and math.isfinite(t) and t > 0 for t in times)
             or not times[0] <= times[1] <= times[2]
@@ -937,7 +937,7 @@ def restore_advisor(advisor, source: Path, out_dir: Path, info: dict) -> bool:
         return False
     if ((expected["attempt"] > MAX_SAME_FLOOR and not farm_doll.confirmed_history(source, saved, heartbeat, info))
             or ("pack_left" in expected) != (info.get("resumed_scene") == "theme_pack")
-            or ("pack_left" in info) != ("pack_left" in expected)
+            or any((k in info) != (k in expected) for k in ("pack_left", "noir_deployment"))
             or any(info.get(key) != value for key, value in expected.items())):
         return False
     if not _restore_history(advisor, saved):
