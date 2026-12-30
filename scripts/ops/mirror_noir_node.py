@@ -174,7 +174,7 @@ def titled_panel(frame, proof, reference, items):
     return len(rows) == 1 and rows[0]["score"] >= 0.85 and rows[0]["text"] == star
 
 
-def _door(auto, frame, proof, reference):
+def _door(auto, frame, proof, reference, *, require_title=False):
     from scripts.ops.inspect_screen import _run_ocr_on_image
 
     button = auto.find_element(_ENTER, model="clam", threshold=0.90)
@@ -183,7 +183,7 @@ def _door(auto, frame, proof, reference):
     items = _run_ocr_on_image(frame, quiet=False)
     if _unsafe(items):
         return None
-    if _ordinary(items) or titled_panel(frame, proof, reference, items):
+    if (not require_title and _ordinary(items)) or titled_panel(frame, proof, reference, items):
         return tuple(map(int, button))
     return None
 
@@ -213,9 +213,15 @@ def enter(mirror, auto, source, out, info, display):
         and info["resumed_scene"] == "mirror_map"
     )
     reference = cv2.imread(str(source / "unverified_after.png"), cv2.IMREAD_GRAYSCALE)
+    opened = bool(info.get("repair"))
 
     def owner():
         auto.check_stop()
+        if opened:
+            from scripts.ops import mirror_noir_permit
+
+            mirror_noir_permit.owner(source, out, info, display)
+            return
         require(
             recovery.current_game_start() == game
             and managed_display.active() == display
@@ -256,8 +262,9 @@ def enter(mirror, auto, source, out, info, display):
         bus = _matching_bus(reference, np.asarray(frame))
         return bus[:2] if bus else None
 
-    pair("bus", current)
-    auto.sleep(1.2)
-    pair("door", lambda frame: _door(auto, frame, info["noir_opening"], reference))
+    if not opened:
+        pair("bus", current)
+        auto.sleep(1.2)
+    pair("door", lambda frame: _door(auto, frame, info["noir_opening"], reference, require_title=opened))
     ledger.record(1, "route", direction="current", path=["normal_battle"], map_alive=12)
     ledger.record(1, "route_click", clicked=True)

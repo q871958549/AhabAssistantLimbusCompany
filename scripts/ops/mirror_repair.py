@@ -19,6 +19,7 @@ from scripts.ops import (
     managed_display,
     mirror_dawn_finish,
     mirror_dawn_handoff,
+    mirror_noir_permit,
     mirror_reward_handoff,
 )
 from scripts.ops.mirror_state import read_json
@@ -294,6 +295,9 @@ def _plan(source, s, h, info, *, inspect_stall=False):
 def consider(source, saved, heartbeat, info, maximum):
     from scripts.ops.mirror_recovery import RecoveryDenied
 
+    if (info.get("noir_opening") and info["attempt"] == maximum == 2
+            and mirror_noir_permit.permission(source).exists()):
+        return mirror_noir_permit.consider(source, info)
     if 1 <= info["attempt"] <= maximum:
         plan = mirror_dawn_handoff.evidence(source, saved, heartbeat, info)
         if plan:
@@ -326,6 +330,9 @@ def preflight_balance(source, target, info):
     from scripts.ops.mirror_credit import _field, _ocr
 
     paths = _files(source, info["mode"] == "endless_15f")
+    if info["repair"]["kind"] == mirror_noir_permit.KIND:
+        mirror_noir_permit.check_target(source, target, info)
+        return None
     if paths[-2:] == [source, target]:
         return None
     if info["repair"]["kind"] == "dawn_retry":
@@ -712,6 +719,8 @@ def land(source, out, info, initial, display, auto, read_resources, minimum):
             and not (out / "last_progress.json").exists()
         )
         previous = preflight_balance(source, out, info)
+        if info["repair"]["kind"] == mirror_noir_permit.KIND:
+            return mirror_noir_permit.land(source, out, info, initial, display, minimum)
         if info["repair"]["kind"] == mirror_dawn_finish.KIND:
             return mirror_dawn_finish.land(source, out, info, initial, display, minimum)
         if info["repair"]["kind"] == "encounter_reward":
@@ -759,6 +768,8 @@ def restore(advisor, source, out, info):
         if plan["kind"] == mirror_dawn_finish.KIND:
             return mirror_dawn_finish.restore(advisor, source, s, h, info, original)
         expected = rc._describe_interruption(source, info["mode"], info["team"], info["preset"], s, h)
+        if plan["kind"] == mirror_noir_permit.KIND:
+            return mirror_noir_permit.restore(advisor, source, out, info, expected, original, s)
         if original != dict(expected, repair=plan):
             return False
         if plan["kind"] == "dawn_retry":

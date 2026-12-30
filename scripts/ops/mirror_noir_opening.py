@@ -481,6 +481,12 @@ def recheck(source, out, info, display):
     from scripts.ops import mirror_recovery as r
 
     final = out / "resume_before.png"
+    if info.get("repair"):
+        from scripts.ops import mirror_noir_permit
+
+        stop = mirror_noir_permit.owner(source, out, info, display)
+        require(info["resumed_scene"] == "mirror_map" and mirror_noir_permit.panel(source, stop, final, info))
+        return
     require(
         info["resumed_scene"] == "mirror_map"
         and managed_display.active() == display
