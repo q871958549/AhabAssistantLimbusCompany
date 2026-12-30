@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from pathlib import Path
 
 from module.expert.battle_evidence import (
@@ -397,12 +398,44 @@ def wave_review(events: list[dict]) -> dict:
     return result
 
 
+@dataclass(frozen=True)
+class BossMapClock:
+    """A verified map only identifies the next boss. The old encounter's time is spent."""
+
+    floor: int
+    title: str
+    alive: int
+
+    def node(self, mirror, *, first):
+        advisor = getattr(mirror, "expert_advisor", None)
+        floors = getattr(getattr(advisor, "decision_ledger", None), "floors", None)
+        if (mirror.floor != self.floor or not getattr(mirror, "hard_mode", False)
+                or not getattr(mirror, "endless_mode", False)
+                or getattr(advisor, "confirmed_pack", None) != (self.floor, self.title)
+                or not isinstance(floors, dict) or set(floors) != {self.floor}):
+            return None
+        if first:
+            history = list(getattr(mirror.progress_heartbeat, "transitions", ()))
+            if [(h.get("seq"), h.get("scene"), h.get("floor")) for h in history] != [
+                    (1, "start", self.floor), (2, "search_road", self.floor)]:
+                return None
+        row = floors[self.floor]
+        if (not isinstance(row, dict) or row.get("floor") != self.floor or row.get("packs") != []
+                or row.get("shops") != [] or row.get("pack_exit")
+                or row.get("routes") != [dict(direction=None, map_alive=self.alive)]):
+            return None
+        # The fallback keyboard route has no click acknowledgement. Its object
+        # identity binds adjacent events only. Never copy the former route's click.
+        return self.floor, self.title, row["routes"][0]
+
+
 def resumed_boss_node(resume, saved, advisor_source):
-    """Retain only clock identity from a verified in-battle landing. Never replay route input."""
+    """Clock identity only. Map re-entry and a retained fight have different time origins."""
     from scripts.ops.mirror_decisions import _picked_title
 
+    mapped = bool(resume and resume.get("resumed_scene") == "mirror_map" and resume.get("boss_map") is True)
     if (not resume or not saved or not advisor_source or resume.get("source") != advisor_source
-            or resume.get("resumed_scene") != "battle" or not resume.get("confirmed_at")
+            or (not mapped and resume.get("resumed_scene") != "battle") or not resume.get("confirmed_at")
             or not (resume.get("calendar_six") or resume.get("crab_six") or resume.get("cycle_playback"))
             or resume.get("mode") != "endless_15f" or saved.get("mode") != "endless_15f"
             or resume.get("preset") != "full_3" or saved.get("starlight_preset") != "full_3"
@@ -420,6 +453,18 @@ def resumed_boss_node(resume, saved, advisor_source):
             or row.get("floor") != floor or not title or title != resume.get("confirmed_pack")
             or not isinstance(route, dict) or route.get("path") != ["boss"] or route.get("enter_clicked") is not True):
         return None
+    if mapped:
+        shops = row.get("shops")
+        if (floor != 14 or title != "永劫的锁" or route.get("map_alive") != 12
+                or resume.get("team") != 3 or resume.get("cycle_playback") is not True or resume.get("attempt") != 1
+                or saved.get("opening_cost") != 930 or saved.get("outcome") != "timeout"
+                or resume.get("landing_modules") != saved["modules_before"]
+                or type(resume.get("map_starlight")) is not int or resume["map_starlight"] != saved.get("last_map_starlight")
+                or not isinstance(shops, list) or len(shops) != 1 or not isinstance(shops[0], dict)
+                or shops[0].get("returned") is not True or shops[0].get("unattributed_delta")
+                or type(resume.get("map_coins")) is not int or resume["map_coins"] != shops[0].get("exit")):
+            return None
+        return BossMapClock(floor, title, route["map_alive"])
     return floor, title, route
 
 

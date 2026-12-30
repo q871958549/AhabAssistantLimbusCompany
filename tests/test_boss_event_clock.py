@@ -488,3 +488,87 @@ def test_single_unreadable_submission_after_event_debits_time_but_never_proves_a
         assert fresh.started == 1120 and fresh.advances == 1
         right.pop("unreadable_event_submit")
         assert not continues_after_event(left, right)
+
+
+@pytest.mark.parametrize("case", [
+    "ok", "unreadable", "no_receipt", "wrong_balance", "wrong_entry", "wrong_team", "no_source",
+    "no_route", "stale_route", "extra_route", "new_pack", "shop", "map_transition", "floor",
+    "no_enter", "no_search", "lost_title", "different_alive", "turn_gap", "already_completed",
+])
+def test_verified_f14_map_reentry_starts_fresh_then_charges_both_events(monkeypatch, tmp_path, case):
+    from scripts.ops import mirror_endurance as endurance
+
+    clock = [1000.0]
+    monkeypatch.setattr(cycle, "time", SimpleNamespace(time=lambda: clock[0]))
+    title = "永劫的锁"
+    src = "run_20261230_203044"
+    original = dict(path=["boss"], enter_clicked=case != "no_enter", map_alive=12)
+    old = dict(floor=14, last_route=original, last_pack=dict(candidate=title, refresh=False),
+               pack_exit=dict(title=title, left_screen=True), shops=[dict(exit=970, returned=True)])
+    shared = dict(team=3, mode="endless_15f", entry_starlight=1253, modules_before=52)
+    saved = dict(**shared, starlight_preset="full_3", max_floor=14, floor_decisions=[old],
+                 last_map_starlight=521, outcome="timeout", opening_cost=930)
+    receipt = dict(**shared, floor=14, source=src, confirmed_at=990, confirmed_pack=title,
+                   preset="full_3", boss_map=True, cycle_playback=True, resumed_scene="mirror_map",
+                   attempt=1, landing_modules=52, map_coins=970, map_starlight=521)
+    if case == "no_receipt":
+        receipt.pop("boss_map")
+    if case == "wrong_balance":
+        receipt["map_coins"] += 1
+    if case == "wrong_entry":
+        receipt["entry_starlight"] += 1
+    if case == "wrong_team":
+        receipt["team"] = 2
+    if case == "already_completed":
+        saved["modules_after"] = 47
+    beat = cycle.ProgressHeartbeat(tmp_path / "beat.json", now=clock[0])
+    beat.mark_progress("start", floor=14, now=clock[0])
+    if case != "no_search":
+        beat.mark_progress("search_road", floor=14, now=clock[0])
+    route = dict(direction=None, map_alive=12 if case != "different_alive" else 11)
+    row = dict(floor=14, routes=[route] if case != "no_route" else [], shops=[], packs=[])
+    advisor = SimpleNamespace(confirmed_pack=(14, title), decision_ledger=SimpleNamespace(floors={14: row}))
+    mir = SimpleNamespace(floor=14, hard_mode=True, endless_mode=True, expert_advisor=advisor,
+                          progress_heartbeat=beat, battle_total_time=0)
+    events = []
+
+    def fight():
+        budget = mir._battle_budget
+        if case == "unreadable" and len(events) == 1:
+            budget.clash_observations.append(dict(marker=None, attempt=0, slots=7, key=True, departed=True))
+        turns = [[1, 2, 3, 4], [6] if case in ("unreadable", "turn_gap") else [5, 6], [7, 8]]
+        for t in turns[len(events)]:
+            budget.observe("1/3", str(t), clock[0] + t)
+        seconds = [329.36, 163.4, 571.18][len(events)]
+        clock[0] += seconds
+        mir.battle_total_time += seconds
+
+    mir._fight = fight
+    binding = endurance.resumed_boss_node(receipt, saved, src if case != "no_source" else None)
+    cycle.watch_battles(mir, events, resumed_node=binding)
+    mir._fight()
+    if case == "stale_route":
+        row["routes"] = [dict(route)]
+    if case == "extra_route":
+        row["routes"].append(dict(route))
+    if case == "new_pack":
+        row["packs"].append({})
+    if case == "shop":
+        row["shops"].append({})
+    if case == "lost_title":
+        advisor.confirmed_pack = (14, "其他")
+    for delay in (11, 40):
+        beat.mark_progress("extreme_battle", floor=14, now=clock[0])
+        if case == "map_transition":
+            beat.mark_progress("search_road", floor=14, now=clock[0])
+        clock[0] += delay
+        beat.mark_progress("event", floor=13 if case == "floor" else 14, now=clock[0])
+        mir._fight()
+
+    ok = case in ("ok", "unreadable")
+    assert [row["hard_limit_remaining_sec"] for row in events] == (
+        [1470.64, 1307.24, 736.06] if ok else [1470.64, 1636.6, 1228.82])
+    for a, b in zip(events, events[1:]):
+        assert endurance.continues_after_event(a, b) is ok
+    assert events[1]["verified_advances"] == (0 if case in ("unreadable", "turn_gap") else 1)
+    assert all("enter_clicked" not in r for r in row["routes"])

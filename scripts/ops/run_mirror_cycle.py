@@ -139,7 +139,7 @@ def repeated_stall(events: list[dict[str, Any]]) -> bool:
 def watch_battles(mirror: Any, events: list[dict[str, Any]], *, on_record=None, retry_remaining=None,
                   resumed_node=None) -> None:
     """Count one dispatch including any fallback as a single battle."""
-    from scripts.ops.mirror_endurance import active_boss_node, same_event_return
+    from scripts.ops.mirror_endurance import BossMapClock, active_boss_node, same_event_return
     from tasks.mirror.hollow_farm import TrialStopped
 
     fight = mirror._fight
@@ -165,14 +165,19 @@ def watch_battles(mirror: Any, events: list[dict[str, Any]], *, on_record=None, 
         heartbeat = mirror.progress_heartbeat
         # A fresh decision ledger contains no copy of a boss node entered
         # in the prior runner. Keep that identity only on an unbroken chain.
-        restored = resumed_node if (not events and retry_remaining is not None) or unfinished_boss else None
+        reentry = isinstance(resumed_node, BossMapClock)
+        restored = resumed_node if not reentry and ((not events and retry_remaining is not None) or unfinished_boss) else None
         node = active_boss_node(mirror, restored)
+        from_map = False
+        if reentry and node is None and retry_remaining is None and (not events or unfinished_boss):
+            node = resumed_node.node(mirror, first=not events)
+            from_map = node is not None
         if unfinished_boss:
             prior, ended, seq, old = unfinished_boss
             unfinished_boss = None
             if same_event_return(heartbeat, seq, old, node):
                 budget.expect_event_return(prior, ended)
-            elif node is restored:
+            elif node is restored or from_map:
                 node = None
         if interrupted_fight:
             floor, seq, previous = interrupted_fight
@@ -235,7 +240,7 @@ def watch_battles(mirror: Any, events: list[dict[str, Any]], *, on_record=None, 
         opening = trial.opening_for(budget) if trial else None
         interruption = "hollow_unverified" if isinstance(dispatch_error, TrialStopped) else "cycle_timeout"
         ended = time.time()
-        if node is resumed_node and events and not budget.after_battle_event:
+        if (node is resumed_node or from_map) and events and not budget.after_battle_event:
             node = None
         if node and not (stalled or confirmed or defeat or dispatch_error or settlement_pending):
             unfinished_boss = budget, ended, heartbeat.progress_seq, node
