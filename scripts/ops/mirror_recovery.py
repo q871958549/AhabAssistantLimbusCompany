@@ -3384,7 +3384,7 @@ def shop_map_origin(source, out_dir, info, initial, display, *, read_resources):
 
 def verify_in_place_menu(source, out_dir, info, initial, *, read_resources, display=None):
     """An in-dungeon map is already past the save entrance. Do not click Enter there."""
-    if initial.get("floor_hint") == 15 and "正在探索第15层" in _words(initial):
+    if (floor := initial.get("floor_hint")) in (14, 15) and f"正在探索第{floor}层" in _words(initial):
         from scripts.ops import mirror_boss_map
 
         mirror_boss_map.verify(source, out_dir, info, initial, display)

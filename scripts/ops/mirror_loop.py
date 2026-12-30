@@ -1111,6 +1111,14 @@ def _autoheal_stall(state: dict, now: float) -> bool:
         if mirror_noir_opening.stopped(summary) and state.get("wait_reason") == mirror_noir_opening.MISMATCH:
             mirror_local_resume.pending(sys.modules[__name__], state, stalled=True)
             return False  # an unresolved deployment must never fall through to a new lobby run
+    if (not runners and state.get("previous_issue") == "recovery_denied:F0"
+            and state.get("wait_reason") == "无法核实同一困难镜牢存档"):
+        from scripts.ops import mirror_boss_map
+
+        if mirror_boss_map.retry_map(sys.modules[__name__], state, games):
+            return False
+        if state != load_state():
+            return False
     if not runners and _close_exhausted_battle(state, now, summary, games):
         return False  # the owner was already launched under this loop lock
     rec = autoheal.stall_record(state, now)

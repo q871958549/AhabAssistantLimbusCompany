@@ -5,7 +5,12 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from module.expert.battle_evidence import BATTLE_HARD_LIMIT_SEC, valid_battle_budget, valid_marker
+from module.expert.battle_evidence import (
+    BATTLE_HARD_LIMIT_SEC,
+    single_unreadable_submit,
+    valid_battle_budget,
+    valid_marker,
+)
 from scripts.ops.mirror_state import read_json
 from scripts.ops.mirror_teams import push_matches
 
@@ -36,12 +41,19 @@ def continues_after_event(before: dict, after: dict) -> bool:
     if (not isinstance(history, list) or not history or not valid_marker(history[-1])
             or not isinstance(recent, list) or not 1 <= len(recent) <= 12 or not valid_marker(recent[0])):
         return False
+    gap = after.get("unreadable_event_submit") is True
+    if gap:
+        rows = after.get("clash_observations")
+        if (not isinstance(rows, list) or not single_unreadable_submit(rows[:1])
+                or (len(rows) > 1 and (not isinstance(rows[1], dict) or not valid_marker(rows[1].get("marker"))
+                                      or not valid_marker(start) or tuple(rows[1]["marker"]) != tuple(start)))):
+            return False
     if (not valid_marker(previous) or not valid_marker(start) or type(floor) is not int
             or not 11 <= floor <= 15 or after.get("floor") != floor
             or not valid_marker(before.get("last_wave_turn")) or tuple(previous) != tuple(before["last_wave_turn"])
             or tuple(history[-1]) != tuple(previous) or (len(recent) < 12 and tuple(recent[0]) != tuple(start))
             or previous[0] >= previous[1] or start[0] not in (previous[0], previous[0] + 1)
-            or start[1] != previous[1] or start[2] != previous[2] + 1
+            or start[1] != previous[1] or (gap and start[0] != previous[0]) or start[2] != previous[2] + (2 if gap else 1)
             or before.get("stalled") is not False or before.get("battle_restarts") != 0
             or before.get("exit_scene") or before.get("interrupted_by") or before.get("loss_requested")
             or before.get("outcome") or not valid_battle_budget(before) or not valid_battle_budget(after)):
@@ -216,7 +228,7 @@ def previous_segment(run: Path, summary: dict, *, review_conversion=None) -> Pat
             return None
         boss_map = (receipt.get("boss_map") is True and receipt.get("cycle_playback") is True
                     and receipt.get("resumed_scene") == "mirror_map" and saved["outcome"] == "timeout"
-                    and floor == 15 and receipt.get("map_starlight") == saved.get("last_map_starlight")
+                    and floor in (14, 15) and receipt.get("map_starlight") == saved.get("last_map_starlight")
                     and all((run / name).is_file() and not (run / name).is_symlink()
                             for name in ("recover_boss_map_1.png", "recover_boss_map_2.png")))
         if (receipt != read_json(run / "recovery.json") or receipt["source"] != source

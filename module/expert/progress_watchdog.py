@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
-from module.expert.battle_evidence import BATTLE_HARD_LIMIT_SEC
+from module.expert.battle_evidence import BATTLE_HARD_LIMIT_SEC, single_unreadable_submit
 
 # Keep the public names used by older observers and the local coach.
 from module.expert.battle_evidence import valid_marker as valid_marker
@@ -198,6 +198,7 @@ class BattleTimeBudget:
     _event_clock: tuple[tuple[int, int, int], float] | None = None
     after_battle_event: tuple[int, int, int] | None = None
     event_first_turn: tuple[int, int, int] | None = None
+    unreadable_event_submit: bool = False
     damage_fallback: dict[str, Any] = field(default_factory=dict)
 
     def expect_event_return(self, previous: BattleTimeBudget, finished: float) -> None:
@@ -261,6 +262,7 @@ class BattleTimeBudget:
             **({"damage_fallback": deepcopy(self.damage_fallback)} if self.damage_fallback else {}),
             **({"after_battle_event": list(self.after_battle_event), "event_first_turn": list(self.event_first_turn)}
                if self.after_battle_event and self.event_first_turn else {}),
+            **({"unreadable_event_submit": True} if self.unreadable_event_submit else {}),
             **({"unconfirmed_wave_turn": raw} if raw and raw != self.last_marker else {}),
             "verified_advances": self.advances,
             "battle_restarts": self.restarts,
@@ -299,7 +301,12 @@ class BattleTimeBudget:
         if self.last_marker is None:
             if prior and not self._retry_armed and self.started <= now:
                 (old_wave, old_total, old_turn), spent = prior
-                if total == old_total and index in (old_wave, old_wave + 1) and number == old_turn + 1:
+                # After the event, one unlabelled assignment visibly left the bar.
+                # Charge time only. Never synthesize its missing TURN or increment advances.
+                gap = (index == old_wave and number == old_turn + 2 and single_unreadable_submit(self.clash_observations))
+                adjacent = index in (old_wave, old_wave + 1) and number == old_turn + 1
+                if total == old_total and (adjacent or gap):
+                    self.unreadable_event_submit = gap
                     # Carry only time already spent in battle. No prior advances,
                     # portrait evidence or retry counters belong to the fresh HUD.
                     self.started -= spent

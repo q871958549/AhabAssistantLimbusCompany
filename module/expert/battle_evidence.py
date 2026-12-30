@@ -17,6 +17,17 @@ def valid_marker(value: object) -> bool:
             and 1 <= value[0] <= value[1] <= 10 and 1 <= value[2] <= 999)
 
 
+def single_unreadable_submit(rows) -> bool:
+    """Only for debiting time after an event. This is not evidence of a turn number."""
+    if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+        return False
+    row = rows[0]
+    return ("marker" in row and row["marker"] is None and row.get("attempt") == 0
+            and type(row.get("slots")) is int and 1 <= row["slots"] <= 12
+            and row.get("key") is True and row.get("departed") is True
+            and not row.get("reassignments") and not row.get("wheel_hold"))
+
+
 def valid_wave_rosters(event: dict) -> bool:
     """Validate optional first and last bar readings against their attempt's accepted clock."""
     if "wave_rosters" not in event:

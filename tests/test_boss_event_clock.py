@@ -415,3 +415,76 @@ def test_resumed_calendar_retains_time_over_two_event_dispatches(monkeypatch, tm
     assert endurance.continues_after_event(*events) is (case == "ok")
     assert events[1].get("after_battle_event") == ([1, 3, 6] if case == "ok" else None)
     assert not events[1]["battle_restarts"] and events[1]["verified_advances"] == 0
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "ok",
+        "no_exit",
+        "wrong_key",
+        "retry",
+        "duplicate",
+        "identified",
+        "no_hint",
+        "wave",
+        "different_total",
+        "skip",
+        "no_slots",
+        "different_amount",
+        "unknown_marker",
+    ],
+)
+def test_single_unreadable_submission_after_event_debits_time_but_never_proves_a_turn(fault):
+    from module.expert.progress_watchdog import BattleTimeBudget
+    from scripts.ops.mirror_endurance import continues_after_event
+
+    original = BattleTimeBudget(1000)
+    original.observe("1/3", "5", 1350)
+    fresh = BattleTimeBudget(1520)
+    if fault != "no_hint":
+        fresh.expect_event_return(original, 1400)
+    row = dict(marker=None, attempt=0, slots=7, key=True, departed=True)
+    if fault == "no_exit":
+        row["departed"] = False
+    if fault == "wrong_key":
+        row["key"] = False
+    if fault == "retry":
+        row["reassignments"] = [dict(key=True, departed=True)]
+    if fault == "identified":
+        row["marker"] = [1, 3, 6]
+    if fault == "unknown_marker":
+        row.pop("marker")
+    if fault == "no_slots":
+        row["slots"] = 0
+    fresh.clash_observations.append(row)
+    if fault == "duplicate":
+        fresh.clash_observations.append(dict(row))
+    wave = "2/3" if fault == "wave" else "1/4" if fault == "different_total" else "1/3"
+    fresh.observe(wave, "8" if fault == "skip" else "7", 1600)
+    ok = fault in {"ok", "different_amount"}
+    assert fresh.advances == 0 and fresh.last_advance == 0 and fresh.restarts == 0
+    assert fresh.started == (1120 if ok else 1520)
+    assert len(fresh.recent_markers) == 1 and fresh.recent_markers[0][2] != 6
+    assert fresh.evidence(1600).get("unreadable_event_submit", False) is ok
+
+    def report(b, t, used):
+        return dict(
+            floor=14,
+            **b.evidence(t),
+            elapsed_sec=used,
+            recent_wave_turns=b.recent_markers,
+            clash_observations=b.clash_observations,
+            deadline_reached=False,
+            stalled=False,
+        )
+
+    left, right = report(original, 1400, 396), report(fresh, 1600, 76)
+    if fault == "different_amount":
+        right["hard_limit_remaining_sec"] = 1750
+    assert continues_after_event(left, right) is (fault == "ok")
+    if ok:
+        fresh.observe(wave, "8", 1640)
+        assert fresh.started == 1120 and fresh.advances == 1
+        right.pop("unreadable_event_submit")
+        assert not continues_after_event(left, right)

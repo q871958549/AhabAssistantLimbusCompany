@@ -259,3 +259,175 @@ def test_moving_boss_requires_health_and_title_to_move_together(fault):
     if fault == "portrait":
         fresh[1264:1404, 725:855] = 0
     assert matches_six(old, fresh) == (fault == "movement")
+
+
+def test_fourteenth_open_map_never_enters_the_save_menu(monkeypatch, tmp_path):
+    from scripts.ops import mirror_boss_map as boss
+
+    calls = []
+    monkeypatch.setattr(boss, "verify", lambda *args: calls.append(args))
+    monkeypatch.setattr(recovery, "check_save", lambda *a, **kw: pytest.fail("menu input"))
+    live = dict(scene="mirror_map", floor_hint=14, ocr_items=[dict(text="正在探索第14层")])
+    assert recovery.verify_in_place_menu(tmp_path, tmp_path, dict(floor=14), live, read_resources=None, display=":2")
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("fault", ["ok", "menu", "starlight", "floor", "wrong", "hidden", "popup", "weak", "different"])
+def test_fourteen_requires_the_exact_map_header_not_a_keyword(fault):
+    from scripts.ops import mirror_boss_map as m
+
+    items = [
+        dict(text=t, cx=x, cy=y, score=z)
+        for t, x, y, z in [
+            ("正在探索第14层", 294, 210, 0.99),
+            ("永劫的咖锁", 157, 269, 0.842),
+            ("521", 2083, 94, 0.999),
+            ("970", 2255, 93, 0.999),
+        ]
+    ]
+    if fault == "starlight":
+        items[2]["text"] = "520"
+    if fault == "floor":
+        items[0]["text"] = "正在探索第15层"
+    if fault == "menu":
+        items.append(dict(text="探索状态", cx=1750, cy=204, score=0.99))
+    if fault == "popup":
+        items.append(dict(text="是否放弃", cx=1150, cy=640, score=0.99))
+    if fault == "wrong":
+        items[1]["text"] = "永劫"
+    if fault == "hidden":
+        items.pop(1)
+    if fault == "weak":
+        items[1]["score"] = 0.56
+    if fault == "different":
+        items[1]["text"] = "去海边激蟹"
+    sc = dict(scene="mirror_map", floor_hint=14, image_size=[2560, 1440], ocr_items=items)
+    if fault == "ok":
+        m._fields(sc, 521, 970, floor=14)
+    else:
+        with pytest.raises(recovery.RecoveryDenied):
+            m._fields(sc, 521, 970, floor=14)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "ok",
+        "stop",
+        "wrong",
+        "changed",
+        "busy",
+        "owner",
+        "moved",
+        "later",
+        "unfixed",
+        "already",
+        "time",
+        "no_menu",
+        "manual",
+        "failed",
+    ],
+)
+def test_only_one_repaired_map_recheck_is_issued_after_no_input(monkeypatch, tmp_path, fault):
+    from scripts.ops import daily_schedule, inspect_screen
+    from scripts.ops import mirror_boss_map as boss
+    from scripts.ops import mirror_input_guard as guard
+    from scripts.ops import mirror_loop as loop
+    from scripts.ops import mirror_repair as repair
+
+    src = tmp_path / "run_20261230_203044"
+    denied = tmp_path / "run_20261231_000508"
+    old = "1" * 40
+    reason = "无法核实同一困难镜牢存档"
+    state = dict(
+        phase="STALLED",
+        run_dir=str(denied),
+        previous_issue="recovery_denied:F0",
+        infra_strikes=2,
+        commit_at_launch=old,
+        wait_reason=reason,
+    )
+    if fault == "stop":
+        state["user_stop"] = True
+    if fault == "wrong":
+        state["infra_strikes"] = 3
+    if fault == "manual":
+        state["request_id"] = "operator"
+    write_json(src / "cycle_summary.json", dict(outcome="timeout", max_floor=14, battle_events=[]))
+    write_json(src / "cycle_review.json", dict(run=src.name, outcome="timeout"))
+    write_json(
+        src / "review-case.json",
+        dict(
+            run=src.name,
+            issue="timeout:F14",
+            max_floor=14,
+            expected="STARTING",
+            resume_checked=True,
+            commit=old,
+            prior_strikes=0,
+            battles=[],
+        ),
+    )
+    write_json(
+        denied / "cycle_summary.json",
+        dict(mode="endless_15f", team=3, timestamp="x", outcome="recovery_denied", error_detail=reason),
+    )
+    write_json(
+        denied / "review-case.json",
+        dict(
+            run=denied.name,
+            issue=state["previous_issue"],
+            detail=reason,
+            expected="STALLED",
+            previous_issue="timeout:F14",
+            commit=old,
+            prior_strikes=1,
+        ),
+    )
+    if fault == "already":
+        (denied / "recovery.json").touch()
+    monkeypatch.setattr(loop, "LOOP_DIR", tmp_path)
+    monkeypatch.setattr(loop, "STATE_PATH", tmp_path / "state.json")
+    loop.save_state(state)
+    monkeypatch.setattr(loop, "log", lambda _: None)
+    monkeypatch.setattr(loop.review, "replay_case", lambda x: True)
+    monkeypatch.setattr(loop, "_runner_slot_available", lambda: True)
+    monkeypatch.setattr(loop, "_farm_unit_active", lambda: False)
+    monkeypatch.setattr(loop, "game_in_loop_scope", lambda g: g == [99])
+    monkeypatch.setattr(loop.wd, "scan_procs", lambda: ([22] if fault == "busy" else [], [99]))
+    monkeypatch.setattr(inspect_screen, "_managed_probe_display", lambda: ":2")
+    monkeypatch.setattr(daily_schedule, "RUNNER", tmp_path / "run.lock")
+    monkeypatch.setattr(guard, "idle", lambda d: fault != "owner")
+    monkeypatch.setattr(repair, "_files", lambda *a: [src, denied])
+    monkeypatch.setattr(boss, "_route_fix", lambda *a: None if fault == "unfixed" else "2" * 40)
+    monkeypatch.setattr(recovery, "checkpoint", lambda *a: dict(source=src.name, floor=14, attempt=1))
+    monkeypatch.setattr(recovery, "inspect_screen", lambda **kw: ({}, int(fault == "no_menu")))
+
+    def verify(*a, refused):
+        assert refused == denied
+        if fault == "changed":
+            loop.save_state(dict(state, phase="PAUSED"))
+        if fault == "later":
+            monkeypatch.setattr(repair, "_files", lambda *a: [src, denied, tmp_path / "another"])
+        if fault == "time":
+            raise recovery.RecoveryDenied("expired")
+        return fault != "moved"
+
+    monkeypatch.setattr(boss, "verify", verify)
+    launched = []
+
+    def launch(s):
+        if fault == "failed":
+            return False
+        launched.append(s["recover_from"])
+        s.update(phase="RUNNING", run_dir=str(tmp_path / "run_20261231_002000"))
+        return True
+
+    monkeypatch.setattr(loop, "_launch_runner", launch)
+    assert boss.retry_map(loop, state, [99]) is (fault == "ok")
+    if fault == "ok":
+        assert launched == [str(src)] and not boss.retry_map(loop, state, [99])
+        assert state["local_recovery"]["result"] == "requested" and state["local_recovery"]["attempt"] == 1
+    else:
+        assert not launched and "recover_from" not in state
+    assert state["infra_strikes"] == (3 if fault == "wrong" else 2)
