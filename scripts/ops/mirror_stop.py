@@ -118,6 +118,10 @@ def follows(marker, proof):
 
 def after_playback(info, initial, display, source):
     """The next controller can arrive mid-animation. Wait only while the pause icon proves playback."""
+    if info.get("mode") == "farm_hard" and info.get("floor") == 5 and info.get("team") == 2:
+        from scripts.ops.mirror_dusk import landing
+
+        return landing(source, info, initial, display)
     import cv2
     import numpy as np
 

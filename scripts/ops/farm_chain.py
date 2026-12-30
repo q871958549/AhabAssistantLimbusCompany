@@ -608,6 +608,10 @@ def follow(run_dir, stamp):
             elif summary.get("outcome") in recovery.INTERRUPTED and still_authorized(stamp) and loop._runner_slot_available():
                 screen, rc = _inspect_game()
                 try:
+                    if not rc and info.get("floor") == 5 and info.get("team") == 2:
+                        from scripts.ops.mirror_dusk import landing
+
+                        screen = landing(run_dir, info, screen, managed_display.active())
                     ready = not rc and (recovery.pending_event_ready(info, managed_display.required(), initial=screen)
                                         if info.get("event_stop") else
                                         recovery.pending_farm_extension(run_dir, info, screen)
