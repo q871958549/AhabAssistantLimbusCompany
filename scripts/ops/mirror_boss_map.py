@@ -8,25 +8,61 @@ from scripts.ops.mirror_decisions import compact_decisions
 from scripts.ops.mirror_state import read_json
 from scripts.ops.mirror_teams import push_matches
 
+ENTRANCE_DENIED = "无法核实同一困难镜牢存档"
+MAP_DENIED = "未核实原局高层首领路线、余额或队伍"
+
 
 def _require(ok):
     if not ok:
-        raise recovery.RecoveryDenied("未核实原局高层首领路线、余额或队伍")
+        raise recovery.RecoveryDenied(MAP_DENIED)
+
+
+def _refusal(path, reason):
+    if not path or path.is_symlink():
+        return False
+    files = {"cycle_summary.json", "cycle_review.json", "review-case.json"}
+    entries = list(path.iterdir())
+    if any(p.is_symlink() or not p.is_file() for p in entries):
+        return False
+    names = {p.name for p in entries}
+    if reason == MAP_DENIED:
+        if names != files | {"recover_boss_map_1.png"}:
+            return False
+    elif not names <= files:
+        return False
+    stop = read_json(path / "cycle_summary.json")
+    return (set(stop) == {"mode", "team", "timestamp", "outcome", "error_detail"}
+            and stop["team"] == 3 and stop["mode"] == "endless_15f" and stop["outcome"] == "recovery_denied"
+            and stop["error_detail"] == reason)
+
+
+def _chain(source, prior):
+    """At most one entrance refusal followed by one first-frame refusal. Neither sent input."""
+    if prior == source:
+        return [source]
+    if not prior or prior.is_symlink():
+        return []
+    before = recovery._previous_run(prior)
+    if before == source:
+        return [source, prior] if _refusal(prior, ENTRANCE_DENIED) else []
+    if (not _refusal(before, ENTRANCE_DENIED) or recovery._previous_run(before) != source
+            or not _refusal(prior, MAP_DENIED)):
+        return []
+    shot = (prior / "recover_boss_map_1.png").stat().st_mtime_ns
+    if (before / "cycle_summary.json").stat().st_mtime_ns <= shot <= (prior / "cycle_summary.json").stat().st_mtime_ns:
+        return [source, before, prior]
+    return []
 
 
 def _adjacent(source, out_dir, *, refused=None):
-    prior = refused if refused is not None else recovery._previous_run(out_dir)
-    if prior == source:
-        return True
-    # One earlier build could reject this map as an entrance, before any game input.
-    if (not prior or prior.is_symlink() or recovery._previous_run(prior) != source
-            or any(p.is_symlink() or p.name not in {"cycle_summary.json", "cycle_review.json", "review-case.json"}
-                   for p in prior.iterdir())):
-        return False
-    stop = read_json(prior / "cycle_summary.json")
-    return (set(stop) == {"mode", "team", "timestamp", "outcome", "error_detail"}
-            and stop["team"] == 3 and stop["mode"] == "endless_15f" and stop["outcome"] == "recovery_denied"
-            and stop["error_detail"] == "无法核实同一困难镜牢存档")
+    return bool(_chain(source, refused if refused is not None else recovery._previous_run(out_dir)))
+
+
+def _latest(source, denied):
+    from scripts.ops import mirror_repair
+
+    chain = _chain(source, denied)
+    return bool(chain) and mirror_repair._files(source, True)[-len(chain):] == chain
 
 
 def _fields(screen, stars, coins, *, floor=15):
@@ -61,7 +97,7 @@ def _counters(path, stars, coins):
             _require(len(items) == 1 and items[0]["text"] == str(expected) and .98 <= items[0]["score"] <= 1)
 
 
-def _match(reference, current):
+def _match(reference, current, *, floor=15):
     import cv2
 
     _require(current is not None and current.shape == reference.shape == (1440, 2560))
@@ -71,6 +107,13 @@ def _match(reference, current):
     regions.extend((x-43, 1270, x+43, 1360) for x in range(430, 2200, 155))
     for x, y, right, bottom in regions:
         a, b = (im[y:bottom, x:right] for im in (reference, current))
+        if floor == 14 and (x, y) == (80, 240):
+            # The F14 heading glows. Compare its strokes after removing the local background.
+            a, b = (crop.astype("float32") for crop in (a, b))
+            a, b = (crop - cv2.GaussianBlur(crop, (15, 15), 3) for crop in (a, b))
+            _require(min(a.std(), b.std()) >= 5 and cv2.matchTemplate(b, a, cv2.TM_CCOEFF_NORMED)[0, 0] >= .99
+                     and cv2.absdiff(a/a.std(), b/b.std()).mean() < .1)
+            continue
         _require(a.std() >= 10 and cv2.absdiff(a, b).mean() < 8
                  and cv2.matchTemplate(b, a, cv2.TM_CCOEFF_NORMED)[0, 0] >= .98)
 
@@ -119,16 +162,19 @@ def verify(source, out_dir, info, initial, display, *, refused=None):
 
     def owner():
         if refused is not None:
-            from scripts.ops import mirror_repair
-            _require(mirror_repair._files(source,True)[-2:] == [source,refused])
+            _require(_latest(source, refused))
         _require(recovery.managed_display.matches(display) and recovery.current_game_start() == game
+                 and chain == _chain(source, prior)
                  and _adjacent(source, out_dir, refused=refused) and saved == read_json(source / "cycle_summary.json")
                  and beat == read_json(source / "last_progress.json") == read_json(source.parent.parent / "latest_progress.json")
                  and info == recovery.checkpoint(source, "endless_15f", 3, "full_3")
                  and 0 <= time.time() - info["interrupted_at"] <= 7200)
 
     try:
+        prior = refused if refused is not None else recovery._previous_run(out_dir)
+        chain = _chain(source, prior)
         _require(game and recovery._late_playback(info) and floor in (14, 15) and info["team"] == 3
+                 and (len(chain) < 3 or floor == 14)
                  and info["source"] == source.name and info["modules_before"] >= 20
                  and (floor == 14 or (info["confirmed_pack"] == "去海边激蟹" and info["last_wave_turn"][:2] == [1,1]))
                  and (refused is not None or source.parent == out_dir.parent) and not source.is_symlink() and not out_dir.is_symlink()
@@ -159,6 +205,14 @@ def verify(source, out_dir, info, initial, display, *, refused=None):
         _counters(reference, stars, coins)
         old = cv2.imread(str(reference), cv2.IMREAD_GRAYSCALE)
         _require(old is not None)
+        if len(chain) == 3:
+            rejected = prior / "recover_boss_map_1.png"
+            snapshot, rc = recovery.inspect_screen(image_path=rejected, no_save=True, quiet=False)
+            _require(not rc and snapshot.get("source") == "offline_image")
+            _fields(snapshot, stars, coins, floor=floor)
+            _title_check(rejected)
+            _counters(rejected, stars, coins)
+            _match(old, cv2.imread(str(rejected), cv2.IMREAD_GRAYSCALE), floor=floor)
 
         def live(screen):
             recovery.check_screen(screen)
@@ -178,7 +232,7 @@ def verify(source, out_dir, info, initial, display, *, refused=None):
                 _title_check(path)
             _counters(path, stars, coins)
             current = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
-            _match(old, current)
+            _match(old, current, floor=floor)
             _require(previous is None or not np.array_equal(previous, current))
             previous = current
         owner()
@@ -191,20 +245,36 @@ def verify(source, out_dir, info, initial, display, *, refused=None):
 
 
 def _reviewed_pair(loop, state, source, denied):
-    """Only the immediately adjacent no-input refusal may be rechecked after repair."""
+    """Bind each preflight rejection to the corresponding coordinator decision and original run."""
     from scripts.ops.mirror_review import replay_case
 
-    failure = read_json(denied / "review-case.json")
+    chain = _chain(source, denied)
+    if len(chain) not in (2, 3):
+        return False
+    failure = read_json(chain[1] / "review-case.json")
     first = read_json(source / "review-case.json")
     saved = read_json(source / "cycle_summary.json")
     report = read_json(source / "cycle_review.json")
+    last = failure
+    if len(chain) == 3:
+        last = read_json(denied / "review-case.json")
+        review = read_json(denied / "cycle_review.json")
+        if not (last["expected"] == "STALLED" and last["detail"] == MAP_DENIED
+                and last["issue"] == last["previous_issue"] == failure["issue"]
+                and last["prior_strikes"] == 2 and failure["prior_strikes"] == 1
+                and last["commit"] != failure["commit"] and replay_case(last)
+                and review["outcome"] == "recovery_denied" and review["team"] == 3 and review["run"] == denied.name
+                and state.get("local_recovery") == dict(
+                    source=source.name, target=denied.name, kind="boss_map", floor=14, attempt=1,
+                    previous=failure["commit"], verified_version=last["commit"], result="requested")):
+            return False
     return (
         failure.get("expected") == "STALLED"
-        and failure.get("run") == denied.name
+        and failure.get("run") == chain[1].name and last["run"] == denied.name
         and failure["issue"] == state["previous_issue"] == "recovery_denied:F0"
-        and failure["detail"] == state["wait_reason"] == "无法核实同一困难镜牢存档"
+        and failure["detail"] == ENTRANCE_DENIED and last["detail"] == state["wait_reason"]
         and failure["previous_issue"] == first["issue"] == "timeout:F14"
-        and failure["commit"] == state["commit_at_launch"] == first["commit"]
+        and failure["commit"] == first["commit"] and last["commit"] == state["commit_at_launch"]
         and first["expected"] == "STARTING"
         and first["resume_checked"] is True
         and first["run"] == source.name
@@ -214,7 +284,7 @@ def _reviewed_pair(loop, state, source, denied):
         and report["outcome"] == saved["outcome"] == "timeout"
         and not any((source / name).is_symlink() for name in ("review-case.json", "cycle_review.json"))
         and failure["prior_strikes"] == first["prior_strikes"] + 1
-        and state["infra_strikes"] == failure["prior_strikes"] + 1
+        and state["infra_strikes"] == last["prior_strikes"] + 1
         and replay_case(first)
         and replay_case(failure)
         and _adjacent(source, None, refused=denied)
@@ -252,7 +322,7 @@ def retry_map(loop, state, games):
     from pathlib import Path
     from tempfile import TemporaryDirectory
 
-    from scripts.ops import daily_schedule, mirror_input_guard, mirror_repair
+    from scripts.ops import daily_schedule, mirror_input_guard
     from scripts.ops.inspect_screen import _managed_probe_display
 
     try:
@@ -260,7 +330,7 @@ def retry_map(loop, state, games):
         if (
             state.get("phase") != "STALLED"
             or state.get("previous_issue") != "recovery_denied:F0"
-            or state.get("wait_reason") != "无法核实同一困难镜牢存档"
+            or state.get("wait_reason") not in (ENTRANCE_DENIED, MAP_DENIED)
             or denied.parent != loop.LOOP_DIR
             or not re.fullmatch(r"run_\d{8}_\d{6}", denied.name)
             or len(games) != 1
@@ -281,6 +351,8 @@ def retry_map(loop, state, games):
         ):
             return False
         source = recovery._previous_run(denied)
+        if source and state["wait_reason"] == MAP_DENIED:
+            source = recovery._previous_run(source)
         if not source or source.is_symlink() or not _reviewed_pair(loop, state, source, denied):
             return False
         version = _route_fix(loop, state["commit_at_launch"])
@@ -296,7 +368,7 @@ def retry_map(loop, state, games):
                 and _managed_probe_display() == display
                 and not loop._farm_unit_active()
                 and loop._runner_slot_available()
-                and mirror_repair._files(source, True)[-2:] == [source, denied]
+                and _latest(source, denied)
             )
 
         if not owned():

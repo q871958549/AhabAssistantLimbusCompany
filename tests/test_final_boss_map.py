@@ -309,10 +309,35 @@ def test_fourteen_requires_the_exact_map_header_not_a_keyword(fault):
             m._fields(sc, 521, 970, floor=14)
 
 
+def test_f14_glowing_title_requires_identical_lettering_and_unchanged_team():
+    from scripts.ops import mirror_boss_map as boss
+
+    a = np.random.default_rng(42).integers(18, 108, (1440, 2560), dtype=np.uint8)
+    b = a.copy()
+    roi = b[240:292, 80:278]
+    roi[:] = roi * 2 + 17
+    boss._match(a, b, floor=14)
+    with pytest.raises(recovery.RecoveryDenied):
+        boss._match(a, b, floor=15)
+    for region in (roi[:, 50:65], b[1270:1360, 387:473], roi):
+        old = region.copy()
+        region[:] = 120
+        with pytest.raises(recovery.RecoveryDenied):
+            boss._match(a, b, floor=14)
+        region[:] = old
+
+
 @pytest.mark.parametrize(
     "fault",
     [
         "ok",
+        "light",
+        "mismatch",
+        "receipt",
+        "second",
+        "wrong_source",
+        "stale_frame",
+        "same_version",
         "stop",
         "wrong",
         "changed",
@@ -386,6 +411,33 @@ def test_only_one_repaired_map_recheck_is_issued_after_no_input(monkeypatch, tmp
     )
     if fault == "already":
         (denied / "recovery.json").touch()
+    chain = [src, denied]
+    if fault in ("light", "mismatch", "receipt", "second", "wrong_source", "stale_frame", "same_version"):
+        denied = tmp_path / "run_20261231_001734"
+        chain.append(denied)
+        version = old if fault == "same_version" else "3" * 40
+        reason = "未核实原局高层首领路线、余额或队伍"
+        state.update(run_dir=str(denied), wait_reason=reason, commit_at_launch=version, infra_strikes=3,
+                     local_recovery=dict(source="another" if fault == "wrong_source" else src.name,
+                                         target=denied.name, kind="boss_map", floor=14, attempt=1,
+                                         previous=old, verified_version=version, result="requested"))
+        shot = denied / "recover_boss_map_1.png"
+        denied.mkdir()
+        shot.touch()
+        if fault == "stale_frame":
+            os.utime(shot, (1, 1))
+        if fault in ("second", "receipt"):
+            (denied / ("recover_boss_map_2.png" if fault == "second" else "recovery.json")).touch()
+        write_json(denied / "cycle_summary.json", dict(mode="endless_15f", team=3, timestamp="x",
+                   outcome="recovery_denied", error_detail=reason))
+        write_json(denied / "cycle_review.json", dict(run=denied.name, outcome="recovery_denied", team=3))
+        write_json(denied / "review-case.json", dict(
+            run=denied.name, issue=state["previous_issue"], detail=reason, expected="STALLED",
+            previous_issue="timeout:F14" if fault=="mismatch" else state["previous_issue"],
+            commit=version, prior_strikes=2))
+        if fault == "light":
+            assert boss._adjacent(src, tmp_path / "run_20261231_002000")
+    strikes = state["infra_strikes"]
     monkeypatch.setattr(loop, "LOOP_DIR", tmp_path)
     monkeypatch.setattr(loop, "STATE_PATH", tmp_path / "state.json")
     loop.save_state(state)
@@ -398,7 +450,7 @@ def test_only_one_repaired_map_recheck_is_issued_after_no_input(monkeypatch, tmp
     monkeypatch.setattr(inspect_screen, "_managed_probe_display", lambda: ":2")
     monkeypatch.setattr(daily_schedule, "RUNNER", tmp_path / "run.lock")
     monkeypatch.setattr(guard, "idle", lambda d: fault != "owner")
-    monkeypatch.setattr(repair, "_files", lambda *a: [src, denied])
+    monkeypatch.setattr(repair, "_files", lambda *a: chain)
     monkeypatch.setattr(boss, "_route_fix", lambda *a: None if fault == "unfixed" else "2" * 40)
     monkeypatch.setattr(recovery, "checkpoint", lambda *a: dict(source=src.name, floor=14, attempt=1))
     monkeypatch.setattr(recovery, "inspect_screen", lambda **kw: ({}, int(fault == "no_menu")))
@@ -424,10 +476,10 @@ def test_only_one_repaired_map_recheck_is_issued_after_no_input(monkeypatch, tmp
         return True
 
     monkeypatch.setattr(loop, "_launch_runner", launch)
-    assert boss.retry_map(loop, state, [99]) is (fault == "ok")
-    if fault == "ok":
+    assert boss.retry_map(loop, state, [99]) is (fault in ("ok", "light"))
+    if fault in ("ok", "light"):
         assert launched == [str(src)] and not boss.retry_map(loop, state, [99])
         assert state["local_recovery"]["result"] == "requested" and state["local_recovery"]["attempt"] == 1
     else:
         assert not launched and "recover_from" not in state
-    assert state["infra_strikes"] == (3 if fault == "wrong" else 2)
+    assert state["infra_strikes"] == strikes
