@@ -99,3 +99,83 @@ def test_late_reward_replaces_poster_before_the_close_click():
     assert login.dismiss_attendance(_image(), _offer(), lambda: (_image(), _offer()), lambda *p: calls.append(p),
                                     sent, lambda: True) == "close"
     assert calls == [(1310, 944), (2314, 327)]
+
+
+@pytest.mark.parametrize(
+    "issue",
+    [
+        "ok",
+        "not_farm",
+        "same_day",
+        "stale",
+        "newer",
+        "later_game",
+        "modal",
+        "missing",
+        "settled",
+        "wrong_day",
+        "wrong_run",
+        "other",
+        "symlink",
+        "unchanged_day",
+        "defeat",
+    ],
+)
+def test_rollover_closes_only_an_archived_farm_poster(monkeypatch, tmp_path, issue):
+    import os
+    from datetime import datetime, timezone
+
+    from scripts.ops import daily_schedule as daily
+    from scripts.ops.mirror_state import write_json
+
+    run = tmp_path / "farm_20261231_044010"
+    after = 1798670429
+    state = dict(phase="PAUSED", paused_phase="WAIT_RESOURCES", wait_reason="星芒不足转困五: 未确认拥有至少 1100 星芒")
+    beat = dict(started_at=1798663224, last_progress_at=1798664630, floor=4, scene="reward_card", modules_before=46)
+    summary = dict(
+        mode="farm_hard",
+        outcome="timeout",
+        team=1,
+        formation_number=3,
+        starlight_preset="value",
+        entry_starlight=922,
+        modules_before=46,
+        modules_after=46,
+        max_floor=4,
+        interrupted_at=after - 4,
+        battle_events=[dict(floor=4, exit_scene="reward_card", stalled=False)],
+    )
+    game = 1798654042
+    day = daily.daily_refill.game_day(datetime.fromtimestamp(after, timezone.utc))
+    if issue == "not_farm":
+        state["phase"] = "WAIT_RESOURCES"
+    if issue == "same_day":
+        beat["started_at"] = 1798664601
+    if issue == "stale":
+        after += 8000
+    if issue == "newer":
+        (tmp_path / "farm_20261231_070000").mkdir()
+    if issue == "later_game":
+        game = 1798664655
+    if issue == "settled":
+        summary["modules_after"] = 41
+    if issue == "wrong_day":
+        day = "2027-01-01"
+    if issue == "other":
+        state["wait_reason"] = "用户暂停"
+    if issue == "unchanged_day":
+        beat["last_progress_at"] = 1798663260
+    if issue == "defeat":
+        summary["battle_events"][0]["exit_scene"] = "defeat"
+    write_json(run / "cycle_summary.json", summary)
+    write_json(run / "last_progress.json", beat)
+    write_json(tmp_path / "latest_progress.json", dict(beat, floor=5) if issue == "wrong_run" else beat)
+    if issue != "missing":
+        _image().save(run / "lobby_after.png")
+        os.utime(run / "lobby_after.png", (1798670429,) * 2)
+    if issue == "symlink":
+        (run / "lobby_after.png").rename(tmp_path / "image.png")
+        (run / "lobby_after.png").symlink_to(tmp_path / "image.png")
+    monkeypatch.setattr(daily, "OPS", tmp_path)
+    monkeypatch.setattr(login, "ocr_pairs", lambda o, f: _award() if issue == "modal" else _offer())
+    assert daily.rollover_farm(state, game, day, after) == (run if issue == "ok" else None)

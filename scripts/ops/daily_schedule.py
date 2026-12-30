@@ -194,16 +194,66 @@ def _close_poster(display, x, y):
     return auto.mouse_click_settled(x, y, isolated=display, expires=time.monotonic() + 1.5)
 
 
+def rollover_farm(state, game, day, now):
+    """Bind a real lobby return at reset to a still-unpaid farm. Never infer a clear."""
+    from datetime import datetime, timezone
+
+    from PIL import Image
+
+    from module.ocr import ocr
+    from scripts.ops import relaunch_and_login as login
+
+    if (state.get("phase") != "PAUSED" or state.get("paused_phase") != "WAIT_RESOURCES"
+            or not str(state.get("wait_reason")).startswith("星芒不足转困五")
+            or any(state.get(k) for k in ("user_stop", "stop", "pause_requested", "stop_reason",
+                                          "request_id", "dispatch_id", "accepted_at", "recover_from"))):
+        return None
+    run = max((d for d in OPS.glob("farm_????????_??????") if d.is_dir()), default=None)
+    if not run or run.is_symlink():
+        return None
+    poster = run / "lobby_after.png"
+    try:
+        files = (poster, run/"cycle_summary.json", run/"last_progress.json", OPS/"latest_progress.json")
+        if any(f.is_symlink() or not f.is_file() for f in files):
+            return None
+        summary, beat, current = (read_json(f) for f in files[1:])
+        last = summary["battle_events"][-1]
+        def date_at(t):
+            return daily_refill.game_day(datetime.fromtimestamp(t,timezone.utc))
+        if (not game or beat != current or summary["mode"] != "farm_hard" or summary["outcome"] != "timeout"
+                or summary["starlight_preset"] != "value" or summary["entry_starlight"] < 30
+                or (summary["team"],summary["formation_number"]) not in ((1,3),(2,2))
+                or not 1 <= last["floor"] == summary["max_floor"] == beat["floor"] <= 5
+                or not last["exit_scene"] == beat["scene"] == "reward_card" or last["stalled"] is not False
+                or not 20 <= summary["modules_before"] == beat["modules_before"] == summary["modules_after"]
+                or any(summary.get(k) is not None for k in ("modules_consumed","starlight_after"))
+                or not game <= beat["started_at"] <= beat["last_progress_at"] <= summary["interrupted_at"]
+                <= poster.stat().st_mtime <= now <= summary["interrupted_at"] + 7200
+                or date_at(beat["started_at"]) == day or date_at(beat["last_progress_at"]) != day
+                or date_at(now) != day or date_at(summary["interrupted_at"]) != day):
+            return None
+        with Image.open(poster) as image:
+            if login._attendance_target(image, login.ocr_pairs(ocr, image)) == ("close",2314,327):
+                return run
+    except (KeyError, IndexError, AttributeError, TypeError, ValueError, OSError, OverflowError):
+        return None
+    return None
+
+
 def _attendance_after_clear(plan, display, games, live):
-    """Close only the known poster over a verified same-process clear. No reward or make-up input."""
+    """Close a verified same-process lobby poster. No reward or make-up input."""
     from scripts.ops import mirror_credit, mirror_input_guard, mirror_recovery
     from scripts.ops import mirror_loop as loop
     from scripts.ops import relaunch_and_login as login
     from scripts.ops.inspect_screen import collect_processes
 
     state = loop.load_state()
-    run = Path(state.get("run_dir") or "")
-    if (state.get("phase") != "WAIT_RESOURCES" or run.parent != loop.LOOP_DIR or run.is_symlink()
+    game = mirror_recovery.current_game_start()
+    farm = rollover_farm(state, game, plan.day, time.time())
+    if farm and loop._run([*loop.GIT,"diff","--quiet","HEAD","--","scripts/ops/daily_schedule.py"],timeout=10).returncode:
+        return False
+    run = farm or Path(state.get("run_dir") or "")
+    if ((not farm and (state.get("phase") != "WAIT_RESOURCES" or run.parent != loop.LOOP_DIR)) or run.is_symlink()
             or any(state.get(k) for k in ("request_id", "dispatch_id", "accepted_at", "user_stop",
                                           "stop", "pause_requested", "recover_from", "analyst_dispatched_at"))
             or plan.data.get("poster_close") == run.name or plan.status() != "pending"
@@ -212,9 +262,8 @@ def _attendance_after_clear(plan, display, games, live):
             or live.get("processes", {}).get("ops_runners") or not managed_display.enabled()
             or not any(t.get("text") == "圣诞签到活动" for t in live.get("ocr_items", []))):
         return False
-    game = mirror_recovery.current_game_start()
     summary = read_json(run / "cycle_summary.json")
-    if not game or not mirror_credit.confirmed_push_clear(run, summary, game):
+    if not game or (not farm and not mirror_credit.confirmed_push_clear(run, summary, game)):
         return False
 
     def same_game():

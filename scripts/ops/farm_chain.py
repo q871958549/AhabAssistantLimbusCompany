@@ -544,6 +544,12 @@ def follow(run_dir, stamp):
         # A verified loss also leads to a new run. Never convert stamina
         # separately while a prior day's EXP or Thread debit needs reconciling.
         fresh = "--recover-from" not in resume_args
+        if (not fresh and summary.get("outcome") == "timeout" and daily_schedule.enabled()
+                and daily_schedule.DailyPlan().status() == "pending"
+                and daily_schedule.rollover_farm(loop.load_state(), recovery.current_game_start(), game_day(), time.time()) == run_dir):
+            if not _wait_for_daily(stamp) or read_json(run_dir/"cycle_summary.json") != original:
+                _emit("换日后未核实日常完成或原存档，保留现场")
+                return 0
         with (loop.LOOP_DIR / "loop.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             if not fresh and info.get("repair"):
