@@ -295,6 +295,38 @@ def same_seven(ref, live):
     return True
 
 
+def verified_outer_seven(frame):
+    """Resolve ambiguous grayscale posts only with the two gold edges and all seven HP/SP pairs."""
+    from module.expert import extreme_battle as battle
+
+    if (
+        frame is None
+        or frame.shape != (1440, 2560, 3)
+        or battle._fielded_layout(frame) is not None
+        or not battle._outer_seven_posts(frame)
+        or not battle._outer_seven_posts(frame, two_slot_retry=True)
+    ):
+        return False
+    cols = battle.detect_battle_columns_bgr(frame)
+    return len(cols) == 7 and all(
+        col.get("is_portrait") is True and abs(col["cx"] - (720.125 + i * 162.125)) <= 1 for i, col in enumerate(cols)
+    )
+
+
+def roster_matches(roster, marker, beat, event, frame):
+    if roster == dict(attempt=1, wave=1, first_turn=1, first_visible=7, last_turn=marker[2], last_visible=7):
+        return True
+    # The ambiguous T3/T4 HUD kept the last complete roster at T2.
+    # Do not rewrite that sample or infer survival from the turn number.
+    return (
+        marker == [1, 1, 4]
+        and roster == dict(attempt=1, wave=1, first_turn=1, first_visible=7, last_turn=2, last_visible=7)
+        and beat.get("wave_rosters") == [roster]
+        and event.get("recent_wave_turns") == [[1, 1, n] for n in range(1, 5)]
+        and verified_outer_seven(frame)
+    )
+
+
 def labelled_board(frame, marker):
     from module.expert import extreme_battle as battle
     from module.expert.screen_state import detect_battle_detail_drawer_bgr, trial_status_layout
@@ -305,13 +337,18 @@ def labelled_board(frame, marker):
         and not trial_status_layout(frame)
         and not detect_battle_detail_drawer_bgr(frame)[0]
         and not battle._is_ego_wheel_open(frame)[0]
-        and battle._fielded_bar(frame) == (7, 7)
-        and battle._fielded_layout(frame) == [True] * 7
+        and (battle._fielded_layout(frame) == [True] * 7 or verified_outer_seven(frame))
         and battle._unlit_battle_gear(frame, 1.0) == (1830, 1096)
         and battle._wheel_board_visible(frame, 1.0)
         and battle._read_wave_turn(frame, 1.0) == ("1/1", str(marker[2]))
         and battle._read_turn_digits(frame[15:195, 15:235]) == str(marker[2])
     )
+
+
+def _heartbeat_ordered(progress, written, shot):
+    # In the F3 receipt, Linux mtime preceded the embedded wall clock by
+    # 0.652 ms. Both clocks must still precede the archival screenshot.
+    return progress - .001 <= written <= shot and progress <= shot
 
 
 def _labelled_stop(source, s, h, marker):
@@ -361,16 +398,13 @@ def _labelled_stop(source, s, h, marker):
     handoff = read_json(packet)
     stop = s["interrupted_at"]
     row = s["floor_decisions"][-1]
+    board = cv2.imread(str(shot))
     game = rc.current_game_start()
     if (
         not game
-        or not game
-        <= h["started_at"]
-        < h["last_progress_at"]
-        <= beat.stat().st_mtime
-        <= shot.stat().st_mtime
-        <= stop
-        <= report.stat().st_mtime
+        or not game <= h["started_at"] < h["last_progress_at"]
+        or not _heartbeat_ordered(h["last_progress_at"], beat.stat().st_mtime, shot.stat().st_mtime)
+        or not shot.stat().st_mtime <= stop <= report.stat().st_mtime
         or shot.name != f"stuck_oscillation_f3_{int(stop)}.jpg"
         or not 0 <= stop - shot.stat().st_mtime <= 2
         or read_json(report) != s
@@ -394,14 +428,14 @@ def _labelled_stop(source, s, h, marker):
         or event.get("interrupted_by")
         or not 0 < event["hard_limit_remaining_sec"] < 1800
         or abs(event["hard_limit_remaining_sec"] + event["elapsed_sec"] - 1800) > 6
-        or roster != dict(attempt=1, wave=1, first_turn=1, first_visible=7, last_turn=marker[2], last_visible=7)
+        or not roster_matches(roster, marker, h["battle"], event, board)
         or row["floor"] != 3
         or row["last_route"]["path"] != ["boss"]
         or row["last_route"]["enter_clicked"] is not True
         or row["last_route"]["map_alive"] != 12
         or mirror_decisions.compact_decisions(source)[-1] != row
         or not mirror_decisions._picked_title(row)
-        or not labelled_board(cv2.imread(str(shot)), marker)
+        or not labelled_board(board, marker)
     ):
         return None
     return dict(

@@ -181,3 +181,64 @@ def test_live_turn_evidence_is_required_in_both_processes(monkeypatch, tmp_path,
         assert len(calls) == 2 and info["verified_hud"] == ["WAVE 1/1", 4]
     else:
         assert "verified_hud" not in info
+
+
+@pytest.mark.parametrize("fault", ["ok", "four", "center", "bar", "missing", "wrong", "bonus", "gray", "slot"])
+def test_fox_requires_all_independent_portrait_and_post_checks(monkeypatch, fault):
+    from module.expert import extreme_battle as battle
+
+    f = np.zeros((1440, 2560, 3), np.uint8)
+    monkeypatch.setattr(battle, "_fielded_layout", lambda a: [True] * 4 if fault == "four" else None)
+    monkeypatch.setattr(
+        battle, "_outer_seven_posts", lambda a, two_slot_retry=False: fault != ("center" if two_slot_retry else "bar")
+    )
+    cols = [dict(cx=720.1 + i * 162.125, is_portrait=True) for i in range(7)]
+    if fault == "missing":
+        cols.pop()
+    if fault == "bonus":
+        cols[-1]["is_portrait"] = False
+    if fault == "wrong":
+        cols[-2]["cx"] += 85
+    if fault == "slot":
+        cols[2] = cols[1]
+    if fault == "gray":
+        f = f[:, :, 0]
+    monkeypatch.setattr(battle, "detect_battle_columns_bgr", lambda a: cols)
+    assert stage.verified_outer_seven(f) is (fault == "ok")
+
+
+@pytest.mark.parametrize(
+    "fault", ["ok", "wrong", "other", "conflict", "lag", "turn", "gap", "early", "lost", "changed"]
+)
+def test_fox_retains_the_old_observation_and_requires_a_current_board(monkeypatch, fault):
+    roster = dict(attempt=1, wave=1, first_turn=1, first_visible=7, last_turn=2, last_visible=7)
+    beat = dict(wave_rosters=[dict(roster)])
+    event = dict(recent_wave_turns=[[1, 1, n] for n in range(1, 5)])
+    marker = [1, 1, 4]
+    if fault == "wrong":
+        roster["last_visible"] = 6
+    if fault == "other":
+        marker[1] = 2
+    if fault == "conflict":
+        beat["wave_rosters"][0]["last_turn"] = 3
+    if fault == "lag":
+        roster["last_turn"] = 1
+    if fault == "turn":
+        marker[-1] = 5
+    if fault == "gap":
+        event["recent_wave_turns"].pop(2)
+    if fault == "early":
+        roster["first_visible"] = 5
+    if fault == "changed":
+        event["recent_wave_turns"][1][1] = 3
+    monkeypatch.setattr(stage, "verified_outer_seven", lambda f: fault != "lost")
+    assert stage.roster_matches(roster, marker, beat, event, object()) is (fault == "ok")
+    assert roster["last_turn"] in (1, 2)
+
+
+def test_heartbeat_mtime_rounding_never_moves_progress_past_the_capture():
+    assert stage._heartbeat_ordered(1798662594.2381752, 1798662594.2375236, 1798662772.0755808)
+    assert stage._heartbeat_ordered(100, 101, 103)
+    assert not stage._heartbeat_ordered(100, 99.998, 101)
+    assert not stage._heartbeat_ordered(100, 99.9995, 99.9999)
+    assert not stage._heartbeat_ordered(100, 101.01, 101)
