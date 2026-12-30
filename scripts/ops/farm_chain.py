@@ -552,6 +552,20 @@ def follow(run_dir, stamp):
                 return 0
         with (loop.LOOP_DIR / "loop.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
+            if (fresh and not plan and summary.get("outcome") == "exception:cannotOperateGameError"
+                    and summary.get("max_floor") == 0 and still_authorized(stamp)):
+                from scripts.ops import mirror_reset_receipt as reset
+
+                if summary.get("error_detail") == reset.MISSING:
+                    try:
+                        stars, modules = reset.return_to_farm(run_dir, original, stamp)
+                    except (recovery.RecoveryDenied, OSError, TypeError, ValueError, KeyError, IndexError) as exc:
+                        _emit(f"旧奖励不再领取，保留现场：{exc}")
+                        return 0
+                    _emit(f"周刷新旧奖励已核实，剩余 {modules} 模块、{stars} 星芒，不重领")
+                    # The interrupted farm ended on the other team. This
+                    # preflight collected a reward but never opened a run.
+                    plan = ("farm_hard", original["team"])
             if not fresh and info.get("repair"):
                 # The exclusive runner verifies both live frames and the single-use reservation.
                 if (not still_authorized(stamp) or not loop._runner_slot_available() or loop.wd.scan_procs()[0]
