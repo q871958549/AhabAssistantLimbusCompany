@@ -136,34 +136,10 @@ def repeated_stall(events: list[dict[str, Any]]) -> bool:
     )
 
 
-def _active_boss_node(mirror: Any) -> tuple | None:
-    """Use the actual entered boss node, never the selected pack alone."""
-    from scripts.ops.mirror_decisions import _boss_pack
-
-    floor = getattr(mirror, "floor", None)
-    if (type(floor) is not int or not 11 <= floor <= 15 or not getattr(mirror, "endless_mode", False)
-            or not getattr(mirror, "hard_mode", False)):
-        return None
-    ledger = getattr(getattr(mirror, "expert_advisor", None), "decision_ledger", None)
-    row = getattr(ledger, "floors", {}).get(floor)
-    if not isinstance(row, dict) or not (title := _boss_pack(row)):
-        return None
-    return floor, title, row["routes"][-1]
-
-
-def _same_event_return(heartbeat: Any, last_seq: int, old: tuple, node: tuple | None) -> bool:
-    """The controller went directly from this boss to one event and back."""
-    if not node or node[:2] != old[:2] or node[2] is not old[2] or heartbeat.progress_seq != last_seq + 2:
-        return False
-    last = list(getattr(heartbeat, "transitions", ()))[-2:]
-    return len(last) == 2 and all(
-        item.get("scene") == scene and item.get("seq") == last_seq + i and item.get("floor") == node[0]
-        for i, (item, scene) in enumerate(zip(last, ("extreme_battle", "event")), 1)
-    )
-
-
-def watch_battles(mirror: Any, events: list[dict[str, Any]], *, on_record=None, retry_remaining=None) -> None:
+def watch_battles(mirror: Any, events: list[dict[str, Any]], *, on_record=None, retry_remaining=None,
+                  resumed_node=None) -> None:
     """Count one dispatch including any fallback as a single battle."""
+    from scripts.ops.mirror_endurance import active_boss_node, same_event_return
     from tasks.mirror.hollow_farm import TrialStopped
 
     fight = mirror._fight
@@ -187,12 +163,17 @@ def watch_battles(mirror: Any, events: list[dict[str, Any]], *, on_record=None, 
             mirror._consecutive_battle_stalls = 0
         mirror._battle_budget = budget
         heartbeat = mirror.progress_heartbeat
-        node = _active_boss_node(mirror)
+        # A fresh decision ledger contains no copy of a boss node entered
+        # in the prior runner. Keep that identity only on an unbroken chain.
+        restored = resumed_node if (not events and retry_remaining is not None) or unfinished_boss else None
+        node = active_boss_node(mirror, restored)
         if unfinished_boss:
             prior, ended, seq, old = unfinished_boss
             unfinished_boss = None
-            if _same_event_return(heartbeat, seq, old, node):
+            if same_event_return(heartbeat, seq, old, node):
                 budget.expect_event_return(prior, ended)
+            elif node is restored:
+                node = None
         if interrupted_fight:
             floor, seq, previous = interrupted_fight
             interrupted_fight = None
@@ -254,6 +235,8 @@ def watch_battles(mirror: Any, events: list[dict[str, Any]], *, on_record=None, 
         opening = trial.opening_for(budget) if trial else None
         interruption = "hollow_unverified" if isinstance(dispatch_error, TrialStopped) else "cycle_timeout"
         ended = time.time()
+        if node is resumed_node and events and not budget.after_battle_event:
+            node = None
         if node and not (stalled or confirmed or defeat or dispatch_error or settlement_pending):
             unfinished_boss = budget, ended, heartbeat.progress_seq, node
         events.append({
@@ -1769,9 +1752,12 @@ def _run_cycle(args: argparse.Namespace) -> int:
         provisional_summary.update(battle_events=battle_events, battle_total_time=round(m.battle_total_time, 2))
         write_json(out_dir / "cycle_summary.json", provisional_summary)
 
+    from scripts.ops.mirror_endurance import resumed_boss_node
+
     retry_remaining = resume["retry_remaining"] if resume and resume.get("defeat_retry") else None
     watch_battles(m, battle_events, on_record=persist_fights if args.mode == "endless_15f" or hollow else None,
-                  retry_remaining=retry_remaining if retry_remaining is not None else _same_fight_budget(resume, saved))
+                  retry_remaining=retry_remaining if retry_remaining is not None else _same_fight_budget(resume, saved),
+                  resumed_node=resumed_boss_node(resume, saved, advisor_source))
     def check_opening(value):
         if debit_balance is not None and value != debit_balance:
             raise recovery.RecoveryDenied("加护页与五层入口星芒不一致，停止选择加成")

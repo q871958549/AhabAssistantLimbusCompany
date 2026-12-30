@@ -287,3 +287,131 @@ def test_event_clock_late_cutoff_is_only_for_one_verified_fight(monkeypatch, tmp
         assert any("战中事件" in msg for msg in report["review"])
     else:
         assert not report.get("event_continuations")
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "ok",
+        "map",
+        "changed",
+        "different",
+        "displaced",
+        "wrong_pack",
+        "skipped",
+        "stale",
+        "replaced",
+        "no_route",
+        "other_source",
+        "no_enter",
+        "no_ledger",
+        "wrong_floor",
+        "inactive",
+        "late",
+        "gap",
+    ],
+)
+def test_resumed_calendar_retains_time_over_two_event_dispatches(monkeypatch, tmp_path, case):
+    from scripts.ops import mirror_endurance as endurance
+
+    clock = [1000.0]
+    monkeypatch.setattr(cycle, "time", SimpleNamespace(time=lambda: clock[0]))
+    title = "身负重担者们"
+    route = dict(path=["boss"], enter_clicked=True, map_alive=12)
+    row = dict(
+        floor=15,
+        last_route=route,
+        pack_exit=dict(title=title, left_screen=True),
+        last_pack=dict(candidate=title, refresh=False),
+    )
+    source = "run_20261230_095201"
+    receipt = dict(
+        mode="endless_15f",
+        team=3,
+        preset="full_3",
+        floor=15,
+        resumed_scene="battle",
+        confirmed_at=990,
+        source=source,
+        confirmed_pack=title,
+        entry_starlight=1171,
+        modules_before=62,
+        calendar_six=True,
+    )
+    summary = dict(
+        mode="endless_15f",
+        team=3,
+        starlight_preset="full_3",
+        max_floor=15,
+        entry_starlight=1171,
+        modules_before=62,
+        floor_decisions=[row],
+    )
+    if case == "wrong_pack":
+        row["last_pack"]["candidate"] = "其他"
+    if case == "no_route":
+        row.pop("last_route")
+    if case == "no_enter":
+        route["enter_clicked"] = False
+    if case == "inactive":
+        receipt["resumed_scene"] = "mirror_map"
+    if case == "other_source":
+        source = "run_20261230_084838"
+    if case == "wrong_floor":
+        summary["max_floor"] = 14
+    beat = cycle.ProgressHeartbeat(tmp_path / "beat.json", now=clock[0])
+    advisor = SimpleNamespace(confirmed_pack=(15, title), decision_ledger=SimpleNamespace(floors={}))
+    if case == "no_ledger":
+        advisor.decision_ledger = None
+    mir = SimpleNamespace(
+        floor=15,
+        hard_mode=True,
+        endless_mode=True,
+        expert_advisor=advisor,
+        progress_heartbeat=beat,
+        battle_total_time=0,
+    )
+    events = []
+
+    def fight():
+        budget = mir._battle_budget
+        if not events:
+            for n in range(1, 7):
+                budget.observe("1/3", str(n), clock[0] + n * 60, visible=6)
+            clock[0] += 484.85
+            mir.battle_total_time += 480.8
+        else:
+            budget.observe("1/3", "8" if case == "gap" else "7", clock[0] + 1, visible=6)
+            clock[0] += 60
+            mir.battle_total_time += 56
+
+    mir._fight = fight
+    node = endurance.resumed_boss_node(receipt, summary, source)
+    cycle.watch_battles(mir, events, retry_remaining=1443.34, resumed_node=node)
+    mir._fight()
+    beat.mark_progress("extreme_battle", floor=15, now=clock[0])
+    clock[0] += 92
+    beat.mark_progress("event", floor=15, now=clock[0])
+    if case == "map":
+        beat.mark_progress("search_road", floor=15, now=clock[0])
+    clock[0] += 100 if case == "late" else 30
+    beat.mark_progress("event", floor=14 if case == "different" else 15, now=clock[0])
+    if case == "skipped":
+        beat.transitions[-1]["seq"] += 1
+    if case == "stale":
+        beat.transitions.popleft()
+    if case == "displaced":
+        advisor.confirmed_pack = (15, "其他")
+    if case == "changed":
+        advisor.decision_ledger.floors[15] = dict(
+            routes=[dict(route)], packs=[row["last_pack"]], pack_exit=row["pack_exit"]
+        )
+    if case == "replaced":
+        advisor.decision_ledger.floors[15] = dict(shops=[{}])
+    beat.touch("extreme_battle", floor=15, now=clock[0])
+    mir._fight()
+    assert events[0]["hard_limit_remaining_sec"] == 958.49
+    assert events[1]["hard_limit_remaining_sec"] == (898.49 if case == "ok" else 1740)
+    assert endurance.continues_after_event(*events) is (case == "ok")
+    assert events[1].get("after_battle_event") == ([1, 3, 6] if case == "ok" else None)
+    assert not events[1]["battle_restarts"] and events[1]["verified_advances"] == 0

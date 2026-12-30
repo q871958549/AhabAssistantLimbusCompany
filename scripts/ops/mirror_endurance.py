@@ -371,3 +371,63 @@ def wave_review(events: list[dict]) -> dict:
                          "still_bad" if label in ("绝对劣势", "劣势") else "unknown"] += 1
         base += event.get("battle_restarts") or 0
     return result
+
+
+def resumed_boss_node(resume, saved, advisor_source):
+    """Retain only clock identity from a verified in-battle landing. Never replay route input."""
+    from scripts.ops.mirror_decisions import _picked_title
+
+    if (not resume or not saved or not advisor_source or resume.get("source") != advisor_source
+            or resume.get("resumed_scene") != "battle" or not resume.get("confirmed_at")
+            or not (resume.get("calendar_six") or resume.get("crab_six") or resume.get("cycle_playback"))
+            or resume.get("mode") != "endless_15f" or saved.get("mode") != "endless_15f"
+            or resume.get("preset") != "full_3" or saved.get("starlight_preset") != "full_3"
+            or saved.get("modules_after") is not None or saved.get("starlight_after") is not None
+            or any(saved.get(k) is None or saved.get(k) != resume.get(k)
+                   for k in ("team", "entry_starlight", "modules_before"))):
+        return None
+    rows = saved.get("floor_decisions")
+    if not isinstance(rows, list) or not rows or not isinstance(rows[-1], dict):
+        return None
+    row = rows[-1]
+    title, route = _picked_title(row), row.get("last_route")
+    floor = resume.get("floor")
+    if (type(floor) is not int or not 11 <= floor <= 15 or floor != saved.get("max_floor")
+            or row.get("floor") != floor or not title or title != resume.get("confirmed_pack")
+            or not isinstance(route, dict) or route.get("path") != ["boss"] or route.get("enter_clicked") is not True):
+        return None
+    return floor, title, route
+
+
+def active_boss_node(mirror, restored=None):
+    """Prefer the actual route. A fresh ledger may use the verified prior entry until any new route."""
+    from scripts.ops.mirror_decisions import _boss_pack
+
+    floor = getattr(mirror, "floor", None)
+    if (type(floor) is not int or not 11 <= floor <= 15 or not getattr(mirror, "endless_mode", False)
+            or not getattr(mirror, "hard_mode", False)):
+        return None
+    advisor = getattr(mirror, "expert_advisor", None)
+    floors = getattr(getattr(advisor, "decision_ledger", None), "floors", None)
+    if not isinstance(floors, dict):
+        return None
+    if not floors and restored and (floor == restored[0] and getattr(advisor, "confirmed_pack", None) == restored[:2]
+                                    and restored[2].get("path") == ["boss"] and restored[2].get("enter_clicked") is True):
+        return restored
+    row = floors.get(floor)
+    if not isinstance(row, dict) or not (title := _boss_pack(row)):
+        return None
+    return floor, title, row["routes"][-1]
+
+
+def same_event_return(heartbeat, last_seq, old, node):
+    """An event panel may need repeated dispatches. No missing transition or other scene is safe."""
+    if not node or node[:2] != old[:2] or node[2] is not old[2]:
+        return False
+    span = heartbeat.progress_seq - last_seq
+    history = list(getattr(heartbeat, "transitions", ()))
+    return 2 <= span <= len(history) and all(
+        item.get("scene") == ("extreme_battle" if i == 1 else "event")
+        and item.get("seq") == last_seq + i and item.get("floor") == node[0]
+        for i, item in enumerate(history[-span:], 1)
+    )
