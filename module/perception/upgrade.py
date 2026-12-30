@@ -3,7 +3,7 @@ from copy import copy
 from typing import Any
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
 
 
 def exact_number(reader: Any, crop: Image.Image, expected: int, *, upright: bool = False) -> bool:
@@ -22,6 +22,39 @@ def exact_number(reader: Any, crop: Image.Image, expected: int, *, upright: bool
         )
     except (AttributeError, OSError, TypeError, ValueError, RuntimeError):
         return False
+
+
+def repeated_coin(reader, initial, button, tokens, masked, start, digit_fields):
+    """Verify a clipped coin preceding an unchanged 3 → 2 digit tier-III preview."""
+    first, balance = initial
+    if (type(balance) is not int or not 160 <= balance <= 249 or start != 1918
+            or tokens != ["?", str(balance), str(balance - 150)] or list(masked.txts or ()) != tokens
+            or first is button or any(getattr(f, "size", None) != (2560, 1440) for f in (first, button))):
+        return False
+    boxes = np.asarray(getattr(masked, "boxes", None))
+    if (boxes.shape != (3, 4, 2) or not np.issubdtype(boxes.dtype, np.number)
+            or not np.isfinite(boxes).all()):
+        return False
+    # Masked strip starts 118 px into the saved header. Only a mark at
+    # its left edge, ending before the first digit, can be the coin.
+    mark = boxes[0]
+    early, late = [f.crop((1800, 130, 2260, 280)).convert("L") for f in (first, button)]
+    if early.tobytes() != late.tobytes():
+        return False
+    fields = digit_fields(late, (3, 2))
+    if not fields:
+        return False
+    owned, preview = fields
+    if (not 0 <= mark[:, 0].min() <= 2 or not 44 <= mark[:, 0].max() <= owned[0][0] - 118 - 12
+            or not 0 <= mark[:, 1].min() <= 12 or not 78 <= mark[:, 1].max() <= 90):
+        return False
+    for frame, side, margin, pad in ((early, 5, 31, 13), (late, 12, 26, 10)):
+        for digits, value in ((owned, balance), (preview, balance - 150)):
+            left, right = digits[0][0] - side, digits[-1][0] + digits[-1][2] + side
+            crop = ImageOps.expand(frame.crop((left, margin, right, 150-margin)), border=pad, fill=0)
+            if not exact_number(reader, crop, value):
+                return False
+    return True
 
 
 def token_over_arrow(reader, shot, amounts, left, right):

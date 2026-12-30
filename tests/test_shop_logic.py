@@ -8120,3 +8120,65 @@ def test_fifty_cost_upgrade_needs_stable_unpadded_fields(monkeypatch, fault):
     if fault == "clean":
         assert reads == [(86, 90), (91, 114), (90, 94), (99, 118)]
     assert not clicks and not actions
+
+
+@pytest.mark.parametrize("owned,after", [(246, 96), (221, 71)])
+@pytest.mark.parametrize("fault", [
+    None, "no_ledger", "alias", "movement", "ledger", "negative", "wrong_cost", "left_mismatch",
+    "extra", "missing_coin", "weak", "conflict", "right_mismatch", "unknown_mark", "shift_mark", "masked_mismatch",
+])
+def test_upgrade_coin_token_repeated_after_masking(monkeypatch, owned, after, fault):
+    """F3/F4 Noir: the coin remains a question mark after masking the arrow."""
+    mod, _, auto, clicks, actions, _ = _load_in_shop(monkeypatch)
+    image = Image.new("L", (2560, 1440), 16)
+    draw = ImageDraw.Draw(image)
+    coin, arrow = (99, 289) if owned == 246 else (109, 291)
+    if fault != "missing_coin":
+        draw.ellipse((1800+coin, 169, 1800+coin+71, 240), outline=210, width=5)
+    for y in range(-9, 11):
+        draw.line((1800+arrow-1, 205+y, 1800+arrow+18-2*abs(y), 205+y), fill=180)
+    positions = [[(188, 23), (218, 23), (249, 23), (325, 23), (355, 24)],
+                 [(200, 23), (230, 23), (259, 14), (325, 24), (351, 16)]][owned == 221]
+    for i, (x, width) in enumerate(positions):
+        draw.rectangle((1800+x, 179, 1799+x+width, 231), fill=110 if i < 3 else 185)
+    first = image if fault == "alias" else image.copy()
+    if fault == "movement":
+        first.putpixel((2010, 186), 50)
+    preview = str(after-1 if fault == "wrong_cost" else after)
+    tokens = ["?", str(owned), preview]
+    if fault == "negative":
+        tokens[-1] = "-" + preview
+    if fault == "extra":
+        tokens += ["2"]
+    if fault == "unknown_mark":
+        tokens[0] = "#"
+
+    def header(box):
+        if box[0] == 1830:
+            return tokens
+        if box[0] < 2000:
+            return ["211" if fault == "left_mismatch" else str(owned)]
+        return ["14" if fault == "right_mismatch" else preview]
+
+    readings = []
+
+    def ocr(crop):
+        if crop.width == 322:
+            rect = [[0, 8], [54, 8], [54, 82], [0, 82]]
+            boxes = np.array([rect, rect, rect])
+            if fault == "shift_mark":
+                boxes[0, :, 0] += 42
+            return SimpleNamespace(txts=tokens if fault != "masked_mismatch" else ["?", "210", preview], boxes=boxes)
+        val = str(owned) if len(readings) % 2 == 0 else preview
+        readings.append(val)
+        if fault == "conflict" and len(readings) == 3:
+            val = "220"
+        return SimpleNamespace(txts=[val], scores=[.97 if fault == "weak" and len(readings) == 4 else .999])
+
+    monkeypatch.setattr(auto, "get_text_from_screenshot", header)
+    monkeypatch.setattr(mod.ocr, "run", ocr)
+    initial = None if fault == "no_ledger" else (first, owned + int(fault == "ledger"))
+    assert mod._upgrade_header(image, initial=initial) == ((owned, 150) if fault is None else (-1, None))
+    if fault is None:
+        assert readings == [str(owned), str(after)] * 2
+    assert not clicks and not actions

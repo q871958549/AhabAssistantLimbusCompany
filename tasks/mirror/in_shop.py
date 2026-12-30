@@ -18,7 +18,7 @@ from module.ocr import ocr
 from module.perception.shop_shelf import keyword_card_center, reserve_price
 from module.perception.shop_shelf import region_enabled_bright as _is_region_enabled_bright
 from module.perception.shop_shelf import shelf_has_more_below as _shop_shelf_has_more_below
-from module.perception.upgrade import exact_number, overlapping_quote, token_over_arrow
+from module.perception.upgrade import exact_number, overlapping_quote, repeated_coin, token_over_arrow
 from tasks import all_sinners_name, all_sinners_name_zh, all_systems, system_cn_zh
 from tasks.base.back_init_menu import back_init_menu
 from tasks.base.retry import retry
@@ -600,8 +600,7 @@ def _upgrade_header(shot, *, initial: tuple[Image.Image, int] | None = None) -> 
         elif balance and balance != fields[:1]:
             return -1, None
     if short_pair or any(not t.isdecimal() for t in amounts):
-        # The border or the triangular separator can introduce a spurious
-        # punctuation token. Re-read the strip without the verified arrow.
+        # Re-read the strip without the verified arrow.
         visible_numbers = short_pair or [t for t in amounts if t.isdecimal()]
         if len(visible_numbers) > 2:
             return -1, None
@@ -628,10 +627,11 @@ def _upgrade_header(shot, *, initial: tuple[Image.Image, int] | None = None) -> 
         if (initial and len(amounts) == 3 and amounts[0] == "?" and amounts[2] == "7"
                 and re.fullmatch(r"[1-9][0-9]{2}", amounts[1])):
             return _compact_first_quote(initial[0], shot, initial[1], amounts, left, right, masked=masked)
-        amounts = [str(t).strip().replace(",", "") for t in (masked.txts or ())]
+        amounts = (fields if initial and balance == fields[:1] and repeated_coin(
+            ocr, initial, shot, amounts, masked, start, _positive_upgrade_fields)
+            else [str(t).strip().replace(",", "") for t in (masked.txts or ())])
         if len(amounts) == 1 and amounts[0].isdecimal():
-            # Sometimes only the bright preview survives masking. Recover the
-            # dim balance without accepting a change to the digit run we saw.
+            # Only accept a recovered dim balance matching the original digits.
             brighter = ocr.run(ImageOps.autocontrast(strip, cutoff=8))
             pair = [str(t).strip().replace(",", "") for t in (brighter.txts or ())]
             if pair == visible_numbers and pair[1:] == amounts:
