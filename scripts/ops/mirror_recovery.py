@@ -859,7 +859,7 @@ def _describe_interruption(source, mode, team, preset, s, h):
                   and type(last.get("attempt_advances")) is int and last["attempt_advances"] >= 2
                   and type(s.get("interrupted_at")) in (float, int)
                   and 0 <= s["interrupted_at"] - h["last_progress_at"] <= 180)
-    return dict(
+    result = dict(
         source=source.name,
         **({"pack_left": pack_left} if pack_left is not None else {}),
         **({"submitted_turn_only": partial} if partial else {}),
@@ -875,19 +875,18 @@ def _describe_interruption(source, mode, team, preset, s, h):
         **({"opening_source": origin["opening_source"]} if origin else {}),
         **({"skill_balance": s["floor_decisions"][-1]["shops"][-1]["skill_refusal"]["before"]}
            if skip_skill and mode == "endless_15f" else {}),
-        mode=mode, team=team, preset=preset,
-        floor=floor,
-        attempt=count + 1,
-        entry_starlight=s.get("entry_starlight"),
-        interrupted_at=s.get("interrupted_at"),
-        last_progress_at=h["last_progress_at"],
-        started_at=h.get("started_at"),
-        last_scene=h.get("scene"),
+        mode=mode, team=team, preset=preset, floor=floor, attempt=count + 1,
+        entry_starlight=s.get("entry_starlight"), interrupted_at=s.get("interrupted_at"),
+        last_progress_at=h["last_progress_at"], started_at=h.get("started_at"), last_scene=h.get("scene"),
         skip_skill_floor=floor if skip_skill or shop_stop or shop.get("fusion_stop")
         or prior.get("skip_skill_floor") == floor else None,
         modules_before=before,
         **mirror_farm_stage.marker_fields(source, s, h, marker),
     )
+    if floor == 15 and marker == [1, 2, 8]:
+        from scripts.ops.mirror_charge_status import counted
+        return counted(source, result)
+    return result
 
 
 def _resumed_event_pack(source, summary, heartbeat, prior):

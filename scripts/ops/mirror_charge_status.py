@@ -10,11 +10,12 @@ from scripts.ops import mirror_recovery as rc
 from scripts.ops.mirror_state import read_json
 
 PACK = "习蛮的顾客"
+DENIED = "保存说明窗、原战斗或剩余时限不符，停止接回"
 
 
 def require(ok):
     if not ok:
-        raise rc.RecoveryDenied("保存说明窗、原战斗或剩余时限不符，停止接回")
+        raise rc.RecoveryDenied(DENIED)
 
 
 def remaining(info, saved):
@@ -34,7 +35,7 @@ def remaining(info, saved):
             and push_matches(saved, exact=True)
             and info["floor"] == saved["max_floor"] == last["floor"] == row["floor"] == 15
             and info["confirmed_pack"] == _picked_title(row) == PACK
-            and info["attempt"] == 1
+            and info["attempt"] == (2 if info.get("charge_closed") else 1)
             and row["last_route"]["path"] == ["boss"]
             and row["last_route"]["enter_clicked"] is True
             and info["last_scene"] == "extreme_battle"
@@ -98,6 +99,12 @@ def reference(source, info, now):
         )
         and (
             beat == read_json(source.parent.parent / "latest_progress.json")
+            or (
+                info.get("charge_closed")
+                and info["attempt"] == 2
+                and read_json(source.parent / info["charge_closed"] / "last_progress.json")
+                == read_json(source.parent.parent / "latest_progress.json")
+            )
             or (
                 info.get("resumed_scene") == "battle"
                 and info.get("charge_status_remaining")
@@ -182,6 +189,9 @@ def matches(source, info, screen, display, now):
     """No input. Both coordinator and exclusive child inspect the forensic image and live HUD."""
     if info.get("confirmed_pack") != PACK or info.get("last_wave_turn") != [1, 2, 8]:
         return False
+    if info.get("charge_closed"):
+        rc.check_screen(screen)
+        return True  # land() verifies the full receipt and two new frames before recording attempt two.
     import cv2
 
     try:
@@ -211,6 +221,12 @@ def land(source, folder, info, display):
     from scripts.ops import mirror_victory
 
     previous = rc._previous_run(folder)
+    if info.get("charge_closed"):
+        require(previous and previous.name == info["charge_closed"])
+        screen, code = rc.inspect_screen(display=display, no_save=True)
+        require(not code)
+        verify_closed(source, info, screen, display, time.time(), folder)
+        previous = rc._previous_run(previous)
     if previous != source:
         require(
             previous
@@ -252,6 +268,15 @@ def acknowledge(controller, source, info):
         and left == info["charge_status_remaining"]
         and read_json(controller.folder / "recovery.json") == info
     )
+    if info.get("charge_closed"):
+        closed = prior_closure(source, info)
+        shot = controller.frame()
+        require(shot is not None and shot.size == (2560, 1440))
+        unlit_board(
+            cv2.cvtColor(np.asarray(shot), cv2.COLOR_RGB2BGR), cv2.imread(str(closed / "charge_status_after.png"))
+        )
+        controller.check()
+        return
     old = cv2.imread(str(path))
     point = target(old)
     previous = None
@@ -280,6 +305,226 @@ def acknowledge(controller, source, info):
         not ss.trial_status_layout(frame)
         and not ss.detect_battle_detail_drawer_bgr(frame)[0]
         and battle._read_wave_turn(frame, 1.0) == ("1/2", "8")
-        and battle._selection_buttons(frame, 1.0)
     )
+    if not battle._selection_buttons(frame, 1.0):
+        unlit_board(frame)
     controller.check()
+
+
+def unlit_board(frame, reference=None):
+    """Recognize the win-rate and damage controls, not permission to press Start."""
+    import cv2
+
+    from module.expert import extreme_battle as battle
+    from module.expert import screen_state as ss
+
+    require(
+        frame is not None
+        and frame.shape == (1440, 2560, 3)
+        and not ss.trial_status_layout(frame)
+        and not ss.detect_battle_detail_drawer_bgr(frame)[0]
+        and not battle._is_ego_wheel_open(frame)[0]
+        and battle._read_wave_turn(frame, 1.0) == ("1/2", "8")
+    )
+    names, xy = ss._safe_ocr(frame[1030:1220, 1750:2000])
+    require(
+        names == ["胜率", "伤害"]
+        and len(xy) == 2
+        and all(abs(x - 108) <= 12 and abs(y - target) <= 10 for (x, y), target in zip(xy, (61, 140)))
+    )
+    if reference is None:
+        return
+    require(reference.shape == frame.shape)
+    for x, y, r, b in ((7, 36, 207, 185), (575, 1213, 1707, 1425), (1400, 1017, 2006, 1189), (790, 1019, 1543, 1197)):
+        a, c = reference[y:b, x:r], frame[y:b, x:r]
+        require(
+            a.std() > 10 and cv2.absdiff(a, c).mean() < 5 and cv2.matchTemplate(c, a, cv2.TM_CCOEFF_NORMED)[0, 0] > 0.99
+        )
+
+
+def counted(source, info):
+    """Account for a prior dismissal even if it stopped before the first battle dispatch."""
+    from scripts.ops.mirror_repair import _files
+
+    if info.get("confirmed_pack") != PACK or info.get("attempt") != 1 or info.get("last_wave_turn") != [1, 2, 8]:
+        return info
+    following = [p for p in _files(source, True) if p > source]
+    if len(following) < 2:
+        return info
+    denied, closed = following[:2]
+    receipt = read_json(closed / "recovery.json")
+    if not receipt.get("charge_status_remaining") or receipt.get("source") != source.name:
+        return info
+    require(
+        not closed.is_symlink()
+        and not denied.is_symlink()
+        and all(receipt.get(k) == v for k, v in info.items())
+        and receipt["resumed_scene"] == "battle"
+        and receipt["attempt"] < rc.MAX_SAME_FLOOR
+        and len(following) <= 3
+        and (
+            len(following) == 2
+            or not (following[2] / "cycle_summary.json").exists()
+            or read_json(following[2] / "cycle_summary.json").get("outcome") == "running"
+        )
+    )
+    return dict(info, attempt=receipt["attempt"] + 1, charge_closed=closed.name)
+
+
+def prior_closure(source, info):
+    from scripts.ops import mirror_victory
+    from scripts.ops.mirror_review import replay_case
+
+    closed = source.parent / info["charge_closed"]
+    denied = rc._previous_run(closed)
+    require(
+        closed.parent == source.parent
+        and closed.name == info["charge_closed"]
+        and denied
+        and rc._previous_run(denied) == source
+        and not denied.is_symlink()
+        and not closed.is_symlink()
+    )
+    reports = {"review-case.json", "cycle_summary.json", "cycle_review.json"}
+    for path, files in (
+        (denied, reports),
+        (
+            closed,
+            reports
+            | {
+                "recovery.json",
+                "last_progress.json",
+                "charge_status_after.png",
+                "charge_status_before.png",
+                "resume_before.png",
+                "floor_decisions.json",
+            },
+        ),
+    ):
+        require(
+            all(p.is_file() and not p.is_symlink() for p in path.iterdir())
+            and {p.name for p in path.iterdir()} == files
+        )
+    for i, path in enumerate((source, denied, closed)):
+        case = read_json(path / "review-case.json")
+        require(case["run"] == path.name and case["prior_strikes"] == i and replay_case(case))
+        if i:
+            stop = read_json(path / "cycle_summary.json")
+            require(
+                case["expected"] == "STALLED"
+                and case["issue"] == "recovery_denied:F0"
+                and case["previous_issue"] == ("stuck_battle_timeout:F15" if i == 1 else "recovery_denied:F0")
+                and set(stop) == {"mode", "team", "outcome", "error_detail", "timestamp"}
+                and stop["mode"] == "endless_15f"
+                and stop["team"] == 3
+                and stop["outcome"] == "recovery_denied"
+                and stop["error_detail"] == (mirror_victory.UNKNOWN_PANEL if i == 1 else DENIED)
+            )
+        else:
+            require(
+                case["expected"] == "STARTING"
+                and case["resume_checked"] is True
+                and case["issue"] == "stuck_battle_timeout:F15"
+            )
+    first = read_json(closed / "recovery.json")
+    beat = read_json(closed / "last_progress.json")
+    require(
+        first["source"] == source.name
+        and first["attempt"] == 1
+        and first["floor"] == 15
+        and first["charge_status_remaining"] == remaining(info, read_json(source / "cycle_summary.json"))
+        and beat["scene"] == "start"
+        and beat["progress_seq"] == 1
+        and not beat.get("battle")
+        and beat["floor"] == 15
+        and first["confirmed_at"]
+        <= beat["started_at"]
+        <= (closed / "charge_status_before.png").stat().st_mtime
+        <= (closed / "charge_status_after.png").stat().st_mtime
+        <= (closed / "cycle_summary.json").stat().st_mtime
+        and not read_json(closed / "floor_decisions.json").get("floors")
+    )
+    return closed
+
+
+def verify_closed(source, info, screen, display, now, folder=None):
+    from tempfile import TemporaryDirectory
+
+    import cv2
+    import numpy as np
+
+    closed = prior_closure(source, info)
+    require(read_json(closed / "last_progress.json") == read_json(source.parent.parent / "latest_progress.json"))
+    path, game, _ = reference(source, info, now)
+    old = cv2.imread(str(path))
+    before = cv2.imread(str(closed / "charge_status_before.png"))
+    target(before)
+    same_board(old, before)
+    post = cv2.imread(str(closed / "charge_status_after.png"))
+    unlit_board(post)
+
+    def guard(sc):
+        rc.check_screen(sc)
+        require(
+            sc["display"] == display
+            and rc.managed_display.matches(display)
+            and sc["scene"] == "battle"
+            and sc.get("floor_hint") in (None, 15)
+            and sc.get("wave_hint") in (None, "WAVE 1/2")
+            and rc.current_game_start(candidates=sc["processes"]["limbus"]) == game
+        )
+
+    guard(screen)
+    require(mirror_input_guard.idle(display))
+    with TemporaryDirectory(prefix="aalc-charge-") as tmp:
+        previous = None
+        for n in (1, 2):
+            png = (folder or Path(tmp)) / f"charge_board_{n}.png"
+            require(not png.exists() and not png.is_symlink())
+            sc, code = rc.inspect_screen(display=display, save_path=png, quiet=False)
+            require(not code and sc["saved_path"] == str(png))
+            guard(sc)
+            live = cv2.imread(str(png))
+            unlit_board(live, post)
+            require(previous is None or not np.array_equal(previous, live))
+            previous = live
+    require(
+        rc.current_game_start() == game
+        and mirror_input_guard.idle(display)
+        and prior_closure(source, info) == closed
+        and read_json(closed / "last_progress.json") == read_json(source.parent.parent / "latest_progress.json")
+    )
+
+
+def after_dismissal(loop, state, display, now):
+    """Only one new verified build may hand the already-closed board to the normal runner."""
+    import cv2
+
+    from scripts.ops.mirror_local_resume import _BUSY, repair_version
+    from scripts.ops.mirror_repair import _files
+
+    try:
+        last = Path(state["run_dir"])
+        if (
+            not display
+            or state["phase"] != "STALLED"
+            or state.get("wait_reason") != DENIED
+            or state["previous_issue"] != "recovery_denied:F0"
+            or state.get("infra_strikes") != 3
+            or any(state.get(k) for k in _BUSY)
+            or last.parent != loop.LOOP_DIR
+            or read_json(last / "review-case.json")["commit"] != state["commit_at_launch"]
+            or not repair_version(loop, state["commit_at_launch"], "charge_status")
+        ):
+            return None
+        denied = rc._previous_run(last)
+        source = rc._previous_run(denied)
+        require(_files(source, True)[-3:] == [source, denied, last])
+        info = rc.checkpoint(source, "endless_15f", 3, "full_3")
+        require(info.get("charge_closed") == last.name and info["attempt"] == 2)
+        screen, code = rc.inspect_screen(display=display, no_save=True)
+        require(not code)
+        verify_closed(source, info, screen, display, now)
+        return source
+    except (TypeError, ValueError, AttributeError, IndexError, OSError, KeyError, rc.RecoveryDenied, cv2.error):
+        return None

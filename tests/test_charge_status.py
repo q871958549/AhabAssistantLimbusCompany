@@ -210,3 +210,89 @@ def test_one_status_dismissal_and_same_turn_required(tmp_path, monkeypatch, faul
         with pytest.raises(cs.rc.RecoveryDenied):
             cs.acknowledge(c, tmp_path, info)
     assert clicks == ([(1315, 990)] if fault in ("click", "no_change", "wrong_turn", "ok") else [])
+
+
+@pytest.mark.parametrize(
+    "fault", ["ok", "moving", "turn", "status", "drawer", "extra", "labels", "wheel", "wrong", "missing"]
+)
+def test_unlit_board_must_match_the_actual_post_dismissal_frame(monkeypatch, fault):
+    from module.expert import extreme_battle as eb
+    from scripts.ops import mirror_charge_status as cs
+
+    old = np.random.default_rng(42).integers(0, 225, (1440, 2560, 3), np.uint8)
+    current = old.copy()
+    if fault == "moving":
+        current[250:800, 400:1800] = 0
+    if fault == "wrong":
+        current[1230:1420, 860:1140] = 0
+    if fault == "missing":
+        current = None
+    labels = ["胜率", "伤害"]
+    centers = [(108, 61), (107, 140)]
+    if fault == "labels":
+        centers[0] = (44, 63)
+    if fault == "extra":
+        labels.append("确认")
+    monkeypatch.setattr(ss, "_safe_ocr", lambda f: (labels, centers))
+    monkeypatch.setattr(eb, "_read_wave_turn", lambda *a: ("1/2", "9" if fault == "turn" else "8"))
+    monkeypatch.setattr(eb, "_is_ego_wheel_open", lambda *a: (fault == "wheel", None))
+    monkeypatch.setattr(ss, "trial_status_layout", lambda f: fault == "status")
+    monkeypatch.setattr(ss, "detect_battle_detail_drawer_bgr", lambda f: (fault == "drawer", None))
+    if fault in ("ok", "moving"):
+        cs.unlit_board(current, old)
+    else:
+        with pytest.raises(cs.rc.RecoveryDenied):
+            cs.unlit_board(current, old)
+
+
+@pytest.mark.parametrize("case", ["ok", "used", "greater", "changed", "manual", "unrelated"])
+def test_original_attempt_is_charged_after_first_dismissal(monkeypatch, tmp_path, case):
+    from scripts.ops import mirror_charge_status as cs
+    from scripts.ops.mirror_state import write_json
+
+    root, denied, prior, now = [tmp_path / f"run_20261231_00000{i}" for i in range(4)]
+    chain = [root, denied, prior]
+    info = dict(source=root.name, attempt=1, confirmed_pack=cs.PACK, last_wave_turn=[1, 2, 8])
+    receipt = dict(info, resumed_scene="battle", charge_status_remaining=251.46)
+    if case == "changed":
+        receipt["last_wave_turn"] = [1, 2, 9]
+    if case == "unrelated":
+        receipt["source"] = "another"
+    if case == "manual":
+        receipt["resumed_scene"] = "mirror_map"
+    write_json(prior / "recovery.json", receipt)
+    if case in ("used", "greater"):
+        chain.append(now)
+        write_json(now / "cycle_summary.json", dict(outcome="recovery_denied"))
+    if case == "greater":
+        chain.append(tmp_path / "run_20261231_000005")
+    monkeypatch.setattr("scripts.ops.mirror_repair._files", lambda *a: chain)
+    if case == "ok":
+        assert cs.counted(root, info) == dict(info, attempt=2, charge_closed=prior.name)
+    elif case == "unrelated":
+        assert cs.counted(root, info) == info
+    else:
+        with pytest.raises(cs.rc.RecoveryDenied):
+            cs.counted(root, info)
+    assert receipt["attempt"] == info["attempt"] == 1
+
+
+def test_recovered_unlit_board_does_not_click_again(monkeypatch, tmp_path):
+    from PIL import Image
+
+    from scripts.ops import mirror_charge_status as cs
+
+    info = dict(charge_status_remaining=251.46, charge_closed="prior", attempt=2)
+    frame = Image.new("RGB", (2560, 1440))
+    frame.save(tmp_path / "charge_status_after.png")
+    monkeypatch.setattr(cs, "reference", lambda *a: (None, 1.0, 251.46))
+    monkeypatch.setattr(cs.mirror_input_guard, "idle", lambda d: True)
+    monkeypatch.setattr(cs, "read_json", lambda p: info)
+    monkeypatch.setattr(cs, "prior_closure", lambda *a: tmp_path)
+    checks = []
+    monkeypatch.setattr(cs, "unlit_board", lambda a, b: checks.append(a.shape == b.shape))
+    c = SimpleNamespace(
+        display=":2", folder=tmp_path, game=1.0, frame=lambda: frame, check=lambda: checks.append("owner")
+    )
+    cs.acknowledge(c, tmp_path, info)
+    assert checks == [True, "owner"]

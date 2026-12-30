@@ -1088,16 +1088,19 @@ def _autoheal_stall(state: dict, now: float) -> bool:
     if (shop or pack) and (state != original or state.get("phase") != "STALLED"):
         return False
     runners, games = wd.scan_procs()
-    from scripts.ops import mirror_victory
+    from scripts.ops import mirror_charge_status, mirror_victory
 
     if (not runners and len(games) == 1 and state.get("previous_issue") == "recovery_denied:F0"
-            and state.get("wait_reason") in (mirror_victory.UNKNOWN_PANEL, mirror_victory.OWNER_CHANGED)
+            and state.get("wait_reason") in (mirror_victory.UNKNOWN_PANEL, mirror_victory.OWNER_CHANGED,
+                                             mirror_charge_status.DENIED)
             and game_in_loop_scope(games) and not _farm_unit_active() and _runner_slot_available()
             and state == load_state()):
         from scripts.ops.inspect_screen import _managed_probe_display
 
         display = _managed_probe_display()
-        source = mirror_victory.denied_source(LOOP_DIR, state, now, display)
+        source = (mirror_charge_status.after_dismissal(sys.modules[__name__], state, display, now)
+                  if state.get("wait_reason") == mirror_charge_status.DENIED
+                  else mirror_victory.denied_source(LOOP_DIR, state, now, display))
         if (source and state == load_state() and _managed_probe_display() == display
                 and wd.scan_procs() == ([], games) and game_in_loop_scope(games)
                 and not _farm_unit_active() and _runner_slot_available()):
