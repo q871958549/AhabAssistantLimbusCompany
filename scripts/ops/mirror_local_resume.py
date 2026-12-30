@@ -62,6 +62,8 @@ def repair_version(loop, original, kind):
     if current.returncode or head == original or not re.fullmatch(r"[a-f0-9]{40}", head):
         return None
     relevant = _BATTLE if kind in ("calendar_six", "crab_six") else _OPENING
+    if kind == "charge_status":
+        relevant = ("scripts/ops/mirror_charge_status.py", "module/expert/screen_state.py")
     if (
         git("merge-base", "--is-ancestor", original, head).returncode
         or git("diff", "--quiet", head, "--", "scripts/ops", "tasks/mirror", "module/expert").returncode

@@ -381,8 +381,48 @@ def _match_template_presence(
     return False, float(max_val), None
 
 
+def charge_status_layout(frame: np.ndarray | None) -> bool:
+    """The 保存 tooltip has a pale button, gold status icon and cyan consumption line."""
+    if not isinstance(frame, np.ndarray) or frame.shape != (1440, 2560, 3) or frame.dtype != np.uint8:
+        return False
+
+    def fraction(roi, low, high):
+        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+        return cv2.countNonZero(cv2.inRange(hsv, low, high)) / (roi.shape[0] * roi.shape[1])
+
+    icon = frame[468:566, 841:934]
+    return (all(fraction(frame[969:1012, x:x+70], (8,38,169), (31,121,255)) > .93 for x in (1082,1400))
+            and fraction(frame[724:773,938:1210], (79,135,100), (107,255,255)) > .12
+            and fraction(icon, (9,38,150), (35,171,255)) > .07
+            and fraction(icon, (0,0,0), (179,255,55)) > .25)
+
+
+def _charge_button(tokens, centers):
+    import re
+
+    anchors = [
+        ("状态效果",1280,245), ("保存",989,486), ("强度",1453,488), ("层数(?:[1-9]|1[0-9]|20)",1619,489),
+        ("特殊充能",1023,543), ("最大层数：20",1055,586), ("-?本效果强度与层数的增减同样受普通充能影响",1253,627),
+        ("-?回合结束时，本效果的层数减少1层",1181,669), ("累计消耗层数：[0-9]{1,3}",1069,751),
+        ("将力量凝聚、集中，并加以固定。有时不改变比改变需要更",1305,817), ("大的力量。",1008,858), ("确认",1314,990),
+    ]
+    # The isolated strength number sometimes merges with the label's background.
+    if len(tokens) == len(anchors)+1:
+        anchors.append(("[0-9]{1,2}",1524,489))
+    if len(tokens) != len(anchors) or len(centers) != len(tokens):
+        return None
+    for pattern, x, y in anchors:
+        matches = [(cx+760, cy+170) for word,(cx,cy) in zip(tokens,centers) if re.fullmatch(pattern,word)]
+        if len(matches) != 1 or abs(matches[0][0]-x) > 28 or abs(matches[0][1]-y) > 15:
+            return None
+    cx,cy = centers[tokens.index("确认")]
+    return cx+760, cy+170
+
+
 def trial_status_layout(frame: np.ndarray | None) -> bool:
-    """Cheap veto for the pink trial icon and two edges of the status button."""
+    """Block battle controls behind the known types of status sheets, even if OCR fails."""
+    if charge_status_layout(frame):
+        return True
     if not isinstance(frame, np.ndarray) or frame.ndim != 3 or frame.shape[2] != 3 or frame.dtype != np.uint8:
         return False
     h, w = frame.shape[:2]
@@ -404,12 +444,14 @@ def trial_status_target(
     frame: np.ndarray | None,
     ocr_fn: Callable[[np.ndarray], Any] | None = None,
 ) -> tuple[int, int] | None:
-    """Only the informational trial status popup, never a generic confirmation."""
+    """Only the two supported status sheets, never a generic confirmation."""
     if not trial_status_layout(frame):
         return None
     scale = frame.shape[0] / 1440
     x, y = round(760 * scale), round(170 * scale)
     tokens, centers = _safe_ocr(frame[y:round(1080 * scale), x:round(1800 * scale)], ocr_fn=ocr_fn)
+    if charge_status_layout(frame):
+        return _charge_button(tokens, centers)
     if len(tokens) != len(centers) or any(k in "".join(tokens) for k in ("放弃", "取消", "是否", "退出", "重试")):
         return None
     anchors = {"状态效果": (1280, 245), "追加的苦难": (1042, 485), "层数": (1616, 488), "确认": (1314, 990)}

@@ -34,6 +34,7 @@ from module.expert.progress_watchdog import (  # noqa: E402
 from module.perception.lobby import parse_stamina_ratio  # noqa: E402
 from module.perception.mirror_gate import MirrorMaintenanceError  # noqa: E402
 from scripts.ops import managed_display, mirror_decisions, mirror_repair, mirror_teams, mirror_victory  # noqa: E402
+from scripts.ops import mirror_charge_status as charge_status  # noqa: E402
 from scripts.ops import mirror_recovery as recovery  # noqa: E402
 from scripts.ops.mirror_credit import capture_offer, confirmed_push_clear, farm_debit_balance  # noqa: E402
 from scripts.ops.mirror_report import capture_delayed_total, capture_receipt, review_cycle  # noqa: E402
@@ -1303,6 +1304,10 @@ def _run_cycle(args: argparse.Namespace) -> int:
             noir = mirror_noir_deployment if resume.get("noir_deployment") else mirror_noir_opening
             noir.verify(args.recover_from, resume, initial, out_dir, args.display, auto=auto)
             args.resume_in_place, modules_before = True, resume["modules_before"]
+        elif charge_status.matches(args.recover_from, resume, initial, args.display, time.time()):
+            charge_status.require(resume["modules_before"] >= args.min_modules)
+            charge_status.land(args.recover_from, out_dir, resume, args.display)
+            args.resume_in_place, modules_before = True, resume["modules_before"]
         elif mirror_victory.matches(args.recover_from, resume, initial, args.display, time.time()):
             args.resume_in_place, modules_before = True, resume["modules_before"]
             resume["final_victory"] = True
@@ -1663,7 +1668,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
             advisor_source = resume["source"]
             _emit(f"[RECOVERY] restored advisor history from {advisor_source}")
         elif (resume.get("noir_deployment") or resume.get("noir_opening") or resume.get("repair") or resume.get("fusion_stop") or resume.get("hollow_restart") or resume.get("defeat_retry") or resume.get("solo_stop")
-              or resume.get("final_victory") or resume.get("boss_map") or resume.get("crab_six") or resume.get("calendar_six") or "pack_left" in resume):
+              or resume.get("charge_status_remaining") or resume.get("final_victory") or resume.get("boss_map") or resume.get("crab_six") or resume.get("calendar_six") or "pack_left" in resume):
             raise recovery.RecoveryDenied("中断后无法恢复原局账本，停止操作")
         if resume.get("hollow_controls"):
             if not advisor_source:
@@ -1857,6 +1862,9 @@ def _run_cycle(args: argparse.Namespace) -> int:
             mirror_noir_deployment.retain(m, resume)
         elif resume and resume.get("noir_opening"):
             mirror_noir_node.enter(m, auto, args.recover_from, out_dir, resume, args.display)
+        if resume and resume.get("charge_status_remaining"):
+            mirror_victory.wait_for_registration(controller)
+            charge_status.acknowledge(controller, args.recover_from, resume)
         if resume and resume.get("final_victory"):
             mirror_victory.wait_for_registration(controller)
             mirror_victory.acknowledge(controller, m, auto)

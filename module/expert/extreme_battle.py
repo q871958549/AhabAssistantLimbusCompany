@@ -4111,6 +4111,7 @@ def run_extreme_battle(
     normal_cooldown = 2 if summary.floor >= 8 else cfg_obj.proactive_heal_cooldown_turns
 
     from module.expert.screen_state import (
+        charge_status_layout,
         detect_battle_detail_drawer_bgr,
         guided_winrate_target,
         trial_status_layout,
@@ -4312,13 +4313,13 @@ def run_extreme_battle(
                     time.sleep(0.2)
                     fresh = _safe_color_screenshot(retries=1)
                     confirmed = trial_status_target(fresh)
-                    if (confirmed is not None
+                    if (confirmed is not None and charge_status_layout(fresh) == charge_status_layout(frame)
                             and max(abs(a - b) for a, b in zip(target, confirmed)) <= 12 * scale
                             and not detect_battle_detail_drawer_bgr(fresh)[0] and time.monotonic() < deadline):
                         check_deadline()
                         auto.mouse_click(*confirmed)
                         status_checks = 0
-                        log.info(f"[ExtremeBattle F{summary.floor}] 两帧核实追加苦难状态窗，点击后重新识别")
+                        log.info(f"[ExtremeBattle F{summary.floor}] 两帧核实状态说明窗，点击后重新识别")
                 time.sleep(cfg_obj.turn_poll_interval_sec)
                 continue
             if phase == "select":

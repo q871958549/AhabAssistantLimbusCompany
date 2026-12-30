@@ -159,6 +159,13 @@ def denied_source(folder, state, now, display):
         screen, code = rc.inspect_screen(display=display, no_save=True, quiet=True)
         if not code and matches(source, info, screen, display, now):
             return source
+        if not code and not early and info.get("last_wave_turn") == [1, 2, 8]:
+            from scripts.ops import mirror_charge_status as charge
+            from scripts.ops import mirror_loop
+
+            if (charge.repaired(mirror_loop, state, case, origin)
+                    and charge.matches(source, info, screen, display, now)):
+                return source
     except (AttributeError, KeyError, TypeError, ValueError, IndexError, OSError, rc.RecoveryDenied):
         return None
     return None

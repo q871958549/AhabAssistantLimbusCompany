@@ -140,6 +140,12 @@ def boss_cutoff_budget(summary: dict) -> float | None:
 
 def carried_budget(resume, saved):
     """Only after the normal same-game, same-fight verification. A map landing is a new fight."""
+    if resume and "charge_status_remaining" in resume:
+        from scripts.ops import mirror_charge_status as charge
+
+        left = charge.remaining(resume, saved)
+        charge.require(resume.get("resumed_scene") == "battle" and left == resume["charge_status_remaining"])
+        return left
     if resume and (resume.get("farm_stage") or {}).get("kind") == "labelled_seven":
         from scripts.ops.mirror_recovery import RecoveryDenied
 
