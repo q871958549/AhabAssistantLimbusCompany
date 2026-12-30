@@ -272,3 +272,71 @@ def changed_sin_rows(before, after) -> tuple[int, ...] | None:
             return None
         changed.append(row)
     return tuple(changed)
+
+
+def shifted_gear(frame, scale):
+    """Three or four live slots anchored left of the crossed-out cards on a former seven-slot bar."""
+    if not isinstance(frame, np.ndarray) or frame.dtype != np.uint8 or frame.shape != (1440, 2560, 3) or scale != 1.0:
+        return None
+    for n, x in ((4, 1368), (3, 1211)):
+        start = frame[987:1024, x - 42 : x + 41]
+        if not 0.31 < cv2.countNonZero(cv2.inRange(start, (50, 135, 207), (181, 232, 255))) / (37 * 83) < 0.58:
+            continue
+        strip = cv2.cvtColor(frame[1230:], cv2.COLOR_BGR2GRAY)
+        vertical = (strip[14:165] >= 93).mean(axis=0)
+        if not all(np.count_nonzero(vertical[p - 8 : p + 9] >= 0.76) >= 5 for p in (626, x - 62)):
+            continue
+
+        def living(i):
+            center = round(1206.5 + (i - 3) * 162.125)
+            hp = strip[134:175, center - 67 : center - 6]
+            sp = strip[130:179, center + 19 : center + 65]
+            return hp.std() >= 28 and 53 <= sp.mean() <= 140 and sp.std() >= 17
+
+        if not all(living(i) for i in range(n)):
+            continue
+
+        def crossed(center):
+            b, g, r = cv2.split(frame[1243:1386, center - 76 : center + 76])
+            return 0.035 < ((r > 92) & (g < 55) & (b < 60)).mean() < 0.11
+
+        if not all(crossed(x + 199 + 162 * i) for i in range(7 - n)):
+            continue
+        from module.expert.screen_state import _safe_ocr
+
+        words, xy = _safe_ocr(frame[956:1230, x - 84 : x + 288])
+        if (
+            words == ["START", "胜率", "伤害"]
+            and len(xy) == 3
+            and all(
+                abs(a - b) <= 13 and abs(c - d) <= 12 for (a, c), (b, d) in zip(xy, ((86, 52), (260, 135), (260, 214)))
+            )
+        ):
+            return x, 1121
+    return None
+
+
+def trim_empty_gear(frame, scale, columns):
+    """A bright shifted hub looks like a bonus skill for the last standing portrait."""
+    if (
+        len(columns) not in (4, 5)
+        or columns[-1].get("is_portrait") is not False
+        or any(not c.get("is_portrait") for c in columns[:-1])
+    ):
+        return columns
+    gear = shifted_gear(frame, scale)
+    if (
+        gear
+        and abs(gear[0] - columns[-1]["cx"]) < 10
+        and all(abs(c["cx"] - (720.125 + i * 162.125)) < 2 for i, c in enumerate(columns[:-1]))
+    ):
+        return columns[:-1]
+    return columns
+
+
+def same_shifted_turn(first, second, read_marker):
+    """Caller has independently verified the same shortened controls on both frames."""
+    if first is second:
+        return False
+    marker = read_marker(first, 1.)
+    return bool(marker and all(marker) and marker == read_marker(second, 1.))

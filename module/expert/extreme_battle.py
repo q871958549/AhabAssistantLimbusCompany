@@ -905,7 +905,7 @@ def classify_slot_ribbon_bgr(
 def count_fielded_portraits(frame: np.ndarray | None) -> int | None:
     """Count visible combatants, never reserves or bonus actions. Read-only telemetry."""
     bar = _fielded_bar(frame)
-    return bar[0] if bar else None
+    return bar[0] if bar else {(1368, 1121): 4, (1211, 1121): 3}.get(receipts.shifted_gear(frame, 1.))
 
 
 def _fielded_bar(frame: np.ndarray | None) -> tuple[int, int] | None:
@@ -1409,7 +1409,7 @@ def detect_battle_columns_bgr(frame_bgr: np.ndarray | None, scale: float = 1.0) 
                 "owner_portrait_cx": round(resolved_owner, 1),
             }
         )
-    return cols
+    return receipts.trim_empty_gear(frame_bgr, scale, cols)
 
 
 def _read_vitals_at_centers_bgr(
@@ -3040,7 +3040,7 @@ def _compact_lit_gear(
         if (bar and bar[1] == width and (opening_slots is None or bar[0] == opening_slots)
                 and (width != 6 or bar[0] == (6 if inspect_six else 4))):
             return round(x * scale), round(1121 * scale)
-    return None
+    return receipts.shifted_gear(frame, scale) if opening_slots is None and not inspect_six else None
 
 
 def _opening_assignment_visible(frame: np.ndarray | None, width: int) -> bool:
@@ -3622,31 +3622,31 @@ def _manual_chain_ready(scale: float, ready=None) -> bool:
     from module.expert.screen_state import detect_battle_detail_drawer_bgr, trial_status_layout
 
     frame = _safe_color_screenshot(retries=1)
-    if frame is None or trial_status_layout(frame) or lowered_six_targets(frame, scale):
-        return False
-    if _playback_without_bar(frame, scale):
+    if (frame is None or trial_status_layout(frame) or lowered_six_targets(frame, scale)
+            or _playback_without_bar(frame, scale)):
         return False
     dismissed = _dismiss_battle_detail_drawer_if_present(frame, scale)
-    # On the seven-slot board a portrait glow at (1837, 1244) passed the
-    # orange mask while the real START gear at (1830, 1096) was still dark.
-    if (not dismissed and _detect_orange_gear_center(frame, scale) is not None
-            and not _dim_five_controls(frame, scale) and not _unlit_retry_board(frame, scale)
+    gear = None if dismissed else _detect_orange_gear_center(frame, scale)
+    shifted = scale == 1 and gear in ((1368, 1121), (1211, 1121))
+    if (gear and not shifted and not _dim_five_controls(frame, scale) and not _unlit_retry_board(frame, scale)
             and not _inactive_full_bar(frame, scale)):
         if ready is not None:
             ready.append(frame)
         return True
 
-    # Enemy targeting can open its details over an already prepared chain.
-    # Recheck without clicking, sending a second Escape, or reselecting skills.
+    # A shortened bar needs a second matching START and turn. Never double-submit.
     time.sleep(0.25)
     restored = _safe_color_screenshot(retries=1)
     if (restored is None or trial_status_layout(restored) or lowered_six_targets(restored, scale)
             or detect_battle_detail_drawer_bgr(restored)[0] or _playback_without_bar(restored, scale)):
         return False
-    if (_detect_orange_gear_center(restored, scale) is None or _dim_five_controls(restored, scale)
-            or _unlit_retry_board(restored, scale) or _inactive_full_bar(restored, scale)):
+    other = _detect_orange_gear_center(restored, scale)
+    if not other or _dim_five_controls(restored, scale) or _unlit_retry_board(restored, scale) or _inactive_full_bar(restored, scale):
         return False
-    if _detect_screen_phase(restored, scale, check_victory_ocr=False) != "select":
+    if shifted or (scale == 1 and other in ((1368, 1121), (1211, 1121))):
+        if gear != other or not receipts.same_shifted_turn(frame, restored, _read_wave_turn):
+            return False
+    elif _detect_screen_phase(restored, scale, check_victory_ocr=False) != "select":
         return False
     if ready is not None:
         ready.append(restored)
@@ -4868,7 +4868,7 @@ def run_extreme_battle(
             eff_heal_hp, critical = wave_care(
                 summary.floor, wave_str, game_turn_str,
                 [s.get("hp") for c, s in zip(cols, slot_states) if c.get("is_portrait")],
-                eff_heal_hp, len(bad_cols),
+                eff_heal_hp, len(bad_cols), noir=noir,
             )
             if turn > last_proactive_turn and (critical or (
                     noir and eff_heal_hp > normal_heal_hp and turn_min_hp is not None and 0 < turn_min_hp <= 40)):

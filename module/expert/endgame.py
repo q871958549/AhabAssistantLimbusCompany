@@ -4,17 +4,26 @@ from __future__ import annotations
 import re
 
 
-def wave_care(floor: int, wave: str, turn: str, hp: list[int | None], threshold: int, bad: int) -> tuple[int, bool]:
+def wave_care(floor: int, wave: str, turn: str, hp: list[int | None], threshold: int, bad: int,
+              *, noir: bool = False) -> tuple[int, bool]:
     """F15 lost most of the roster within two turns after reaching wave two at 51 HP."""
     raw = re.fullmatch(r"([1-9])/([1-9])", wave or "")
     valid = [h for h in hp if type(h) is int and h > 0]
     if floor != 15 or not raw or not re.fullmatch(r"[1-9][0-9]{0,2}", turn or "") or len(valid) < 2:
         return threshold, False
     at, total = map(int, raw.groups())
-    if total < 2 or at > total or (at < total and int(turn) < 10):
+    # The two-wave encounter can change waves by TURN 8. Seek a group
+    # heal before that transition, without treating missing HP as damage.
+    early = noir and total == 2 and at == 1 and int(turn) >= 6 and len(valid) >= 4 and min(valid) <= 115
+    if total < 2 or at > total or (at < total and int(turn) < 10 and not early):
         return threshold, False
     # First wave T14: 114, T15: 53. Look for help before another 60 HP drop.
     limit = 190 if at == total and bad >= 2 else 145
+    # Both clashes were hopeless at 193 and 200 HP on the last six-person board.
+    # Only expand the search threshold. Preserve the emergency cooldown and actual E.G.O checks.
+    if (noir and at == total == 2 and bad >= 2 and len(valid) >= 4
+            and min(valid) > 190 and sum(h <= 210 for h in valid) >= 2):
+        limit = 210
     if min(valid) > limit:
         return threshold, False
     return max(threshold, limit), bad >= 2 and (min(valid) <= 70 or sum(h <= 115 for h in valid) >= 2)
