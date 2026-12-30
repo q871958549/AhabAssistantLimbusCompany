@@ -236,3 +236,57 @@ def farm_window(first: Path, last: Path, summary: dict) -> float | None:
     except (KeyError, TypeError, ValueError, OSError):
         return None
     return None
+
+
+def battle_debit_origin(run, summary, session_start):
+    """Match both same-process battle resumptions to their single paid opening. No input."""
+
+    try:
+        names=sorted(p for p in run.parent.glob("farm_*") if p.is_dir() and p<=run
+                     and re.fullmatch(r"farm_\d{8}_\d{6}",p.name))
+        first,middle,last=names[-3:]
+        if (last!=run or any(p.is_symlink() for p in (first,middle,last))
+                or read_json(run/"cycle_summary.json")!=summary
+                or summary.get("modules_after",0)<20 or summary["modules_before"]-summary["modules_after"]!=5):
+            return None
+        files=[]
+        identity=("mode","team","formation_number","entry_starlight","starlight_preset","modules_before",
+                  "gift_systems","noir_dyehouse","noir_faust","farm_policy")
+        for path in (first,middle,last):
+            files.extend(path/n for n in ("cycle_summary.json","last_progress.json"))
+            part=read_json(path/"cycle_summary.json")
+            if (any(part[k]!=summary[k] for k in identity) or part.get("starlight_after") is not None
+                or read_json(path/"last_progress.json")["modules_before"]!=summary["modules_before"]):
+                return None
+            if path!=last and (part["outcome"]!="stuck_battle_timeout" or part["modules_after"] is not None
+                or any(path.glob("reward*.png")) or any((path/n).exists() or (path/n).is_symlink()
+                for n in ("verified_reward.png","lobby_after.png"))):
+                return None
+            if path==first:
+                if (part["start_floor"]!=0 or part["opening_cost"]!=30 or part.get("recovery") or part.get("advisor_source")
+                    or (path/"recovery.json").exists() or (path/"recovery.json").is_symlink()):
+                    return None
+                continue
+            if any((path/n).exists() or (path/n).is_symlink() for n in ("lobby_before.png","starlight_entry.png")):
+                return None
+            prior,floor=(first,3) if path==middle else (middle,5)
+            files.extend((path/"recovery.json",path/"resume_before.png"))
+            receipt=read_json(path/"recovery.json")
+            expected=recovery.checkpoint(prior,"farm_hard",1,"value")
+            start=read_json(path/"last_progress.json")["started_at"]
+            if (part["opening_cost"]!=0 or part["start_floor"]!=floor or part.get("advisor_source")!=prior.name
+                or receipt!=part.get("recovery") or receipt["source"]!=prior.name or receipt["floor"]!=floor
+                or receipt["resumed_scene"]!="battle" or receipt.get("repair") or receipt["attempt"]!=1
+                or receipt["last_scene"]!="battle" or not receipt.get("last_wave_turn")
+                or any(receipt.get(k)!=v for k,v in expected.items())
+                or not session_start<=receipt["started_at"]<receipt["interrupted_at"]<=receipt["confirmed_at"]<=start
+                or start-receipt["confirmed_at"]>30):
+                return None
+            if path==middle and (receipt["farm_stage"]["kind"]!="labelled_seven"
+                                  or receipt["farm_stage"]["game"]!=session_start):
+                return None
+        if any(p.is_symlink() or not p.is_file() for p in files):
+            return None
+        return first, tuple(files)
+    except (OSError,TypeError,AttributeError,IndexError,ValueError,KeyError,recovery.RecoveryDenied):
+        return None

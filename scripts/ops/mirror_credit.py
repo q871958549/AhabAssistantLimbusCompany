@@ -381,11 +381,17 @@ def farm_debit_candidate(summary):
     shop = (isinstance(resume, dict) and resume.get("farm_quote_hashes") and summary.get("team") == 2
             and summary.get("start_floor") == 4 and summary.get("opening_cost") == 0
             and summary.get("error_detail") == _LINGERING_RECEIPT)
+    resumed = (isinstance(resume, dict) and resume.get("resumed_scene") == "battle"
+               and summary.get("team") == 1 and summary.get("formation_number") == 3
+               and summary.get("start_floor") == 5 and summary.get("opening_cost") == 0
+               and summary.get("gift_systems") == ["charge", "tremor"] and summary.get("farm_policy") == "dual-v4"
+               and summary.get("noir_dyehouse") is True and summary.get("noir_faust") == "10212"
+               and summary.get("error_detail") == _LINGERING_RECEIPT and type(after) is int and after >= 20)
     return (summary.get("mode") == "farm_hard" and summary.get("team") in (1, 2)
             and summary.get("starlight_preset") == "value" and summary.get("max_floor") == 5
             and summary.get("outcome") == "exception:cannotOperateGameError"
             and summary.get("error_detail") in ("无法核实奖励回执，保留当前画面", _LINGERING_RECEIPT)
-            and (fresh or bool(shop)) and type(start) is int and 30 <= start < 1100
+            and type(start) is int and (((fresh or bool(shop)) and 30 <= start < 1100) or (resumed and start >= 1100))
             and summary.get("starlight_after") is None and type(before) is int and type(after) is int
             and before - after == 5 and after >= 10)
 
@@ -553,7 +559,18 @@ def farm_debit_balance(run, summary, session_start):
     if not session_start or not farm_debit_candidate(summary):
         return None
     try:
-        origin, extra = _debit_origin(run, summary)
+        from scripts.ops.mirror_farm_history import battle_debit_origin
+
+        def origin_files():
+            if summary["entry_starlight"] >= 1100:
+                return battle_debit_origin(run, summary, session_start)
+            return _debit_origin(run, summary)
+
+        verified = origin_files()
+        if not verified:
+            return None
+        origin, extra = verified
+        shop = bool(extra) and summary["entry_starlight"] < 1100
         files = (origin / "lobby_before.png", origin / "starlight_entry.png", run / "last_progress.json",
                  run / "reward_offer.png", run / "lobby_after.png", run / "cycle_summary.json")
         before, opening, progress, offer, after, report = files
@@ -576,7 +593,7 @@ def farm_debit_balance(run, summary, session_start):
                         <= offer.stat().st_mtime < after.stat().st_mtime <= report.stat().st_mtime)):
             return None
         fingerprints = [(_digest(p), p.stat().st_mtime_ns) for p in files]
-        if extra and not (before.stat().st_mtime < extra[0].stat().st_mtime < extra[1].stat().st_mtime <= started
+        if shop and not (before.stat().st_mtime < extra[0].stat().st_mtime < extra[1].stat().st_mtime <= started
                           and _shop_opening(extra[:2], opening, summary["entry_starlight"])):
             return None
         page = _ocr(offer)
@@ -588,7 +605,8 @@ def farm_debit_balance(run, summary, session_start):
                 or _field(page, 1938, 1090, 50, 38) not in (None, "-5")
                 or sorted(_offer_region(offer, (1530, 1030, 2010, 1150))) != ["-5", "领取"]
                 or _offer_region(offer, (626, 673, 802, 988))[:3] != ["CLEAR", "5层", "[HARD]"]
-                or (not extra and not _archived_opening(opening, _ocr(opening), summary["entry_starlight"]))):
+                or (not extra and not _archived_opening(opening, _ocr(opening), summary["entry_starlight"]))
+                or (extra and not shop and (late or not _opening(_ocr(opening), summary["entry_starlight"])))):
             return None
         if lingering:
             # The claim was already sent. Require this run's complete award
@@ -601,7 +619,7 @@ def farm_debit_balance(run, summary, session_start):
             if (not _receipt_dialog(*award, pending_total=True)
                     or _field(award, 471, 843, 98, 32) != "5层[HARD]"):
                 return None
-            if not (stars or (extra and _item_only_receipt(page, award, receipt))
+            if not (stars or (shop and _item_only_receipt(page, award, receipt))
                     or (not extra and late and _pass_after_zero(
                         page, award, receipt, late[0], after, summary["entry_starlight"], delta))):
                 return None
@@ -609,7 +627,7 @@ def farm_debit_balance(run, summary, session_start):
             home = _ocr(shot)
             if not _lobby_modules(shot, home, summary[key]):
                 return None
-        if (read_json(report) == summary and _debit_origin(run, summary) == (origin, extra)
+        if (read_json(report) == summary and origin_files() == (origin, extra)
                 and all(not p.is_symlink() for p in files)
                 and fingerprints == [(_digest(p), p.stat().st_mtime_ns) for p in files]):
             return summary["entry_starlight"] + int(delta)
