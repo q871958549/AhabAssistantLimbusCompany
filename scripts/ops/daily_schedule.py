@@ -177,6 +177,72 @@ def _manual_pause_active(loop) -> bool:
     return state.get("phase") == "PAUSED" and "星芒" not in str(state.get("wait_reason") or "")
 
 
+def _read_poster(display):
+    os.environ["AALC_ISOLATED_DISPLAY"] = display
+    from module.automation import auto
+    from module.ocr import ocr
+    from scripts.ops.relaunch_and_login import ocr_pairs
+
+    frame = auto.take_screenshot(gray=False)
+    return frame, ocr_pairs(ocr, frame) if frame is not None else []
+
+
+def _close_poster(display, x, y):
+    from module.automation import auto
+
+    auto.prepare_input()
+    return auto.mouse_click_settled(x, y, isolated=display, expires=time.monotonic() + 1.5)
+
+
+def _attendance_after_clear(plan, display, games, live):
+    """Close only the known poster over a verified same-process clear. No reward or make-up input."""
+    from scripts.ops import mirror_credit, mirror_input_guard, mirror_recovery
+    from scripts.ops import mirror_loop as loop
+    from scripts.ops import relaunch_and_login as login
+    from scripts.ops.inspect_screen import collect_processes
+
+    state = loop.load_state()
+    run = Path(state.get("run_dir") or "")
+    if (state.get("phase") != "WAIT_RESOURCES" or run.parent != loop.LOOP_DIR or run.is_symlink()
+            or any(state.get(k) for k in ("request_id", "dispatch_id", "accepted_at", "user_stop",
+                                          "stop", "pause_requested", "recover_from", "analyst_dispatched_at"))
+            or plan.data.get("poster_close") == run.name or plan.status() != "pending"
+            or live.get("source") != "live_display" or live.get("display") != display
+            or not live.get("display_alive") or live.get("danger_flags") or live.get("capture_error")
+            or live.get("processes", {}).get("ops_runners") or not managed_display.enabled()
+            or not any(t.get("text") == "圣诞签到活动" for t in live.get("ocr_items", []))):
+        return False
+    game = mirror_recovery.current_game_start()
+    summary = read_json(run / "cycle_summary.json")
+    if not game or not mirror_credit.confirmed_push_clear(run, summary, game):
+        return False
+
+    def same_game():
+        return (mirror_input_guard.idle(display) and loop.load_state() == state
+                and loop.wd.scan_procs() == ([], games) and not collect_processes()["ops_runners"]
+                and loop.game_in_loop_scope(games) and mirror_recovery.current_game_start() == game
+                and read_json(run / "cycle_summary.json") == summary and managed_display.matches(display))
+
+    if not same_game():
+        return False
+    image, pairs = _read_poster(display)
+    if login._attendance_target(image, pairs) != ("close", 2314, 327):
+        return False
+    clicked = False
+
+    def close(x, y):
+        nonlocal clicked
+        if (x, y) == (2314, 327) and same_game():
+            plan.save(poster_close=run.name)
+            clicked = _close_poster(display, x, y) is True
+
+    action = login.dismiss_attendance(image, pairs, lambda: _read_poster(display), close, {"award"}, same_game)
+    if action != "close" or not clicked:
+        return False
+    time.sleep(1)
+    return same_game()
+
+
 def execute(plan, *, parent=None):
     from scripts.ops import mirror_loop as loop
     from scripts.ops.inspect_screen import collect_processes, inspect_screen
@@ -210,6 +276,11 @@ def execute(plan, *, parent=None):
     if not display:
         return DEFER
     live, rc = inspect_screen(display=display, no_save=True)
+    if (not rc and live.get("scene") == "lobby_with_modal" and parent is None and not free_only
+            and _attendance_after_clear(plan, display, games, live)):
+        live, rc = inspect_screen(display=display, no_save=True)
+        if live.get("capture_error") or live.get("display") != display or live.get("source") != "live_display":
+            return DEFER
     if (rc or live.get("scene") != "lobby" or live.get("danger_flags") or not live.get("display_alive")
             or [r["pid"] for r in live["processes"]["ops_runners"]] != allowed):
         return DEFER

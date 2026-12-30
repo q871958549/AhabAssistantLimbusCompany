@@ -649,3 +649,99 @@ def test_manual_pause_blocks_host_game_close_but_starlight_pause_allows(env, mon
     )
     assert daily.tick() == daily.DEFER
     assert heal_calls == [1]
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "ok",
+        "twice",
+        "blocked",
+        "unverified",
+        "moved",
+        "no_game",
+        "not_lobby",
+        "busy",
+        "manual",
+        "paused",
+        "pending",
+        "unpaid",
+        "new_session",
+        "unknown",
+        "not_isolated",
+    ],
+)
+def test_after_clear_attendance_uses_only_the_verified_close(env, monkeypatch, case):
+    from scripts.ops import mirror_credit, mirror_input_guard, mirror_recovery
+    from scripts.ops import relaunch_and_login as login
+
+    run = mirror_loop.STATE_PATH.parent / "run_20261230_124403"
+    state = dict(run_dir=str(run), phase="WAIT_RESOURCES")
+    if case == "paused":
+        state["phase"] = "PAUSED"
+    if case == "manual":
+        state["user_stop"] = True
+    if case == "pending":
+        state["request_id"] = "reviewer"
+    write_json(mirror_loop.STATE_PATH, state)
+    write_json(
+        run / "cycle_summary.json", dict(mode="endless_15f", outcome="completed", max_floor=15, modules_after=57)
+    )
+    monkeypatch.setattr(mirror_loop, "LOOP_DIR", run.parent)
+    monkeypatch.setattr(daily.managed_display, "enabled", lambda: case != "not_isolated")
+    monkeypatch.setattr(daily.managed_display, "active", lambda: ":2")
+    monkeypatch.setattr(mirror_recovery, "current_game_start", lambda: None if case == "no_game" else 10.0)
+    monkeypatch.setattr(mirror_credit, "confirmed_push_clear", lambda *a: case != "unpaid")
+    monkeypatch.setattr(mirror_input_guard, "idle", lambda d: case != "busy")
+    clicks = []
+
+    def click(display, x, y):
+        clicks.append((display, x, y))
+        if case != "not_lobby":
+            env.scene = "lobby"
+        return case != "blocked"
+
+    monkeypatch.setattr(daily, "_close_poster", click)
+    env.scene = "lobby_with_modal"
+
+    def capture(**kw):
+        payload = dict(
+            display_alive=True,
+            display=":2",
+            source="live_display",
+            scene=env.scene,
+            danger_flags=[],
+            processes=inspect_screen.collect_processes(),
+            ocr_items=[dict(text="圣诞签到活动")],
+        )
+        return payload, 0
+
+    monkeypatch.setattr(inspect_screen, "inspect_screen", capture)
+    monkeypatch.setattr(daily.time, "sleep", lambda n: None)
+
+    def read(display):
+        if case == "new_session":
+            env.games = [24]
+        return object(), []
+
+    monkeypatch.setattr(daily, "_read_poster", read)
+    count = []
+
+    def find(img, readings):
+        count.append(1)
+        if case == "unknown" or case == "moved" and len(count) > 1:
+            return None
+        if case == "unverified":
+            return ("award", 1310, 944)
+        return ("close", 2314, 327)
+
+    monkeypatch.setattr(login, "_attendance_target", find)
+    result = daily.tick()
+    if case == "twice":
+        env.scene = "lobby_with_modal"
+        assert daily.tick() == daily.DEFER
+    allowed = case in ("ok", "twice", "blocked", "not_lobby")
+    assert clicks == ([(":2", 2314, 327)] if allowed else [])
+    assert len(env.calls) == int(case in ("ok", "twice"))
+    if not env.calls:
+        assert result == daily.DEFER
