@@ -15,13 +15,23 @@ class Collapse:
     actions: int
 
 
+@dataclass(frozen=True)
+class DeploymentWipe:
+    """The battle ended in defeat. The reserve count is not a combat roster reading."""
+    marker: tuple[int, int, int]
+    reserves: int
+
+
 class HopelessSettle(Exception):
     """ExtremeBattle has verified an unwinnable selection. Stop dispatching combat inputs."""
 
     def __init__(self, floor, evidence):
         self.floor = floor
         self.evidence = evidence
-        super().__init__(f"F{floor} last survivor, {evidence.enemy} HP={evidence.hp} at {evidence.marker}")
+        if isinstance(evidence, DeploymentWipe):
+            super().__init__(f"F{floor} deployment defeated, {evidence.reserves} reserves after {evidence.marker}")
+        else:
+            super().__init__(f"F{floor} last survivor, {evidence.enemy} HP={evidence.hp} at {evidence.marker}")
 
 
 def deaths(frame):

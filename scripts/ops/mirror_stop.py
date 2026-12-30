@@ -7,7 +7,7 @@ import re
 import time
 from dataclasses import asdict
 
-from module.expert.last_stand import deaths, evidence
+from module.expert.last_stand import DeploymentWipe, deaths, evidence
 from scripts.ops import mirror_recovery as rc
 from scripts.ops.inspect_screen import _managed_probe_display, _run_ocr_on_image, classify_screen, collect_processes
 from scripts.ops.mirror_report import _receipt_dialog, receipt_balance
@@ -195,7 +195,11 @@ def ready(source, summary, display, now):
     if not info or not display or collect_processes()["ops_runners"]:
         return False
     shot, err = _capture_live_image(display, quiet=False)
-    return (not err and follows(info["last_wave_turn"], read_board(info["floor"], shot))
+    from scripts.ops import mirror_wipe
+
+    return (not err and (follows(info["last_wave_turn"], read_board(info["floor"], shot))
+            or (mirror_wipe.exhausted(info, summary, game, now) and mirror_wipe.deployed()
+                and mirror_wipe.idle(display) and mirror_wipe.unselected(shot)))
             and rc.current_game_start() == game and _managed_probe_display() == display)
 
 
@@ -307,9 +311,14 @@ class Settlement:
             self.history = list(_EXIT)
             return proof
         last = None
-        for _ in range(10 if marker else 5):
+        for attempt in range(10 if marker else 5):
             shot = self.frame()
             proof = read_board(floor, shot)
+            if not proof and marker and attempt == 0:
+                from scripts.ops import mirror_wipe
+
+                if wipe := mirror_wipe.verify(self, floor, marker, shot):
+                    return wipe
             if not proof:
                 last = None
                 continue
@@ -373,7 +382,15 @@ class Settlement:
         self.floor, self.entry = request.floor, entry
         if type(entry) is not int or entry < 1100:
             raise rc.RecoveryDenied("止损缺少开局记录")
-        if not self.prior:
+        if isinstance(request.evidence, DeploymentWipe):
+            from scripts.ops import mirror_wipe
+
+            if self.prior or self.floor != 15:
+                raise rc.RecoveryDenied("战败页与结算记录不符")
+            mirror_wipe.leave(self)
+            for key in _EXIT[2:]:
+                self.advance(key)
+        elif not self.prior:
             self.send("battle", "escape")
             for key in _EXIT[1:]:
                 self.advance(key)
