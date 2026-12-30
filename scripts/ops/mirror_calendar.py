@@ -201,11 +201,93 @@ def _owner(source, out, info, display, live):
     )
 
 
+def _win_rate(frame):
+    """A lit upper selector and unlit lower selector. Labels are checked by board()."""
+
+    def red(y):
+        patch = frame[y - 24 : y + 24, 1885:2025]
+        return cv2.countNonZero(cv2.inRange(patch, (0, 0, 145), (100, 120, 255))) / (48 * 140)
+
+    return red(1090) > 0.4 and red(1170) < 0.12
+
+
+def handoff_path(source):
+    from scripts.ops import mirror_repair
+
+    return mirror_repair.STATE / f"{source.name}-calendar-win-rate.json"
+
+
+def _reference(source, info):
+    """Ordinary recovery requires the last selection. Only an explicit, bound return
+    of control can select the other previously documented, unsubmitted board."""
+    import os
+
+    from scripts.ops import mirror_recovery as rc
+    from scripts.ops.mirror_noir_opening import signature
+
+    first, last = _frames(source)
+    path = handoff_path(source)
+    if not path.exists() and not path.is_symlink():
+        require(not info.get("calendar_win_rate"))
+        return cv2.imread(str(last)), None
+    try:
+        st = path.lstat()
+        require(
+            not path.is_symlink()
+            and not path.parent.is_symlink()
+            and path.is_file()
+            and st.st_uid == os.getuid()
+            and st.st_nlink == 1
+            and not st.st_mode & 0o077
+        )
+        approval = read_json(path)
+        require(
+            approval["source"] == source.name == info["source"]
+            and approval["selection"] == "win_rate"
+            and approval["game"] == rc.current_game_start()
+            and approval["attempt"] == info["attempt"] == 1
+            and approval["marker"] == info["last_wave_turn"] == MARKER
+            and approval["interrupted_at"] == info["interrupted_at"] <= approval["issued_at"] <= st.st_mtime + 1
+            and st.st_mtime <= time.time()
+            and 0 <= time.time() - info["interrupted_at"] <= 7200
+            and approval["files"] == signature(source, (first.name, last.name, "cycle_summary.json", "recovery.json"))
+            and ("calendar_win_rate" not in info or approval == info["calendar_win_rate"])
+        )
+        ref = cv2.imread(str(first))
+        require(board(ref) and _win_rate(ref))
+        return ref, approval
+    except (KeyError, OSError, TypeError, ValueError) as exc:
+        raise rc.RecoveryDenied(ERR) from exc
+
+
+def keep_selection(source, out, info, display, frame):
+    """A handoff may preserve an existing link for clash evaluation, never auto-submit it."""
+    from scripts.ops import mirror_input_guard
+
+    _owner(source, out, info, display, True)
+    require(
+        info.get("calendar_win_rate")
+        and info == read_json(out / "recovery.json")
+        and info.get("resumed_scene") == "battle"
+        and not (out / "resume_before.png").is_symlink()
+    )
+    ref, approval = _reference(source, info)
+    require(
+        approval
+        and board(frame)
+        and _win_rate(frame)
+        and same(ref, frame, current=True)
+        and same(cv2.imread(str(out / "resume_before.png")), frame, current=True)
+        and mirror_input_guard.idle(display)
+    )
+    return True
+
+
 def verify(source, out, info, display, *, live=True):
     from scripts.ops import mirror_recovery as rc
 
     _owner(source, out, info, display, live)
-    reference = cv2.imread(str(_frames(source)[1]))
+    reference, approval = _reference(source, info)
     previous = None
     for i in (1, 2):
         path = out / f"recover_battle_{i}.png"
@@ -220,11 +302,13 @@ def verify(source, out, info, display, *, live=True):
             and {"START", "终末日历", "胜率", "伤害"} <= set(rc._words(screen))
         )
         frame = cv2.imread(str(path))
-        require(board(frame) and same(reference, frame, current=True))
+        require(board(frame) and same(reference, frame, current=True) and (not approval or _win_rate(frame)))
         if previous is not None:
             require(not np.array_equal(frame, previous) and same(previous, frame, current=True))
         previous = frame
         _owner(source, out, info, display, live)
+    if approval and live:
+        info["calendar_win_rate"] = approval
     return True
 
 
@@ -233,4 +317,10 @@ def recheck(source, out, info, display):
     before = out / "resume_before.png"
     require(not before.is_symlink() and info["resumed_scene"] == "battle" and info == read_json(out / "recovery.json"))
     frame = cv2.imread(str(before))
-    require(board(frame) and same(cv2.imread(str(_frames(source)[1])), frame, current=True))
+    reference, approval = _reference(source, info)
+    require(
+        approval == info.get("calendar_win_rate")
+        and board(frame)
+        and same(reference, frame, current=True)
+        and (not approval or _win_rate(frame))
+    )

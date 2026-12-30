@@ -235,16 +235,23 @@ def final_crab_stop(source, saved, beat, packet, shot, frame):
     return dict(saved, interrupted_at=stamp), "crab_six", marker
 
 
-def verify_final_crab(source, out_dir, info, display):
+def verify_final_crab(source, out_dir, info, display, *, live=True):
     """Require the original game and stable controls. ENEMY cannot prove WAVE."""
     import cv2
     import numpy as np
 
     from scripts.ops import mirror_recovery as r
 
+    def adjacent():
+        if live:
+            return r._previous_run(out_dir) == source
+        from scripts.ops import mirror_repair
+
+        return mirror_repair._files(source, True)[-1:] == [source]
+
     game = r.current_game_start()
     if (not game or game > info["started_at"] or not r.managed_display.matches(display)
-            or r._previous_run(out_dir) != source or info["source"] != source.name or info.get("attempt") != 2
+            or not adjacent() or info["source"] != source.name or info.get("attempt") != 2
             or info.get("floor") != 15 or info.get("confirmed_pack") != "去海边激蟹"):
         return False
     files = sorted(source.glob("stuck_oscillation_f15_*.jpg"))
@@ -270,6 +277,6 @@ def verify_final_crab(source, out_dir, info, display):
             continue
         if previous is not None:
             return (not np.array_equal(previous, frame) and r.current_game_start() == game
-                    and r.managed_display.matches(display) and r._previous_run(out_dir) == source)
+                    and r.managed_display.matches(display) and adjacent())
         previous = frame
     return False

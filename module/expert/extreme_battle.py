@@ -3985,6 +3985,16 @@ def _handle_mid_battle_event_if_present() -> bool:
     return False
 
 
+def _take_verified_selection(advisor, floor, turn, streak, frame):
+    keep = getattr(advisor, "keep_verified_selection", None)
+    if not callable(keep) or floor != 15 or turn != 1 or streak:
+        return False
+    advisor.keep_verified_selection = None
+    if keep(frame) is not True:
+        raise RuntimeError("胜率盘面已变化，保留现场")
+    return True
+
+
 def run_extreme_battle(
     floor: int,
     *,
@@ -4405,7 +4415,11 @@ def run_extreme_battle(
         selection = frame
         rebuilding_rejected = submit_failed_streak > 0
         assigned = False
-        if eff_pre_streak == 0:
+        if _take_verified_selection(advisor, summary.floor, turn, eff_pre_streak, selection):
+            assigned = True
+            check_deadline()
+            log.info("[ExtremeBattle] 同回合胜率连线已复核，沿用现有选牌继续拼点检查")
+        elif eff_pre_streak == 0:
             auto.input_handler.key_press("p")
             time.sleep(0.8)
         else:

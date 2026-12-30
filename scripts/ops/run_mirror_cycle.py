@@ -1207,7 +1207,7 @@ def main() -> int:
 
 
 def _run_cycle(args: argparse.Namespace) -> int:
-    from scripts.ops import mirror_noir_deployment, mirror_noir_node, mirror_noir_opening
+    from scripts.ops import mirror_input_guard, mirror_noir_deployment, mirror_noir_node, mirror_noir_opening
 
     os.environ["AALC_ISOLATED_DISPLAY"] = args.display
     socket_path = _display_socket_path(args.display)
@@ -1242,9 +1242,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
 
     run_t0 = time.monotonic()
     modules_before: int | None = None
-    stam_cur: int | None = None
-    stam_max: int | None = None
-    shot_before = None
+    stam_cur = stam_max = shot_before = None
 
     resume = farm_prompt = None
     pending_charge = None
@@ -1293,6 +1291,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
         recovery.record_resume(resume, out_dir, "settlement_check")
     elif args.recover_from:
         resume = recovery.checkpoint(args.recover_from, args.mode, args.team, args.starlight_preset)
+        mirror_input_guard.require_idle(args.display, resume)
         farm_prompt = tuple(resume.get("verified_extension", ())) or None
         args.start_floor = resume["floor"]
         pack_stop = "pack_left" in resume
@@ -1358,8 +1357,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
                 args.recover_from, out_dir, resume, args.display
             ):
                 raise recovery.RecoveryDenied("未核实恢复连线后的同一波次和回合")
-            args.resume_in_place = True
-            modules_before = resume["modules_before"]
+            args.resume_in_place, modules_before = True, resume["modules_before"]
             recovery.record_resume(resume, out_dir, "battle")
         elif resume.get("sapling_stop"):
             from module.expert.extreme_battle import _safe_color_screenshot, close_disabled_sapling
@@ -1371,14 +1369,12 @@ def _run_cycle(args: argparse.Namespace) -> int:
                 args.recover_from, out_dir, resume, args.display, already_closed=not panel
             ):
                 raise recovery.RecoveryDenied("关闭光之树苗后未核实同一战斗")
-            args.resume_in_place = True
-            modules_before = resume["modules_before"]
+            args.resume_in_place, modules_before = True, resume["modules_before"]
             recovery.record_resume(resume, out_dir, "battle")
         elif resume.get("event_stop"):
             if not recovery.pending_event_ready(resume, args.display, initial=initial, out_dir=out_dir):
                 raise recovery.RecoveryDenied("未确认原局判定面板，停止续局")
-            args.resume_in_place = True
-            modules_before = resume["modules_before"]
+            args.resume_in_place, modules_before = True, resume["modules_before"]
             recovery.record_resume(resume, out_dir, "event")
         elif initial["scene"] == "shop":
             recovery.verify_in_place_shop(args.recover_from, out_dir, resume, initial, args.display,
@@ -1429,7 +1425,8 @@ def _run_cycle(args: argparse.Namespace) -> int:
         if shot_resume is None:
             raise recovery.RecoveryDenied("续局前未取得新画面，保留现场")
         shot_resume.save(out_dir / "resume_before.png")
-        # Leave a verified in-place page to Mirror.run() without returning to the lobby.
+        if resume:
+            mirror_input_guard.require_idle(args.display, resume)
         if stop_only:
             _emit("[HopelessSettle] 仅核验原局止损条件，不启用常规续局")
         elif resume and "pack_left" in resume:
@@ -1650,6 +1647,9 @@ def _run_cycle(args: argparse.Namespace) -> int:
     trial_sources = []
     if resume:
         m.entry_starlight = resume["entry_starlight"]
+        if resume.get("calendar_win_rate"):
+            m.expert_advisor.keep_verified_selection = lambda frame: recovery.calendar_board.keep_selection(
+                args.recover_from, out_dir, resume, args.display, frame)
         if resume.get("aim_stop"):
             m.expert_advisor.resume_assigned_turn = ("1/3", str(resume["last_wave_turn"][2]))
         if resume.get("sapling_stop") or resume.get("aim_stop"):

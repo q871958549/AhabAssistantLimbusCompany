@@ -524,44 +524,9 @@ def dispatch_analyst(state: dict, bundle: Path) -> bool:
 
 
 def _resume_pending_event(state, bundle):
-    """Let an event that finished loading after the watchdog resume under the normal runner lock."""
-    from scripts.ops import mirror_recovery as recovery
-    from scripts.ops.inspect_screen import _managed_probe_display
+    from scripts.ops import mirror_local_resume
 
-    source = Path(state.get("run_dir") or "").resolve()
-    if (state.get("phase") != "WAIT_RESOURCES" or source.parent != LOOP_DIR
-            or state.get("ticket") != bundle.parent.name or not state.get("triage_digest")
-            or any(state.get(k) for k in ("request_id", "accepted_at", "dispatch_id", "analyst_dispatched_at"))
-            or bundle.with_name("review.json").exists()
-            or (latest_summary(state) or {}).get("outcome") not in {"stuck_stale_heartbeat", "stuck_repeated_battle"}
-            or _triage_digest(review.read_json(bundle.with_name("local-review.json")), source.name)
-            != state["triage_digest"]):
-        return False
-    runners, games = wd.scan_procs()
-    if runners or len(games) != 1 or not game_in_loop_scope(games) or not _runner_slot_available():
-        return False
-    display = _managed_probe_display()
-    if not display:
-        return False
-    try:
-        info = recovery.checkpoint(source, "endless_15f", review.read_json(source / "cycle_summary.json").get("team"), "full_3")
-        ready = (recovery.pending_sapling_ready(info, display) if info.get("sapling_stop")
-                 else info.get("event_stop") and recovery.pending_event_ready(info, display))
-        # Both frames must belong to the game that is still waiting for this handoff.
-        if (not ready or _managed_probe_display() != display or wd.scan_procs() != ([], games)
-                or not game_in_loop_scope(games) or load_state() != state or bundle.with_name("review.json").exists()):
-            return False
-    except recovery.RecoveryDenied:
-        return False
-    state["recover_from"] = str(source)
-    if _launch_runner(state):
-        state.pop("wait_reason", None)
-        save_state(state)
-        label = "光之树苗" if info.get("sapling_stop") else "事件判定"
-        log(f"{label}面板已出现，交回同局第 {info['floor']} 层，启动后再次核实")
-        return True
-    state.pop("recover_from", None)
-    return False
+    return mirror_local_resume.pending(sys.modules[__name__], state, bundle)
 
 
 def handoff(state: dict, now: float) -> None:
@@ -1140,6 +1105,12 @@ def _autoheal_stall(state: dict, now: float) -> bool:
             if not _launch_runner(state):
                 state.pop("recover_from", None)
             return False
+    if not runners and summary.get("outcome") == "exception:RuntimeError":
+        from scripts.ops import mirror_local_resume, mirror_noir_opening
+
+        if mirror_noir_opening.stopped(summary) and state.get("wait_reason") == mirror_noir_opening.MISMATCH:
+            mirror_local_resume.pending(sys.modules[__name__], state, stalled=True)
+            return False  # an unresolved deployment must never fall through to a new lobby run
     if not runners and _close_exhausted_battle(state, now, summary, games):
         return False  # the owner was already launched under this loop lock
     rec = autoheal.stall_record(state, now)
@@ -1330,6 +1301,10 @@ def tick() -> int:
         if runners and not _owns_push(state, runners):
             log("RUNNING：未核实本轮十五层控制器，跳过超时、重载和恢复")
             return 0
+        if state.get("local_recovery"):
+            from scripts.ops import mirror_local_resume
+
+            mirror_local_resume.note_progress(sys.modules[__name__], state)
         if not runners:
             # The runner exited between ticks. Let a starlight shortfall divert
             # to the five-floor farm before any STALLED bookkeeping.

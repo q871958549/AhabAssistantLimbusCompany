@@ -267,3 +267,100 @@ def test_pre_input_live_proof(record, monkeypatch, fault):
     else:
         with pytest.raises(rc.RecoveryDenied):
             rc.verify_short_board(src, out, info, ":2")
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "ok",
+        "wrong_game",
+        "wrong_owner",
+        "wrong_source",
+        "late",
+        "wrong_attempt",
+        "changed_hash",
+        "not_private",
+        "wrong_mode",
+        "held",
+        "swapped",
+        "missing",
+        "unconfirmed",
+        "foreign_frame",
+    ],
+)
+def test_win_rate_return_is_bound_to_both_original_frames_and_same_process(record, monkeypatch, tmp_path, fault):
+    from scripts.ops import mirror_input_guard, mirror_repair
+    from scripts.ops.mirror_noir_opening import signature
+
+    src, out = record
+    monkeypatch.setattr(mirror_repair, "STATE", tmp_path)
+    monkeypatch.setattr(mirror_input_guard, "idle", lambda d: fault != "held")
+    first, last = cal._frames(src)
+    f = np.zeros((1440, 2560, 3), np.uint8)
+    f[1066:1114, 1885:2025] = (10, 40, 216)
+    other = f.copy()
+    other[1066:1114, 1885:2025] = 0
+    other[1146:1194, 1885:2025] = (10, 40, 216)
+    for path, frame in ((first, f), (last, other)):
+        cv2.imwrite(str(path), frame)
+    assert cal._win_rate(f) and not cal._win_rate(other)
+    info = dict(proof(), source=src.name, interrupted_at=time.time() - 1)
+    assert cal._reference(src, info)[1] is None
+    receipt = dict(
+        source=src.name,
+        game=12,
+        marker=[1, 3, 1],
+        attempt=1,
+        selection="win_rate",
+        interrupted_at=info["interrupted_at"],
+        issued_at=time.time(),
+        files=signature(src, (first.name, last.name, "cycle_summary.json", "recovery.json")),
+    )
+    if fault == "wrong_game":
+        receipt["game"] = 11
+    if fault == "wrong_source":
+        receipt["source"] = "other"
+    if fault == "wrong_attempt":
+        receipt["attempt"] = 2
+    if fault == "late":
+        receipt["issued_at"] -= 12
+    if fault == "wrong_mode":
+        receipt["selection"] = "damage"
+    if fault == "wrong_owner":
+        monkeypatch.setattr(rc.managed_display, "matches", lambda d: False)
+    if fault == "changed_hash":
+        receipt["files"][1][1] = "no"
+    path = cal.handoff_path(src)
+    write_json(path, receipt)
+    path.chmod(0o644 if fault == "not_private" else 0o600)
+    if fault == "missing":
+        path.unlink()
+    if fault != "unconfirmed":
+        info["calendar_win_rate"] = receipt
+    write_json(out / "recovery.json", info)
+    cv2.imwrite(str(out / "resume_before.png"), f)
+    if fault == "foreign_frame":
+        monkeypatch.setattr(cal, "same", lambda *a, **kw: False)
+
+    def check():
+        cal.recheck(src, out, info, ":2")
+        return cal.keep_selection(src, out, info, ":2", other if fault == "swapped" else f)
+
+    if fault == "ok":
+        assert check()
+    else:
+        with pytest.raises(rc.RecoveryDenied):
+            check()
+
+
+def test_returned_win_rate_is_used_only_once_and_still_needs_verification():
+    called = []
+    advisor = SimpleNamespace(keep_verified_selection=lambda frame: called.append(frame) or True)
+    assert not eb._take_verified_selection(advisor, 14, 1, 0, "wrong floor")
+    assert not eb._take_verified_selection(advisor, 15, 2, 0, "next turn")
+    assert not eb._take_verified_selection(advisor, 15, 1, 1, "retry")
+    assert eb._take_verified_selection(advisor, 15, 1, 0, "confirmed")
+    assert not eb._take_verified_selection(advisor, 15, 1, 0, "again")
+    assert called == ["confirmed"]
+    with pytest.raises(RuntimeError, match="胜率盘面"):
+        eb._take_verified_selection(SimpleNamespace(keep_verified_selection=lambda f: False), 15, 1, 0, "lost")
