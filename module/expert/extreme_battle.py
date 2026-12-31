@@ -905,7 +905,7 @@ def classify_slot_ribbon_bgr(
 def count_fielded_portraits(frame: np.ndarray | None) -> int | None:
     """Count visible combatants, never reserves or bonus actions. Read-only telemetry."""
     bar = _fielded_bar(frame)
-    return bar[0] if bar else {(1368, 1121): 4, (1211, 1121): 3, (1054, 1121): 2}.get(receipts.shifted_gear(frame, 1.))
+    return bar[0] if bar else receipts.SHIFTED_COUNTS.get(receipts.shifted_gear(frame, 1.))
 
 
 def _fielded_bar(frame: np.ndarray | None) -> tuple[int, int] | None:
@@ -3627,7 +3627,7 @@ def _manual_chain_ready(scale: float, ready=None) -> bool:
         return False
     dismissed = _dismiss_battle_detail_drawer_if_present(frame, scale)
     gear = None if dismissed else _detect_orange_gear_center(frame, scale)
-    shifted = scale == 1 and gear in ((1368, 1121), (1211, 1121), (1054, 1121))
+    shifted = scale == 1 and gear in receipts.SHIFTED_COUNTS
     if (gear and not shifted and not _dim_five_controls(frame, scale) and not _unlit_retry_board(frame, scale)
             and not _inactive_full_bar(frame, scale)):
         if ready is not None:
@@ -3643,7 +3643,7 @@ def _manual_chain_ready(scale: float, ready=None) -> bool:
     other = _detect_orange_gear_center(restored, scale)
     if not other or _dim_five_controls(restored, scale) or _unlit_retry_board(restored, scale) or _inactive_full_bar(restored, scale):
         return False
-    if shifted or (scale == 1 and other in ((1368, 1121), (1211, 1121), (1054, 1121))):
+    if shifted or (scale == 1 and other in receipts.SHIFTED_COUNTS):
         if gear != other or not receipts.same_shifted_turn(frame, restored, _read_wave_turn):
             return False
     elif _detect_screen_phase(restored, scale, check_victory_ocr=False) != "select":

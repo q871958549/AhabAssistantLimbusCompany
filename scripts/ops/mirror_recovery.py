@@ -15,6 +15,7 @@ import psutil
 
 from scripts.ops import farm_doll, managed_display, mirror_dawn_finish, mirror_farm_stage, mirror_repair, noir_surge
 from scripts.ops import mirror_calendar as calendar_board
+from scripts.ops import noir_five as five
 from scripts.ops import noir_rejoin as rejoin
 from scripts.ops import noir_tiger as tiger
 from scripts.ops.inspect_screen import inspect_screen
@@ -291,12 +292,8 @@ def _stalled_battle_interruption(source, s, h):
 
     from module.expert import extreme_battle as battle
     packet = read_json(source / "handoff_packet.json")
-    last = packet.get("last_progress")
-    stop = packet.get("timestamp")
-    game = current_game_start()
-    events = s.get("battle_events")
-    stats = s.get("telemetry")
-    floor = s.get("max_floor")
+    last, stop, game = packet.get("last_progress"), packet.get("timestamp"), current_game_start()
+    events, stats, floor = s.get("battle_events"), s.get("telemetry"), s.get("max_floor")
     if (not game or not push_matches(s) or s.get("starlight_preset") != "full_3"
             or floor not in (11, 13, 14, 15) or h.get("floor") != floor or h.get("scene") != "extreme_battle"
             or s.get("modules_after") is not None or s.get("starlight_after") is not None
@@ -312,7 +309,7 @@ def _stalled_battle_interruption(source, s, h):
             or any(not isinstance(e, dict) or e.get("floor") != floor or e.get("stalled") is not True
                    or e.get("battle_restarts") != 0
                    or e.get("deadline_reached") is not False for e in events[-2:])
-            or events[-1].get("verified_advances") != 0):
+            or (events[-1].get("verified_advances") != 0 and not five.candidate(s))):
         raise RecoveryDenied("未核实高层停滞记录")
     shot = Path(str(packet.get("forensic_image_path") or ""))
     if (shot.parent != source or not re.fullmatch(rf"stuck_oscillation_f{floor}_\d+\.jpg", shot.name)
@@ -323,6 +320,8 @@ def _stalled_battle_interruption(source, s, h):
     first, second = events[-2:]
     marker = first.get("last_wave_turn")
     from scripts.ops.mirror_stalled_board import final_crab_stop, solo_stop
+    if five.candidate(s):
+        return five.stopped(source, s, h, packet, shot, frame)
     if floor == 15 and marker == [1, 3, 1] == second.get("last_wave_turn") and prior.get("noir_deployment"):
         return calendar_board.stopped(source, s, h, packet, shot, frame)
     if floor == 15 and prior.get("boss_map"):
@@ -1480,8 +1479,9 @@ def pending_sapling_ready(info, display, *, initial=None):
 
 def verify_short_board(source, out_dir, info, display):
     from scripts.ops.mirror_stalled_board import verify_final_crab, verify_solo
-    if info.get("calendar_six") or info.get("tiger_pair"):
-        return (tiger if info.get("tiger_pair") else calendar_board).verify(source, out_dir, info, display)
+    for name, handler in (("calendar_six", calendar_board), ("tiger_pair", tiger), (five.KIND, five)):
+        if info.get(name):
+            return handler.verify(source, out_dir, info, display)
     verify = verify_final_crab if info.get("crab_six") else verify_solo if info.get("solo_stop") else verify_crab_board
     return verify(source, out_dir, info, display)
 

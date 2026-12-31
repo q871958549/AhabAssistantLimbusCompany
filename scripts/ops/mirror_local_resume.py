@@ -62,8 +62,11 @@ def repair_version(loop, original, kind):
     if current.returncode or head == original or not re.fullmatch(r"[a-f0-9]{40}", head):
         return None
     relevant = _BATTLE if kind in ("calendar_six", "crab_six") else _OPENING
-    if kind in ("tiger_pair", "tiger_reload"):
-        gate = "scripts/ops/noir_rejoin.py" if kind == "tiger_reload" else "scripts/ops/noir_tiger.py"
+    if kind in ("tiger_pair", "tiger_reload", "blood_five"):
+        gate = {"tiger_pair": "scripts/ops/noir_tiger.py", "tiger_reload": "scripts/ops/noir_rejoin.py",
+                "blood_five": "scripts/ops/noir_five.py"}[kind]
+        if kind == "blood_five" and git("diff", "--quiet", original, head, "--", "module/expert/battle_receipts.py").returncode != 1:
+            return None
         relevant = (*_BATTLE, gate, "module/expert/battle_receipts.py")
         if (git("rev-parse", "origin/linux-support").stdout.strip() != head
                 or git("diff", "--quiet", original, head, "--", gate).returncode != 1):
@@ -178,6 +181,8 @@ def _probe(source, info, display, kind):
             from scripts.ops import noir_tiger
 
             return noir_tiger.verify(source, out, info, display, live=False)
+        if kind == "blood_five":
+            return recovery.five.verify(source, out, info, display, live=False)
         if kind == "calendar_six":
             return mirror_calendar.verify(source, out, info, display, live=False)
         if kind == "crab_six":
@@ -213,7 +218,7 @@ def _repair(loop, state, source, bundle, saved, games, display, *, stalled):
     with daily_schedule.RUNNER.open("a") as slot:
         fcntl.flock(slot, fcntl.LOCK_EX | fcntl.LOCK_NB)
         info = recovery.checkpoint(source, mode, team, preset)
-        kinds = [k for k in ("tiger_reload", "tiger_pair", "calendar_six", "crab_six", "noir_deployment", "noir_opening") if info.get(k)]
+        kinds = [k for k in ("blood_five", "tiger_reload", "tiger_pair", "calendar_six", "crab_six", "noir_deployment", "noir_opening") if info.get(k)]
         if (
             len(kinds) != 1
             or info.get("repair")
@@ -284,7 +289,7 @@ def pending(loop, state, bundle=None, *, stalled=False):
         noir = opening.stopped(saved)
         tiger = (outcome == "stuck_repeated_battle" and saved.get("max_floor") == 14
                  and saved.get("team") == 3 and recovery._selected_pack(source, 14) == "插翅虎")
-        repair = noir or tiger or (
+        repair = noir or tiger or recovery.five.candidate(saved) or (
             outcome == "stuck_repeated_battle"
             and saved.get("max_floor") == 15
             and saved.get("team") == 3

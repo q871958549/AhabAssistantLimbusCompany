@@ -172,6 +172,10 @@ def _farm_clock(resume: dict, saved: dict) -> float:
 
 def carried_budget(resume, saved):
     """Only after the normal same-game, same-fight verification. A map landing is a new fight."""
+    if resume and resume.get("blood_five"):
+        from scripts.ops import noir_five
+
+        return noir_five.clock(resume, saved)
     if resume and resume.get("tiger_reload"):
         from scripts.ops import noir_rejoin
 
@@ -496,7 +500,7 @@ def resumed_boss_node(resume, saved, advisor_source):
     surge = bool(resume and resume.get("surge_turn") is True and resume.get("floor") == 9)
     if (not resume or not saved or not advisor_source or resume.get("source") != advisor_source
             or (not mapped and resume.get("resumed_scene") != "battle") or not resume.get("confirmed_at")
-            or not (surge or resume.get("calendar_six") or resume.get("crab_six") or resume.get("cycle_playback"))
+            or not (surge or resume.get("blood_five") or resume.get("calendar_six") or resume.get("crab_six") or resume.get("cycle_playback"))
             or resume.get("mode") != "endless_15f" or saved.get("mode") != "endless_15f"
             or resume.get("preset") != "full_3" or saved.get("starlight_preset") != "full_3"
             or saved.get("modules_after") is not None or saved.get("starlight_after") is not None
@@ -513,6 +517,11 @@ def resumed_boss_node(resume, saved, advisor_source):
             or row.get("floor") != floor or not title or title != resume.get("confirmed_pack")
             or not isinstance(route, dict) or route.get("path") != ["boss"] or route.get("enter_clicked") is not True):
         return None
+    if resume.get("blood_five"):
+        from scripts.ops import noir_five
+
+        if mapped or not noir_five.clock(resume, saved):
+            return None
     if surge:
         from scripts.ops import noir_surge
 

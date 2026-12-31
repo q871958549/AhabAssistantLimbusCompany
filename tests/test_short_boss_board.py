@@ -12,7 +12,7 @@ from module.expert.endgame import wave_care
 
 def shortened(n):
     a = np.zeros((1440, 2560, 3), np.uint8)
-    x = {2: 1054, 3: 1211, 4: 1368}[n]
+    x = {2: 1054, 3: 1211, 4: 1368, 5: 1525}[n]
     a[987:1024, x - 42 : x - 5] = (69, 158, 237)
     for p in (626, x - 62):
         a[1244:1395, p - 6 : p + 7] = (61, 180, 225)
@@ -26,7 +26,7 @@ def shortened(n):
     return a, x
 
 
-@pytest.mark.parametrize("n", [2, 3, 4])
+@pytest.mark.parametrize("n", [2, 3, 4, 5])
 @pytest.mark.parametrize(
     "fault", ["ok", "extra", "start", "red", "posts", "health", "dim", "moved", "empty", "dup", "other"]
 )
@@ -62,7 +62,7 @@ def test_shifted_controls_accept_exact_short_bar(monkeypatch, n, fault):
         assert battle._submission_state(frame, 1.0, verify_only=True) == "pending"
 
 
-@pytest.mark.parametrize("n", [2, 3, 4])
+@pytest.mark.parametrize("n", [2, 3, 4, 5])
 def test_remove_only_the_gear_at_the_end_of_a_confirmed_chain(monkeypatch, n):
     frame, x = shortened(n)
     monkeypatch.setattr(ss, "_safe_ocr", lambda crop: (["START", "胜率", "伤害"], [(86, 52), (260, 135), (259, 213)]))
