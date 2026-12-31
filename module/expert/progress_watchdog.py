@@ -201,14 +201,17 @@ class BattleTimeBudget:
     unreadable_event_submit: bool = False
     damage_fallback: dict[str, Any] = field(default_factory=dict)
 
-    def expect_event_return(self, previous: BattleTimeBudget, finished: float, *, single_wave: bool = False) -> None:
+    def expect_event_return(self, previous: BattleTimeBudget, finished: float, *, single_wave: bool = False,
+                            event_seconds: float = 0.0) -> None:
         """Keep an untrusted clock hint until this dispatch reads its first HUD."""
         marker = previous.last_marker
         if (marker and (marker[0] < marker[1] or (single_wave and marker[:2] == (1, 1)))
                 and previous.recent_markers[-1:] == [marker]
                 and not (previous.exit_scene or previous.expired or previous.defeat_confirmed
                          or previous.restarts or previous._retry_armed or previous._handover_retry)
-                and previous.started < finished <= self.started <= finished + 180
+                # Only recorded event work may explain a long gap. It cannot grant battle time.
+                and 0 <= event_seconds <= 300
+                and previous.started < finished <= self.started <= finished + event_seconds + 180
                 and not self.last_marker and not self.recent_markers):
             self._event_clock = marker, finished - previous.started
 

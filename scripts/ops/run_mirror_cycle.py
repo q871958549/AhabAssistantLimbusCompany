@@ -142,7 +142,7 @@ def repeated_stall(events: list[dict[str, Any]]) -> bool:
 def watch_battles(mirror: Any, events: list[dict[str, Any]], *, on_record=None, retry_remaining=None,
                   resumed_node=None, resume_fish=False) -> None:
     """Count one dispatch including any fallback as a single battle."""
-    from scripts.ops.mirror_endurance import BossMapClock, active_boss_node, same_event_return
+    from scripts.ops.mirror_endurance import BossMapClock, active_boss_node, link_boss_time, same_event_return
     from tasks.mirror.hollow_farm import TrialStopped
 
     fight = mirror._fight
@@ -179,7 +179,7 @@ def watch_battles(mirror: Any, events: list[dict[str, Any]], *, on_record=None, 
             prior, ended, seq, old = unfinished_boss
             unfinished_boss = None
             if same_event_return(heartbeat, seq, old, node):
-                budget.expect_event_return(prior, ended, single_wave=True)
+                link_boss_time(budget, prior, ended, heartbeat, seq, node)
             elif node is restored or from_map:
                 node = None
         if interrupted_fight:

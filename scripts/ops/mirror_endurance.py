@@ -51,7 +51,7 @@ def continues_after_event(before: dict, after: dict) -> bool:
             return False
     single = valid_marker(previous) and tuple(previous[:2]) == (1, 1) and not gap
     if (not valid_marker(previous) or not valid_marker(start) or type(floor) is not int
-            or not (11 <= floor <= 15 or (floor == 9 and single)) or after.get("floor") != floor
+            or not (11 <= floor <= 15 or (floor == 9 and single) or (floor == 5 and not single and not gap)) or after.get("floor") != floor
             or not valid_marker(before.get("last_wave_turn")) or tuple(previous) != tuple(before["last_wave_turn"])
             or tuple(history[-1]) != tuple(previous) or (len(recent) < 12 and tuple(recent[0]) != tuple(start))
             or (previous[0] >= previous[1] and not single) or start[0] not in (previous[0], previous[0] + 1)
@@ -492,10 +492,35 @@ class BossMapClock:
         return self.floor, self.title, row["routes"][0]
 
 
+def _farm_boss_node(resume: dict, saved: dict, source: str):
+    """A restored farm has an empty decision ledger. Only carry its own confirmed boss node."""
+    from scripts.ops.mirror_decisions import _picked_title
+    from scripts.ops.mirror_recovery import RecoveryDenied
+
+    try:
+        if (not source or source != resume["source"] or not re.fullmatch(r"farm_\d{8}_\d{6}", source)
+                or not resume["confirmed_at"] or resume["resumed_scene"] != resume["last_scene"] or resume["last_scene"] != "battle"
+                or resume["attempt"] not in (1, 2) or saved["outcome"] != "stuck_battle_timeout"
+                or saved["farm_policy"] != "dual-v4" or saved["max_floor"] != 5
+                or (saved["team"], saved["formation_number"]) not in ((1, 3), (2, 2))
+                or not resume.get("verified_hud") or not _farm_clock(resume, saved)):
+            return None
+        row = saved["floor_decisions"][-1]
+        route = row["last_route"]
+        title = _picked_title(row)
+        if (row["floor"] == 5 and title and route["path"] == ["boss"] and route["enter_clicked"] is True
+                and type(route["map_alive"]) is int and 1 <= route["map_alive"] <= 12):
+            return 5, title, route
+    except (TypeError, IndexError, KeyError, AttributeError, RecoveryDenied):
+        return None
+
+
 def resumed_boss_node(resume, saved, advisor_source):
     """Clock identity only. Map re-entry and a retained fight have different time origins."""
     from scripts.ops.mirror_decisions import _picked_title
 
+    if resume and resume.get("mode") == "farm_hard" and resume.get("floor") == 5:
+        return _farm_boss_node(resume, saved, advisor_source)
     mapped = bool(resume and resume.get("resumed_scene") == "mirror_map" and resume.get("boss_map") is True)
     surge = bool(resume and resume.get("surge_turn") is True and resume.get("floor") == 9)
     if (not resume or not saved or not advisor_source or resume.get("source") != advisor_source
@@ -548,7 +573,9 @@ def active_boss_node(mirror, restored=None):
     from scripts.ops.mirror_decisions import _boss_pack
 
     floor = getattr(mirror, "floor", None)
-    if (type(floor) is not int or not (floor == 9 or 11 <= floor <= 15) or not getattr(mirror, "endless_mode", False)
+    endless = getattr(mirror, "endless_mode", False)
+    farm = floor == 5 and not endless and getattr(getattr(mirror, "shop", None), "farm_hard", False) is True
+    if (type(floor) is not int or not (farm or (endless and (floor == 9 or 11 <= floor <= 15)))
             or not getattr(mirror, "hard_mode", False)):
         return None
     advisor = getattr(mirror, "expert_advisor", None)
@@ -569,6 +596,8 @@ def active_boss_node(mirror, restored=None):
         return floor, "插翅虎", row["routes"][0]
     if not isinstance(row, dict) or not (title := _boss_pack(row)):
         return None
+    if farm and getattr(advisor, "confirmed_pack", None) != (floor, title):
+        return None
     if floor == 9 and title != "循环呼吸":
         return None
     return floor, title, row["routes"][-1]
@@ -580,8 +609,30 @@ def same_event_return(heartbeat, last_seq, old, node):
         return False
     span = heartbeat.progress_seq - last_seq
     history = list(getattr(heartbeat, "transitions", ()))
+    battle = "battle" if node[0] == 5 else "extreme_battle"
     return 2 <= span <= len(history) and all(
-        item.get("scene") == ("extreme_battle" if i == 1 else "event")
+        item.get("scene") == (battle if i == 1 else "event")
         and item.get("seq") == last_seq + i and item.get("floor") == node[0]
         for i, item in enumerate(history[-span:], 1)
     )
+
+
+def link_boss_time(budget, prior, ended: float, heartbeat, seq: int, node: tuple) -> None:
+    """Called only on the same verified route and uninterrupted sequence of event records."""
+    if node[0] != 5:
+        budget.expect_event_return(prior, ended, single_wave=True)
+        return
+    spent = 0.0
+    if budget.started - ended > 180:
+        events = list(heartbeat.transitions)[-(heartbeat.progress_seq - seq - 1):]
+        previous = ended
+        for item in events:
+            stamp, duration = item.get("timestamp"), item.get("duration_sec")
+            if (type(stamp) not in (float, int) or type(duration) not in (float, int)
+                    or not previous < stamp <= budget.started or not 0 < duration <= stamp - previous + .01):
+                return
+            previous, spent = stamp, spent + duration
+        # The observed two event handlers took 220.7s. Reject missing or unrelated idle time.
+        if not 0 <= budget.started - ended - spent <= 20:
+            return
+    budget.expect_event_return(prior, ended, event_seconds=spent)

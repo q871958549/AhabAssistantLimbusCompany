@@ -10,6 +10,7 @@ from module.automation import auto
 from module.config import cfg
 from module.logger import log
 from module.perception.event_clock import hug_clock
+from tasks.event import boss_intro
 from tasks.event.needle import dance_story
 from utils.image_utils import ImageUtils
 
@@ -188,13 +189,14 @@ class EventHandling:
             if (question in (cls.ROSE_QUESTION[0], cls.SHADOW_QUESTION[0])
                     and scale == 1 and len(words) == 3):
                 return cls._refracted_check(screenshot, frame, result, question)
-            if question == cls.KROMER_QUESTION[0]:
-                if (scale != 1 or (question, affinity) != cls.KROMER_QUESTION or len(words) != 2
+            if question in (cls.KROMER_QUESTION[0], boss_intro.MOTH_QUESTION[0]):
+                expected = boss_intro.MOTH_QUESTION if question == boss_intro.MOTH_QUESTION[0] else cls.KROMER_QUESTION
+                if (scale != 1 or (question, affinity) != expected or len(words) != 2
                         or not all(.95 <= float(s) <= 1 for s in scores) or not cls._lit_question_card(frame, scale)
-                        or not cls._kromer_intro(frame, result)):
+                        or not boss_intro.matches(frame, result, expected)):
                     return None
                 clock = cls.intro_clock(screenshot)
-                return (*cls.KROMER_QUESTION, clock) if clock is not None else None
+                return (*expected, clock) if clock is not None else None
             if question == cls.KNIGHT_QUESTION[0]:
                 if ((question, affinity) != cls.KNIGHT_QUESTION or len(words) != 2
                         or not all(.95 <= float(s) <= 1 for s in scores) or not cls._lit_question_card(frame, scale)):
@@ -715,31 +717,6 @@ class EventHandling:
         if min(timer.std(), lamp.std()) < 20:
             return None
         return (*identity, (timer.copy(), lamp.copy()))
-
-    @classmethod
-    def _kromer_intro(cls, frame, heading) -> bool:
-        """Match the complete mid-fight narration before the portrait panel opens."""
-        from module.ocr import ocr
-
-        boxes = np.asarray(getattr(heading, "boxes", None), dtype=float)
-        if boxes.shape != (2, 4, 2) or not np.isfinite(boxes).all():
-            return False
-        bounds = np.column_stack((boxes.min(axis=1), boxes.max(axis=1)))
-        if np.max(np.abs(bounds - [[378, 68, 560, 116], [259, 162, 585, 201]])) > 10:
-            return False
-        title, affinity = cls.KROMER_QUESTION
-        for patch, word in ((frame[235:324, 1176:1264], "REC"), (frame[242:342, 1800:2050], affinity),
-                            (frame[330:453, 1600:2150], title)):
-            line = ocr.run(patch)
-            if (tuple(line.txts or ()) != (word,) or len(line.scores or ()) != 1
-                    or not .95 <= float(line.scores[0]) <= 1):
-                return False
-        story = ocr.run(frame[645:954, 129:1313])
-        lines = tuple(story.txts or ())
-        return (len(lines) == len(story.scores or ()) == 3 and all(.95 <= float(s) <= 1 for s in story.scores)
-                and lines[0].removesuffix("。") == "克罗默深深地喘着气。或许正是她成为那副姿态的代价"
-                and lines[1] == "她的姿势凌乱，眼神则不知凝视着何方。"
-                and lines[2] == "克罗默已经精神涣散，如今正是给她致命一击的时机。")
 
     @staticmethod
     def _needle_result(result) -> bool:
