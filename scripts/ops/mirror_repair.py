@@ -59,6 +59,8 @@ def _files(source, push):
 
 def _path(plan):
     suffix = "-reward" if plan.get("kind") in ("encounter_reward", pearl_reward.KIND) else ""
+    if plan.get("kind")==pearl_reward.KIND and plan.get("prior_gift"):
+        suffix="-reward-next"
     if plan.get("kind") == mirror_dawn_finish.KIND:
         suffix = "-extension"
     return STATE / f"{plan['origin']}-f{plan['floor']}{suffix}.json"
@@ -316,6 +318,7 @@ def consider(source, saved, heartbeat, info, maximum):
     try:
         plan = _plan(source, saved, heartbeat, info)
         if not plan and (plan := pearl_reward.evidence(source, saved, heartbeat, info)):
+            plan=pearl_reward.next_gift(source,plan)
             _require(not _path(plan).exists() and not _path(plan).is_symlink() and pearl_reward.live(plan),
                      "未见同一场珍珠战后的未确认饰品，不再出战")
             return dict(info, attempt=maximum, repair=plan)
@@ -337,6 +340,9 @@ def preflight_balance(source, target, info):
     paths = _files(source, info["mode"] == "endless_15f")
     if info["repair"]["kind"] == mirror_noir_permit.KIND:
         mirror_noir_permit.check_target(source, target, info)
+        return None
+    if info["repair"]["kind"]==pearl_reward.KIND and info["repair"].get("prior_gift"):
+        _require(paths[-3:]==[source,source.parent/info["repair"]["prior_gift"],target])
         return None
     if paths[-2:] == [source, target]:
         return None

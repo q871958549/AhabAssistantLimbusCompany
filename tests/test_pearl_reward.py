@@ -124,3 +124,54 @@ def test_gift_only_no_replay(monkeypatch, tmp_path, fault):
         with pytest.raises(rc.RecoveryDenied):
             act()
     assert presses == ([(1293, 1068)] if fault in ("ok", "stale", "repeated") else [])
+
+
+def _second():
+    s = _screen()
+    s["ocr_items"][6]["cx"] = 1474
+    s["scene"] = "battle"
+    for row, text in zip(
+        s["ocr_items"][5:8],
+        ("带有震颤强度的敌方单位阵亡时，下回合随机", "对1名敌方单位（若是异想体，则改为随机部位）造", "生物剧毒药瓶"),
+    ):
+        row["text"] = text
+    return s
+
+
+def test_second_requires_different_gift_and_two_new_lines():
+    assert pearl.panel(_screen(), ":2", 1194, second=True) is None
+    assert pearl.panel(_second(), ":2", 1194) is None
+    assert pearl.panel(_second(), ":2", 1194, second=True) == (1293, 1068, 674)
+    s = _second()
+    s["ocr_items"][5]["text"] = _screen()["ocr_items"][5]["text"]
+    assert pearl.panel(s, ":2", 1194, second=True) is None
+
+
+@pytest.mark.parametrize("rejoin", [True, False])
+def test_never_repeat_first_when_two_gifts_arrive(tmp_path, monkeypatch, rejoin):
+    from types import SimpleNamespace
+
+    from scripts.ops import mirror_recovery as rc
+    from scripts.ops import mirror_repair as rr
+
+    presses = []
+    first = _second() if rejoin else _screen()
+    info = dict(repair=dict(stars=1194), modules_before=39, attempt=2, last_progress_at=100)
+    if rejoin:
+        info["repair"].update(prior_gift="interrupted", funds=674)
+    frames = iter(
+        [first, first]
+        + ([] if rejoin else [_second(), _second()])
+        + [dict(_screen(), scene="mirror_map", ocr_items=[])]
+    )
+    monkeypatch.setattr(rc, "inspect_screen", lambda **kw: (next(frames), 0))
+    monkeypatch.setattr(rr, "_owned", lambda *a: True)
+    monkeypatch.setattr(rr, "_reserve", lambda *a: None)
+    monkeypatch.setattr(pearl.mirror_input_guard, "idle", lambda d: True)
+    auto = SimpleNamespace(
+        check_stop=lambda: None,
+        sleep=lambda t: None,
+        mouse_click_settled=lambda *args, **kw: presses.append(args) or True,
+    )
+    assert pearl.land(tmp_path, tmp_path, info, first, ":2", 20, auto) == (True, 39)
+    assert info["second_gift"] is True and len(presses) == (1 if rejoin else 2)

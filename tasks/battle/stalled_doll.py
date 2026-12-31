@@ -132,5 +132,14 @@ def try_doll_turn(marker: tuple[str, str] | None, *, evidence: dict | None = Non
         return assign(original, proof, capture, auto.sleep, auto.mouse_drag_tracked,
                       auto.mouse_click_settled, display)
 
-    return select_damage(capture, controls, same_board, auto.mouse_click_settled, marker=marker,
-                         evidence=proof, assist=assist)
+    if "pearl" in proof:
+        return False
+    if select_damage(capture, controls, same_board, auto.mouse_click_settled, marker=marker,
+                     evidence=proof, assist=assist):
+        return True
+    if marker == ("1/1", "3") and display and proof.get("before") == ["unknown"]:
+        from tasks.battle import pearl_assignment
+
+        return pearl_assignment.assign(capture(), proof, capture, auto.sleep, auto.mouse_drag_tracked,
+                                       auto.mouse_click_settled, display)
+    return False
