@@ -172,6 +172,10 @@ def _farm_clock(resume: dict, saved: dict) -> float:
 
 def carried_budget(resume, saved):
     """Only after the normal same-game, same-fight verification. A map landing is a new fight."""
+    if resume and resume.get("tiger_pair"):
+        from scripts.ops import noir_tiger
+
+        return noir_tiger.clock(resume, saved)
     if resume and resume.get("surge_turn"):
         from scripts.ops import noir_surge
         from scripts.ops.mirror_recovery import RecoveryDenied

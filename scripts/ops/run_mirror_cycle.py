@@ -1339,7 +1339,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
         elif resume.get("defeat_retry"):
             recovery.verify_retry_page(args.recover_from, out_dir, resume, initial, args.display)
             args.resume_in_place, modules_before = True, resume["modules_before"]
-        elif resume.get("crab_stop") or resume.get("solo_stop") or resume.get("crab_six") or resume.get("calendar_six"):
+        elif any(resume.get(k) for k in ("crab_stop", "solo_stop", "crab_six", "calendar_six", "tiger_pair")):
             recovery.check_screen(initial)
             if initial["scene"] != "battle" or not recovery.verify_short_board(args.recover_from, out_dir, resume, args.display):
                 raise recovery.RecoveryDenied("未核实原战斗与行动槽，保留现场")
@@ -1644,8 +1644,8 @@ def _run_cycle(args: argparse.Namespace) -> int:
         if resume.get("calendar_win_rate"):
             m.expert_advisor.keep_verified_selection = lambda frame: recovery.calendar_board.keep_selection(
                 args.recover_from, out_dir, resume, args.display, frame)
-        if resume.get("aim_stop"):
-            m.expert_advisor.resume_assigned_turn = ("1/3", str(resume["last_wave_turn"][2]))
+        if resume.get("aim_stop") or resume.get("tiger_pair"):
+            m.expert_advisor.resume_assigned_turn = ("1/1" if resume.get("tiger_pair") else "1/3", str(resume["last_wave_turn"][2]))
         if resume.get("sapling_stop") or resume.get("aim_stop"):
             m.expert_advisor.skip_morositas_floor = resume["floor"]
         m.shop.skip_skill_floor = resume.get("skip_skill_floor")
@@ -1669,7 +1669,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
             advisor_source = resume["source"]
             _emit(f"[RECOVERY] restored advisor history from {advisor_source}")
         elif (resume.get("noir_deployment") or resume.get("noir_opening") or resume.get("repair") or resume.get("fusion_stop") or resume.get("hollow_restart") or resume.get("defeat_retry") or resume.get("solo_stop")
-              or resume.get("charge_status_remaining") or resume.get("final_victory") or resume.get("boss_map") or resume.get("crab_six") or resume.get("calendar_six") or "pack_left" in resume):
+              or resume.get("charge_status_remaining") or resume.get("tiger_pair") or resume.get("final_victory") or resume.get("boss_map") or resume.get("crab_six") or resume.get("calendar_six") or "pack_left" in resume):
             raise recovery.RecoveryDenied("中断后无法恢复原局账本，停止操作")
         if resume.get("hollow_controls"):
             if not advisor_source:

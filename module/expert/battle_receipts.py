@@ -275,10 +275,10 @@ def changed_sin_rows(before, after) -> tuple[int, ...] | None:
 
 
 def shifted_gear(frame, scale):
-    """Three or four live slots anchored left of the crossed-out cards on a former seven-slot bar."""
+    """Two to four live slots anchored left of the crossed-out cards on a former seven-slot bar."""
     if not isinstance(frame, np.ndarray) or frame.dtype != np.uint8 or frame.shape != (1440, 2560, 3) or scale != 1.0:
         return None
-    for n, x in ((4, 1368), (3, 1211)):
+    for n, x in ((4, 1368), (3, 1211), (2, 1054)):
         start = frame[987:1024, x - 42 : x + 41]
         if not 0.31 < cv2.countNonZero(cv2.inRange(start, (50, 135, 207), (181, 232, 255))) / (37 * 83) < 0.58:
             continue
@@ -319,7 +319,7 @@ def shifted_gear(frame, scale):
 def trim_empty_gear(frame, scale, columns):
     """A bright shifted hub looks like a bonus skill for the last standing portrait."""
     if (
-        len(columns) not in (4, 5)
+        len(columns) not in (3, 4, 5)
         or columns[-1].get("is_portrait") is not False
         or any(not c.get("is_portrait") for c in columns[:-1])
     ):

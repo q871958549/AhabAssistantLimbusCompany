@@ -15,6 +15,7 @@ import psutil
 
 from scripts.ops import farm_doll, managed_display, mirror_dawn_finish, mirror_farm_stage, mirror_repair, noir_surge
 from scripts.ops import mirror_calendar as calendar_board
+from scripts.ops import noir_tiger as tiger
 from scripts.ops.inspect_screen import inspect_screen
 from scripts.ops.mirror_stalled_board import crab_board as _crab_board
 from scripts.ops.mirror_state import read_json, write_json
@@ -297,7 +298,7 @@ def _stalled_battle_interruption(source, s, h):
     stats = s.get("telemetry")
     floor = s.get("max_floor")
     if (not game or not push_matches(s) or s.get("starlight_preset") != "full_3"
-            or floor not in (11, 13, 15) or h.get("floor") != floor or h.get("scene") != "extreme_battle"
+            or floor not in (11, 13, 14, 15) or h.get("floor") != floor or h.get("scene") != "extreme_battle"
             or s.get("modules_after") is not None or s.get("starlight_after") is not None
             or type(s.get("modules_before")) is not int or s["modules_before"] < 10
             or type(s.get("entry_starlight")) is not int or s["entry_starlight"] < 1100
@@ -326,8 +327,9 @@ def _stalled_battle_interruption(source, s, h):
         return calendar_board.stopped(source, s, h, packet, shot, frame)
     if floor == 15 and prior.get("boss_map"):
         return final_crab_stop(source, s, h, packet, shot, frame)
-    if floor == 13:
-        return solo_stop(source, s, h, packet, shot, frame, _selected_pack(source, floor))
+    if floor in (13, 14):
+        return (tiger.stopped(source, s, h, packet, shot, frame) if floor == 14
+                else solo_stop(source, s, h, packet, shot, frame, _selected_pack(source, floor)))
     if floor == 11:
         captures = sorted(source.glob("stuck_oscillation_f11_*.jpg"))
         if (prior.get("floor") == floor or _selected_pack(source, floor) != "去海边激蟹"
@@ -1478,11 +1480,10 @@ def pending_sapling_ready(info, display, *, initial=None):
 
 def verify_short_board(source, out_dir, info, display):
     from scripts.ops.mirror_stalled_board import verify_final_crab, verify_solo
-    if info.get("calendar_six"):
-        return calendar_board.verify(source, out_dir, info, display)
-    if info.get("crab_six"):
-        return verify_final_crab(source, out_dir, info, display)
-    return (verify_solo if info.get("solo_stop") else verify_crab_board)(source, out_dir, info, display)
+    if info.get("calendar_six") or info.get("tiger_pair"):
+        return (tiger if info.get("tiger_pair") else calendar_board).verify(source, out_dir, info, display)
+    verify = verify_final_crab if info.get("crab_six") else verify_solo if info.get("solo_stop") else verify_crab_board
+    return verify(source, out_dir, info, display)
 
 
 def verify_crab_board(source, out_dir, info, display):
@@ -3846,7 +3847,6 @@ def _matches_split_header(screen, hud):
 
 
 def verify_surviving_battle(info, initial, out_dir, display):
-    """Use the dedicated board verifier first, then check a surviving fight or adjacent wave."""
     if "farm_stage" in info or noir_surge.applies(info):
         return (mirror_farm_stage if "farm_stage" in info else noir_surge).verify(info, initial, out_dir, display)
     start, pending, partial = current_game_start(), info.get("pending_retry") is True, info.get("submitted_turn_only")
