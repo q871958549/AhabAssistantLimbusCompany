@@ -53,6 +53,61 @@ def _setup(monkeypatch, tmp_path, *, condition="ok", latest_team=2):
     return calls
 
 
+@pytest.mark.parametrize("case", [
+    "saved", "stopped", "newer", "busy", "changed", "paid", "older", "different_day",
+    "not_owner", "unverified", "denied", "daily", "no_display", "manual", "incomplete", "partial", "running",
+])
+def test_paused_game_loss_never_starts_a_new_rotation(tmp_path, monkeypatch, case):
+    from scripts.ops import mirror_input_guard, mirror_repair
+
+    calls = _setup(monkeypatch, tmp_path)
+    now = time.time()
+    state = dict(phase="PAUSED", paused_phase="WAIT_RESOURCES", run_started_at=now - 120,
+                 run_dir=str(tmp_path / "run_20261231_020504"), wait_reason="星芒不足转困五: " + DENIED["error_detail"])
+    if case == "manual":
+        state["wait_reason"] = "手动暂停"
+    if case == "stopped":
+        state["user_stop"] = True
+    source = tmp_path / "farm_20261231_085042"
+    data = dict(mode="farm_hard", outcome="game_lost", team=1, starlight_preset="value",
+                modules_before=38, max_floor=2, entry_starlight=1150)
+    if case == "paid":
+        data["modules_after"] = 33
+    if case in ("partial", "running"):
+        data["outcome"] = "" if case == "partial" else "running"
+    write_json(source / "cycle_summary.json", data)
+    write_json(source / "cycle_review.json", dict(data, run="wrong" if case == "unverified" else source.name))
+    if case == "newer":
+        (tmp_path / "farm_20261231_091510").mkdir()
+    write_json(Path(state["run_dir"]) / "cycle_summary.json", {} if case == "changed" else DENIED)
+    monkeypatch.setattr(mirror_repair, "OPS", tmp_path)
+    monkeypatch.setattr(mirror_input_guard, "idle", lambda d: case != "busy")
+    monkeypatch.setattr(loop, "game_in_loop_scope", lambda g: case != "not_owner")
+    monkeypatch.setattr(managed_display, "active", lambda: None if case == "no_display" else ":2")
+    monkeypatch.setattr(farm.daily_schedule, "DailyPlan",
+                        lambda: SimpleNamespace(status=lambda: "pending" if case == "daily" else "complete"))
+    monkeypatch.setattr(farm, "game_day", lambda dt=None: "old" if dt and case == "different_day" else "today")
+    monkeypatch.setattr(farm.recovery, "current_game_start", lambda: now - 3)
+
+    def check(path, mode, team, preset):
+        assert (path, mode, team, preset) == (source, "farm_hard", 1, "value")
+        if case == "denied":
+            raise farm.recovery.RecoveryDenied("recovery limit")
+        return dict(source=source.name, last_scene="battle", started_at=now - (130 if case == "older" else 60),
+                    last_progress_at=now - 30, floor=2, entry_starlight=1150, team=1,
+                    modules_before=38, last_wave_turn=None if case == "incomplete" else [1, 1, 2])
+
+    monkeypatch.setattr(farm.recovery, "checkpoint", check)
+    assert farm.start_for_starlight(state, DENIED) == (case == "saved")
+    if case == "saved":
+        assert len(calls) == 1
+        assert calls[0][-4:] == ["-m", "scripts.ops.farm_chain", "--after", str(source)]
+        assert not any("run_mirror_cycle" in arg for arg in calls[0])
+        assert loop.load_state()["phase"] == "PAUSED"
+    else:
+        assert not calls
+
+
 @pytest.mark.parametrize("latest_team,expected_team", [(2, 1), (1, 2), (None, 1)])
 def test_starlight_denial_launches_other_team_farm(monkeypatch, tmp_path, latest_team, expected_team):
     calls = _setup(monkeypatch, tmp_path, latest_team=latest_team)

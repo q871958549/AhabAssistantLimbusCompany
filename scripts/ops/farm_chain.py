@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 import psutil
@@ -376,6 +377,47 @@ def _latest_farm_team() -> int:
     return 1
 
 
+def _lost_source(state, summary, display):
+    """After a failed relogin, re-enter the existing review chain, never a fresh rotation."""
+    from module.expert.battle_evidence import valid_marker
+    from scripts.ops import mirror_input_guard, mirror_repair
+
+    if state.get("phase") != "PAUSED":
+        return None
+    if (state.get("paused_phase") != "WAIT_RESOURCES" or not str(state.get("wait_reason")).startswith("星芒不足转困五")
+            or any(state.get(k) for k in ("user_stop", "stop", "pause_requested", "stop_reason", "request_id",
+                                           "accepted_at", "dispatch_id", "analyst_dispatched_at"))):
+        raise recovery.RecoveryDenied("不属于自动星芒轮换")
+    latest = max(OPS.glob("farm_*/cycle_summary.json"), key=lambda p: p.parent.name, default=None)
+    if latest is None:
+        return None
+    saved = read_json(latest)
+    if not saved.get("outcome") or saved["outcome"] == "running":
+        raise recovery.RecoveryDenied("上一局记录不完整")
+    if saved["outcome"] != "game_lost":
+        return None
+    source = latest.parent
+    review = read_json(source / "cycle_review.json")
+    if (mirror_repair._files(source, False)[-1:] != [source] or latest.is_symlink()
+            or loop.latest_summary(state) != summary or review.get("run") != source.name
+            or any(review.get(k) != saved[k] for k in ("outcome", "mode", "team", "max_floor"))
+            or saved.get("modules_after") is not None or saved.get("starlight_after") is not None
+            or daily_schedule.DailyPlan().status() != "complete"):
+        raise recovery.RecoveryDenied("未核实最新中断局、日常或领取状态")
+    info = recovery.checkpoint(source, "farm_hard", saved["team"], "value")
+    runners, games = loop.wd.scan_procs()
+    game = recovery.current_game_start()
+    if (info["source"] != source.name or info["last_scene"] != "battle"
+            or not valid_marker(info.get("last_wave_turn")) or info["modules_before"] < 20
+            or type(info["entry_starlight"]) is not int or info.get("repair")
+            or not game or not 0 < state["run_started_at"] < info["started_at"] <= info["last_progress_at"] < game
+            or game_day(datetime.fromtimestamp(info["started_at"], timezone.utc)) != game_day()
+            or runners or len(games) != 1 or not loop.game_in_loop_scope(games) or not loop._runner_slot_available()
+            or not mirror_input_guard.idle(display) or read_json(latest) != saved):
+        raise recovery.RecoveryDenied("原局或隔离窗口未核实")
+    return source
+
+
 def start_for_starlight(state, summary):
     """Divert a starlight-denied 15F run to the five-floor farm instead of stalling."""
     if (summary.get("mode") != "endless_15f" or summary.get("outcome") != "recovery_denied"
@@ -409,6 +451,11 @@ def start_for_starlight(state, summary):
     display = managed_display.active()
     if not display:
         return False
+    try:
+        lost = _lost_source(state, summary, display)
+    except (recovery.RecoveryDenied, KeyError, TypeError, ValueError, OSError, OverflowError) as exc:
+        loop.log(f"困五接续未通过，保留现场 {exc}")
+        return False
     loop.save_state(dict(state, phase="PAUSED", paused_phase="WAIT_RESOURCES",
                          wait_reason=f"星芒不足转困五: {summary.get('error_detail')}"[:200]))
     farm = shlex.join([str(loop.wd.PY), "-u", str(loop.wd.RUNNER_SCRIPT),
@@ -416,11 +463,12 @@ def start_for_starlight(state, summary):
                        # Managed rotations always use the two dedicated full formations.
                        "--min-modules", "20", "--max-minutes", "120", "--out-dir", str(run_dir)])
     # The chain reviews each finished farm and launches the next rotation or the 15F push.
-    chain = shlex.join([str(loop.wd.PY), "-u", "-m", "scripts.ops.farm_chain", "--after", str(run_dir)])
+    review = [str(loop.wd.PY), "-u", "-m", "scripts.ops.farm_chain", "--after", str(lost or run_dir)]
+    chain = shlex.join(review)
     log_path = shlex.quote(str(run_dir) + ".log")
     cmd = ["systemd-run", "--user", "--collect", "--quiet", "--unit=aalc-mirror-review-farm",
-           f"--working-directory={loop.ROOT}", f"--setenv=AALC_ISOLATED_DISPLAY={display}",
-           "/bin/sh", "-c", f"{farm} > {log_path} 2>&1; exec {chain} >> {log_path} 2>&1"]
+           f"--working-directory={loop.ROOT}", f"--setenv=AALC_ISOLATED_DISPLAY={display}"]
+    cmd += review if lost else ["/bin/sh", "-c", f"{farm} > {log_path} 2>&1; exec {chain} >> {log_path} 2>&1"]
     try:
         proc = loop._run(cmd, timeout=30)
     except subprocess.TimeoutExpired:
@@ -431,7 +479,7 @@ def start_for_starlight(state, summary):
         loop.save_state(state)
         loop.log("转困五启动失败，恢复原状态")
         return False
-    loop.log(f"星芒不足，转困五刷取 {run_dir.name} 队伍 {team}")
+    loop.log(f"困五重登，交由原链复核 {lost.name}" if lost else f"星芒不足，转困五刷取 {run_dir.name} 队伍 {team}")
     return True
 
 
