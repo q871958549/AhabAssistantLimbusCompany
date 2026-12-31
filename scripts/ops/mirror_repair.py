@@ -21,6 +21,7 @@ from scripts.ops import (
     mirror_dawn_handoff,
     mirror_noir_permit,
     mirror_reward_handoff,
+    pearl_reward,
 )
 from scripts.ops.mirror_state import read_json
 
@@ -57,7 +58,7 @@ def _files(source, push):
 
 
 def _path(plan):
-    suffix = "-reward" if plan.get("kind") == "encounter_reward" else ""
+    suffix = "-reward" if plan.get("kind") in ("encounter_reward", pearl_reward.KIND) else ""
     if plan.get("kind") == mirror_dawn_finish.KIND:
         suffix = "-extension"
     return STATE / f"{plan['origin']}-f{plan['floor']}{suffix}.json"
@@ -314,6 +315,10 @@ def consider(source, saved, heartbeat, info, maximum):
         return info
     try:
         plan = _plan(source, saved, heartbeat, info)
+        if not plan and (plan := pearl_reward.evidence(source, saved, heartbeat, info)):
+            _require(not _path(plan).exists() and not _path(plan).is_symlink() and pearl_reward.live(plan),
+                     "未见同一场珍珠战后的未确认饰品，不再出战")
+            return dict(info, attempt=maximum, repair=plan)
         if not plan and (saved.get("recovery") or {}).get("repair"):
             plan = mirror_reward_handoff.evidence(source, saved, heartbeat, info)
             if plan and not mirror_reward_handoff.current_panel(plan):
@@ -725,6 +730,8 @@ def land(source, out, info, initial, display, auto, read_resources, minimum):
             return mirror_dawn_finish.land(source, out, info, initial, display, minimum)
         if info["repair"]["kind"] == "encounter_reward":
             return mirror_reward_handoff.land(source,out,info,initial,display,minimum)
+        if info["repair"]["kind"] == pearl_reward.KIND:
+            return pearl_reward.land(source,out,info,initial,display,minimum,auto)
         rc.check_screen(initial)
         if previous is not None:
             _require(initial["scene"] == "lobby" and read_resources()[0] == previous, "前次压饼后的模块余额不一致")
@@ -768,6 +775,8 @@ def restore(advisor, source, out, info):
         if plan["kind"] == mirror_dawn_finish.KIND:
             return mirror_dawn_finish.restore(advisor, source, s, h, info, original)
         expected = rc._describe_interruption(source, info["mode"], info["team"], info["preset"], s, h)
+        if plan["kind"] == pearl_reward.KIND:
+            return pearl_reward.restore(advisor,source,s,h,info,expected,original)
         if plan["kind"] == mirror_noir_permit.KIND:
             return mirror_noir_permit.restore(advisor, source, out, info, expected, original, s)
         if original != dict(expected, repair=plan):
