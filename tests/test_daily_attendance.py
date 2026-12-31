@@ -101,6 +101,77 @@ def test_late_reward_replaces_poster_before_the_close_click():
     assert calls == [(1310, 944), (2314, 327)]
 
 
+def _opening():
+    return [
+        ("活动期间，您可以根据墨计出勤天数获得相应奖励", 1210, 373),
+        ("每天05:00（CST）可进行补签", 1108, 396),
+        ("以130付费狂气购买巴解锁的奖励", 1110, 421),
+        ("第14天", 2152, 801),
+        ("LUNACY", 1110, 1269),
+    ]
+
+
+@pytest.mark.parametrize("case", [
+    "award", "poster", "partial", "one_frame", "wrong_game", "price", "wrong_place", "confirm", "duplicate",
+    "missing", "paid", "unknown", "expired", "abandon", "reused", "dim", "late", "intermediate", "stolen", "wallet",
+    "second_wallet",
+])
+def test_login_waits_out_fade_without_making_it_an_actionable_frame(case):
+    from PIL import Image
+
+    img = Image.new("RGB", (2560, 1440))
+    pairs = _opening()
+    if case == "price":
+        pairs[2] = ("以260付费狂气购买已解锁的奖励。", 1110, 421)
+    if case == "wrong_place":
+        pairs[2] = (pairs[2][0], 1100, 810)
+    if case == "duplicate":
+        pairs.append(pairs[2])
+    if case in {"confirm", "paid", "abandon"}:
+        pairs.append(({"confirm": "确认", "paid": "是否购买补签", "abandon": "放弃"}[case], 1310, 944))
+    if case == "unknown":
+        pairs.pop(3)
+    if case == "wallet":
+        pairs[-1] = ("LUNACY", 1100, 721)
+    if case == "second_wallet":
+        pairs.append(pairs[-1])
+    if case == "intermediate":
+        img, pairs = _image(), _offer()
+    calls, reads = [], []
+    sent = {"award"} if case == "expired" else set()
+
+    def fresh():
+        reads.append(True)
+        if case == "reused":
+            return img, pairs
+        if case == "missing":
+            return None, []
+        if case == "partial" or (case == "intermediate" and len(reads) == 1):
+            return img.copy(), _opening()
+        if case == "one_frame" and len(reads) > 1:
+            return img.copy(), []
+        if case == "poster" or (case == "late" and len(reads) == 1):
+            return _image(), _offer()
+        if case == "dim":
+            return _image(True), _offer()
+        return _image(True), _award()
+
+    def owner():
+        return case != "wrong_game" and not (case == "stolen" and reads)
+
+    result, _ = login.login_attendance(img, pairs, fresh, lambda *pos: calls.append(pos), sent, owner)
+    expected = {"poster": "close", "late": "award", "award": "award", "intermediate": "award"}.get(case)
+    assert result == expected
+    assert calls == {"close": [(2314, 327)], "award": [(1310, 944)]}.get(expected, [])
+    if case in {"confirm", "wrong_game", "price", "wrong_place", "duplicate", "paid", "abandon", "unknown",
+                "wallet", "second_wallet"}:
+        assert not reads
+    if case == "partial":
+        assert len(reads) == 3
+    if expected:
+        assert len(reads) == (3 if case in ("intermediate", "late") else 2)
+
+
 @pytest.mark.parametrize(
     "issue",
     [

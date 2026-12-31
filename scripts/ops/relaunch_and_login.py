@@ -106,6 +106,60 @@ def dismiss_attendance(img, pairs, fresh, click, sent, same_game):
     return kind
 
 
+def _poster_fading(img, pairs):
+    """A partial banner can justify waiting, never an input or a relaxed target."""
+    if img is None or img.size != (2560, 1440):
+        return False
+    schedule = "每天05:00（CST）可进行补签"
+    notices = {"以130付费狂气购买已解锁的奖励", "以130付费狂气购买巴解锁的奖励"}
+    found = []
+    other = []
+    footer = False
+    for text, x, y in pairs:
+        if text.rstrip("。") in notices and abs(x - 1117) <= 20 and abs(y - 423) <= 16:
+            found.append("notice")
+        elif text.rstrip("，") == schedule and abs(x - 1096) <= 20 and abs(y - 398) <= 16:
+            found.append("schedule")
+        elif text == "第14天" and abs(x - 2152) <= 20 and abs(y - 802) <= 16:
+            found.append("day")
+        elif text == "LUNACY" and abs(x - 1110) <= 20 and abs(y - 1269) <= 16 and not footer:
+            # Lobby wallet visible through a fading poster. Never exclude it in _attendance_target.
+            footer = True
+        else:
+            other.append(text)
+    rest = "".join(other).replace(" ", "").lower()
+    danger = (*UNSAFE_DIALOG_WORDS, "取消", "狂气", "补签", "支付", "是否", "确定", "领取", "确认",
+              "消耗", "错误", "重新连接", "服务器", "abandon", "connecting", "confirm", "purchase", "lunacy")
+    return (sorted(found) == ["day", "notice", "schedule"] and "活动期间" in rest
+            and not any(word.lower() in rest for word in danger))
+
+
+def login_attendance(img, pairs, fresh, click, sent, same_game):
+    """Discard up to three opening frames across both reads. Keep the original two-frame rule."""
+    remaining = 3
+    last = img
+
+    def stable(frame, rows):
+        nonlocal remaining, last
+        while frame is not None:
+            last = frame
+            if not _poster_fading(frame, rows):
+                return frame, rows
+            if not remaining or not same_game():
+                break
+            remaining -= 1
+            frame, rows = fresh()
+            if frame is last or not same_game():
+                break
+        return None, []
+
+    first, reading = stable(img, pairs)
+    if first is None:
+        return None, last
+    action = dismiss_attendance(first, reading, lambda: stable(*fresh()), click, sent, same_game)
+    return action, last
+
+
 def _dismiss_event_popup_x(auto_obj: Any, img: Any) -> bool:
     """Close an attendance/event overlay via the verified yellow-X template."""
     tpl_path = ROOT / "assets" / "images" / "default" / "share" / EVENT_CLOSE_TEMPLATE
@@ -364,7 +418,7 @@ def main() -> int:
             games = watchdog_mirror.scan_procs()[1]
 
             def same_game():
-                return (len(games) == 1 and managed_display.enabled() and managed_display.matches(args.display)
+                return (len(games) == 1 and target.matches() and managed_display.enabled() and managed_display.matches(args.display)
                         and watchdog_mirror.scan_procs()[1] == games)
 
             # A receipt can appear during the first poster animation. Wait for
@@ -372,9 +426,9 @@ def main() -> int:
             if time.monotonic() - last_click_ts < 3:
                 time.sleep(1)
                 continue
-            action = dismiss_attendance(img, pairs, fresh, auto.mouse_click, attendance_sent, same_game)
+            action, last_frame = login_attendance(img, pairs, fresh, auto.mouse_click, attendance_sent, same_game)
             if not action:
-                img.save(diag_lobby)
+                last_frame.save(diag_lobby)
                 _emit("STATUS=UNVERIFIED_ATTENDANCE")
                 return EXIT_LOGIN_TIMEOUT
             _emit(f"Verified attendance layer {action}")
