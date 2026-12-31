@@ -36,6 +36,7 @@ from module.perception.mirror_gate import MirrorMaintenanceError  # noqa: E402
 from scripts.ops import farm_occupied as occupied  # noqa: E402
 from scripts.ops import managed_display, mirror_decisions, mirror_repair, mirror_teams, mirror_victory  # noqa: E402
 from scripts.ops import mirror_charge_status as charge_status  # noqa: E402
+from scripts.ops import mirror_final_result as final_result  # noqa: E402
 from scripts.ops import mirror_recovery as recovery  # noqa: E402
 from scripts.ops.mirror_credit import capture_offer, confirmed_push_clear, farm_debit_balance  # noqa: E402
 from scripts.ops.mirror_report import capture_delayed_total, capture_receipt, review_cycle  # noqa: E402
@@ -217,8 +218,7 @@ def watch_battles(mirror: Any, events: list[dict[str, Any]], *, on_record=None, 
             mirror._battle_budget = None
             heartbeat.battle_budget = None
         elapsed = mirror.battle_total_time - before
-        # Heartbeats measure controller activity. Only the separate battle
-        # budget verifies changes in the game's wave and turn counters.
+        final_result.check_exit(mirror, budget, blocked=bool(interrupted or dispatch_error or settlement_pending))
         updates = mirror.progress_heartbeat.progress_seq - before_seq
         flagged = bool(getattr(mirror, "_last_battle_stalled", False))
         confirmed = bool(budget.exit_scene) and not budget.expired
@@ -1236,13 +1236,13 @@ def _run_cycle(args: argparse.Namespace) -> int:
 
     resume = farm_prompt = pending_charge = None
     reload_requested = args.resume_in_place and not args.recover_from
-    check_clear = getattr(args, "check_after_clear", None)
-    check_debit = getattr(args, "check_after_debit", None)
+    check_clear, check_debit = getattr(args, "check_after_clear", None), getattr(args, "check_after_debit", None)
     debit_balance = None
     previous_dir = check_clear or check_debit or args.check_after_loss
     if previous_dir:
         previous = read_json(previous_dir / "cycle_summary.json")
         if check_clear:
+            previous = final_result.reconcile(previous_dir, previous, recovery.current_game_start())
             valid = confirmed_push_clear(previous_dir, previous, recovery.current_game_start())
         elif check_debit:
             debit_balance = farm_debit_balance(previous_dir, previous, recovery.current_game_start())

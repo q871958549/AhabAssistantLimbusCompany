@@ -1138,6 +1138,11 @@ def confirmed_push_clear(run, summary, session_start):
     """Require the same session's 15F receipt and lobby debit before probing an empty entrance."""
     if not session_start or not push_clear_candidate(summary):
         return False
+    from scripts.ops import mirror_final_result as final
+
+    if isinstance(summary, final.PaidFinal):
+        restored = final.reconcile(run, read_json(run / "cycle_summary.json"), session_start)
+        return isinstance(restored, final.PaidFinal) and restored == summary
     return _push_receipt(run, summary, session_start)
 
 

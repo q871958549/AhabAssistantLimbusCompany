@@ -26,6 +26,7 @@ from scripts.ops.mirror_credit import (
     farm_debit_candidate,
     push_clear_candidate,
 )
+from scripts.ops.mirror_final_result import reconcile
 from scripts.ops.mirror_report import review_cycle
 from scripts.ops.mirror_state import read_json, write_json
 from scripts.ops.mirror_teams import PUSH_TEAM, farm_after  # noqa: E402
@@ -325,8 +326,9 @@ def start_after_push(state, bundle):
     summary = read_json(source / "cycle_summary.json")
     if summary.get("mode") != "endless_15f":
         return False
+    game = recovery.current_game_start()
     if (not recovery.loss_candidate(recovery.recheck_exit_balance(source, summary))
-            and not confirmed_push_clear(source, summary, recovery.current_game_start())):
+            and not confirmed_push_clear(source, reconcile(source, summary, game), game)):
         return False
     local = read_json(bundle.with_name("local-review.json"))
     if local.get("source") == "postmortem":
@@ -585,6 +587,8 @@ def follow(run_dir, stamp):
                 or (summary.get("outcome") == "hollow_unverified" and not (controls or frozen))):
             _emit(f"保留现场 {run_dir.name} {summary.get('outcome')} {summary.get('error_detail') or ''}")
             return 0
+        if summary.get("mode") == "endless_15f" and summary.get("outcome") == "stuck_repeated_battle":
+            summary = reconcile(run_dir, summary, recovery.current_game_start())
         after_clear = (push_clear_candidate(summary)
                        and confirmed_push_clear(run_dir, summary, recovery.current_game_start()))
         after_push = summary.get("mode") == "endless_15f" and (after_clear or recovery.loss_candidate(summary))
