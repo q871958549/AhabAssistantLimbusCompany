@@ -55,6 +55,45 @@ def active() -> str | None:
     return scoped_display(scan_procs()[1], Path("/proc"), lambda d: _socket(d).is_socket())
 
 
+def login_scope(proc: Path = Path("/proc")) -> str | None:
+    try:
+        group = (proc / "self/cgroup").read_text().strip()
+    except (OSError, ValueError):
+        return None
+    return group if group.endswith("/aalc-game-relaunch.scope") else None
+
+
+def login_player(earliest_tick: int, proc: Path = Path("/proc")) -> tuple[int, int, str] | None:
+    """Bind login only to a player born in the launcher's own dedicated systemd scope."""
+    from scripts.ops.watchdog_mirror import scan_procs
+
+    if not enabled():
+        return None
+    runners, games = scan_procs()
+    if runners or len(games) != 1:
+        return None
+    player = proc / str(games[0])
+
+    def start_tick():
+        # Field 22 follows the parenthesised command name, which can contain spaces.
+        return int((player / "stat").read_text().rsplit(")", 1)[1].split()[19])
+
+    try:
+        birth = start_tick()
+        group = login_scope(proc)
+        if birth < earliest_tick or not group or (player / "cgroup").read_text().strip() != group:
+            return None
+        display = scoped_display(games, proc, lambda d: _socket(d).is_socket())
+        if not display:
+            return None
+        path = _socket(display)
+        if path.is_symlink() or path.stat().st_uid != os.getuid() or start_tick() != birth:
+            return None
+        return games[0], birth, display
+    except (OSError, ValueError, IndexError):
+        return None
+
+
 def matches(display: str | None) -> bool:
     return bool(display and display == active())
 

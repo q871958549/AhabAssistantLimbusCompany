@@ -9,7 +9,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
@@ -162,8 +162,24 @@ def _emit(msg: str) -> None:
     sys.stdout.flush()
 
 
-def launch_and_detect(out_dir: Path, display: str) -> bool:
+class LoginTarget(NamedTuple):
+    display: str
+    player: tuple[int, int, str] | None = None
+
+    def matches(self) -> bool:
+        from scripts.ops import managed_display
+
+        return self.player is None or managed_display.login_player(self.player[1]) == self.player
+
+
+def launch_and_detect(out_dir: Path, display: str, *, is_hint: bool = False) -> LoginTarget | None:
     """Ensure isolated gamescope display is running and reachable."""
+    if is_hint:
+        from scripts.ops import managed_display, watchdog_mirror
+
+        if not managed_display.enabled() or display not in managed_display.DISPLAYS or not managed_display.login_scope():
+            _emit("STATUS=UNVERIFIED_LAUNCH_SCOPE")
+            return None
     out_dir.mkdir(parents=True, exist_ok=True)
     relaunch_log = out_dir / "relaunch_updated.log"
     env = {**os.environ, "AALC_ISOLATED_DISPLAY": display}
@@ -177,11 +193,16 @@ def launch_and_detect(out_dir: Path, display: str) -> bool:
         check=False,
     )
     if probe.returncode == 0:
-        if not probe.stdout.strip().endswith(f"DISPLAY={display}"):
+        if is_hint or not probe.stdout.strip().endswith(f"DISPLAY={display}"):
             _emit("STATUS=WRONG_DISPLAY")
-            return False
+            return None
         _emit(f"Reusing active isolated display: {probe.stdout.strip()}")
-        return True
+        return LoginTarget(display)
+    if is_hint:
+        if watchdog_mirror.scan_procs() != ([], []):
+            _emit("STATUS=LAUNCH_OCCUPIED")
+            return None
+        earliest_tick = int(time.clock_gettime(time.CLOCK_BOOTTIME) * os.sysconf("SC_CLK_TCK"))
     with relaunch_log.open("w", encoding="utf-8") as log_f:
         subprocess.Popen(
             [str(ROOT / ".venv/bin/python"), str(ROOT / "scripts/launch_isolated_limbus.py"), "--launch"],
@@ -203,14 +224,23 @@ def launch_and_detect(out_dir: Path, display: str) -> bool:
             check=False,
         )
         if r.returncode == 0:
+            if is_hint:
+                # Gamescope chooses its own X server. The pre-launch free slot
+                # is not a reservation. Require this new player's actual display.
+                player = managed_display.login_player(earliest_tick)
+                if not player or not r.stdout.strip().endswith(f"DISPLAY={player[2]}"):
+                    _emit("STATUS=UNVERIFIED_LAUNCH")
+                    return None
+                _emit(f"Managed launch hint={display} player={player[0]} DISPLAY={player[2]}")
+                return LoginTarget(player[2], player)
             if not r.stdout.strip().endswith(f"DISPLAY={display}"):
                 _emit("STATUS=WRONG_DISPLAY")
-                return False
+                return None
             _emit(f"Detected isolated display after {(i + 1) * 3}s: {r.stdout.strip()}")
-            return True
+            return LoginTarget(display)
         time.sleep(3)
     _emit("STATUS=LAUNCH_DETECT_TIMEOUT")
-    return False
+    return None
 
 
 def ocr_pairs(ocr_obj: Any, img: Any) -> list[tuple[str, int, int]]:
@@ -254,7 +284,9 @@ def find_btn(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Relaunch Limbus Company in isolated display and reach clean Lobby.")
-    parser.add_argument("--display", default=":2", help="Isolated X11 display (default: :2)")
+    target_arg = parser.add_mutually_exclusive_group()
+    target_arg.add_argument("--display", default=":2", help="Required isolated X11 display (default: :2)")
+    target_arg.add_argument("--launch-hint", help="Free slot hint for a new controller-owned game only")
     parser.add_argument(
         "--out-dir",
         default=str(ROOT / "logs" / "ops"),
@@ -267,10 +299,16 @@ def main() -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     diag_lobby = out_dir / "diag_updated_lobby.png"
 
-    if not launch_and_detect(out_dir=out_dir, display=args.display):
+    hinted = args.launch_hint is not None
+    target = launch_and_detect(out_dir=out_dir, display=args.launch_hint if hinted else args.display, is_hint=hinted)
+    if not target:
         return EXIT_LAUNCH_DETECT_TIMEOUT
 
     time.sleep(5)
+    if not target.matches():
+        _emit("STATUS=LAUNCH_OWNER_CHANGED")
+        return EXIT_LAUNCH_DETECT_TIMEOUT
+    args.display = target.display
     os.environ["AALC_ISOLATED_DISPLAY"] = args.display
 
     logging.getLogger("RapidOCR").setLevel(logging.WARNING)
@@ -287,6 +325,9 @@ def main() -> int:
     attendance_sent = set()
 
     while time.monotonic() - t0 < float(args.timeout):
+        if not target.matches():
+            _emit("STATUS=LAUNCH_OWNER_CHANGED")
+            return EXIT_LAUNCH_DETECT_TIMEOUT
         elapsed = time.monotonic() - t0
         img = auto.take_screenshot(gray=False)
         if img is None:

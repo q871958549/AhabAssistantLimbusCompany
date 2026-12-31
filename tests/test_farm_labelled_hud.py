@@ -112,6 +112,8 @@ def test_restore_only_the_existing_clock(case):
         "ok",
         "overlay",
         "stale",
+        "cross_reset",
+        "after_reset",
         "still",
         "conflict",
         "pressed",
@@ -125,13 +127,22 @@ def test_restore_only_the_existing_clock(case):
     ],
 )
 def test_live_turn_evidence_is_required_in_both_processes(monkeypatch, tmp_path, case):
-    import time
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
 
     import cv2
 
+    from scripts.ops import daily_refill
     from scripts.ops import mirror_input_guard as guard
     from scripts.ops import mirror_recovery as rc
 
+    # A 65-minute-old turn belongs to yesterday when the suite runs shortly
+    # after reset. Fix both clocks, keeping the real game-day conversion.
+    dawn = case in ("cross_reset", "after_reset")
+    now = datetime(2026, 12, 30, 21 if dawn else 11, 5, tzinfo=timezone.utc)
+    game_day = daily_refill.game_day
+    monkeypatch.setattr(daily_refill, "game_day", lambda stamp=None: game_day(stamp or now))
+    monkeypatch.setattr(stage, "time", SimpleNamespace(time=now.timestamp))
     src = tmp_path / "farm_20261230_173813"
     out = tmp_path / "farm_20261230_194156"
     src.mkdir()
@@ -149,11 +160,11 @@ def test_live_turn_evidence_is_required_in_both_processes(monkeypatch, tmp_path,
         farm_stage=dict(kind="labelled_seven", image="old.png", game=1),
         attempt=1,
         source=src.name,
-        interrupted_at=time.time() - (172800 if case == "stale" else 3900),
+        interrupted_at=now.timestamp() - {"stale": 172800, "after_reset": 60}.get(case, 3900),
         last_wave_turn=[1, 1, 4],
     )
     if case == "before":
-        info["interrupted_at"] = time.time() + 300
+        info["interrupted_at"] = now.timestamp() + 300
     if case == "duplicate":
         info["attempt"] = 2
     monkeypatch.setattr(rc, "checkpoint", lambda *a: dict(info))
@@ -176,8 +187,9 @@ def test_live_turn_evidence_is_required_in_both_processes(monkeypatch, tmp_path,
         ), 0
 
     monkeypatch.setattr(rc, "inspect_screen", capture)
-    assert stage.verify(info, {"scene": "battle"}, out, ":2") is (case == "ok")
-    if case == "ok":
+    expected = case in ("ok", "after_reset")
+    assert stage.verify(info, {"scene": "battle"}, out, ":2") is expected
+    if expected:
         assert len(calls) == 2 and info["verified_hud"] == ["WAVE 1/1", 4]
     else:
         assert "verified_hud" not in info

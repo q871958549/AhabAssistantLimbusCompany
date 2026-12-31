@@ -167,7 +167,8 @@ def relaunch_game() -> bool:
             [
                 "systemd-run", "--user", "--scope", "--quiet",
                 f"--unit={GAME_SCOPE_UNIT}",
-                str(PY), str(ROOT / "scripts" / "ops" / "relaunch_and_login.py"), "--display", display,
+                str(PY), str(ROOT / "scripts" / "ops" / "relaunch_and_login.py"),
+                "--launch-hint" if managed_display.enabled() else "--display", display,
             ],
             cwd=str(ROOT),
             stdin=subprocess.DEVNULL,
@@ -176,7 +177,9 @@ def relaunch_game() -> bool:
             timeout=RELAUNCH_TIMEOUT,
             check=False,
         )
-        tail = "\n".join((proc.stdout or "").strip().splitlines()[-3:])
+        lines = (proc.stdout or "").strip().splitlines()
+        binding = [line for line in lines[:-3] if line.startswith("Managed launch hint=")]
+        tail = "\n".join(binding[:1] + lines[-3:])
         return proc.returncode, tail
 
     try:
