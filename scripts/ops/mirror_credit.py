@@ -372,6 +372,12 @@ def _paid_push_candidate(summary: dict) -> bool:
 _LINGERING_RECEIPT = "奖励确认后回执仍在，停止重复提交"
 
 
+def allows_entrance_probe(summary: dict, expected: int) -> bool:
+    from scripts.ops.mirror_animated_balance import allowed
+
+    return farm_debit_candidate(summary) or allowed(summary, expected)
+
+
 def farm_debit_candidate(summary):
     """A missing or lingering receipt may warrant a balance check, never another claim."""
     before, after = summary.get("modules_before"), summary.get("modules_after")
@@ -556,6 +562,10 @@ def _lobby_modules(path, frame, amount):
 
 def farm_debit_balance(run, summary, session_start):
     """Re-read both lobbies and the actual offer. The predicted balance is for comparison only."""
+    if summary.get("outcome") == "completed":
+        from scripts.ops.mirror_animated_balance import estimate
+
+        return estimate(run, summary, session_start)
     if not session_start or not farm_debit_candidate(summary):
         return None
     try:

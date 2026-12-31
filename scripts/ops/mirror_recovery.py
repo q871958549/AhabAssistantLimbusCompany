@@ -2161,12 +2161,12 @@ def empty_menu_value(screen, *, expected=None, image=None):
 
 
 def check_empty_entrance(summary, screen, *, after_clear=False, debit_balance=None):
-    from scripts.ops.mirror_credit import farm_debit_candidate, push_clear_candidate
+    from scripts.ops.mirror_credit import allows_entrance_probe, push_clear_candidate
 
     check_screen(screen)
     amount = empty_menu_value(screen, expected=debit_balance, image=screen.get("saved_path"))
     if debit_balance is not None:
-        if (after_clear or not farm_debit_candidate(summary) or type(debit_balance) is not int
+        if (after_clear or not allows_entrance_probe(summary, debit_balance) or type(debit_balance) is not int
                 or not summary["entry_starlight"] < amount <= summary["entry_starlight"] + 250
                 or amount != debit_balance):
             raise RecoveryDenied("五层入口余额与扣款前报价不符，停止换队")

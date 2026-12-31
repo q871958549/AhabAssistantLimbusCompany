@@ -20,6 +20,7 @@ from scripts.ops import mirror_recovery as recovery
 from scripts.ops.daily_refill import due, game_day
 from scripts.ops.inspect_screen import inspect_screen
 from scripts.ops.mirror_credit import (
+    allows_entrance_probe,
     check_full_boost_candidate,
     confirmed_push_clear,
     farm_debit_balance,
@@ -504,7 +505,7 @@ def _return_to_push(summary, stamp, *, verified_by_child=False, clear_balance=No
         return 0
     if debit_balance is not None:
         if (after_clear or not verified_by_child or type(debit_balance) is not int or debit_balance < 1100
-                or not farm_debit_candidate(summary)):
+                or not allows_entrance_probe(summary, debit_balance)):
             return 0
     elif summary.get("mode") != "endless_15f" or not (after_clear or recovery.loss_candidate(summary)):
         return 0
@@ -611,6 +612,14 @@ def follow(run_dir, stamp):
         plan = next_launch(summary, run_dir=run_dir)
         resume_args = []
         debit_balance = None
+        if (plan and plan[0] == "farm_hard" and summary.get("outcome") == "completed"
+                and summary.get("starlight_after") is None):
+            from scripts.ops.mirror_animated_balance import estimate
+
+            debit_balance = estimate(run_dir, summary, recovery.current_game_start())
+            if debit_balance is not None:
+                _emit("星芒仍在计数，先核实空入口和实际余额，不预记收益")
+                resume_args = ["--check-after-debit", str(run_dir)]
         if farm_debit_candidate(summary):
             debit_balance = farm_debit_balance(run_dir, summary, recovery.current_game_start())
             if debit_balance is None:
