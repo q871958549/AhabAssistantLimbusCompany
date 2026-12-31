@@ -172,6 +172,10 @@ def _farm_clock(resume: dict, saved: dict) -> float:
 
 def carried_budget(resume, saved):
     """Only after the normal same-game, same-fight verification. A map landing is a new fight."""
+    if resume and resume.get("tiger_reload"):
+        from scripts.ops import noir_rejoin
+
+        return noir_rejoin.clock(resume, saved)
     if resume and resume.get("tiger_pair"):
         from scripts.ops import noir_tiger
 
@@ -546,6 +550,14 @@ def active_boss_node(mirror, restored=None):
                                     and restored[2].get("path") == ["boss"] and restored[2].get("enter_clicked") is True):
         return restored
     row = floors.get(floor)
+    # A relog restores the occupied boss without selecting the pack again.
+    # Keep the new route object so an intervening move breaks event continuity.
+    if (floor == 14 and isinstance(row, dict) and row.get("floor") == floor
+            and row.get("packs") == [] and row.get("shops") == [] and not row.get("pack_exit")
+            and getattr(advisor, "confirmed_pack", None) == (floor, "插翅虎")
+            and row.get("routes") == [dict(direction="current", path=["boss"], map_alive=12,
+                                          enter_clicked=True, rejoined_pack="插翅虎")]):
+        return floor, "插翅虎", row["routes"][0]
     if not isinstance(row, dict) or not (title := _boss_pack(row)):
         return None
     if floor == 9 and title != "循环呼吸":

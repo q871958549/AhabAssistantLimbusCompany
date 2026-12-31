@@ -15,6 +15,7 @@ import psutil
 
 from scripts.ops import farm_doll, managed_display, mirror_dawn_finish, mirror_farm_stage, mirror_repair, noir_surge
 from scripts.ops import mirror_calendar as calendar_board
+from scripts.ops import noir_rejoin as rejoin
 from scripts.ops import noir_tiger as tiger
 from scripts.ops.inspect_screen import inspect_screen
 from scripts.ops.mirror_stalled_board import crab_board as _crab_board
@@ -289,7 +290,6 @@ def _stalled_battle_interruption(source, s, h):
     import cv2
 
     from module.expert import extreme_battle as battle
-
     packet = read_json(source / "handoff_packet.json")
     last = packet.get("last_progress")
     stop = packet.get("timestamp")
@@ -307,7 +307,7 @@ def _stalled_battle_interruption(source, s, h):
             or not isinstance(last, dict) or packet.get("outcome") != s["outcome"] or packet.get("max_floor") != floor
             or any(last.get(k) != h.get(k) for k in ("floor", "scene", "progress_seq", "last_progress_at", "started_at"))
             or not all(type(t) in (int, float) for t in (stop, h.get("started_at"), h.get("last_progress_at")))
-            or not game <= h["started_at"] <= h["last_progress_at"] <= stop <= time.time()
+            or not (game <= h["started_at"] or (floor == 14 and game > stop)) or not h["started_at"] <= h["last_progress_at"] <= stop <= time.time()
             or not isinstance(events, list) or len(events) < 2
             or any(not isinstance(e, dict) or e.get("floor") != floor or e.get("stalled") is not True
                    or e.get("battle_restarts") != 0
@@ -328,7 +328,7 @@ def _stalled_battle_interruption(source, s, h):
     if floor == 15 and prior.get("boss_map"):
         return final_crab_stop(source, s, h, packet, shot, frame)
     if floor in (13, 14):
-        return (tiger.stopped(source, s, h, packet, shot, frame) if floor == 14
+        return (rejoin.stopped(source, s, h, packet, shot, frame, game) if floor == 14
                 else solo_stop(source, s, h, packet, shot, frame, _selected_pack(source, floor)))
     if floor == 11:
         captures = sorted(source.glob("stuck_oscillation_f11_*.jpg"))
@@ -870,7 +870,7 @@ def _describe_interruption(source, mode, team, preset, s, h):
         **(paused or ({"confirmed_pack": pack} if pack else {})),
         **({"event_stop": True} if event_stop else {}),
         **shop,
-        **({panel: True} if panel else {}),
+        **({panel: s[panel] if panel == rejoin.KIND else True} if panel else {}),
         **({"retry_remaining": last["hard_limit_remaining_sec"]} if panel == "defeat_retry" else {}),
         **({"controls_hashes": proof["controls_hashes"]} if panel == "hollow_controls" else {}),
         **({"crab_hp": s["crab_hp"]} if panel == "crab_stop" else {}),

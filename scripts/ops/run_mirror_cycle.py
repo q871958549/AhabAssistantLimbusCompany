@@ -1198,7 +1198,7 @@ def main() -> int:
 
 def _run_cycle(args: argparse.Namespace) -> int:
     from scripts.ops import mirror_input_guard, mirror_noir_deployment, mirror_noir_node, mirror_noir_opening
-
+    from scripts.ops import noir_rejoin as rejoin
     os.environ["AALC_ISOLATED_DISPLAY"] = args.display
     socket_path = _display_socket_path(args.display)
 
@@ -1300,11 +1300,11 @@ def _run_cycle(args: argparse.Namespace) -> int:
                     or not mirror_pack_cutoff.verify(args.recover_from, resume, initial, args.display)):
                 raise recovery.RecoveryDenied("十五层选包与中断时不一致，保留现场")
             args.resume_in_place, modules_before = True, resume["modules_before"]
-        elif resume.get("noir_opening") or resume.get("noir_deployment") or resume.get("occupied"):
-            noir = (occupied if resume.get("occupied") else
+        elif any(resume.get(k) for k in ("noir_opening", "noir_deployment", "occupied", "tiger_reload")):
+            noir = (rejoin if resume.get("tiger_reload") else occupied if resume.get("occupied") else
                     mirror_noir_deployment if resume.get("noir_deployment") else mirror_noir_opening)
             noir.verify(args.recover_from, resume, initial, out_dir, args.display, auto=auto)
-            args.resume_in_place, modules_before = True, resume["modules_before"]
+            args.resume_in_place, modules_before = True, resume.get("tiger_reload", {}).get("modules", resume["modules_before"])
         elif charge_status.matches(args.recover_from, resume, initial, args.display, time.time()):
             charge_status.require(resume["modules_before"] >= args.min_modules)
             charge_status.land(args.recover_from, out_dir, resume, args.display)
@@ -1430,7 +1430,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
                 raise recovery.RecoveryDenied("接回前主题卡包、游戏或存档已变化")
             recovery.record_resume(resume, out_dir, "theme_pack")
             _emit(f"[RECOVERY] 核实十五层原选包页面，剩余刷新 {resume['pack_left']}/5")
-        elif resume and (resume.get("noir_opening") or resume.get("noir_deployment") or resume.get("occupied")):
+        elif resume and any(resume.get(k) for k in ("noir_opening", "noir_deployment", "occupied", "tiger_reload")):
             noir.recheck(args.recover_from, out_dir, resume, args.display)
         elif resume and resume.get("calendar_six"):
             recovery.calendar_board.recheck(args.recover_from, out_dir, resume, args.display)
@@ -1668,7 +1668,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
         elif occupied.restore(m.expert_advisor, args.recover_from, out_dir, resume):
             advisor_source = resume["source"]
             _emit(f"[RECOVERY] restored advisor history from {advisor_source}")
-        elif (resume.get("noir_deployment") or resume.get("noir_opening") or resume.get("repair") or resume.get("fusion_stop") or resume.get("hollow_restart") or resume.get("defeat_retry") or resume.get("solo_stop")
+        elif (resume.get("tiger_reload") or resume.get("noir_deployment") or resume.get("noir_opening") or resume.get("repair") or resume.get("fusion_stop") or resume.get("hollow_restart") or resume.get("defeat_retry") or resume.get("solo_stop")
               or resume.get("charge_status_remaining") or resume.get("tiger_pair") or resume.get("final_victory") or resume.get("boss_map") or resume.get("crab_six") or resume.get("calendar_six") or "pack_left" in resume):
             raise recovery.RecoveryDenied("中断后无法恢复原局账本，停止操作")
         if resume.get("hollow_controls"):
@@ -1861,8 +1861,8 @@ def _run_cycle(args: argparse.Namespace) -> int:
     try:
         if resume and resume.get("noir_deployment"):
             mirror_noir_deployment.retain(m, resume)
-        elif resume and (resume.get("noir_opening") or resume.get("occupied")):
-            (occupied if resume.get("occupied") else mirror_noir_node).enter(m, auto, args.recover_from, out_dir, resume, args.display)
+        elif resume and (resume.get("noir_opening") or resume.get("occupied") or resume.get("tiger_reload")):
+            (mirror_noir_node if resume.get("noir_opening") else noir).enter(m, auto, args.recover_from, out_dir, resume, args.display)
         if resume and resume.get("charge_status_remaining"):
             mirror_victory.wait_for_registration(controller)
             charge_status.acknowledge(controller, args.recover_from, resume)

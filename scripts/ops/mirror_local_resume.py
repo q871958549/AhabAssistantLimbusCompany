@@ -62,10 +62,11 @@ def repair_version(loop, original, kind):
     if current.returncode or head == original or not re.fullmatch(r"[a-f0-9]{40}", head):
         return None
     relevant = _BATTLE if kind in ("calendar_six", "crab_six") else _OPENING
-    if kind == "tiger_pair":
-        relevant = (*_BATTLE, "scripts/ops/noir_tiger.py", "module/expert/battle_receipts.py")
+    if kind in ("tiger_pair", "tiger_reload"):
+        gate = "scripts/ops/noir_rejoin.py" if kind == "tiger_reload" else "scripts/ops/noir_tiger.py"
+        relevant = (*_BATTLE, gate, "module/expert/battle_receipts.py")
         if (git("rev-parse", "origin/linux-support").stdout.strip() != head
-                or git("diff", "--quiet", original, head, "--", "scripts/ops/noir_tiger.py").returncode != 1):
+                or git("diff", "--quiet", original, head, "--", gate).returncode != 1):
             return None
     if kind == "charge_status":
         relevant = ("scripts/ops/mirror_charge_status.py", "module/expert/screen_state.py")
@@ -169,6 +170,10 @@ def _probe(source, info, display, kind):
 
     with TemporaryDirectory(prefix="aalc-return-") as folder:
         out = Path(folder)
+        if kind == "tiger_reload":
+            from scripts.ops import noir_rejoin
+
+            return noir_rejoin.probe(source, out, info, display)
         if kind == "tiger_pair":
             from scripts.ops import noir_tiger
 
@@ -208,7 +213,7 @@ def _repair(loop, state, source, bundle, saved, games, display, *, stalled):
     with daily_schedule.RUNNER.open("a") as slot:
         fcntl.flock(slot, fcntl.LOCK_EX | fcntl.LOCK_NB)
         info = recovery.checkpoint(source, mode, team, preset)
-        kinds = [k for k in ("tiger_pair", "calendar_six", "crab_six", "noir_deployment", "noir_opening") if info.get(k)]
+        kinds = [k for k in ("tiger_reload", "tiger_pair", "calendar_six", "crab_six", "noir_deployment", "noir_opening") if info.get(k)]
         if (
             len(kinds) != 1
             or info.get("repair")
