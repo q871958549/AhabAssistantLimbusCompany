@@ -14,7 +14,7 @@ from pathlib import Path
 
 import psutil
 
-from scripts.ops import autoheal, daily_schedule, managed_display, mirror_dawn_finish
+from scripts.ops import autoheal, daily_schedule, farm_occupied, managed_display, mirror_dawn_finish
 from scripts.ops import mirror_loop as loop
 from scripts.ops import mirror_recovery as recovery
 from scripts.ops.daily_refill import due, game_day
@@ -612,9 +612,10 @@ def follow(run_dir, stamp):
             # entrance twice before initiating a different team.
             plan = ("farm_hard", farm_after(summary["team"]))
             resume_args = ["--check-after-clear" if after_clear else "--check-after-loss", str(run_dir)]
-        if extension_stop or controls or frozen or summary.get("outcome") in recovery.INTERRUPTED or recovery.skipped_skill_quote(summary):
+        if (extension_stop or controls or frozen or summary.get("outcome") == farm_occupied.STOP
+                or summary.get("outcome") in recovery.INTERRUPTED or recovery.skipped_skill_quote(summary)):
             try:
-                info = recovery.checkpoint(run_dir, "farm_hard", summary.get("team"), "value")
+                info = farm_occupied.checkpoint(run_dir, "farm_hard", summary.get("team"), "value")
             except recovery.RecoveryDenied as exc:
                 if (summary.get("outcome") != "stuck_battle_timeout" or summary.get("max_floor") != 3
                         or not _repair_failed_assignment(run_dir,stamp)):
@@ -627,7 +628,7 @@ def follow(run_dir, stamp):
                     return 0
             plan = ("farm_hard", info["team"])
             resume_args = ["--recover-from", str(run_dir)]
-            if not (controls or frozen or info.get("repair") or info.get("farm_quote_hashes")
+            if not (controls or frozen or info.get("occupied") or info.get("repair") or info.get("farm_quote_hashes")
                     or info.get("farm_stage")) and not recover_game_if_lost(stamp):
                 _emit("已暂停、游戏未就绪或已有其他控制程序")
                 return 0
@@ -662,6 +663,13 @@ def follow(run_dir, stamp):
                         or recovery.current_game_start() != info["repair"]["game"]
                         or not managed_display.active() or daily_schedule.DailyPlan().status() != "complete"):
                     _emit("修复接回的控制权、游戏或日常状态发生变化")
+                    return 0
+            elif not fresh and info.get("occupied"):
+                # Only the runner may open the occupied node. Never navigate from a different page.
+                if (not still_authorized(stamp) or not loop._runner_slot_available() or loop.wd.scan_procs()[0]
+                        or not managed_display.active() or recovery.current_game_start() != info["occupied"]["game"]
+                        or daily_schedule.DailyPlan().status() != "complete"):
+                    _emit("原节点已变化，保留现场")
                     return 0
             elif controls:
                 # No lobby, inputs or relaunch. The locked child must match

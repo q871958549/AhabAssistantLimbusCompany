@@ -146,7 +146,7 @@ def titled_panel(frame, proof, reference, items):
     if frame.size != (2560, 1440) or not proof.get("title") or _unsafe(items):
         return False
     labels = (
-        ("正在探索第1层", 273, 209),
+        (f"正在探索第{proof.get('occupied_floor', 1)}层", 273, 209),
         (proof["title"], 172, 269),
         (proof["funds"], 2238, 94),
         (proof["title"], 1866, 609),

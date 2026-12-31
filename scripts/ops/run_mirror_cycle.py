@@ -33,6 +33,7 @@ from module.expert.progress_watchdog import (  # noqa: E402
 )
 from module.perception.lobby import parse_stamina_ratio  # noqa: E402
 from module.perception.mirror_gate import MirrorMaintenanceError  # noqa: E402
+from scripts.ops import farm_occupied as occupied  # noqa: E402
 from scripts.ops import managed_display, mirror_decisions, mirror_repair, mirror_teams, mirror_victory  # noqa: E402
 from scripts.ops import mirror_charge_status as charge_status  # noqa: E402
 from scripts.ops import mirror_recovery as recovery  # noqa: E402
@@ -1233,8 +1234,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
     modules_before: int | None = None
     stam_cur = stam_max = shot_before = None
 
-    resume = farm_prompt = None
-    pending_charge = None
+    resume = farm_prompt = pending_charge = None
     reload_requested = args.resume_in_place and not args.recover_from
     check_clear = getattr(args, "check_after_clear", None)
     check_debit = getattr(args, "check_after_debit", None)
@@ -1279,7 +1279,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
         modules_before = resume["modules_before"]
         recovery.record_resume(resume, out_dir, "settlement_check")
     elif args.recover_from:
-        resume = recovery.checkpoint(args.recover_from, args.mode, args.team, args.starlight_preset)
+        resume = occupied.checkpoint(args.recover_from, args.mode, args.team, args.starlight_preset, out=out_dir)
         mirror_input_guard.require_idle(args.display, resume)
         farm_prompt = tuple(resume.get("verified_extension", ())) or None
         args.start_floor = resume["floor"]
@@ -1300,8 +1300,9 @@ def _run_cycle(args: argparse.Namespace) -> int:
                     or not mirror_pack_cutoff.verify(args.recover_from, resume, initial, args.display)):
                 raise recovery.RecoveryDenied("十五层选包与中断时不一致，保留现场")
             args.resume_in_place, modules_before = True, resume["modules_before"]
-        elif resume.get("noir_opening") or resume.get("noir_deployment"):
-            noir = mirror_noir_deployment if resume.get("noir_deployment") else mirror_noir_opening
+        elif resume.get("noir_opening") or resume.get("noir_deployment") or resume.get("occupied"):
+            noir = (occupied if resume.get("occupied") else
+                    mirror_noir_deployment if resume.get("noir_deployment") else mirror_noir_opening)
             noir.verify(args.recover_from, resume, initial, out_dir, args.display, auto=auto)
             args.resume_in_place, modules_before = True, resume["modules_before"]
         elif charge_status.matches(args.recover_from, resume, initial, args.display, time.time()):
@@ -1429,7 +1430,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
                 raise recovery.RecoveryDenied("接回前主题卡包、游戏或存档已变化")
             recovery.record_resume(resume, out_dir, "theme_pack")
             _emit(f"[RECOVERY] 核实十五层原选包页面，剩余刷新 {resume['pack_left']}/5")
-        elif resume and (resume.get("noir_opening") or resume.get("noir_deployment")):
+        elif resume and (resume.get("noir_opening") or resume.get("noir_deployment") or resume.get("occupied")):
             noir.recheck(args.recover_from, out_dir, resume, args.display)
         elif resume and resume.get("calendar_six"):
             recovery.calendar_board.recheck(args.recover_from, out_dir, resume, args.display)
@@ -1664,7 +1665,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
             if not recovery._restore_history(m.expert_advisor, saved):
                 raise recovery.RecoveryDenied("止损前无法核实原局账本")
             advisor_source = resume["source"]
-        elif recovery.restore_advisor(m.expert_advisor, args.recover_from, out_dir, resume):
+        elif occupied.restore(m.expert_advisor, args.recover_from, out_dir, resume):
             advisor_source = resume["source"]
             _emit(f"[RECOVERY] restored advisor history from {advisor_source}")
         elif (resume.get("noir_deployment") or resume.get("noir_opening") or resume.get("repair") or resume.get("fusion_stop") or resume.get("hollow_restart") or resume.get("defeat_retry") or resume.get("solo_stop")
@@ -1764,7 +1765,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
 
     from scripts.ops.mirror_endurance import resumed_boss_node
 
-    retry_remaining = resume["retry_remaining"] if resume and resume.get("defeat_retry") else None
+    retry_remaining = resume["retry_remaining"] if resume and (resume.get("defeat_retry") or resume.get("occupied")) else None
     watch_battles(m, battle_events, on_record=persist_fights if args.mode == "endless_15f" or hollow else None,
                   retry_remaining=retry_remaining if retry_remaining is not None else _same_fight_budget(resume, saved),
                   resumed_node=resumed_boss_node(resume, saved, advisor_source))
@@ -1860,8 +1861,8 @@ def _run_cycle(args: argparse.Namespace) -> int:
     try:
         if resume and resume.get("noir_deployment"):
             mirror_noir_deployment.retain(m, resume)
-        elif resume and resume.get("noir_opening"):
-            mirror_noir_node.enter(m, auto, args.recover_from, out_dir, resume, args.display)
+        elif resume and (resume.get("noir_opening") or resume.get("occupied")):
+            (occupied if resume.get("occupied") else mirror_noir_node).enter(m, auto, args.recover_from, out_dir, resume, args.display)
         if resume and resume.get("charge_status_remaining"):
             mirror_victory.wait_for_registration(controller)
             charge_status.acknowledge(controller, args.recover_from, resume)
