@@ -1283,16 +1283,16 @@ def _run_cycle(args: argparse.Namespace) -> int:
         mirror_input_guard.require_idle(args.display, resume)
         farm_prompt = tuple(resume.get("verified_extension", ())) or None
         args.start_floor = resume["floor"]
-        pack_stop = "pack_left" in resume
-        map_check = resume.get("timeout_shop_slots") or resume.get("farm_quote_hashes") or pack_stop
+        map_check = resume.get("timeout_shop_slots") or resume.get("farm_quote_hashes") or "pack_left" in resume
         initial, rc = recovery.inspect_screen(display=args.display, no_save=not map_check, quiet=False,
                                               save_path=out_dir / "recover_initial.png" if map_check else None)
         if rc or ("farm_stage" in resume and initial.get("scene") != "battle"):
             raise recovery.RecoveryDenied("续局前无法读取画面")
-        if resume.get("repair"):
-            args.resume_in_place, modules_before = mirror_repair.land(
+        if resume.get("repair") or resume.get("material_popup"):
+            handler = mirror_repair if resume.get("repair") else recovery.mirror_farm_stage.farm_material
+            args.resume_in_place, modules_before = handler.land(
                 args.recover_from, out_dir, resume, initial, args.display, auto, read_lobby_resources, args.min_modules)
-        elif pack_stop:
+        elif "pack_left" in resume:
             from scripts.ops import mirror_pack_cutoff
 
             if (recovery._previous_run(out_dir) != args.recover_from

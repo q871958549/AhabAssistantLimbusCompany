@@ -452,6 +452,9 @@ class Battle:
         # captures. The Hollow opener has its own E.G.O transition protocol.
         guard_selection = turn_budget is not None and not infinite_battle and opening_action is None
         submitted_marker = None
+        from module.expert import material_sheet
+
+        handled_sheets: set[tuple[str, str]] = set()
         checked_doll = False
         rechecked_winrate = False
         submitted_number = ""
@@ -550,6 +553,14 @@ class Battle:
             # 判断是否为镜牢战斗
             if in_mirror is False and auto.find_element("battle/in_mirror_assets.png", model="aggressive"):
                 in_mirror = True
+
+            if guard_selection and material_sheet.quick(turn_frame):
+                from tasks.battle import mirror_sheet
+
+                if mirror_sheet.dismiss(auto, turn_budget, handled_sheets):
+                    log.info("[Battle] 已核实并关闭活体材料说明，重新识别同一回合")
+                sleep(0.35)
+                continue
 
             if view_status := auto.find_element("battle/view_status_assets.png", model="clam"):
                 my_scale = cfg.set_win_size / 1440

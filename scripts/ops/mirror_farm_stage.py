@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 
 from module.expert.battle_evidence import valid_battle_budget
-from scripts.ops import managed_display, mirror_decisions, mirror_repair
+from scripts.ops import farm_material, managed_display, mirror_decisions, mirror_repair
 from scripts.ops.mirror_state import read_json
 
 _MARKER = [1, 1, 2]
@@ -126,6 +126,8 @@ def _archive(source: Path, s: dict, h: dict):
 
 def marker_fields(source: Path, s: dict, h: dict, marker) -> dict:
     """Never infer TURN from the submit count or alter the original heartbeat."""
+    if proof := farm_material.archive(source, s, h, marker):
+        return dict(last_wave_turn=marker, material_popup=proof)
     if marker is None and s.get("mode") == "farm_hard" and h.get("scene") == "battle":
         try:
             if board := _archive(source, s, h):

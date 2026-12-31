@@ -70,6 +70,12 @@ def _inspect_game() -> tuple[dict, int]:
 def _farm_battle_ready(info: dict, screen: dict, stamp: int) -> bool:
     """Recover a dropped WAVE label without letting a full-frame TURN guess authorize input."""
     start = recovery.current_game_start()
+    if info.get("material_popup"):
+        from scripts.ops import farm_material
+
+        display = managed_display.active()
+        return bool(display and still_authorized(stamp) and farm_material.ready(info, screen, display)
+                    and still_authorized(stamp) and recovery.current_game_start() == start)
     if "farm_stage" not in info and recovery.same_battle(info, screen, start):
         return True
     marker = info.get("last_wave_turn")
@@ -634,7 +640,7 @@ def follow(run_dir, stamp):
             plan = ("farm_hard", info["team"])
             resume_args = ["--recover-from", str(run_dir)]
             if not (controls or frozen or info.get("occupied") or info.get("repair") or info.get("farm_quote_hashes")
-                    or info.get("farm_stage")) and not recover_game_if_lost(stamp):
+                    or info.get("farm_stage") or info.get("material_popup")) and not recover_game_if_lost(stamp):
                 _emit("已暂停、游戏未就绪或已有其他控制程序")
                 return 0
         # A verified loss also leads to a new run. Never convert stamina
@@ -710,16 +716,16 @@ def follow(run_dir, stamp):
                         or not recovery.farm_quote_current(run_dir, info)):
                     _emit("困五技能报价中断后原局或控制权变化，保留现场")
                     return 0
-            elif not fresh and info.get("farm_stage"):
+            elif not fresh and (info.get("farm_stage") or info.get("material_popup")):
                 # A late marker belongs only to the surviving battle. Never navigate
                 # from the lobby or relaunch the game to reproduce it.
                 if (not still_authorized(stamp) or not loop._runner_slot_available() or loop.wd.scan_procs()[0]
                         or daily_schedule.DailyPlan().status() != "complete"):
-                    _emit("三层战斗的控制权或日常状态已变化，保留现场")
+                    _emit("困五战斗的控制权或日常状态已变化，保留现场")
                     return 0
                 screen, rc = _inspect_game()
                 if rc or not _farm_battle_ready(info, screen, stamp):
-                    _emit("三层战斗未核实相同波次和牌盘，保留现场")
+                    _emit("困五战斗未核实相同波次和牌盘，保留现场")
                     return 0
             elif free_lobby(stamp):
                 # A fresh run reconciles interrupted EXP/Thread charges before

@@ -421,7 +421,9 @@ def _charge_button(tokens, centers):
 
 def trial_status_layout(frame: np.ndarray | None) -> bool:
     """Block battle controls behind the known types of status sheets, even if OCR fails."""
-    if charge_status_layout(frame):
+    from module.expert import material_sheet
+
+    if charge_status_layout(frame) or material_sheet.layout(frame):
         return True
     if not isinstance(frame, np.ndarray) or frame.ndim != 3 or frame.shape[2] != 3 or frame.dtype != np.uint8:
         return False
@@ -444,12 +446,16 @@ def trial_status_target(
     frame: np.ndarray | None,
     ocr_fn: Callable[[np.ndarray], Any] | None = None,
 ) -> tuple[int, int] | None:
-    """Only the two supported status sheets, never a generic confirmation."""
+    """Only the supported status sheets, never a generic confirmation."""
+    from module.expert import material_sheet
+
     if not trial_status_layout(frame):
         return None
     scale = frame.shape[0] / 1440
     x, y = round(760 * scale), round(170 * scale)
     tokens, centers = _safe_ocr(frame[y:round(1080 * scale), x:round(1800 * scale)], ocr_fn=ocr_fn)
+    if material_sheet.layout(frame):
+        return material_sheet.button(tokens, centers)
     if charge_status_layout(frame):
         return _charge_button(tokens, centers)
     if len(tokens) != len(centers) or any(k in "".join(tokens) for k in ("放弃", "取消", "是否", "退出", "重试")):
