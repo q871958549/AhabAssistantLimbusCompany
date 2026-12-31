@@ -201,10 +201,11 @@ class BattleTimeBudget:
     unreadable_event_submit: bool = False
     damage_fallback: dict[str, Any] = field(default_factory=dict)
 
-    def expect_event_return(self, previous: BattleTimeBudget, finished: float) -> None:
+    def expect_event_return(self, previous: BattleTimeBudget, finished: float, *, single_wave: bool = False) -> None:
         """Keep an untrusted clock hint until this dispatch reads its first HUD."""
         marker = previous.last_marker
-        if (marker and marker[0] < marker[1] and previous.recent_markers[-1:] == [marker]
+        if (marker and (marker[0] < marker[1] or (single_wave and marker[:2] == (1, 1)))
+                and previous.recent_markers[-1:] == [marker]
                 and not (previous.exit_scene or previous.expired or previous.defeat_confirmed
                          or previous.restarts or previous._retry_armed or previous._handover_retry)
                 and previous.started < finished <= self.started <= finished + 180
@@ -303,7 +304,8 @@ class BattleTimeBudget:
                 (old_wave, old_total, old_turn), spent = prior
                 # After the event, one unlabelled assignment visibly left the bar.
                 # Charge time only. Never synthesize its missing TURN or increment advances.
-                gap = (index == old_wave and number == old_turn + 2 and single_unreadable_submit(self.clash_observations))
+                gap = (old_total > 1 and index == old_wave and number == old_turn + 2
+                       and single_unreadable_submit(self.clash_observations))
                 adjacent = index in (old_wave, old_wave + 1) and number == old_turn + 1
                 if total == old_total and (adjacent or gap):
                     self.unreadable_event_submit = gap

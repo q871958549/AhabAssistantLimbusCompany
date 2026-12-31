@@ -49,11 +49,12 @@ def continues_after_event(before: dict, after: dict) -> bool:
                 or (len(rows) > 1 and (not isinstance(rows[1], dict) or not valid_marker(rows[1].get("marker"))
                                       or not valid_marker(start) or tuple(rows[1]["marker"]) != tuple(start)))):
             return False
+    single = valid_marker(previous) and tuple(previous[:2]) == (1, 1) and not gap
     if (not valid_marker(previous) or not valid_marker(start) or type(floor) is not int
-            or not 11 <= floor <= 15 or after.get("floor") != floor
+            or not (11 <= floor <= 15 or (floor == 9 and single)) or after.get("floor") != floor
             or not valid_marker(before.get("last_wave_turn")) or tuple(previous) != tuple(before["last_wave_turn"])
             or tuple(history[-1]) != tuple(previous) or (len(recent) < 12 and tuple(recent[0]) != tuple(start))
-            or previous[0] >= previous[1] or start[0] not in (previous[0], previous[0] + 1)
+            or (previous[0] >= previous[1] and not single) or start[0] not in (previous[0], previous[0] + 1)
             or start[1] != previous[1] or (gap and start[0] != previous[0]) or start[2] != previous[2] + (2 if gap else 1)
             or before.get("stalled") is not False or before.get("battle_restarts") != 0
             or before.get("exit_scene") or before.get("interrupted_by") or before.get("loss_requested")
@@ -484,9 +485,10 @@ def resumed_boss_node(resume, saved, advisor_source):
     from scripts.ops.mirror_decisions import _picked_title
 
     mapped = bool(resume and resume.get("resumed_scene") == "mirror_map" and resume.get("boss_map") is True)
+    surge = bool(resume and resume.get("surge_turn") is True and resume.get("floor") == 9)
     if (not resume or not saved or not advisor_source or resume.get("source") != advisor_source
             or (not mapped and resume.get("resumed_scene") != "battle") or not resume.get("confirmed_at")
-            or not (resume.get("calendar_six") or resume.get("crab_six") or resume.get("cycle_playback"))
+            or not (surge or resume.get("calendar_six") or resume.get("crab_six") or resume.get("cycle_playback"))
             or resume.get("mode") != "endless_15f" or saved.get("mode") != "endless_15f"
             or resume.get("preset") != "full_3" or saved.get("starlight_preset") != "full_3"
             or saved.get("modules_after") is not None or saved.get("starlight_after") is not None
@@ -499,10 +501,16 @@ def resumed_boss_node(resume, saved, advisor_source):
     row = rows[-1]
     title, route = _picked_title(row), row.get("last_route")
     floor = resume.get("floor")
-    if (type(floor) is not int or not 11 <= floor <= 15 or floor != saved.get("max_floor")
+    if (type(floor) is not int or not (surge or 11 <= floor <= 15) or floor != saved.get("max_floor")
             or row.get("floor") != floor or not title or title != resume.get("confirmed_pack")
             or not isinstance(route, dict) or route.get("path") != ["boss"] or route.get("enter_clicked") is not True):
         return None
+    if surge:
+        from scripts.ops import noir_surge
+
+        if (mapped or title != noir_surge.PACK or resume.get("verified_hud") != list(noir_surge.HUD)
+                or not noir_surge.remaining(resume, saved)):
+            return None
     if mapped:
         shops = row.get("shops")
         if (floor != 14 or title != "永劫的锁" or route.get("map_alive") != 12
@@ -523,7 +531,7 @@ def active_boss_node(mirror, restored=None):
     from scripts.ops.mirror_decisions import _boss_pack
 
     floor = getattr(mirror, "floor", None)
-    if (type(floor) is not int or not 11 <= floor <= 15 or not getattr(mirror, "endless_mode", False)
+    if (type(floor) is not int or not (floor == 9 or 11 <= floor <= 15) or not getattr(mirror, "endless_mode", False)
             or not getattr(mirror, "hard_mode", False)):
         return None
     advisor = getattr(mirror, "expert_advisor", None)
@@ -535,6 +543,8 @@ def active_boss_node(mirror, restored=None):
         return restored
     row = floors.get(floor)
     if not isinstance(row, dict) or not (title := _boss_pack(row)):
+        return None
+    if floor == 9 and title != "循环呼吸":
         return None
     return floor, title, row["routes"][-1]
 

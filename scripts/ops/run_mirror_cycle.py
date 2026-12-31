@@ -178,7 +178,7 @@ def watch_battles(mirror: Any, events: list[dict[str, Any]], *, on_record=None, 
             prior, ended, seq, old = unfinished_boss
             unfinished_boss = None
             if same_event_return(heartbeat, seq, old, node):
-                budget.expect_event_return(prior, ended)
+                budget.expect_event_return(prior, ended, single_wave=True)
             elif node is restored or from_map:
                 node = None
         if interrupted_fight:
