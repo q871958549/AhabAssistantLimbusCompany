@@ -95,3 +95,41 @@ def test_clock_includes_both_unresolved_dispatches(fault):
     else:
         with pytest.raises(rc.RecoveryDenied):
             clock.carried_budget(info, saved)
+
+
+@pytest.mark.parametrize("live", [False, True])
+def test_checkpoint_probe_is_readonly_until_locked_child(monkeypatch, tmp_path, live):
+    import numpy as np
+
+    from scripts.ops import noir_tiger as t
+
+    src = tmp_path / "src"
+    src.mkdir()
+    out = tmp_path / "out"
+    out.mkdir()
+    (src / "stuck_oscillation_f14_1.jpg").touch()
+    info = dict(
+        tiger_pair=True, attempt=1, last_wave_turn=[1, 1, 10], confirmed_pack=t.PACK, started_at=100, interrupted_at=150
+    )
+    original = dict(info)
+    monkeypatch.setattr(t, "time", type("Clock", (), {"time": staticmethod(lambda: 200)}))
+    monkeypatch.setattr(rc, "current_game_start", lambda: 50)
+    monkeypatch.setattr(t.mirror_input_guard, "idle", lambda d: True)
+    monkeypatch.setattr(t.managed_display, "matches", lambda d: True)
+    monkeypatch.setattr(t.mirror_repair, "_files", lambda *a: [src, out] if live else [src])
+    frames = iter([np.zeros((1, 1)), np.ones((1, 1)), np.full((1, 1), 2)])
+    monkeypatch.setattr(t.cv2, "imread", lambda *a: next(frames))
+    monkeypatch.setattr(t, "board", lambda f: True)
+    monkeypatch.setattr(t, "same", lambda a, b: True)
+    screen = dict(
+        source="live_display",
+        scene="battle",
+        display=":2",
+        display_alive=True,
+        processes=dict(ops_runners=[], limbus=[1]),
+        danger_flags=[],
+        ocr_items=[{"text": "雷横"}, {"text": "4387"}],
+    )
+    monkeypatch.setattr(rc, "inspect_screen", lambda **kw: (screen, 0))
+    assert t.verify(src, out, info, ":2", live=live)
+    assert info == (dict(original, verified_hud=list(t.HUD)) if live else original)

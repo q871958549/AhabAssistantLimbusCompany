@@ -192,7 +192,8 @@ def verify(source: Path, out: Path, info: dict, display: str, *, live: bool = Tr
             ):
                 return False
             last = current
-        info.update(verified_hud=list(HUD))
+        if live:
+            info.update(verified_hud=list(HUD))
         return True
     except (*mirror_repair.ERRORS, cv2.error, rc.RecoveryDenied):
         return False
