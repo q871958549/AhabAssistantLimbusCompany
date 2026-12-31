@@ -306,7 +306,7 @@ def test_open_top_four_only_resolves_a_weak_letter(fault):
         for t, x, y in (("WAVE", 57, 74), ("1/2", 143, 74), ("TURN", 57, 147), ("h", 143, 147))
     ]
     rows[-1]["score"] = 0.53
-    assert stage._angular_four(dict(image_size=[2560,1440],ocr_items=rows[:3]),("WAVE 1/2",4),frame)
+    assert stage._angular_four(dict(image_size=[2560, 1440], ocr_items=rows[:3]), ("WAVE 1/2", 4), frame)
     screen = dict(image_size=[2560, 1440], ocr_items=rows)
     if fault == "five":
         rows[-1]["text"] = "5"
@@ -329,3 +329,69 @@ def test_open_top_four_only_resolves_a_weak_letter(fault):
     if fault == "two":
         frame[147, 171] = 225
     assert stage._angular_four(screen, ("WAVE 1/2", 5 if fault == "marker" else 4), frame) is (fault == "ok")
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "ok",
+        "other",
+        "wrong_team",
+        "fresh",
+        "debit",
+        "missing",
+        "paid",
+        "reused",
+        "clock",
+        "different_game",
+        "wrong_turn",
+    ],
+)
+def test_red_fish_rejoin_retains_actual_preceding_receipt(tmp_path, case):
+    from scripts.ops.mirror_state import write_json
+
+    prior = dict(
+        source="farm_20261231_203905",
+        mode="farm_hard",
+        team=2,
+        preset="value",
+        floor=1,
+        entry_starlight=765,
+        modules_before=33,
+        confirmed_at=55,
+        resumed_scene="battle",
+        attempt=1,
+        verified_hud=["WAVE 1/1", 2],
+        material_popup=dict(game=12),
+    )
+    saved = dict(
+        start_floor=1,
+        max_floor=2,
+        team=2,
+        gift_systems=["bleed", "charge"],
+        formation_number=2,
+        modules_before=33,
+        opening_cost=0,
+        entry_starlight=765,
+        recovery=prior,
+    )
+    h = dict(floor=2, started_at=70)
+    if case == "other":
+        saved["formation_number"] = 3
+    if case == "wrong_team":
+        saved["team"] = 1
+    if case == "fresh":
+        saved.pop("recovery")
+    if case == "debit":
+        saved["modules_before"] = 28
+    if case == "paid":
+        saved["opening_cost"] = 30
+    if case == "reused":
+        prior["attempt"] = 2
+    if case == "clock":
+        prior["confirmed_at"] = 80
+    if case == "different_game":
+        prior["material_popup"]["game"] = 41
+    if case != "missing":
+        write_json(tmp_path / "recovery.json", prior)
+    assert stage._red_fish_origin(tmp_path, saved, h, [1, 1, 5 if case == "wrong_turn" else 4], 12) == (case == "ok")

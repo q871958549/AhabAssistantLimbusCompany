@@ -140,7 +140,7 @@ def repeated_stall(events: list[dict[str, Any]]) -> bool:
 
 
 def watch_battles(mirror: Any, events: list[dict[str, Any]], *, on_record=None, retry_remaining=None,
-                  resumed_node=None) -> None:
+                  resumed_node=None, resume_fish=False) -> None:
     """Count one dispatch including any fallback as a single battle."""
     from scripts.ops.mirror_endurance import BossMapClock, active_boss_node, same_event_return
     from tasks.mirror.hollow_farm import TrialStopped
@@ -157,8 +157,8 @@ def watch_battles(mirror: Any, events: list[dict[str, Any]], *, on_record=None, 
         dispatch_start = time.time()
         budget = BattleTimeBudget(dispatch_start)
         if not events and retry_remaining is not None:
-            # Retain the interrupted dispatch's remaining allowance. Wall time
-            # reported below must still count only this runner's own work.
+            if resume_fish:
+                budget.damage_fallback["resume_fish"] = True
             budget.started -= BATTLE_HARD_LIMIT_SEC - retry_remaining
         # Only this runner owns the same-floor streak. A legacy cross-floor
         # counter must not request settlement before the fallback is assessed.
@@ -1768,7 +1768,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
     retry_remaining = resume["retry_remaining"] if resume and resume.get("defeat_retry") else None
     watch_battles(m, battle_events, on_record=persist_fights if args.mode == "endless_15f" or hollow else None,
                   retry_remaining=retry_remaining if retry_remaining is not None else _same_fight_budget(resume, saved),
-                  resumed_node=resumed_boss_node(resume, saved, advisor_source))
+                  resumed_node=resumed_boss_node(resume, saved, advisor_source), resume_fish=bool(resume and resume.get("fish_ready")))
     def check_opening(value):
         if debit_balance is not None and value != debit_balance:
             raise recovery.RecoveryDenied("加护页与五层入口星芒不一致，停止选择加成")

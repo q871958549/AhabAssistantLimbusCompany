@@ -134,7 +134,7 @@ def marker_fields(source: Path, s: dict, h: dict, marker) -> dict:
                 return dict(last_wave_turn=list(_MARKER), farm_stage=board)
         except _INVALID:
             pass
-    if marker and s.get("mode") == "farm_hard" and s.get("team") == 1 and s.get("max_floor") == 3:
+    if marker and s.get("mode") == "farm_hard" and (s.get("team"), s.get("max_floor")) in ((1, 3), (2, 2)):
         try:
             if board := _labelled_stop(source, s, h, marker):
                 return dict(last_wave_turn=marker, farm_stage=board)
@@ -353,25 +353,60 @@ def _heartbeat_ordered(progress, written, shot):
     return progress - 0.001 <= written <= shot and progress <= shot
 
 
+def _red_fish_origin(source: Path, s: dict, h: dict, marker: list, game: float | None) -> bool:
+    """A prior material-sheet receipt must be the exact preceding handoff, with no new opening."""
+    path = source / "recovery.json"
+    prev = s.get("recovery")
+    return bool(
+        game
+        and s.get("team") == s.get("formation_number") == s.get("max_floor") == h.get("floor") == 2
+        and s.get("start_floor") == 1
+        and s.get("opening_cost") == 0
+        and marker == [1, 1, 4]
+        and s.get("gift_systems") == ["bleed", "charge"]
+        and isinstance(prev, dict)
+        and not path.is_symlink()
+        and path.is_file()
+        and read_json(path) == prev
+        and prev.get("mode") == "farm_hard"
+        and prev.get("preset") == "value"
+        and prev.get("team") == 2
+        and prev.get("floor") == prev.get("attempt") == 1
+        and prev.get("resumed_scene") == "battle"
+        and prev.get("verified_hud") == ["WAVE 1/1", 2]
+        and (prev.get("material_popup") or {}).get("game") == game
+        and game <= prev["confirmed_at"] <= h["started_at"] <= prev["confirmed_at"] + 45
+        and all(prev.get(k) == s.get(k) for k in ("entry_starlight", "modules_before"))
+    )
+
+
 def _labelled_stop(source, s, h, marker):
     """Require the actual last turn in all three records, rather than using a submit count."""
     import cv2
 
     from scripts.ops import mirror_recovery as rc
 
+    game = rc.current_game_start()
+    fish = _red_fish_origin(source, s, h, marker, game)
+    floor = 2 if fish else 3
     if (
         s.get("outcome") != "stuck_battle_timeout"
         or s.get("mode") != "farm_hard"
-        or s.get("team") != 1
-        or s.get("formation_number") != 3
         or s.get("starlight_preset") != "value"
-        or s.get("start_floor") != 0
-        or s.get("opening_cost") != 30
-        or s.get("recovery")
-        or s.get("gift_systems") != ["charge", "tremor"]
+        or (
+            not fish
+            and (
+                s.get("team") != 1
+                or s.get("formation_number") != 3
+                or s.get("start_floor") != 0
+                or s.get("opening_cost") != 30
+                or s.get("recovery")
+                or s.get("gift_systems") != ["charge", "tremor"]
+            )
+        )
         or s.get("farm_policy") != "dual-v4"
-        or s.get("max_floor") != 3
-        or h.get("floor") != 3
+        or s.get("max_floor") != floor
+        or h.get("floor") != floor
         or h.get("scene") != "battle"
         or not isinstance(marker, list)
         or marker[:2] != [1, 1]
@@ -388,7 +423,7 @@ def _labelled_stop(source, s, h, marker):
         or s["telemetry"]["defeats"] != 0
     ):
         return None
-    (shot,) = source.glob("stuck_oscillation_f3_*.jpg")
+    (shot,) = source.glob(f"stuck_oscillation_f{floor}_*.jpg")
     report, beat, packet, decisions = (
         source / name
         for name in ("cycle_summary.json", "last_progress.json", "handoff_packet.json", "floor_decisions.json")
@@ -401,22 +436,21 @@ def _labelled_stop(source, s, h, marker):
     stop = s["interrupted_at"]
     row = s["floor_decisions"][-1]
     board = cv2.imread(str(shot))
-    game = rc.current_game_start()
     if (
         not game
         or not game <= h["started_at"] < h["last_progress_at"]
         or not _heartbeat_ordered(h["last_progress_at"], beat.stat().st_mtime, shot.stat().st_mtime)
         or not shot.stat().st_mtime <= stop <= report.stat().st_mtime
-        or shot.name != f"stuck_oscillation_f3_{int(stop)}.jpg"
+        or shot.name != f"stuck_oscillation_f{floor}_{int(stop)}.jpg"
         or not 0 <= stop - shot.stat().st_mtime <= 2
         or read_json(report) != s
         or read_json(beat) != h
-        or (source / "recovery.json").exists()
+        or (not fish and (source / "recovery.json").exists())
         or handoff.get("forensic_image_path") != str(shot)
         or handoff.get("outcome") != s["outcome"]
         or handoff["last_battle"] != {k: v for k, v in event.items() if k != "recent_wave_turns"}
         or any(handoff["last_progress"][k] != h[k] for k in ("floor", "started_at", "last_progress_at", "progress_seq"))
-        or event["floor"] != 3
+        or event["floor"] != floor
         or not valid_battle_budget(event)
         or event["last_wave_turn"] != marker
         or event["recent_wave_turns"][-1] != marker
@@ -431,7 +465,7 @@ def _labelled_stop(source, s, h, marker):
         or not 0 < event["hard_limit_remaining_sec"] < 1800
         or abs(event["hard_limit_remaining_sec"] + event["elapsed_sec"] - 1800) > 6
         or not roster_matches(roster, marker, h["battle"], event, board)
-        or row["floor"] != 3
+        or row["floor"] != floor
         or row["last_route"]["path"] != ["boss"]
         or row["last_route"]["enter_clicked"] is not True
         or row["last_route"]["map_alive"] != 12
@@ -440,8 +474,20 @@ def _labelled_stop(source, s, h, marker):
         or not labelled_board(board, marker)
     ):
         return None
+    if fish:
+        from tasks.battle import stalled_fish
+
+        if (
+            stalled_fish.state(board) != "empty"
+            or event.get("damage_fallback")
+            or event.get("loss_requested")
+            or s["telemetry"]["hopeless_aborts"]
+            or event["recent_wave_turns"] != [[1, 1, t] for t in range(1, 5)]
+        ):
+            return None
     return dict(
         kind="labelled_seven",
+        **({"fish": True} if fish else {}),
         game=game,
         pack=mirror_decisions._picked_title(row),
         image=shot.name,
@@ -463,6 +509,15 @@ def _verify_labelled(info, initial, out, display):
     source = mirror_repair.OPS / info["source"]
     proof = info["farm_stage"]
     marker = info["last_wave_turn"]
+    fish = proof.get("fish") is True
+    team = 2 if fish else 1
+    if fish and (
+        marker != [1, 1, 4]
+        or info.get("team") != team
+        or info.get("floor") != 2
+        or initial.get("floor_hint") is not None
+    ):
+        return False
     if (
         not re.fullmatch(r"farm_\d{8}_\d{6}", source.name)
         or info["attempt"] != 1
@@ -484,7 +539,7 @@ def _verify_labelled(info, initial, out, display):
             == daily_refill.game_day()
         )
 
-    if not owned() or rc.checkpoint(source, "farm_hard", 1, "value") != info:
+    if not owned() or rc.checkpoint(source, "farm_hard", team, "value") != info:
         return False
     ref = cv2.imread(str(source / proof["image"]))
     previous = None
@@ -501,13 +556,27 @@ def _verify_labelled(info, initial, out, display):
         ):
             return False
         live = cv2.imread(str(path))
-        if not labelled_board(live, marker) or not same_seven(ref, live) or not owned():
+        if not owned():
+            return False
+        if fish:
+            from tasks.battle import stalled_fish
+
+            if (
+                screen.get("floor_hint") is not None
+                or "断首鱼" not in rc._words(screen)
+                or stalled_fish.state(live) != "ready"
+                or not stalled_fish.match(ref, live, changed=True)
+            ):
+                return False
+        elif not labelled_board(live, marker) or not same_seven(ref, live):
             return False
         if previous is not None and (np.array_equal(previous, live) or not same_seven(previous, live)):
             return False
         previous = live
-    if not mirror_input_guard.idle(display) or not owned() or rc.checkpoint(source, "farm_hard", 1, "value") != info:
+    if not mirror_input_guard.idle(display) or not owned() or rc.checkpoint(source, "farm_hard", team, "value") != info:
         return False
+    if fish:
+        info["fish_ready"] = True
     info["verified_hud"] = ["WAVE 1/1", marker[2]]
     return True
 

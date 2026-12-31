@@ -455,7 +455,7 @@ class Battle:
         from module.expert import material_sheet
 
         handled_sheets: set[tuple[str, str]] = set()
-        checked_doll = False
+        checked_fish = checked_doll = False
         rechecked_winrate = False
         submitted_number = ""
         repeats = 0
@@ -827,6 +827,16 @@ class Battle:
                                 and marker == submitted_marker and (card := self._mirror_winrate_card())):
                             rechecked_winrate = True
                             self._retry_mirror_winrate(card, marker=marker)
+                        elif (repeats >= 4 and not checked_fish and not self._mirror_gear_sent
+                              and marker == submitted_marker == ("1/1", "4") and cfg.set_win_size == 1440):
+                            from tasks.battle import stalled_fish
+
+                            checked_fish = True
+                            if stalled_fish.attempt(auto, turn_budget, marker, prepared=False):
+                                self._mirror_gear_sent = True
+                                log.info("断首鱼第四回合已核实伤害分配，提交一次并等待画面变化")
+                            if getattr(turn_budget, "damage_fallback", {}).get("fish"):
+                                rechecked_winrate = True
                         elif (repeats >= 4 and not checked_doll and not self._mirror_gear_sent
                                 and marker == submitted_marker == ("1/1", "3") and cfg.set_win_size == 1440):
                             from tasks.battle.stalled_doll import try_doll_turn
@@ -851,7 +861,17 @@ class Battle:
                     repeat_since = None
                     self._mirror_gear_sent = False
 
-                if opening_action and is_new_turn and opening_action(turn_budget):
+                if (guard_selection and first_turn and is_new_turn
+                        and getattr(turn_budget, "damage_fallback", {}).get("resume_fish")):
+                    from tasks.battle import stalled_fish
+
+                    checked_fish = rechecked_winrate = True
+                    if not stalled_fish.attempt(auto, turn_budget, marker, prepared=True):
+                        sleep(.4)
+                        continue
+                    self._mirror_gear_sent = True
+                    log.info("断首鱼原伤害连线两帧匹配，仅提交启动一次")
+                elif opening_action and is_new_turn and opening_action(turn_budget):
                     opening_checks = 2
                 else:
                     perform_battle_operation()
