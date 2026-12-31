@@ -85,7 +85,10 @@ def same_unfinished(before: dict, after: dict, first: dict, last: dict, old: dic
 def _map(page: tuple, proof: dict) -> bool:
     from scripts.ops.mirror_rejoin import _same_map
 
-    return not node._unsafe(page[0]) and _same_map((page[0], tuple(page[1])), 2, proof["title"]) == (proof["star"], proof["funds"])
+    return not node._unsafe(page[0]) and _same_map((page[0], tuple(page[1])), 2, proof["title"]) == (
+        proof["star"],
+        proof["funds"],
+    )
 
 
 def _archive(source: Path, origin: Path, saved: dict) -> dict:
@@ -118,8 +121,11 @@ def _archive(source: Path, origin: Path, saved: dict) -> dict:
     return proof
 
 
-def _plan(source: Path, out: Path | None) -> dict:
+def _plan(source: Path, out: Path | None, *, landing: Path | None = None) -> dict:
     files = mirror_repair._files(source, False)
+    if landing:
+        require(files[-2:] == [out, landing])
+        files = files[:-1]
     if out:
         require(files[-2:] == [source, out])
         files = files[:-1]
@@ -169,12 +175,15 @@ def _plan(source: Path, out: Path | None) -> dict:
 
 
 def checkpoint(source: Path, mode: str, team: int, preset: str, *, out: Path | None = None) -> dict:
-    if (mode, team, preset) != ("farm_hard", 1, "value") or read_json(source / "cycle_summary.json").get(
-        "outcome"
-    ) != STOP:
+    from scripts.ops import farm_landing
+
+    if (mode, team, preset) != ("farm_hard", 1, "value"):
+        return recovery.checkpoint(source, mode, team, preset)
+    saved = read_json(source / "cycle_summary.json")
+    if saved.get("outcome") != STOP and not farm_landing.candidate(saved):
         return recovery.checkpoint(source, mode, team, preset)
     try:
-        return _plan(source, out)
+        return farm_landing.plan(source, out) if farm_landing.candidate(saved) else _plan(source, out)
     except ERRORS as exc:
         raise recovery.RecoveryDenied("无法核实原节点的完整记录") from exc
 
@@ -202,6 +211,13 @@ def owner(source: Path, out: Path, info: dict, display: str) -> None:
 def verify(source: Path, info: dict, initial: dict, out: Path, display: str, *, auto: Any) -> None:
     owner(source, out, info, display)
     recovery.check_screen(initial)
+    if info.get("landed_from"):
+        require(
+            initial.get("display") == display
+            and initial["scene"] == "battle"
+            and initial.get("floor_hint") in (2, None)
+        )
+        return
     require(
         initial.get("display") == display
         and initial["scene"] == "mirror_map"
@@ -214,19 +230,33 @@ def recheck(source: Path, out: Path, info: dict, display: str) -> None:
     from scripts.ops.mirror_credit import _ocr
 
     path = out / "resume_before.png"
+    if info.get("landed_from"):
+        from scripts.ops import farm_landing
+
+        farm_landing.check(path)
+        owner(source, out, info, display)
+        recovery.record_resume(info, out, "deployment")
+        return
     require(_map(_ocr(path), info["occupied"]) and node.same_node(source / "unverified_after.png", path))
     owner(source, out, info, display)
     recovery.record_resume(info, out, "mirror_map")
+
+
+def strategy_record(source: Path, info: dict | None) -> dict:
+    if info and info.get("landed_from"):
+        source = source.parent / info["landed_from"]
+    return read_json(source / "cycle_summary.json")
 
 
 def restore(advisor: Any, source: Path, out: Path, info: dict) -> bool:
     if not info.get("occupied"):
         return recovery.restore_advisor(advisor, source, out, info)
     origin = source.parent / info["occupied"]["origin"]
+    history = source.parent / info["landed_from"] if info.get("landed_from") else source
     require(
         read_json(out / "recovery.json") == info
-        and info["resumed_scene"] == "mirror_map"
-        and recovery.restore_advisor(advisor, origin, source, read_json(source / "recovery.json"))
+        and info["resumed_scene"] == ("deployment" if info.get("landed_from") else "mirror_map")
+        and recovery.restore_advisor(advisor, origin, history, read_json(history / "recovery.json"))
         and advisor.confirmed_pack == (2, info["confirmed_pack"])
     )
     return True
@@ -250,6 +280,10 @@ def enter(mirror: Any, auto: Any, source: Path, out: Path, info: dict, display: 
 
     from scripts.ops.inspect_screen import _run_ocr_on_image
 
+    if info.get("landed_from"):
+        from scripts.ops import farm_landing
+
+        return farm_landing.retain(mirror, auto, source, out, info, display)
     reference = cv2.imread(str(source / "unverified_after.png"), 0)
     proof = info["occupied"]
     ledger = mirror.expert_advisor.decision_ledger

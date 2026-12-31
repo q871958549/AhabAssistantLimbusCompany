@@ -674,7 +674,7 @@ def _same_fight_budget(resume: dict | None, saved: dict | None) -> float | None:
     """Do not silently reset the clock if the retained F14 fight no longer reconciles."""
     from scripts.ops.mirror_endurance import carried_budget
 
-    remaining = carried_budget(resume, saved)
+    remaining = resume["retry_remaining"] if resume and resume.get("occupied") else carried_budget(resume, saved)
     if (remaining is None and resume and saved and resume.get("resumed_scene") == "battle"
             and resume.get("floor") == 14 and resume.get("mode") == "endless_15f"
             and resume.get("team") == 3 and saved.get("outcome") == "timeout"
@@ -1554,7 +1554,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
 
     team_num = int(args.team)
     base_team = cfg.teams.get("2" if team_num == 3 else str(team_num)) or cfg.teams.get("1") or next(iter(cfg.teams.values()))
-    saved = read_json(args.recover_from / "cycle_summary.json") if args.recover_from else None
+    saved = occupied.strategy_record(args.recover_from, resume) if args.recover_from else None
     hollow = is_trial(args.mode, team_num, args.starlight_preset, explicit=getattr(args, "hollow", False),
                       fresh=not (resume or args.resume_in_place or args.start_floor), saved=saved)
     if (getattr(args, "hollow", False) or (saved or {}).get("farm_profile") == "hollow") and (
@@ -1765,7 +1765,7 @@ def _run_cycle(args: argparse.Namespace) -> int:
 
     from scripts.ops.mirror_endurance import resumed_boss_node
 
-    retry_remaining = resume["retry_remaining"] if resume and (resume.get("defeat_retry") or resume.get("occupied")) else None
+    retry_remaining = resume["retry_remaining"] if resume and resume.get("defeat_retry") else None
     watch_battles(m, battle_events, on_record=persist_fights if args.mode == "endless_15f" or hollow else None,
                   retry_remaining=retry_remaining if retry_remaining is not None else _same_fight_budget(resume, saved),
                   resumed_node=resumed_boss_node(resume, saved, advisor_source))
