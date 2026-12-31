@@ -8182,3 +8182,56 @@ def test_upgrade_coin_token_repeated_after_masking(monkeypatch, owned, after, fa
     if fault is None:
         assert readings == [str(owned), str(after)] * 2
     assert not clicks and not actions
+
+
+@pytest.mark.parametrize("fault", [
+    "ok", "stale", "different", "old", "amount", "new", "negative", "missing_sign", "bad_ring",
+    "weak", "weak_second", "extra", "arrow", "confirm", "price", "moved",
+])
+def test_single_digit_posted_balance_is_a_receipt_only(monkeypatch, fault):
+    mod, _, _, clicks, actions, _ = _load_in_shop(monkeypatch)
+
+    def panel(posted):
+        frame = np.full((1440, 2560), 19, np.uint8)
+        strip = frame[130:280, 1800:2260]
+        coin, arrow = (111, 232) if posted else (136, 291)
+        if fault != "bad_ring" or not posted:
+            strip[39:111, coin:coin+72] = 193
+            strip[45:105, coin+6:coin+66] = 19
+        if fault != "arrow" or not posted:
+            for i in range(21):
+                strip[65+i, arrow:arrow+21-2*abs(i-10)] = 197
+        if posted:
+            strip[49:102, 200:215] = 116
+            if fault != "missing_sign":
+                strip[76:84, 269:283] = 45
+            for x, width in ((289, 14), (311, 23), (342, 22)):
+                strip[50:102, x:x+width] = 45
+            if fault == "extra":
+                strip[50:102, 377:395] = 45
+            if fault == "moved":
+                strip[:] = np.roll(strip, 12, axis=1)
+        else:
+            strip[49:102, 223:247] = strip[49:102, 251:274] = 116
+            strip[49:102, 326:341] = 187
+        return Image.fromarray(frame)
+
+    quote, one, two = panel(False), panel(True), panel(True)
+    if fault == "different":
+        two.putpixel((2012, 202), 18)
+    samples = [("quote", quote), ("unreadable", one),
+               ("confirm" if fault == "confirm" else "unreadable", one if fault == "stale" else two)]
+    reads = []
+    def read(roi):
+        i = len(reads)
+        expected = [76, 111, 111, 149, 111, 149][i]
+        changed = {"old": 0, "amount": 1, "new": 4, "negative": 5}.get(fault) == i
+        reads.append(roi.size)
+        weak = (fault == "weak" and i == 1) or (fault == "weak_second" and i == 4)
+        return SimpleNamespace(txts=(str(expected + int(changed)),), scores=(.96 if weak else .999,))
+    monkeypatch.setattr(mod.ocr, "run", read)
+    result = mod._delayed_upgrade_receipt(samples, 76, 74 if fault == "price" else 75)
+    assert result == (1 if fault == "ok" else None)
+    if fault == "ok":
+        assert len(reads) == 6 and reads[2] != reads[4]
+    assert clicks == actions == []

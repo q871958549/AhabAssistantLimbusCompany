@@ -110,3 +110,44 @@ def overlapping_quote(reader, first, button, balance, tokens, left, right, digit
                 and exact_number(reader, frame.crop(preview_box), int(tokens[1]))):
             return reject
     return balance, balance - int(tokens[1])
+
+
+def single_debit(reader: Any, panels: list[tuple[str, Image.Image]], before: int, cost: int,
+                 positive: Any, negative: Any, ring_span: Any) -> int | None:
+    """Verify a 75-cost receipt ending in one digit. The dim negative number is the next preview."""
+    if cost != 75 or not 76 <= before <= 84:
+        return None
+    quoted, first, second = [im.crop((1800, 130, 2260, 280)).convert("L") for _, im in panels]
+    strip = np.asarray(first)
+    if not np.array_equal(strip, np.asarray(second)):
+        return None
+    ring = ring_span(strip)
+    if not ring:
+        return None
+    fields = negative(strip, 1, 3, ring=ring)
+    prior = positive(quoted, (2, 1), receipt=True)
+    if not fields or not prior:
+        return None
+    left, arrow, start, end = fields
+    amount, preview = prior
+    x0, x1 = amount[0][0], amount[-1][0] + amount[-1][2]
+    x, _, width, _ = preview[0]
+    balance = before - cost
+    if not exact_number(reader, ImageOps.expand(quoted.crop((x0-6, 32, x1+9, 118)), border=10, fill=0), before):
+        return None
+
+    def one(shot: Image.Image, a: int, b: int, y: int, pad: int, cutoff: int) -> bool:
+        # The OCR detector needs horizontal context, but neither arrow nor minus is a digit.
+        glyph = shot.crop((a, y, b, 150-y)).point(lambda p: 255 if p >= cutoff else 0)
+        tiled = Image.fromarray(np.tile(np.asarray(glyph), (1, 3)))
+        return exact_number(reader, ImageOps.expand(tiled, border=pad, fill=0), balance * 111)
+
+    if not one(quoted, x-8, x+width+8, 32, 10, 100):
+        return None
+    for shot, y, pad in ((first, 32, 10), (second, 30, 12)):
+        if not one(shot, left-7, arrow-10, y, pad, 70):
+            return None
+        deficit = shot.crop((start-5, y, end+7, 150-y)).point(lambda p: 255 if p >= 37 else 0)
+        if not exact_number(reader, ImageOps.expand(deficit, border=pad, fill=0), 2 * cost - balance):
+            return None
+    return balance

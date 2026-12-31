@@ -18,7 +18,7 @@ from module.ocr import ocr
 from module.perception.shop_shelf import keyword_card_center, reserve_price
 from module.perception.shop_shelf import region_enabled_bright as _is_region_enabled_bright
 from module.perception.shop_shelf import shelf_has_more_below as _shop_shelf_has_more_below
-from module.perception.upgrade import exact_number, overlapping_quote, repeated_coin, token_over_arrow
+from module.perception.upgrade import exact_number, overlapping_quote, repeated_coin, single_debit, token_over_arrow
 from tasks import all_sinners_name, all_sinners_name_zh, all_systems, system_cn_zh
 from tasks.base.back_init_menu import back_init_menu
 from tasks.base.retry import retry
@@ -661,7 +661,7 @@ def _upgrade_header(shot, *, initial: tuple[Image.Image, int] | None = None) -> 
     return current, current - preview
 
 
-def _positive_upgrade_fields(shot: Image.Image, counts: tuple[int, int]) -> tuple[list, list] | None:
+def _positive_upgrade_fields(shot: Image.Image, counts: tuple[int, int], *, receipt: bool = False) -> tuple[list, list] | None:
     """Find the dim current amount and bright preview on a 460x150 upgrade header."""
     import cv2
 
@@ -678,15 +678,13 @@ def _positive_upgrade_fields(shot: Image.Image, counts: tuple[int, int]) -> tupl
         return None
     x, y, w, h = parts[counts[0]]
     arrow = ink[y:y+h, x:x+w]
-    # A three-digit balance with a one-digit preview (122 → 2) shifts
-    # the arrow 8 px farther right. The coin and last digit stay centred.
-    if counts in ((3, 1), (3, 2)) and abs(coins[0][0] + parts[-1][0] + parts[-1][2] - 478) > 4:
+    # The narrow preview shifts the arrow, while the group stays centred.
+    if (receipt or counts in ((3, 1), (3, 2))) and abs(coins[0][0] + parts[-1][0] + parts[-1][2] - 478) > 4:
         return None
-    # In the 122 → 2 and 127 → 7 receipts the coin starts at 119 and 123.
-    # The outer gaps (coin to digits, arrow to preview) agree within 2 px.
+    single_receipt = receipt and counts == (2, 1) and 128 <= coins[0][0] <= 139 and 282 <= x <= 293
     single_preview = (counts == (3, 1) and 296 <= x <= 300 and 117 <= coins[0][0] <= 125
                       and abs((parts[0][0] - edge) - (parts[-1][0] - x - w)) <= 2)
-    if (not 18 <= w <= 22 or not 18 <= h <= 22 or abs(y-65) > 2 or not (260 <= x <= 290 or single_preview)
+    if (not 18 <= w <= 22 or not 18 <= h <= 22 or abs(y-65) > 2 or not (single_receipt if receipt else 260 <= x <= 290 or single_preview)
             or arrow[:, :4].mean() < .70 or arrow[:, -4:].mean() > .30):
         return None
     left, right = parts[:counts[0]], parts[1+counts[0]:]
@@ -851,7 +849,7 @@ def _shortfall_fields(strip: np.ndarray, digits: int, magnitude_digits: int = 2,
 
     # The arrow and the sign both move right when the new balance has three digits.
     wide = digits == 3
-    if (digits not in (2, 3) or magnitude_digits not in (1, 2, 3)
+    if ((digits not in (2, 3) and (digits, magnitude_digits) != (1, 3)) or magnitude_digits not in (1, 2, 3)
             or (magnitude_digits == 3 and (wide or ring is None))):
         return None
     start = 181
@@ -892,9 +890,10 @@ def _shortfall_fields(strip: np.ndarray, digits: int, magnitude_digits: int = 2,
         if not 17 <= arrow.shape[0] <= 22:
             return None
         end = parts[-1][0] + parts[-1][2]
-        # With a narrow trailing 1 the two-digit arrow can also start at x=254.
         narrow = digits == magnitude_digits == 2 and current[-1][2] <= 16 and ax == 254
         anchor = 250 <= ax <= 254 if magnitude_digits == 3 else narrow or 255 <= ax <= 283
+        if digits == 1:
+            anchor = 229 <= ax <= 242
         if (not 474 <= ring[0] + end <= 480 or not 12 <= current[0][0] - start <= 17
                 or not anchor or not 15 <= mx - (ax + aw) <= 19):
             return None
@@ -926,15 +925,15 @@ def _delayed_upgrade_receipt(samples: list[tuple[str, Image.Image | None]], befo
                              cost: int | None) -> int | None:
     """Read a completed debit only. The next preview never authorizes a second input."""
     if ([state for state, _ in samples] != ["quote", "unreadable", "unreadable"]
-            or type(before) is not int or type(cost) is not int or not 100 <= before <= 9999 or not 0 < cost <= 600
+            or type(before) is not int or type(cost) is not int or not 76 <= before <= 9999 or not 0 < cost <= 600
             or len({id(frame) for _, frame in samples}) != 3
             or any(getattr(frame, "size", None) != (2560, 1440) for _, frame in samples)):
         return None
     balance = before - cost
     # The next tier costs twice the first on the observed 42/60/75 upgrades.
     shortfall = 2*cost - balance
-    if balance < 10:
-        return None
+    if before < 100 or balance < 10:
+        return single_debit(ocr, samples, before, cost, _positive_upgrade_fields, _shortfall_fields, _upgrade_currency_span)
 
     quote, first, second = [frame.crop((1800, 130, 2260, 280)).convert("L") for _, frame in samples]
     # No receipt if a transition or a different amount is visible in either frame.
