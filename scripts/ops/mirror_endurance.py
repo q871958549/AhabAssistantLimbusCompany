@@ -171,6 +171,14 @@ def _farm_clock(resume: dict, saved: dict) -> float:
 
 def carried_budget(resume, saved):
     """Only after the normal same-game, same-fight verification. A map landing is a new fight."""
+    if resume and resume.get("surge_turn"):
+        from scripts.ops import noir_surge
+        from scripts.ops.mirror_recovery import RecoveryDenied
+
+        left = noir_surge.remaining(resume, saved)
+        if not left or resume.get("verified_hud") != list(noir_surge.HUD) or resume.get("resumed_scene") != "battle":
+            raise RecoveryDenied("九层原战斗计时或回合不一致，不重置时限")
+        return left
     if resume and "charge_status_remaining" in resume:
         from scripts.ops import mirror_charge_status as charge
 

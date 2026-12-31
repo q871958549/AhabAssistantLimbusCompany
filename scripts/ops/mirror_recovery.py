@@ -13,7 +13,7 @@ from pathlib import Path
 
 import psutil
 
-from scripts.ops import farm_doll, managed_display, mirror_dawn_finish, mirror_farm_stage, mirror_repair
+from scripts.ops import farm_doll, managed_display, mirror_dawn_finish, mirror_farm_stage, mirror_repair, noir_surge
 from scripts.ops import mirror_calendar as calendar_board
 from scripts.ops.inspect_screen import inspect_screen
 from scripts.ops.mirror_stalled_board import crab_board as _crab_board
@@ -3846,9 +3846,9 @@ def _matches_split_header(screen, hud):
 
 
 def verify_surviving_battle(info, initial, out_dir, display):
-    """Confirm missing HUD fields or a single adjacent wave after a cycle cutoff."""
-    if "farm_stage" in info:
-        return mirror_farm_stage.verify(info, initial, out_dir, display)
+    """Use the dedicated board verifier first, then check a surviving fight or adjacent wave."""
+    if "farm_stage" in info or noir_surge.applies(info):
+        return (mirror_farm_stage if "farm_stage" in info else noir_surge).verify(info, initial, out_dir, display)
     start, pending, partial = current_game_start(), info.get("pending_retry") is True, info.get("submitted_turn_only")
     matched = same_battle(info, initial, start)
     if matched and not pending and partial is None:

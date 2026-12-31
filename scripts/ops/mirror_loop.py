@@ -1115,9 +1115,10 @@ def _autoheal_stall(state: dict, now: float) -> bool:
             mirror_local_resume.pending(sys.modules[__name__], state, stalled=True)
             return False  # an unresolved deployment must never fall through to a new lobby run
     if not runners and state.get("previous_issue") == "recovery_denied:F0":
-        from scripts.ops import mirror_boss_map
+        from scripts.ops import mirror_boss_map, noir_surge
 
-        if mirror_boss_map.retry_map(sys.modules[__name__], state, games):
+        if (noir_surge.retry(sys.modules[__name__], state, games)
+                or mirror_boss_map.retry_map(sys.modules[__name__], state, games)):
             return False
         if state != load_state():
             return False
