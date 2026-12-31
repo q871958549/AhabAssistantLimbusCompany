@@ -138,6 +138,37 @@ def boss_cutoff_budget(summary: dict) -> float | None:
     return None
 
 
+def _farm_clock(resume: dict, saved: dict) -> float:
+    """A same-game landing was already authorized. Only recover the last fight's remaining seconds."""
+    from scripts.ops.mirror_recovery import RecoveryDenied
+
+    events = saved.get("battle_events")
+    event = events[-1] if isinstance(events, list) and events else {}
+    left, elapsed = event.get("hard_limit_remaining_sec"), event.get("elapsed_sec")
+    marker, hud = event.get("last_wave_turn"), resume.get("verified_hud")
+    if not (
+        saved.get("mode") == "farm_hard"
+        and resume.get("team") == saved.get("team") in (1, 2)
+        and resume.get("preset") == saved.get("starlight_preset") == "value"
+        and type(resume.get("floor")) is int and 1 <= resume["floor"] <= 5
+        and resume["floor"] == saved.get("max_floor") == event.get("floor")
+        and type(resume.get("modules_before")) is int
+        and resume["modules_before"] >= 20 and resume["modules_before"] == saved.get("modules_before")
+        and type(resume.get("entry_starlight")) is int
+        and resume["entry_starlight"] == saved.get("entry_starlight")
+        and saved.get("modules_after") is None and saved.get("starlight_after") is None
+        and valid_battle_budget(event) and valid_marker(marker)
+        and marker == resume.get("last_wave_turn")
+        and (hud is None or hud == [f"WAVE {marker[0]}/{marker[1]}", marker[2]])
+        and event.get("deadline_kind") in ("stage_timeout", "progress_window")
+        and not event.get("exit_scene") and not event.get("interrupted_by")
+        and type(left) in (int, float) and type(elapsed) in (int, float)
+        and left > 0 and elapsed > 0 and left + elapsed <= BATTLE_HARD_LIMIT_SEC + .1
+    ):
+        raise RecoveryDenied("困五原战斗时限、回合或队伍不一致，禁止重置计时")
+    return left
+
+
 def carried_budget(resume, saved):
     """Only after the normal same-game, same-fight verification. A map landing is a new fight."""
     if resume and "charge_status_remaining" in resume:
@@ -158,6 +189,11 @@ def carried_budget(resume, saved):
                 or not last.get("hard_limit_remaining_sec") or last["hard_limit_remaining_sec"] != proof.get("remaining")):
             raise RecoveryDenied("困五同局时限或核验回合不符")
         return proof["remaining"]
+    if (resume and saved and resume.get("mode") == "farm_hard" and resume.get("resumed_scene") == "battle"
+            and resume.get("last_scene") == "battle" and saved.get("outcome") == "stuck_battle_timeout"
+            and not any(resume.get(k) for k in ("repair", "defeat_retry", "hollow_restart", "hollow_controls",
+                                               "pending_retry", "farm_stage"))):
+        return _farm_clock(resume, saved)
     if resume and resume.get("calendar_six"):
         from scripts.ops import mirror_calendar as calendar
 
