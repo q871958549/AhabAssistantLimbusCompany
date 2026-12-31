@@ -1255,18 +1255,50 @@ def _delayed_delta(frame, start, path, *, debit=False):
     return amount
 
 
+def _resumed_item_probe(run, summary, source, award, awarded, end):
+    """A paid fifth-floor continuation with no map read can justify checking the *live* entrance."""
+    start = summary["entry_starlight"]
+    resume = summary.get("recovery") or {}
+    previous = read_json(source / "cycle_summary.json")
+    if (source.is_symlink() or summary.get("advisor_source") != source.name or resume.get("source") != source.name
+            or resume.get("resumed_scene") != "battle" or summary.get("opening_cost") != 0
+            or not resume.get("floor") == summary.get("start_floor") == previous.get("max_floor") == 5
+            or previous.get("team") != summary["team"] or previous.get("entry_starlight") != start
+            or previous.get("modules_before") != summary["modules_before"] or previous.get("modules_after") is not None
+            or previous.get("starlight_after") is not None or previous.get("outcome") != "stuck_battle_timeout"
+            or type(previous.get("last_map_starlight")) is not int or not start-30 <= previous["last_map_starlight"] < 1100
+            or not 20 <= summary["modules_after"] == summary["modules_before"] - 5):
+        return False
+    receipt, offer, late, lobby = (run / name for name in (
+        "reward_pending_total.png", "reward_offer.png", "reward_after_receipt.png", "lobby_after.png"))
+    if (any(p.is_symlink() or not p.is_file() for p in (receipt,offer,late,lobby))
+            or not awarded < late.stat().st_mtime <= awarded+5
+            or not late.stat().st_mtime < lobby.stat().st_mtime <= end):
+        return False
+    stamps = [_digest(p) for p in (late, lobby)]
+    page = _ocr(offer)
+    amount = _field(page,994,940,90,28) or ""
+    return bool(_field(award,471,843,90,32) == "5层[HARD]" and _field(award,470,1075,90,34) == "100%"
+                and _field(page,994,872,90,30) == "星芒" and re.fullmatch(r"[1-9][0-9]{0,2}", amount)
+                and 1100 <= start + int(amount) <= start + 250 and _claim_price(offer,page,5)
+                and _item_only_receipt(page,award,receipt) and _field(_ocr(late),1280,502,130,40) == "通行证等级提升"
+                and _lobby_modules(lobby,_ocr(lobby),summary["modules_after"])
+                and stamps == [_digest(p) for p in (late,lobby)] and read_json(source/"cycle_summary.json")==previous)
+
+
 def check_full_boost_candidate(run, summary, session_start):
     """Route a paid clear to the live opening checks, never certify a balance here."""
     try:
         start = summary.get("entry_starlight")
         last = summary.get("last_map_starlight")
+        resumed_item = last is None and summary.get("start_floor") == 5 and bool(summary.get("recovery"))
         before, after = summary.get("modules_before"), summary.get("modules_after")
         if (summary.get("mode") != "farm_hard" or summary.get("starlight_preset") != "value"
                 or summary.get("outcome") != "completed" or summary.get("max_floor") != 5
                 or summary.get("starlight_after") is not None or summary.get("team") not in (1, 2)
                 or type(before) is not int or type(after) is not int or after < 10 or before - after != 5
-                or type(start) is not int or start + 250 < 1100 or type(last) is not int
-                or not start - 30 <= last < 1100 or not session_start):
+                or type(start) is not int or start + 250 < 1100
+                or (not resumed_item and (type(last) is not int or not start - 30 <= last < 1100)) or not session_start):
             return False
         path = run / "cycle_summary.json"
         if read_json(path) != summary:
@@ -1287,6 +1319,11 @@ def check_full_boost_candidate(run, summary, session_start):
             return False
         stamps = [_digest(p) for p in paths]
         award = _ocr(paths[2])
+        if resumed_item:
+            return (bool(earlier) and _receipt_dialog(*award,pending_total=True)
+                    and _resumed_item_probe(run,summary,earlier[0],award,awarded,end)
+                    and _archived_opening(paths[0],_ocr(paths[0]),start)
+                    and stamps == [_digest(p) for p in paths] and read_json(path)==summary)
         delta = _field(award, 2175, 659, 105, 70) or ""
         if (not _receipt_dialog(*award, pending_total=True)
                 or _field(award, 2175, 357, 105, 38) != "星芒奖励"):

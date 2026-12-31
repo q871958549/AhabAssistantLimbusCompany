@@ -234,9 +234,51 @@ def complete_daily_refills():
     )
 
 
+def _missing_display(display):
+    return display in managed_display.DISPLAYS and not managed_display._socket(display).exists()
+
+
+def _lost_farm(run_dir, child, stamp, display, now):
+    """Only the parent's own stale farm, with neither the original display nor any game process."""
+    try:
+        args = child.args
+        state = loop.load_state()
+        if (not still_authorized(stamp) or state.get("phase") != "PAUSED"
+                or any(state.get(k) for k in ("user_stop", "stop", "pause_requested", "stop_reason", "request_id", "dispatch_id"))
+                or run_dir.parent != OPS or run_dir.is_symlink() or not run_dir.name.startswith("farm_")
+                or args[2] != "scripts/ops/run_mirror_cycle.py" or args[args.index("--mode")+1] != "farm_hard"
+                or args[args.index("--out-dir")+1] != str(run_dir) or child.poll() is not None
+                or not _missing_display(display) or loop.wd.scan_procs() != ([child.pid], [])):
+            return False
+        report = read_json(run_dir / "cycle_summary.json")
+        beat = read_json(run_dir / "last_progress.json")
+        return (report.get("mode") == "farm_hard" and report.get("outcome") == "running"
+                and report.get("modules_after") is None and beat.get("scene") == "battle"
+                and 1 <= beat["floor"] <= 5 and 0 < beat["started_at"] <= beat["last_progress_at"] <= now - 90)
+    except (OSError, TypeError, ValueError, AttributeError, IndexError, KeyError):
+        return False
+
+
+def _wait_farm_child(run_dir, child, stamp, display):
+    """The inner window reacquisition loop can sleep past the outer cycle deadline."""
+    missing = False
+    while True:
+        try:
+            return child.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            lost = _lost_farm(run_dir, child, stamp, display, time.time())
+            if lost and missing:
+                _emit(f"隔离游戏、窗口与战斗进度持续丢失，只结束失联的本局控制子进程 {run_dir.name}")
+                child.terminate()
+                return child.wait()
+            missing = lost
+
+
 def finished_child(run_dir, child):
     """Only repair an unfinished report after the specific child has actually exited."""
-    code = child.wait()
+    display = managed_display.active() if type(getattr(child, "pid", None)) is int else None
+    code = (_wait_farm_child(run_dir, child, loop.STATE_PATH.stat().st_mtime_ns, display)
+            if display and loop.STATE_PATH.is_file() else child.wait())
     path = run_dir / "cycle_summary.json"
     summary = read_json(path)
     if summary.get("outcome") != "running" or child.poll() is None:
