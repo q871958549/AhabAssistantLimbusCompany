@@ -348,7 +348,7 @@ def labelled_board(frame, marker):
 def _heartbeat_ordered(progress, written, shot):
     # In the F3 receipt, Linux mtime preceded the embedded wall clock by
     # 0.652 ms. Both clocks must still precede the archival screenshot.
-    return progress - .001 <= written <= shot and progress <= shot
+    return progress - 0.001 <= written <= shot and progress <= shot
 
 
 def _labelled_stop(source, s, h, marker):
@@ -508,3 +508,110 @@ def _verify_labelled(info, initial, out, display):
         return False
     info["verified_hud"] = ["WAVE 1/1", marker[2]]
     return True
+
+
+def split_hud(path, screen, info):
+    """Check both independently labelled panels when the small crop drops only the turn number."""
+    from scripts.ops import mirror_recovery as rc
+
+    marker = info.get("last_wave_turn")
+    if (
+        info.get("mode") != "farm_hard"
+        or info.get("preset") != "value"
+        or info.get("team") not in (1, 2)
+        or info.get("last_scene") != "battle"
+        or screen.get("scene") != "battle"
+        or info.get("floor") != 5
+        or info.get("attempt") != 1
+        or info.get("pending_retry")
+        or info.get("repair")
+        or info.get("submitted_turn_only")
+        or not isinstance(marker, list)
+        or len(marker) != 3
+        or not all(type(n) is int for n in marker)
+        or not 1 <= marker[0] <= marker[1] <= 9
+        or not 1 <= marker[2] <= 999
+    ):
+        return None
+    import cv2
+    from PIL import Image
+
+    from module.expert import extreme_battle as eb
+    from module.expert.screen_state import detect_battle_detail_drawer_bgr, trial_status_layout
+    from scripts.ops.inspect_screen import _run_ocr_on_image
+
+    fraction = f"{marker[0]}/{marker[1]}"
+    hud = (f"WAVE {fraction}", marker[2])
+    try:
+        frame = cv2.imread(str(path))
+        if not rc._matches_split_header(screen, hud) and not _angular_four(screen, hud, frame):
+            return None
+        with Image.open(path) as image:
+            if image.size != (2560, 1440):
+                return None
+            items = _run_ocr_on_image(image.crop((0, 0, 236, 195)), quiet=False)
+        if [i["text"] for i in items] != ["WAVE", fraction, "TURN"] or any(
+            not (0.95 <= i["score"] <= 1 and abs(i["cx"] - x) <= 20 and abs(i["cy"] - y) <= 15)
+            for i, (x, y) in zip(items, ((57, 74), (143, 74), (57, 147)), strict=True)
+        ):
+            return None
+        if (
+            frame is not None
+            and eb._read_turn_digits(frame[15:195, 15:235]) == str(marker[2])
+            and not trial_status_layout(frame)
+            and not detect_battle_detail_drawer_bgr(frame)[0]
+            and not eb._is_ego_wheel_open(frame)[0]
+            and eb._fielded_layout(frame) == [True] * 7
+            and eb._unlit_battle_gear(frame, 1.0) == (1830, 1096)
+        ):
+            return hud
+    except _INVALID:
+        pass
+    return None
+
+
+def _angular_four(screen, hud, frame):
+    """Only the Chinese HUD's open-top 4 can resolve a low-confidence 'h', never another number."""
+    import cv2
+    import numpy as np
+
+    from scripts.ops import mirror_recovery as rc
+
+    if (
+        hud != ("WAVE 1/2", 4)
+        or screen.get("image_size") != [2560, 1440]
+        or frame is None
+        or frame.shape != (1440, 2560, 3)
+    ):
+        return False
+    rows = rc._corner_items(screen)
+    # A displaced token just beyond the usual header is not a missing digit.
+    if any(215 <= r.get("cx", -1) < 236 and 110 <= r.get("cy", -1) < 186 for r in screen["ocr_items"]):
+        return False
+    if (
+        len(rows) not in (3, 4)
+        or [r.get("text") for r in rows[:3]] != ["WAVE", "1/2", "TURN"]
+        or (len(rows) == 4 and (rows[-1].get("text") not in ("h", "H", "4") or not 0.45 <= rows[-1]["score"] < 0.9))
+        or any(not 0.9 <= r["score"] <= 1 for r in rows[:3])
+        or any(
+            abs(i["cx"] - x) > 15 or abs(i["cy"] - y) > 13
+            for i, (x, y) in zip(rows, ((57, 74), (143, 74), (57, 147), (143, 147)))
+        )
+    ):
+        return False
+    panel = cv2.cvtColor(frame[117:172, 96:190], cv2.COLOR_BGR2GRAY) > 150
+    n, _, stats, _ = cv2.connectedComponentsWithStats(panel.astype(np.uint8))
+    if n != 2:
+        return False
+    x, y, w, h, ink = stats[1]
+    if not (38 <= x <= 40 and 10 <= y <= 12 and 14 <= w <= 16 and 34 <= h <= 36 and 240 <= ink <= 290):
+        return False
+    digit = panel[y : y + h, x : x + w]
+    return bool(
+        digit[2:17, 1:4].mean() > 0.94
+        and digit[:7, 8:].mean() < 0.06
+        and digit[17:20, 1:14].mean() > 0.95
+        and digit[23:33, :8].mean() < 0.04
+        and digit[12:33, 11:14].mean() > 0.93
+        and digit[5:14, 6:9].mean() < 0.05
+    )

@@ -3896,6 +3896,7 @@ def verify_surviving_battle(info, initial, out_dir, display):
         if same_two:
             options["same_turn_two"] = True
         hud = _battle_hud(path, **options)
+        hud = hud or (mirror_farm_stage.split_hud(path, screen, info) if not options else None)
         if (not hud or screen["scene"] != "battle" or screen.get("floor_hint") not in (None, info["floor"])
                 or (seen_turn is not None and hud[1] != seen_turn)):
             return False

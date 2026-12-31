@@ -242,3 +242,90 @@ def test_heartbeat_mtime_rounding_never_moves_progress_past_the_capture():
     assert not stage._heartbeat_ordered(100, 99.998, 101)
     assert not stage._heartbeat_ordered(100, 99.9995, 99.9999)
     assert not stage._heartbeat_ordered(100, 101.01, 101)
+
+
+@pytest.mark.parametrize(
+    "issue",
+    ["ok", "low", "other", "number", "conflict", "enemy", "extra", "drawer", "bad_crops", "turn", "small", "arm"],
+)
+def test_farm_split_wave_still_requires_full_turn_and_independent_digits(monkeypatch, tmp_path, issue):
+    from PIL import Image
+
+    from module.expert import extreme_battle as eb
+    from module.expert import screen_state as ss
+    from scripts.ops import inspect_screen
+
+    info = dict(
+        floor=5, mode="farm_hard", team=2, preset="value", last_wave_turn=[1, 2, 4], last_scene="battle", attempt=1
+    )
+    header = [
+        dict(text=t, cx=x, cy=y, score=0.98)
+        for t, x, y in (("WAVE", 57, 74), ("1/2", 143, 74), ("TURN", 57, 147), ("4", 143, 147))
+    ]
+    screen = dict(scene="battle", image_size=[2560, 1440], ocr_items=header)
+    crop = [dict(x) for x in header[:3]]
+    if issue == "low":
+        header[3]["score"] = 0.8
+    if issue == "other":
+        info["mode"] = "endless_15f"
+    if issue == "number":
+        header[3]["text"] = "5"
+    if issue == "conflict":
+        crop[1]["text"] = "2/2"
+    if issue == "enemy":
+        crop[0]["text"] = "ENEMY"
+    if issue == "extra":
+        crop.append(header[3])
+    if issue == "bad_crops":
+        crop[1]["score"] = 0.5
+    if issue == "arm":
+        info["pending_retry"] = True
+    monkeypatch.setattr(inspect_screen, "_run_ocr_on_image", lambda *a, **kw: crop)
+    monkeypatch.setattr(eb, "_read_turn_digits", lambda *a: "7" if issue == "turn" else "4")
+    monkeypatch.setattr(eb, "_fielded_layout", lambda *a: [True] * 7)
+    monkeypatch.setattr(eb, "_unlit_battle_gear", lambda *a: (1830, 1096))
+    monkeypatch.setattr(ss, "detect_battle_detail_drawer_bgr", lambda *a: (issue == "drawer", None))
+    monkeypatch.setattr(ss, "trial_status_layout", lambda *a: False)
+    monkeypatch.setattr(eb, "_is_ego_wheel_open", lambda *a: (False, None))
+    p = tmp_path / "board.png"
+    Image.new("RGB", (1280, 720) if issue == "small" else (2560, 1440)).save(p)
+    assert stage.split_hud(p, screen, info) == (("WAVE 1/2", 4) if issue == "ok" else None)
+
+
+@pytest.mark.parametrize(
+    "fault", ["ok", "five", "letter", "high", "marker", "extra", "shift", "stem", "bar", "loop", "weak", "two"]
+)
+def test_open_top_four_only_resolves_a_weak_letter(fault):
+    frame = np.zeros((1440, 2560, 3), np.uint8)
+    glyph = frame[128:163, 135:150]
+    glyph[:21, :5] = 225
+    glyph[9:, 10:] = 225
+    glyph[16:21, :] = 225
+    rows = [
+        dict(text=t, cx=x, cy=y, score=0.99)
+        for t, x, y in (("WAVE", 57, 74), ("1/2", 143, 74), ("TURN", 57, 147), ("h", 143, 147))
+    ]
+    rows[-1]["score"] = 0.53
+    assert stage._angular_four(dict(image_size=[2560,1440],ocr_items=rows[:3]),("WAVE 1/2",4),frame)
+    screen = dict(image_size=[2560, 1440], ocr_items=rows)
+    if fault == "five":
+        rows[-1]["text"] = "5"
+    if fault == "letter":
+        rows[-1]["text"] = "x"
+    if fault == "high":
+        rows[-1]["score"] = 0.91
+    if fault == "extra":
+        rows.append(rows[0])
+    if fault == "shift":
+        rows[-1]["cx"] += 75
+    if fault == "stem":
+        glyph[26:31, 10:] = 0
+    if fault == "bar":
+        glyph[16:21, 5:10] = 0
+    if fault == "loop":
+        glyph[1:4, 5:15] = 225
+    if fault == "weak":
+        rows[1]["score"] = 0.81
+    if fault == "two":
+        frame[147, 171] = 225
+    assert stage._angular_four(screen, ("WAVE 1/2", 5 if fault == "marker" else 4), frame) is (fault == "ok")
