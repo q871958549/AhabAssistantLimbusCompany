@@ -162,8 +162,31 @@ def identify(words: tuple[Word, ...], *, drive: bool = False) -> Observation:
         and not any(v in joined for v in ("重试", "失败", "再次挑战"))
     ):
         page = "blocked"
-    elif "确定" in tokens and not ("所选项目" in tokens and "卡包" in joined):
-        page = "blocked"
+    elif "确定" in tokens:
+        # Bright company names can mask the pack title. The small source
+        # heading and the bottom quota are independent of the name.
+        reward = (
+            {"编队确认", "构筑力", "刷新次数"} <= tokens
+            and any(
+                w.text in {"头目清剿奖励", "常规遭遇战清剿奖励", "精锐遭遇战清剿奖励"}
+                and w.x < 640
+                and w.y < 104
+                and w.score > 0.85
+                for w in words
+            )
+            and any(re.fullmatch("人格[0-3]/[1-3]", normalize(w.text)) and w.x > 2320 and w.y > 1220 for w in words)
+            and any(w.text == "确定" and abs(w.x - 2246) < 55 and abs(w.y - 1321) < 28 for w in words)
+        )
+        page = (
+            "cards"
+            if (
+                "所选项目" in tokens
+                and ("卡包" in joined or reward)
+                and joined.count("确定") == 1
+                and "重新开始" not in joined
+            )
+            else "blocked"
+        )
     elif (
         any(w.text == "精锐遭遇战" and abs(w.x - 480) < 70 and abs(w.y - 820) < 25 for w in words)
         and "通关精锐遭遇战后" in joined
@@ -173,8 +196,6 @@ def identify(words: tuple[Word, ...], *, drive: bool = False) -> Observation:
         and "重新开始" not in joined
     ):
         page = "elite_help"
-    elif "所选项目" in tokens and "确定" in tokens and "卡包" in joined:
-        page = "cards"
     elif "卡包选择" in joined and "拆开卡包" in tokens and "刷新次数" in joined:
         page = "pack"
     elif (

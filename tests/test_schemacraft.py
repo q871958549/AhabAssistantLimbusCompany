@@ -738,3 +738,23 @@ def test_rest_hover_after_using_slivers_needs_growth_card(monkeypatch) -> None:
     assert decide(observe(frame, None)).kind == "rest_up"
     frame.paste((43, 49, 97), (1248, 345, 1348, 871))
     assert decide(observe(frame, None)).kind == "rest_select"
+
+
+def test_boss_card_reward_without_the_glowing_pack_title() -> None:
+    from module.navigation.schemacraft import received
+
+    words = (
+        Word("头目清剿奖励", 341, 59, 0.92),
+        Word("构筑力", 1158, 77, 0.99),
+        Word("编队确认", 1568, 81, 0.99),
+        Word("替换人格", 561, 386, 1),
+        Word("刷新次数", 506, 1151, 0.99),
+        Word("所选项目", 185, 1218, 1),
+        Word("确定", 2246, 1321, 0.98),
+        Word("人格0/2", 2419, 1319, 1),
+    )
+    assert received("finish_upgrade", identify(words))
+    assert not decide(identify(words[:-1]))
+    assert identify(words[1:]).page == "blocked"
+    for bad in ("重新开始", "取消", "放弃", "购买", "确认", "确定"):
+        assert identify(words + (Word(bad, 1120, 890, 1),)).page == "blocked"
