@@ -196,6 +196,13 @@ def test_card_border_receipt_survives_animated_labels() -> None:
     assert not selected_cards(a, words)
     a[450:975, 1452:1461] = [40, 80, 200]
     assert selected_cards(a, words) == (1300,)
+    # Animation narrows the previous selection to two pixels. Both rails
+    # still run the height of the card, unlike a blue patch of art.
+    a[450:975, 811:813] = [40, 80, 200]
+    a[450:600, 1122:1124] = [40, 80, 200]
+    assert selected_cards(a, words) == (1300,)
+    a[600:975, 1122:1124] = [40, 80, 200]
+    assert selected_cards(a, words) == (967, 1300)
 
 
 def test_faded_boss_direction_overlaps_a_route() -> None:
@@ -801,3 +808,54 @@ def test_elite_receipt_allows_small_ocr_jitter_but_not_new_target(tmp_path, monk
         resumed = Run(tmp_path, run.capture, lambda _: second, calls.append)
         assert resumed.step() == "unstable"
         assert not calls
+
+
+def test_ego_only_needs_a_complete_row_and_does_not_replace_equipped() -> None:
+    from module.navigation.schemacraft import received
+
+    centers = (633, 966, 1300, 1634, 1968)
+    labels = tuple(Word("异想解析", x - 46, 966, 1) for x in centers)
+    controls = tuple(Word("刷新", x + 18, 1054, 1) for x in centers)
+    base = controls + (Word("替换E.G.O", 1897, 385, 1), Word("确定", 2246, 1321, 1))
+
+    def pack(n, selected, heads=labels):
+        return Observation("cards", base + heads + (Word(f"E.G.O{n}/2", 2417, 1318, 1),), selected=selected)
+
+    assert not decide(pack(0, (), labels[:-1]))
+    assert not decide(pack(0, (), labels + (Word("替换人格", 560, 385, 1),)))
+    assert not decide(pack(0, (), labels + (Word("人格0/1", 2417, 1297, 1),)))
+    assert decide(pack(0, ())).kind == "ego_0"
+    assert decide(pack(0, ())).x < 1700
+    first = pack(1, (1634,))
+    assert received("ego_0", first)
+    assert decide(first).kind == "ego_1" and decide(first).x < 1400
+    assert not decide(pack(2, (1634,)))
+    assert decide(pack(2, (1634, 1300))).kind == "take"
+    dim = (Word("异想解析1", 585, 965, 0.84),) + labels[1:]
+    assert received("ego_1", pack(2, (1634, 1300), dim))
+    assert decide(pack(2, (1634, 1300), dim)).kind == "take"
+    assert not decide(pack(2, (1634, 1300), (Word("异想解析1", 585, 965, 0.4),) + labels[1:]))
+
+
+def test_extra_rolls_cover_a_rest_even_when_normal_rolls_run_out() -> None:
+    import numpy as np
+
+    from module.perception.schemacraft import has_spare_roll
+
+    rgb = np.zeros((1440, 2560, 3), np.uint8)
+    # A counter without the blue plus is not evidence for extra dice.
+    digit = rgb[1134:1163, 2403:2419]
+    blue = (57, 88, 190)
+    digit[0:5, 2:15] = blue
+    digit[5:24, 10:15] = blue
+    digit[11:14, 7:10] = blue
+    digit[24:29, 2:15] = blue
+    assert not has_spare_roll(rgb)
+    rgb[1140:1162, 2388:2393] = blue
+    rgb[1149:1154, 2381:2400] = blue
+    assert has_spare_roll(rgb)
+    # A pair of vertical strokes like a zero must fail closed.
+    digit[:] = 0
+    digit[:, 1:5] = blue
+    digit[:, 11:15] = blue
+    assert not has_spare_roll(rgb)

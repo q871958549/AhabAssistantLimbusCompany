@@ -41,6 +41,28 @@ def observe(img: Image.Image, ocr: Callable[..., Any]) -> Observation:
         title = read_words(img, ocr, (798, 602, 968, 662))
         drive = len(title) == 1 and title[0].text == "图式构筑" and title[0].score >= 0.95
     obs = identify(words, drive=drive)
+    if obs.page == "prep":
+        # Only the mode-specific twelve-slot encounter screen. The announcer
+        # and standard team presets are outside the measured grid.
+        bands = []
+        for y in (500, 897):
+            for x in (593, 866, 1139, 1413, 1686, 1959):
+                r, g, b = np.asarray(
+                    img.crop((x - 110, y - 18, x + 110, y + 18)).convert("RGB"), dtype=np.int16
+                ).transpose(2, 0, 1)
+                front = ((r > 145) & (g > 90) & (r - b > 105)).mean()
+                reserve = ((b > 110) & (g > 105) & (g - r > 50) & (b - r > 80)).mean()
+                bands.append("F" if front > 0.72 else "B" if reserve > 0.47 else "-")
+        count = 12 - bands.count("-")
+        if (
+            bands.count("F") == 8
+            and count in (11, 12)
+            and any(
+                w.text == f"{count}/12" and w.score > 0.9 and abs(w.x - 1389) < 45 and abs(w.y - 112) < 28
+                for w in words
+            )
+        ):
+            return Observation("prep", words, "".join(bands))
     if obs.page == "elite_train":
         button = np.asarray(img.crop((2100, 1317, 2410, 1409)).convert("RGB"), dtype=np.int16)
         if ((button[:, :, 2] - button[:, :, 0]) > 90).mean() > 0.5:
@@ -120,6 +142,12 @@ def observe(img: Image.Image, ocr: Callable[..., Any]) -> Observation:
             return Observation(obs.page + "_ready", words)
     if obs.page in {"growth", "boss_train", "slivers"}:
         return growth_slots(img, obs)
+    if obs.page == "loss":
+        band = np.asarray(img.crop((800, 1090, 1720, 1210)).convert("RGB"), dtype=np.int16)
+        if ((band[:, :, 0] - band[:, :, 2]) > 24).mean() > 0.08 and (
+            (band[:, :, 2] - band[:, :, 0]) > 24
+        ).mean() < 0.02:
+            return Observation("retry", words, obs.detail)
     if obs.page == "report":
         # Separate the blue SUCCESS lettering from the blue confirm button.
         band = np.asarray(img.crop((800, 1090, 1720, 1210)).convert("RGB")).astype(int)
@@ -209,7 +237,9 @@ def selected_cards(rgb: np.ndarray, words: tuple[Word, ...]) -> tuple[int, ...]:
 
         def rail(offset: int) -> bool:
             r, g, b = rgb[425:1000, center + offset - 8 : center + offset + 8].astype(int).transpose(2, 0, 1)
-            return ((b - r > 55) & (b > 134) & (g > 50)).mean() > 0.16
+            # Earlier E.G.O picks dim to thin rails (15% area, 91% rows).
+            blue = (b - r > 55) & (b > 134) & (g > 50)
+            return blue.mean() > 0.095 and blue.any(axis=1).mean() > 0.72
 
         if rail(-156) and rail(156):
             result.append(center)
@@ -262,6 +292,17 @@ def has_spare_roll(rgb: np.ndarray) -> bool:
     # The remaining count is a 21x48 fixed glyph on this client. Whole-frame
     # OCR read 2 as "21". Require broad top and middle strokes (2/3/5).
     glyph = rgb[1059:1107, 2361:2382].min(axis=2) > 170
-    return bool(
-        475 <= glyph.sum() <= 720 and (glyph[:8].sum(axis=1) >= 17).sum() >= 3 and glyph[16:32].sum(axis=1).max() >= 12
-    )
+    if 475 <= glyph.sum() <= 720 and (glyph[:8].sum(axis=1) >= 17).sum() >= 3 and glyph[16:32].sum(axis=1).max() >= 12:
+        return True
+    # Extra rolls carry over. The blue plus and its digit are independent
+    # of the red zero above. Use only the observed middle strokes of 2/3/4.
+    r, g, b = rgb[1125:1172, 2370:2430].astype(np.int16).transpose(2, 0, 1)
+    mask = (b - r > 54) & (b > 125) & (b - g > 27)
+    if mask[22:30, 10:31].sum(axis=1).max() < 17 or mask[15:37, 17:25].sum(axis=0).max() < 20:
+        return False
+    middle = tuple(mask[20:27, 33:49].sum(axis=1))
+    return 210 <= mask[9:38, 33:49].sum() <= 265 and middle in {
+        (7, 9, 10, 9, 9, 7, 5),
+        (8, 8, 8, 5, 5, 5, 5),
+        (10, 11, 13, 13, 13, 13, 13),
+    }

@@ -138,9 +138,14 @@ class Run:
             return self._maintain(obs)
         if self.care_only and (not pause or obs.page not in {"map", "routes", "settings", "leave_dialog", "saved"}):
             return "defer"
-        action = decide(obs, pause=pause)
+        rotate = self.state.get("section") == 5 and self.state.get("retry_left") == 2
+        action = decide(obs, pause=pause, rotate=rotate)
         if action is None:
             return obs.page
+        if action.kind in {"retry_1", "retry_2"} and (
+            not self.state.get("active") or int(obs.detail) >= self.state.get("retry_left", 3)
+        ):
+            return "save_conflict"
         time.sleep(0.22)
         current = self.probe()
         if obs.page in {"elite_trained", "swap_ready"}:
@@ -151,7 +156,7 @@ class Run:
                 return "unstable"
         if (
             obs.page != current.page
-            or not action.matches(decide(current, pause=pause))
+            or not action.matches(decide(current, pause=pause, rotate=rotate))
             or section(obs) != section(current)
         ):
             return "unstable"
@@ -178,7 +183,13 @@ class Run:
                 "boss_reward",
             }
         )
+        budget = {}
+        if action.kind == "move":
+            budget["retry_left"] = 3
+        elif action.kind in {"retry_1", "retry_2"}:
+            budget["retry_left"] = int(obs.detail)
         self.record(
+            **budget,
             active=active,
             section=section(current) or self.state.get("section"),
             evidence=shot,

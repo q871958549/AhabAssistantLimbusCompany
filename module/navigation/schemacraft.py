@@ -155,6 +155,25 @@ def identify(words: tuple[Word, ...], *, drive: bool = False) -> Observation:
         and any(w.text == "确认" and w.x > 2160 and w.y > 1240 for w in words)
     ):
         page = "boss_reward"
+    elif (
+        {"战斗报告", "双方体力", "战斗记录", "友方单位阵亡", "确认", "重试"} <= tokens
+        and "友方单位拼点胜利数" in joined
+        and "图式构筑" in joined
+        and joined.count("重试") == 1
+        and joined.count("确认") == 1
+        and "重新开始" not in joined
+        and any(w.text == "重试" and abs(w.x - 1763) < 44 and abs(w.y - 1318) < 25 and w.score > 0.94 for w in words)
+        and any(w.text == "确认" and abs(w.x - 2286) < 44 and abs(w.y - 1318) < 25 for w in words)
+    ):
+        counters = [
+            m[1]
+            for w in words
+            if abs(w.x - 1936) < 48
+            and abs(w.y - 1318) < 25
+            and w.score > 0.89
+            and (m := re.fullmatch(r"[（(]剩余([12])次[）)]", normalize(w.text)))
+        ]
+        return Observation("loss", words, counters[0]) if len(counters) == 1 else Observation("blocked", words)
     elif "确认" in joined.replace("编队确认", "") and not (
         {"战斗报告", "确认", "战斗记录"} <= tokens
         and joined.count("确认") == 1
@@ -314,7 +333,25 @@ def identify(words: tuple[Word, ...], *, drive: bool = False) -> Observation:
     return Observation(page, words)
 
 
-def decide(obs: Observation, *, pause: bool = False) -> Action | None:
+def decide(obs: Observation, *, pause: bool = False, rotate: bool = False) -> Action | None:
+    if rotate and obs.page == "prep":
+        if len(obs.detail) != 12:
+            return None
+        # In this tested lineup the low-cost starters died early against Jun.
+        # Promote the waiting Blade Lineage, pirate and captain one at a time.
+        if {"中指", "剑契组", "双钩海盗团", "蜘蛛巢之刃"} <= {w.text for w in obs.words}:
+            for index in (4, 6, 9):
+                if obs.detail[index] == "B":
+                    continue
+                if obs.detail[index] == "-" and obs.detail.count("-") == 1:
+                    verb = "return"
+                elif obs.detail[index] == "F" and "-" not in obs.detail:
+                    verb = "bench"
+                else:
+                    return None
+                return Action(f"{verb}_{index}", 593 + 273 * (index % 6), 420 + 397 * (index // 6))
+        if "-" in obs.detail:
+            return None
     if pause and obs.page == "leave_dialog" and (w := obs.button("确认")):
         if abs(w.x - 1499) < 45 and abs(w.y - 919) < 20:
             return Action("preserve", w.x, w.y)
@@ -425,6 +462,8 @@ def decide(obs: Observation, *, pause: bool = False) -> Action | None:
         return Action("event_done", w.x, w.y + 62)
     if obs.page == "event" and (w := obs.button("拒绝")) and 1580 < w.x < 2350 and 490 < w.y < 1280:
         return Action("decline", w.x, w.y)
+    if obs.page == "retry" and obs.detail in {"1", "2"} and (w := obs.button("重试")):
+        return Action(f"retry_{obs.detail}", w.x, w.y)
     if obs.page == "report" and obs.detail == "won" and (w := obs.button("确认")):
         return Action("reward", w.x, w.y)
     if obs.page == "strategy_off" and (w := obs.button("OFF")) and 1890 < w.x < 2010 and w.y < 160:
@@ -468,12 +507,17 @@ def _sliver_marker(obs: Observation) -> Word | None:
 
 
 def received(kind: str, obs: Observation) -> bool:
+    if kind.startswith(("bench_", "return_")) and kind != "bench_swap":
+        verb, i = kind.split("_")
+        return obs.page == "prep" and len(obs.detail) == 12 and obs.detail[int(i)] == ("-" if verb == "bench" else "B")
     if kind.startswith(("ego_", "card_")) and obs.selected is not None:
         # A changed count alone can be an OCR error during the selection animation.
         if len(obs.selected) != quota(obs)[0] + quota(obs, ego=True)[0]:
             return False
     if kind.startswith("ego_"):
         return obs.page == "cards" and quota(obs, ego=True)[0] == int(kind.split("_")[1]) + 1
+    if kind in {"retry_1", "retry_2"}:
+        return obs.page in {"retry_options", "prep", "battle"}
     if kind == "shard_mode":
         return obs.page == "cards" and _sliver_marker(obs) is not None
     if kind.startswith("card_"):
@@ -528,6 +572,26 @@ def quota(obs: Observation, *, ego: bool = False) -> tuple[int, int]:
     text = "".join(normalize(w.text) for w in obs.words if w.x > 2260 and w.y > 1220)
     if ego and not any("异想解析" in w.text and 890 < w.y < 1040 for w in obs.words) and "E.G" not in text:
         return (0, 0)
+    if not ego and "人格" not in text and re.fullmatch(r"E[.]?G[.]?O[0-3]/[1-3]", text):
+        # Only accept a missing identity quota if *every* refresh control is
+        # under an E.G.O. A dropped label on a mixed pack is not zero picks.
+        centers = [w.x - 18 for w in obs.words if w.text == "刷新" and 1020 < w.y < 1090]
+        # Unselected cards dim at quota. The level I may join the text as 1.
+        labels = [
+            w.x
+            for w in obs.words
+            if 890 < w.y < 1040
+            and (
+                ("异想解析" in w.text and w.score > 0.88)
+                or (w.score >= 0.8 and re.fullmatch(r"异想解析[1IⅠ]", normalize(w.text)))
+            )
+        ]
+        if (
+            len(centers) == len(labels) == 5
+            and all(abs(x - y) < 80 for x, y in zip(sorted(centers), sorted(labels)))
+            and not any(w.text in {"编队", "替换人格"} and 340 < w.y < 420 for w in obs.words)
+        ):
+            return (0, 0)
     label = r"E[.]?G[.]?O" if ego else "人格"
     match = re.search(label + r"([0-3])/([1-3])", text)
     return tuple(map(int, match.groups())) if match else (-1, -1)
@@ -542,7 +606,7 @@ def card_action(obs: Observation) -> Action | None:
     def picked(x: int) -> bool:
         return any(abs(x - center) < 140 for center in obs.selected or ())
 
-    if count == total and total > 0 and 0 <= have < want:
+    if count == total and total >= 0 and 0 <= have < want:
         # Prefer open slots. A replacement can remove a key basic E.G.O.
         for item in sorted(obs.words, key=lambda w: -w.x):
             if picked(item.x) or not ("异想解析" in item.text and 890 < item.y < 1040):
@@ -552,7 +616,8 @@ def card_action(obs: Observation) -> Action | None:
             return Action(f"ego_{have}", item.x + 30, 650)
     if (
         count == total
-        and total > 0
+        and total >= 0
+        and total + want > 0
         and have == want
         and have >= 0
         and (w := obs.button("确定"))
