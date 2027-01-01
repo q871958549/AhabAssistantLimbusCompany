@@ -71,6 +71,17 @@ def identify(words: tuple[Word, ...], *, drive: bool = False) -> Observation:
     ):
         page = "limit"
     elif (
+        {"休息", "有未领取的奖励", "使用泛用残片", "确认", "取消"} <= tokens
+        and "仍有未使用的泛用残片" in joined
+        and "领取休息奖励将会结束休息" in joined
+        and "本次休息将无法再次使用" in joined
+        and "仍要继续" in joined
+        and "重新开始" not in joined
+        and not any(t in joined for t in stop if t not in {"取消", "仍要继续"})
+        and any(w.text == "确认" and abs(w.x - 1500) < 40 and abs(w.y - 919) < 22 for w in words)
+    ):
+        page = "rest_surplus"
+    elif (
         {"暂时离开", "确认", "取消"} <= tokens
         and "暂停进行中的图式构筑" in joined
         and "返回大厅" in joined
@@ -93,6 +104,29 @@ def identify(words: tuple[Word, ...], *, drive: bool = False) -> Observation:
         page = "settings"
     elif any(term in joined.replace("编队确认", "") for term in stop):
         page = "blocked"
+    elif (
+        "成长：残片+3枚" in tokens
+        and "构筑力" in joined
+        and "编队确认" in joined
+        and "持有的" in joined
+        and "重新开始" not in joined
+        and joined.replace("编队确认", "").count("确认") == 1
+        and any(w.text == "确认" and abs(w.x - 2250) < 48 and abs(w.y - 1362) < 25 for w in words)
+    ):
+        page = "elite_train"
+    elif (
+        "精锐奖励：选择" in tokens
+        and "构筑力" in joined
+        and "战斗编队内的1名罪人获得3枚残片"
+        in "".join(normalize(w.text) for w in words if abs(w.x - 1550) < 130 and 475 < w.y < 590)
+        and "用于人格同步" in joined
+        and "不领取精锐奖励" in joined
+        and "重新开始" not in joined
+        and joined.replace("编队确认", "").count("确认") == 1
+        and any(w.text == "成长" and abs(w.x - 1550) < 40 and abs(w.y - 411) < 24 and w.score > 0.94 for w in words)
+        and any(w.text == "确认" and abs(w.x - 2250) < 48 and abs(w.y - 1362) < 25 for w in words)
+    ):
+        page = "elite"
     elif (
         "拒绝" in tokens
         and "代价" in joined
@@ -130,10 +164,27 @@ def identify(words: tuple[Word, ...], *, drive: bool = False) -> Observation:
         page = "blocked"
     elif "确定" in tokens and not ("所选项目" in tokens and "卡包" in joined):
         page = "blocked"
+    elif (
+        any(w.text == "精锐遭遇战" and abs(w.x - 480) < 70 and abs(w.y - 820) < 25 for w in words)
+        and "通关精锐遭遇战后" in joined
+        and "选择1份精锐奖励" in joined
+        and "赋予残片" in joined
+        and "不领取精锐奖励" in joined
+        and "重新开始" not in joined
+    ):
+        page = "elite_help"
     elif "所选项目" in tokens and "确定" in tokens and "卡包" in joined:
         page = "cards"
     elif "卡包选择" in joined and "拆开卡包" in tokens and "刷新次数" in joined:
         page = "pack"
+    elif (
+        {"泛用残片", "选择"} <= tokens
+        and "同步" in joined
+        and "重新开始" not in joined
+        and any(w.text == "使用泛用残片" and abs(w.x - 459) < 75 and abs(w.y - 60) < 30 for w in words)
+        and any(w.text == "泛用残片" and abs(w.x - 2189) < 80 and abs(w.y - 63) < 30 for w in words)
+    ):
+        page = "slivers"
     elif "休息" in tokens and "额外投掷" in joined and "使用泛用残片" in tokens and "选择" in tokens:
         page = "rest"
     elif "在休息的表象中" in joined and "使用泛用残片" in joined:
@@ -288,17 +339,63 @@ def decide(obs: Observation, *, pause: bool = False) -> Action | None:
         return Action("pick_pack", best_pack(obs.words), 600)
     if obs.page == "pack_ready" and (w := obs.button("拆开卡包")) and 2250 < w.x < 2440 and w.y > 1220:
         return Action("unpack", w.x, w.y)
+    if obs.page == "rest_surplus" and (w := obs.button("取消")) and abs(w.x - 1134) < 40 and abs(w.y - 919) < 22:
+        return Action("back_to_rest", w.x, w.y)
+    if (
+        obs.page == "rest_slivers"
+        and (w := obs.button("使用泛用残片"))
+        and abs(w.x - 632) < 48
+        and abs(w.y - 1187) < 24
+    ):
+        return Action("use_slivers", w.x, w.y)
+    if obs.page == "slivers" and obs.eligible:
+        return Action("sliver_target", *obs.eligible[0])
     if obs.page == "rest":
         if any("名人格的同步" in w.text and 320 < w.y < 530 and abs(w.x - 1470) < 100 for w in obs.words):
             return Action("rest_up", 1470, 580)
+    if obs.page == "elite_train":
+        # A capped identity converts the reward to generic slivers. Prefer the
+        # explicit named counter and avoid cards that already show generic ones.
+        for name in (
+            "良秀",
+            "罗佳",
+            "浮士德",
+            "堂吉诃德",
+            "李箱",
+            "辛克莱",
+            "以实玛利",
+            "默尔索",
+            "鸿璐",
+            "希斯克利夫",
+            "奥提斯",
+            "格里高尔",
+        ):
+            for w in obs.words:
+                if (
+                    w.text == f"持有的{name}残片"
+                    and w.score > 0.92
+                    and any(abs(w.x - 344 - 375 * i) < 20 for i in range(6))
+                    and min(abs(w.y - 577), abs(w.y - 977)) < 20
+                ):
+                    return Action("elite_target", w.x, w.y - 105)
+    if obs.page == "elite_trained" and (w := obs.button("确认")):
+        return Action("elite_finish", w.x, w.y)
+    if obs.page == "elite_ready" and (w := obs.button("确认")):
+        return Action("elite_claim", w.x, w.y)
+    if obs.page == "elite":
+        return Action("elite_up", 1550, 600)
+    if obs.page == "elite_help":
+        return Action("help_elite", 185, 95)
     if obs.page == "rest_help":
         return Action("help_rest", 185, 95)
     if (
-        obs.page in {"rest_ready", "growth_ready"}
+        obs.page in {"rest_ready", "growth_ready", "slivers_ready"}
         and (w := obs.button("选择"))
         and 2130 < w.x < 2320
         and 1140 < w.y < 1280
     ):
+        if obs.page == "slivers_ready":
+            return Action("sliver_select", w.x, w.y)
         return Action("apply_growth" if obs.page == "growth_ready" else "rest_select", w.x, w.y)
     if obs.page == "growth":
         if obs.eligible:
@@ -350,10 +447,19 @@ def received(kind: str, obs: Observation) -> bool:
     return obs.page in {
         "swap_done": {"map", "cards", "elite", "boss_reward"},
         "bench_swap": {"swap_ready"},
-        "take": {"map", "elite", "boss_reward", "limit"},
+        "take": {"map", "elite", "elite_help", "boss_reward", "limit"},
+        "help_elite": {"elite"},
+        "elite_up": {"elite_ready", "elite_train"},
+        "elite_claim": {"elite_train"},
+        "elite_target": {"elite_trained"},
+        "elite_finish": {"map"},
         "pick_pack": {"pack_ready"},
         "unpack": {"cards"},
-        "rest_select": {"growth", "map"},
+        "rest_select": {"growth", "map", "rest_surplus"},
+        "back_to_rest": {"rest_slivers"},
+        "use_slivers": {"slivers"},
+        "sliver_target": {"slivers_ready"},
+        "sliver_select": {"sliver_dialog", "rest", "rest_ready", "rest_slivers"},
         "apply_growth": {"map"},
         "train": {"growth_ready"},
         "event_done": {"map"},
@@ -370,8 +476,8 @@ def received(kind: str, obs: Observation) -> bool:
         "roll": {"routes"},
         "preview": {"node", "special"},
         "rest_up": {"rest_ready", "growth"},
-        "help_rest": {"rest"},
-        "move": {"prep", "rest_help", "rest", "event", "tempt"},
+        "help_rest": {"rest", "rest_slivers"},
+        "move": {"prep", "rest_help", "rest", "rest_slivers", "event", "tempt"},
         "strategy": {"strategy_off", "strategy_on"},
         "enable": {"strategy_on"},
         "fight": {"battle", "report"},

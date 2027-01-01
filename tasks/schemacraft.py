@@ -101,13 +101,13 @@ class Run:
                     self._receipt(rejected=True)
                     return "replan"
             # A rejected selection costs nothing. Never retry the disabled card.
-            if pending["kind"] in {"upgrade", "train"} and self._disabled(obs, pending):
+            if pending["kind"] in {"upgrade", "train", "sliver_target"} and self._disabled(obs, pending):
                 time.sleep(0.25)
                 other = self.probe()
                 if obs.page == other.page and self._disabled(other, pending):
                     self._receipt(rejected=True)
                     return "reselect"
-            if pending["kind"] == "bench_swap" and not self._swap_matches(obs, pending):
+            if pending["kind"] in {"bench_swap", "elite_target"} and not self._swap_matches(obs, pending):
                 return "unconfirmed"
             if pending["kind"] == "resume" and section(obs) and section(obs) != self.state.get("section"):
                 return "save_conflict"
@@ -117,7 +117,7 @@ class Run:
             obs = self.probe()
             if not received(pending["kind"], obs):
                 return "unstable"
-            if pending["kind"] == "bench_swap" and not self._swap_matches(obs, pending):
+            if pending["kind"] in {"bench_swap", "elite_target"} and not self._swap_matches(obs, pending):
                 return "unstable"
             if pending["kind"] == "resume" and section(obs) != self.state.get("section"):
                 return "save_conflict"
@@ -143,6 +143,7 @@ class Run:
         current = self.probe()
         if (
             obs.page != current.page
+            or (obs.page in {"elite_trained", "swap_ready"} and obs.detail != current.detail)
             or not action.matches(decide(current, pause=pause))
             or section(obs) != section(current)
         ):
@@ -181,7 +182,7 @@ class Run:
         self.click(action)
         time.sleep(2.3)
         after = self.probe()
-        if action.kind == "bench_swap":
+        if action.kind in {"bench_swap", "elite_target"}:
             return "checking_swap"
         if not received(action.kind, after) or not received(action.kind, self.probe()):
             return "unconfirmed"
@@ -205,7 +206,8 @@ class Run:
 
     @staticmethod
     def _swap_matches(obs: Observation, pending: dict) -> bool:
-        if obs.page != "swap_ready":
+        page = "elite_trained" if pending["kind"] == "elite_target" else "swap_ready"
+        if obs.page != page:
             return False
         x, y = map(int, obs.detail.split(","))
         return abs(x - pending["x"]) < 10 and abs(y - pending["y"]) < 10

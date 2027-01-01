@@ -566,3 +566,175 @@ def test_unstable_page_never_extends_pending_preview_indefinitely(tmp_path, monk
     monkeypatch.setattr(run, "probe", lambda: setattr(run, "last", next(frames)) or run.last)
     assert run.play(100) == "no_progress"
     assert run.state["pending"]["kind"] == "preview"
+
+
+def test_elite_tutorial_is_not_an_elite_choice() -> None:
+    from module.navigation.schemacraft import received
+
+    words = (
+        Word("精锐遭遇战", 480, 820, 0.99),
+        Word("通关精锐遭遇战后，除了卡包奖励外还可以选择1份精锐奖励。", 800, 907, 1.0),
+        Word("成长：选择编队中的1名罪人，并赋予残片。", 683, 1066, 1.0),
+        Word("拒绝：不领取精锐奖励，继续前进。", 626, 1120, 1.0),
+    )
+    help_page = identify(words)
+    assert received("take", help_page)
+    assert decide(help_page).kind == "help_elite"
+    assert not decide(identify(words + (Word("取消", 1117, 933, 0.99),)))
+    assert not decide(identify(words[1:]))
+
+
+def elite_words() -> tuple[Word, ...]:
+    return (
+        Word("精锐奖励：选择", 266, 98, 0.99),
+        Word("构筑力", 1095, 82, 1),
+        Word("编队确认", 1528, 101, 0.99),
+        Word("成长", 1552, 411, 1),
+        Word("使战斗编队内的1名罪人获", 1550, 513, 1),
+        Word("流浪乐队老大", 1051, 555, 1),
+        Word("得3枚残片", 1549, 549, 1),
+        Word("用于人格同步。", 1543, 708, 0.93),
+        Word("不领取精锐奖励", 2050, 693, 0.98),
+        Word("确认", 2251, 1362, 1),
+    )
+
+
+def test_elite_prefers_slivers_not_decline_or_replacement() -> None:
+    from module.navigation.schemacraft import received
+
+    page = identify(elite_words())
+    assert received("help_elite", page)
+    assert received("take", page)
+    assert decide(page).kind == "elite_up"
+    for bad in ("确认", "取消", "放弃", "重新开始", "购买"):
+        assert not decide(identify(elite_words() + (Word(bad, 1280, 860, 1),)))
+
+
+def test_elite_confirm_needs_both_card_and_button(monkeypatch) -> None:
+    from PIL import Image
+
+    from module.perception.schemacraft import observe
+
+    monkeypatch.setattr("module.perception.schemacraft.read_words", lambda *_: elite_words())
+    frame = Image.new("RGB", (2560, 1440))
+    frame.paste((30, 42, 154), (2100, 1317, 2410, 1409))
+    assert not decide(observe(frame, None))
+    frame.paste((40, 40, 96), (1350, 985, 1750, 1090))
+    assert decide(observe(frame, None)).kind == "elite_claim"
+
+
+def elite_growth_words() -> tuple[Word, ...]:
+    return (
+        Word("成长：残片+3枚", 554, 94, 0.99),
+        Word("构筑力", 1095, 82, 1),
+        Word("编队确认", 1528, 101, 0.99),
+        Word("持有泛用残片", 344, 577, 1),
+        Word("持有的罗佳残片", 1095, 977, 1),
+        Word("持有的良秀残片", 1470, 576, 1),
+        Word("确认", 2251, 1362, 1),
+    )
+
+
+def test_elite_train_requires_direct_slivers_and_correct_grid() -> None:
+    from module.navigation.schemacraft import received
+
+    obs = identify(elite_growth_words())
+    assert received("elite_claim", obs)
+    assert decide(obs).x == 1470
+    assert not decide(identify(elite_growth_words() + (Word("放弃", 1545, 898, 1),)))
+    assert not decide(identify(elite_growth_words()[:4] + elite_growth_words()[-1:]))
+
+
+def test_elite_upgrade_needs_matching_power_and_sync(monkeypatch) -> None:
+    from PIL import Image
+
+    from module.perception.schemacraft import observe
+    from tasks.schemacraft import Run
+
+    frame = Image.new("RGB", (2560, 1440))
+    frame.paste((30, 42, 154), (2100, 1317, 2410, 1409))
+    words = elite_growth_words() + (Word("可同步", 1470, 688, 1),)
+    monkeypatch.setattr("module.perception.schemacraft.read_words", lambda *_: words)
+    assert not decide(observe(frame, None))
+    words += (Word("构筑力+35", 1520, 384, 1),)
+    obs = observe(frame, None)
+    assert decide(obs).kind == "elite_finish"
+    assert Run._swap_matches(obs, dict(kind="elite_target", x=1470, y=472))
+    assert not Run._swap_matches(obs, dict(kind="elite_target", x=1095, y=872))
+
+
+def test_surplus_only_backs_out_of_this_exact_prompt() -> None:
+    from module.navigation.schemacraft import received
+
+    body = scene(
+        "休息",
+        "有未领取的奖励",
+        "仍有未使用的泛用残片。",
+        "领取休息奖励将会结束休息，本次休息将无法再次使用。",
+        "仍要继续吗？",
+        "使用泛用残片",
+    ).words
+    words = body + (Word("取消", 1134, 919, 1), Word("确认", 1500, 919, 1))
+    assert received("rest_select", identify(words))
+    assert decide(identify(words)).kind == "back_to_rest"
+    assert decide(identify(words)).x == 1134
+    assert not decide(identify(words[1:]))
+    for bad in ("放弃", "购买", "重新开始", "消耗狂气", "结束正在进行"):
+        assert not decide(identify(words + (Word(bad, 1400, 820, 1),)))
+
+
+def test_spend_available_generic_slivers_before_rest_reward(monkeypatch) -> None:
+    from PIL import Image
+
+    from module.perception.schemacraft import observe
+
+    words = scene("休息", "额外投掷", "选择").words + (
+        Word("使用泛用残片", 632, 1187, 1),
+        Word("1名人格的同步阶段", 1468, 401, 1),
+    )
+    monkeypatch.setattr("module.perception.schemacraft.read_words", lambda *_: words)
+    img = Image.new("RGB", (2560, 1440))
+    assert decide(observe(img, None)).kind == "rest_up"
+    img.paste((50, 70, 175), (480, 1165, 790, 1219))
+    assert decide(observe(img, None)).kind == "use_slivers"
+
+
+def test_generic_sliver_is_only_used_on_unlocked_tier(monkeypatch) -> None:
+    from PIL import Image
+
+    from module.perception.schemacraft import observe
+
+    words = (
+        Word("使用泛用残片", 459, 60, 1),
+        Word("泛用残片", 2189, 63, 1),
+        Word("同步上限：3阶段", 1109, 505, 1),
+        Word("同步", 1088, 541, 1),
+        Word("同步", 1044, 908, 1),
+        Word("选择", 2233, 1207, 1),
+    )
+    monkeypatch.setattr("module.perception.schemacraft.read_words", lambda *_: words)
+    img = Image.new("RGB", (2560, 1440))
+    assert not decide(observe(img, None))
+    img.paste((236, 145, 20), (1180, 888, 1200, 922))
+    assert decide(observe(img, None)).kind == "sliver_target"
+    img.paste((34, 49, 192), (2070, 1165, 2400, 1240))
+    assert decide(observe(img, None)).kind == "sliver_select"
+    assert not decide(identify(words + (Word("确认", 1550, 790, 1),)))
+
+
+def test_rest_hover_after_using_slivers_needs_growth_card(monkeypatch) -> None:
+    from PIL import Image
+
+    from module.perception.schemacraft import observe
+
+    words = scene("休息", "额外投掷", "使用泛用残片").words + (
+        Word("选择", 2233, 1207, 1),
+        Word("1名人格的同步阶段", 1468, 401, 1),
+    )
+    monkeypatch.setattr("module.perception.schemacraft.read_words", lambda *_: words)
+    frame = Image.new("RGB", (2560, 1440))
+    for x in (2045, 2435):
+        frame.paste((36, 48, 163), (x, 1175, x + 10, 1230))
+    assert decide(observe(frame, None)).kind == "rest_up"
+    frame.paste((43, 49, 97), (1248, 345, 1348, 871))
+    assert decide(observe(frame, None)).kind == "rest_select"

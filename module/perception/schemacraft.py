@@ -41,6 +41,37 @@ def observe(img: Image.Image, ocr: Callable[..., Any]) -> Observation:
         title = read_words(img, ocr, (798, 602, 968, 662))
         drive = len(title) == 1 and title[0].text == "图式构筑" and title[0].score >= 0.95
     obs = identify(words, drive=drive)
+    if obs.page == "elite_train":
+        button = np.asarray(img.crop((2100, 1317, 2410, 1409)).convert("RGB"), dtype=np.int16)
+        if ((button[:, :, 2] - button[:, :, 0]) > 90).mean() > 0.5:
+            # Verify that growth takes effect on the chosen identity itself.
+            marks = [
+                w
+                for w in words
+                if w.text == "可同步"
+                and w.score > 0.90
+                and any(
+                    v.text.startswith("构筑力+")
+                    and v.text[4:].isdigit()
+                    and int(v.text[4:]) > 0
+                    and abs(v.x - w.x - 50) < 25
+                    and abs(v.y - w.y + 305) < 24
+                    for v in words
+                )
+            ]
+            if len(marks) == 1:
+                mark = marks[0]
+                return Observation("elite_trained", words, f"{mark.x},{mark.y - 217}")
+            return Observation("blocked", words)
+    if obs.page == "elite":
+        # Selecting Growth raises that card and lights up the common confirm
+        # button. A blue button alone could commit a roster replacement.
+        button = np.asarray(img.crop((2100, 1317, 2410, 1409)).convert("RGB"), dtype=np.int16)
+        if ((button[:, :, 2] - button[:, :, 0]) > 90).mean() > 0.5:
+            card = np.asarray(img.crop((1350, 985, 1750, 1090)).convert("RGB"), dtype=np.int16)
+            if ((card[:, :, 2] - card[:, :, 0]) > 36).mean() > 0.55:
+                return Observation("elite_ready", words)
+            return Observation("blocked", words)
     if obs.page == "pack":
         button = np.asarray(img.crop((2180, 1270, 2480, 1370)).convert("RGB")).astype(int)
         if ((button[:, :, 2] - button[:, :, 0]) > 80).mean() > 0.5:
@@ -71,11 +102,23 @@ def observe(img: Image.Image, ocr: Callable[..., Any]) -> Observation:
         button = np.asarray(img.crop((2160, 1280, 2440, 1350)).convert("RGB")).astype(int)
         if ((button[:, :, 2] - button[:, :, 0]) > 80).mean() > 0.5:
             return Observation("boss_ready" if obs.page == "boss_reward" else "boss_trained", words)
-    if obs.page in {"rest", "growth"}:
+    if obs.page == "rest":
+        use = np.asarray(img.crop((480, 1165, 790, 1219)).convert("RGB"), dtype=np.int16)
+        if ((use[:, :, 2] - use[:, :, 0]) > 96).mean() > 0.48:
+            return Observation("rest_slivers", words)
+        # Returning from the sliver panel leaves the cursor on Select.
+        # The hovered button has a black fill and two bright blue edges.
+        border = np.asarray(img.crop((2045, 1175, 2445, 1230)).convert("RGB"), dtype=np.int16)
+        rails = border[:, :, 2] - border[:, :, 0] > 70
+        if rails[:, :10].mean() > 0.42 and rails[:, -10:].mean() > 0.42:
+            growth = np.asarray(img.crop((1248, 345, 1677, 871)).convert("RGB"), dtype=np.int16)
+            if ((growth[:, :, 2] - growth[:, :, 0]) > 36).mean() > 0.13:
+                return Observation("rest_ready", words)
+    if obs.page in {"rest", "growth", "slivers"}:
         button = np.asarray(img.crop((2070, 1165, 2400, 1240)).convert("RGB")).astype(int)
         if ((button[:, :, 2] - button[:, :, 0]) > 80).mean() > 0.5:
             return Observation(obs.page + "_ready", words)
-    if obs.page in {"growth", "boss_train"}:
+    if obs.page in {"growth", "boss_train", "slivers"}:
         return growth_slots(img, obs)
     if obs.page == "report":
         # Separate the blue SUCCESS lettering from the blue confirm button.
