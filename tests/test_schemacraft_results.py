@@ -675,3 +675,141 @@ def test_two_red_nodes_prefer_the_reachable_boss_not_the_alley() -> None:
     assert route(a, stage=3) == (620, 720)
     a[330:450, 1220:1340] = (200, 25, 30)
     assert route(a, stage=3) == (1280, 390)
+
+
+def test_post_exp_daily_only_recovers_known_award_and_never_resends(tmp_path, monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from scripts.ops import relaunch_and_login as login
+    from scripts.ops import schema_care
+
+    plan = SimpleNamespace(day="2027-01-02", data={}, status=lambda: "pending", check_day=lambda: None)
+    monkeypatch.setattr(schema_care.daily_schedule, "DailyPlan", lambda: plan)
+    monkeypatch.setattr(schema_care.time, "sleep", lambda _: None)
+    monkeypatch.setattr(login, "ocr_pairs", lambda *_: [])
+    monkeypatch.setattr(login, "_poster_fading", lambda *_: False)
+    clicks = []
+    targets = iter([("award", 1310, 944)] * 2 + [("close", 2314, 327)] * 2 + [("award", 1310, 944)])
+    monkeypatch.setattr(login, "_attendance_target", lambda *_: next(targets))
+
+    def recover() -> None:
+        schema_care.resume_attendance(tmp_path, lambda: Image.new("RGB", (8, 8)), None, clicks.append, lambda: True)
+
+    recover()
+    assert not clicks
+    plan.data.update(exp_returned=True, exp_before=35, exp_after=None)
+    recover()
+    recover()
+    assert [(x.x, x.y) for x in clicks] == [(1310, 944), (2314, 327)]
+
+
+def test_no_charge_exception_needs_all_five_balances_and_account_xp() -> None:
+    from scripts.ops.schema_care import unchanged_experience
+
+    stable = [(32, 14, 137, 51), (32, 14, 137, 51), (32, 15, 137, 51), (32, 15, 137, 51), (32, 15, 137, 51)]
+    assert unchanged_experience(stable, 32)
+    assert not unchanged_experience(stable[:4], 32)
+    for altered in (
+        None,
+        (29, 14, 137, 51),
+        (32, 15, 137, 50),
+        (32, 16, 136, 51),
+        (32, 31, 137, 51),
+        (32, 13, 137, 51),
+    ):
+        assert not unchanged_experience(stable[:2] + [altered] + stable[3:], 32)
+
+
+def test_daily_xp_marker_is_invariant_to_poster_but_not_progress() -> None:
+    from module.perception.schema_daily import xp_edge
+
+    frame = Image.new("RGB", (2560, 1440))
+    assert xp_edge(frame) is None
+    frame.paste((161, 2, 2), (245, 1319, 253, 1360))
+    assert xp_edge(frame) == 51
+    frame.paste((34, 0, 0), (245, 1319, 253, 1360))
+    assert xp_edge(frame) == 51
+    frame.paste((161, 2, 2), (245, 1316, 253, 1360))
+    assert xp_edge(frame) == 48
+
+
+def test_zero_debit_recovery_needs_same_game_and_does_not_increase_exp_count(tmp_path, monkeypatch) -> None:
+    import os
+    import time
+    from types import SimpleNamespace
+
+    from module.perception import schema_daily
+    from scripts.ops import daily_schedule as daily
+    from scripts.ops import mirror_recovery, schema_care
+    from scripts.ops.mirror_state import write_json
+
+    now = time.time()
+    monkeypatch.setattr(daily, "STATE", tmp_path / "daily")
+    monkeypatch.setattr(daily, "OPS", tmp_path)
+    monkeypatch.setattr(daily.daily_refill, "game_day", lambda *args: "2027-01-02")
+    monkeypatch.setattr(mirror_recovery, "current_game_start", lambda: now - 900)
+    monkeypatch.setattr(schema_care.time, "sleep", lambda _: None)
+    write_json(tmp_path / "attendance.json", dict(day="2027-01-02", sent=["award", "close"]))
+    plan = daily.DailyPlan()
+    for i, age in enumerate((600, 300, 240)):
+        path = tmp_path / f"daily_20270102_050{i}00" / "diag_post_daily_lobby.png"
+        path.parent.mkdir()
+        Image.new("RGB", (8, 8)).save(path)
+        os.utime(path, (now - age, now - age))
+    plan.save(
+        exp_before=32,
+        exp_after=None,
+        exp_returned=True,
+        exp=False,
+        exp_count=1,
+        exp_receipts=[dict(number=1, before=35, after=32)],
+        run=path.parent.name,
+    )
+    monkeypatch.setattr(schema_daily, "lobby_debit_sample", lambda *_: (32, 14, 137, 51))
+
+    def attempt() -> bool:
+        return schema_care.reconcile_unpaid_exp(
+            tmp_path, lambda: Image.new("RGB", (8, 8)), SimpleNamespace(run=None), lambda: True
+        )
+
+    monkeypatch.setattr(mirror_recovery, "current_game_start", lambda: now - 480)
+    assert not attempt()
+    monkeypatch.setattr(mirror_recovery, "current_game_start", lambda: now - 900)
+    assert attempt()
+    after = daily.DailyPlan()
+    assert after.exp_count() == 1 and after.data["uncharged_exp"]["number"] == 2
+    assert after.data["exp_receipts"] == plan.data["exp_receipts"]
+    after.save(exp_before=32, exp_after=None, exp_returned=True)
+    assert not attempt()
+
+
+def test_schemacraft_bootstrap_keeps_real_config_and_backups_untouched(tmp_path):
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    (tmp_path / "assets").symlink_to(Path("assets").resolve(), target_is_directory=True)
+    program = """
+import sys
+sys.path.insert(0, sys.argv[1])
+from pathlib import Path
+from scripts.ops.schemacraft import private_config
+root = Path.cwd()
+source = root / "config.yaml"
+source.write_text("daily_teams: 4\\n")
+stamp = source.stat().st_mtime_ns
+runtime = root / "runtime"
+runtime.mkdir()
+private_config(runtime)
+from module.config import cfg
+assert Path.cwd() == root
+assert cfg.config.daily_teams == 4
+cfg.config.daily_teams = 6
+cfg._save_config()
+cfg.backup_config()
+assert source.stat().st_mtime_ns == stamp
+assert source.read_text() == "daily_teams: 4\\n"
+assert not (root / "config_backup").exists()
+assert not (root / "theme_pack_list.yaml").exists()
+"""
+    subprocess.run([sys.executable, "-c", program, str(Path.cwd())], cwd=tmp_path, check=True)

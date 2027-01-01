@@ -7,7 +7,10 @@ import fcntl
 import os
 import sys
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, chdir
+from pathlib import Path
+from shutil import copyfile
+from tempfile import TemporaryDirectory
 
 from PIL import Image
 
@@ -16,6 +19,30 @@ from module.state_store import get_state_store
 from scripts.ops import box_sync, mirror_input_guard, schema_care, watchdog_mirror
 from scripts.ops.inspect_screen import _capture_live_image, _probe_logging
 from tasks.schemacraft import Run
+
+
+def private_config(runtime: Path) -> None:
+    """Isolate Config's import-time rewrite, backup rotation and theme sync in this CLI process."""
+    import module
+
+    if "module.config" in sys.modules:
+        raise RuntimeError("配置已在隔离前加载")
+    runtime = runtime.resolve()
+    source = Path(module.CONFIG_PATH)
+    private = runtime / "runtime.yaml"
+    copyfile(source, private)
+    module.CONFIG_PATH = str(private)
+    module.VERSION_PATH = str(Path(module.VERSION_PATH).resolve())
+    module.EXAMPLE_PATH = str(Path(module.EXAMPLE_PATH).resolve())
+    module.THEME_PACK_LIST_EXAMPLE_PATH = str(Path(module.THEME_PACK_LIST_EXAMPLE_PATH).resolve())
+    module.THEME_PACK_LIST_PATH = str(runtime / "themes.yaml")
+    module.THEME_PACK_WEIGHT_PATH = str(runtime / "weights")
+    # Config's initial backup directory is relative and cannot be set before
+    # singleton construction. No OCR, input or battle workers are running yet.
+    with chdir(runtime):
+        from module.config import cfg
+
+        cfg.backup_path = cfg.backup_path.resolve()
 
 
 def same_capture_owner(owned: tuple[int, str]) -> bool:
@@ -51,6 +78,8 @@ def main() -> int:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 return os.EX_TEMPFAIL
+        runtime = stack.enter_context(TemporaryDirectory(prefix="aalc-schema-"))
+        private_config(Path(runtime))
         owned = box_sync.session()
         if not owned and args.care and watchdog_mirror.scan_procs() == ([], []):
             if schema_care.priority(folder) in {"daily", "convert"} and watchdog_mirror.relaunch_game():
@@ -101,6 +130,10 @@ def main() -> int:
         def maintain() -> None:
             if not mirror_input_guard.idle(display) or box_sync.session() != owned:
                 raise RuntimeError("隔离窗口忙")
+            if schema_care.priority(folder) == "daily" and schema_care.reconcile_unpaid_exp(
+                folder, capture, ocr, lambda: box_sync.session() == owned and mirror_input_guard.idle(display)
+            ):
+                sys.stdout.write("Verified unchanged EXP progress and no module debit across five frames.\n")
             schema_care.maintain(folder, display)
 
         run = Run(
@@ -116,6 +149,14 @@ def main() -> int:
         if args.run or args.care:
             if args.care and not mirror_input_guard.idle(display):
                 return os.EX_TEMPFAIL
+            if schema_care.priority(folder) == "daily":
+                schema_care.resume_attendance(
+                    folder,
+                    capture,
+                    ocr,
+                    click,
+                    lambda: box_sync.session() == owned and mirror_input_guard.idle(display),
+                )
             result = run.play(args.seconds)
             sys.stdout.write(f"{result}\n")
             return 0 if result in {"maintained", "defer", "cleared"} else 2
