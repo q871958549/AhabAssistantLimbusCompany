@@ -462,3 +462,107 @@ def test_all_replacements_keep_roster_and_collect_best_slivers() -> None:
     assert not decide(Observation("cards", base[:2] + base[-2:], selected=()))
     ready = decide(Observation("cards", base + (Word("持有的堂吉诃德残片", 614, 689, 0.96),), selected=()))
     assert ready and ready.kind == "card_0" and ready.x == 614
+
+
+def test_use_rest_next_to_reachable_boss_only_with_spare_roll() -> None:
+    import numpy as np
+
+    from module.perception.schemacraft import route
+
+    rgb = np.zeros((1440, 2560, 3), np.uint8)
+    rgb[670:770, 1890:1990] = (200, 10, 40)
+    rgb[710:730, 1650:1890] = (70, 90, 195)
+    rgb[665:775, 1555:1665] = (70, 90, 195)
+    rgb[706:709, 1572:1648] = 205
+    rgb[682:758, 1596:1599] = 205
+    assert route(rgb) == (1940, 720)
+    # The remaining-roll box shows two (top, center and bottom strokes).
+    for y in (1059, 1080, 1100):
+        rgb[y : y + 6, 2361:2382] = 207
+    rgb[1063:1082, 2375:2382] = 207
+    rgb[1081:1105, 2361:2368] = 207
+    assert route(rgb) == (1610, 720)
+    rgb[665:775, 1555:1665] = (70, 90, 195)
+    assert route(rgb) == (1940, 720)
+
+
+def test_off_board_pointer_is_neither_roll_nor_node(monkeypatch) -> None:
+    import numpy as np
+    from PIL import Image
+
+    from module.perception.schemacraft import observe, route
+
+    words = scene("第4图式", "构筑力", "剩余投掷次数").words
+    monkeypatch.setattr("module.perception.schemacraft.read_words", lambda *_: words)
+    rgb = np.zeros((1440, 2560, 3), np.uint8)
+    rgb[655:760, 2240:2350] = (200, 10, 40)
+    rgb[694:743, 2413:2460] = (65, 90, 196)
+    assert route(rgb) is None
+    rgb[1050:1115, 2203:2430] = (60, 95, 215)
+    rgb[665:775, 1555:1665] = (60, 95, 215)
+    assert decide(observe(Image.fromarray(rgb), None)) is None
+    rgb[1040:1120, 2120:2140] = 210
+    assert decide(observe(Image.fromarray(rgb), None)).kind == "roll"
+    rgb[1040:1120, 2120:2140] = (80, 130, 210)
+    assert observe(Image.fromarray(rgb), None).detail == "1610,720"
+
+
+def test_rejected_pointer_requires_same_section_before_replan(tmp_path, monkeypatch) -> None:
+    from PIL import Image
+
+    from tasks.schemacraft import Run
+
+    monkeypatch.setattr("tasks.schemacraft.time.sleep", lambda _: None)
+    actions = []
+    obs = Observation("map", (Word("第4图式", 210, 125, 1.0),), "ready")
+    run = Run(tmp_path, lambda: Image.new("RGB", (8, 8)), lambda _: obs, actions.append)
+    pending = dict(kind="preview", x=2270, y=720)
+    run.record(before="routes", pending=pending, section=3)
+    assert run.step() == "unconfirmed"
+    assert run.state["pending"] == pending
+    run.record(section=4)
+    assert run.step() == "replan"
+    assert run.state["rejected"] == pending and run.state["pending"] is None
+    assert actions == []
+
+
+def test_real_receipt_has_distinct_before_and_after_frames(tmp_path, monkeypatch) -> None:
+    import json
+
+    from PIL import Image
+
+    from tasks.schemacraft import Run
+
+    monkeypatch.setattr("tasks.schemacraft.time.sleep", lambda _: None)
+    actions = []
+    before = Observation("map", (Word("第4图式", 210, 122, 1.0),), "ready")
+    after = Observation("routes", before.words, "1610,720")
+    run = Run(
+        tmp_path,
+        lambda: Image.new("RGB", (8, 8), "blue" if actions else "black"),
+        lambda _: after if actions else before,
+        actions.append,
+    )
+    assert run.step() == "routes"
+    assert run.state["pending"] is None
+    shot = run.state["evidence"]
+    assert json.loads((tmp_path / f"{shot}.json").read_text())["page"] == "map"
+    assert json.loads((tmp_path / f"{shot}-after.json").read_text())["page"] == "routes"
+    assert Image.open(tmp_path / f"{shot}.png").getpixel((0, 0)) == (0, 0, 0)
+    assert Image.open(tmp_path / f"{shot}-after.png").getpixel((0, 0)) == (0, 0, 255)
+
+
+def test_unstable_page_never_extends_pending_preview_indefinitely(tmp_path, monkeypatch) -> None:
+    from itertools import count, cycle
+
+    from tasks.schemacraft import Run
+
+    ticks = count()
+    frames = cycle((Observation("map", ()), Observation("routes", (), "950,720")))
+    monkeypatch.setattr("tasks.schemacraft.time.monotonic", lambda: next(ticks))
+    monkeypatch.setattr("tasks.schemacraft.time.sleep", lambda _: None)
+    run = Run(tmp_path, lambda: None, lambda _: None, lambda _: pytest.fail("Unexpected action"))
+    run.record(pending=dict(kind="preview", x=950, y=720), before="routes", evidence="test-preview")
+    monkeypatch.setattr(run, "probe", lambda: setattr(run, "last", next(frames)) or run.last)
+    assert run.play(100) == "no_progress"
+    assert run.state["pending"]["kind"] == "preview"

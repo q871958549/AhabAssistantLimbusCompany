@@ -83,14 +83,19 @@ def observe(img: Image.Image, ocr: Callable[..., Any]) -> Observation:
         if ((band[:, :, 2] - band[:, :, 0]) > 24).mean() > 0.20:
             return Observation("report", words, "won")
     if obs.page == "map":
-        target = route(np.asarray(img.convert("RGB")))
-        if target:
-            return Observation("routes", words, f"{target[0]},{target[1]}")
         strip = np.asarray(img.crop((2203, 1050, 2430, 1115)).convert("RGB")).astype(int)
         blue = ((strip[:, :, 2] > 130) & (strip[:, :, 2] - strip[:, :, 0] > 45)).mean()
         die = np.asarray(img.crop((2115, 1040, 2163, 1120)).convert("RGB"))
-        if blue > 0.6 and (die.min(axis=2) > 160).mean() > 0.12:
+        # The boss pointer can sit directly on the grid with a blue arrow.
+        # A white question mark precedes rolling, only cyan digits unlock paths.
+        red, _, cyan = die.astype(np.int16).transpose(2, 0, 1)
+        digit = ((cyan - red > 45) & (cyan > 150)).mean()
+        if blue > 0.6 and digit < 0.05 and (die.min(axis=2) > 160).mean() > 0.12:
             return Observation("map", words, "ready")
+        if digit > 0.2:
+            target = route(np.asarray(img.convert("RGB")))
+            if target:
+                return Observation("routes", words, f"{target[0]},{target[1]}")
     return obs
 
 
@@ -112,6 +117,7 @@ def route(rgb: np.ndarray) -> tuple[int, int] | None:
             return None
     tx, ty = float(np.median(x)), float(np.median(y))
     options = []
+    boss = None
     for i in range(-3, 4):
         for j in (-1, 0, 1):
             if not 1 <= abs(i) + abs(j) <= 3 or (i == 3 and j == 1):
@@ -121,12 +127,29 @@ def route(rgb: np.ndarray) -> tuple[int, int] | None:
             if abs(tx - cx) < 65 and abs(ty - cy) < 65:
                 for dx, dy in ((0, 165), (0, -165), (-165, 0), (165, 0)):
                     x0, y0 = cx + dx, cy + dy
+                    if (x0 - 1280) ** 2 + (y0 - 720) ** 2 >= (cx - 1280) ** 2 + (cy - 720) ** 2:
+                        continue
                     if not 0 < y0 < 1170 or not 0 < x0 < 2560:
                         continue
                     if blue[y0 - 13 : y0 + 13, x0 - 13 : x0 + 13].mean() > 0.26:
-                        return cx, cy
+                        boss = (cx, cy)
             if blue[cy - 55 : cy + 55, cx - 55 : cx + 55].mean() > 0.42:
                 options.append(((cx - tx) ** 2 + (cy - ty) ** 2, cx, cy))
+    if boss:
+        if has_spare_roll(rgb):
+            for _, cx, cy in sorted(options):
+                # One more roll always reaches the boss from an adjacent cross
+                # with a highlighted connecting edge, even on a 1.
+                bx, by = boss
+                if abs(cx - bx) + abs(cy - by) != 330:
+                    continue
+                mx, my = (cx + bx) // 2, (cy + by) // 2
+                if blue[my - 13 : my + 13, mx - 13 : mx + 13].mean() <= 0.26:
+                    continue
+                cross = rgb[cy - 48 : cy + 48, cx - 48 : cx + 48].min(axis=2) > 138
+                if sum(cross.sum(axis=1) > 30) >= 2 and sum(cross.sum(axis=0) > 30) >= 2:
+                    return cx, cy
+        return boss
     if not options:
         return None
     _, cx, cy = min(options)
@@ -190,3 +213,12 @@ def identity_offers(img: Image.Image, words: tuple[Word, ...]) -> tuple[tuple[in
         sync = 3 if strokes > 335 else 2 if strokes > 190 else 1
         offers.append((x, rank, sync))
     return tuple(offers)
+
+
+def has_spare_roll(rgb: np.ndarray) -> bool:
+    # The remaining count is a 21x48 fixed glyph on this client. Whole-frame
+    # OCR read 2 as "21". Require broad top and middle strokes (2/3/5).
+    glyph = rgb[1059:1107, 2361:2382].min(axis=2) > 170
+    return bool(
+        475 <= glyph.sum() <= 720 and (glyph[:8].sum(axis=1) >= 17).sum() >= 3 and glyph[16:32].sum(axis=1).max() >= 12
+    )

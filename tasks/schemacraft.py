@@ -55,6 +55,21 @@ class Run:
         (self.folder / "page.tmp").replace(self.folder / "page.json")
         return obs
 
+    def _archive(self, shot: str) -> None:
+        shutil.copyfile(self.folder / "latest.png", self.folder / (shot + ".png"))
+        shutil.copyfile(self.folder / "page.json", self.folder / (shot + ".json"))
+
+    def _receipt(self, *, rejected: bool = False) -> None:
+        # Persist the second verifying frame before releasing the input latch.
+        shot = self.state.get("evidence")
+        if shot and Path(shot).name == shot:
+            self._archive(shot + "-after")
+        self.record(
+            pending=None,
+            after=self.last.page,
+            rejected=self.state["pending"] if rejected else None,
+        )
+
     def step(self) -> str:
         obs = self.probe()
         if (
@@ -69,12 +84,28 @@ class Run:
             return self._maintain(obs)
         pending = self.state.get("pending")
         if pending:
+            # A pinned edge marker can resemble a boss before the first roll.
+            # This rejection applies only to a preview, never to a roll.
+            if (
+                pending["kind"] == "preview"
+                and self.state.get("before") == "routes"
+                and abs(pending["x"] - 1280) == 990
+                and obs.page == "map"
+                and obs.detail == "ready"
+                and section(obs)
+                and section(obs) == self.state.get("section")
+            ):
+                time.sleep(0.25)
+                other = self.probe()
+                if other.page == "map" and other.detail == "ready" and section(other) == section(obs):
+                    self._receipt(rejected=True)
+                    return "replan"
             # A rejected selection costs nothing. Never retry the disabled card.
             if pending["kind"] in {"upgrade", "train"} and self._disabled(obs, pending):
                 time.sleep(0.25)
                 other = self.probe()
                 if obs.page == other.page and self._disabled(other, pending):
-                    self.record(rejected=pending, pending=None, after=other.page)
+                    self._receipt(rejected=True)
                     return "reselect"
             if pending["kind"] == "bench_swap" and not self._swap_matches(obs, pending):
                 return "unconfirmed"
@@ -90,7 +121,7 @@ class Run:
                 return "unstable"
             if pending["kind"] == "resume" and section(obs) != self.state.get("section"):
                 return "save_conflict"
-            self.record(pending=None, after=obs.page)
+            self._receipt()
         if obs.page in {"new", "draft", "empty_ego", "roster"} and self.state.get("active"):
             return "save_conflict"
         if (
@@ -119,8 +150,7 @@ class Run:
         if not self.ready(action):
             return "defer"
         shot = f"{time.time_ns()}-{action.kind}"
-        shutil.copyfile(self.folder / "latest.png", self.folder / (shot + ".png"))
-        shutil.copyfile(self.folder / "page.json", self.folder / (shot + ".json"))
+        self._archive(shot)
         active = (
             self.state.get("active", False)
             or action.kind in {"start", "resume"}
@@ -159,7 +189,7 @@ class Run:
             section(after) != self.state.get("section") or section(self.last) != section(after)
         ):
             return "save_conflict"
-        self.record(pending=None, after=self.last.page)
+        self._receipt()
         return self.last.page
 
     def _maintain(self, obs: Observation) -> str:
@@ -184,6 +214,8 @@ class Run:
         end = time.monotonic() + seconds
         last = None
         changed = time.monotonic()
+        last_pending = None
+        pending_since = changed
         while time.monotonic() < end:
             result = self.step()
             now = time.monotonic()
@@ -208,6 +240,11 @@ class Run:
                 or pending.get("kind") == "fight"
                 or (self.state.get("after") == "battle" and obs.page == "unknown")
             )
+            token = self.state.get("evidence") if pending else None
+            if token != last_pending:
+                last_pending, pending_since = token, now
+            if token and not combat and now - pending_since > 25:
+                return "no_progress"
             if now - changed > (300 if combat else 14):
                 return "no_progress"
             time.sleep(4 if combat else 0.45)
