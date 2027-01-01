@@ -107,17 +107,29 @@ class Scanner:
 
         if not self.io.hold_card(250 + 137 * (index % 6), 155 + 192 * (index // 6), opened):
             raise ScanStopped(f"{self.phase} 长按未打开详情，已移开松键")
-        time.sleep(0.14)
-        a = self.reader.detail(self.check("identity_detail"))
-        time.sleep(0.09)
-        b = self.reader.detail(self.check("identity_detail"))
+        # The page controls can settle before the title and level. Retry captures
+        # only, never the hold. A conflicting positive read invalidates this card.
+        first = previous = verified = None
+        for attempt in range(4):
+            time.sleep(0.14 if attempt == 0 else 0.09)
+            detail_frame = self.check("identity_detail")
+            row = self.reader.detail(detail_frame)
+            if row is not None:
+                if not row.item_id.startswith(f"1{role:02d}") or (first and first != row):
+                    break
+                first = row
+                if same_pair(previous, row):
+                    verified = row
+                    break
+            previous = row
         after = self.jump("identity_detail", "identity_list", 83, 47, role)
         if not self.reader.team_matches(img, after) or not self.reader.selected_first(after):
             raise ScanStopped("详情返回后编队未通过核对")
-        if same_pair(a, b) and a and a.item_id.startswith(f"1{role:02d}"):
+        if verified:
             self.hold_verified = True
-            return a
+            return verified
         if not self.hold_verified:
+            self.failed_frame = detail_frame
             raise ScanStopped("已选默尔索详情未通过双帧核对")
         return None
 
@@ -203,7 +215,8 @@ class Scanner:
                 if role != 5:
                     self.identities(role)
         except Exception:
-            self.failed_frame = self.last
+            if self.failed_frame is None:
+                self.failed_frame = self.last
             raise
         finally:
             self.restore()

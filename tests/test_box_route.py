@@ -240,3 +240,54 @@ def test_no_hold_before_selected_meursault_and_stop_on_mismatch(monkeypatch):
     with pytest.raises(ScanStopped, match="编队"):
         s.open_detail(5, 0, 2)
     assert calls == ["hold"]
+
+
+@pytest.mark.parametrize("mode", ["settles", "conflict", "empty"])
+def test_detail_needs_two_consecutive_readings_after_transition(monkeypatch, mode):
+    page = ["identity_list"]
+    frames = []
+    calls = []
+    sample = Reading("10512", 65, 4)
+
+    def capture():
+        if page[0] == "identity_list":
+            return np.zeros((10, 10), np.uint8)
+        return np.ones((10, 10), np.uint8)
+
+    def hold(x, y, ready):
+        calls.append((x, y))
+        page[0] = "identity_detail"
+        return ready()
+
+    def click(x, y, button):
+        assert (x, y, button) == (83, 47, 1)
+        page[0] = "identity_list"
+
+    def detail(img):
+        frames.append(img)
+        if mode == "empty" or len(frames) == 1 and mode == "settles":
+            return None
+        if mode == "conflict" and len(frames) == 1:
+            return Reading("10512", 65, 3)
+        return sample
+
+    reader = SimpleNamespace(
+        page=lambda f: page[0],
+        slots=lambda *args: 1,
+        selected_first=lambda f: True,
+        team_matches=lambda a, b: True,
+        detail=detail,
+    )
+    io = SimpleNamespace(capture=capture, hold_card=hold, click=click)
+    monkeypatch.setattr("tasks.box_sync.time.sleep", lambda *_: None)
+    scan = Scanner(io, reader, {}, True, {})
+    if mode == "settles":
+        assert scan.open_detail(5, 0, 1) == sample
+        assert len(frames) == 3
+    else:
+        with pytest.raises(ScanStopped, match="双帧"):
+            scan.open_detail(5, 0, 1)
+        assert scan.failed_frame is frames[-1]
+        assert not scan.hold_verified
+    assert len({id(x) for x in frames}) == len(frames) <= 4
+    assert calls == [(250, 155)] and page[0] == "identity_list"

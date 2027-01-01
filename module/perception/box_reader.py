@@ -92,16 +92,22 @@ def title_match(title: str, candidates: dict[str, str]) -> str | None:
     if not word:
         return None
     found = []
+    by_branch = []
     for key, full in candidates.items():
         canonical = clean(full.rsplit(" ", 1)[0])
         same = word == canonical
         if canonical.endswith("iiii") and len(canonical) > 8:
-            same |= re.fullmatch(re.escape(canonical[:-4]) + r"(?:[il1]{1,4}|川|训)?", word) is not None
+            # OCR may fuse three of the four title strokes into 川. The
+            # progression rank is read separately from the gold button glyph.
+            same |= re.fullmatch(re.escape(canonical[:-4]) + r"(?:[il1]{1,4}|川[il1]?|训)?", word) is not None
         if "协会" in word and "协会" in canonical:
             suffix = word.split("协会", 1)[1]
-            same |= len(suffix) >= 4 and suffix == canonical.split("协会", 1)[1]
+            if len(suffix) >= 4 and suffix == canonical.split("协会", 1)[1]:
+                by_branch.append(key)
         if same:
             found.append(key)
+    if not found:
+        found = by_branch
     return found[0] if len(found) == 1 else None
 
 
@@ -164,7 +170,7 @@ class Reader:
         if im.size == 0:
             return ""
         r = self.ocr(cv2.resize(im, None, fx=x, fy=y, interpolation=cv2.INTER_CUBIC), use_det=False, use_cls=False)
-        return r.txts[0] if r.txts and r.scores[0] >= min_score else ""
+        return r.txts[0].strip() if r.txts and r.scores[0] >= min_score else ""
 
     def page(self, frame: np.ndarray) -> str:
         img = resize(frame)
@@ -243,7 +249,9 @@ class Reader:
             x = 539 + 324 * (slot % 5)
             y = 384 * (slot // 5)
             band = large[y + 492 : y + 546, x + 82 : x + 126]
-            rank = ego_rank(band.max(2))
+            # The red glow connects III into one block on live colour frames.
+            # Green isolates the gold cores and also works on grayscale captures.
+            rank = ego_rank(band[:, :, 1])
             item = None
             if rank:
                 for top, bottom in [(505, 549), (491, 561), (499, 554)]:
@@ -302,6 +310,20 @@ class Reader:
             return int(a)
         return None
 
+    def detail_title(self, title: np.ndarray, native: np.ndarray, pool: dict[str, str]) -> str | None:
+        # Keep fine strokes (未 / 末) at native resolution. The blue channel
+        # separates pale lettering from the yellow nameplate.
+        blue = native[:, :, 0]
+        crops = ((title, 2, 2), (title, 3, 2), (native, 1.5, 1), (blue, 1, 1), (blue, 1.5, 1))
+        match = None
+        for image, sx, sy in crops:
+            item = title_match(self.read(image, sx, sy), pool)
+            if item:
+                if match:
+                    return item if match == item else None
+                match = item
+        return None
+
     def detail(self, frame: np.ndarray) -> Reading | None:
         img = resize(frame, (960, 540))
         up = marker(img)
@@ -312,14 +334,16 @@ class Reader:
             return None
         sinner, x = who
         title = img[87:121, x + 26 : 897]
+        sx, sy = frame.shape[1] / 960, frame.shape[0] / 540
+        native = frame[round(87 * sy) : round(121 * sy), round((x + 26) * sx) : round(897 * sx)]
         pool = {k: v for k, v in self.names.items() if k.startswith(f"1{sinner:02d}")}
-        a, b = (title_match(self.read(title, z, 2), pool) for z in (2, 3))
-        if not a or a != b:
+        item = self.detail_title(title, native, pool)
+        if not item:
             return None
         level = self.level(img)
         if level is None or ((self.read(img[140:163, 819:874], 3, 2) == "MAX") != (up == 4)):
             return None
-        return Reading(a, level, up)
+        return Reading(item, level, up)
 
 
 def face(image: np.ndarray, index: int) -> np.ndarray:
