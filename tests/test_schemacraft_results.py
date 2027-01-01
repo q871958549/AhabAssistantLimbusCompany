@@ -319,3 +319,26 @@ def test_two_excess_recruits_must_cancel_and_undo_one_at_a_time() -> None:
         )
         current = Observation("cards", row, selected=(966, 1634)[2 - i :])
         assert decide(current, keep_team=True).kind == (f"undo_{i}" if i else "shard_mode")
+
+
+def test_when_all_ego_slots_are_full_choose_slivers_instead_of_replacing() -> None:
+    from module.navigation.schemacraft import Observation
+
+    base = (
+        Word("人格1/1", 2422, 1298, 1),
+        Word("E.G.O0/1", 2419, 1338, 1),
+        Word("替换E.G.O", 1581, 385, 1),
+        Word("E.G.O残片+1", 1726, 385, 1),
+        Word("替换E.G.O", 1915, 385, 1),
+        Word("E.G.O残片+2", 2059, 385, 1),
+        Word("异想解析", 1607, 965, 1),
+        Word("异想解析", 1941, 965, 1),
+    )
+    obs = Observation("cards", base, selected=(1281,))
+    assert decide(obs).kind == "convert_ego" and decide(obs).x == 2059
+    assert not received("convert_ego", obs)
+    alternative = Observation("cards", base + (Word("异想解析", 928, 965, 1),), selected=(1281,))
+    assert decide(alternative).kind == "ego_0" and decide(alternative).x < 1100
+    preview = Observation("cards", base + (Word("持有E.G.O泛用残片", 1986, 689, 0.99),), selected=(1281,))
+    assert received("convert_ego", preview)
+    assert decide(preview).kind == "ego_0" and decide(preview).x == 1986

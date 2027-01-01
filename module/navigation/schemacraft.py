@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 
 from module.navigation.page_graph import DANGER_KEYWORDS, normalize
-from module.navigation.schema_cards import _sliver_marker, best_pack, card_action, quota
+from module.navigation.schema_cards import best_pack, card_action, quota, sliver_marker
 from module.navigation.schema_types import Action, Observation, Word
 
 
@@ -584,8 +584,8 @@ def received(kind: str, obs: Observation) -> bool:
         return obs.page == "cards" and quota(obs, ego=True)[0] == int(kind.split("_")[1]) + 1
     if kind in {"retry_1", "retry_2"}:
         return obs.page in {"retry_options", "prep", "battle"}
-    if kind == "shard_mode":
-        return obs.page == "cards" and _sliver_marker(obs) is not None
+    if kind in {"shard_mode", "convert_ego"}:
+        return obs.page == "cards" and sliver_marker(obs, ego=kind == "convert_ego") is not None
     if kind.startswith("card_"):
         return obs.page == "cards" and quota(obs)[0] == int(kind.split("_")[1]) + 1
     return obs.page in {

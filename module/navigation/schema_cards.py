@@ -8,14 +8,15 @@ from module.navigation.page_graph import normalize
 from module.navigation.schema_types import Action, Observation, Word
 
 
-def _sliver_marker(obs: Observation) -> Word | None:
+def sliver_marker(obs: Observation, *, ego: bool = False) -> Word | None:
+    label = r"持有(?:的[一-鿿]{1,8})?E[.]G[.]O(?:泛用)?残片" if ego else r"持有(?:的[一-鿿]{1,8}|泛用)残片"
     # A previous pick retains its shard label until the whole pack is claimed.
     markers = [
         w
         for w in obs.words
         if 500 < w.y < 800
         and w.score > 0.87
-        and re.fullmatch(r"持有(?:的[一-鿿]{1,8}|泛用)残片", normalize(w.text))
+        and re.fullmatch(label, normalize(w.text))
         and not any(abs(w.x - center) < 140 for center in obs.selected or ())
     ]
     return markers[0] if len(markers) == 1 else None
@@ -65,6 +66,8 @@ def card_action(obs: Observation, *, keep_team: bool = False) -> Action | None:
             return Action(f"undo_{count}", recruits[0].x + 70, 640)
         return None
     if count == total and total >= 0 and 0 <= have < want:
+        if marker := sliver_marker(obs, ego=True):
+            return Action(f"ego_{have}", marker.x, marker.y)
         # Prefer open slots. A replacement can remove a key basic E.G.O.
         for item in sorted(obs.words, key=lambda w: -w.x):
             if picked(item.x) or not ("异想解析" in item.text and 890 < item.y < 1040):
@@ -72,6 +75,23 @@ def card_action(obs: Observation, *, keep_team: bool = False) -> Action | None:
             if any(330 < w.y < 430 and "替换" in w.text and abs(w.x - item.x) < 125 for w in obs.words):
                 continue
             return Action(f"ego_{have}", item.x + 30, 650)
+        alternatives = []
+        for item in obs.words:
+            if not (345 < item.y < 415 and item.score > 0.9 and not picked(item.x)):
+                continue
+            if not (m := re.fullmatch(r"E[.]G[.]O残片[+]([1-3])", normalize(item.text))):
+                continue
+            if any(
+                normalize(w.text) == "替换E.G.O"
+                and w.score > 0.90
+                and abs(w.y - item.y) < 14
+                and 115 < item.x - w.x < 175
+                for w in obs.words
+            ):
+                alternatives.append((int(m[1]), item))
+        if alternatives:
+            _, best = max(alternatives, key=lambda pair: pair[0])
+            return Action("convert_ego", best.x, best.y)
     if (
         count == total
         and total >= 0
@@ -83,7 +103,7 @@ def card_action(obs: Observation, *, keep_team: bool = False) -> Action | None:
         and w.y > 1260
     ):
         return Action("take", w.x, w.y)
-    if 0 <= count < total and (w := _sliver_marker(obs)):
+    if 0 <= count < total and (w := sliver_marker(obs)):
         return Action(f"card_{count}", w.x, w.y)
     if 0 <= count < total and (not count or obs.selected):
         choices = [w for w in obs.words if not picked(w.x) and 345 < w.y < 415 and w.text == "编队" and w.score >= 0.90]
