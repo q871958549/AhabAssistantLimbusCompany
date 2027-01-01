@@ -33,7 +33,8 @@ def identify(words: tuple[Word, ...], *, drive: bool = False) -> Observation:
         "OVERWRITE",
     )
     if (
-        {"超出编队人数", "选择1名人格移除", "移除", "取消", "所选项目"} <= tokens
+        {"超出编队人数", "移除", "取消", "所选项目"} <= tokens
+        and tokens & {"选择1名人格移除", "选择2名人格移除", "选择3名人格移除"}
         and "图式构筑" in joined
         and "目前的构筑力" in joined
         and "编入" in joined
@@ -41,7 +42,7 @@ def identify(words: tuple[Word, ...], *, drive: bool = False) -> Observation:
         and not any(t in joined for t in stop if t != "取消")
         and any(w.text == "移除" and abs(w.x - 1425) < 40 and abs(w.y - 1290) < 25 for w in words)
     ):
-        page = "limit"
+        page = "limit" if "选择1名人格移除" in tokens else "multi_limit"
     elif (
         {"休息", "有未领取的奖励", "使用泛用残片", "确认", "取消"} <= tokens
         and "仍有未使用的泛用残片" in joined
@@ -396,6 +397,14 @@ def decide(
             for a in obs.words
         ):
             return Action("swap_done", w.x, w.y)
+    if (
+        obs.page == "multi_limit"
+        and not keep_team
+        and (w := obs.button("取消"))
+        and abs(w.x - 1121) < 45
+        and abs(w.y - 1290) < 22
+    ):
+        return Action("keep_team", w.x, w.y)
     if obs.page == "limit":
         # Prefer a positive displayed change. Ties go to the later row.
         gains = [
@@ -583,7 +592,7 @@ def received(kind: str, obs: Observation) -> bool:
         "swap_done": {"map", "cards", "elite", "boss_reward"},
         "bench_swap": {"swap_ready"},
         "keep_team": {"cards"},
-        "take": {"map", "elite", "elite_help", "boss_reward", "limit"},
+        "take": {"map", "elite", "elite_help", "boss_reward", "limit", "multi_limit"},
         "help_elite": {"elite"},
         "elite_up": {"elite_ready", "elite_train"},
         "elite_claim": {"elite_train"},

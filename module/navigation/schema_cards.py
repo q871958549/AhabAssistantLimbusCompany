@@ -59,14 +59,11 @@ def card_action(obs: Observation, *, keep_team: bool = False) -> Action | None:
     def picked(x: int) -> bool:
         return any(abs(x - center) < 140 for center in obs.selected or ())
 
-    if keep_team and count > 0:
+    if keep_team and count > 0 and any("编入" in w.text and w.y > 1160 for w in obs.words):
         recruits = [w for w in obs.words if 345 < w.y < 415 and w.text == "编队" and w.score >= 0.90 and picked(w.x)]
-        if recruits:
-            if len(recruits) == 1 and any("编入" in w.text and w.y > 1160 for w in obs.words):
-                return Action(f"undo_{count}", recruits[0].x + 70, 640)
-            return None
-        if any("编入" in w.text and w.y > 1160 for w in obs.words):
-            return None
+        if len(recruits) == sum(w.text.count("编入") for w in obs.words if w.y > 1160):
+            return Action(f"undo_{count}", recruits[0].x + 70, 640)
+        return None
     if count == total and total >= 0 and 0 <= have < want:
         # Prefer open slots. A replacement can remove a key basic E.G.O.
         for item in sorted(obs.words, key=lambda w: -w.x):
@@ -93,7 +90,12 @@ def card_action(obs: Observation, *, keep_team: bool = False) -> Action | None:
         if keep_team or not choices or any("编入" in w.text and w.y > 1160 for w in obs.words):
             shards = []
             for w in obs.words:
-                if picked(w.x) or w.text != "替换人格" or w.score < 0.90 or not 345 < w.y < 415:
+                if (
+                    picked(w.x)
+                    or (w.text != "替换人格" and not (keep_team and w.text == "编队"))
+                    or w.score < 0.90
+                    or not 345 < w.y < 415
+                ):
                     continue
                 for item in obs.words:
                     if (
@@ -102,7 +104,7 @@ def card_action(obs: Observation, *, keep_team: bool = False) -> Action | None:
                         and item.score > 0.90
                         and (m := re.fullmatch(r"(泛用)?残片[+]([1-3])", normalize(item.text)))
                     ):
-                        shards.append(((not m[1], int(m[2])), item))
+                        shards.append(((w.text == "替换人格", not m[1], int(m[2])), item))
             if shards:
                 _, best = max(shards, key=lambda pair: pair[0])
                 return Action("shard_mode", best.x, best.y)

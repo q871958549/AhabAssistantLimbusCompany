@@ -293,3 +293,29 @@ def test_negative_roster_offers_back_out_and_repick_only_new_recruit() -> None:
     one = Observation("cards", words + (Word("人格1/2", 2420, 1318, 1),), selected=(967,))
     assert received(action.kind, one)
     assert decide(one, keep_team=True).kind == "shard_mode"
+
+
+def test_two_excess_recruits_must_cancel_and_undo_one_at_a_time() -> None:
+    from module.navigation.schemacraft import Observation
+
+    words = tuple(
+        Word(t, 240, 100, 1)
+        for t in ("图式构筑", "超出编队人数", "选择2名人格移除", "所选项目", "目前的构筑力", "编入良秀，编入辛克莱")
+    ) + (Word("移除", 1425, 1290, 1), Word("取消", 1121, 1290, 1), Word("构筑力+5", 995, 420, 1))
+    page = identify(words)
+    assert received("take", page)
+    assert decide(page).kind == "keep_team"
+    assert not decide(identify(words + (Word("放弃", 1220, 800, 1),)))
+    base = (
+        Word("编队", 894, 385, 1),
+        Word("编队", 1561, 385, 1),
+        Word("残片+1", 1039, 385, 1),
+        Word("残片+1", 1706, 385, 1),
+    )
+    for i in (2, 1, 0):
+        row = base + (
+            Word(f"人格{i}/2", 2420, 1319, 1),
+            Word("编入良秀，编入辛克莱" if i == 2 else "编入辛克莱" if i else "未选择", 412, 1216, 1),
+        )
+        current = Observation("cards", row, selected=(966, 1634)[2 - i :])
+        assert decide(current, keep_team=True).kind == (f"undo_{i}" if i else "shard_mode")
