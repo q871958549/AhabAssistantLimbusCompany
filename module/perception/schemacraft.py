@@ -41,6 +41,12 @@ def observe(img: Image.Image, ocr: Callable[..., Any]) -> Observation:
         title = read_words(img, ocr, (798, 602, 968, 662))
         drive = len(title) == 1 and title[0].text == "图式构筑" and title[0].score >= 0.95
     obs = identify(words, drive=drive)
+    if obs.page == "empty_draft":
+        # The remaining count is inside a small ring. The full-page read
+        # normally omits it; a zero or partial history must never spend a roll.
+        count = read_words(img, ocr, (1784, 1282, 1830, 1337))
+        if len(count) == 1 and count[0].score > 0.96 and count[0].text in {"1", "2", "3"}:
+            return Observation("empty_draft", words, count[0].text)
     if obs.page == "prep":
         # Only the mode-specific twelve-slot encounter screen. The announcer
         # and standard team presets are outside the measured grid.

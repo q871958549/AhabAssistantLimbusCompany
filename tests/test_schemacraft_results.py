@@ -228,3 +228,36 @@ def test_new_entrance_after_partial_result_still_locks_save(tmp_path, monkeypatc
     run = Run(tmp_path, lambda: Image.new("RGB", (8, 8)), lambda _: new, lambda _: pytest.fail("new game"))
     run.record(active=True, section=5, result="5/5+310", before="report", after="new")
     assert run.step() == "save_conflict"
+
+
+def test_post_clear_random_draft_needs_four_empty_slots_and_local_count(monkeypatch) -> None:
+    words = (
+        tuple(
+            Word(t, 920, 97, 1)
+            for t in (
+                "初始编队",
+                "随机编队",
+                "手动编队",
+                "构筑开始",
+                "0/4",
+                "随机编队列表0/3",
+                "剩余次数",
+                "图式构筑通行证经验+40%",
+            )
+        )
+        + (Word("刷新随机编队", 1963, 1311, 1),)
+        + tuple(Word("可编队", x, 627, 1) for x in (475, 1014, 1551, 2090))
+    )
+    frame = Image.new("RGB", (2560, 1440))
+    count = Word("3", 1807, 1311, 1)
+    monkeypatch.setattr("module.perception.schemacraft.read_words", lambda a, b, box=None: (count,) if box else words)
+    empty = observe(frame, None)
+    assert received("enter", empty)
+    assert decide(empty).kind == "random_first"
+    assert decide(empty, pause=True).kind == "back_empty"
+    assert not received("random_first", empty)
+    assert not decide(identify(words[:-1]))
+    count = Word("0", 1807, 1311, 1)
+    assert not decide(observe(frame, None))
+    count = Word("3", 1807, 1311, 0.70)
+    assert not decide(observe(frame, None))

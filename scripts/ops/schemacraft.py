@@ -79,9 +79,15 @@ def main() -> int:
             # handing input to X11 must leave the intent pending.
             if not (args.step or args.run or args.care):
                 return False
-            if action.kind in {"open", "enter", "start", "resume", "roll", "first_ego"} and schema_care.priority(
-                folder
-            ):
+            if action.kind in {
+                "open",
+                "enter",
+                "start",
+                "resume",
+                "roll",
+                "first_ego",
+                "random_first",
+            } and schema_care.priority(folder):
                 return False
             return mirror_input_guard.idle(display) and box_sync.session() == owned
 

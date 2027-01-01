@@ -156,7 +156,11 @@ class Run:
             and self.state.get("before") in {"clear", "pass_up"}
             and self.state.get("after") == "new"
         )
-        if obs.page in {"new", "draft", "empty_ego", "roster"} and self.state.get("active") and not returning:
+        if (
+            obs.page in {"new", "draft", "empty_draft", "empty_ego", "roster"}
+            and self.state.get("active")
+            and not returning
+        ):
             return "save_conflict"
         if (
             obs.page == "saved"
@@ -202,7 +206,7 @@ class Run:
                 return "unstable"
         if (
             obs.page != current.page
-            or (obs.page == "clear" and obs.detail != current.detail)
+            or (obs.page in {"clear", "empty_draft"} and obs.detail != current.detail)
             or not action.matches(decide(current, pause=pause, retry_left=retry_left, returning=returning))
             or section(obs) != section(current)
         ):

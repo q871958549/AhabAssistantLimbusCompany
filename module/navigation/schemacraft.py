@@ -328,6 +328,21 @@ def identify(words: tuple[Word, ...], *, drive: bool = False) -> Observation:
         and not any(x in joined for x in ("继续", "正在进行", "中断", "重开"))
     ):
         page = "new"
+    elif {
+        "初始编队",
+        "随机编队",
+        "手动编队",
+        "构筑开始",
+        "刷新随机编队",
+        "0/4",
+        "随机编队列表0/3",
+        "剩余次数",
+        "图式构筑通行证经验+40%",
+    } <= tokens and all(
+        any(w.text == "可编队" and abs(w.x - x) < 80 and abs(w.y - 627) < 55 and w.score > 0.92 for w in words)
+        for x in (475, 1014, 1551, 2090)
+    ):
+        page = "empty_draft"
     elif {"初始编队", "随机编队", "手动编队", "构筑开始", "4/4", "E.G.O刷新"} <= tokens:
         if sum(w.text == "可编队" for w in words) == 4:
             page = "empty_ego"
@@ -537,6 +552,14 @@ def decide(obs: Observation, *, pause: bool = False, retry_left: int = 0, return
         return Action("open", 880, 632)
     if obs.page == "new" and (w := obs.button("进入")) and 2100 < w.x < 2250 and 1160 < w.y < 1280:
         return Action("result_back", 145, 81) if returning else Action("enter", w.x, w.y)
+    if (
+        obs.page == "empty_draft"
+        and obs.detail in {"1", "2", "3"}
+        and (w := obs.button("刷新随机编队"))
+        and abs(w.x - 1963) < 44
+        and abs(w.y - 1311) < 25
+    ):
+        return Action("back_empty", 145, 81) if pause else Action("random_first", w.x, w.y)
     if obs.page == "empty_ego" and (w := obs.button("E.G.O刷新")) and 2270 < w.x < 2430 and 1070 < w.y < 1150:
         return Action("first_ego", w.x, w.y)
     if obs.page == "roster" and (w := obs.button("构筑开始")) and 2160 < w.x < 2300 and 1270 < w.y < 1350:
@@ -604,7 +627,9 @@ def received(kind: str, obs: Observation) -> bool:
         "decline": {"map", "event_ready"},
         "drive": {"drive"},
         "open": {"new", "saved"},
-        "enter": {"draft", "empty_ego", "roster"},
+        "enter": {"draft", "empty_draft", "empty_ego", "roster"},
+        "random_first": {"empty_ego", "roster"},
+        "back_empty": {"new"},
         "first_ego": {"roster"},
         "start": {"map"},
         "roll": {"routes"},
