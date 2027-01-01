@@ -41,7 +41,9 @@ def quota(obs: Observation, *, ego: bool = False) -> tuple[int, int]:
             )
         ]
         if (
-            len(centers) == len(labels) == 5
+            len(centers) == len(labels)
+            and len(labels) in (5, 7)
+            and all(abs(x - (1300 + 334 * (j - len(labels) // 2))) < 45 for j, x in enumerate(sorted(centers)))
             and all(abs(x - y) < 80 for x, y in zip(sorted(centers), sorted(labels)))
             and not any(w.text in {"编队", "替换人格"} and 340 < w.y < 420 for w in obs.words)
         ):

@@ -560,3 +560,23 @@ def test_confirm_temptation_requires_matching_choice_and_button(monkeypatch) -> 
     assert Run._swap_matches(obs, dict(kind="tempt_pick", x=2042, y=600))
     assert not Run._swap_matches(obs, dict(kind="tempt_pick", x=1547, y=600))
     assert decide(obs).kind == "tempt_confirm"
+
+
+def test_elite_ego_only_seven_offers_require_complete_evidence() -> None:
+    from module.navigation.schemacraft import Observation
+
+    centers = (299, 633, 967, 1300, 1634, 1968, 2301)
+    words = tuple(Word("刷新", x + 18, 1054, 1) for x in centers) + tuple(
+        Word("异想解析", x - 44, 966, 1) for x in centers
+    )
+    base = (Word("确定", 2246, 1321, 1), Word("替换E.G.O", 2230, 385, 1))
+    for n in range(4):
+        obs = Observation(
+            "cards", words + base + (Word(f"E.G.O {n}/3", 2418, 1317, 0.89),), selected=centers[6 - n : 6]
+        )
+        action = decide(obs)
+        assert action.kind == ("take" if n == 3 else f"ego_{n}")
+        if n < 3:
+            assert abs(action.x - centers[5 - n]) < 55
+    missing = Observation("cards", words[1:-1] + base + (Word("E.G.O0/3", 2418, 1317, 0.89),), selected=())
+    assert not decide(missing)
