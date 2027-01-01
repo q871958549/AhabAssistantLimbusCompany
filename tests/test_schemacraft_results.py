@@ -261,3 +261,35 @@ def test_post_clear_random_draft_needs_four_empty_slots_and_local_count(monkeypa
     assert not decide(observe(frame, None))
     count = Word("3", 1807, 1311, 0.70)
     assert not decide(observe(frame, None))
+
+
+def test_negative_roster_offers_back_out_and_repick_only_new_recruit() -> None:
+    from module.navigation.schemacraft import Observation
+
+    values = tuple(
+        Word("构筑力-" + n, x, y, 1)
+        for x, y, n in [(995, 422, "2"), (1280, 422, "14"), (1567, 422, "68"), (995, 759, "2"), (1281, 759, "48")]
+    )
+    cancel = Word("取消", 1121, 1290, 1)
+    obs = Observation("limit", values + (cancel,))
+    assert decide(obs).kind == "keep_team"
+    assert not decide(obs, keep_team=True)
+    assert not decide(Observation("limit", values))
+    words = (
+        Word("编队", 559, 385, 1),
+        Word("替换人格", 895, 386, 1),
+        Word("替换人格", 1230, 386, 1),
+        Word("残片+1", 1372, 386, 1),
+        Word("确定", 2247, 1322, 1),
+        Word("持有的默尔索残片", 967, 689, 1),
+    )
+    full = Observation(
+        "cards", words + (Word("人格2/2", 2420, 1318, 1), Word("编入堂吉诃德", 500, 1218, 1)), selected=(632, 967)
+    )
+    assert received("keep_team", full)
+    action = decide(full, keep_team=True)
+    assert action.kind == "undo_2" and action.x == 629
+    assert not received(action.kind, full)
+    one = Observation("cards", words + (Word("人格1/2", 2420, 1318, 1),), selected=(967,))
+    assert received(action.kind, one)
+    assert decide(one, keep_team=True).kind == "shard_mode"

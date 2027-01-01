@@ -85,6 +85,8 @@ class Run:
             )
         self.record(
             **terminal,
+            keep_team=self.last.page == "cards"
+            and (intent["kind"] == "keep_team" or self.state.get("keep_team", False)),
             pending=None,
             selection=intent if intent["kind"] in {"elite_target", "bench_swap"} else None,
             after=self.last.page,
@@ -175,7 +177,8 @@ class Run:
         if self.care_only and (not pause or obs.page not in {"map", "routes", "settings", "leave_dialog", "saved"}):
             return "defer"
         retry_left = self.state.get("retry_left", 0) if self.state.get("section") == 5 else 0
-        action = decide(obs, pause=pause, retry_left=retry_left, returning=returning)
+        keep_team = self.state.get("keep_team", False)
+        action = decide(obs, pause=pause, retry_left=retry_left, returning=returning, keep_team=keep_team)
         if action is None:
             return obs.page
         if action.kind == "dismiss_pass" and not (
@@ -207,7 +210,9 @@ class Run:
         if (
             obs.page != current.page
             or (obs.page in {"clear", "empty_draft"} and obs.detail != current.detail)
-            or not action.matches(decide(current, pause=pause, retry_left=retry_left, returning=returning))
+            or not action.matches(
+                decide(current, pause=pause, retry_left=retry_left, returning=returning, keep_team=keep_team)
+            )
             or section(obs) != section(current)
         ):
             return "unstable"
