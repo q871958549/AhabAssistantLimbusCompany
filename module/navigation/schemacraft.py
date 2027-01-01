@@ -24,6 +24,7 @@ class Observation:
     selected: tuple[int, ...] | None = None
     eligible: tuple[tuple[int, int], ...] = ()
     ineligible: tuple[tuple[int, int], ...] = ()
+    offers: tuple[tuple[int, int, int], ...] = ()
 
     def button(self, label: str) -> Word | None:
         matches = [w for w in self.words if normalize(w.text) == label]
@@ -284,13 +285,7 @@ def decide(obs: Observation, *, pause: bool = False) -> Action | None:
     if obs.page == "cards":
         return card_action(obs)
     if obs.page == "pack":
-
-        def priority(x: int) -> int:
-            items = [w for w in obs.words if abs(w.x - x) < 300]
-            double = any(w.text in {"2", "3"} and 820 < w.y < 880 for w in items)
-            return 10 * double + int(any(w.text == "流血" for w in items))
-
-        return Action("pick_pack", max((645, 1280, 1915), key=priority), 600)
+        return Action("pick_pack", best_pack(obs.words), 600)
     if obs.page == "pack_ready" and (w := obs.button("拆开卡包")) and 2250 < w.x < 2440 and w.y > 1220:
         return Action("unpack", w.x, w.y)
     if obs.page == "rest":
@@ -429,26 +424,30 @@ def card_action(obs: Observation) -> Action | None:
         for w in obs.words:
             if not picked(w.x) and "持有的" in w.text and "残片" in w.text and 500 < w.y < 800:
                 return Action(f"card_{count}", w.x, w.y)
-    if 0 < count < total and any("编入" in w.text and w.y > 1160 for w in obs.words):
-        for w in obs.words:
-            if not picked(w.x) and w.text == "替换人格" and 345 < w.y < 415:
-                for item in obs.words:
-                    if (
-                        item.text.startswith("残片+")
-                        and 115 < item.x - w.x < 175
-                        and abs(w.y - item.y) <= 12
-                        and item.score > 0.90
-                    ):
-                        return Action("shard_mode", item.x, item.y)
     if 0 <= count < total and (not count or obs.selected):
         choices = [w for w in obs.words if not picked(w.x) and 345 < w.y < 415 and w.text == "编队" and w.score >= 0.90]
+        if not choices or any("编入" in w.text and w.y > 1160 for w in obs.words):
+            shards = []
+            for w in obs.words:
+                if picked(w.x) or w.text != "替换人格" or w.score < 0.90 or not 345 < w.y < 415:
+                    continue
+                for item in obs.words:
+                    if (
+                        115 < item.x - w.x < 175
+                        and abs(w.y - item.y) <= 12
+                        and item.score > 0.90
+                        and (m := re.fullmatch(r"残片[+]([1-3])", normalize(item.text)))
+                    ):
+                        shards.append((int(m[1]), item))
+            if shards:
+                _, best = max(shards, key=lambda pair: pair[0])
+                return Action("shard_mode", best.x, best.y)
         if choices:
-            w = max(
-                choices,
-                key=lambda c: any(
-                    "南部5科" in a.text and abs(a.x - c.x - 70) < 120 and 780 < a.y < 890 for a in obs.words
-                ),
-            )
+
+            def priority(w: Word) -> tuple[int, int]:
+                return next(((rank + sync, sync) for x, rank, sync in obs.offers if abs(w.x + 70 - x) < 25), (0, 0))
+
+            w = max(choices, key=priority)
             return Action(f"card_{count}", w.x + 70, 640)
     return None
 
@@ -466,3 +465,38 @@ def section(obs: Observation) -> int | None:
         if w.x < 420 and w.y < 210 and (m := re.fullmatch("第([1-6])图式", normalize(w.text))):
             return int(m[1])
     return None
+
+
+def best_pack(words: tuple[Word, ...]) -> int:
+    """Compare displayed cost odds only when the complete distribution was read."""
+    scores = {}
+    for x in (645, 1280, 1915):
+        cost = {}
+        picks = 1
+        synergy = 0
+        for w in words:
+            if abs(w.x - x) >= 300:
+                continue
+            text = normalize(w.text)
+            if text in {"2", "3"} and 820 < w.y < 880 and 0 < w.x - x < 65:
+                picks = int(text)
+            if m := re.search(r"已有(\d+)名", text):
+                synergy = min(12, int(m[1]))
+            if w.score < 0.80 or not 480 < w.y < 750:
+                continue
+            if m := re.fullmatch(r"COST(0[~～]1|[1-6])(\d{1,3}(?:[.]\d+)?)%", text):
+                # For a combined 0/1 band, use its midpoint.
+                value = 0.5 if m[1][0] == "0" else float(m[1])
+                cost[value] = float(m[2])
+        total = sum(cost.values())
+        expected = sum(c * p for c, p in cost.items()) / total if 98 <= total <= 102 else None
+        scores[x] = (picks, expected, synergy)
+    best_count = max(s[0] for s in scores.values())
+    comparable = all(s[1] is not None for s in scores.values() if s[0] == best_count)
+
+    def priority(x: int) -> tuple[float, int]:
+        picks, expected, synergy = scores[x]
+        # An extra identity slot can give a recruit and an upgrade.
+        return ((expected if comparable else 0) + picks, synergy)
+
+    return max((x for x in scores if scores[x][0] == best_count), key=priority)

@@ -372,3 +372,93 @@ def test_cannot_select_obscured_sync_card() -> None:
     obs = growth_slots(image, Observation("boss_train", words))
     assert obs.ineligible == ((1497, 516),)
     assert decide(obs).x == 694
+
+
+def test_pack_odds_break_tie_between_equal_pick_counts() -> None:
+    labels = (
+        Word("2", 672, 848, 1.0),
+        Word("2", 1945, 845, 1.0),
+        Word("COST0~120.51%", 753, 515, 0.99),
+        Word("COST266.34%", 763, 542, 0.99),
+        Word("COST312.74%", 762, 569, 0.99),
+        Word("COST40.4%", 761, 599, 0.99),
+        Word("COST0~110.62%", 2030, 515, 0.99),
+        Word("COST216.43%", 2030, 542, 0.99),
+        Word("COST366.11%", 2030, 569, 0.99),
+        Word("COST46.57%", 2031, 596, 0.99),
+        Word("COST50.25%", 2032, 619, 0.99),
+    )
+    assert decide(Observation("pack", labels)).x == 1915
+
+
+def test_recruit_uses_rarity_and_uptie_not_screen_order() -> None:
+    from PIL import Image, ImageDraw
+
+    from module.perception.schemacraft import identity_offers
+
+    img = Image.new("RGB", (2560, 1440))
+    draw = ImageDraw.Draw(img)
+    for x in (630, 1298, 1632):
+        draw.rectangle((x - 143, 436, x - 100, 469), fill=(235, 175, 41))
+        draw.rectangle((x + 45, 899, x + 49, 923), fill=(212, 141, 27))
+    for x in (1298, 1632):
+        draw.rectangle((x - 93, 436, x - 74, 467), fill=(235, 175, 41))
+    draw.rectangle((1632 + 62, 899, 1632 + 66, 923), fill=(212, 141, 27))
+    items = tuple(Word("编队", x - 70, 385, 1.0) for x in (630, 1298, 1632)) + (Word("人格0/2", 2420, 1318, 1.0),)
+    offers = identity_offers(img, items)
+    assert offers == ((630, 2, 1), (1298, 3, 1), (1632, 3, 2))
+    assert decide(Observation("cards", items, offers=offers)).x == 1632
+
+
+def test_pending_reward_does_not_block_due_maintenance_in_safe_lobby(tmp_path, monkeypatch) -> None:
+    from PIL import Image
+
+    from tasks.schemacraft import Run
+
+    monkeypatch.setattr("tasks.schemacraft.time.sleep", lambda _: None)
+    calls = []
+    run = Run(
+        tmp_path,
+        lambda: Image.new("RGB", (8, 8)),
+        lambda _: Observation("lobby", ()),
+        calls.append,
+        care=lambda: True,
+        maintain=lambda: calls.append("maintenance"),
+        care_only=True,
+    )
+    pending = {"kind": "take", "x": 2247, "y": 1320}
+    run.record(active=True, pending=pending)
+    assert run.step() == "maintained"
+    assert calls == ["maintenance"]
+    assert run.state["pending"] == pending
+
+
+def test_yielded_click_never_becomes_pending(tmp_path, monkeypatch) -> None:
+    from PIL import Image
+
+    from tasks.schemacraft import Run
+
+    monkeypatch.setattr("tasks.schemacraft.time.sleep", lambda _: None)
+    clicked = []
+    run = Run(tmp_path, lambda: Image.new("RGB", (8, 8)), lambda _: saved(), clicked.append, ready=lambda _: False)
+    assert run.step() == "defer"
+    assert not run.state.get("pending")
+    assert not clicked
+
+
+def test_all_replacements_keep_roster_and_collect_best_slivers() -> None:
+    base = (
+        Word("人格0/1", 2421, 1297, 0.99),
+        Word("E.G.O 0/1", 2419, 1337, 0.95),
+        Word("替换人格", 876, 386, 0.99),
+        Word("残片+1", 1019, 385, 0.99),
+        Word("替换人格", 543, 386, 0.99),
+        Word("残片+2", 686, 384, 0.99),
+        Word("替换E.G.O", 1581, 385, 0.98),
+        Word("E.G.O残片+3", 1725, 385, 0.98),
+    )
+    pick = decide(Observation("cards", base, selected=()))
+    assert pick and pick.kind == "shard_mode" and pick.x == 686
+    assert not decide(Observation("cards", base[:2] + base[-2:], selected=()))
+    ready = decide(Observation("cards", base + (Word("持有的堂吉诃德残片", 614, 689, 0.96),), selected=()))
+    assert ready and ready.kind == "card_0" and ready.x == 614

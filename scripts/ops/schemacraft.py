@@ -14,7 +14,6 @@ from PIL import Image
 from module.navigation.schemacraft import Action
 from module.state_store import get_state_store
 from scripts.ops import box_sync, mirror_input_guard, schema_care, watchdog_mirror
-from scripts.ops.daily_schedule import DailyPlan
 from scripts.ops.inspect_screen import _capture_live_image, _probe_logging
 from tasks.schemacraft import Run
 
@@ -63,15 +62,22 @@ def main() -> int:
                 raise RuntimeError(error or "分辨率变化")
             return img
 
+        def ready(action: Action) -> bool:
+            # A known refusal happens before persisting a click. An error after
+            # handing input to X11 must leave the intent pending.
+            if not (args.step or args.run or args.care):
+                return False
+            if action.kind in {"open", "enter", "start", "resume", "roll", "first_ego"} and schema_care.priority(
+                folder
+            ):
+                return False
+            return mirror_input_guard.idle(display) and box_sync.session() == owned
+
         def click(action: Action) -> None:
             from module.automation.input_handlers.isolated_x11 import get_isolated_x11_backend
 
-            if not (args.step or args.run or args.care):
-                raise RuntimeError("只读")
-            if action.kind in {"open", "enter", "start", "resume", "roll"} and DailyPlan().status() != "complete":
-                raise RuntimeError("日常优先，停止推进")
-            if not mirror_input_guard.idle(display) or box_sync.session() != owned:
-                raise RuntimeError("隔离窗口忙")
+            if box_sync.session() != owned:
+                raise RuntimeError("隔离窗口归属变化")
             get_isolated_x11_backend(display).click(action.x, action.y)
 
         def maintain() -> None:
@@ -84,6 +90,7 @@ def main() -> int:
             capture,
             lambda img: observe(img, ocr.run),
             click,
+            ready=ready,
             care=lambda: args.pause_at_map or bool(schema_care.priority(folder)),
             maintain=maintain,
             care_only=args.care,

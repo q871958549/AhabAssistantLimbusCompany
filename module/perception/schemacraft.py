@@ -61,7 +61,12 @@ def observe(img: Image.Image, ocr: Callable[..., Any]) -> Observation:
                 w = targets[0]
                 return Observation("swap_ready", words, f"{w.x},{w.y + 130}")
     if obs.page == "cards":
-        return Observation("cards", words, selected=selected_cards(np.asarray(img.convert("RGB")), words))
+        return Observation(
+            "cards",
+            words,
+            selected=selected_cards(np.asarray(img.convert("RGB")), words),
+            offers=identity_offers(img, words),
+        )
     if obs.page in {"boss_reward", "boss_train"}:
         button = np.asarray(img.crop((2160, 1280, 2440, 1350)).convert("RGB")).astype(int)
         if ((button[:, :, 2] - button[:, :, 0]) > 80).mean() > 0.5:
@@ -166,3 +171,22 @@ def growth_slots(img: Image.Image, obs: Observation) -> Observation:
         elif amount < 25 and ((r > 105) & (r - g > 55) & (g < 75)).mean() > 0.27:
             locked.append(point)
     return Observation(obs.page, obs.words, eligible=tuple(eligible), ineligible=tuple(locked))
+
+
+def identity_offers(img: Image.Image, words: tuple[Word, ...]) -> tuple[tuple[int, int, int], ...]:
+    """Only inspect identity rewards with an explicit recruit control."""
+    offers = []
+    for w in words:
+        if w.text != "编队" or not 345 < w.y < 415 or not 190 < w.x < 2220:
+            continue
+        x = w.x + 70
+        brand = np.asarray(img.crop((x - 154, 435, x - 56, 492)).convert("RGB"))
+        gold = (brand[:, :, 0] > 202) & (brand[:, :, 1] > 130) & (brand[:, :, 2] < 90)
+        # Third emblem: 512+ gold pixels vs <=116 on two-star cards.
+        rank = 3 if gold[:, 62:89].sum() > 300 else 2 if gold[:, 31:58].sum() > 200 else 1
+        glyph = np.asarray(img.crop((x + 30, 889, x + 120, 927)).convert("RGB"))
+        strokes = ((glyph[:, :, 0] > 177) & (glyph[:, :, 1] > 115) & (glyph[:, :, 2] < 65)).sum()
+        # Measured I 116–148 and II 240–299 on section 1–2 cards.
+        sync = 3 if strokes > 335 else 2 if strokes > 190 else 1
+        offers.append((x, rank, sync))
+    return tuple(offers)

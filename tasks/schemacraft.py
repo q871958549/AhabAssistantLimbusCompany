@@ -23,12 +23,14 @@ class Run:
         read: Callable[[Image.Image], Observation],
         click: Callable[[Action], None],
         *,
+        ready: Callable[[Action], bool] = lambda _: True,
         care: Callable[[], bool] = lambda: False,
         maintain: Callable[[], None] | None = None,
         care_only: bool = False,
     ) -> None:
         self.started_ns = time.time_ns()
         self.folder, self.capture, self.read, self.click = folder, capture, read, click
+        self.ready = ready
         self.path = folder / "state.json"
         self.state = json.loads(self.path.read_text()) if self.path.exists() else {}
         self.care, self.maintain, self.care_only = care, maintain, care_only
@@ -61,6 +63,10 @@ class Run:
             and (not self.state.get("active") or (section(obs) and section(obs) != self.state.get("section")))
         ):
             return "defer"
+        # A stopped run may have an unacknowledged action. A double-checked
+        # lobby still permits care, without acknowledging that action.
+        if self.care_only and self.care() and obs.page in {"drive", "lobby"}:
+            return self._maintain(obs)
         pending = self.state.get("pending")
         if pending:
             # A rejected selection costs nothing. Never retry the disabled card.
@@ -96,11 +102,7 @@ class Run:
             return "save_conflict"
         pause = self.care()
         if pause and obs.page in {"lobby", "drive"}:
-            time.sleep(0.3)
-            if self.probe().page != obs.page or self.maintain is None:
-                return "unstable"
-            self.maintain()
-            return "maintained"
+            return self._maintain(obs)
         if self.care_only and (not pause or obs.page not in {"map", "routes", "settings", "leave_dialog", "saved"}):
             return "defer"
         action = decide(obs, pause=pause)
@@ -114,6 +116,8 @@ class Run:
             or section(obs) != section(current)
         ):
             return "unstable"
+        if not self.ready(action):
+            return "defer"
         shot = f"{time.time_ns()}-{action.kind}"
         shutil.copyfile(self.folder / "latest.png", self.folder / (shot + ".png"))
         shutil.copyfile(self.folder / "page.json", self.folder / (shot + ".json"))
@@ -158,6 +162,13 @@ class Run:
         self.record(pending=None, after=self.last.page)
         return self.last.page
 
+    def _maintain(self, obs: Observation) -> str:
+        time.sleep(0.3)
+        if self.probe().page != obs.page or self.maintain is None:
+            return "unstable"
+        self.maintain()
+        return "maintained"
+
     @staticmethod
     def _disabled(obs: Observation, pending: dict) -> bool:
         return any(abs(x - pending["x"]) < 90 and abs(y - pending["y"]) < 25 for x, y in obs.ineligible)
@@ -184,7 +195,7 @@ class Run:
                 changed, last = now, key
             if self.care_only and result in {"maintained", "defer"}:
                 return result
-            if result == "save_conflict":
+            if result in {"save_conflict", "defer"}:
                 return result
             if obs.page in {"clear", "failed", "unsupported"}:
                 # A single result frame is not a settlement receipt.
