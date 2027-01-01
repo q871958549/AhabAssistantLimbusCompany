@@ -5,7 +5,17 @@ from __future__ import annotations
 import re
 
 from module.navigation.page_graph import DANGER_KEYWORDS, normalize
-from module.navigation.schema_cards import best_pack, card_action, quota, sinner_pack, sliver_marker
+from module.navigation.schema_cards import (
+    best_pack,
+    card_action,
+    outis_ego,
+    outis_upgrade,
+    quota,
+    sinner_pack,
+    skip_warning,
+    sliver_marker,
+)
+from module.navigation.schema_rest import analysis_panel, rest_action
 from module.navigation.schema_results import result_page
 from module.navigation.schema_types import Action, Observation, Word
 
@@ -44,6 +54,12 @@ def identify(words: tuple[Word, ...], *, drive: bool = False) -> Observation:
         and any(w.text == "移除" and abs(w.x - 1425) < 40 and abs(w.y - 1290) < 25 for w in words)
     ):
         page = "limit" if "选择1名人格移除" in tokens else "multi_limit"
+    elif "E.G.O异想解析" in tokens and analysis_panel(words, joined, stop):
+        page = "analysis"
+    elif "替换人格" in tokens and outis_upgrade(words, joined, stop):
+        page = "tempt_outis"
+    elif "有未领取的奖励" in tokens and skip_warning(words, joined, stop):
+        page = "tempt_warning"
     elif (
         {"休息", "有未领取的奖励", "使用泛用残片", "确认", "取消"} <= tokens
         and "仍有未使用的泛用残片" in joined
@@ -78,6 +94,10 @@ def identify(words: tuple[Word, ...], *, drive: bool = False) -> Observation:
         page = "settings"
     elif any(term in joined.replace("编队确认", "") for term in stop):
         page = "blocked"
+    elif "要替换" in joined or any(
+        normalize(w.text) == "替换E.G.O" and abs(w.x - 1281) < 54 and abs(w.y - 352) < 23 for w in words
+    ):
+        page = "tempt_ego" if outis_ego(words, joined) else "blocked"
     elif "熟悉又陌生的小巷" in tokens:
         # Option A contains the word "confirm" in its story. Only a separate
         # button inside the selected option can send a confirmation.
@@ -333,7 +353,7 @@ def identify(words: tuple[Word, ...], *, drive: bool = False) -> Observation:
             w.x > 1990
             and w.y < 175
             and w.score > 0.90
-            and re.fullmatch(r"(?:休息|事件|精锐遭遇战|普通遭遇战|诱惑)·已造访的房间", w.text)
+            and re.fullmatch(r"(?:休息|事件|精锐遭遇战|普通遭遇战|诱惑)·?已造访的房间", w.text)
             for w in words
         )
     ):
@@ -375,7 +395,13 @@ def identify(words: tuple[Word, ...], *, drive: bool = False) -> Observation:
 
 
 def decide(
-    obs: Observation, *, pause: bool = False, retry_left: int = 0, returning: bool = False, keep_team: bool = False
+    obs: Observation,
+    *,
+    pause: bool = False,
+    retry_left: int = 0,
+    returning: bool = False,
+    keep_team: bool = False,
+    offer_check: str = "",
 ) -> Action | None:
     if (
         retry_left in (1, 2)
@@ -512,20 +538,8 @@ def decide(
         return Action("pick_pack", best_pack(obs.words), 600)
     if obs.page == "pack_ready" and (w := obs.button("拆开卡包")) and 2250 < w.x < 2440 and w.y > 1220:
         return Action("unpack", w.x, w.y)
-    if obs.page == "rest_surplus" and (w := obs.button("取消")) and abs(w.x - 1134) < 40 and abs(w.y - 919) < 22:
-        return Action("back_to_rest", w.x, w.y)
-    if (
-        obs.page == "rest_slivers"
-        and (w := obs.button("使用泛用残片"))
-        and abs(w.x - 632) < 48
-        and abs(w.y - 1187) < 24
-    ):
-        return Action("use_slivers", w.x, w.y)
-    if obs.page == "slivers" and obs.eligible:
-        return Action("sliver_target", *obs.eligible[0])
-    if obs.page == "rest":
-        if any("名人格的同步" in w.text and 320 < w.y < 530 and abs(w.x - 1470) < 100 for w in obs.words):
-            return Action("rest_up", 1470, 580)
+    if choice := rest_action(obs):
+        return choice
     if obs.page == "elite_train":
         # A capped identity converts the reward to generic slivers. Prefer the
         # explicit named counter and avoid cards that already show generic ones.
@@ -559,26 +573,24 @@ def decide(
         return Action("elite_up", 1550, 600)
     if obs.page == "elite_help":
         return Action("help_elite", 185, 95)
+    if obs.page == "tempt_ego" and (w := obs.button("领取残片")):
+        return Action("keep_outis_ego", w.x, w.y)
+    if obs.page == "tempt_outis" and offer_check == "upgrade" and (w := obs.button("替换")):
+        return Action("upgrade_outis", w.x, w.y)
+    if obs.page == "tempt_warning":
+        if offer_check == "review" and (w := obs.button("取消")):
+            return Action("reconsider", w.x, w.y)
+        if offer_check == "keep" and (w := obs.button("确认")):
+            return Action("skip_offer", w.x, w.y)
+        return None
+    if obs.page == "tempt_ready" and obs.detail == "2042,600" and obs.eligible:
+        return Action("tempt_pick", 1547, 600)
     if obs.page == "tempt_ready" and (w := obs.button("选择")) and abs(w.x - 2233) < 45 and abs(w.y - 1207) < 25:
         return Action("tempt_confirm", w.x, w.y)
     if obs.page == "tempt":
         return Action("tempt_pick", 1547 if obs.eligible else 2042, 600)
     if obs.page == "tempt_help":
         return Action("help_tempt", 185, 95)
-    if obs.page == "rest_help":
-        return Action("help_rest", 185, 95)
-    if (
-        obs.page in {"rest_ready", "growth_ready", "slivers_ready"}
-        and (w := obs.button("选择"))
-        and 2130 < w.x < 2320
-        and 1140 < w.y < 1280
-    ):
-        if obs.page == "slivers_ready":
-            return Action("sliver_select", w.x, w.y)
-        return Action("apply_growth" if obs.page == "growth_ready" else "rest_select", w.x, w.y)
-    if obs.page == "growth":
-        if obs.eligible:
-            return Action("train", *obs.eligible[0])
     if obs.page == "alley_ready" and (w := obs.button("确认")):
         return Action("alley_confirm", w.x, w.y + 62)
     if obs.page == "alley" and (w := obs.button("某物的吠叫声。")):
@@ -608,6 +620,8 @@ def decide(
         return Action("fight", w.x, w.y)
     if obs.page == "prep" and (w := obs.button("STRAT.")) and 1680 < w.x < 1820 and 1260 < w.y < 1360:
         return Action("strategy", w.x, w.y)
+    if obs.page == "visited" and obs.eligible == ((1610, 1050),):
+        return Action("extend_preview", 1610, 1050)
     if (
         obs.page in {"node", "special", "visited"}
         and (w := obs.button("进入表象"))
@@ -646,6 +660,10 @@ def received(kind: str, obs: Observation) -> bool:
     if kind.startswith(("bench_", "return_")) and kind != "bench_swap":
         verb, i = kind.split("_")
         return obs.page == "prep" and len(obs.detail) == 12 and obs.detail[int(i)] == ("-" if verb == "bench" else "B")
+    if kind == "analysis_last":
+        return obs.page == "analysis" and obs.detail == "0"
+    if kind == "analysis_apply":
+        return obs.page == "analysis" and obs.detail == "2"
     if kind == "reward" and obs.page == "clear":
         return obs.detail.startswith("5/5+")
     if kind == "revisit":
@@ -678,7 +696,11 @@ def received(kind: str, obs: Observation) -> bool:
         "help_elite": {"elite"},
         "help_tempt": {"tempt"},
         "tempt_pick": {"tempt_ready"},
-        "tempt_confirm": {"map"},
+        "tempt_confirm": {"map", "tempt_warning", "tempt_outis"},
+        "upgrade_outis": {"map", "tempt_ego"},
+        "keep_outis_ego": {"map"},
+        "reconsider": {"tempt", "tempt_ready"},
+        "skip_offer": {"map"},
         "elite_up": {"elite_ready", "elite_train"},
         "elite_claim": {"elite_train"},
         "elite_target": {"elite_trained"},
@@ -686,10 +708,13 @@ def received(kind: str, obs: Observation) -> bool:
         "pick_pack": {"pack_ready"},
         "unpack": {"cards"},
         "rest_select": {"growth", "map", "rest_surplus"},
-        "back_to_rest": {"rest_slivers"},
+        "back_to_rest": {"rest_slivers", "rest_ego"},
+        "open_analysis": {"analysis"},
+        "analysis_select": {"analysis_ready"},
+        "close_analysis": {"rest", "rest_ready", "rest_slivers"},
         "use_slivers": {"slivers"},
         "sliver_target": {"slivers_ready"},
-        "sliver_select": {"sliver_dialog", "rest", "rest_ready", "rest_slivers"},
+        "sliver_select": {"sliver_dialog", "rest", "rest_ready", "rest_slivers", "rest_ego"},
         "apply_growth": {"map"},
         "train": {"growth_ready"},
         "event_done": {"map"},
@@ -709,9 +734,10 @@ def received(kind: str, obs: Observation) -> bool:
         "start": {"map"},
         "roll": {"routes"},
         "preview": {"node", "special", "visited"},
+        "extend_preview": {"node"},
         "rest_up": {"rest_ready", "growth"},
-        "help_rest": {"rest", "rest_slivers"},
-        "move": {"prep", "rest_help", "rest", "rest_slivers", "event", "tempt", "tempt_help", "alley"},
+        "help_rest": {"rest", "rest_slivers", "rest_ego"},
+        "move": {"prep", "rest_help", "rest", "rest_slivers", "rest_ego", "event", "tempt", "tempt_help", "alley"},
         "strategy": {"strategy_off", "strategy_on"},
         "enable": {"strategy_on"},
         "fight": {"battle", "report"},

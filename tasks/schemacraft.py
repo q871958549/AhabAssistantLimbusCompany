@@ -16,6 +16,7 @@ from module.navigation.schemacraft import Action, Observation, decide, received,
 
 _CLOSING = {"settle", "settle_loss", "dismiss_pass", "result_back"}
 _TARGETS = {
+    "analysis_select": "analysis_ready",
     "bench_swap": "swap_ready",
     "elite_target": "elite_trained",
     "target_pack": "sinner_ready",
@@ -90,16 +91,47 @@ class Run:
                 returned=shot,
                 single_process=self.state.get("entered") == self.started_ns,
             )
+        choice = intent if intent["kind"] in _TARGETS else None
+        if (intent["kind"], self.last.page) in {
+            ("tempt_confirm", "tempt_warning"),
+            ("tempt_confirm", "tempt_outis"),
+            ("reconsider", "tempt_ready"),
+        }:
+            choice = self.state.get("selection")
         self.record(
             **terminal,
             keep_team=self.last.page == "cards"
             and (intent["kind"] == "keep_team" or self.state.get("keep_team", False)),
             pending=None,
-            selection=intent if intent["kind"] in _TARGETS else None,
+            selection=choice,
             after=self.last.page,
             rejected=self.state["pending"] if rejected else None,
         )
         return outcome
+
+    def _offer_check(self) -> str:
+        selection = self.state.get("selection")
+        shot = self.state.get("evidence")
+        if not (
+            self.state.get("active")
+            and self.state.get("before") == "tempt_ready"
+            and self.state.get("after") == self.last.page
+            and selection == dict(kind="tempt_pick", x=1547 if self.last.page == "tempt_outis" else 2042, y=600)
+            and shot
+            and Path(shot).name == shot
+            and shot.endswith("-tempt_confirm")
+        ):
+            return ""
+        with Image.open(self.folder / (shot + ".png")) as frame:
+            offer = self.read(frame)
+        if not self._swap_matches(offer, selection):
+            return ""
+        if self.last.page == "tempt_outis":
+            names = {w.text for w in offer.words if abs(w.x - 1547) < 46 and w.score >= 0.94}
+            if offer.eligible and {"G公司部长奥提斯", "蜘蛛巢中指父辈奥提斯"} <= names:
+                return "upgrade"
+            return ""
+        return "review" if offer.eligible else "keep"
 
     def step(self) -> str:
         obs = self.probe()
@@ -185,11 +217,20 @@ class Run:
             return "defer"
         retry_left = self.state.get("retry_left", 0) if self.state.get("section") == 5 else 0
         keep_team = self.state.get("keep_team", False)
-        action = decide(obs, pause=pause, retry_left=retry_left, returning=returning, keep_team=keep_team)
+        offer_check = self._offer_check() if obs.page in {"tempt_warning", "tempt_outis"} else ""
+        action = decide(
+            obs, pause=pause, retry_left=retry_left, returning=returning, keep_team=keep_team, offer_check=offer_check
+        )
         if action is None:
             return obs.page
         if action.kind == "ack_defeat" and not (
             self.state.get("active") and self.state.get("retry_left") == 1 and self.state.get("after") == "battle"
+        ):
+            return "save_conflict"
+        if action.kind == "keep_outis_ego" and not (
+            self.state.get("active")
+            and self.state.get("before") == "tempt_outis"
+            and self.state.get("after") == "tempt_ego"
         ):
             return "save_conflict"
         if action.kind == "alley_confirm" and not (
@@ -234,7 +275,14 @@ class Run:
             obs.page != current.page
             or (obs.page in {"clear", "lost", "empty_draft"} and obs.detail != current.detail)
             or not action.matches(
-                decide(current, pause=pause, retry_left=retry_left, returning=returning, keep_team=keep_team)
+                decide(
+                    current,
+                    pause=pause,
+                    retry_left=retry_left,
+                    returning=returning,
+                    keep_team=keep_team,
+                    offer_check=offer_check,
+                )
             )
             or section(obs) != section(current)
         ):

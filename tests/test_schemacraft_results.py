@@ -813,3 +813,150 @@ assert not (root / "config_backup").exists()
 assert not (root / "theme_pack_list.yaml").exists()
 """
     subprocess.run([sys.executable, "-c", program, str(Path.cwd())], cwd=tmp_path, check=True)
+
+
+def warning_words():
+    return tempt_words() + (
+        Word("有未领取的奖励", 1281, 512, 1),
+        Word("不领取3项可领奖励中的任何一项，直接跳过。", 1269, 674, 1),
+        Word("仍要继续吗？", 1271, 720, 1),
+        Word("取消", 1135, 919, 1),
+        Word("确认", 1500, 919, 1),
+    )
+
+
+def test_tempt_warning_requires_exact_terms_and_a_prior_decline():
+    warning = identify(warning_words())
+    assert received("tempt_confirm", warning)
+    assert not decide(warning)
+    assert decide(warning, offer_check="review").kind == "reconsider"
+    assert decide(warning, offer_check="keep").kind == "skip_offer"
+    assert not received("skip_offer", warning)
+    for bad in ("放弃", "购买", "重新开始", "确认"):
+        assert not decide(identify(warning.words + (Word(bad, 1100, 911, 1),)), offer_check="keep")
+    assert not decide(identify(warning.words[:-1]), offer_check="review")
+
+
+def test_tempt_free_upgrade_must_match_both_names_and_gain(monkeypatch):
+    words = tempt_words() + (
+        Word("G公司部长奥提斯", 1548, 642, 1),
+        Word("蜘蛛巢中指父辈奥提斯", 1548, 908, 1),
+        Word("同步Ⅱ", 1545, 942, 0.79),
+    )
+    monkeypatch.setattr("module.perception.schemacraft.read_words", lambda *_: words)
+    frame = Image.new("RGB", (2560, 1440))
+    for x in (558, 1052):
+        frame.paste((214, 20, 20), (x, 312, x + 30, 348))
+    frame.paste((178, 95, 30), (1410, 488, 1560, 592))
+    frame.paste((144, 100, 30), (1420, 798, 1510, 923))
+    assert decide(observe(frame, None)).x == 1547
+    frame.paste((30, 40, 160), (2070, 1165, 2400, 1240))
+    for x in (2042 - 229, 2042 + 194):
+        frame.paste((32, 39, 95), (x, 540, x + 35, 1030))
+    assert decide(observe(frame, None)).kind == "tempt_pick"
+    words = tuple(w if w.y != 908 else Word("其他人格李箱", 1548, 908, 1) for w in words)
+    assert not observe(frame, None).eligible
+
+
+def test_review_rechecks_declined_frame_before_cancel_and_reselect(tmp_path, monkeypatch):
+    from module.navigation.schemacraft import Observation
+    from tasks.schemacraft import Run
+
+    monkeypatch.setattr("tasks.schemacraft.time.sleep", lambda _: None)
+    warning = identify(warning_words())
+    selected = Observation("tempt_ready", tempt_words(), "2042,600", eligible=((1547, 600),))
+    event = []
+    frame = Image.new("RGB", (8, 8), "blue")
+    frame.save(tmp_path / "12-tempt_confirm.png")
+    shown = Image.new("RGB", (8, 8), "red")
+
+    def read(image):
+        return selected if image.getpixel((0, 0))[2] or event else warning
+
+    run = Run(tmp_path, lambda: shown, read, event.append)
+    run.record(
+        active=True,
+        pending=dict(kind="tempt_confirm", x=2233, y=1207),
+        before="tempt_ready",
+        evidence="12-tempt_confirm",
+        selection=dict(kind="tempt_pick", x=2042, y=600),
+    )
+    assert run.step() == "tempt_ready"
+    assert event[0].kind == "reconsider" and event[0].x == 1135
+    assert run.step() == "checking_swap"
+    assert event[1].kind == "tempt_pick" and event[1].x == 1547
+    assert run.step() == "unconfirmed"
+    assert len(event) == 2
+
+
+def test_outis_swap_requires_same_identity_pair_and_offer_receipt():
+    words = (
+        Word("诱惑", 171, 132, 1),
+        Word("骰子投掷次数", 2043, 132, 1),
+        Word("替换人格", 1281, 336, 1),
+        Word("拒绝", 2041, 439, 1),
+        Word("要替换奥提斯的人格吗？", 1279, 486, 1),
+        Word("G公司部长", 1039, 824, 1),
+        Word("蜘蛛巢中指父辈", 1522, 824, 1),
+        Word("×取消", 1112, 1097, 0.92),
+        Word("替换", 1477, 1097, 1),
+        Word("图式构筑", 393, 1402, 1),
+    )
+    page = identify(words)
+    assert received("tempt_confirm", page)
+    assert not decide(page) and not decide(page, offer_check="keep")
+    assert decide(page, offer_check="upgrade").kind == "upgrade_outis"
+    for missing in words:
+        assert not decide(identify(tuple(w for w in words if w != missing)), offer_check="upgrade")
+    for risk in ("重新开始", "购买", "放弃", "确认", "替换"):
+        assert not decide(identify(words + (Word(risk, 1460, 990, 1),)), offer_check="upgrade")
+
+
+def test_keep_owned_ego_only_for_an_exact_fragment_exchange():
+    modal = (
+        Word("诱惑", 171, 132, 1),
+        Word("图式构筑", 393, 1401, 1),
+        Word("持有E.G.O泛用残片", 1635, 179, 1),
+        Word("替换E.G.O", 1281, 352, 1),
+        Word("要替换奥提斯的E.G.O吗？", 1279, 439, 1),
+        Word("替换：装备“悲惨假日”·“魔弹”→3枚E.G.O泛用残片", 1281, 471, 0.91),
+        Word('领取残片：装备“魔弹"."悲惨假日”→3枚E.G.O泛用残片', 1281, 503, 0.90),
+        Word("魔弹", 1039, 849, 1),
+        Word("悲惨假日", 1519, 849, 1),
+        Word("领取残片", 1082, 1052, 1),
+        Word("替换", 1491, 1052, 1),
+    )
+    page = identify(modal)
+    assert received("upgrade_outis", page)
+    assert decide(page).kind == "keep_outis_ego" and decide(page).x == 1082
+    assert not received("keep_outis_ego", page)
+    for missing in modal:
+        assert not decide(identify(tuple(w for w in modal if w != missing)))
+    for risk in ("放弃", "重新开始", "确认", "领取残片", "购买"):
+        assert not decide(identify(modal + (Word(risk, 1200, 880, 1),)))
+
+
+def test_card_badge_is_not_the_swap_modal():
+    cards = (
+        Word("头目清剿奖励", 341, 60, 1),
+        Word("编队确认", 1568, 81, 1),
+        Word("构筑力", 1158, 77, 1),
+        Word("所选项目", 185, 1218, 1),
+        Word("刷新次数", 506, 1151, 1),
+        Word("替换人格", 1210, 384, 1),
+        Word("人格0/1", 2421, 1297, 1),
+        Word("E.G.O0/1", 2419, 1337, 1),
+        Word("替换E.G.O", 1915, 385, 1),
+        Word("确定", 2246, 1321, 1),
+    )
+    assert received("finish_upgrade", identify(cards))
+    assert not received("finish_upgrade", identify(cards + (Word("要替换奥提斯的E.G.O吗？", 1279, 439, 1),)))
+    assert not received("finish_upgrade", identify(cards + (Word("替换E.G.O", 1281, 352, 1),)))
+
+
+def test_loss_pass_can_use_full_width_dash_but_never_counts_as_a_clear():
+    words = tuple(Word(w.text.replace("关卡-", "关卡－"), w.x, w.y, w.score) for w in defeat_words())
+    assert identify(words).page == "lost"
+    page = identify(words + pass_words())
+    assert received("settle_loss", page) and not received("reward", page)
+    assert decide(page).kind == "dismiss_pass"

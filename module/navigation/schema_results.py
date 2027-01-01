@@ -18,7 +18,7 @@ def result_page(words: tuple[Word, ...], tokens: set[str], joined: str) -> Obser
             if w.x < 900
             and abs(w.y - 167) < 33
             and w.score > 0.90
-            and (m := re.fullmatch(r"构筑失败·失败关卡-第([1-5])图式.*遭遇战", normalize(w.text)))
+            and (m := re.fullmatch(r"构筑失败·失败关卡[-－]第([1-5])图式.*遭遇战", normalize(w.text)))
         ),
         None,
     )

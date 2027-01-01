@@ -207,3 +207,94 @@ def sinner_pack(obs: Observation) -> Action | None:
         _, _, x, y = min(choices)
         return Action("target_pack", x, y)
     return None
+
+
+def skip_warning(words: tuple[Word, ...], joined: str, stop: tuple[str, ...]) -> bool:
+    labels = (
+        ("诱惑", 170, 132),
+        ("拒绝", 2042, 430),
+        ("维持当前战斗编队。", 2031, 778),
+        ("有未领取的奖励", 1281, 512),
+        ("不领取3项可领奖励中的任何一项，直接跳过。", 1269, 674),
+        ("仍要继续吗？", 1271, 720),
+        ("取消", 1135, 919),
+        ("确认", 1500, 919),
+    )
+    return (
+        "图式构筑" in joined
+        and "重新开始" not in joined
+        and joined.count("确认") == joined.count("取消") == 1
+        and not any(t in joined for t in stop if t not in {"取消", "仍要继续"})
+        and all(
+            any(w.text == label and abs(w.x - x) < 45 and abs(w.y - y) < 23 and w.score > 0.92 for w in words)
+            for label, x, y in labels
+        )
+    )
+
+
+def outis_upgrade(words: tuple[Word, ...], joined: str, stop: tuple[str, ...]) -> bool:
+    labels = (
+        ("诱惑", 171, 132),
+        ("拒绝", 2041, 439),
+        ("替换人格", 1281, 336),
+        ("要替换奥提斯的人格吗？", 1279, 486),
+        ("G公司部长", 1039, 824),
+        ("蜘蛛巢中指父辈", 1522, 824),
+        ("替换", 1477, 1097),
+    )
+    return (
+        "图式构筑" in joined
+        and "投掷次数" in joined
+        and not any(t in joined for t in (*stop, "确认", "重新开始") if t != "取消")
+        and joined.count("取消") == 1
+        and joined.count("替换") == 3
+        and any(
+            w.text in {"取消", "×取消"} and abs(w.x - 1112) < 50 and abs(w.y - 1097) < 22 and w.score > 0.90
+            for w in words
+        )
+        and all(
+            any(w.text == label and abs(w.x - x) < 40 and abs(w.y - y) < 20 and w.score > 0.94 for w in words)
+            for label, x, y in labels
+        )
+    )
+
+
+def outis_ego(words: tuple[Word, ...], joined: str) -> bool:
+    """The two alternative equipment orders award the same three shards."""
+    labels = (
+        ("诱惑", 171, 132),
+        ("持有E.G.O泛用残片", 1635, 179),
+        ("替换E.G.O", 1281, 352),
+        ("要替换奥提斯的E.G.O吗？", 1279, 439),
+        ("魔弹", 1039, 849),
+        ("悲惨假日", 1519, 849),
+        ("领取残片", 1082, 1052),
+        ("替换", 1491, 1052),
+    )
+    lines = (
+        ("替换：装备悲惨假日魔弹→3枚EGO泛用残片", 471),
+        ("领取残片：装备魔弹悲惨假日→3枚EGO泛用残片", 503),
+    )
+    return (
+        "图式构筑" in joined
+        and "重新开始" not in joined
+        and "确认" not in joined
+        and joined.count("领取残片") == 2
+        and joined.count("替换") == 4
+        and all(
+            any(
+                normalize(w.text) == label and abs(w.x - x) < 44 and abs(w.y - y) < 22 and w.score > 0.94 for w in words
+            )
+            for label, x, y in labels
+        )
+        and all(
+            any(
+                re.sub('[“”"·・.]', "", normalize(w.text)) == text
+                and abs(w.x - 1281) < 45
+                and abs(w.y - y) < 13
+                and w.score > 0.85
+                for w in words
+            )
+            for text, y in lines
+        )
+    )
