@@ -14,6 +14,7 @@ from PIL import Image
 
 from module.navigation.schemacraft import Action, Observation, decide, received, section
 
+_CLOSING = {"settle", "settle_loss", "dismiss_pass", "result_back"}
 _TARGETS = {
     "bench_swap": "swap_ready",
     "elite_target": "elite_trained",
@@ -66,29 +67,28 @@ class Run:
         shutil.copyfile(self.folder / "latest.png", self.folder / (shot + ".png"))
         shutil.copyfile(self.folder / "page.json", self.folder / (shot + ".json"))
 
-    def _receipt(self, *, rejected: bool = False) -> bool:
+    def _receipt(self, *, rejected: bool = False) -> str | None:
         # Persist the second verifying frame before releasing the input latch.
         shot = self.state.get("evidence")
         if shot and Path(shot).name == shot:
             self._archive(shot + "-after")
         intent = self.state["pending"]
         terminal = {}
+        outcome = None
         if (
-            intent["kind"] in {"settle", "dismiss_pass", "result_back"}
+            intent["kind"] in _CLOSING
             and self.state.get("result")
             and self.state.get("final_report")
             and self.last.page in {"drive", "lobby"}
         ):
-            terminal = dict(
-                active=False,
-                section=None,
-                retry_left=3,
-                last_clear=dict(
-                    result=self.state["result"],
-                    report=self.state["final_report"],
-                    returned=shot,
-                    single_process=self.state.get("entered") == self.started_ns,
-                ),
+            lost = self.state["result"].startswith("lost:")
+            outcome = "defeated" if lost else "cleared"
+            terminal = dict(active=False, section=None, retry_left=3)
+            terminal["last_loss" if lost else "last_clear"] = dict(
+                result=self.state["result"],
+                report=self.state["final_report"],
+                returned=shot,
+                single_process=self.state.get("entered") == self.started_ns,
             )
         self.record(
             **terminal,
@@ -99,7 +99,7 @@ class Run:
             after=self.last.page,
             rejected=self.state["pending"] if rejected else None,
         )
-        return bool(terminal)
+        return outcome
 
     def step(self) -> str:
         obs = self.probe()
@@ -147,7 +147,7 @@ class Run:
             first_page = obs.page
             time.sleep(0.18)
             obs = self.probe()
-            if pending["kind"] in {"settle", "dismiss_pass", "result_back"} and first_page != obs.page:
+            if pending["kind"] in _CLOSING and first_page != obs.page:
                 return "unstable"
             if not received(pending["kind"], obs):
                 return "unstable"
@@ -155,14 +155,14 @@ class Run:
                 return "unstable"
             if pending["kind"] == "resume" and section(obs) != self.state.get("section"):
                 return "save_conflict"
-            if self._receipt():
-                return "cleared"
+            if outcome := self._receipt():
+                return outcome
         returning = bool(
             obs.page == "new"
             and self.state.get("active")
             and self.state.get("result")
             and self.state.get("final_report")
-            and self.state.get("before") in {"clear", "pass_up"}
+            and self.state.get("before") in {"clear", "lost", "pass_up"}
             and self.state.get("after") == "new"
         )
         if (
@@ -188,6 +188,10 @@ class Run:
         action = decide(obs, pause=pause, retry_left=retry_left, returning=returning, keep_team=keep_team)
         if action is None:
             return obs.page
+        if action.kind == "ack_defeat" and not (
+            self.state.get("active") and self.state.get("retry_left") == 1 and self.state.get("after") == "battle"
+        ):
+            return "save_conflict"
         if action.kind == "alley_confirm" and not (
             self.state.get("before") == "alley" and self.state.get("after") == "alley_ready"
         ):
@@ -195,8 +199,16 @@ class Run:
         if action.kind == "dismiss_pass" and not (
             self.state.get("active")
             and self.state.get("result")
-            and self.state.get("before") == "clear"
+            and self.state.get("before") in {"clear", "lost"}
             and self.state.get("after") == "pass_up"
+        ):
+            return "save_conflict"
+        if action.kind == "settle_loss" and not (
+            self.state.get("active")
+            and self.state.get("retry_left") == 1
+            and self.state.get("before") == "report"
+            and self.state.get("after") == "lost"
+            and obs.detail.startswith(f"lost:{self.state.get('section')}/5+")
         ):
             return "save_conflict"
         if action.kind == "settle" and not (
@@ -220,7 +232,7 @@ class Run:
                 return "unstable"
         if (
             obs.page != current.page
-            or (obs.page in {"clear", "empty_draft"} and obs.detail != current.detail)
+            or (obs.page in {"clear", "lost", "empty_draft"} and obs.detail != current.detail)
             or not action.matches(
                 decide(current, pause=pause, retry_left=retry_left, returning=returning, keep_team=keep_team)
             )
@@ -253,7 +265,7 @@ class Run:
         budget = {}
         if action.kind == "enter":
             budget.update(entered=self.started_ns, result=None, final_report=None)
-        if action.kind == "settle":
+        if action.kind in {"settle", "settle_loss"}:
             budget.update(result=obs.detail, final_report=self.state["evidence"])
         if action.kind == "move":
             budget["retry_left"] = 3
@@ -279,9 +291,9 @@ class Run:
             section(after) != self.state.get("section") or section(self.last) != section(after)
         ):
             return "save_conflict"
-        if action.kind in {"settle", "dismiss_pass", "result_back"} and after.page != self.last.page:
+        if action.kind in _CLOSING and after.page != self.last.page:
             return "unstable"
-        return "cleared" if self._receipt() else self.last.page
+        return self._receipt() or self.last.page
 
     def _maintain(self, obs: Observation) -> str:
         time.sleep(0.3)
@@ -319,7 +331,7 @@ class Run:
                 changed, last = now, key
             if self.care_only and result in {"maintained", "defer"}:
                 return result
-            if result in {"save_conflict", "defer", "cleared"}:
+            if result in {"save_conflict", "defer", "cleared", "defeated"}:
                 return result
             if obs.page in {"failed", "unsupported"}:
                 return obs.page

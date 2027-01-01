@@ -580,3 +580,98 @@ def test_elite_ego_only_seven_offers_require_complete_evidence() -> None:
             assert abs(action.x - centers[5 - n]) < 55
     missing = Observation("cards", words[1:-1] + base + (Word("E.G.O0/3", 2418, 1317, 0.89),), selected=())
     assert not decide(missing)
+
+
+def test_exhausted_report_requires_third_tab_loss_and_absent_retry(monkeypatch) -> None:
+    words = tuple(w for w in loss_words() if w.x not in (1763, 1936)) + (
+        Word("#3", 781, 168, 1),
+        Word("#2", 613, 168, 1),
+    )
+    monkeypatch.setattr("module.perception.schemacraft.read_words", lambda *_: words)
+    image = Image.new("RGB", (2560, 1440))
+    image.paste((80, 15, 15), (800, 1090, 910, 1210))
+    assert not decide(observe(image, None))
+    image.paste((30, 50, 190), (720, 148, 845, 189))
+    assert decide(observe(image, None)).kind == "ack_defeat"
+    image.paste((255, 255, 255), (1720, 1300, 1790, 1340))
+    assert not decide(observe(image, None))
+
+
+def defeat_words() -> tuple[Word, ...]:
+    body = tuple(
+        w for w in result_words() if w.text not in {"构筑成功", "图式构筑通行证经验+310"} and "遭遇战" not in w.text
+    )
+    return body + (
+        Word("构筑失败·失败关卡-第5图式最终头目遭遇战", 481, 167, 0.95),
+        Word("图式构筑通行证经验+201", 612, 104, 0.99),
+        Word("[常规遭遇战11次，精锐遭遇战3次，头目遭遇战4次】", 2215, 858, 1),
+    )
+
+
+def test_full_progress_and_pass_experience_are_not_a_victory(tmp_path, monkeypatch) -> None:
+    from module.navigation.schemacraft import Observation
+    from tasks.schemacraft import Run
+
+    page = identify(defeat_words())
+    assert page.page == "lost" and page.detail == "lost:5/5+201"
+    assert not received("reward", page)
+    assert received("ack_defeat", page)
+    assert not decide(identify(defeat_words() + (Word("构筑成功", 142, 166, 1),)))
+    assert not decide(identify(defeat_words() + (Word("放弃", 2250, 1310, 1),)))
+    monkeypatch.setattr("tasks.schemacraft.time.sleep", lambda _: None)
+    clicks = []
+    pages = [
+        page,
+        identify(defeat_words() + pass_words()),
+        Observation("new", (Word("进入", 2176, 1216, 1),)),
+        Observation("drive", ()),
+    ]
+    run = Run(tmp_path, lambda: Image.new("RGB", (8, 8)), lambda _: pages[len(clicks)], clicks.append)
+    run.record(before="report", after="lost", active=True, section=5, evidence="last-ack_defeat", retry_left=1)
+    assert run.play(2) == "defeated"
+    assert [a.kind for a in clicks] == ["settle_loss", "dismiss_pass", "result_back"]
+    assert run.state["last_loss"]["result"] == "lost:5/5+201"
+    assert not run.state["active"] and "last_clear" not in run.state
+
+
+def test_opening_final_board_takes_nearby_normal_fight_over_higher_level_elite() -> None:
+    import numpy as np
+
+    from module.perception.schemacraft import route
+
+    rgb = np.zeros((1440, 2560, 3), np.uint8)
+    rgb[666:777, 248:336] = (225, 27, 25)
+    rgb[995:1105, 895:1005] = (90, 115, 233)
+    rgb[995:1105, 1225:1335] = (90, 115, 233)
+    yy, xx = np.indices((90, 90))
+    rgb[1005:1095, 1235:1325][abs(yy + xx - 89) < 10] = (86, 102, 160)
+    assert route(rgb, stage=5) == (950, 1050)
+    # Four rolls left, distinguish the thin top and full crossbar from a 1.
+    glyph = rgb[1059:1107, 2361:2382]
+    glyph[:, 12:19] = 220
+    glyph[8:23, :7] = 220
+    glyph[22:28, :] = 220
+    assert route(rgb, stage=4) == (950, 1050)
+    assert route(rgb, stage=5) == (1280, 1050)
+    glyph[:] = 0
+    glyph[:, 9:16] = 210
+    assert route(rgb, stage=5) == (950, 1050)
+
+
+def test_two_red_nodes_prefer_the_reachable_boss_not_the_alley() -> None:
+    import numpy as np
+
+    from module.perception.schemacraft import route
+
+    a = np.zeros((1440, 2560, 3), dtype=np.uint8)
+    a[330:450, 1220:1340] = (200, 25, 30)
+    a[360:409, 1270:1280] = 205
+    a[420:685, 1270:1290] = (60, 97, 196)
+    a[:149, 914:986] = (200, 25, 30)
+    a[156:362, 941:957] = (62, 96, 193)
+    a[665:775, 565:675] = (60, 97, 196)
+    assert route(a, stage=3) == (950, 60)
+    a[156:362, 941:957] = 0
+    assert route(a, stage=3) == (620, 720)
+    a[330:450, 1220:1340] = (200, 25, 30)
+    assert route(a, stage=3) == (1280, 390)

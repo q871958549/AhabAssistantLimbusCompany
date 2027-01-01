@@ -6,6 +6,7 @@ import re
 
 from module.navigation.page_graph import DANGER_KEYWORDS, normalize
 from module.navigation.schema_cards import best_pack, card_action, quota, sinner_pack, sliver_marker
+from module.navigation.schema_results import result_page
 from module.navigation.schema_types import Action, Observation, Word
 
 
@@ -166,59 +167,8 @@ def identify(words: tuple[Word, ...], *, drive: bool = False) -> Observation:
         and any(w.text == "确认" and w.x > 2160 and w.y > 1240 for w in words)
     ):
         page = "boss_reward"
-    elif "通行证等级提升" in tokens:
-        if (
-            {"最终战斗结果", "构筑成功", "图式进度", "5/5", "图式构筑通行证", "每周经验上限"} <= tokens
-            and "图式构筑通行证经验+" in joined
-            and "重新开始" not in joined
-            and any(w.text == "通行证等级提升" and abs(w.x - 1280) < 35 and abs(w.y - 566) < 25 for w in words)
-            and any(w.text == "图式构筑通行证" and abs(w.x - 1170) < 65 and abs(w.y - 723) < 25 for w in words)
-            and all(
-                (abs(w.x - 1306) < 43 and abs(w.y - 1025) < 22) or (abs(w.x - 2236) < 45 and abs(w.y - 1319) < 28)
-                for w in words
-                if "确认" in w.text
-            )
-            and sum(w.text == "确认" and w.score > 0.93 and abs(w.y - 1025) < 22 for w in words) == 1
-        ):
-            return Observation("pass_up", words)
-        return Observation("blocked", words)
-    elif (
-        {"最终战斗结果", "构筑成功", "图式进度", "5/5", "战斗次数", "参与人格", "伤害记录", "确认"} <= tokens
-        and "头目遭遇战5次" in joined
-        and joined.count("确认") == 1
-        and not any(v in joined for v in ("构筑失败", "重新开始", "重试", "确定"))
-        and any(w.text == "构筑成功" and w.score > 0.93 and w.x < 280 and abs(w.y - 166) < 35 for w in words)
-        and any(w.text == "5/5" and w.score > 0.95 and abs(w.x - 1799) < 45 and abs(w.y - 96) < 28 for w in words)
-        and any(w.text == "确认" and abs(w.x - 2236) < 45 and abs(w.y - 1319) < 28 for w in words)
-    ):
-        for w in words:
-            if (
-                w.score > 0.93
-                and abs(w.x - 611) < 80
-                and w.y < 150
-                and (m := re.fullmatch(r"图式构筑通行证经验[+]([0-9]{1,4})", normalize(w.text)))
-            ):
-                return Observation("clear", words, "5/5+" + m[1])
-        return Observation("blocked", words)
-    elif (
-        {"战斗报告", "双方体力", "战斗记录", "友方单位阵亡", "确认", "重试"} <= tokens
-        and "友方单位拼点胜利数" in joined
-        and "图式构筑" in joined
-        and joined.count("重试") == 1
-        and joined.count("确认") == 1
-        and "重新开始" not in joined
-        and any(w.text == "重试" and abs(w.x - 1763) < 44 and abs(w.y - 1318) < 25 and w.score > 0.94 for w in words)
-        and any(w.text == "确认" and abs(w.x - 2286) < 44 and abs(w.y - 1318) < 25 for w in words)
-    ):
-        counters = [
-            m[1]
-            for w in words
-            if abs(w.x - 1936) < 48
-            and abs(w.y - 1318) < 25
-            and w.score > 0.85
-            and (m := re.fullmatch(r"[（(]剩余([12])次[）)]", normalize(w.text)))
-        ]
-        return Observation("loss", words, counters[0]) if len(counters) == 1 else Observation("blocked", words)
+    elif result := result_page(words, tokens, joined):
+        return result
     elif "确认" in joined.replace("编队确认", "") and not (
         {"战斗报告", "确认", "战斗记录"} <= tokens
         and joined.count("确认") == 1
@@ -641,10 +591,15 @@ def decide(
         for w in obs.words:
             if w.text == "重试" and abs(w.x - 1763) < 44 and abs(w.y - 1318) < 25 and w.score > 0.94:
                 return Action(f"retry_{obs.detail}", w.x, w.y)
+    if obs.page == "lost" and (w := obs.button("确认")):
+        return Action("settle_loss", w.x, w.y)
     if obs.page == "pass_up":
         return Action("dismiss_pass", 1306, 1025)
     if obs.page == "clear" and obs.detail.startswith("5/5+") and (w := obs.button("确认")):
         return Action("settle", w.x, w.y)
+    if obs.page == "report" and obs.detail == "exhausted" and (w := obs.button("确认")):
+        if abs(w.x - 2286) < 40 and abs(w.y - 1318) < 24:
+            return Action("ack_defeat", w.x, w.y)
     if obs.page == "report" and obs.detail == "won" and (w := obs.button("确认")):
         return Action("reward", w.x, w.y)
     if obs.page == "strategy_off" and (w := obs.button("OFF")) and 1890 < w.x < 2010 and w.y < 160:
@@ -761,7 +716,9 @@ def received(kind: str, obs: Observation) -> bool:
         "enable": {"strategy_on"},
         "fight": {"battle", "report"},
         "reward": {"pack", "boss_reward"},
+        "ack_defeat": {"lost"},
         "settle": {"pass_up", "new", "drive", "lobby"},
+        "settle_loss": {"pass_up", "new", "drive", "lobby"},
         "dismiss_pass": {"new", "drive", "lobby"},
         "result_back": {"drive", "lobby"},
         "upgrade": {"boss_trained"},

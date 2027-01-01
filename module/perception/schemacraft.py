@@ -8,7 +8,7 @@ from typing import Any
 import numpy as np
 from PIL import Image
 
-from module.navigation.schemacraft import Observation, Word, identify
+from module.navigation.schemacraft import Observation, Word, identify, section
 
 Box = tuple[int, int, int, int]
 
@@ -184,6 +184,17 @@ def observe(img: Image.Image, ocr: Callable[..., Any]) -> Observation:
         band = np.asarray(img.crop((800, 1090, 1720, 1210)).convert("RGB")).astype(int)
         if ((band[:, :, 2] - band[:, :, 0]) > 24).mean() > 0.20:
             return Observation("report", words, "won")
+        # Confirm only exhausted defeats: red FAILED, the third attempt
+        # highlighted, and no remaining retry control even if OCR missed it.
+        if (
+            ((band[:, :, 0] - band[:, :, 2]) > 24).mean() > 0.08
+            and any(w.text == "#3" and abs(w.x - 781) < 30 and abs(w.y - 168) < 22 and w.score > 0.93 for w in words)
+            and not any("剩余" in w.text and w.y > 1250 for w in words)
+        ):
+            tab = np.asarray(img.crop((720, 148, 845, 189)).convert("RGB"), dtype=np.int16)
+            blank = np.asarray(img.crop((1700, 1290, 2020, 1345)).convert("RGB"))
+            if ((tab[:, :, 2] - tab[:, :, 0]) > 75).mean() > 0.64 and (blank.max(axis=2) > 100).mean() < 0.005:
+                return Observation("report", words, "exhausted")
     if obs.page == "map":
         strip = np.asarray(img.crop((2203, 1050, 2430, 1115)).convert("RGB")).astype(int)
         blue = ((strip[:, :, 2] > 130) & (strip[:, :, 2] - strip[:, :, 0] > 45)).mean()
@@ -195,13 +206,13 @@ def observe(img: Image.Image, ocr: Callable[..., Any]) -> Observation:
         if blue > 0.6 and digit < 0.05 and (die.min(axis=2) > 160).mean() > 0.12:
             return Observation("map", words, "ready")
         if digit > 0.2:
-            target = route(np.asarray(img.convert("RGB")))
+            target = route(np.asarray(img.convert("RGB")), stage=section(obs))
             if target:
                 return Observation("routes", words, f"{target[0]},{target[1]}")
     return obs
 
 
-def route(rgb: np.ndarray) -> tuple[int, int] | None:
+def route(rgb: np.ndarray, *, stage: int | None = None) -> tuple[int, int] | None:
     # Measured lattice pitch on the centered map. Ignore the dice and portrait bar.
     r, g, b = rgb[:1190].astype(np.int16).transpose(2, 0, 1)
     blue = (b - r > 54) & (b > 125) & (b - g > 27)
@@ -221,12 +232,17 @@ def route(rgb: np.ndarray) -> tuple[int, int] | None:
     options = []
     boss = None
     for i in range(-3, 4):
-        for j in (-1, 0, 1):
+        for j in (-2, -1, 0, 1):
             if not 1 <= abs(i) + abs(j) <= 3 or (i == 3 and j == 1):
                 continue
             cx, cy = 1280 + i * 330, 720 + j * 330
-            # An unlocked boss remains red. Its incoming link turns blue.
-            if abs(tx - cx) < 65 and abs(ty - cy) < 65:
+            # Stage 3 can display both an alley (red question mark) and
+            # a boss. Their median can be an empty cell. On live frames the
+            # luminous question mark had 495-566 white pixels versus 1-103
+            # on an emblem. A top-row boss is partly clipped by the viewport.
+            region = red[max(0, cy - 117) : cy + 117, cx - 117 : cx + 117]
+            emblem = region.sum() > 2600 and (rgb[cy - 54 : cy + 55, cx - 40 : cx + 40].min(axis=2) > 100).sum() < 200
+            if emblem:
                 for dx, dy in ((0, 165), (0, -165), (-165, 0), (165, 0)):
                     x0, y0 = cx + dx, cy + dy
                     if (x0 - 1280) ** 2 + (y0 - 720) ** 2 >= (cx - 1280) ** 2 + (cy - 720) ** 2:
@@ -235,7 +251,7 @@ def route(rgb: np.ndarray) -> tuple[int, int] | None:
                         continue
                     if blue[y0 - 13 : y0 + 13, x0 - 13 : x0 + 13].mean() > 0.26:
                         boss = (cx, cy)
-            if blue[cy - 55 : cy + 55, cx - 55 : cx + 55].mean() > 0.42:
+            if j >= -1 and blue[cy - 55 : cy + 55, cx - 55 : cx + 55].mean() > 0.42:
                 options.append(((cx - tx) ** 2 + (cy - ty) ** 2, cx, cy))
     if boss:
         if has_spare_roll(rgb):
@@ -252,6 +268,15 @@ def route(rgb: np.ndarray) -> tuple[int, int] | None:
                 if sum(cross.sum(axis=1) > 30) >= 2 and sum(cross.sum(axis=0) > 30) >= 2:
                     return cx, cy
         return boss
+    if stage == 5 and options and early_rolls(rgb):
+        # At level 60 our party went 7/52 against a level 68 Elite.
+        # Prefer a normal encounter while there are 3-4 rolls left,
+        # but don't divert more than a tile farther from the goal.
+        limit = min(options)[0] ** 0.5 + 330
+        fights = [(d, x, y) for d, x, y in options if d <= limit**2 and sword_icon(b[y - 45 : y + 45, x - 45 : x + 45])]
+        if fights:
+            _, cx, cy = min(fights)
+            return cx, cy
     if not options:
         # On a roll of 1 after the alley, all three neighbors were cleared
         # (dark diamonds). A blue incoming segment still reaches the one
@@ -333,10 +358,34 @@ def identity_offers(img: Image.Image, words: tuple[Word, ...]) -> tuple[tuple[in
     return tuple(offers)
 
 
+def sword_icon(blue: np.ndarray) -> bool:
+    # Blue-channel diagonal contrast on real rolled frames: sword 14-55,
+    # event 7, temptation 9, rest -4..4. Leave the faintest swords undecided.
+    yy, xx = np.indices((90, 90))
+    band = (yy > 20) & (yy < 75)
+    sword = blue[band & (abs(yy + xx - 89) < 11)]
+    other = blue[band & (abs(yy - xx) < 11)]
+    return bool(other.mean() - sword.mean() > 18)
+
+
+def early_rolls(rgb: np.ndarray) -> bool:
+    digit = rgb[1059:1107, 2361:2382].min(axis=2) > 170
+    top = digit[:8].sum(axis=1).max()
+    middle = digit[16:32].sum(axis=1).max()
+    # 4 has a full crossbar and narrow top. The right curve of 3 is
+    # narrower in the lower half than the left stem and baseline of 2.
+    return bool(
+        (490 <= digit.sum() <= 545 and top <= 9 and middle >= 19)
+        or (590 <= digit.sum() <= 635 and top >= 19 and middle >= 12 and digit[30:41].sum(axis=1).max() >= 11)
+    )
+
+
 def has_spare_roll(rgb: np.ndarray) -> bool:
     # The remaining count is a 21x48 fixed glyph on this client. Whole-frame
     # OCR read 2 as "21". Require broad top and middle strokes (2/3/5).
     glyph = rgb[1059:1107, 2361:2382].min(axis=2) > 170
+    if early_rolls(rgb):
+        return True
     if 475 <= glyph.sum() <= 720 and (glyph[:8].sum(axis=1) >= 17).sum() >= 3 and glyph[16:32].sum(axis=1).max() >= 12:
         return True
     # Extra rolls carry over. The blue plus and its digit are independent
