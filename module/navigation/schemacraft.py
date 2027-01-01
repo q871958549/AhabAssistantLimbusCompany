@@ -44,6 +44,12 @@ class Action:
 
 
 def identify(words: tuple[Word, ...], *, drive: bool = False) -> Observation:
+    # Once retried, the report has a second “重试” as its attempt-history
+    # heading. Remove only that label, never a possible modal or action.
+    if any(w.text == "战斗报告" and w.x < 390 and w.y < 150 for w in words) and any(
+        w.text in {"#2", "#3"} and 520 < w.x < 870 and abs(w.y - 168) < 24 for w in words
+    ):
+        words = tuple(w for w in words if not (w.text == "重试" and abs(w.x - 120) < 32 and abs(w.y - 168) < 24))
     tokens = {normalize(w.text) for w in words}
     joined = "".join(normalize(w.text) for w in words)
     stop = (
@@ -155,6 +161,40 @@ def identify(words: tuple[Word, ...], *, drive: bool = False) -> Observation:
         and any(w.text == "确认" and w.x > 2160 and w.y > 1240 for w in words)
     ):
         page = "boss_reward"
+    elif "通行证等级提升" in tokens:
+        if (
+            {"最终战斗结果", "构筑成功", "图式进度", "5/5", "图式构筑通行证", "每周经验上限"} <= tokens
+            and "图式构筑通行证经验+" in joined
+            and "重新开始" not in joined
+            and any(w.text == "通行证等级提升" and abs(w.x - 1280) < 35 and abs(w.y - 566) < 25 for w in words)
+            and any(w.text == "图式构筑通行证" and abs(w.x - 1170) < 65 and abs(w.y - 723) < 25 for w in words)
+            and all(
+                (abs(w.x - 1306) < 43 and abs(w.y - 1025) < 22) or (abs(w.x - 2236) < 45 and abs(w.y - 1319) < 28)
+                for w in words
+                if "确认" in w.text
+            )
+            and sum(w.text == "确认" and w.score > 0.93 and abs(w.y - 1025) < 22 for w in words) == 1
+        ):
+            return Observation("pass_up", words)
+        return Observation("blocked", words)
+    elif (
+        {"最终战斗结果", "构筑成功", "图式进度", "5/5", "战斗次数", "参与人格", "伤害记录", "确认"} <= tokens
+        and "头目遭遇战5次" in joined
+        and joined.count("确认") == 1
+        and not any(v in joined for v in ("构筑失败", "重新开始", "重试", "确定"))
+        and any(w.text == "构筑成功" and w.score > 0.93 and w.x < 280 and abs(w.y - 166) < 35 for w in words)
+        and any(w.text == "5/5" and w.score > 0.95 and abs(w.x - 1799) < 45 and abs(w.y - 96) < 28 for w in words)
+        and any(w.text == "确认" and abs(w.x - 2236) < 45 and abs(w.y - 1319) < 28 for w in words)
+    ):
+        for w in words:
+            if (
+                w.score > 0.93
+                and abs(w.x - 611) < 80
+                and w.y < 150
+                and (m := re.fullmatch(r"图式构筑通行证经验[+]([0-9]{1,4})", normalize(w.text)))
+            ):
+                return Observation("clear", words, "5/5+" + m[1])
+        return Observation("blocked", words)
     elif (
         {"战斗报告", "双方体力", "战斗记录", "友方单位阵亡", "确认", "重试"} <= tokens
         and "友方单位拼点胜利数" in joined
@@ -170,7 +210,7 @@ def identify(words: tuple[Word, ...], *, drive: bool = False) -> Observation:
             for w in words
             if abs(w.x - 1936) < 48
             and abs(w.y - 1318) < 25
-            and w.score > 0.89
+            and w.score > 0.85
             and (m := re.fullmatch(r"[（(]剩余([12])次[）)]", normalize(w.text)))
         ]
         return Observation("loss", words, counters[0]) if len(counters) == 1 else Observation("blocked", words)
@@ -333,14 +373,22 @@ def identify(words: tuple[Word, ...], *, drive: bool = False) -> Observation:
     return Observation(page, words)
 
 
-def decide(obs: Observation, *, pause: bool = False, rotate: bool = False) -> Action | None:
-    if rotate and obs.page == "prep":
+def decide(obs: Observation, *, pause: bool = False, retry_left: int = 0, returning: bool = False) -> Action | None:
+    if (
+        retry_left in (1, 2)
+        and obs.page == "prep"
+        and any(w.text.endswith("/12") and w.x > 1200 and w.y < 180 for w in obs.words)
+    ):
         if len(obs.detail) != 12:
             return None
         # In this tested lineup the low-cost starters died early against Jun.
         # Promote the waiting Blade Lineage, pirate and captain one at a time.
-        if {"中指", "剑契组", "双钩海盗团", "蜘蛛巢之刃"} <= {w.text for w in obs.words}:
-            for index in (4, 6, 9):
+        labels = {w.text for w in obs.words}
+        if {"中指", "剑契组", "双钩海盗团", "蜘蛛巢之刃"} <= labels:
+            slots = (4, 6, 9) if retry_left == 2 else ()
+            if retry_left == 1 and {"黑兽-卯", "六协会"} <= labels and obs.detail in {"FFFFBFBFFBBF", "FFFFB-BFFBFF"}:
+                slots = (5,)
+            for index in slots:
                 if obs.detail[index] == "B":
                     continue
                 if obs.detail[index] == "-" and obs.detail.count("-") == 1:
@@ -462,8 +510,14 @@ def decide(obs: Observation, *, pause: bool = False, rotate: bool = False) -> Ac
         return Action("event_done", w.x, w.y + 62)
     if obs.page == "event" and (w := obs.button("拒绝")) and 1580 < w.x < 2350 and 490 < w.y < 1280:
         return Action("decline", w.x, w.y)
-    if obs.page == "retry" and obs.detail in {"1", "2"} and (w := obs.button("重试")):
-        return Action(f"retry_{obs.detail}", w.x, w.y)
+    if obs.page == "retry" and obs.detail in {"1", "2"}:
+        for w in obs.words:
+            if w.text == "重试" and abs(w.x - 1763) < 44 and abs(w.y - 1318) < 25 and w.score > 0.94:
+                return Action(f"retry_{obs.detail}", w.x, w.y)
+    if obs.page == "pass_up":
+        return Action("dismiss_pass", 1306, 1025)
+    if obs.page == "clear" and obs.detail.startswith("5/5+") and (w := obs.button("确认")):
+        return Action("settle", w.x, w.y)
     if obs.page == "report" and obs.detail == "won" and (w := obs.button("确认")):
         return Action("reward", w.x, w.y)
     if obs.page == "strategy_off" and (w := obs.button("OFF")) and 1890 < w.x < 2010 and w.y < 160:
@@ -482,7 +536,7 @@ def decide(obs: Observation, *, pause: bool = False, rotate: bool = False) -> Ac
     if obs.page == "drive" and not pause:
         return Action("open", 880, 632)
     if obs.page == "new" and (w := obs.button("进入")) and 2100 < w.x < 2250 and 1160 < w.y < 1280:
-        return Action("enter", w.x, w.y)
+        return Action("result_back", 145, 81) if returning else Action("enter", w.x, w.y)
     if obs.page == "empty_ego" and (w := obs.button("E.G.O刷新")) and 2270 < w.x < 2430 and 1070 < w.y < 1150:
         return Action("first_ego", w.x, w.y)
     if obs.page == "roster" and (w := obs.button("构筑开始")) and 2160 < w.x < 2300 and 1270 < w.y < 1350:
@@ -510,6 +564,8 @@ def received(kind: str, obs: Observation) -> bool:
     if kind.startswith(("bench_", "return_")) and kind != "bench_swap":
         verb, i = kind.split("_")
         return obs.page == "prep" and len(obs.detail) == 12 and obs.detail[int(i)] == ("-" if verb == "bench" else "B")
+    if kind == "reward" and obs.page == "clear":
+        return obs.detail.startswith("5/5+")
     if kind.startswith(("ego_", "card_")) and obs.selected is not None:
         # A changed count alone can be an OCR error during the selection animation.
         if len(obs.selected) != quota(obs)[0] + quota(obs, ego=True)[0]:
@@ -559,7 +615,10 @@ def received(kind: str, obs: Observation) -> bool:
         "strategy": {"strategy_off", "strategy_on"},
         "enable": {"strategy_on"},
         "fight": {"battle", "report"},
-        "reward": {"pack", "clear", "boss_reward"},
+        "reward": {"pack", "boss_reward"},
+        "settle": {"pass_up", "new", "drive", "lobby"},
+        "dismiss_pass": {"new", "drive", "lobby"},
+        "result_back": {"drive", "lobby"},
         "upgrade": {"boss_trained"},
         "finish_upgrade": {"cards", "pack", "map"},
         "boss_up": {"boss_train", "boss_ready"},

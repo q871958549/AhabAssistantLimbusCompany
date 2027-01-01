@@ -18,6 +18,18 @@ from scripts.ops.inspect_screen import _capture_live_image, _probe_logging
 from tasks.schemacraft import Run
 
 
+def same_capture_owner(owned: tuple[int, str]) -> bool:
+    # A single /proc sample can be incomplete. Wait without capturing or
+    # sending any input. A different owner always terminates immediately.
+    for delay in (0, 0.35, 0.7):
+        if delay:
+            time.sleep(delay)
+        current = box_sync.session()
+        if current is not None:
+            return current == owned
+    return False
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--step", action="store_true")
@@ -52,7 +64,7 @@ def main() -> int:
             from module.perception.schemacraft import observe
 
         def capture() -> Image.Image:
-            if box_sync.session() != owned:
+            if not same_capture_owner(owned):
                 raise RuntimeError("游戏归属变化")
             img, error = _capture_live_image(display)
             if error == "screenshot_returned_none" and box_sync.session() == owned:
@@ -100,7 +112,7 @@ def main() -> int:
                 return os.EX_TEMPFAIL
             result = run.play(args.seconds)
             sys.stdout.write(f"{result}\n")
-            return 0 if result in {"maintained", "defer"} else 2
+            return 0 if result in {"maintained", "defer", "cleared"} else 2
         result = run.step() if args.step else run.probe().page
         sys.stdout.write(f"{result} {run.state}\n")
         return 0

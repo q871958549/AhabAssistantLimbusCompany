@@ -59,18 +59,38 @@ class Run:
         shutil.copyfile(self.folder / "latest.png", self.folder / (shot + ".png"))
         shutil.copyfile(self.folder / "page.json", self.folder / (shot + ".json"))
 
-    def _receipt(self, *, rejected: bool = False) -> None:
+    def _receipt(self, *, rejected: bool = False) -> bool:
         # Persist the second verifying frame before releasing the input latch.
         shot = self.state.get("evidence")
         if shot and Path(shot).name == shot:
             self._archive(shot + "-after")
         intent = self.state["pending"]
+        terminal = {}
+        if (
+            intent["kind"] in {"settle", "dismiss_pass", "result_back"}
+            and self.state.get("result")
+            and self.state.get("final_report")
+            and self.last.page in {"drive", "lobby"}
+        ):
+            terminal = dict(
+                active=False,
+                section=None,
+                retry_left=3,
+                last_clear=dict(
+                    result=self.state["result"],
+                    report=self.state["final_report"],
+                    returned=shot,
+                    single_process=self.state.get("entered") == self.started_ns,
+                ),
+            )
         self.record(
+            **terminal,
             pending=None,
             selection=intent if intent["kind"] in {"elite_target", "bench_swap"} else None,
             after=self.last.page,
             rejected=self.state["pending"] if rejected else None,
         )
+        return bool(terminal)
 
     def step(self) -> str:
         obs = self.probe()
@@ -115,16 +135,28 @@ class Run:
                 return "save_conflict"
             if not received(pending["kind"], obs):
                 return "unconfirmed"
+            first_page = obs.page
             time.sleep(0.18)
             obs = self.probe()
+            if pending["kind"] in {"settle", "dismiss_pass", "result_back"} and first_page != obs.page:
+                return "unstable"
             if not received(pending["kind"], obs):
                 return "unstable"
             if pending["kind"] in {"bench_swap", "elite_target"} and not self._swap_matches(obs, pending):
                 return "unstable"
             if pending["kind"] == "resume" and section(obs) != self.state.get("section"):
                 return "save_conflict"
-            self._receipt()
-        if obs.page in {"new", "draft", "empty_ego", "roster"} and self.state.get("active"):
+            if self._receipt():
+                return "cleared"
+        returning = bool(
+            obs.page == "new"
+            and self.state.get("active")
+            and self.state.get("result")
+            and self.state.get("final_report")
+            and self.state.get("before") in {"clear", "pass_up"}
+            and self.state.get("after") == "new"
+        )
+        if obs.page in {"new", "draft", "empty_ego", "roster"} and self.state.get("active") and not returning:
             return "save_conflict"
         if (
             obs.page == "saved"
@@ -138,10 +170,24 @@ class Run:
             return self._maintain(obs)
         if self.care_only and (not pause or obs.page not in {"map", "routes", "settings", "leave_dialog", "saved"}):
             return "defer"
-        rotate = self.state.get("section") == 5 and self.state.get("retry_left") == 2
-        action = decide(obs, pause=pause, rotate=rotate)
+        retry_left = self.state.get("retry_left", 0) if self.state.get("section") == 5 else 0
+        action = decide(obs, pause=pause, retry_left=retry_left, returning=returning)
         if action is None:
             return obs.page
+        if action.kind == "dismiss_pass" and not (
+            self.state.get("active")
+            and self.state.get("result")
+            and self.state.get("before") == "clear"
+            and self.state.get("after") == "pass_up"
+        ):
+            return "save_conflict"
+        if action.kind == "settle" and not (
+            self.state.get("active")
+            and self.state.get("section") == 5
+            and self.state.get("before") == "report"
+            and self.state.get("after") == "clear"
+        ):
+            return "save_conflict"
         if action.kind in {"retry_1", "retry_2"} and (
             not self.state.get("active") or int(obs.detail) >= self.state.get("retry_left", 3)
         ):
@@ -156,7 +202,8 @@ class Run:
                 return "unstable"
         if (
             obs.page != current.page
-            or not action.matches(decide(current, pause=pause, rotate=rotate))
+            or (obs.page == "clear" and obs.detail != current.detail)
+            or not action.matches(decide(current, pause=pause, retry_left=retry_left, returning=returning))
             or section(obs) != section(current)
         ):
             return "unstable"
@@ -184,6 +231,10 @@ class Run:
             }
         )
         budget = {}
+        if action.kind == "enter":
+            budget.update(entered=self.started_ns, result=None, final_report=None)
+        if action.kind == "settle":
+            budget.update(result=obs.detail, final_report=self.state["evidence"])
         if action.kind == "move":
             budget["retry_left"] = 3
         elif action.kind in {"retry_1", "retry_2"}:
@@ -208,8 +259,9 @@ class Run:
             section(after) != self.state.get("section") or section(self.last) != section(after)
         ):
             return "save_conflict"
-        self._receipt()
-        return self.last.page
+        if action.kind in {"settle", "dismiss_pass", "result_back"} and after.page != self.last.page:
+            return "unstable"
+        return "cleared" if self._receipt() else self.last.page
 
     def _maintain(self, obs: Observation) -> str:
         time.sleep(0.3)
@@ -247,12 +299,9 @@ class Run:
                 changed, last = now, key
             if self.care_only and result in {"maintained", "defer"}:
                 return result
-            if result in {"save_conflict", "defer"}:
+            if result in {"save_conflict", "defer", "cleared"}:
                 return result
-            if obs.page in {"clear", "failed", "unsupported"}:
-                # A single result frame is not a settlement receipt.
-                if obs.page == "clear":
-                    return "settlement_pending"
+            if obs.page in {"failed", "unsupported"}:
                 return obs.page
             pending = self.state.get("pending") or {}
             combat = (

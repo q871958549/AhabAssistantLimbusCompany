@@ -143,6 +143,14 @@ def observe(img: Image.Image, ocr: Callable[..., Any]) -> Observation:
     if obs.page in {"growth", "boss_train", "slivers"}:
         return growth_slots(img, obs)
     if obs.page == "loss":
+        r, g, b = np.asarray(img.crop((1937, 1302, 1964, 1335)).convert("RGB"), dtype=np.int16).transpose(2, 0, 1)
+        digit = (b > 130) & (b - r > 47) & (b - g > 25)
+        # A count is only actionable when both the text and blue glyph agree.
+        width = digit.any(axis=0).sum()
+        if obs.detail == "1" and not (120 <= digit.sum() <= 154 and 6 <= width <= 11):
+            return obs
+        if obs.detail == "2" and not (184 <= digit.sum() <= 225 and 14 <= width <= 17):
+            return obs
         band = np.asarray(img.crop((800, 1090, 1720, 1210)).convert("RGB"), dtype=np.int16)
         if ((band[:, :, 0] - band[:, :, 2]) > 24).mean() > 0.08 and (
             (band[:, :, 2] - band[:, :, 0]) > 24

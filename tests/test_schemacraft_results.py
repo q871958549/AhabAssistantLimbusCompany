@@ -33,6 +33,8 @@ def test_defeat_report_requires_red_failure_and_never_confirms_end(monkeypatch) 
     frame = Image.new("RGB", (2560, 1440))
     assert not decide(observe(frame, None))
     frame.paste((80, 15, 15), (800, 1090, 910, 1210))
+    assert not decide(observe(frame, None))
+    frame.paste((40, 75, 188), (1942, 1307, 1958, 1320))
     page = observe(frame, None)
     assert decide(page).kind == "retry_2" and decide(page).x == 1763
     assert not received("reward", page)
@@ -61,13 +63,168 @@ def test_rotation_only_after_defeat_and_never_in_regular_teams(monkeypatch) -> N
     page = observe(frame, None)
     assert page.detail == "FFBFFFFBFFBB"
     assert decide(page).kind == "strategy"
-    drop = decide(page, rotate=True)
+    drop = decide(page, retry_left=2)
     assert drop.kind == "bench_4" and drop.x > 1500
     assert not received(drop.kind, page)
     changed = Observation("prep", retry_prep(11), "FFFF-FFBFFBB")
     assert received(drop.kind, changed)
-    assert decide(changed, rotate=True).kind == "return_4"
-    assert not decide(Observation("prep", retry_prep(11), ""), rotate=True)
-    assert not decide(Observation("lobby", retry_prep(), page.detail), rotate=True)
+    assert decide(changed, retry_left=2).kind == "return_4"
+    assert not decide(Observation("prep", retry_prep(11), ""), retry_left=2)
+    assert not decide(Observation("lobby", retry_prep(), page.detail), retry_left=2)
     complete = Observation("prep", retry_prep(), "FFFFBFBFFBFB")
-    assert decide(complete, rotate=True).kind == "strategy"
+    assert decide(complete, retry_left=2).kind == "strategy"
+
+
+def test_report_retry_history_is_not_a_second_button(monkeypatch) -> None:
+    history = (Word("重试", 120, 168, 1), Word("#1", 445, 168, 1), Word("#2", 614, 168, 0.98))
+    defeat = loss_words("1") + history
+    monkeypatch.setattr("module.perception.schemacraft.read_words", lambda *_: defeat)
+    frame = Image.new("RGB", (2560, 1440))
+    frame.paste((80, 15, 15), (800, 1090, 910, 1210))
+    frame.paste((40, 75, 188), (1942, 1307, 1958, 1320))
+    assert not decide(observe(frame, None))
+    frame.paste((0, 0, 0), (1942, 1307, 1958, 1320))
+    frame.paste((40, 75, 188), (1949, 1307, 1955, 1330))
+    action = decide(observe(frame, None))
+    assert action.kind == "retry_1" and action.x == 1763
+    win = tuple(w for w in defeat if w.text != "重试" or w.y < 200)
+    assert identify(win).page == "report"
+    assert not decide(identify(defeat + (Word("重试", 1450, 920, 1),)))
+
+
+def test_retry_budget_must_decrease_in_the_same_encounter(tmp_path) -> None:
+    from module.navigation.schemacraft import Observation
+    from tasks.schemacraft import Run
+
+    page = Observation("retry", loss_words(), "2")
+    run = Run(tmp_path, lambda: Image.new("RGB", (8, 8)), lambda _: page, lambda _: pytest.fail("duplicate attempt"))
+    run.record(active=True, retry_left=2)
+    assert run.step() == "save_conflict"
+
+
+def test_last_attempt_promotes_next_backup_only_on_this_lineup() -> None:
+    from module.navigation.schemacraft import Observation
+
+    words = retry_prep() + (Word("黑兽-卯", 1729, 1025, 0.99), Word("六协会", 2017, 597, 0.99))
+    before = Observation("prep", words, "FFFFBFBFFBBF")
+    assert decide(before, retry_left=1).kind == "bench_5"
+    assert decide(before, retry_left=2).kind == "strategy"
+    assert decide(Observation("prep", words, "FFFFB-BFFBFF"), retry_left=1).kind == "return_5"
+    assert decide(Observation("prep", words, "FFFFBBBFFBFF"), retry_left=1).kind == "strategy"
+
+
+def test_capture_waits_for_same_managed_process_only(monkeypatch) -> None:
+    from scripts.ops import schemacraft as cli
+
+    monkeypatch.setattr(cli.time, "sleep", lambda _: None)
+    owner = (8123, ":2")
+    responses = iter((None, owner, None, (9123, ":2"), None, None, None))
+    monkeypatch.setattr(cli.box_sync, "session", lambda: next(responses))
+    assert cli.same_capture_owner(owner)
+    assert not cli.same_capture_owner(owner)
+    assert not cli.same_capture_owner(owner)
+
+
+def result_words() -> tuple[Word, ...]:
+    return (
+        Word("最终战斗结果", 230, 97, 1),
+        Word("图式构筑通行证经验+310", 611, 103, 0.99),
+        Word("图式进度", 1677, 98, 0.99),
+        Word("5/5", 1799, 96, 1),
+        Word("战斗次数", 1957, 99, 1),
+        Word("构筑成功", 142, 166, 1),
+        Word("参与人格", 128, 243, 1),
+        Word("伤害记录", 128, 856, 1),
+        Word("常规遭遇战10次，精锐遭遇战2次，头目遭遇战5次", 2212, 858, 0.95),
+        Word("确认", 2236, 1319, 1),
+    )
+
+
+def test_settle_exact_complete_progress_with_pass_reward_only() -> None:
+    page = identify(result_words())
+    assert received("reward", page)
+    assert page.detail == "5/5+310"
+    assert decide(page).kind == "settle"
+    for index in range(len(result_words())):
+        words = result_words()[:index] + result_words()[index + 1 :]
+        assert not decide(identify(words))
+        assert not received("reward", identify(words))
+    for bad in ("重新开始", "取消", "放弃", "确认", "构筑失败", "重置已结束"):
+        assert not decide(identify(result_words() + (Word(bad, 1260, 930, 1),)))
+
+
+def test_cannot_settle_without_own_fifth_boss_win(tmp_path, monkeypatch) -> None:
+    from tasks.schemacraft import Run
+
+    monkeypatch.setattr("tasks.schemacraft.time.sleep", lambda _: None)
+    run = Run(
+        tmp_path,
+        lambda: Image.new("RGB", (8, 8)),
+        lambda _: identify(result_words()),
+        lambda _: pytest.fail("unexpected"),
+    )
+    for state in (
+        dict(active=True, section=4, before="report", after="clear"),
+        dict(active=True, section=5, before="cards", after="clear"),
+        dict(active=False, section=5, before="report", after="clear"),
+    ):
+        run.record(**state)
+        assert run.step() == "save_conflict"
+
+
+def pass_words() -> tuple[Word, ...]:
+    return (
+        Word("通行证等级提升", 1279, 566, 1),
+        Word("图式构筑通行证", 1170, 723, 1),
+        Word("每周经验上限", 1126, 858, 1),
+        Word("确认", 1306, 1025, 1),
+    )
+
+
+def test_pass_receipt_uses_only_the_foreground_confirmation() -> None:
+    page = identify(result_words() + pass_words())
+    assert received("settle", page)
+    assert not received("reward", page)
+    assert decide(page).kind == "dismiss_pass" and decide(page).y == 1025
+    assert not decide(identify(pass_words()))
+    assert not decide(identify(result_words() + pass_words() + (Word("购买", 1000, 840, 1),)))
+    assert not decide(identify(result_words() + pass_words()[:-1]))
+
+
+@pytest.mark.parametrize("popup", [True, False])
+def test_whole_settlement_stops_on_drive_without_entering_another_run(tmp_path, monkeypatch, popup) -> None:
+    from module.navigation.schemacraft import Observation
+    from tasks.schemacraft import Run
+
+    monkeypatch.setattr("tasks.schemacraft.time.sleep", lambda _: None)
+    pages = [identify(result_words())]
+    if popup:
+        pages.append(identify(result_words() + pass_words()))
+    new = Observation("new", (Word("进入", 2176, 1216, 1),))
+    pages.extend([new, Observation("drive", ())])
+    clicks = []
+    run = Run(tmp_path, lambda: Image.new("RGB", (8, 8)), lambda _: pages[len(clicks)], clicks.append)
+    run.record(
+        before="report",
+        after="clear",
+        active=True,
+        section=5,
+        evidence="last-reward",
+        entered=run.started_ns if not popup else None,
+    )
+    assert run.play(10) == "cleared"
+    assert [a.kind for a in clicks] == ["settle"] + (["dismiss_pass"] if popup else []) + ["result_back"]
+    assert not run.state["active"] and run.state["pending"] is None
+    assert run.state["last_clear"]["result"] == "5/5+310"
+    assert run.state["last_clear"]["single_process"] is (not popup)
+
+
+def test_new_entrance_after_partial_result_still_locks_save(tmp_path, monkeypatch) -> None:
+    from module.navigation.schemacraft import Observation
+    from tasks.schemacraft import Run
+
+    monkeypatch.setattr("tasks.schemacraft.time.sleep", lambda _: None)
+    new = Observation("new", (Word("进入", 2176, 1216, 1),))
+    run = Run(tmp_path, lambda: Image.new("RGB", (8, 8)), lambda _: new, lambda _: pytest.fail("new game"))
+    run.record(active=True, section=5, result="5/5+310", before="report", after="new")
+    assert run.step() == "save_conflict"
