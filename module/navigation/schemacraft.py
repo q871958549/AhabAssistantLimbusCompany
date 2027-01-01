@@ -454,6 +454,19 @@ def decide(obs: Observation, *, pause: bool = False) -> Action | None:
     return None
 
 
+def _sliver_marker(obs: Observation) -> Word | None:
+    # A previous pick retains its shard label until the whole pack is claimed.
+    markers = [
+        w
+        for w in obs.words
+        if 500 < w.y < 800
+        and w.score > 0.87
+        and re.fullmatch(r"持有(?:的[一-鿿]{1,8}|泛用)残片", normalize(w.text))
+        and not any(abs(w.x - center) < 140 for center in obs.selected or ())
+    ]
+    return markers[0] if len(markers) == 1 else None
+
+
 def received(kind: str, obs: Observation) -> bool:
     if kind.startswith(("ego_", "card_")) and obs.selected is not None:
         # A changed count alone can be an OCR error during the selection animation.
@@ -462,7 +475,7 @@ def received(kind: str, obs: Observation) -> bool:
     if kind.startswith("ego_"):
         return obs.page == "cards" and quota(obs, ego=True)[0] == int(kind.split("_")[1]) + 1
     if kind == "shard_mode":
-        return obs.page == "cards" and any("持有的" in w.text and "残片" in w.text for w in obs.words)
+        return obs.page == "cards" and _sliver_marker(obs) is not None
     if kind.startswith("card_"):
         return obs.page == "cards" and quota(obs)[0] == int(kind.split("_")[1]) + 1
     return obs.page in {
@@ -547,10 +560,8 @@ def card_action(obs: Observation) -> Action | None:
         and w.y > 1260
     ):
         return Action("take", w.x, w.y)
-    if 0 <= count < total:
-        for w in obs.words:
-            if not picked(w.x) and "持有的" in w.text and "残片" in w.text and 500 < w.y < 800:
-                return Action(f"card_{count}", w.x, w.y)
+    if 0 <= count < total and (w := _sliver_marker(obs)):
+        return Action(f"card_{count}", w.x, w.y)
     if 0 <= count < total and (not count or obs.selected):
         choices = [w for w in obs.words if not picked(w.x) and 345 < w.y < 415 and w.text == "编队" and w.score >= 0.90]
         if not choices or any("编入" in w.text and w.y > 1160 for w in obs.words):
@@ -563,9 +574,9 @@ def card_action(obs: Observation) -> Action | None:
                         115 < item.x - w.x < 175
                         and abs(w.y - item.y) <= 12
                         and item.score > 0.90
-                        and (m := re.fullmatch(r"残片[+]([1-3])", normalize(item.text)))
+                        and (m := re.fullmatch(r"(泛用)?残片[+]([1-3])", normalize(item.text)))
                     ):
-                        shards.append((int(m[1]), item))
+                        shards.append(((not m[1], int(m[2])), item))
             if shards:
                 _, best = max(shards, key=lambda pair: pair[0])
                 return Action("shard_mode", best.x, best.y)

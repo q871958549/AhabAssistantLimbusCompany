@@ -758,3 +758,46 @@ def test_boss_card_reward_without_the_glowing_pack_title() -> None:
     assert identify(words[1:]).page == "blocked"
     for bad in ("重新开始", "取消", "放弃", "购买", "确认", "确定"):
         assert identify(words + (Word(bad, 1120, 890, 1),)).page == "blocked"
+
+
+def test_second_pick_takes_generic_slivers_only_after_an_unselected_marker() -> None:
+    from module.navigation.schemacraft import received
+
+    words = (
+        Word("人格1/2", 2420, 1318, 1.0),
+        Word("替换人格", 561, 386, 1.0),
+        Word("泛用残片+2", 706, 386, 0.98),
+        Word("替换人格", 1562, 385, 1.0),
+        Word("泛用残片+1", 1706, 386, 1.0),
+        Word("持有的希斯克利夫残片", 1301, 689, 1.0),
+    )
+    page = Observation("cards", words, selected=(1300,))
+    assert not received("shard_mode", page)
+    assert decide(page).x == 706
+    direct = Observation("cards", words + (Word("残片+1", 1704, 386, 1.0),), selected=(1300,))
+    assert decide(direct).x == 1704
+    ready = Observation("cards", words + (Word("持有泛用残片", 633, 689, 0.99),), selected=(1300,))
+    assert received("shard_mode", ready)
+    assert decide(ready).kind == "card_1"
+    assert decide(ready).x == 633
+
+
+@pytest.mark.parametrize("x,success", [(1846, True), (1470, False)])
+def test_elite_receipt_allows_small_ocr_jitter_but_not_new_target(tmp_path, monkeypatch, x, success) -> None:
+    from PIL import Image
+
+    from tasks.schemacraft import Run
+
+    monkeypatch.setattr("tasks.schemacraft.time.sleep", lambda _: None)
+    calls = []
+    first = Observation("elite_trained", elite_growth_words(), "1847,873")
+    second = Observation("elite_trained", elite_growth_words(), f"{x},872")
+    frames = iter([first, first, second, Observation("map", ()), Observation("map", ())])
+    run = Run(tmp_path, lambda: Image.new("RGB", (8, 8)), lambda _: next(frames), calls.append)
+    run.record(pending=dict(kind="elite_target", x=1845, y=872), before="elite_train")
+    assert run.step() == ("map" if success else "unstable")
+    assert [c.kind for c in calls] == (["elite_finish"] if success else [])
+    if not success:
+        resumed = Run(tmp_path, run.capture, lambda _: second, calls.append)
+        assert resumed.step() == "unstable"
+        assert not calls

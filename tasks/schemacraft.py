@@ -64,8 +64,10 @@ class Run:
         shot = self.state.get("evidence")
         if shot and Path(shot).name == shot:
             self._archive(shot + "-after")
+        intent = self.state["pending"]
         self.record(
             pending=None,
+            selection=intent if intent["kind"] in {"elite_target", "bench_swap"} else None,
             after=self.last.page,
             rejected=self.state["pending"] if rejected else None,
         )
@@ -141,9 +143,14 @@ class Run:
             return obs.page
         time.sleep(0.22)
         current = self.probe()
+        if obs.page in {"elite_trained", "swap_ready"}:
+            # Labels drift a few pixels. Check both against the actual choice,
+            # including across a restart between the receipt and confirmation.
+            chosen = self.state.get("selection")
+            if not chosen or not self._swap_matches(obs, chosen) or not self._swap_matches(current, chosen):
+                return "unstable"
         if (
             obs.page != current.page
-            or (obs.page in {"elite_trained", "swap_ready"} and obs.detail != current.detail)
             or not action.matches(decide(current, pause=pause))
             or section(obs) != section(current)
         ):
