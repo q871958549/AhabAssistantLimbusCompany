@@ -342,3 +342,30 @@ def test_when_all_ego_slots_are_full_choose_slivers_instead_of_replacing() -> No
     preview = Observation("cards", base + (Word("持有E.G.O泛用残片", 1986, 689, 0.99),), selected=(1281,))
     assert received("convert_ego", preview)
     assert decide(preview).kind == "ego_0" and decide(preview).x == 1986
+
+
+def test_merged_gain_is_valid_only_in_the_modal_header() -> None:
+    from module.navigation.schemacraft import Observation
+
+    base = (Word("移除", 1425, 1290, 1), Word("构筑力+11", 710, 422, 1))
+    page = Observation("swap_ready", base + (Word("目前的构筑力415+33", 1873, 177, 1),), "710,552")
+    assert decide(page).kind == "swap_done"
+    for bad in ("目前的构筑力415-33", "目前的构筑力415+0", "相关+33"):
+        assert not decide(Observation("swap_ready", base + (Word(bad, 1873, 177, 1),), "710,552"))
+    assert not decide(Observation("swap_ready", base + (Word("目前的构筑力415+33", 1460, 80, 1),), "710,552"))
+
+
+def test_protect_dieci_rodion_if_a_positive_alternative_is_shown() -> None:
+    from module.navigation.schemacraft import Observation
+
+    words = (
+        Word("构筑力+11", 710, 422, 1),
+        Word("/Dieci协会南部4科", 708, 629, 0.99),
+        Word("构筑力+2", 709, 759, 1),
+        Word("G公司部长", 710, 966, 1),
+        Word("目前的构筑力415+33", 1873, 177, 1),
+        Word("移除", 1425, 1290, 1),
+    )
+    assert decide(Observation("limit", words)).y == 889
+    assert decide(Observation("swap_ready", words, "710,552")).kind == "bench_swap"
+    assert decide(Observation("swap_ready", words, "709,889")).kind == "swap_done"

@@ -391,9 +391,37 @@ def decide(
         return Action("leave", w.x, w.y)
     if pause and obs.page in {"map", "routes"} and section(obs):
         return Action("settings", 2442, 95)
+    if obs.page in {"swap_ready", "limit"}:
+        # Preserve the proven carry when a positive alternative is displayed.
+        # Check the row underneath the delta, not the same column in row two.
+        def named(w: Word, label: str) -> bool:
+            return any(
+                label in normalize(v.text) and v.score > 0.90 and abs(v.x - w.x) < 60 and abs(v.y - w.y - 207) < 24
+                for v in obs.words
+            )
+
+        positive = [
+            w
+            for w in obs.words
+            if 350 < w.y < 870 and 460 < w.x < 2100 and w.score > 0.94 and re.fullmatch(r"构筑力[+][1-9][0-9]*", w.text)
+        ]
+        if any(named(w, "DIECI协会南部4科") for w in positive):
+            for choice in positive:
+                if named(choice, "G公司部长"):
+                    alternate = Action("bench_swap", choice.x, choice.y + 130)
+                    if obs.page == "limit":
+                        return alternate
+                    x, y = map(int, obs.detail.split(","))
+                    if abs(x - alternate.x) > 10 or abs(y - alternate.y) > 10:
+                        return alternate
     if obs.page == "swap_ready" and (w := obs.button("移除")):
         if any(
-            re.fullmatch(r"[+][1-9][0-9]*", a.text) and a.score > 0.9 and abs(a.x - 2025) < 63 and abs(a.y - 186) < 32
+            a.score > 0.90
+            and abs(a.y - 186) < 32
+            and (
+                (abs(a.x - 2025) < 63 and re.fullmatch(r"[+][1-9][0-9]*", normalize(a.text)))
+                or (abs(a.x - 1873) < 65 and re.fullmatch(r"目前的构筑力[0-9]{2,4}[+][1-9][0-9]*", normalize(a.text)))
+            )
             for a in obs.words
         ):
             return Action("swap_done", w.x, w.y)
