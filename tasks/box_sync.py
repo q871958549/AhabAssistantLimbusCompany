@@ -37,6 +37,8 @@ class Scanner:
         self.seen: set[str] = set()
         self.faces: dict[str, np.ndarray] = {}
         self.hold_verified = False
+        self.list_confirmed = 0
+        self.detail_count = 0
         self.baseline: np.ndarray | None = None
         self.last = None
         self.failed_frame = None
@@ -69,7 +71,7 @@ class Scanner:
         self.io.click(x, y, 1)
         return self.wait(target, role)
 
-    def select(self, page: str, role: int) -> tuple[np.ndarray, int]:
+    def select(self, page: str, role: int) -> tuple[np.ndarray, np.ndarray, int]:
         self.phase = f"{page} 罪人 {role}"
         if time.monotonic() > self.deadline:
             raise ScanStopped("超过本次扫描时间预算")
@@ -85,7 +87,7 @@ class Scanner:
         n = self.reader.slots(first, role, ego)
         if not n or self.reader.slots(second, role, ego) != n:
             raise ScanStopped(self.phase + " 卡位不稳定")
-        return second, n
+        return first, second, n
 
     def open_detail(self, role: int, index: int, n: int) -> Reading | None:
         self.phase = f"人格 {role} 第{index + 1}张"
@@ -105,6 +107,7 @@ class Scanner:
                 raise ScanStopped("长按时页面变化")
             return page == "identity_detail"
 
+        self.detail_count += 1
         if not self.io.hold_card(250 + 137 * (index % 6), 155 + 192 * (index // 6), opened):
             raise ScanStopped(f"{self.phase} 长按未打开详情，已移开松键")
         # The page controls can settle before the title and level. Retry captures
@@ -133,24 +136,48 @@ class Scanner:
             raise ScanStopped("已选默尔索详情未通过双帧核对")
         return None
 
+    def list_pair(
+        self, role: int, index: int, first: np.ndarray, second: np.ndarray, art: np.ndarray
+    ) -> Reading | None:
+        # The first selected Meursault is always a live check of the hold and team.
+        if not self.hold_verified or not self.cache:
+            return None
+        prefix = f"1{role:02d}"
+        left_art = face(first, index)
+        candidates = {k: v for k, v in self.cache.items() if k.startswith(prefix)}
+        left = [k for k, v in candidates.items() if same_face(v, left_art)]
+        right = [k for k, v in candidates.items() if same_face(v, art)]
+        if left != right or len(left) > 1:
+            return None
+        cached = left[0] if left and not self.full else None
+        a = self.reader.list_card(first, index, role, cached)
+        if not a or a.item_id not in candidates or a.item_id in self.seen or (left and left[0] != a.item_id):
+            return None
+        if needs_detail(
+            self.notes.get(a.item_id, {}), a.level, self.full, time.time(), border=a.uptie, fresh_title=cached is None
+        ):
+            return None
+        b = self.reader.list_card(second, index, role, cached)
+        return a if same_pair(a, b) else None
+
     def identities(self, role: int) -> None:
-        page, n = self.select("identity_list", role)
+        first, page, n = self.select("identity_list", role)
+        if not self.reader.team_matches(first, page):
+            raise ScanStopped("人格列表双帧编队变化")
         if self.baseline is None:
             self.baseline = page
         elif not self.reader.team_matches(self.baseline, page):
             raise ScanStopped("切换罪人后编队未通过核对")
-        large = resize(page, (2560, 1440))
+        previous, large = (resize(img, (2560, 1440)) for img in (first, page))
         for idx in range(n):
             art = face(large, idx)
-            prefix = f"1{role:02d}"
-            matches = [k for k, v in self.cache.items() if k.startswith(prefix) and same_face(v, art)]
-            if self.hold_verified and not self.full and len(matches) == 1 and matches[0] not in self.seen:
-                cached = matches[0]
-                if not needs_detail(self.notes.get(cached, {}), self.reader.card_level(large, idx), False, time.time()):
-                    self.seen.add(cached)
-                    self.faces[cached] = art
-                    continue
-            entry = self.open_detail(role, idx, n)
+            entry = self.list_pair(role, idx, previous, large, art)
+            if entry:
+                self.list_confirmed += 1
+                # Keep the last detail-confirmed reference, avoiding gradual drift.
+                art = self.cache[entry.item_id]
+            else:
+                entry = self.open_detail(role, idx, n)
             if not entry or entry.item_id in self.seen:
                 self.missed.append(f"人格 {role}-{idx + 1}")
                 continue
@@ -161,7 +188,7 @@ class Scanner:
             self.missed.append(f"基础人格 {role}")
 
     def egos(self, role: int) -> None:
-        first, n = self.select("ego_list", role)
+        _, first, n = self.select("ego_list", role)
         if self.baseline is not None and not self.reader.team_matches(self.baseline, first):
             raise ScanStopped("切换 E.G.O 后编队未通过核对")
         a = self.reader.egos(first, role, n)

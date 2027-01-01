@@ -73,8 +73,8 @@ def test_complete_route_never_left_clicks_cards_and_refreshes_only_needed(monkey
         def egos(self, frame, role, n):
             return [Reading(f"2{role:02d}01", None, 3)]
 
-        def card_level(self, frame, index):
-            return 65
+        def list_card(self, frame, index, role, cached):
+            return Reading(cached, 65, 4) if cached else None
 
         def selected_first(self, frame):
             return True
@@ -291,3 +291,60 @@ def test_detail_needs_two_consecutive_readings_after_transition(monkeypatch, mod
         assert not scan.hold_verified
     assert len({id(x) for x in frames}) == len(frames) <= 4
     assert calls == [(250, 155)] and page[0] == "identity_list"
+
+
+@pytest.mark.parametrize(
+    "mode,details",
+    [
+        ("stable", 0),
+        ("new", 1),
+        ("level", 1),
+        ("promoted", 1),
+        ("ambiguous", 1),
+        ("disagree", 1),
+        ("weekly", 0),
+        ("weekly_no_title", 1),
+    ],
+)
+def test_list_pair_never_infers_a_change(monkeypatch, mode, details):
+    import time
+
+    from module.perception.box_reader import face
+
+    rng = np.random.default_rng(27)
+    frame = rng.integers(0, 255, (1440, 2560, 3), dtype=np.uint8)
+    captures, reads, holds = [], [], []
+    key = "10906"
+    before = Reading(key, 8, 2)
+    current = Reading(key, 9 if mode == "level" else 8, 3 if mode == "promoted" else 2)
+
+    def capture():
+        captures.append(True)
+        return frame.copy()
+
+    def read(large, index, role, cached):
+        reads.append(cached)
+        if mode in {"ambiguous", "weekly_no_title"}:
+            return None
+        if mode == "disagree" and len(reads) == 2:
+            return Reading(key, 8, 1)
+        return current
+
+    reader = SimpleNamespace(
+        page=lambda f: "identity_list",
+        slots=lambda *args: 1,
+        team_matches=lambda *_: True,
+        list_card=read,
+    )
+    notes = {} if mode == "new" else {key: dict(level=8, uptie=2, visual_at=time.time())}
+    scan = Scanner(SimpleNamespace(capture=capture), reader, notes, mode.startswith("weekly"), {key: face(frame, 0)})
+    scan.hold_verified = True
+    monkeypatch.setattr("tasks.box_sync.time.sleep", lambda *_: None)
+    monkeypatch.setattr(scan, "open_detail", lambda *args: holds.append(args) or current)
+    scan.identities(9)
+    assert len(holds) == details
+    assert scan.rows == [current] and scan.seen == {key}
+    if mode.startswith("weekly"):
+        assert reads and not any(reads)
+    if mode == "stable":
+        assert reads == [key, key] and len(captures) >= 2 and scan.rows == [before]

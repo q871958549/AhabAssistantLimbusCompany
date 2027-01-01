@@ -12,6 +12,7 @@ import numpy as np
 
 from module.box_sync import Reading
 from module.navigation.page_graph import classify_page
+from module.perception.box_border import BorderReader
 
 COLS = (302, 440, 577, 715, 852, 989)
 ROWS = (113, 305, 497)
@@ -149,6 +150,7 @@ class Reader:
     def __init__(self, folder: Path, names: dict[str, str], ocr: Any):
         self.names = names
         self.ocr = ocr
+        self.borders = BorderReader.load(folder)
         with np.load(folder / "controls.npz", allow_pickle=False) as data:
             self.controls = dict(data)
         self.icons = self.controls.pop("icons")
@@ -267,15 +269,45 @@ class Reader:
             results.append(Reading(item, None, rank) if item and rank else None)
         return results
 
-    def card_level(self, frame: np.ndarray, index: int) -> int | None:
+    def _card_level(self, frame: np.ndarray, index: int) -> tuple[int, int] | None:
         # The number of wrapped title lines changes the vertical location of LV.
         x = 567 + 275 * (index % 6)
-        for center in (456, 424, 488, 392):
-            y = center + 384 * (index // 6)
-            s = self.read(frame[y - 18 : y + 18, x - 41 : x + 42], min_score=0.78)
-            hit = re.fullmatch(r"lv([0-9]{1,2})", clean(s))
-            if hit and int(hit[1]):
-                return int(hit[1])
+        for width, scale in ((41, 1), (39, 1.5)):
+            for center in (456, 424, 488, 392):
+                y = center + 384 * (index // 6)
+                s = self.read(frame[y - 18 : y + 18, x - width : x + width + 1], scale, min_score=0.78)
+                hit = re.fullmatch(r"lv([0-9]{2})", clean(s))
+                if hit and int(hit[1]):
+                    return int(hit[1]), y
+        return None
+
+    def card_level(self, frame: np.ndarray, index: int) -> int | None:
+        result = self._card_level(frame, index)
+        return result[0] if result else None
+
+    def list_card(self, frame: np.ndarray, index: int, role: int, cached: str | None) -> Reading | None:
+        """Read the visible owned card. A cached portrait can replace only the title."""
+        rank = self.borders.rank(frame, index) if self.borders else None
+        if not rank:
+            return None
+        result = self._card_level(frame, index)
+        if not result:
+            return None
+        level, y = result
+        if cached:
+            return Reading(cached, level, rank)
+        x = 610 + 275 * (index % 6)
+        pool = {k: v for k, v in self.names.items() if k.startswith(f"1{role:02d}")}
+        bottom = 520 + 384 * (index // 6)
+        for width in (213, 105):
+            lines = [
+                self.read(frame[cy - 13 : cy + 22, x - width : x], min_score=0.80)
+                for cy in range(y + 32, bottom + 1, 32)
+            ]
+            if all(lines):
+                key = title_match("".join(lines), pool)
+                if key:
+                    return Reading(key, level, rank)
         return None
 
     def emblem(self, img: np.ndarray) -> tuple[int, int] | None:

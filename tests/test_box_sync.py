@@ -123,3 +123,16 @@ def test_audit_uses_recorded_speed_skills_and_ego(store, tmp_path):
     assert audit["speed_range"] == [2, 4] and audit["sin_deck"]["wrath"] == 3
     assert row["ego_upties"] == {"20501": 2}
     assert row["defense_level"] == 67 and row["offense_levels"] == {"1": 68}
+
+
+@pytest.mark.parametrize("tier", [1, 2, 3, 4])
+def test_verified_list_ornament_requires_unchanged_note(tier):
+    now = time.time()
+    old = {"level": 8, "uptie": tier, "visual_at": now - 1}
+    assert not needs_detail(old, 8, False, now, border=tier)
+    assert needs_detail(old, 8, True, now, border=tier)
+    assert not needs_detail(old, 8, True, now, border=tier, fresh_title=True)
+    assert needs_detail(old, 8, False, now + 7 * 86400, border=tier)
+    assert needs_detail(old, 9, False, now, border=tier)
+    assert needs_detail(old, 8, False, now, border=tier % 4 + 1)
+    assert needs_detail({"level": 8, "uptie": tier}, 8, False, now, border=tier)

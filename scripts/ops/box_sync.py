@@ -85,7 +85,9 @@ def run_idle(store: StateStore) -> int:
         roster = load_roster(store.account_roster)
         path = store.box_evidence / "faces.npz"
         cache = {}
-        if path.exists() and not task["full"]:
+        # Explicit --full is a detail audit. Weekly scans read every title
+        # afresh and use cached portraits only as a cross-check.
+        if path.exists() and not (task["full"] and "manual" in task["reasons"]):
             with np.load(path, allow_pickle=False) as data:
                 cache = dict(data)
         scanner = Scanner(io, reader, roster["identity_notes"], task["full"], cache)
@@ -105,6 +107,8 @@ def run_idle(store: StateStore) -> int:
             "missing": missing,
             "identities": sum(k.startswith("1") for k in scanner.seen),
             "egos": sum(k.startswith("2") for k in scanner.seen),
+            "list_confirmed": scanner.list_confirmed,
+            "details": scanner.detail_count,
         }
         for row in scanner.rows:
             if row.item_id == "10512" and row.item_id in receipt["accepted"]:

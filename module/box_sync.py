@@ -40,9 +40,16 @@ def same_pair(first: Reading | None, second: Reading | None) -> bool:
     return first is not None and first.valid() and first == second
 
 
-def needs_detail(note: Json, level: int | None, full: bool, now: float) -> bool:
+def needs_detail(
+    note: Json, level: int | None, full: bool, now: float, *, border: int | None = None, fresh_title: bool = False
+) -> bool:
     age = now - float(note.get("visual_at") or 0)
-    return full or level is None or note.get("level") != level or note.get("uptie") != 4 or not 0 <= age < WEEK
+    if not note.get("visual_at") or age < 0 or level is None or note.get("level") != level:
+        return True
+    if (full or age >= WEEK) and not fresh_title:
+        return True
+    # Only the old maximum-tier shortcut is safe without an observed ornament.
+    return note.get("uptie") != (border if border is not None else 4)
 
 
 def _strict(path: Path) -> Json:
