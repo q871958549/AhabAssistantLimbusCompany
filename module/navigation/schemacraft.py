@@ -270,6 +270,23 @@ def identify(words: tuple[Word, ...], *, drive: bool = False) -> Observation:
         and any(w.text == "泛用残片" and abs(w.x - 2189) < 80 and abs(w.y - 63) < 30 for w in words)
     ):
         page = "slivers"
+    elif (
+        "诱惑" in tokens
+        and "在诱惑的表象中" in joined
+        and "即可保持现有战斗编队" in joined
+        and "消耗掷骰次数" in joined
+        and "累计图式歪曲" in joined
+    ):
+        page = "tempt_help"
+    elif (
+        {"诱惑", "选择", "拒绝", "维持当前战斗编队。"} <= tokens
+        and "投掷次数" in joined
+        and "图式构筑" in joined
+        and "阶段的人格+E.G.O" in joined
+        and "重新开始" not in joined
+        and any(w.text == "拒绝" and abs(w.x - 2042) < 55 and abs(w.y - 439) < 44 and w.score > 0.94 for w in words)
+    ):
+        page = "tempt"
     elif "休息" in tokens and "额外投掷" in joined and "使用泛用残片" in tokens and "选择" in tokens:
         page = "rest"
     elif "在休息的表象中" in joined and "使用泛用残片" in joined:
@@ -592,6 +609,12 @@ def decide(
         return Action("elite_up", 1550, 600)
     if obs.page == "elite_help":
         return Action("help_elite", 185, 95)
+    if obs.page == "tempt_ready" and (w := obs.button("选择")) and abs(w.x - 2233) < 45 and abs(w.y - 1207) < 25:
+        return Action("tempt_confirm", w.x, w.y)
+    if obs.page == "tempt":
+        return Action("tempt_pick", 1547 if obs.eligible else 2042, 600)
+    if obs.page == "tempt_help":
+        return Action("help_tempt", 185, 95)
     if obs.page == "rest_help":
         return Action("help_rest", 185, 95)
     if (
@@ -698,6 +721,9 @@ def received(kind: str, obs: Observation) -> bool:
         "keep_team": {"cards"},
         "take": {"map", "elite", "elite_help", "boss_reward", "limit", "multi_limit"},
         "help_elite": {"elite"},
+        "help_tempt": {"tempt"},
+        "tempt_pick": {"tempt_ready"},
+        "tempt_confirm": {"map"},
         "elite_up": {"elite_ready", "elite_train"},
         "elite_claim": {"elite_train"},
         "elite_target": {"elite_trained"},
@@ -730,7 +756,7 @@ def received(kind: str, obs: Observation) -> bool:
         "preview": {"node", "special", "visited"},
         "rest_up": {"rest_ready", "growth"},
         "help_rest": {"rest", "rest_slivers"},
-        "move": {"prep", "rest_help", "rest", "rest_slivers", "event", "tempt", "alley"},
+        "move": {"prep", "rest_help", "rest", "rest_slivers", "event", "tempt", "tempt_help", "alley"},
         "strategy": {"strategy_off", "strategy_on"},
         "enable": {"strategy_on"},
         "fight": {"battle", "report"},

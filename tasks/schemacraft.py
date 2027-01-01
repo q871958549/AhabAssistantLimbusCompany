@@ -14,7 +14,12 @@ from PIL import Image
 
 from module.navigation.schemacraft import Action, Observation, decide, received, section
 
-_TARGETS = {"bench_swap": "swap_ready", "elite_target": "elite_trained", "target_pack": "sinner_ready"}
+_TARGETS = {
+    "bench_swap": "swap_ready",
+    "elite_target": "elite_trained",
+    "target_pack": "sinner_ready",
+    "tempt_pick": "tempt_ready",
+}
 
 
 class Run:

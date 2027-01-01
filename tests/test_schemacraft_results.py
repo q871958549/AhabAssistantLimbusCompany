@@ -498,3 +498,65 @@ def test_sinner_pack_confirmation_needs_selected_icon_and_matching_target(monkey
     assert decide(page).kind == "claim_sinner"
     assert Run._swap_matches(page, dict(kind="target_pack", x=2191, y=850))
     assert not Run._swap_matches(page, dict(kind="target_pack", x=1828, y=850))
+
+
+def test_first_temptation_explanation_is_not_a_live_choice() -> None:
+    words = tuple(
+        Word(t, 375, 909, 1)
+        for t in (
+            "诱惑",
+            "在诱惑的表象中可以接受人格与E.G.O的提案",
+            "选择拒绝即可保持现有战斗编队",
+            "消耗掷骰次数",
+            "累计图式歪曲",
+        )
+    )
+    page = identify(words)
+    assert received("move", page)
+    assert decide(page).kind == "help_tempt"
+    assert not decide(identify(words + (Word("确认", 1304, 915, 1),)))
+
+
+def tempt_words() -> tuple[Word, ...]:
+    return (
+        Word("诱惑", 170, 132, 1),
+        Word("骰子投掷次数", 2043, 132, 0.98),
+        Word("拒绝", 2042, 439, 1),
+        Word("维持当前战斗编队。", 2032, 774, 1),
+        Word("选择", 2234, 1207, 1),
+        Word("图式构筑", 394, 1402, 1),
+        Word("构筑力+30", 1548, 1068, 1),
+        Word("同步2阶段的人格+E.G.O", 1546, 422, 1),
+    )
+
+
+def test_temptation_keeps_team_when_penalty_or_replacement_present(monkeypatch) -> None:
+    monkeypatch.setattr("module.perception.schemacraft.read_words", lambda *_: tempt_words())
+    frame = Image.new("RGB", (2560, 1440))
+    frame.paste((214, 20, 20), (535, 312, 565, 348))
+    frame.paste((214, 20, 20), (1032, 312, 1062, 348))
+    frame.paste((178, 95, 30), (1410, 488, 1560, 592))
+    page = observe(frame, None)
+    assert received("help_tempt", page)
+    assert decide(page).x == 1547
+    frame.paste((144, 100, 30), (1420, 798, 1510, 923))
+    assert decide(observe(frame, None)).x == 2042
+    frame.paste((0, 0, 0), (1420, 798, 1510, 923))
+    frame.paste((214, 20, 20), (1527, 312, 1557, 348))
+    assert decide(observe(frame, None)).x == 2042
+    assert not decide(identify(tempt_words() + (Word("取消", 1060, 946, 1),)))
+
+
+def test_confirm_temptation_requires_matching_choice_and_button(monkeypatch) -> None:
+    from tasks.schemacraft import Run
+
+    monkeypatch.setattr("module.perception.schemacraft.read_words", lambda *_: tempt_words())
+    frame = Image.new("RGB", (2560, 1440))
+    frame.paste((30, 40, 160), (2070, 1165, 2400, 1240))
+    assert not decide(observe(frame, None))
+    for x in (2042 - 229, 2042 + 194):
+        frame.paste((32, 39, 95), (x, 540, x + 35, 1030))
+    obs = observe(frame, None)
+    assert Run._swap_matches(obs, dict(kind="tempt_pick", x=2042, y=600))
+    assert not Run._swap_matches(obs, dict(kind="tempt_pick", x=1547, y=600))
+    assert decide(obs).kind == "tempt_confirm"

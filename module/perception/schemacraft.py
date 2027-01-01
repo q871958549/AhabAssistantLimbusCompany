@@ -69,6 +69,8 @@ def observe(img: Image.Image, ocr: Callable[..., Any]) -> Observation:
             )
         ):
             return Observation("prep", words, "".join(bands))
+    if obs.page == "tempt":
+        return temptation(img, obs)
     if obs.page == "sinner_pack":
         rgb = np.asarray(img.convert("RGB"), dtype=np.int16)
         blue = rgb[:, :, 2] - rgb[:, :, 0]
@@ -349,3 +351,40 @@ def has_spare_roll(rgb: np.ndarray) -> bool:
         (8, 8, 8, 5, 5, 5, 5),
         (10, 11, 13, 13, 13, 13, 13),
     }
+
+
+def temptation(img: Image.Image, obs: Observation) -> Observation:
+    """Offer 3 has no die cost in the measured 2/1/free/decline layout."""
+    rgb = np.asarray(img.convert("RGB"), dtype=np.int16)
+    blue = rgb[:, :, 2] - rgb[:, :, 0]
+    if (blue[1165:1240, 2070:2400] > 80).mean() > 0.5:
+        targets = [
+            x
+            for x in (1547, 2042)
+            if all((blue[540:1030, x + offset : x + offset + 35] > 36).mean() > 0.24 for offset in (-229, 194))
+        ]
+        if len(targets) == 1:
+            return Observation("tempt_ready", obs.words, f"{targets[0]},600")
+        return Observation("blocked", obs.words)
+    charges = []
+    for x in (558, 1052, 1547):
+        r, g, b = rgb[300:367, x - 95 : x + 95].transpose(2, 0, 1)
+        charges.append(((r > 90) & (g < 45) & (b < 45)).sum())
+    # Require the two neighboring debit markers, the offered portrait,
+    # and the absence of a second portrait indicating a replacement.
+    free = (
+        min(charges[:2]) > 300
+        and charges[2] < 20
+        and (rgb[460:675, 1387:1707].max(axis=2) > 93).mean() > 0.1
+        and (rgb[755:1015, 1389:1705].max(axis=2) > 93).mean() < 0.01
+        and any(
+            w.text.startswith("构筑力+")
+            and w.text[4:].isdigit()
+            and int(w.text[4:]) > 0
+            and abs(w.x - 1547) < 60
+            and abs(w.y - 1068) < 24
+            and w.score > 0.93
+            for w in obs.words
+        )
+    )
+    return Observation("tempt", obs.words, eligible=((1547, 600),) if free else ())
