@@ -1,0 +1,374 @@
+"""Schemacraft decisions use fresh observations, never the Mirror map fallback."""
+
+from __future__ import annotations
+
+import pytest
+
+from module.navigation.schemacraft import Observation, Word, decide, identify
+
+
+def scene(*texts: str) -> Observation:
+    return identify(tuple(Word(s, 1500, 980, 1.0) for s in texts))
+
+
+@pytest.mark.parametrize(
+    "words",
+    [
+        ["重新开始", "您要结束正在进行的图式构筑，重新开始吗？", "确认"],
+        ["图式构筑", "进入", "重新开始"],
+        ["构筑失败", "放弃战斗", "确认"],
+        ["图式构筑", "继续", "确认"],
+        ["图式构筑", "进入", "服务器信息读取中"],
+        ["战斗报告", "继续", "拼点胜率"],
+        ["剩余经费", "开始"],
+        ["继续"],
+    ],
+)
+def test_never_guess_missing_or_unsafe_state(words: list[str]) -> None:
+    assert decide(scene(*words)) is None
+
+
+def test_split_pages() -> None:
+    assert scene("初始编队", "手动编队", "剩余经费").page == "draft"
+    assert scene("战斗报告", "拼点胜率", "继续").page == "report"
+    assert scene("图式构筑", "进入", "继续").page != "new"
+    assert scene("构筑成功", "最终战斗结果").page == "clear"
+    assert scene("胜利", "图式通关奖励").page != "clear"
+
+
+def saved() -> Observation:
+    return identify(
+        (
+            Word("进行中的构筑", 2067, 876, 0.99),
+            Word("图式构筑通行证", 1913, 87, 0.99),
+            Word("第2图式·从路等级28·构筑力194", 2180, 924, 0.91),
+            Word("重新开始", 2177, 1045, 0.98),
+            Word("继续", 2176, 1217, 0.99),
+        )
+    )
+
+
+def test_only_continue_existing_run() -> None:
+    obs = saved()
+    action = decide(obs)
+    assert action and action.kind == "resume"
+    assert not decide(scene("进行中的图式构筑", "进入"))
+    assert not decide(identify(obs.words[:-1] + (Word("继续", 2177, 1045, 0.99),)))
+    assert not decide(identify(obs.words[:-1] + (Word("继续", 2176, 1217, 0.55),)))
+    assert not decide(identify(obs.words + (Word("确认", 2000, 1200, 0.99),)))
+
+
+def test_verified_empty_entrance() -> None:
+    base = (
+        Word("图式构筑通行证", 1913, 87, 0.98),
+        Word("经验上限0/1000", 2186, 231, 0.95),
+        Word("进入", 2175, 1216, 0.99),
+    )
+    assert decide(identify(base)).kind == "enter"
+    for label in ("重新开始", "继续", "正在进行", "放弃", "确认", "取消"):
+        assert not decide(identify(base + (Word(label, 1500, 980, 0.8),)))
+
+
+def test_initial_ego_roll_requires_empty_rack() -> None:
+    words = ["初始编队", "随机编队", "手动编队", "编队确认", "构筑开始", "4/4", "E.G.O刷新"]
+    assert scene(*words, "确认").page == "blocked"
+    assert scene(*words, *(["可编队"] * 4)).page == "empty_ego"
+    assert scene(*words, "取消").page == "blocked"
+    assert not decide(scene(*words))
+
+
+def test_unreadable_ego_cost_or_incomplete_team_cannot_start() -> None:
+    words = ["初始编队", "随机编队", "手动编队", "构筑开始", "E.G.O刷新", "经费"]
+    assert scene(*words, "G/G", "4/4", "WAW·鸿璐").page == "roster"
+    assert not decide(scene(*words, "0/G", "4/4"))
+    assert not decide(scene(*words, "G/G", "3/4"))
+
+
+def test_dice_requires_board_and_ready_marker() -> None:
+    assert not decide(scene("第1图式", "构筑力", "剩余投掷次数", "5"))
+    assert not decide(scene("第1图式", "构筑力", "剩余投掷次数", "?", "确认"))
+
+
+def test_route_excludes_blue_die_and_prefers_boss_direction() -> None:
+    import numpy as np
+
+    from module.perception.schemacraft import route
+
+    rgb = np.zeros((1440, 2560, 3), dtype=np.uint8)
+    rgb[920:970, 220:280] = (220, 20, 15)
+    rgb[1000:1120, 2150:2400] = (50, 95, 200)
+    assert route(rgb) is None
+    for x, y in [(620, 720), (950, 720), (1280, 1050)]:
+        rgb[y - 55 : y + 55, x - 55 : x + 55] = (60, 90, 185)
+    assert route(rgb) == (620, 720)
+
+
+def test_priority_window_and_natural_stamina() -> None:
+    from scripts.ops.schema_care import care_due
+
+    seen = {"observed": 100, "stamina": 90, "cap": 137}
+    assert care_due("pending", seen, 101) == "daily"
+    assert care_due("complete", seen, 101) == ""
+    assert care_due("complete", seen, 100 + (137 - 90 - 20) * 360) == "convert"
+    assert care_due("complete", {}, 101) == "measure"
+    assert care_due("complete", {"observed": 100, "stamina": 120, "cap": 137}, 101) == "convert"
+
+
+def test_receipts_do_not_confuse_realms() -> None:
+    from module.navigation.schemacraft import received
+
+    assert received("open", saved())
+    assert not received("resume", scene("初始编队", "剩余经费"))
+    assert not received("fight", scene("进入", "图式构筑通行证"))
+    assert not received("roll", scene("第2图式", "剩余投掷次数", "构筑力"))
+
+
+def test_no_refiring_unacknowledged_die(tmp_path, monkeypatch) -> None:
+    from PIL import Image
+
+    from tasks.schemacraft import Run
+
+    monkeypatch.setattr("tasks.schemacraft.time.sleep", lambda _: None)
+    actions = []
+    run = Run(tmp_path, lambda: Image.new("RGB", (8, 8)), lambda _: Observation("map", (), "ready"), actions.append)
+    assert run.step() == "unconfirmed"
+    again = Run(tmp_path, run.capture, run.read, actions.append)
+    assert again.step() == "unconfirmed"
+    assert len(actions) == 1
+
+
+def test_no_new_game_with_active_checkpoint(tmp_path, monkeypatch) -> None:
+    from PIL import Image
+
+    from tasks.schemacraft import Run
+
+    monkeypatch.setattr("tasks.schemacraft.time.sleep", lambda _: None)
+    actions = []
+    run = Run(
+        tmp_path,
+        lambda: Image.new("RGB", (8, 8)),
+        lambda _: Observation("new", (Word("进入", 2175, 1216, 0.99),)),
+        actions.append,
+    )
+    run.record(active=True)
+    assert run.step() == "save_conflict"
+    assert not actions
+
+
+def test_boss_reward_cannot_be_mistaken_for_final_success() -> None:
+    base = (
+        Word("图式通关奖励", 289, 136, 1.0),
+        Word("人格同步阶段+1", 991, 514, 0.98),
+        Word("+1个随机卡包", 980, 654, 0.99),
+        Word("确认", 2295, 1317, 0.99),
+    )
+    assert identify(base).page == "boss_reward"
+    assert identify(base + (Word("取消", 2150, 1318, 0.99),)).page == "blocked"
+
+
+def test_mixed_pack_has_two_independent_quotas() -> None:
+    base = (Word("确定", 2246, 1321, 0.99), Word("人格1/1", 2422, 1298, 0.99), Word("异想解析", 1957, 965, 0.95))
+    assert decide(Observation("cards", base)) is None
+    for label, kind in [("E.G.O0/1", "ego_0"), ("E.G.01/1", "take")]:
+        pick = decide(Observation("cards", base + (Word(label, 2420, 1338, 0.99),)))
+        assert pick and pick.kind == kind
+
+
+def test_pause_never_overlaps_abandon() -> None:
+    words = tuple(
+        Word(t, 1280, y, 0.99)
+        for t, y in [("设置", 476), ("暂时离开", 626), ("放弃图式构筑", 783), ("关闭", 933), ("剩余投掷", 1070)]
+    )
+    assert decide(identify(words), pause=True).y == 626
+    assert not decide(identify(words))
+    assert not decide(identify(words[2:]), pause=True)
+    assert not decide(identify(words + (Word("确认", 1400, 789, 1.0),)), pause=True)
+
+
+def test_card_border_receipt_survives_animated_labels() -> None:
+    import numpy as np
+
+    from module.perception.schemacraft import selected_cards
+
+    a = np.zeros((1440, 2560, 3), dtype=np.uint8)
+    words = (Word("刷新", 1318, 1054, 1.0), Word("刷新", 985, 1054, 1.0))
+    a[450:975, 1140:1149] = [40, 80, 200]
+    assert not selected_cards(a, words)
+    a[450:975, 1452:1461] = [40, 80, 200]
+    assert selected_cards(a, words) == (1300,)
+
+
+def test_faded_boss_direction_overlaps_a_route() -> None:
+    import numpy as np
+
+    from module.perception.schemacraft import route
+
+    frame = np.zeros((1440, 2560, 3), dtype=np.uint8)
+    for y in (390, 720, 1050):
+        frame[y - 60 : y + 60, 890:1010] = [87, 105, 186]
+    frame[910:974, 960:1026] = [114, 41, 55]
+    frame[658:766, 1555:1663] = [128, 38, 44]
+    assert route(frame) == (950, 1050)
+
+
+def test_automatic_care_yields_only_at_appropriate_locations(tmp_path, monkeypatch) -> None:
+    from PIL import Image
+
+    from tasks.schemacraft import Run
+
+    monkeypatch.setattr("tasks.schemacraft.time.sleep", lambda _: None)
+    calls = []
+    page = Observation("drive", ())
+    run = Run(
+        tmp_path,
+        lambda: Image.new("RGB", (8, 8)),
+        lambda _: page,
+        calls.append,
+        care=lambda: True,
+        maintain=lambda: calls.append("daily"),
+        care_only=True,
+    )
+    assert run.step() == "maintained"
+    assert calls == ["daily"]
+    page = Observation("strategy_on", (Word("开始战斗", 2280, 1290, 0.95),))
+    assert run.step() == "defer"
+    assert calls == ["daily"]
+    assert decide(saved(), pause=True).kind == "to_drive"
+
+
+def test_stale_resume_checkpoint_stops_before_any_input(tmp_path, monkeypatch) -> None:
+    from PIL import Image
+
+    from tasks.schemacraft import Run
+
+    monkeypatch.setattr("tasks.schemacraft.time.sleep", lambda _: None)
+    clicks = []
+    run = Run(tmp_path, lambda: Image.new("RGB", (8, 8)), lambda _: saved(), clicks.append)
+    run.record(section=3, active=True)
+    assert run.step() == "save_conflict"
+    assert clicks == []
+
+
+def test_pause_confirmation_requires_positive_evidence() -> None:
+    text = ("暂时离开", "要暂停进行中的图式构筑，并返回大厅吗？", "从大厅中选择继续即可继续游玩。")
+    buttons = (Word("取消", 1135, 919, 0.97), Word("确认", 1500, 919, 0.99))
+    normal = scene(*text).words + buttons
+    assert decide(identify(normal), pause=True).kind == "preserve"
+    for bad in ("重新开始", "放弃图式构筑", "放弃战斗", "结束正在进行的图式构筑"):
+        assert not decide(identify(normal + (Word(bad, 1120, 720, 0.96),)), pause=True)
+    assert not decide(identify(buttons), pause=True)
+
+
+def test_missing_ego_count_does_not_skip_claim() -> None:
+    words = (Word("确定", 2246, 1321, 0.99), Word("人格1/1", 2422, 1298, 0.99))
+    assert not decide(Observation("cards", words, selected=()))
+
+
+def test_safety_before_modal_selection() -> None:
+    for label in ("重新开始", "领取奖励", "购买", "放弃", "确认", "取消"):
+        a = (Word("玻璃窗", 1648, 1312, 1.0), Word("驾驶席", 1965, 1323, 1.0), Word(label, 1170, 720, 1.0))
+        assert not decide(identify(a, drive=True))
+
+
+def test_prevent_early_advance_on_one_frame(tmp_path, monkeypatch) -> None:
+    from PIL import Image
+
+    from tasks.schemacraft import Run
+
+    monkeypatch.setattr("tasks.schemacraft.time.sleep", lambda _: None)
+    clicks = []
+    frames = iter([saved(), scene("重新开始", "确认")])
+    run = Run(tmp_path, lambda: Image.new("RGB", (8, 8)), lambda _: next(frames), clicks.append)
+    assert run.step() == "unstable"
+    assert not clicks
+
+
+def test_unchanged_deck_is_not_proof_of_a_choice() -> None:
+    from module.navigation.schemacraft import received
+
+    obs = Observation("cards", (Word("人格1/2", 2420, 1310, 0.99),), selected=(610,))
+    assert not received("card_1", obs)
+    assert not received("take", obs)
+
+
+def test_free_stamina_never_uses_refills(tmp_path, monkeypatch) -> None:
+    from scripts.ops import run_daily_once, run_mirror_cycle, schema_care
+
+    class Plan:
+        def status(self) -> str:
+            return "complete"
+
+        def check_day(self) -> None:
+            return None
+
+    calls = []
+    readings = iter([(33, 123, 137, None), (39, 3, 137, None)])
+    monkeypatch.setattr(schema_care.daily_schedule, "DailyPlan", Plan)
+    monkeypatch.setattr(run_mirror_cycle, "read_lobby_resources", lambda: next(readings))
+    monkeypatch.setattr(run_daily_once, "run_daily", lambda args: calls.append(args) or 0)
+    schema_care.maintain(tmp_path, ":2")
+    assert len(calls) == 1 and calls[0].no_refill and calls[0].refill_only
+    assert not schema_care.priority(tmp_path)
+
+
+def test_pending_daily_takes_priority_even_when_nearly_full(tmp_path, monkeypatch) -> None:
+    from scripts.ops import run_daily_once, run_mirror_cycle, schema_care
+
+    calls = []
+
+    class Plan:
+        def status(self) -> str:
+            return "complete" if calls else "pending"
+
+    monkeypatch.setattr(schema_care.daily_schedule, "DailyPlan", Plan)
+    monkeypatch.setattr(schema_care.daily_schedule, "execute", lambda plan: calls.append("daily") or 0)
+    monkeypatch.setattr(run_mirror_cycle, "read_lobby_resources", lambda: (28, 5, 137, None))
+    monkeypatch.setattr(run_daily_once, "run_daily", lambda args: pytest.fail("duplicate daily"))
+    assert schema_care.priority(tmp_path) == "daily"
+    schema_care.maintain(tmp_path, ":2")
+    assert calls == ["daily"]
+    assert not schema_care.priority(tmp_path)
+
+
+def test_only_improving_local_roster_switch() -> None:
+    words = (Word("构筑力-76", 1710, 422, 1.0), Word("构筑力+9", 1138, 422, 0.99), Word("构筑力+11", 852, 759, 1.0))
+    assert decide(Observation("limit", words)).x == 852
+    assert not decide(Observation("limit", words[:1]))
+    assert not decide(scene("移除", "取消", "构筑力+11"))
+
+
+def test_swap_confirms_only_the_previously_selected_card() -> None:
+    from tasks.schemacraft import Run
+
+    pending = {"kind": "bench_swap", "x": 852, "y": 889}
+    assert Run._swap_matches(Observation("swap_ready", (), "851,889"), pending)
+    assert not Run._swap_matches(Observation("swap_ready", (), "1138,889"), pending)
+    assert not Run._swap_matches(Observation("limit", ()), pending)
+
+
+def test_boss_needs_reachable_path() -> None:
+    import numpy as np
+
+    from module.perception.schemacraft import route
+
+    frame = np.zeros((1440, 2560, 3), dtype=np.uint8)
+    frame[670:770, 900:1000] = [190, 15, 35]
+    frame[675:765, 1550:1660] = [60, 95, 192]
+    assert route(frame) == (1610, 720)
+    frame[711:729, 1010:1260] = [60, 95, 192]
+    assert route(frame) == (950, 720)
+
+
+def test_cannot_select_obscured_sync_card() -> None:
+    from PIL import Image, ImageDraw
+
+    from module.perception.schemacraft import growth_slots
+
+    image = Image.new("RGB", (2560, 1440))
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((1417, 450, 1577, 560), fill=(180, 20, 30))
+    draw.rectangle((770, 615, 783, 640), fill=(230, 158, 25))
+    words = (Word("同步", 1471, 629, 0.99), Word("同步|", 691, 626, 0.83))
+    obs = growth_slots(image, Observation("boss_train", words))
+    assert obs.ineligible == ((1497, 516),)
+    assert decide(obs).x == 694

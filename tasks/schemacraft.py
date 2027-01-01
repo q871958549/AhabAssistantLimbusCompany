@@ -1,0 +1,203 @@
+"""Run only explicit Schemacraft actions, with write-ahead intent and new-frame receipts."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import sys
+import time
+from collections.abc import Callable
+from dataclasses import asdict
+from pathlib import Path
+
+from PIL import Image
+
+from module.navigation.schemacraft import Action, Observation, decide, received, section
+
+
+class Run:
+    def __init__(
+        self,
+        folder: Path,
+        capture: Callable[[], Image.Image],
+        read: Callable[[Image.Image], Observation],
+        click: Callable[[Action], None],
+        *,
+        care: Callable[[], bool] = lambda: False,
+        maintain: Callable[[], None] | None = None,
+        care_only: bool = False,
+    ) -> None:
+        self.started_ns = time.time_ns()
+        self.folder, self.capture, self.read, self.click = folder, capture, read, click
+        self.path = folder / "state.json"
+        self.state = json.loads(self.path.read_text()) if self.path.exists() else {}
+        self.care, self.maintain, self.care_only = care, maintain, care_only
+        self.last = Observation("unknown", ())
+        self.trace = folder / "trace.jsonl"
+
+    def record(self, **fields: object) -> None:
+        self.state.update(fields, time=time.time(), invocation=self.started_ns)
+        tmp = self.path.with_suffix(".tmp")
+        data = json.dumps(self.state, ensure_ascii=False)
+        tmp.write_text(data)
+        tmp.replace(self.path)
+        with self.trace.open("a") as stream:
+            stream.write(data + "\n")
+
+    def probe(self) -> Observation:
+        frame = self.capture()
+        obs = self.last = self.read(frame)
+        frame.save(self.folder / "capture.png", compress_level=1)
+        (self.folder / "capture.png").replace(self.folder / "latest.png")
+        (self.folder / "page.tmp").write_text(json.dumps(asdict(obs), ensure_ascii=False))
+        (self.folder / "page.tmp").replace(self.folder / "page.json")
+        return obs
+
+    def step(self) -> str:
+        obs = self.probe()
+        if (
+            self.care_only
+            and obs.page not in {"drive", "lobby"}
+            and (not self.state.get("active") or (section(obs) and section(obs) != self.state.get("section")))
+        ):
+            return "defer"
+        pending = self.state.get("pending")
+        if pending:
+            # A rejected selection costs nothing. Never retry the disabled card.
+            if pending["kind"] in {"upgrade", "train"} and self._disabled(obs, pending):
+                time.sleep(0.25)
+                other = self.probe()
+                if obs.page == other.page and self._disabled(other, pending):
+                    self.record(rejected=pending, pending=None, after=other.page)
+                    return "reselect"
+            if pending["kind"] == "bench_swap" and not self._swap_matches(obs, pending):
+                return "unconfirmed"
+            if pending["kind"] == "resume" and section(obs) and section(obs) != self.state.get("section"):
+                return "save_conflict"
+            if not received(pending["kind"], obs):
+                return "unconfirmed"
+            time.sleep(0.18)
+            obs = self.probe()
+            if not received(pending["kind"], obs):
+                return "unstable"
+            if pending["kind"] == "bench_swap" and not self._swap_matches(obs, pending):
+                return "unstable"
+            if pending["kind"] == "resume" and section(obs) != self.state.get("section"):
+                return "save_conflict"
+            self.record(pending=None, after=obs.page)
+        if obs.page in {"new", "draft", "empty_ego", "roster"} and self.state.get("active"):
+            return "save_conflict"
+        if (
+            obs.page == "saved"
+            and self.state.get("active")
+            and self.state.get("section")
+            and section(obs) != self.state["section"]
+        ):
+            return "save_conflict"
+        pause = self.care()
+        if pause and obs.page in {"lobby", "drive"}:
+            time.sleep(0.3)
+            if self.probe().page != obs.page or self.maintain is None:
+                return "unstable"
+            self.maintain()
+            return "maintained"
+        if self.care_only and (not pause or obs.page not in {"map", "routes", "settings", "leave_dialog", "saved"}):
+            return "defer"
+        action = decide(obs, pause=pause)
+        if action is None:
+            return obs.page
+        time.sleep(0.22)
+        current = self.probe()
+        if (
+            obs.page != current.page
+            or not action.matches(decide(current, pause=pause))
+            or section(obs) != section(current)
+        ):
+            return "unstable"
+        shot = f"{time.time_ns()}-{action.kind}"
+        shutil.copyfile(self.folder / "latest.png", self.folder / (shot + ".png"))
+        shutil.copyfile(self.folder / "page.json", self.folder / (shot + ".json"))
+        active = (
+            self.state.get("active", False)
+            or action.kind in {"start", "resume"}
+            or obs.page
+            in {
+                "map",
+                "routes",
+                "node",
+                "prep",
+                "report",
+                "pack",
+                "cards",
+                "rest",
+                "event",
+                "special",
+                "boss_ready",
+                "boss_reward",
+            }
+        )
+        self.record(
+            active=active,
+            section=section(current) or self.state.get("section"),
+            evidence=shot,
+            pending=asdict(action),
+            before=obs.page,
+            after=None,
+        )
+        self.click(action)
+        time.sleep(2.3)
+        after = self.probe()
+        if action.kind == "bench_swap":
+            return "checking_swap"
+        if not received(action.kind, after) or not received(action.kind, self.probe()):
+            return "unconfirmed"
+        if action.kind == "resume" and (
+            section(after) != self.state.get("section") or section(self.last) != section(after)
+        ):
+            return "save_conflict"
+        self.record(pending=None, after=self.last.page)
+        return self.last.page
+
+    @staticmethod
+    def _disabled(obs: Observation, pending: dict) -> bool:
+        return any(abs(x - pending["x"]) < 90 and abs(y - pending["y"]) < 25 for x, y in obs.ineligible)
+
+    @staticmethod
+    def _swap_matches(obs: Observation, pending: dict) -> bool:
+        if obs.page != "swap_ready":
+            return False
+        x, y = map(int, obs.detail.split(","))
+        return abs(x - pending["x"]) < 10 and abs(y - pending["y"]) < 10
+
+    def play(self, seconds: float) -> str:
+        end = time.monotonic() + seconds
+        last = None
+        changed = time.monotonic()
+        while time.monotonic() < end:
+            result = self.step()
+            now = time.monotonic()
+            obs = self.last
+            key = (obs.page, obs.detail, result, self.state.get("evidence"), str(self.state.get("pending")))
+            if key != last:
+                sys.stdout.write(f"{time.strftime('%T')} {key}\n")
+                sys.stdout.flush()
+                changed, last = now, key
+            if self.care_only and result in {"maintained", "defer"}:
+                return result
+            if result == "save_conflict":
+                return result
+            if obs.page in {"clear", "failed", "unsupported"}:
+                # A single result frame is not a settlement receipt.
+                if obs.page == "clear":
+                    return "settlement_pending"
+                return obs.page
+            pending = self.state.get("pending") or {}
+            combat = (
+                obs.page == "battle"
+                or pending.get("kind") == "fight"
+                or (self.state.get("after") == "battle" and obs.page == "unknown")
+            )
+            if now - changed > (300 if combat else 14):
+                return "no_progress"
+            time.sleep(4 if combat else 0.45)
+        return "timeout"

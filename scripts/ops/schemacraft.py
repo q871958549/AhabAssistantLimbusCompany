@@ -1,0 +1,103 @@
+"""Schemacraft CLI. Passive by default. Invoke via python -m scripts.ops.schemacraft."""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import os
+import sys
+import time
+from contextlib import ExitStack
+
+from PIL import Image
+
+from module.navigation.schemacraft import Action
+from module.state_store import get_state_store
+from scripts.ops import box_sync, mirror_input_guard, schema_care, watchdog_mirror
+from scripts.ops.daily_schedule import DailyPlan
+from scripts.ops.inspect_screen import _capture_live_image, _probe_logging
+from tasks.schemacraft import Run
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--step", action="store_true")
+    parser.add_argument("--run", action="store_true")
+    parser.add_argument("--seconds", type=int, default=7200)
+    parser.add_argument("--care", action="store_true")
+    parser.add_argument("--pause-at-map", action="store_true")
+    args = parser.parse_args()
+    store = get_state_store()
+    folder = store.state_dir / "schemacraft"
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if args.care and not schema_care.priority(folder):
+        return 0
+    with ExitStack() as stack:
+        for path in (store.stockpile_lock, store.mirror_loop_lock, store.runner_lock):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            lock = stack.enter_context(path.open("a"))
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return os.EX_TEMPFAIL
+        owned = box_sync.session()
+        if not owned and args.care and watchdog_mirror.scan_procs() == ([], []):
+            if schema_care.priority(folder) in {"daily", "convert"} and watchdog_mirror.relaunch_game():
+                owned = box_sync.session()
+        if not owned:
+            return os.EX_TEMPFAIL
+        _, display = owned
+        os.environ["AALC_ISOLATED_DISPLAY"] = display
+        with _probe_logging(True):
+            from module.ocr import ocr
+            from module.perception.schemacraft import observe
+
+        def capture() -> Image.Image:
+            if box_sync.session() != owned:
+                raise RuntimeError("游戏归属变化")
+            img, error = _capture_live_image(display)
+            if error == "screenshot_returned_none" and box_sync.session() == owned:
+                time.sleep(0.3)
+                img, error = _capture_live_image(display)
+            if img is None or error or img.size != (2560, 1440):
+                raise RuntimeError(error or "分辨率变化")
+            return img
+
+        def click(action: Action) -> None:
+            from module.automation.input_handlers.isolated_x11 import get_isolated_x11_backend
+
+            if not (args.step or args.run or args.care):
+                raise RuntimeError("只读")
+            if action.kind in {"open", "enter", "start", "resume", "roll"} and DailyPlan().status() != "complete":
+                raise RuntimeError("日常优先，停止推进")
+            if not mirror_input_guard.idle(display) or box_sync.session() != owned:
+                raise RuntimeError("隔离窗口忙")
+            get_isolated_x11_backend(display).click(action.x, action.y)
+
+        def maintain() -> None:
+            if not mirror_input_guard.idle(display) or box_sync.session() != owned:
+                raise RuntimeError("隔离窗口忙")
+            schema_care.maintain(folder, display)
+
+        run = Run(
+            folder,
+            capture,
+            lambda img: observe(img, ocr.run),
+            click,
+            care=lambda: args.pause_at_map or bool(schema_care.priority(folder)),
+            maintain=maintain,
+            care_only=args.care,
+        )
+        if args.run or args.care:
+            if args.care and not mirror_input_guard.idle(display):
+                return os.EX_TEMPFAIL
+            result = run.play(args.seconds)
+            sys.stdout.write(f"{result}\n")
+            return 0 if result in {"maintained", "defer"} else 2
+        result = run.step() if args.step else run.probe().page
+        sys.stdout.write(f"{result} {run.state}\n")
+        return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

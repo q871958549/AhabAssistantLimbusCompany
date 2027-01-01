@@ -1,0 +1,168 @@
+"""Isolated OCR for the Schemacraft mode. Reject uncalibrated window sizes."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import Any
+
+import numpy as np
+from PIL import Image
+
+from module.navigation.schemacraft import Observation, Word, identify
+
+Box = tuple[int, int, int, int]
+
+
+def read_words(img: Image.Image, ocr: Callable[..., Any], box: Box | None = None) -> tuple[Word, ...]:
+    crop = img.crop(box) if box else img
+    dx, dy = box[:2] if box else (0, 0)
+    result = ocr(np.asarray(crop.convert("RGB")))
+    if result.txts is None or result.boxes is None or result.scores is None:
+        return ()
+    return tuple(
+        Word(t.strip(), round(p[:, 0].mean()) + dx, round(p[:, 1].mean()) + dy, float(s))
+        for t, p, s in zip(result.txts, result.boxes, result.scores)
+    )
+
+
+def yellow(img: Image.Image, box: Box) -> float:
+    r, g, b = np.asarray(img.crop(box).convert("RGB")).transpose(2, 0, 1)
+    return float(((r > 220) & (g > 155) & (b < 110)).mean())
+
+
+def observe(img: Image.Image, ocr: Callable[..., Any]) -> Observation:
+    if img.size != (2560, 1440):
+        return Observation("unsupported", ())
+    words = read_words(img, ocr)
+    # Full-screen OCR drops this glowing label. Both areas lit in 8 Drive frames,
+    # neither lit on 27 non-Drive frames, including a still transitioning lobby.
+    drive = False
+    if yellow(img, (1913, 1302, 2016, 1344)) > 0.035 and yellow(img, (801, 610, 966, 658)) > 0.035:
+        title = read_words(img, ocr, (798, 602, 968, 662))
+        drive = len(title) == 1 and title[0].text == "图式构筑" and title[0].score >= 0.95
+    obs = identify(words, drive=drive)
+    if obs.page == "pack":
+        button = np.asarray(img.crop((2180, 1270, 2480, 1370)).convert("RGB")).astype(int)
+        if ((button[:, :, 2] - button[:, :, 0]) > 80).mean() > 0.5:
+            return Observation("pack_ready", words)
+    if obs.page == "limit":
+        rgb = np.asarray(img.convert("RGB"))
+        button = rgb[1260:1320, 1320:1520].astype(int)
+        if (button[:, :, 2] - button[:, :, 0]).mean() > 95:
+            targets = []
+            for w in words:
+                if w.text.startswith("构筑力+") and 350 < w.y < 870 and 460 < w.x < 2100:
+                    if all(
+                        (rgb[w.y + 39 : w.y + 283, x - 9 : x + 9].min(axis=2) > 180).mean() > 0.11
+                        for x in (w.x - 110, w.x + 110)
+                    ):
+                        targets.append(w)
+            if len(targets) == 1:
+                w = targets[0]
+                return Observation("swap_ready", words, f"{w.x},{w.y + 130}")
+    if obs.page == "cards":
+        return Observation("cards", words, selected=selected_cards(np.asarray(img.convert("RGB")), words))
+    if obs.page in {"boss_reward", "boss_train"}:
+        button = np.asarray(img.crop((2160, 1280, 2440, 1350)).convert("RGB")).astype(int)
+        if ((button[:, :, 2] - button[:, :, 0]) > 80).mean() > 0.5:
+            return Observation("boss_ready" if obs.page == "boss_reward" else "boss_trained", words)
+    if obs.page in {"rest", "growth"}:
+        button = np.asarray(img.crop((2070, 1165, 2400, 1240)).convert("RGB")).astype(int)
+        if ((button[:, :, 2] - button[:, :, 0]) > 80).mean() > 0.5:
+            return Observation(obs.page + "_ready", words)
+    if obs.page in {"growth", "boss_train"}:
+        return growth_slots(img, obs)
+    if obs.page == "report":
+        # Separate the blue SUCCESS lettering from the blue confirm button.
+        band = np.asarray(img.crop((800, 1090, 1720, 1210)).convert("RGB")).astype(int)
+        if ((band[:, :, 2] - band[:, :, 0]) > 24).mean() > 0.20:
+            return Observation("report", words, "won")
+    if obs.page == "map":
+        target = route(np.asarray(img.convert("RGB")))
+        if target:
+            return Observation("routes", words, f"{target[0]},{target[1]}")
+        strip = np.asarray(img.crop((2203, 1050, 2430, 1115)).convert("RGB")).astype(int)
+        blue = ((strip[:, :, 2] > 130) & (strip[:, :, 2] - strip[:, :, 0] > 45)).mean()
+        die = np.asarray(img.crop((2115, 1040, 2163, 1120)).convert("RGB"))
+        if blue > 0.6 and (die.min(axis=2) > 160).mean() > 0.12:
+            return Observation("map", words, "ready")
+    return obs
+
+
+def route(rgb: np.ndarray) -> tuple[int, int] | None:
+    # Measured lattice pitch on the centered map. Ignore the dice and portrait bar.
+    r, g, b = rgb[:1190].astype(np.int16).transpose(2, 0, 1)
+    blue = (b - r > 54) & (b > 125) & (b - g > 27)
+    red = (r > 150) & (g < 65) & (b < 85)
+    # The previous boss emblem is still beneath the player at a new section.
+    red[585:855, 1145:1415] = False
+    y, x = np.nonzero(red)
+    if len(x) < 300:
+        # When covered by a discovered room, the off-board direction marker
+        # fades. Exclude Elite badges and cleared bosses aligned to the grid.
+        ys, xs = np.nonzero((r > 85) & (r - g > 35) & (r - b > 25) & (g < 85) & (g - b < 12))
+        off_grid = (abs((xs - 1280 + 165) % 330 - 165) > 94) | (abs((ys - 720 + 165) % 330 - 165) > 94)
+        x, y = xs[off_grid], ys[off_grid]
+        if len(x) < 200:
+            return None
+    tx, ty = float(np.median(x)), float(np.median(y))
+    options = []
+    for i in range(-3, 4):
+        for j in (-1, 0, 1):
+            if not 1 <= abs(i) + abs(j) <= 3 or (i == 3 and j == 1):
+                continue
+            cx, cy = 1280 + i * 330, 720 + j * 330
+            # An unlocked boss remains red. Its incoming link turns blue.
+            if abs(tx - cx) < 65 and abs(ty - cy) < 65:
+                for dx, dy in ((0, 165), (0, -165), (-165, 0), (165, 0)):
+                    x0, y0 = cx + dx, cy + dy
+                    if not 0 < y0 < 1170 or not 0 < x0 < 2560:
+                        continue
+                    if blue[y0 - 13 : y0 + 13, x0 - 13 : x0 + 13].mean() > 0.26:
+                        return cx, cy
+            if blue[cy - 55 : cy + 55, cx - 55 : cx + 55].mean() > 0.42:
+                options.append(((cx - tx) ** 2 + (cy - ty) ** 2, cx, cy))
+    if not options:
+        return None
+    _, cx, cy = min(options)
+    return cx, cy
+
+
+def selected_cards(rgb: np.ndarray, words: tuple[Word, ...]) -> tuple[int, ...]:
+    """Blue rails flank the selected card. Ignore glints on a single edge."""
+    result = []
+    for word in words:
+        if word.text != "刷新" or not (1020 < word.y < 1090 and 210 < word.x < 2380):
+            continue
+        center = word.x - 18
+
+        def rail(offset: int) -> bool:
+            r, g, b = rgb[425:1000, center + offset - 8 : center + offset + 8].astype(int).transpose(2, 0, 1)
+            return ((b - r > 55) & (b > 134) & (g > 50)).mean() > 0.16
+
+        if rail(-156) and rail(156):
+            result.append(center)
+    return tuple(sorted(result))
+
+
+def growth_slots(img: Image.Image, obs: Observation) -> Observation:
+    # Inspect the destination tier glyph, not the current "同步" label: the
+    # latter is readable even through the "ineligible" red banner.
+    boss = obs.page == "boss_train"
+    xs = [292, 694, 1095, 1497, 1898, 2298] if boss else [393, 751, 1109, 1466, 1825, 2185]
+    ys = [626, 1002] if boss else [540, 908]
+    rgb = np.asarray(img.convert("RGB")).astype(np.int16)
+    eligible, locked = [], []
+    for index in (3, 1, 8, 9, 4, 6, 0, 2, 5, 7, 10, 11):
+        x, y = xs[index % 6], ys[index // 6]
+        dest = rgb[y - 20 : y + 20, x + 64 : x + 114]
+        amount = ((dest[:, :, 0] > 170) & (dest[:, :, 1] > 100) & (dest[:, :, 2] < 65)).sum()
+        r, g, b = rgb[y - 175 : y - 64, x - 80 : x + 80].transpose(2, 0, 1)
+        point = (x, y - 110)
+        if amount >= 100 and any(
+            w.text.startswith("同步") and abs(w.x - x) < 115 and abs(w.y - y) < 24 for w in obs.words
+        ):
+            eligible.append(point)
+        elif amount < 25 and ((r > 105) & (r - g > 55) & (g < 75)).mean() > 0.27:
+            locked.append(point)
+    return Observation(obs.page, obs.words, eligible=tuple(eligible), ineligible=tuple(locked))
