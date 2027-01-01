@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 
 from module.navigation.page_graph import DANGER_KEYWORDS, normalize
-from module.navigation.schema_cards import best_pack, card_action, quota, sliver_marker
+from module.navigation.schema_cards import best_pack, card_action, quota, sinner_pack, sliver_marker
 from module.navigation.schema_types import Action, Observation, Word
 
 
@@ -77,6 +77,35 @@ def identify(words: tuple[Word, ...], *, drive: bool = False) -> Observation:
         page = "settings"
     elif any(term in joined.replace("编队确认", "") for term in stop):
         page = "blocked"
+    elif "熟悉又陌生的小巷" in tokens:
+        # Option A contains the word "confirm" in its story. Only a separate
+        # button inside the selected option can send a confirmation.
+        if not (
+            {"周围暗下来了。取出终端，确认一下时间吧。", "不知何处传来了音乐声。是欢快的曲调。", "某物的吠叫声。"}
+            <= tokens
+            and "图式构筑" in joined
+            and "重新开始" not in joined
+            and "代价" not in joined
+            and any(
+                w.text == "某物的吠叫声。" and w.score > 0.90 and 1590 < w.x < 1790 and abs(w.y - 699) < 35
+                for w in words
+            )
+            and any(
+                "最终头目" in w.text and "打击" in w.text and "傲慢" in w.text and 796 < w.y < 884 and w.x > 1630
+                for w in words
+            )
+            and not any("未解锁" in w.text and w.y < 942 for w in words)
+        ):
+            return Observation("blocked", words)
+        if (
+            joined.count("确认") == 2
+            and any(w.text == "某物的吠叫声。" and abs(w.x - 1639) < 40 for w in words)
+            and any(w.text == "确认" and w.score > 0.94 and abs(w.x - 2311) < 35 and abs(w.y - 760) < 22 for w in words)
+        ):
+            return Observation("alley_ready", words)
+        if joined.count("确认") == 1 and any(w.text == "某物的吠叫声。" and abs(w.x - 1745) < 40 for w in words):
+            return Observation("alley", words)
+        return Observation("blocked", words)
     elif (
         "成长：残片+3枚" in tokens
         and "构筑力" in joined
@@ -114,6 +143,15 @@ def identify(words: tuple[Word, ...], *, drive: bool = False) -> Observation:
         )
     ):
         page = "event_ready"
+    elif (
+        "图式通关奖励：罪人卡包" in tokens
+        and "图式构筑" in joined
+        and "当前编队中" in tokens
+        and joined.count("确认") == 1
+        and "重新开始" not in joined
+        and any(w.text == "确认" and abs(w.x - 2295) < 45 and abs(w.y - 1318) < 24 for w in words)
+    ):
+        page = "sinner_pack"
     elif (
         "图式通关奖励：成长" in tokens
         and "同步" in joined
@@ -322,6 +360,20 @@ def identify(words: tuple[Word, ...], *, drive: bool = False) -> Observation:
     elif (
         "进入表象" in tokens
         and "构筑力" in joined
+        and "图式构筑" in joined
+        and any(w.x < 420 and w.y < 190 and re.fullmatch("第[1-6]图式", w.text) for w in words)
+        and any(
+            w.x > 1990
+            and w.y < 175
+            and w.score > 0.90
+            and re.fullmatch(r"(?:休息|事件|精锐遭遇战|普通遭遇战|诱惑)·已造访的房间", w.text)
+            for w in words
+        )
+    ):
+        page = "visited"
+    elif (
+        "进入表象" in tokens
+        and "构筑力" in joined
         and "图式" in joined
         and any(w.text in {"休息", "诱惑", "事件"} and w.x > 2050 and w.y < 165 for w in words)
     ):
@@ -461,6 +513,10 @@ def decide(
             and abs(w.y - 1290) < 22
         ):
             return Action("keep_team", w.x, w.y)
+    if obs.page == "sinner_ready" and (w := obs.button("确认")):
+        return Action("claim_sinner", w.x, w.y)
+    if obs.page == "sinner_pack":
+        return sinner_pack(obs)
     if obs.page == "boss_train":
         if obs.eligible:
             return Action("upgrade", *obs.eligible[0])
@@ -472,6 +528,15 @@ def decide(
         for w in obs.words:
             if "人格同步阶段+" in w.text and 300 < w.y < 600 and 160 < w.x < 1250:
                 return Action("boss_up", w.x, 715)
+        for w in obs.words:
+            if (
+                300 < w.y < 600
+                and 160 < w.x < 1250
+                and w.score > 0.93
+                and re.fullmatch(r"(?:刷新次数|泛用残片|额外投掷)[+][1-9]", normalize(w.text))
+                and any("所选罪人的卡包" in v.text and abs(v.x - w.x) < 90 and 568 < v.y < 755 for v in obs.words)
+            ):
+                return Action("boss_bonus", w.x, 715)
     if obs.page == "map" and obs.detail == "ready":
         return Action("roll", 2140, 1080)
     if obs.page == "cards":
@@ -541,6 +606,10 @@ def decide(
     if obs.page == "growth":
         if obs.eligible:
             return Action("train", *obs.eligible[0])
+    if obs.page == "alley_ready" and (w := obs.button("确认")):
+        return Action("alley_confirm", w.x, w.y + 62)
+    if obs.page == "alley" and (w := obs.button("某物的吠叫声。")):
+        return Action("choose_hounds", w.x, w.y)
     if obs.page == "event_ready" and (w := obs.button("确认")):
         return Action("event_done", w.x, w.y + 62)
     if obs.page == "event" and (w := obs.button("拒绝")) and 1580 < w.x < 2350 and 490 < w.y < 1280:
@@ -561,8 +630,13 @@ def decide(
         return Action("fight", w.x, w.y)
     if obs.page == "prep" and (w := obs.button("STRAT.")) and 1680 < w.x < 1820 and 1260 < w.y < 1360:
         return Action("strategy", w.x, w.y)
-    if obs.page in {"node", "special"} and (w := obs.button("进入表象")) and 2100 < w.x < 2380 and 1210 < w.y < 1350:
-        return Action("move", w.x, w.y)
+    if (
+        obs.page in {"node", "special", "visited"}
+        and (w := obs.button("进入表象"))
+        and 2100 < w.x < 2380
+        and 1210 < w.y < 1350
+    ):
+        return Action("revisit" if obs.page == "visited" else "move", w.x, w.y)
     if obs.page == "routes":
         x, y = map(int, obs.detail.split(","))
         return Action("preview", x, y)
@@ -596,6 +670,8 @@ def received(kind: str, obs: Observation) -> bool:
         return obs.page == "prep" and len(obs.detail) == 12 and obs.detail[int(i)] == ("-" if verb == "bench" else "B")
     if kind == "reward" and obs.page == "clear":
         return obs.detail.startswith("5/5+")
+    if kind == "revisit":
+        return obs.page == "map" and obs.detail == "ready" and section(obs) is not None
     if kind.startswith("undo_"):
         count = quota(obs)[0]
         return (
@@ -641,6 +717,8 @@ def received(kind: str, obs: Observation) -> bool:
         "leave": {"leave_dialog"},
         "settings": {"settings"},
         "decline": {"map", "event_ready"},
+        "choose_hounds": {"alley_ready", "map"},
+        "alley_confirm": {"map"},
         "drive": {"drive"},
         "open": {"new", "saved"},
         "enter": {"draft", "empty_draft", "empty_ego", "roster"},
@@ -649,10 +727,10 @@ def received(kind: str, obs: Observation) -> bool:
         "first_ego": {"roster"},
         "start": {"map"},
         "roll": {"routes"},
-        "preview": {"node", "special"},
+        "preview": {"node", "special", "visited"},
         "rest_up": {"rest_ready", "growth"},
         "help_rest": {"rest", "rest_slivers"},
-        "move": {"prep", "rest_help", "rest", "rest_slivers", "event", "tempt"},
+        "move": {"prep", "rest_help", "rest", "rest_slivers", "event", "tempt", "alley"},
         "strategy": {"strategy_off", "strategy_on"},
         "enable": {"strategy_on"},
         "fight": {"battle", "report"},
@@ -663,7 +741,10 @@ def received(kind: str, obs: Observation) -> bool:
         "upgrade": {"boss_trained"},
         "finish_upgrade": {"cards", "pack", "map"},
         "boss_up": {"boss_train", "boss_ready"},
-        "boss_claim": {"boss_train", "cards", "pack"},
+        "boss_bonus": {"boss_ready"},
+        "boss_claim": {"boss_train", "cards", "pack", "sinner_pack"},
+        "target_pack": {"sinner_ready"},
+        "claim_sinner": {"cards", "pack"},
         "resume": {"map", "report", "battle", "pack", "prep"},
     }.get(kind, set())
 

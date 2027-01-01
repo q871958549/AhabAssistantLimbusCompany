@@ -369,3 +369,132 @@ def test_protect_dieci_rodion_if_a_positive_alternative_is_shown() -> None:
     assert decide(Observation("limit", words)).y == 889
     assert decide(Observation("swap_ready", words, "710,552")).kind == "bench_swap"
     assert decide(Observation("swap_ready", words, "709,889")).kind == "swap_done"
+
+
+def alley() -> tuple[Word, ...]:
+    return (
+        Word("熟悉又陌生的小巷", 278, 125, 0.98),
+        Word("周围暗下来了。取出终端，确认一下时间吧。", 1957, 136, 1),
+        Word("不知何处传来了音乐声。是欢快的曲调。", 1923, 418, 1),
+        Word("某物的吠叫声。", 1745, 699, 0.98),
+        Word("获得最终头目→？？？[推荐属性：打击·怠情·傲慢]", 1980, 838, 0.93),
+        Word("不感兴趣。继续前行吧。", 1808, 981, 1),
+        Word("未解锁-需要击败？？？？？？？？？", 1918, 1036, 0.97),
+        Word("BETA 图式构筑的运行流程与界面展示可能发生调整", 394, 1402, 1),
+    )
+
+
+def test_alley_confirmation_in_story_is_not_a_button() -> None:
+    obs = identify(alley())
+    assert received("move", obs)
+    assert decide(obs).kind == "choose_hounds"
+    assert not decide(identify(alley() + (Word("确认", 1300, 920, 1),)))
+    assert not decide(identify(alley() + (Word("取消", 1130, 920, 1),)))
+    assert not decide(identify(alley() + (Word("未解锁", 1800, 776, 1),)))
+    assert not decide(identify(tuple(w for w in alley() if "推荐属性" not in w.text)))
+
+
+def test_alley_commit_requires_shifted_option_and_its_own_checkmark() -> None:
+    label = Word("确认", 2311, 760, 1)
+    assert not decide(identify(alley() + (label,)))
+    selected = tuple(Word(w.text, 1639, w.y, w.score) if w.y == 699 else w for w in alley())
+    page = identify(selected + (label,))
+    assert received("choose_hounds", page)
+    assert decide(page).kind == "alley_confirm" and decide(page).y == 822
+    assert not decide(identify(selected + (Word("确认", 2311, 477, 1),)))
+    assert not decide(identify(selected + (label, Word("放弃", 799, 699, 1))))
+
+
+def test_one_step_return_through_cleared_node_needs_inbound_blue_edge() -> None:
+    import numpy as np
+
+    from module.perception.schemacraft import route
+
+    rgb = np.full((1440, 2560, 3), 100, np.uint8)
+    rgb[345:435, 905:995] = (205, 30, 25)
+    rgb[710:730, 1320:1520] = (58, 76, 190)
+    rgb[645:795, 1535:1685] = 20
+    assert route(rgb) is None
+    rgb[710:730, 1000:1200] = (58, 76, 190)
+    assert route(rgb) is None
+    rgb[645:795, 875:1025] = 20
+    assert route(rgb) == (950, 720)
+    rgb[545:566, 942:958] = (58, 76, 190)
+    assert route(rgb) == (950, 390)
+
+
+def test_visited_rest_is_travel_not_a_second_rest_reward() -> None:
+    from module.navigation.schemacraft import Observation
+
+    words = (
+        Word("第3图式", 233, 123, 1),
+        Word("休息·已造访的房间", 2290, 104, 0.96),
+        Word("构筑力519", 381, 1207, 0.94),
+        Word("进入表象", 2250, 1288, 1),
+        Word("图式构筑", 394, 1402, 1),
+    )
+    obs = identify(words)
+    assert received("preview", obs)
+    assert decide(obs).kind == "revisit"
+    assert not received("revisit", Observation("map", ()))
+    assert received("revisit", Observation("map", words, "ready"))
+    assert not decide(identify(words + (Word("确认", 1300, 930, 1),)))
+    assert not decide(identify(words[1:]))
+
+
+def test_when_uptie_reward_is_disabled_take_identified_pack_bonus() -> None:
+    from module.navigation.schemacraft import Observation
+
+    words = (
+        Word("图式通关奖励", 289, 136, 1),
+        Word("刷新次数+3", 379, 490, 1),
+        Word("获得3次刷新次数。", 368, 611, 1),
+        Word("投有可提高同步阶段的人格。", 994, 612, 0.96),
+        Word("+1个所选罪人的卡包（等级4~5）", 369, 653, 1),
+        Word("确认", 2295, 1317, 1),
+    )
+    action = decide(identify(words))
+    assert action.kind == "boss_bonus" and action.x == 379
+    assert received(action.kind, Observation("boss_ready", words))
+    assert not decide(identify(tuple(w for w in words if w.x != 369)))
+    assert not decide(identify(words + (Word("取消", 1220, 868, 1),)))
+
+
+def test_choose_pack_for_unrepresented_sinner_first() -> None:
+    words = (
+        Word("图式通关奖励：罪人卡包", 640, 131, 1),
+        Word("确认", 2295, 1318, 1),
+        Word("图式构筑", 394, 1402, 1),
+        Word("4-5格里高尔", 2169, 748, 1),
+        Word("4-5李箱", 317, 390, 1),
+        Word("4-5奥提斯", 1787, 749, 1),
+        Word("当前编队中", 765, 586, 1),
+        Word("当前编队中", 1128, 586, 1),
+    )
+    obs = identify(words)
+    assert received("boss_claim", obs)
+    assert decide(obs).kind == "target_pack" and decide(obs).x > 2000
+    assert decide(identify(words + (Word("当前编队中", 2217, 945, 1),))).x < 2000
+    assert not decide(identify(words + (Word("取消", 1135, 919, 1),)))
+
+
+def test_sinner_pack_confirmation_needs_selected_icon_and_matching_target(monkeypatch) -> None:
+    from tasks.schemacraft import Run
+
+    words = (
+        Word("图式通关奖励：罪人卡包", 640, 131, 1),
+        Word("确认", 2295, 1318, 1),
+        Word("图式构筑", 394, 1402, 1),
+        Word("4-5格里高尔", 2169, 748, 1),
+        Word("当前编队中", 765, 586, 1),
+    )
+    monkeypatch.setattr("module.perception.schemacraft.read_words", lambda *_: words)
+    frame = Image.new("RGB", (2560, 1440))
+    frame.paste((30, 48, 160), (2150, 1270, 2420, 1350))
+    assert not decide(observe(frame, None))
+    frame.paste((40, 60, 165), (2076, 735, 2306, 965))
+    page = observe(frame, None)
+    assert received("target_pack", page)
+    assert decide(page).kind == "claim_sinner"
+    assert Run._swap_matches(page, dict(kind="target_pack", x=2191, y=850))
+    assert not Run._swap_matches(page, dict(kind="target_pack", x=1828, y=850))

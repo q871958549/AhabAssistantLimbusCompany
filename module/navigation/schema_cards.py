@@ -171,3 +171,37 @@ def best_pack(words: tuple[Word, ...]) -> int:
         return ((expected if comparable else 0) + picks, synergy)
 
     return max((x for x in scores if scores[x][0] == best_count), key=priority)
+
+
+def sinner_pack(obs: Observation) -> Action | None:
+    """Prefer filling a missing slot, then focus the available pack on a regular starter."""
+    order = (
+        "格里高尔",
+        "李箱",
+        "奥提斯",
+        "良秀",
+        "罗佳",
+        "希斯克利夫",
+        "以实玛利",
+        "浮士德",
+        "默尔索",
+        "堂吉诃德",
+        "辛克莱",
+        "鸿璐",
+    )
+    choices = []
+    for w in obs.words:
+        if w.score < 0.91 or min(abs(w.y - 390), abs(w.y - 749)) > 25:
+            continue
+        name = next((n for n in order if w.text.endswith(n)), None)
+        if name is None:
+            continue
+        cx = min((376 + 363 * i for i in range(6)), key=lambda x: abs(w.x - x))
+        if abs(w.x - cx) > 100:
+            continue
+        occupied = any(t.text == "当前编队中" and abs(t.x - cx) < 100 and abs(t.y - w.y - 196) < 30 for t in obs.words)
+        choices.append((occupied, order.index(name), cx, 490 if w.y < 550 else 850))
+    if choices:
+        _, _, x, y = min(choices)
+        return Action("target_pack", x, y)
+    return None

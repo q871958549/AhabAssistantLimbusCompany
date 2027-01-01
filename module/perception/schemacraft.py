@@ -69,6 +69,21 @@ def observe(img: Image.Image, ocr: Callable[..., Any]) -> Observation:
             )
         ):
             return Observation("prep", words, "".join(bands))
+    if obs.page == "sinner_pack":
+        rgb = np.asarray(img.convert("RGB"), dtype=np.int16)
+        blue = rgb[:, :, 2] - rgb[:, :, 0]
+        if (blue[1270:1350, 2150:2420] > 80).mean() > 0.5:
+            # Measured 73% blue on the selected Gregor tile, <10% elsewhere.
+            targets = [
+                (x, y)
+                for y in (490, 850)
+                for x in range(376, 2192, 363)
+                if (blue[y - 116 : y + 116, x - 116 : x + 116] > 50).mean() > 0.38
+            ]
+            if len(targets) == 1:
+                x, y = targets[0]
+                return Observation("sinner_ready", words, f"{x},{y}")
+            return Observation("blocked", words)
     if obs.page == "elite_train":
         button = np.asarray(img.crop((2100, 1317, 2410, 1409)).convert("RGB"), dtype=np.int16)
         if ((button[:, :, 2] - button[:, :, 0]) > 90).mean() > 0.5:
@@ -235,6 +250,20 @@ def route(rgb: np.ndarray) -> tuple[int, int] | None:
                 if sum(cross.sum(axis=1) > 30) >= 2 and sum(cross.sum(axis=0) > 30) >= 2:
                     return cx, cy
         return boss
+    if not options:
+        # On a roll of 1 after the alley, all three neighbors were cleared
+        # (dark diamonds). A blue incoming segment still reaches the one
+        # next to the boss. Require strictly decreasing distance to avoid loops.
+        for cx, cy in ((950, 720), (1610, 720), (1280, 390), (1280, 1050)):
+            dist = (cx - tx) ** 2 + (cy - ty) ** 2
+            if dist >= (1280 - tx) ** 2 + (720 - ty) ** 2:
+                continue
+            mx, my = (cx + 1280) // 2, (cy + 720) // 2
+            if blue[my - 13 : my + 13, mx - 13 : mx + 13].mean() < 0.45:
+                continue
+            tile = rgb[cy - 75 : cy + 75, cx - 75 : cx + 75]
+            if (tile.max(axis=2) < 40).mean() > 0.35:
+                options.append((dist, cx, cy))
     if not options:
         return None
     _, cx, cy = min(options)

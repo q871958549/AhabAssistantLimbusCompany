@@ -14,6 +14,8 @@ from PIL import Image
 
 from module.navigation.schemacraft import Action, Observation, decide, received, section
 
+_TARGETS = {"bench_swap": "swap_ready", "elite_target": "elite_trained", "target_pack": "sinner_ready"}
+
 
 class Run:
     def __init__(
@@ -88,7 +90,7 @@ class Run:
             keep_team=self.last.page == "cards"
             and (intent["kind"] == "keep_team" or self.state.get("keep_team", False)),
             pending=None,
-            selection=intent if intent["kind"] in {"elite_target", "bench_swap"} else None,
+            selection=intent if intent["kind"] in _TARGETS else None,
             after=self.last.page,
             rejected=self.state["pending"] if rejected else None,
         )
@@ -131,7 +133,7 @@ class Run:
                 if obs.page == other.page and self._disabled(other, pending):
                     self._receipt(rejected=True)
                     return "reselect"
-            if pending["kind"] in {"bench_swap", "elite_target"} and not self._swap_matches(obs, pending):
+            if pending["kind"] in _TARGETS and not self._swap_matches(obs, pending):
                 return "unconfirmed"
             if pending["kind"] == "resume" and section(obs) and section(obs) != self.state.get("section"):
                 return "save_conflict"
@@ -144,7 +146,7 @@ class Run:
                 return "unstable"
             if not received(pending["kind"], obs):
                 return "unstable"
-            if pending["kind"] in {"bench_swap", "elite_target"} and not self._swap_matches(obs, pending):
+            if pending["kind"] in _TARGETS and not self._swap_matches(obs, pending):
                 return "unstable"
             if pending["kind"] == "resume" and section(obs) != self.state.get("section"):
                 return "save_conflict"
@@ -181,6 +183,10 @@ class Run:
         action = decide(obs, pause=pause, retry_left=retry_left, returning=returning, keep_team=keep_team)
         if action is None:
             return obs.page
+        if action.kind == "alley_confirm" and not (
+            self.state.get("before") == "alley" and self.state.get("after") == "alley_ready"
+        ):
+            return "save_conflict"
         if action.kind == "dismiss_pass" and not (
             self.state.get("active")
             and self.state.get("result")
@@ -201,7 +207,7 @@ class Run:
             return "save_conflict"
         time.sleep(0.22)
         current = self.probe()
-        if obs.page in {"elite_trained", "swap_ready"}:
+        if obs.page in _TARGETS.values():
             # Labels drift a few pixels. Check both against the actual choice,
             # including across a restart between the receipt and confirmation.
             chosen = self.state.get("selection")
@@ -260,7 +266,7 @@ class Run:
         self.click(action)
         time.sleep(2.3)
         after = self.probe()
-        if action.kind in {"bench_swap", "elite_target"}:
+        if action.kind in _TARGETS:
             return "checking_swap"
         if not received(action.kind, after) or not received(action.kind, self.probe()):
             return "unconfirmed"
@@ -285,7 +291,7 @@ class Run:
 
     @staticmethod
     def _swap_matches(obs: Observation, pending: dict) -> bool:
-        page = "elite_trained" if pending["kind"] == "elite_target" else "swap_ready"
+        page = _TARGETS.get(pending["kind"])
         if obs.page != page:
             return False
         x, y = map(int, obs.detail.split(","))
