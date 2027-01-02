@@ -36,8 +36,11 @@ class Run:
         care: Callable[[], bool] = lambda: False,
         maintain: Callable[[], None] | None = None,
         care_only: bool = False,
+        playback: Callable[[str, float], None] | None = None,
     ) -> None:
         self.started_ns = time.time_ns()
+        self.playback = playback
+        self.fight_shot: str | None = None
         self.folder, self.capture, self.read, self.click = folder, capture, read, click
         self.ready = ready
         self.path = folder / "state.json"
@@ -329,6 +332,7 @@ class Run:
             after=None,
         )
         self.click(action)
+        self.fight_shot = shot if action.kind == "fight" and current.page == "strategy_on" else None
         time.sleep(2.3)
         after = self.probe()
         if action.kind in _TARGETS:
@@ -396,5 +400,16 @@ class Run:
                 return "no_progress"
             if now - changed > (300 if combat else 14):
                 return "no_progress"
-            time.sleep(4 if combat else 0.45)
+            if (
+                combat
+                and self.playback
+                and not self.care_only
+                and self.fight_shot
+                and self.fight_shot == self.state.get("evidence")
+                and self.state.get("active")
+                and obs.page in {"battle", "unknown"}
+            ):
+                self.playback(self.fight_shot, end)
+            else:
+                time.sleep(4 if combat else 0.45)
         return "timeout"

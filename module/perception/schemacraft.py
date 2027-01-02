@@ -160,6 +160,21 @@ def observe(img: Image.Image, ocr: Callable[..., Any]) -> Observation:
             and obs.button("E.G.O异想解析")
         ):
             return Observation("rest_ego", words)
+        if any(
+            w.text.startswith("没有可提高同步阶段的人")
+            and abs(w.x - 1467) < 60
+            and abs(w.y - 540) < 25
+            and w.score > 0.93
+            for w in words
+        ):
+            button = np.asarray(img.crop((2070, 1165, 2400, 1240)).convert("RGB"), dtype=np.int16)
+            if ((button[:, :, 2] - button[:, :, 0]) > 80).mean() > 0.5:
+                extra = np.asarray(img.crop((1910, 365, 2350, 812)).convert("RGB"), dtype=np.int16)
+                edges = extra[:, :, 2] - extra[:, :, 0] > 36
+                if min(edges[:, :45].mean(), edges[:, -45:].mean()) > 0.36:
+                    return Observation("extra_ready", words)
+                return Observation("blocked", words)
+            return Observation("rest_capped", words)
         # Returning from the sliver panel leaves the cursor on Select.
         # The hovered button has a black fill and two bright blue edges.
         border = np.asarray(img.crop((2045, 1175, 2445, 1230)).convert("RGB"), dtype=np.int16)
@@ -345,7 +360,8 @@ def final_detour(rgb: np.ndarray, blue: np.ndarray, boss: tuple[int, int], optio
     """
     distances = {boss: 0}
     frontier = [boss]
-    for distance in range(1, 4 if early_rolls(rgb) else 3):
+    steps = max(3 if early_rolls(rgb) else 2, extra_rolls(rgb))
+    for distance in range(1, steps + 1):
         following = []
         for x, y in frontier:
             for dx, dy in ((0, 330), (0, -330), (330, 0), (-330, 0)):
@@ -462,18 +478,24 @@ def has_spare_roll(rgb: np.ndarray) -> bool:
         return True
     if 475 <= glyph.sum() <= 720 and (glyph[:8].sum(axis=1) >= 17).sum() >= 3 and glyph[16:32].sum(axis=1).max() >= 12:
         return True
+    return extra_rolls(rgb) >= 2
+
+
+def extra_rolls(rgb: np.ndarray) -> int:
     # Extra rolls carry over. The blue plus and its digit are independent
     # of the red zero above. Use only the observed middle strokes of 2/3/4.
     r, g, b = rgb[1125:1172, 2370:2430].astype(np.int16).transpose(2, 0, 1)
     mask = (b - r > 54) & (b > 125) & (b - g > 27)
     if mask[22:30, 10:31].sum(axis=1).max() < 17 or mask[15:37, 17:25].sum(axis=0).max() < 20:
-        return False
+        return 0
+    if not 210 <= mask[9:38, 33:49].sum() <= 265:
+        return 0
     middle = tuple(mask[20:27, 33:49].sum(axis=1))
-    return 210 <= mask[9:38, 33:49].sum() <= 265 and middle in {
-        (7, 9, 10, 9, 9, 7, 5),
-        (8, 8, 8, 5, 5, 5, 5),
-        (10, 11, 13, 13, 13, 13, 13),
-    }
+    return {
+        (7, 9, 10, 9, 9, 7, 5): 2,
+        (8, 8, 8, 5, 5, 5, 5): 3,
+        (10, 11, 13, 13, 13, 13, 13): 4,
+    }.get(middle, 0)
 
 
 def temptation(img: Image.Image, obs: Observation) -> Observation:

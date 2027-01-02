@@ -30,14 +30,15 @@ def quota(obs: Observation, *, ego: bool = False) -> tuple[int, int]:
         # Only accept a missing identity quota if *every* refresh control is
         # under an E.G.O. A dropped label on a mixed pack is not zero picks.
         centers = [w.x - 18 for w in obs.words if w.text == "刷新" and 1020 < w.y < 1090]
-        # Unselected cards dim at quota. The level I may join the text as 1.
+        # The tier glyphs sometimes merge with the label. III has also
+        # appeared as I川. Only accept strokes in the complete E.G.O grid.
         labels = [
             w.x
             for w in obs.words
             if 890 < w.y < 1040
             and (
                 ("异想解析" in w.text and w.score > 0.88)
-                or (w.score >= 0.8 and re.fullmatch(r"异想解析[1IⅠ]", normalize(w.text)))
+                or (w.score >= 0.8 and re.fullmatch(r"异想解析(?:[1IⅠ|]{1,3}|[ⅡⅢ川]|I川)", normalize(w.text)))
             )
         ]
         if (

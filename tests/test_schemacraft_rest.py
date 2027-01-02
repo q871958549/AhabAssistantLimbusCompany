@@ -169,3 +169,57 @@ def test_final_stage_uses_near_sword_and_chains_elite_with_three_rolls():
     assert route(a, stage=5) == (1610, 1050)
     g[:] = 0
     assert route(a, stage=5) == (1610, 1050)
+
+
+def test_no_uptie_targets_choose_one_extra_roll_and_verify_right_card(monkeypatch):
+    words = (
+        Word("休息", 169, 133, 1),
+        Word("额外投掷+1", 2136, 442, 1),
+        Word("1名人格的同步阶", 1468, 400, 1),
+        Word("没有可提高同步阶段的人", 1466, 540, 1),
+        Word("格。", 1457, 584, 1),
+        Word("未使用的额外投掷可带入", 2132, 588, 1),
+        Word("下一图式", 2136, 629, 1),
+        Word("使用泛用残片", 632, 1187, 1),
+        Word("无可使用泛用残片同步的人格。", 1165, 1190, 1),
+        Word("选择", 2233, 1207, 1),
+    )
+    monkeypatch.setattr("module.perception.schemacraft.read_words", lambda *_: words)
+    frame = Image.new("RGB", (2560, 1440))
+    page = observe(frame, None)
+    assert received("move", page) and received("rest_up", page)
+    assert decide(page).kind == "rest_extra" and decide(page).x == 2136
+    assert not received("rest_extra", page)
+    frame.paste((25, 65, 210), (2070, 1165, 2400, 1240))
+    assert not decide(observe(frame, None))
+    frame.paste((34, 36, 112), (1910, 365, 1955, 812))
+    assert not decide(observe(frame, None))
+    frame.paste((34, 36, 112), (2305, 365, 2350, 812))
+    ready = observe(frame, None)
+    assert received("rest_extra", ready) and decide(ready).kind == "claim_extra"
+    words += (Word("放弃", 1277, 911, 1),)
+    assert not decide(observe(frame, None))
+
+
+def test_final_detour_spends_saved_extra_rolls_but_requires_the_plus():
+    import numpy as np
+
+    from module.perception.schemacraft import extra_rolls, route
+
+    a = np.zeros((1440, 2560, 3), np.uint8)
+    a[660:780, 1550:1670] = (208, 25, 30)
+    a[709:730, 950:1610] = (63, 95, 195)
+    a[720:1050, 940:961] = (63, 95, 195)
+    a[995:1105, 895:1005] = (63, 95, 195)
+    a[1021:1079, 918:980] = (180, 110, 64)
+    assert route(a, stage=5) == (1610, 720)
+    mark = a[1125:1172, 2370:2430]
+    for i, v in enumerate([10, 11, 13, 13, 13, 13, 13]):
+        mark[20 + i, 33 : 33 + v] = (63, 95, 195)
+    mark[9:20, 33:45] = (63, 95, 195)
+    assert extra_rolls(a) == 0
+    mark[15:37, 19:24] = (63, 95, 195)
+    mark[22:27, 10:30] = (63, 95, 195)
+    assert extra_rolls(a) == 4
+    assert route(a, stage=5) == (950, 1050)
+    assert route(a, stage=4) == (1610, 720)

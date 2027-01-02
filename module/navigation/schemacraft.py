@@ -465,6 +465,14 @@ def decide(
             and abs(a.y - 186) < 32
             and (
                 (abs(a.x - 2025) < 63 and re.fullmatch(r"[+][1-9][0-9]*", normalize(a.text)))
+                or (
+                    abs(a.x - 1982) < 45
+                    and re.fullmatch(r"[0-9]{2,4}[+][1-9][0-9]*", normalize(a.text))
+                    and any(
+                        w.text == "目前的构筑力" and abs(w.x - 1790) < 50 and abs(w.y - a.y) < 14 and w.score > 0.94
+                        for w in obs.words
+                    )
+                )
                 or (abs(a.x - 1873) < 65 and re.fullmatch(r"目前的构筑力[0-9]{2,4}[+][1-9][0-9]*", normalize(a.text)))
             )
             for a in obs.words
@@ -711,10 +719,10 @@ def received(kind: str, obs: Observation) -> bool:
         "back_to_rest": {"rest_slivers", "rest_ego"},
         "open_analysis": {"analysis"},
         "analysis_select": {"analysis_ready"},
-        "close_analysis": {"rest", "rest_ready", "rest_slivers"},
+        "close_analysis": {"rest", "rest_ready", "rest_slivers", "rest_capped"},
         "use_slivers": {"slivers"},
         "sliver_target": {"slivers_ready"},
-        "sliver_select": {"sliver_dialog", "rest", "rest_ready", "rest_slivers", "rest_ego"},
+        "sliver_select": {"sliver_dialog", "rest", "rest_ready", "rest_slivers", "rest_ego", "rest_capped"},
         "apply_growth": {"map"},
         "train": {"growth_ready"},
         "event_done": {"map"},
@@ -735,9 +743,22 @@ def received(kind: str, obs: Observation) -> bool:
         "roll": {"routes"},
         "preview": {"node", "special", "visited"},
         "extend_preview": {"node"},
-        "rest_up": {"rest_ready", "growth"},
+        "rest_up": {"rest_ready", "growth", "rest_capped"},
+        "rest_extra": {"extra_ready"},
+        "claim_extra": {"map"},
         "help_rest": {"rest", "rest_slivers", "rest_ego"},
-        "move": {"prep", "rest_help", "rest", "rest_slivers", "rest_ego", "event", "tempt", "tempt_help", "alley"},
+        "move": {
+            "prep",
+            "rest_help",
+            "rest",
+            "rest_slivers",
+            "rest_ego",
+            "rest_capped",
+            "event",
+            "tempt",
+            "tempt_help",
+            "alley",
+        },
         "strategy": {"strategy_off", "strategy_on"},
         "enable": {"strategy_on"},
         "fight": {"battle", "report"},

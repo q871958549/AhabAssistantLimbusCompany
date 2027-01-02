@@ -136,6 +136,21 @@ def main() -> int:
                 sys.stdout.write("Verified unchanged EXP progress and no module debit across five frames.\n")
             schema_care.maintain(folder, display)
 
+        watch = None
+        if args.run and not args.care:
+            from module.automation.input_handlers.linux_input import LinuxInput
+            from scripts.ops.schema_playback import Playback
+
+            watch = Playback(
+                folder,
+                capture,
+                ocr.run,
+                display,
+                lambda: mirror_input_guard.idle(display),
+                lambda: box_sync.session() == owned,
+                LinuxInput().mouse_hold_playback,
+            ).watch
+
         run = Run(
             folder,
             capture,
@@ -145,6 +160,7 @@ def main() -> int:
             care=lambda: args.pause_at_map or bool(schema_care.priority(folder)),
             maintain=maintain,
             care_only=args.care,
+            playback=watch,
         )
         if args.run or args.care:
             if args.care and not mirror_input_guard.idle(display):

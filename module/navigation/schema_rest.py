@@ -28,6 +28,18 @@ def analysis_panel(words: tuple[Word, ...], joined: str, stop: tuple[str, ...]) 
 
 
 def rest_action(obs: Observation) -> Action | None:
+    if (
+        obs.page in {"rest_capped", "extra_ready"}
+        and (roll := obs.button("额外投掷+1"))
+        and abs(roll.x - 2136) < 55
+        and abs(roll.y - 442) < 35
+        and any("未使用的额外投掷可带入" in t.text for t in obs.words)
+        and any("无可使用泛用残片同步的人格" in t.text for t in obs.words)
+    ):
+        if obs.page == "rest_capped":
+            return Action("rest_extra", roll.x, 600)
+        if (w := obs.button("选择")) and abs(w.x - 2233) < 45 and abs(w.y - 1207) < 25:
+            return Action("claim_extra", w.x, w.y)
     if obs.page == "analysis_ready" and (w := obs.button("确认")) and abs(w.x - 2334) < 36 and abs(w.y - 1318) < 24:
         if obs.selected == (4, 2):
             return Action("analysis_apply", w.x, w.y)

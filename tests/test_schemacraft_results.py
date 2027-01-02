@@ -960,3 +960,46 @@ def test_loss_pass_can_use_full_width_dash_but_never_counts_as_a_clear():
     page = identify(words + pass_words())
     assert received("settle_loss", page) and not received("reward", page)
     assert decide(page).kind == "dismiss_pass"
+
+
+def test_split_title_and_combined_values_still_need_strict_growth():
+    from module.navigation.schema_types import Observation
+
+    base = (Word("移除", 1425, 1290, 1), Word("目前的构筑力", 1790, 179, 1))
+    value = Word("168 +22", 1982, 181, 0.94)
+    assert decide(Observation("swap_ready", base + (value,), "995,889")).kind == "swap_done"
+    assert not decide(Observation("swap_ready", base[:1] + (value,), "995,889"))
+    for text in ("168 -22", "168+0", "168268", "168 +2x"):
+        assert not decide(Observation("swap_ready", base + (Word(text, 1982, 181, 1),), "995,889"))
+
+
+def test_dim_ego_rank_one_can_be_read_as_a_vertical_stroke():
+    from module.navigation.schema_types import Observation
+
+    slots = (633, 967, 1300, 1634, 1968)
+    cards = tuple(Word("刷新", x + 18, 1054, 1) for x in slots) + tuple(
+        Word("异想解析|", x - 30, 966, 0.84) for x in slots
+    )
+    buttons = (Word("确定", 2247, 1321, 1), Word("E.G.O2/2", 2418, 1318, 0.96))
+    obs = Observation("cards", cards + buttons, selected=slots[-2:])
+    assert received("ego_1", obs)
+    assert decide(obs).kind == "take"
+    assert not received("ego_1", Observation("cards", cards[1:] + buttons, selected=slots[-2:]))
+    assert not received("ego_1", Observation("cards", cards + buttons, selected=slots[-1:]))
+
+
+def test_dim_tier_three_read_as_strokes_needs_the_whole_ego_grid():
+    from module.navigation.schema_types import Observation
+
+    slots = (299, 632, 967, 1300, 1634, 1967, 2301)
+    cards = tuple(Word("刷新", x + 18, 1054, 1) for x in slots) + tuple(
+        Word("异想解析", x - 30, 966, 1) for x in slots[:-1]
+    )
+    buttons = (Word("确定", 2246, 1321, 1), Word("E.G.03/3", 2418, 1318, 0.94))
+    for rank in ("I川", "III", "Ⅱ", "|", "Ⅲ"):
+        obs = Observation("cards", cards + buttons + (Word("异想解析" + rank, 2273, 965, 0.84),), selected=slots[-3:])
+        assert received("ego_2", obs) and decide(obs).kind == "take"
+    for bad in ("异想解析不足", "同步III", "异想解析-"):
+        assert not received(
+            "ego_2", Observation("cards", cards + buttons + (Word(bad, 2273, 965, 0.84),), selected=slots[-3:])
+        )
