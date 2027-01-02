@@ -57,6 +57,22 @@ def same_capture_owner(owned: tuple[int, str]) -> bool:
     return False
 
 
+def input_available(owned: tuple[int, str]) -> bool:
+    # Missing process samples can be transient. Never retry user input
+    # contention or a known different game. Re-test idle after any gap.
+    if not mirror_input_guard.idle(owned[1]):
+        sys.stdout.write("Schemacraft deferred: isolated display busy or unavailable.\n")
+        return False
+    current = box_sync.session()
+    if current is None:
+        if same_capture_owner(owned) and mirror_input_guard.idle(owned[1]):
+            current = box_sync.session()
+    if current != owned:
+        sys.stdout.write("Schemacraft deferred: game ownership unavailable or changed.\n")
+        return False
+    return True
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--step", action="store_true")
@@ -118,7 +134,7 @@ def main() -> int:
                 "random_first",
             } and schema_care.priority(folder):
                 return False
-            return mirror_input_guard.idle(display) and box_sync.session() == owned
+            return input_available(owned)
 
         def click(action: Action) -> None:
             from module.automation.input_handlers.isolated_x11 import get_isolated_x11_backend

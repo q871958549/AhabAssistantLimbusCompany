@@ -107,3 +107,31 @@ def test_runner_only_watches_a_fight_it_sent(tmp_path, monkeypatch, case):
     monkeypatch.setattr("tasks.schemacraft.time.sleep", lambda _: None)
     assert run.play(12) == "defer"
     assert bool(watched) == (case == "live")
+
+
+def test_glare_does_not_permit_start_or_a_second_press(monkeypatch, tmp_path):
+    import scripts.ops.schema_playback as speed
+
+    frame = sample()
+    frame.paste((174, 174, 174), (2083, 23, 2118, 50))
+    assert not banner(frame) and banner(frame, holding=True)
+    monkeypatch.setattr(speed, "load_titles", lambda *_: {"覆水难收"})
+    monkeypatch.setattr(speed, "read_title", lambda *_: "覆水难收")
+    monkeypatch.setattr(speed.time, "monotonic", lambda: 10.0)
+    p = Playback(tmp_path, sample, None, ":7", lambda: True, lambda: True, lambda *_: pytest.fail("duplicate hold"))
+    p.last_hold = ("9-fight", "覆水难收", 7.5)
+    assert not p.attempt("9-fight", 12.0)
+
+
+def test_input_check_only_rechecks_a_missing_owner(monkeypatch):
+    from scripts.ops import schemacraft as cli
+
+    game = (111, ":2")
+    monkeypatch.setattr(cli.time, "sleep", lambda _: None)
+    answers = iter([None, game, game, (222, ":2")])
+    monkeypatch.setattr(cli.box_sync, "session", lambda: next(answers))
+    monkeypatch.setattr(cli.mirror_input_guard, "idle", lambda _: True)
+    assert cli.input_available(game)
+    assert not cli.input_available(game)
+    monkeypatch.setattr(cli.mirror_input_guard, "idle", lambda _: False)
+    assert not cli.input_available(game)

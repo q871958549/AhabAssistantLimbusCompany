@@ -28,10 +28,10 @@ def equipped(obs: Observation, known: set[str]) -> set[str]:
     return result
 
 
-def banner(img: Image.Image) -> bool:
+def banner(img: Image.Image, *, holding: bool = False) -> bool:
     if img.size != (2560, 1440):
         return False
-    if np.percentile(np.asarray(img.crop((2084, 24, 2116, 49)).convert("RGB")), 95) >= 54:
+    if not holding and np.percentile(np.asarray(img.crop((2084, 24, 2116, 49)).convert("RGB")), 95) >= 54:
         return False
     # Measured 76–100% saturated pixels for two casts, 0–19% for regular
     # combat. A TOTAL damage banner appears at the lower right alone.

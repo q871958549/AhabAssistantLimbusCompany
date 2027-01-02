@@ -32,6 +32,7 @@ class Playback:
         self.folder, self.capture, self.reader = folder, capture, reader
         self.display, self.idle, self.owned, self.hold = display, idle, owned, hold
         self.blocked = False
+        self.last_hold = None
 
     def attempt(self, shot, deadline) -> bool:
         if time.monotonic() >= deadline or not self.display or not self.owned():
@@ -49,13 +50,15 @@ class Playback:
         title = read_title(first, titles, self.reader)
         if not title or title not in titles or not self.idle():
             return False
+        if self.last_hold and self.last_hold[:2] == (shot, title) and started - self.last_hold[2] < 5:
+            return False
         seen = []
 
-        def fresh():
+        def fresh(holding=False):
             if time.monotonic() >= deadline or not self.owned():
                 return None
             frame = self.capture()
-            return frame if banner(frame) and self.owned() else None
+            return frame if banner(frame, holding=holding) and self.owned() else None
 
         def confirm():
             frame = fresh()
@@ -67,7 +70,9 @@ class Playback:
             )
 
         def live():
-            frame = fresh()
+            # The first call precedes mouseDown. Mid-cast flashes can
+            # illuminate the press point, but both ribbons must persist.
+            frame = fresh(holding=bool(seen))
             if frame is None:
                 return False
             if len(seen) < 6:
@@ -78,6 +83,7 @@ class Playback:
         if not duration or duration <= 0:
             return False
         self.blocked = True
+        self.last_hold = (shot, title, time.monotonic())
         key = str(time.time_ns()) + "-cast"
         row = dict(at=time.time(), fight=shot, title=title, held_seconds=round(duration, 3), evidence=key)
         with (self.folder / "playback.jsonl").open("a") as out:
